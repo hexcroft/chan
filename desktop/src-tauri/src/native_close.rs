@@ -12,6 +12,7 @@ use crate::close_preflight::{
     self, ExpectedNativeTarget, FinalizeIntent, FinalizeStatus, HideClassification,
     LocalFinalizeArgs, PrepareStepOutcome, PreparedTarget,
 };
+use crate::devserver::RequestError;
 use crate::preflight_driver::{DesktopActionHost, PreflightPageHost, TauriReloadHost};
 use crate::{last_window, AppState};
 
@@ -641,18 +642,104 @@ struct ProvedPage {
 }
 
 /// The irreversible step a close's commit turn took, or why it took none.
+/// `kept` is the barrier of a close that keeps edits on this device, which
+/// latched its promise in that turn.
 enum CloseCommit {
     /// The exact terminal exit closed its local window.
-    ExitClosed,
+    ExitClosed {
+        kept: Option<KeptCopies>,
+    },
     /// The window's own close ran.
-    WindowClosed,
+    WindowClosed {
+        kept: Option<KeptCopies>,
+    },
     /// The owning remote close is next; the turn passed every check.
     Remote {
         devserver_id: String,
         record: Box<chan_server::WindowRecord>,
         exit: Option<chan_server::NativeTerminalClaim>,
+        kept: Option<KeptCopies>,
     },
     Refused(Result<Answer, String>),
+}
+
+/// How a committed close takes its native surface down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceClose {
+    /// Destroy it at once.
+    Destroy,
+    /// Ask it to close, so its webview flushes the copies the close kept on
+    /// this device before it goes.
+    Graceful,
+}
+
+/// What a window's own close did in its commit turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowCloseOutcome {
+    /// The close cannot be taken back, also when its surface then stayed up.
+    Committed,
+    /// The window's owner no longer lists it, so nothing was recorded, and
+    /// its surface stayed up: the close has to be asked again.
+    NotCommitted,
+}
+
+/// The wait for the surface of a close that kept edits on this device.
+pub(crate) type KeptCopies = close_preflight::DestroyBarrierRegistration;
+
+/// Whether a finalized close or burial promised its page that edits stay on
+/// this device. A clean one names no protected tab and has no copy to flush.
+pub(crate) fn keeps_copies(finalize: &LocalFinalizeArgs) -> bool {
+    finalize.intent == FinalizeIntent::KeepOnDevice
+        && !finalize.expected_protected_tab_lifetime_ids.is_empty()
+}
+
+/// Main thread only, in a commit turn right before its irreversible step.
+/// Latch the keep promise, so every later quit waits for the webview's
+/// storage to reach disk, and start watching for `label`'s surface to go.
+pub(crate) fn promise_kept_copies(state: &AppState, label: &str) -> KeptCopies {
+    state.close_preflight.webview2.note_keep_promised();
+    state
+        .close_preflight
+        .register_destroy_barrier(vec![label.to_string()])
+}
+
+/// Main thread only. Ask `label`'s surface to close after a close that kept
+/// copies committed, and destroy it when it cannot be asked.
+pub(crate) fn close_kept_surface<D: PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    label: &str,
+    barrier: &close_preflight::DestroyBarrier,
+) {
+    if !host.window_exists(label) {
+        barrier.mark_destroyed(label);
+        return;
+    }
+    // The close-requested handler lets a marked window go without asking.
+    state.close_preflight.mark_unprevented_close(label);
+    if host.close_window_graceful(label).is_err() {
+        state.close_preflight.take_unprevented_close(label);
+        destroy_committed(host, label);
+    }
+}
+
+/// [`close_kept_surface`] from off the main thread.
+async fn close_kept_surface_on_main<D: PreflightPageHost>(
+    host: &D,
+    state: &Arc<AppState>,
+    label: &str,
+    kept: &KeptCopies,
+) {
+    let host_main = host.clone();
+    let state_main = Arc::clone(state);
+    let label_main = label.to_owned();
+    let barrier = kept.barrier_arc();
+    let asked = host
+        .on_main(move || close_kept_surface(&host_main, &state_main, &label_main, &barrier))
+        .await;
+    if asked.is_err() {
+        destroy_committed(host, label);
+    }
 }
 
 /// Answer a close decision for `label` on `host`. A finalized Close runs the
@@ -665,7 +752,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
     label: &str,
     answer: CloseAnswer,
 ) -> Result<Answer, String> {
-    let admission_deadline = Instant::now() + host_commit_lease();
+    let admission_deadline = gate_now() + host_commit_lease();
     let CloseAnswer {
         decision,
         occupancy,
@@ -710,7 +797,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         let pending_main = pending.clone();
         let finalize_main = finalize.clone();
         host.on_main(move || {
-            if close && Instant::now() >= admission_deadline {
+            if close && gate_now() >= admission_deadline {
                 return None;
             }
             let reservation = reserve_close_if_current_on(
@@ -813,8 +900,14 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             };
             Some(frozen)
         }
-        _ => None,
+        // The admission turn proves the page of every proof request it
+        // admits, so one without its page must not close unfrozen.
+        (Some(_), None) => {
+            return Err("the close's proof request was admitted without its page".to_string());
+        }
+        (None, _) => None,
     };
+    let keeps = finalize.as_ref().is_some_and(keeps_copies);
 
     if pending.exit.is_none() {
         if let Some(moved) = moved {
@@ -826,7 +919,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             }
         }
     }
-    if frozen.is_none() && Instant::now() >= admission_deadline {
+    if frozen.is_none() && gate_now() >= admission_deadline {
         return Ok(Answer::Stale);
     }
 
@@ -840,7 +933,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         host.on_main(move || {
             let holds = match check.as_ref() {
                 Some(check) => check.holds(&host_main, &state_main),
-                None => Instant::now() < admission_deadline,
+                None => gate_now() < admission_deadline,
             };
             if !holds {
                 return CloseCommit::Refused(Ok(Answer::Stale));
@@ -848,39 +941,51 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             if let Some(check) = check.as_ref() {
                 check.announce(&host_main);
             }
-            commit_close_on_main(&host_main, &state_main, &label_main, exit, page, last_shown)
+            commit_close_on_main(
+                &host_main,
+                &state_main,
+                &label_main,
+                exit,
+                page,
+                last_shown,
+                keeps,
+            )
         })
         .await
         .unwrap_or_else(|error| CloseCommit::Refused(Err(error)))
     };
 
-    let release_for_quit = match commit {
+    let (release_for_quit, kept) = match commit {
         CloseCommit::Refused(answer) => {
             if let Some(frozen) = frozen {
                 frozen.restore().await;
             }
             return answer;
         }
-        CloseCommit::ExitClosed => {
+        CloseCommit::ExitClosed { kept } => {
             committed(frozen);
-            true
+            (true, kept)
         }
-        CloseCommit::WindowClosed => {
+        CloseCommit::WindowClosed { kept } => {
             committed(frozen);
-            false
+            (false, kept)
         }
         CloseCommit::Remote {
             devserver_id,
             record,
             exit,
+            kept,
         } => match host
             .remote_close(state, &devserver_id, &record, exit.as_ref())
             .await
         {
             RemoteClose::Committed => {
                 committed(frozen);
-                destroy_committed(host, label);
-                true
+                match kept.as_ref() {
+                    Some(kept) => close_kept_surface_on_main(host, state, label, kept).await,
+                    None => destroy_committed(host, label),
+                }
+                (true, kept)
             }
             RemoteClose::NotApplied => {
                 if let Some(frozen) = frozen {
@@ -907,6 +1012,17 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
 
     if let Some(reservation) = reservation.as_mut() {
         reservation.commit_awaiting_destroy();
+    }
+    if let Some(kept) = kept {
+        // The claim stays held until the surface is gone, so no other close
+        // or quit takes it down while its webview still flushes.
+        crate::await_destroy_barrier_with_fallback(
+            host,
+            state,
+            &kept,
+            std::slice::from_ref(&label.to_owned()),
+        )
+        .await;
     }
     drop(window_claim.take());
     if last_shown {
@@ -986,7 +1102,9 @@ async fn prepare_move_close(
 }
 
 /// Main thread only, in the turn that passed the commit checks: take the
-/// close's irreversible step, or hand back the remote close that is.
+/// close's irreversible step, or hand back the remote close that is. A close
+/// that `keeps` edits on this device latches that promise right before the
+/// step and asks its surface to close instead of destroying it.
 fn commit_close_on_main<H: NativeCloseHost>(
     host: &H,
     state: &Arc<AppState>,
@@ -994,20 +1112,24 @@ fn commit_close_on_main<H: NativeCloseHost>(
     exit: Option<chan_server::NativeTerminalClaim>,
     page: crate::serve::PageReading,
     last_shown: bool,
+    keeps: bool,
 ) -> CloseCommit {
     if let Some(exit) = exit {
         if let Some(window_id) = label.strip_prefix("local::") {
-            let applied = state
-                .embedded()
-                .ok_or_else(|| "local library unavailable".to_string())
-                .and_then(|embedded| embedded.answer_native_terminal_exit(window_id, &exit, false));
-            return match applied {
+            let Some(embedded) = state.embedded() else {
+                return CloseCommit::Refused(Err("local library unavailable".to_string()));
+            };
+            let kept = keeps.then(|| promise_kept_copies(state, label));
+            return match embedded.answer_native_terminal_exit(window_id, &exit, false) {
                 Ok(true) => {
                     // The owner already removed the exact row. Its feed also
-                    // closes this surface; destroy directly so a missed frame
+                    // closes this surface; close it here so a missed frame
                     // cannot delay it.
-                    destroy_committed(host, label);
-                    CloseCommit::ExitClosed
+                    match kept.as_ref() {
+                        Some(kept) => close_kept_surface(host, state, label, kept.barrier()),
+                        None => destroy_committed(host, label),
+                    }
+                    CloseCommit::ExitClosed { kept }
                 }
                 Ok(false) => CloseCommit::Refused(Ok(Answer::Stale)),
                 Err(error) => CloseCommit::Refused(Err(error)),
@@ -1024,6 +1146,7 @@ fn commit_close_on_main<H: NativeCloseHost>(
             devserver_id,
             record: Box::new(record),
             exit: Some(exit),
+            kept: keeps.then(|| promise_kept_copies(state, label)),
         };
     }
     // The final shown remote surface cannot rely on a process-local retry
@@ -1037,12 +1160,20 @@ fn commit_close_on_main<H: NativeCloseHost>(
             devserver_id,
             record: Box::new(record),
             exit: None,
+            kept: keeps.then(|| promise_kept_copies(state, label)),
         };
     }
     // Admission is complete. Registry/blob cleanup remains with its existing
     // local owner or the remote pending-delete path.
-    match host.commit_window_close(state, label, page) {
-        Ok(()) => CloseCommit::WindowClosed,
+    let kept = keeps.then(|| promise_kept_copies(state, label));
+    let surface = if kept.is_some() {
+        SurfaceClose::Graceful
+    } else {
+        SurfaceClose::Destroy
+    };
+    match host.commit_window_close(state, label, page, surface) {
+        Ok(WindowCloseOutcome::Committed) => CloseCommit::WindowClosed { kept },
+        Ok(WindowCloseOutcome::NotCommitted) => CloseCommit::Refused(Ok(Answer::Stale)),
         Err(error) => CloseCommit::Refused(Err(error)),
     }
 }
@@ -1076,22 +1207,43 @@ fn finalize_timeout_on<D: PreflightPageHost>(host: &D, label: &str) -> Duration 
 
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_HOST_COMMIT_LEASE: Duration;
+    static TEST_GATE_CLOCK: TestGateClock;
 }
 
-/// Override the host commit lease for the scoped async test future.
+/// A clock a test moves ahead of the real one, so a lease or commit window
+/// of a local gate runs out at a chosen turn without the test waiting.
 #[cfg(test)]
-pub(crate) async fn with_test_host_commit_lease<F: Future>(lease: Duration, fut: F) -> F::Output {
-    TEST_HOST_COMMIT_LEASE.scope(lease, fut).await
+#[derive(Clone, Default)]
+pub(crate) struct TestGateClock(Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(test)]
+impl TestGateClock {
+    pub(crate) fn advance(&self, by: Duration) {
+        let millis = u64::try_from(by.as_millis()).expect("a test advance fits u64");
+        self.0
+            .fetch_add(millis, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Run `fut` with the local gate reading this clock.
+    pub(crate) async fn scope<F: Future>(&self, fut: F) -> F::Output {
+        TEST_GATE_CLOCK.scope(self.clone(), fut).await
+    }
+}
+
+/// The instant a local gate reads its leases and commit windows against.
+pub(crate) fn gate_now() -> Instant {
+    #[cfg(test)]
+    if let Ok(ahead) =
+        TEST_GATE_CLOCK.try_with(|clock| clock.0.load(std::sync::atomic::Ordering::SeqCst))
+    {
+        return Instant::now() + Duration::from_millis(ahead);
+    }
+    Instant::now()
 }
 
 /// The native admission and commit lease of a local close gate, which ends a
 /// second before the page's own freeze lease.
 pub(crate) fn host_commit_lease() -> Duration {
-    #[cfg(test)]
-    if let Ok(lease) = TEST_HOST_COMMIT_LEASE.try_with(|lease| *lease) {
-        return lease;
-    }
     Duration::from_millis(close_preflight::HOST_COMMIT_LEASE_MS)
 }
 
@@ -1145,7 +1297,7 @@ impl CommitCheck {
             false,
             None,
             self.backstop_commit_deadline,
-            Instant::now(),
+            gate_now(),
         )
         .is_err()
         {
@@ -1195,7 +1347,7 @@ pub(crate) async fn freeze_for_local_gate<D: PreflightPageHost>(
         native_incarnation,
         started_gen,
     } = target;
-    if Instant::now() >= admission_deadline {
+    if gate_now() >= admission_deadline {
         return None;
     }
     let intent = finalize.intent;
@@ -1213,7 +1365,7 @@ pub(crate) async fn freeze_for_local_gate<D: PreflightPageHost>(
         finalize.targets.clone(),
     );
     let mut earliest_disarm_sent = None;
-    let freeze_sent = Instant::now();
+    let freeze_sent = gate_now();
     close_preflight::record_backstop_send(&mut earliest_disarm_sent, &freeze_detail, freeze_sent);
     let host_commit_deadline = freeze_sent + host_commit_lease();
 
@@ -1341,7 +1493,7 @@ pub(crate) async fn freeze_for_local_gate<D: PreflightPageHost>(
         false,
         None,
         check.backstop_commit_deadline,
-        Instant::now(),
+        gate_now(),
     )
     .is_err()
     {
@@ -1388,7 +1540,7 @@ fn dispatch_local_discard_on_main<D: PreflightPageHost>(
         )],
     )
     .ok()?;
-    let discard_sent = Instant::now();
+    let discard_sent = gate_now();
     if close_preflight::needs_lease_renewal(lease_deadline, finalize_timeout, discard_sent) {
         return None;
     }
@@ -1459,18 +1611,16 @@ pub(crate) enum HideRefusal {
     Refused(String),
 }
 
-/// Main thread only. Verify `ticket` against the window as it is now and
-/// that `finalize` asks for proof of the document and revision it was read
-/// against, then reserve the hide.
-pub(crate) fn admit_gated_hide<V: NativeCloseView + DesktopActionHost>(
+/// Main thread only. Verify `ticket` against the window as it is now, as a
+/// Close answer verifies its decision, then reserve the hide.
+pub(crate) fn admit_hide<V: NativeCloseView + DesktopActionHost>(
     host: &V,
     state: &AppState,
     label: &str,
     ticket: &HideTicket,
     occupancy: &str,
     document_edit_revision: Option<u64>,
-    finalize: &LocalFinalizeArgs,
-) -> Result<HideAdmission, HideRefusal> {
+) -> Result<last_window::CloseReservation, HideRefusal> {
     // The decision's reading counts a close, so it is checked as one; the
     // hide reserves under its own gesture after.
     reserve_close_if_current_on(
@@ -1483,19 +1633,63 @@ pub(crate) fn admit_gated_hide<V: NativeCloseView + DesktopActionHost>(
         document_edit_revision,
     )
     .ok_or(HideRefusal::Stale)?;
+    let (_, reservation) = host
+        .last_window_reserve(state, label, last_window::Gesture::Hide)
+        .map_err(HideRefusal::Refused)?;
+    Ok(reservation)
+}
+
+/// Main thread only. [`admit_hide`] for a burial that freezes its page: also
+/// that `finalize` asks for proof of the document and revision the decision
+/// was read against.
+pub(crate) fn admit_gated_hide<V: NativeCloseView + DesktopActionHost>(
+    host: &V,
+    state: &AppState,
+    label: &str,
+    ticket: &HideTicket,
+    occupancy: &str,
+    document_edit_revision: Option<u64>,
+    finalize: &LocalFinalizeArgs,
+) -> Result<HideAdmission, HideRefusal> {
     let (native_incarnation, started_gen) = ticket
         .pending
         .proves(document_edit_revision, finalize)
         .ok_or(HideRefusal::Stale)?;
-    let (_, reservation) = host
-        .last_window_reserve(state, label, last_window::Gesture::Hide)
-        .map_err(HideRefusal::Refused)?;
+    let reservation = admit_hide(
+        host,
+        state,
+        label,
+        ticket,
+        occupancy,
+        document_edit_revision,
+    )?;
     Ok(HideAdmission {
         reservation,
         finalize_timeout: finalize_timeout_on(host, label),
         native_incarnation,
         started_gen,
     })
+}
+
+/// What a commit turn makes of a window's own close.
+fn window_close_outcome(
+    label: &str,
+    step: crate::WindowCloseStep,
+) -> Result<WindowCloseOutcome, String> {
+    match (step.committed, step.surface) {
+        (_, Ok(())) => Ok(WindowCloseOutcome::Committed),
+        // What the close recorded cannot be taken back, so a surface that
+        // stayed up is its owner's feed's to close, never a window kept.
+        (true, Err(error)) => {
+            tracing::warn!(window = %label, %error, "a closed window's surface could not be taken down");
+            Ok(WindowCloseOutcome::Committed)
+        }
+        (false, Err(error)) if label.starts_with("lib-") => {
+            tracing::warn!(window = %label, %error, "a devserver window absent from its feed stayed open");
+            Ok(WindowCloseOutcome::NotCommitted)
+        }
+        (false, Err(error)) => Err(error),
+    }
 }
 
 /// How an owning remote close request ended.
@@ -1505,11 +1699,12 @@ pub(crate) enum RemoteClose {
     Committed,
     /// The owner answered that this exact terminal exit is no longer pending.
     NotApplied,
-    /// The request never left; nothing reached the owner.
+    /// The request never left: no owner connection, no client or session to
+    /// send it with, or a connection that was never made.
     Unsent(String),
     /// The request left and its answer failed or never came: the owner may
-    /// have closed the window. Devserver errors arrive as plain strings, so a
-    /// refusal after dispatch reads the same as a lost reply.
+    /// have closed the window. An owner's refusal carries no type that tells
+    /// it from a lost reply, so it reads the same.
     Ambiguous(String),
 }
 
@@ -1524,14 +1719,15 @@ pub(crate) async fn close_remote_window_outcome(
     };
     let sent = match exit {
         Some(exit) => {
-            crate::devserver::answer_native_terminal_exit(&conn, record, exit, false).await
+            crate::devserver::answer_native_terminal_exit_sent(&conn, record, exit, false).await
         }
-        None => crate::devserver::discard_library_window(&conn, &record.window_id)
+        None => crate::devserver::discard_library_window_sent(&conn, &record.window_id)
             .await
             .map(|()| true),
     };
     match sent {
-        Err(error) => return RemoteClose::Ambiguous(error),
+        Err(RequestError::Unsent(error)) => return RemoteClose::Unsent(error),
+        Err(RequestError::Sent(error)) => return RemoteClose::Ambiguous(error),
         Ok(false) => return RemoteClose::NotApplied,
         Ok(true) => {}
     }
@@ -1576,15 +1772,15 @@ pub(crate) trait NativeCloseView: PreflightPageHost {
 /// The steps that commit a close a native decision admitted.
 pub(crate) trait NativeCloseHost: NativeCloseView {
     /// Main thread only. Close `label`, which is not a control terminal, with
-    /// `page` deciding what its record keeps. `Ok` once the close cannot be
-    /// taken back, also when its surface then failed to destroy; `Err` when
-    /// nothing changed.
+    /// `page` deciding what its record keeps and `surface` how its surface is
+    /// taken down. `Err` when nothing changed and the close failed.
     fn commit_window_close(
         &self,
         state: &Arc<AppState>,
         label: &str,
         page: crate::serve::PageReading,
-    ) -> Result<(), String>;
+        surface: SurfaceClose,
+    ) -> Result<WindowCloseOutcome, String>;
 
     /// Send `record`'s owning remote close: its DELETE, or the close answer
     /// to its pending terminal `exit`.
@@ -1628,21 +1824,14 @@ impl<R: NativeCloseRuntime> NativeCloseHost for TauriReloadHost<R> {
         _state: &Arc<AppState>,
         label: &str,
         page: crate::serve::PageReading,
-    ) -> Result<(), String> {
+        surface: SurfaceClose,
+    ) -> Result<WindowCloseOutcome, String> {
         let window = self
             .app()
             .get_webview_window(label)
             .ok_or_else(|| format!("window {label} is not open"))?;
-        match crate::close_window_with_page_now(self.app().clone(), window, Some(page)) {
-            Ok(()) => Ok(()),
-            // A devserver window's close buries it and records its delete
-            // before it destroys the surface, so only that destroy failed.
-            Err(error) if label.starts_with("lib-") => {
-                tracing::warn!(window = %label, %error, "a closed devserver window could not be destroyed");
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        let step = crate::commit_window_close_now(self.app(), &window, Some(page), surface);
+        window_close_outcome(label, step)
     }
 
     fn remote_close(
@@ -1876,6 +2065,38 @@ mod tests {
     }
 
     #[test]
+    fn a_window_close_commits_unless_it_recorded_nothing_and_its_surface_stayed() {
+        let step = |committed, surface: Result<(), &str>| crate::WindowCloseStep {
+            committed,
+            surface: surface.map_err(str::to_string),
+        };
+        for label in ["lib-r::w-1", "local::w-1"] {
+            for committed in [true, false] {
+                assert_eq!(
+                    window_close_outcome(label, step(committed, Ok(()))),
+                    Ok(WindowCloseOutcome::Committed),
+                    "{label}, committed: {committed}"
+                );
+            }
+        }
+        // A buried record or a queued delete stands whatever its surface did.
+        assert_eq!(
+            window_close_outcome("lib-r::w-1", step(true, Err("destroy failed"))),
+            Ok(WindowCloseOutcome::Committed)
+        );
+        // A devserver window its feed no longer lists recorded nothing: with
+        // its surface still up the close did not happen.
+        assert_eq!(
+            window_close_outcome("lib-r::w-1", step(false, Err("destroy failed"))),
+            Ok(WindowCloseOutcome::NotCommitted)
+        );
+        assert_eq!(
+            window_close_outcome("local::w-1", step(false, Err("destroy failed"))),
+            Err("destroy failed".to_string())
+        );
+    }
+
+    #[test]
     fn native_close_questions_include_zero_and_only_count_other_process_owned_sessions() {
         let closes = NativeCloses::default();
         let zero = closes.prepare(
@@ -1944,7 +2165,7 @@ mod tests {
         ));
         assert!(source.contains("request_without_page_preserving(app, label, page, page);"));
         assert!(source
-            .contains("crate::close_window_with_page_now(self.app().clone(), window, Some(page))"));
+            .contains("crate::commit_window_close_now(self.app(), &window, Some(page), surface)"));
         assert!(
             source.contains("&& page == crate::serve::PageReading::Other"),
             "only a live page may discard its remote row before quitting"

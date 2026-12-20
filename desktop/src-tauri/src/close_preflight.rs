@@ -3087,6 +3087,15 @@ impl ConnectionAdmission {
         f()
     }
 
+    /// Whether the admission lock is held right now, by any thread.
+    #[cfg(test)]
+    pub(crate) fn is_admission_locked(&self) -> bool {
+        matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// Invalidate `gateway_id` and every synthesized devserver row belonging
     /// to it.
     #[cfg(test)]

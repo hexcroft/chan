@@ -999,6 +999,15 @@ pub(crate) mod test_driver {
     /// A native close's owning remote close: devserver, window id and whether
     /// it answered a terminal exit.
     pub(crate) type RecordedRemoteClose = (String, String, bool);
+    /// What a scripted window's own close answers in place of closing.
+    type WindowCloseRefusal = Result<crate::native_close::WindowCloseOutcome, String>;
+
+    /// One event the driver dispatched to a page.
+    #[derive(Debug, Clone)]
+    pub(crate) enum DispatchedEvent {
+        Preflight(ClosePreflightEventDetail),
+        Finalize(ClosePreflightFinalizeDetail),
+    }
 
     struct ScriptedDriverInner {
         state: Arc<AppState>,
@@ -1021,6 +1030,7 @@ pub(crate) mod test_driver {
         remote_close_hook: Mutex<Option<RemoteCloseHook>>,
         remote_closes: Mutex<Vec<RecordedRemoteClose>>,
         committed_window_closes: Mutex<Vec<(String, serve::PageReading)>>,
+        window_close_refusals: Mutex<HashMap<String, WindowCloseRefusal>>,
         destroy_errors: Mutex<HashMap<String, String>>,
         quits_after_close: AtomicUsize,
         on_main_calls: AtomicUsize,
@@ -1031,6 +1041,7 @@ pub(crate) mod test_driver {
         panic_on_off_main_probe: AtomicBool,
         dispatched_preflight: Mutex<Vec<(String, ClosePreflightEventDetail)>>,
         dispatched_finalize: Mutex<Vec<(String, ClosePreflightFinalizeDetail)>>,
+        dispatched_events: Mutex<Vec<(String, DispatchedEvent)>>,
         graceful_closes: Mutex<Vec<String>>,
         destroyed_windows: Mutex<Vec<String>>,
         reloaded_in_page: Mutex<Vec<String>>,
@@ -1102,6 +1113,7 @@ pub(crate) mod test_driver {
                     remote_close_hook: Mutex::new(None),
                     remote_closes: Mutex::new(Vec::new()),
                     committed_window_closes: Mutex::new(Vec::new()),
+                    window_close_refusals: Mutex::new(HashMap::new()),
                     destroy_errors: Mutex::new(HashMap::new()),
                     quits_after_close: AtomicUsize::new(0),
                     on_main_calls: AtomicUsize::new(0),
@@ -1112,6 +1124,7 @@ pub(crate) mod test_driver {
                     panic_on_off_main_probe: AtomicBool::new(true),
                     dispatched_preflight: Mutex::new(Vec::new()),
                     dispatched_finalize: Mutex::new(Vec::new()),
+                    dispatched_events: Mutex::new(Vec::new()),
                     graceful_closes: Mutex::new(Vec::new()),
                     destroyed_windows: Mutex::new(Vec::new()),
                     reloaded_in_page: Mutex::new(Vec::new()),
@@ -1507,6 +1520,20 @@ pub(crate) mod test_driver {
             };
         }
 
+        /// Make `label`'s own close record nothing, leave the window open
+        /// and answer `refusal`.
+        pub(crate) fn refuse_window_close(
+            &self,
+            label: &str,
+            refusal: Result<crate::native_close::WindowCloseOutcome, String>,
+        ) {
+            self.inner
+                .window_close_refusals
+                .lock()
+                .unwrap()
+                .insert(label.to_string(), refusal);
+        }
+
         pub(crate) fn remote_closes(&self) -> Vec<RecordedRemoteClose> {
             self.inner.remote_closes.lock().unwrap().clone()
         }
@@ -1597,6 +1624,19 @@ pub(crate) mod test_driver {
 
         pub(crate) fn dispatched_finalize(&self) -> Vec<(String, ClosePreflightFinalizeDetail)> {
             self.inner.dispatched_finalize.lock().unwrap().clone()
+        }
+
+        /// Every preflight and finalize event sent to a page, in the order
+        /// they were sent.
+        pub(crate) fn dispatched_events(&self) -> Vec<(String, DispatchedEvent)> {
+            self.inner.dispatched_events.lock().unwrap().clone()
+        }
+
+        /// Make `label` stay open when it is asked to close.
+        pub(crate) fn ignore_close_requests(&self, label: &str) {
+            if let Some(window) = self.inner.windows.lock().unwrap().get_mut(label) {
+                window.auto_destroy_on_close = false;
+            }
         }
 
         pub(crate) fn restored_labels(&self) -> Vec<String> {
@@ -1811,6 +1851,10 @@ pub(crate) mod test_driver {
                 .lock()
                 .unwrap()
                 .push((label.to_string(), parsed.clone()));
+            self.inner.dispatched_events.lock().unwrap().push((
+                label.to_string(),
+                DispatchedEvent::Preflight(parsed.clone()),
+            ));
             let handler = self.inner.on_preflight.lock().unwrap().clone();
             if let Some(handler) = handler {
                 handler(self, label, &parsed)
@@ -1834,6 +1878,11 @@ pub(crate) mod test_driver {
                 .lock()
                 .unwrap()
                 .push((label.to_string(), parsed.clone()));
+            self.inner
+                .dispatched_events
+                .lock()
+                .unwrap()
+                .push((label.to_string(), DispatchedEvent::Finalize(parsed.clone())));
             let handler = self.inner.on_finalize.lock().unwrap().clone();
             if let Some(handler) = handler {
                 handler(self, label, &parsed)
@@ -1985,17 +2034,24 @@ pub(crate) mod test_driver {
             _state: &Arc<AppState>,
             label: &str,
             page: serve::PageReading,
-        ) -> Result<(), String> {
+            surface: crate::native_close::SurfaceClose,
+        ) -> Result<crate::native_close::WindowCloseOutcome, String> {
             self.assert_on_main("NativeCloseHost::commit_window_close");
+            if let Some(refusal) = self.inner.window_close_refusals.lock().unwrap().get(label) {
+                return refusal.clone();
+            }
             self.inner
                 .committed_window_closes
                 .lock()
                 .unwrap()
                 .push((label.to_string(), page));
-            // The close committed with the record step; a failed destroy of
-            // its surface is the host's to log.
-            let _ = self.destroy_window(label);
-            Ok(())
+            // The close committed with the record step; a surface that then
+            // stayed up is the host's to log.
+            let _ = match surface {
+                crate::native_close::SurfaceClose::Graceful => self.close_window_graceful(label),
+                crate::native_close::SurfaceClose::Destroy => self.destroy_window(label),
+            };
+            Ok(crate::native_close::WindowCloseOutcome::Committed)
         }
 
         fn remote_close(

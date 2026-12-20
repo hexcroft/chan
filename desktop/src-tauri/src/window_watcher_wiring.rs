@@ -2985,19 +2985,31 @@ fn pending_delete_attempts_for_feed_snapshot(
     }
 }
 
-/// Settle hides, then retry each unanswered hide on a round's first frame.
+/// What a feed frame made of a devserver's pending hides.
+struct FeedHides {
+    /// The unanswered hides to post again.
+    posts: Vec<PendingHide>,
+    /// Whether the settle dropped an unanswered hide, whose write to disk
+    /// the caller owes once the admission lock is free.
+    unpersisted: bool,
+}
+
+/// Settle hides in memory, then retry each unanswered hide on a round's
+/// first frame. The frame runs under the admission lock, so the settle
+/// leaves its write to disk to the caller.
 fn pending_hide_posts_for_feed_snapshot(
     pending: &PendingHideState,
     devserver_id: &str,
     windows: &[WindowRecord],
     first_snapshot: bool,
-) -> Vec<PendingHide> {
-    pending.settle_snapshot(devserver_id, windows);
-    if first_snapshot {
+) -> FeedHides {
+    let unpersisted = pending.settle_snapshot_in_memory(devserver_id, windows);
+    let posts = if first_snapshot {
         pending.retry_for_devserver(devserver_id)
     } else {
         Vec::new()
-    }
+    };
+    FeedHides { posts, unpersisted }
 }
 
 /// One connection's lifetime: open the `/watch` WS, then push the rows this
@@ -3104,7 +3116,7 @@ async fn stream_window_feed<R: tauri::Runtime>(
                         &windows,
                         first_snapshot,
                     );
-                    for hide in pending_hides {
+                    for hide in pending_hides.posts {
                         crate::spawn_pending_window_hide_post(
                             Arc::clone(state),
                             conn.clone(),
@@ -3124,9 +3136,15 @@ async fn stream_window_feed<R: tauri::Runtime>(
                             .collect();
                         state.refresh_devserver_active_transfers(&library_id, &active);
                     }
+                    pending_hides.unpersisted
                 });
-                if current.is_none() {
+                let Some(hides_unpersisted) = current else {
                     return;
+                };
+                // The write syncs a file: every connect, retirement and seal
+                // check would wait for the disk if it ran under their lock.
+                if hides_unpersisted {
+                    state.pending_window_hides.persist_unanswered();
                 }
                 feed.write_frame(windows, set.tmux_connections);
                 // Re-push the launcher feed: a devserver window change
@@ -6926,25 +6944,46 @@ mod tests {
         devserver.abort();
     }
 
-    /// A first window frame that arrives on a connection after it was retired
-    /// and a reconnect published a replacement clears none of the
-    /// replacement's unreachable mark and refreshes none of its transfer
-    /// cache, though the retired feed has not yet seen its stop; the same
-    /// frame on the live connection does both.
-    #[tokio::test]
-    async fn a_window_frame_that_outlives_its_connection_leaves_the_replacements_state() {
-        use futures::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
+    /// Connection A's window feed of a devserver, streaming from a mock
+    /// devserver that sends the frames a test hands it.
+    struct StreamedFeed {
+        state: Arc<AppState>,
+        port: u16,
+        gen_a: u64,
+        stop_a: watch::Sender<DevserverWatcherStop>,
+        frame_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        read_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        stream: tokio::task::JoinHandle<Result<(), FeedError>>,
+        devserver: tokio::task::JoinHandle<()>,
+        dir: tempfile::TempDir,
+        _app: tauri::App<tauri::test::MockRuntime>,
+    }
 
-        let mut record = rec();
-        record.active_transfer = true;
-        let label = native_label(&record);
-        for replaced in [false, true] {
+    impl StreamedFeed {
+        const ID: &'static str = "dev-frame";
+
+        fn conn(port: u16, name: &str) -> DevserverConn {
+            DevserverConn {
+                host: "127.0.0.1".into(),
+                port,
+                token: "tok".into(),
+                name: name.into(),
+                gateway: None,
+                devserver_version: None,
+            }
+        }
+
+        /// Connect A's feed, with the devserver reading down as dead rounds
+        /// left it.
+        async fn start() -> Self {
+            use futures::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
             let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-            let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (read_tx, read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
             let devserver = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -6970,26 +7009,16 @@ mod tests {
                 dir.path().join("config.json"),
             )));
             let state = Arc::new(AppState::with_store(store));
-            let id = "dev-frame";
-            let conn = |name: &str| DevserverConn {
-                host: "127.0.0.1".into(),
-                port,
-                token: "tok".into(),
-                name: name.into(),
-                gateway: None,
-                devserver_version: None,
-            };
             let gen_a = state
                 .devservers
-                .set_returning_gen(id.to_string(), conn("box-a"));
+                .set_returning_gen(Self::ID.to_string(), Self::conn(port, "box-a"));
             let (stop_a, watch_a) = watch::channel(DevserverWatcherStop::Running);
-            // The devserver reads down, as dead rounds left it.
-            state.devserver_feed.set_unreachable(id, true);
+            state.devserver_feed.set_unreachable(Self::ID, true);
             let app = tauri::test::mock_app();
             let stream = tokio::spawn({
                 let state = Arc::clone(&state);
                 let app = app.handle().clone();
-                let conn_a = conn("box-a");
+                let conn_a = Self::conn(port, "box-a");
                 async move {
                     let feed = DevserverWindowFeed {
                         snapshot: Arc::default(),
@@ -6998,54 +7027,165 @@ mod tests {
                     };
                     let saw_frame = std::sync::atomic::AtomicBool::new(false);
                     stream_window_feed(
-                        id, &app, &conn_a, gen_a, &watch_a, &feed, &state, &saw_frame,
+                        Self::ID,
+                        &app,
+                        &conn_a,
+                        gen_a,
+                        &watch_a,
+                        &feed,
+                        &state,
+                        &saw_frame,
                     )
                     .await
                 }
             });
             accepted_rx.await.expect("A's feed connected");
-
-            if replaced {
-                // A retires and a reconnect publishes B, still reading down;
-                // A's stop has not reached its feed.
-                let gen_b = state
-                    .close_preflight
-                    .connection_admission
-                    .with_admission_locked(|| {
-                        state.devservers.remove(id);
-                        state
-                            .devservers
-                            .set_returning_gen(id.to_string(), conn("box-b"))
-                    });
-                assert_ne!(gen_a, gen_b);
+            Self {
+                state,
+                port,
+                gen_a,
+                stop_a,
+                frame_tx,
+                read_rx,
+                stream,
+                devserver,
+                dir,
+                _app: app,
             }
-            frame_tx
-                .send(serde_json::json!({ "windows": [record] }).to_string())
-                .unwrap();
-            read_rx.recv().await.expect("A's feed read its first frame");
+        }
 
-            let cleared = !state.devserver_feed.is_unreachable(id);
-            let refreshed = state.devserver_window_has_active_transfer(&label);
-            if replaced {
-                assert!(
-                    !cleared,
-                    "a first frame from the retired connection cleared the replacement's unreachable mark"
-                );
-                assert!(
-                    !refreshed,
-                    "a frame from the retired connection refreshed the replacement's transfer cache"
-                );
-            } else {
+        /// Retire A and have a reconnect publish B, still reading down; A's
+        /// stop has not reached its feed.
+        fn replace(&self) {
+            let gen_b = self
+                .state
+                .close_preflight
+                .connection_admission
+                .with_admission_locked(|| {
+                    self.state.devservers.remove(Self::ID);
+                    self.state
+                        .devservers
+                        .set_returning_gen(Self::ID.to_string(), Self::conn(self.port, "box-b"))
+                });
+            assert_ne!(self.gen_a, gen_b);
+        }
+
+        /// Send a frame listing `windows` on A's feed and wait until the feed
+        /// has handled it.
+        async fn frame(&mut self, windows: &[WindowRecord]) {
+            self.frame_tx
+                .send(serde_json::json!({ "windows": windows }).to_string())
+                .unwrap();
+            self.read_rx.recv().await.expect("A's feed read the frame");
+        }
+    }
+
+    impl Drop for StreamedFeed {
+        fn drop(&mut self) {
+            self.stream.abort();
+            self.devserver.abort();
+        }
+    }
+
+    /// A first window frame that arrives on a connection after it was retired
+    /// and a reconnect published a replacement, or after its watcher was told
+    /// to stop, clears no unreachable mark and refreshes no transfer cache,
+    /// though the feed has not yet seen its stop; the same frame on the live
+    /// connection does both.
+    #[tokio::test]
+    async fn a_window_frame_that_outlives_its_connection_leaves_the_replacements_state() {
+        let mut record = rec();
+        record.active_transfer = true;
+        let label = native_label(&record);
+        for case in ["live", "replaced", "stopped"] {
+            let mut feed = StreamedFeed::start().await;
+            match case {
+                "replaced" => feed.replace(),
+                "stopped" => feed
+                    .stop_a
+                    .send(DevserverWatcherStop::StopOnly)
+                    .expect("A's feed holds its stop"),
+                _ => {}
+            }
+
+            feed.frame(std::slice::from_ref(&record)).await;
+
+            let cleared = !feed.state.devserver_feed.is_unreachable(StreamedFeed::ID);
+            let refreshed = feed.state.devserver_window_has_active_transfer(&label);
+            if case == "live" {
                 assert!(
                     cleared && refreshed,
                     "fixture: a first frame on the live connection wrote nothing \
                      (cleared={cleared}, refreshed={refreshed})"
                 );
+            } else {
+                assert!(
+                    !cleared,
+                    "{case}: a first frame from the ended connection cleared the unreachable mark"
+                );
+                assert!(
+                    !refreshed,
+                    "{case}: a frame from the ended connection refreshed the transfer cache"
+                );
             }
-            drop(stop_a);
-            stream.abort();
-            devserver.abort();
         }
+    }
+
+    /// A frame that settles an unanswered hide takes it out of the file a
+    /// restart reads, and writes that file only once the admission lock is
+    /// free again: no connect, retirement or seal check waits for the disk.
+    #[tokio::test]
+    async fn a_frame_that_settles_a_hide_writes_it_to_disk_with_the_admission_lock_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut feed = StreamedFeed::start().await;
+        let record = rec();
+        let label = native_label(&record);
+        // The user hid the window and the devserver has not answered yet, so
+        // a restart would send the hide again.
+        feed.state
+            .pending_window_hides
+            .queue(StreamedFeed::ID, &label, &record.window_id);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_under_lock = Arc::new(AtomicUsize::new(0));
+        feed.state.pending_window_hides.set_persist_hook({
+            let admission = Arc::clone(&feed.state.close_preflight.connection_admission);
+            let writes = Arc::clone(&writes);
+            let writes_under_lock = Arc::clone(&writes_under_lock);
+            move || {
+                writes.fetch_add(1, Ordering::SeqCst);
+                if admission.is_admission_locked() {
+                    writes_under_lock.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        // The devserver lists the window hidden: the hide landed.
+        let mut hidden = record.clone();
+        hidden.hidden = true;
+        feed.frame(&[hidden]).await;
+
+        assert!(
+            !feed.state.pending_window_hides.contains(&label),
+            "fixture: the frame did not settle the hide"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "the settled hide was not written to disk"
+        );
+        assert_eq!(
+            writes_under_lock.load(Ordering::SeqCst),
+            0,
+            "the hide file was written under the admission lock"
+        );
+        let restarted = AppState::with_store(Arc::new(Mutex::new(
+            crate::config::ConfigStore::at_path(feed.dir.path().join("config.json")),
+        )));
+        assert!(
+            !restarted.pending_window_hides.contains(&label),
+            "a restart would send the settled hide again"
+        );
     }
 
     /// A mock feed endpoint that takes `answers.len()` connections in turn:
@@ -7488,7 +7628,8 @@ mod tests {
             "devserver-1",
             std::slice::from_ref(&record),
             true,
-        );
+        )
+        .posts;
         assert_eq!(
             first,
             vec![PendingHide {
@@ -7504,6 +7645,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 false,
             )
+            .posts
             .is_empty(),
             "a later frame retried the hide"
         );
@@ -7515,6 +7657,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "a hidden frame retried the hide"
         );
@@ -7531,6 +7674,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "another devserver retried the hide"
         );
@@ -7554,6 +7698,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "an answered hide was posted again after another client showed it"
         );
@@ -7571,6 +7716,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .len(),
             1,
             "an unanswered hide did not retry"

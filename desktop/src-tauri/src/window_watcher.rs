@@ -236,6 +236,9 @@ pub(crate) struct PendingHideState {
     inner: Mutex<PendingHideInner>,
     persist_path: Option<PathBuf>,
     persist_lock: Mutex<()>,
+    /// Runs as each write of the unanswered hides to disk starts.
+    #[cfg(test)]
+    persist_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl PendingHideState {
@@ -281,7 +284,15 @@ impl PendingHideState {
             }),
             persist_path: Some(path),
             persist_lock: Mutex::new(()),
+            #[cfg(test)]
+            persist_hook: Mutex::new(None),
         }
+    }
+
+    /// Run `hook` as each write of the unanswered hides to disk starts.
+    #[cfg(test)]
+    pub(crate) fn set_persist_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.persist_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn queue(&self, devserver_id: &str, label: &str, window_id: &str) {
@@ -400,27 +411,43 @@ impl PendingHideState {
         self.inner.lock().unwrap().entries.contains_key(label)
     }
 
+    /// Settle and write to disk in one step, as a caller that holds no lock
+    /// may.
+    #[cfg(test)]
     pub fn settle_snapshot(&self, devserver_id: &str, records: &[WindowRecord]) {
+        if self.settle_snapshot_in_memory(devserver_id, records) {
+            self.persist_unanswered();
+        }
+    }
+
+    /// Drop each hide of `devserver_id` that its snapshot `records` no longer
+    /// shows, without the write to disk: the feed settles under a lock no
+    /// disk write may run under. Answers whether an unanswered hide went: the
+    /// caller then owes [`Self::persist_unanswered`] once it has let that
+    /// lock go. The write reads the hides as they are when it runs, so
+    /// settles that cross each other still leave on disk what the last of
+    /// them left in memory.
+    #[must_use = "a settle that dropped an unanswered hide owes its write to disk"]
+    pub(crate) fn settle_snapshot_in_memory(
+        &self,
+        devserver_id: &str,
+        records: &[WindowRecord],
+    ) -> bool {
         let visible: HashSet<_> = records
             .iter()
             .filter(|record| !record.hidden)
             .map(native_label)
             .collect();
-        let removed_unanswered = {
-            let mut inner = self.inner.lock().unwrap();
-            let mut dropped = false;
-            inner.entries.retain(|_, entry| {
-                let keep = entry.devserver_id != devserver_id || visible.contains(&entry.label);
-                if !keep && !entry.answered {
-                    dropped = true;
-                }
-                keep
-            });
-            dropped
-        };
-        if removed_unanswered {
-            self.persist_unanswered();
-        }
+        let mut inner = self.inner.lock().unwrap();
+        let mut dropped = false;
+        inner.entries.retain(|_, entry| {
+            let keep = entry.devserver_id != devserver_id || visible.contains(&entry.label);
+            if !keep && !entry.answered {
+                dropped = true;
+            }
+            keep
+        });
+        dropped
     }
 
     /// Claim the active retry slot for an unanswered pending hide, returning
@@ -481,10 +508,16 @@ impl PendingHideState {
             .collect()
     }
 
-    fn persist_unanswered(&self) {
+    /// Write the unanswered hides, as they are now, to the file a restart
+    /// reads. It syncs the file, so no caller holds a contended lock over it.
+    pub(crate) fn persist_unanswered(&self) {
         let Some(path) = &self.persist_path else {
             return;
         };
+        #[cfg(test)]
+        if let Some(hook) = self.persist_hook.lock().unwrap().as_ref() {
+            hook();
+        }
         // Lock order is strictly persist_lock -> inner so concurrent updates
         // cannot overwrite a newer state with an older snapshot.
         let _guard = self.persist_lock.lock().unwrap();
@@ -1753,6 +1786,89 @@ mod tests {
         );
         assert_eq!(*still_open.closed.borrow(), vec![label]);
         assert!(pending.begin_for_devserver(devserver_id).is_empty());
+    }
+
+    /// An owning close with no way to reach its devserver never left, so
+    /// nothing is unknown about it; one the devserver answered with a failure
+    /// did leave.
+    #[tokio::test]
+    async fn a_remote_close_that_never_left_is_unsent_and_a_failed_answer_is_unknown() {
+        use crate::native_close::{close_remote_window_outcome, RemoteClose};
+
+        let record = rec("lib-remote", "w-closed", WindowKind::Workspace);
+        let label = native_label(&record);
+        let claim = chan_server::NativeTerminalClaim {
+            native_window: "native-surface".into(),
+            active: None,
+            pending: Some(chan_server::NativeTerminalExit {
+                session: "exited-shell".into(),
+                generation: 7,
+            }),
+            kept: false,
+        };
+        for case in ["no connection", "refused connection", "failed answer"] {
+            for terminal_exit in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = crate::AppState::with_store(Arc::new(Mutex::new(
+                    crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+                )));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = if case == "failed answer" {
+                    let router = axum::Router::new().fallback(axum::routing::any(|| async {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }));
+                    Some(tokio::spawn(async move {
+                        axum::serve(listener, router).await.unwrap()
+                    }))
+                } else {
+                    // Nothing listens on the port any more.
+                    drop(listener);
+                    None
+                };
+                if case != "no connection" {
+                    state.devservers.set(
+                        "devserver-1".into(),
+                        crate::devserver::DevserverConn {
+                            host: "127.0.0.1".into(),
+                            port,
+                            token: "test-token".into(),
+                            name: "test".into(),
+                            gateway: None,
+                            devserver_version: None,
+                        },
+                    );
+                }
+
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    close_remote_window_outcome(
+                        &state,
+                        "devserver-1",
+                        &record,
+                        terminal_exit.then_some(&claim),
+                    ),
+                )
+                .await
+                .expect("the remote close answers");
+                if let Some(server) = server {
+                    server.abort();
+                }
+
+                let left = case == "failed answer";
+                assert_eq!(
+                    matches!(outcome, RemoteClose::Ambiguous(_)),
+                    left,
+                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                );
+                assert_eq!(
+                    matches!(outcome, RemoteClose::Unsent(_)),
+                    !left,
+                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                );
+                assert!(!state.pending_window_deletes.contains(&label), "{case}");
+            }
+        }
     }
 
     #[tokio::test]

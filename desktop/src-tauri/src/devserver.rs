@@ -1732,6 +1732,40 @@ fn gateway_request_builder<T: Serialize + ?Sized>(
     Ok(apply_gateway_session(builder, method, session))
 }
 
+/// Why a devserver request brought back no usable answer, split by whether
+/// the devserver can have received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    /// Nothing reached the devserver: no HTTP client, no gateway session, or
+    /// a connection that was never made.
+    Unsent(String),
+    /// The request left, so the devserver may have acted on it whatever came
+    /// back.
+    Sent(String),
+}
+
+impl RequestError {
+    /// A `send` that failed. Building the request and connecting both end
+    /// before any byte of it is written; every later failure can follow a
+    /// request the devserver already read.
+    fn from_send(context: impl std::fmt::Display, error: reqwest::Error) -> Self {
+        let message = format!("{context}: {error}");
+        if error.is_builder() || error.is_connect() {
+            Self::Unsent(message)
+        } else {
+            Self::Sent(message)
+        }
+    }
+}
+
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Unsent(message) | RequestError::Sent(message) => message,
+        }
+    }
+}
+
 async fn gateway_request<T: Serialize + ?Sized>(
     gw: &GatewayConn,
     method: reqwest::Method,
@@ -1739,20 +1773,41 @@ async fn gateway_request<T: Serialize + ?Sized>(
     body: Option<&T>,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
+    gateway_request_tracked(gw, method, path, body, timeout)
+        .await
+        .map_err(String::from)
+}
+
+/// [`gateway_request`], telling a request that never left from one that did.
+async fn gateway_request_tracked<T: Serialize + ?Sized>(
+    gw: &GatewayConn,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&T>,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, RequestError> {
     let timeout = timeout.unwrap_or(Duration::from_secs(HTTP_TIMEOUT_SECS));
-    let session = gateway_session(gw).await?;
-    let resp = gateway_request_builder(gw, &method, path, body, timeout, &session)?
+    let session = gateway_session(gw).await.map_err(RequestError::Unsent)?;
+    let resp = gateway_request_builder(gw, &method, path, body, timeout, &session)
+        .map_err(RequestError::Unsent)?
         .send()
         .await
-        .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))?;
+        .map_err(|e| {
+            RequestError::from_send(format_args!("gateway {} {path}", method.as_str()), e)
+        })?;
     if !gateway_auth_shaped(resp.status()) {
         return Ok(resp);
     }
-    let session = refresh_gateway_session_after(gw, &session.cookie_header).await?;
-    gateway_request_builder(gw, &method, path, body, timeout, &session)?
+    // The first attempt was answered, so the request has left whatever the
+    // retry under a fresh session comes to.
+    let session = refresh_gateway_session_after(gw, &session.cookie_header)
+        .await
+        .map_err(RequestError::Sent)?;
+    gateway_request_builder(gw, &method, path, body, timeout, &session)
+        .map_err(RequestError::Sent)?
         .send()
         .await
-        .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))
+        .map_err(|e| RequestError::Sent(format!("gateway {} {path}: {e}", method.as_str())))
 }
 
 async fn raw_devserver_request<T: Serialize + ?Sized>(
@@ -1763,7 +1818,25 @@ async fn raw_devserver_request<T: Serialize + ?Sized>(
     timeout: Option<Duration>,
     transport_label: &str,
 ) -> Result<reqwest::Response, String> {
-    let builder = http_client()?.request(method, url).bearer_auth(&conn.token);
+    raw_devserver_request_tracked(conn, method, url, body, timeout, transport_label)
+        .await
+        .map_err(String::from)
+}
+
+/// [`raw_devserver_request`], telling a request that never left from one
+/// that did.
+async fn raw_devserver_request_tracked<T: Serialize + ?Sized>(
+    conn: &DevserverConn,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&T>,
+    timeout: Option<Duration>,
+    transport_label: &str,
+) -> Result<reqwest::Response, RequestError> {
+    let builder = http_client()
+        .map_err(RequestError::Unsent)?
+        .request(method, url)
+        .bearer_auth(&conn.token);
     let builder = match body {
         Some(body) => builder.json(body),
         None => builder,
@@ -1775,7 +1848,7 @@ async fn raw_devserver_request<T: Serialize + ?Sized>(
     builder
         .send()
         .await
-        .map_err(|e| format!("{transport_label}: {e}"))
+        .map_err(|e| RequestError::from_send(transport_label, e))
 }
 
 async fn devserver_request<T: Serialize + ?Sized>(
@@ -1785,11 +1858,25 @@ async fn devserver_request<T: Serialize + ?Sized>(
     body: Option<&T>,
     raw_transport_label: &str,
 ) -> Result<reqwest::Response, String> {
+    devserver_request_tracked(conn, method, path, body, raw_transport_label)
+        .await
+        .map_err(String::from)
+}
+
+/// [`devserver_request`], telling a request that never left from one that
+/// did.
+async fn devserver_request_tracked<T: Serialize + ?Sized>(
+    conn: &DevserverConn,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&T>,
+    raw_transport_label: &str,
+) -> Result<reqwest::Response, RequestError> {
     if let Some(gw) = &conn.gateway {
-        gateway_request(gw, method, path, body, None).await
+        gateway_request_tracked(gw, method, path, body, None).await
     } else {
         let url = format!("{}{}", base_origin(&conn.host, conn.port), path);
-        raw_devserver_request(conn, method, &url, body, None, raw_transport_label).await
+        raw_devserver_request_tracked(conn, method, &url, body, None, raw_transport_label).await
     }
 }
 
@@ -2487,6 +2574,19 @@ pub(crate) async fn discard_library_window_with_policy(
     window_id: &str,
     policy: chan_server::CloseOpPolicy,
 ) -> Result<chan_server::CloseOutcome, String> {
+    discard_library_window_tracked(conn, window_id, policy)
+        .await
+        .map_err(String::from)
+}
+
+/// [`discard_library_window_with_policy`], telling a discard whose `DELETE`
+/// never left from one the devserver may have applied. Every refusal ahead of
+/// the `DELETE`, the live-terminal preflight included, is unsent.
+async fn discard_library_window_tracked(
+    conn: &DevserverConn,
+    window_id: &str,
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, RequestError> {
     let discard_label = PerArmLabel {
         gateway: "gateway library window discard",
         raw: "library window discard",
@@ -2505,30 +2605,35 @@ pub(crate) async fn discard_library_window_with_policy(
                 None::<&()>,
                 "checking library window live terminals",
             )
-            .await?;
+            .await
+            .map_err(RequestError::Unsent)?;
             if live_resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(chan_server::CloseOutcome::NotFound);
             }
             if !live_resp.status().is_success() {
-                return Err(devserver_status_error(conn, live_resp, live_label).await);
+                return Err(RequestError::Unsent(
+                    devserver_status_error(conn, live_resp, live_label).await,
+                ));
             }
             let live = live_resp
                 .json::<LibraryWindowLiveTerminals>()
                 .await
-                .map_err(|e| format!("decoding {}: {e}", live_label.for_conn(conn)))?;
+                .map_err(|e| {
+                    RequestError::Unsent(format!("decoding {}: {e}", live_label.for_conn(conn)))
+                })?;
             match live.count {
                 Some(0) => format!("/api/library/windows/{window_id}?if_no_live_terminals=true"),
                 Some(active) => {
-                    return Err(format!(
+                    return Err(RequestError::Unsent(format!(
                         "window {window_id} has {active} live terminal session(s); \
                          re-run with --force to remove them"
-                    ));
+                    )));
                 }
                 None => {
-                    return Err(format!(
+                    return Err(RequestError::Unsent(format!(
                         "cannot verify live terminal sessions for window {window_id}; \
                          re-run with --force to remove it"
-                    ));
+                    )));
                 }
             }
         }
@@ -2538,7 +2643,7 @@ pub(crate) async fn discard_library_window_with_policy(
         }
     };
 
-    let resp = devserver_request(
+    let resp = devserver_request_tracked(
         conn,
         reqwest::Method::DELETE,
         &path,
@@ -2550,10 +2655,14 @@ pub(crate) async fn discard_library_window_with_policy(
         return Ok(chan_server::CloseOutcome::NotFound);
     }
     if resp.status() == reqwest::StatusCode::CONFLICT {
-        return Err(discard_conflict_error(conn, window_id, resp, discard_label).await);
+        return Err(RequestError::Sent(
+            discard_conflict_error(conn, window_id, resp, discard_label).await,
+        ));
     }
     if !resp.status().is_success() {
-        return Err(devserver_status_error(conn, resp, discard_label).await);
+        return Err(RequestError::Sent(
+            devserver_status_error(conn, resp, discard_label).await,
+        ));
     }
     Ok(chan_server::CloseOutcome::Removed)
 }
@@ -2565,7 +2674,18 @@ pub(crate) async fn discard_library_window_with_policy(
 /// closed devserver window must DELETE its record, else it survives server-side
 /// and reopens (empty) on restart. A 404 (already gone) is success.
 pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
-    discard_library_window_with_policy(
+    discard_library_window_sent(conn, window_id)
+        .await
+        .map_err(String::from)
+}
+
+/// [`discard_library_window`], telling a `DELETE` that never left from one
+/// the devserver may have applied.
+pub(crate) async fn discard_library_window_sent(
+    conn: &DevserverConn,
+    window_id: &str,
+) -> Result<(), RequestError> {
+    discard_library_window_tracked(
         conn,
         window_id,
         chan_server::CloseOpPolicy::InteractiveAllowTerminals,
@@ -2717,9 +2837,22 @@ pub async fn answer_native_terminal_exit(
     claim: &chan_server::NativeTerminalClaim,
     keep: bool,
 ) -> Result<bool, String> {
+    answer_native_terminal_exit_sent(conn, record, claim, keep)
+        .await
+        .map_err(String::from)
+}
+
+/// [`answer_native_terminal_exit`], telling an answer that never left from
+/// one the devserver may have applied.
+pub(crate) async fn answer_native_terminal_exit_sent(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+    claim: &chan_server::NativeTerminalClaim,
+    keep: bool,
+) -> Result<bool, RequestError> {
     let path = format!("/api/library/windows/{}/terminal-exit", record.window_id);
     let body = serde_json::json!({ "library_id": record.library_id, "claim": claim, "keep": keep });
-    let response = devserver_request(
+    let response = devserver_request_tracked(
         conn,
         reqwest::Method::POST,
         &path,
@@ -2731,15 +2864,17 @@ pub async fn answer_native_terminal_exit(
         return Ok(false);
     }
     if !response.status().is_success() {
-        return Err(devserver_status_error(
-            conn,
-            response,
-            PerArmLabel {
-                gateway: "gateway native terminal exit",
-                raw: "native terminal exit",
-            },
-        )
-        .await);
+        return Err(RequestError::Sent(
+            devserver_status_error(
+                conn,
+                response,
+                PerArmLabel {
+                    gateway: "gateway native terminal exit",
+                    raw: "native terminal exit",
+                },
+            )
+            .await,
+        ));
     }
     Ok(true)
 }

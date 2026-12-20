@@ -5335,23 +5335,26 @@ fn spawn_launch_update_check(_app: tauri::AppHandle) {
     // No signed desktop updater feed for this platform; nothing to check.
 }
 
-/// Emit any latched update-abort replay into a launcher that has just become
-/// visible and answered on its host, consuming the latch atomically so it
-/// fires at most once.
-pub(crate) fn replay_pending_update_ui_on_launcher_shown<D: preflight_driver::DesktopActionHost>(
-    host: &D,
-    state: &Arc<AppState>,
+/// Hand any latched update-abort replay, through `emit`, to a launcher that
+/// shows settled on its host with its document loaded, consuming the latch
+/// atomically so it fires at most once. Answers whether one was latched.
+pub(crate) fn replay_pending_update_ui_on_launcher_shown(
+    state: &AppState,
+    emit: impl FnOnce(PendingUpdateUiReplay),
 ) -> bool {
     let Some(replay) = take_pending_update_ui_for(state, LauncherPresentation::Listening) else {
         return false;
     };
-    host.emit_update_ui_replay(state, replay);
+    emit(replay);
     true
 }
 
 /// Hand a latched update-abort notice to the launchers: the update-ready
 /// event, then the postponed warning.
-pub(crate) fn emit_update_ui_replay(app: &tauri::AppHandle, replay: PendingUpdateUiReplay) {
+pub(crate) fn emit_update_ui_replay<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    replay: PendingUpdateUiReplay,
+) {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let payload = DesktopUpdateReadyPayload {
@@ -7292,26 +7295,48 @@ async fn close_window_with_page<R: native_close::NativeCloseRuntime>(
         .await?;
         return Ok(());
     }
-    close_window_with_page_now(app, window, page)
+    commit_window_close_now(&app, &window, page, native_close::SurfaceClose::Destroy).surface
+}
+
+/// What [`commit_window_close_now`] did to a window.
+pub(crate) struct WindowCloseStep {
+    /// Whether the close recorded something it cannot take back: a discarded
+    /// or buried record, or a queued delete.
+    pub(crate) committed: bool,
+    /// How taking the surface down ended; `Ok` also for a surface left to its
+    /// watcher's reconcile.
+    pub(crate) surface: Result<(), String>,
 }
 
 /// The close of [`close_window_with_page`] for any window but a control
 /// terminal. It awaits nothing, so a commit turn on the main thread runs it.
-pub(crate) fn close_window_with_page_now<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    window: tauri::WebviewWindow<R>,
+pub(crate) fn commit_window_close_now<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
     page: Option<serve::PageReading>,
-) -> Result<(), String> {
+    surface: native_close::SurfaceClose,
+) -> WindowCloseStep {
     let closing = window.label();
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
     // A watcher-managed local window (`local::<window_id>`) emptied (last
     // pane/tab closed, ^W/^D/Cmd+W): DISCARD its registry record -- which reaps
     // its sessions and fires the feed -- so the watcher reconciles the native
     // window closed. The record is gone, so it can NEVER reopen (the boomerang
     // bug a bare destroy hit: the record stayed live and reconcile reopened it).
     if let Some(window_id) = closing.strip_prefix("local::") {
-        if let Some(embedded) = app.state::<Arc<AppState>>().embedded() {
+        if let Some(embedded) = state.embedded() {
             match embedded.discard_window(window_id) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // The reconcile destroys the surface. A close that kept
+                    // copies asks it to close first, ahead of that destroy.
+                    if surface == native_close::SurfaceClose::Graceful {
+                        let _ = close_surface_gracefully(&state, window);
+                    }
+                    return WindowCloseStep {
+                        committed: true,
+                        surface: Ok(()),
+                    };
+                }
                 Err(e) => {
                     tracing::warn!(window = %window_id, error = %e, "discarding an emptied window failed; destroying");
                 }
@@ -7319,14 +7344,17 @@ pub(crate) fn close_window_with_page_now<R: tauri::Runtime>(
         }
     }
     if closing.starts_with("lib-") {
-        return close_devserver_window(&app, &window, page);
+        return close_devserver_window(app, window, page, surface);
     }
     // `destroy()`, not `close()`: this is the SPA's DELIBERATE close-cascade
     // (last tab, then last pane, just closed -- the window is empty). `close()`
     // would fire `CloseRequested`, where the close-on-red-dot handler prompts
     // instead of closing SPA windows; an empty window is worthless buried.
     // Destroy skips the request phase and goes straight to `Destroyed` cleanup.
-    window.destroy().map_err(err)
+    WindowCloseStep {
+        committed: false,
+        surface: take_down_surface(&state, window, surface),
+    }
 }
 
 /// Close a watcher-managed DEVSERVER window (`lib-<library_id>::<window_id>`).
@@ -7338,14 +7366,18 @@ pub(crate) fn close_window_with_page_now<R: tauri::Runtime>(
 /// reach the server; reconnect retries the same intent without reopening it.
 /// `page` is the page that the close's route read from the window's webview
 /// before it spawned the close; with `None`, the close reads the page itself.
+/// The answer says whether the close recorded its hide or its delete: a
+/// window its devserver's feed no longer lists records neither.
 /// Generic over the Tauri runtime so a test can drive it with the mock app.
 fn close_devserver_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     page: Option<serve::PageReading>,
-) -> Result<(), String> {
+    surface: native_close::SurfaceClose,
+) -> WindowCloseStep {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
     let label = window.label().to_string();
+    let committed;
     match page.unwrap_or_else(|| serve::read_page(app, &label)) {
         // A window still on its connecting page is waiting for its devserver,
         // and its record there holds the window's terminal sessions. A close
@@ -7359,7 +7391,10 @@ fn close_devserver_window<R: tauri::Runtime>(
         // first feed frame.
         serve::PageReading::Connecting => {
             serve::bury_window_now(app, &state, &label);
-            return window.destroy().map_err(err);
+            return WindowCloseStep {
+                committed: true,
+                surface: take_down_surface(&state, window, surface),
+            };
         }
         // No page was read: the window is gone, as it is for a second close
         // that runs after the first one destroyed it, or its URL cannot be
@@ -7370,16 +7405,21 @@ fn close_devserver_window<R: tauri::Runtime>(
         // A window already gone changes no list: a bury would store the label
         // over the title that the first close kept.
         serve::PageReading::Unread => {
-            if app.get_webview_window(&label).is_some() {
+            let open = app.get_webview_window(&label).is_some();
+            if open {
                 serve::bury_window_now(app, &state, &label);
             }
             tracing::info!(window = %label, "closed devserver window shows no page; its record stays");
-            return window.destroy().map_err(err);
+            return WindowCloseStep {
+                committed: open,
+                surface: take_down_surface(&state, window, surface),
+            };
         }
         // Another page: the close discards the window's record.
         serve::PageReading::Other => {}
     }
     if let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(&label) {
+        committed = true;
         state.pending_window_deletes.queue(&devserver_id, &record);
         if let Some(view) = state
             .devserver_watcher_views
@@ -7399,9 +7439,40 @@ fn close_devserver_window<R: tauri::Runtime>(
             }
         }
     } else {
+        committed = false;
         tracing::warn!(window = %label, "closed devserver window is absent from the feed");
     }
+    WindowCloseStep {
+        committed,
+        surface: take_down_surface(&state, window, surface),
+    }
+}
+
+/// Take `window`'s surface down once its close recorded what it had to.
+fn take_down_surface<R: tauri::Runtime>(
+    state: &AppState,
+    window: &tauri::WebviewWindow<R>,
+    surface: native_close::SurfaceClose,
+) -> Result<(), String> {
+    if surface == native_close::SurfaceClose::Graceful
+        && close_surface_gracefully(state, window).is_ok()
+    {
+        return Ok(());
+    }
     window.destroy().map_err(err)
+}
+
+/// Ask `window` to close, so its webview flushes its storage on the way out.
+fn close_surface_gracefully<R: tauri::Runtime>(
+    state: &AppState,
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
+    // The close-requested handler lets a marked window go without asking.
+    state.close_preflight.mark_unprevented_close(window.label());
+    window.close().map_err(|error| {
+        state.close_preflight.take_unprevented_close(window.label());
+        err(error)
+    })
 }
 
 /// SPA callback for the close-confirm overlay's HIDE choice: bury THIS window
@@ -7469,7 +7540,7 @@ where
         },
     }
 
-    let admission_deadline = std::time::Instant::now() + native_close::host_commit_lease();
+    let admission_deadline = native_close::gate_now() + native_close::host_commit_lease();
     let HideRequest {
         decision,
         occupancy,
@@ -7544,16 +7615,51 @@ where
                 HideClassification::Departing => {
                     // A burial without the local gate still keeps its
                     // admission lease.
-                    if std::time::Instant::now() >= admission_deadline {
+                    if native_close::gate_now() >= admission_deadline {
                         return ConfirmHideStep::Done(Ok(HideConfirmOutcome::Stale));
                     }
-                    let mut reservation = match host_main.last_window_reserve(
-                        &state_main,
-                        &label_main,
-                        last_window::Gesture::Hide,
-                    ) {
-                        Ok((_, res)) => res,
-                        Err(err) => return ConfirmHideStep::Done(Err(err)),
+                    let stale = || ConfirmHideStep::Done(Ok(HideConfirmOutcome::Stale));
+                    // A burial its decision admits is checked as a Close
+                    // answer is: under the window's claim, against the
+                    // window as it is now. A bare call has neither to check.
+                    let admitted = match ticket.as_ref() {
+                        Some(ticket) => {
+                            let Some(occupancy) = occupancy.as_deref() else {
+                                return stale();
+                            };
+                            let Ok((claim, _)) = try_claim_single_window(
+                                &state_main,
+                                &label_main,
+                                close_preflight::ClaimKind::SingleHide,
+                            ) else {
+                                return stale();
+                            };
+                            native_close::admit_hide(
+                                &host_main,
+                                &state_main,
+                                &label_main,
+                                ticket,
+                                occupancy,
+                                document_edit_revision,
+                            )
+                            .map(|reservation| (reservation, Some(claim)))
+                        }
+                        None => host_main
+                            .last_window_reserve(
+                                &state_main,
+                                &label_main,
+                                last_window::Gesture::Hide,
+                            )
+                            .map(|(_, reservation)| (reservation, None))
+                            .map_err(native_close::HideRefusal::Refused),
+                    };
+                    // The claim covers the burial and ends with this turn.
+                    let (mut reservation, _claim) = match admitted {
+                        Ok(admitted) => admitted,
+                        Err(native_close::HideRefusal::Stale) => return stale(),
+                        Err(native_close::HideRefusal::Refused(err)) => {
+                            return ConfirmHideStep::Done(Err(err));
+                        }
                     };
                     host_main.bury_window_now(&state_main, &label_main);
                     reservation.commit_awaiting_destroy();
@@ -7643,7 +7749,7 @@ where
         let label_main = label.to_string();
         let finalize_main = finalize.clone();
         host.on_main(move || {
-            if std::time::Instant::now() >= admission_deadline {
+            if native_close::gate_now() >= admission_deadline {
                 return Err(native_close::HideRefusal::Stale);
             }
             let last_tmux = host_main.last_shown_tmux_connection(&state_main, &label_main);
@@ -7697,6 +7803,7 @@ where
         return Ok(HideConfirmOutcome::Stale);
     };
 
+    let keeps = native_close::keeps_copies(&finalize);
     let buried = {
         let check = frozen.commit_check();
         let host_main = host.clone();
@@ -7705,28 +7812,51 @@ where
         let mut reservation = reservation;
         host.on_main(move || {
             if !check.holds(&host_main, &state_main) {
-                return false;
+                return None;
             }
             let last_tmux = host_main.last_shown_tmux_connection(&state_main, &label_main);
             if hide_classification(&state_main, &label_main, last_tmux.is_some())
                 != HideClassification::Departing
             {
-                return false;
+                return None;
             }
             check.announce(&host_main);
+            // A burial that keeps edits on this device latches that promise
+            // before it buries, and asks the surface to close ahead of the
+            // watcher's destroy so its webview flushes the copies.
+            let kept = keeps.then(|| native_close::promise_kept_copies(&state_main, &label_main));
             host_main.bury_window_now(&state_main, &label_main);
+            if let Some(kept) = kept.as_ref() {
+                native_close::close_kept_surface(
+                    &host_main,
+                    &state_main,
+                    &label_main,
+                    kept.barrier(),
+                );
+            }
             reservation.commit_awaiting_destroy();
-            true
+            Some((reservation, kept))
         })
         .await
     };
     match buried {
-        Ok(true) => {
+        Ok(Some((reservation, kept))) => {
             frozen.committed();
+            if let Some(kept) = kept {
+                // The claim stays held until the surface is gone.
+                await_destroy_barrier_with_fallback(
+                    host,
+                    state,
+                    &kept,
+                    std::slice::from_ref(&label.to_string()),
+                )
+                .await;
+            }
+            drop(reservation);
             drop(claim);
             Ok(HideConfirmOutcome::Departing)
         }
-        Ok(false) => {
+        Ok(None) => {
             frozen.restore().await;
             Ok(HideConfirmOutcome::Stale)
         }
@@ -20095,7 +20225,14 @@ mod tests {
             "fixture: the window is not on the connecting page"
         );
 
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the close");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the close");
 
         assert!(
             !devserver
@@ -20129,7 +20266,14 @@ mod tests {
     async fn a_hide_the_devserver_refused_outlives_a_disconnect_and_a_connect() {
         let devserver = ClosingDevserver::refusing_visibility().await;
         let window = devserver.window_at(WebviewUrl::App("connecting.html".into()));
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the hide");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the hide");
         devserver
             .requests_through("POST /api/library/windows/w-1/visibility")
             .await;
@@ -20166,7 +20310,14 @@ mod tests {
         let devserver = ClosingDevserver::start().await;
         let window = devserver.window_at(WebviewUrl::External(LIVE_PAGE.parse().unwrap()));
 
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the close");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the close");
 
         devserver.assert_discarded().await;
     }
@@ -20175,7 +20326,14 @@ mod tests {
     async fn a_reopen_from_the_hidden_list_cancels_the_pending_hide() {
         let devserver = ClosingDevserver::refusing_visibility().await;
         let window = devserver.window_at(WebviewUrl::App("connecting.html".into()));
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the hide");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the hide");
         devserver
             .requests_through("POST /api/library/windows/w-1/visibility")
             .await;
@@ -20240,7 +20398,14 @@ mod tests {
             "fixture: the window does not show its live page"
         );
 
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the close");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the close");
 
         devserver.assert_discarded().await;
     }
@@ -20255,7 +20420,14 @@ mod tests {
             .unwrap()
             .remove("ds-close");
         let window = devserver.window_at(WebviewUrl::App("connecting.html".into()));
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the hide");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the hide");
         assert!(
             devserver.state.hidden_entry_outlives_destroy(CLOSED_LABEL),
             "a pending hide with no view was not kept"
@@ -20291,8 +20463,14 @@ mod tests {
             || Err("the webview did not take the script".to_string()),
             || serve::read_page(devserver.app.handle(), CLOSED_LABEL),
             |_, effective_page| {
-                close_devserver_window(devserver.app.handle(), &window, Some(effective_page))
-                    .expect("the close");
+                close_devserver_window(
+                    devserver.app.handle(),
+                    &window,
+                    Some(effective_page),
+                    native_close::SurfaceClose::Destroy,
+                )
+                .surface
+                .expect("the close");
             },
         );
 
@@ -20374,6 +20552,41 @@ mod tests {
         );
     }
 
+    /// A live page's close records the window's delete. A window its
+    /// devserver's feed no longer lists has no record to delete, so its close
+    /// says that it recorded nothing.
+    #[tokio::test]
+    async fn a_live_close_says_whether_it_recorded_the_windows_delete() {
+        for listed in [true, false] {
+            let devserver = ClosingDevserver::start().await;
+            let window = devserver.window_at(WebviewUrl::App("index.html".into()));
+            if !listed {
+                devserver.state.devserver_feed.register_windows(
+                    "ds-close".to_string(),
+                    Arc::new(Mutex::new(Vec::new().into())),
+                );
+            }
+
+            let step = close_devserver_window(
+                devserver.app.handle(),
+                &window,
+                Some(serve::PageReading::Other),
+                native_close::SurfaceClose::Destroy,
+            );
+
+            assert_eq!(step.committed, listed, "listed: {listed}");
+            assert_eq!(
+                devserver
+                    .state
+                    .pending_window_deletes
+                    .contains(CLOSED_LABEL),
+                listed,
+                "listed: {listed}"
+            );
+            step.surface.expect("the mock surface is destroyed");
+        }
+    }
+
     /// A close that reads no page of the window keeps its record. A second
     /// close sent while the first is in flight reads none once the first
     /// close's destroy is handled: the native window is gone from the
@@ -20384,7 +20597,14 @@ mod tests {
     async fn a_close_that_reads_no_page_keeps_the_record_and_the_hidden_windows() {
         let devserver = ClosingDevserver::start().await;
         let window = devserver.window_at(WebviewUrl::App("connecting.html".into()));
-        close_devserver_window(devserver.app.handle(), &window, None).expect("the first close");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the first close");
         let hidden = devserver.state.buried_snapshot();
         assert!(
             hidden.iter().any(|(label, _)| label == CLOSED_LABEL),
@@ -20406,7 +20626,14 @@ mod tests {
         // Clear the first close's intent to isolate the unread repeat.
         devserver.state.pending_window_hides.cancel(CLOSED_LABEL);
 
-        close_devserver_window(gone.handle(), &window, None).expect("the second close");
+        close_devserver_window(
+            gone.handle(),
+            &window,
+            None,
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the second close");
 
         assert!(
             !devserver.state.pending_window_hides.contains(CLOSED_LABEL),
@@ -20452,7 +20679,14 @@ mod tests {
             "fixture: the window does not show its live page"
         );
 
-        close_devserver_window(devserver.app.handle(), &window, Some(page)).expect("the close");
+        close_devserver_window(
+            devserver.app.handle(),
+            &window,
+            Some(page),
+            native_close::SurfaceClose::Destroy,
+        )
+        .surface
+        .expect("the close");
 
         devserver.assert_hidden().await;
     }
@@ -20657,7 +20891,7 @@ mod tests {
             .next()
             .expect("the devserver arm ends");
         assert!(
-            devserver_arm.contains("return close_devserver_window(&app, &window, page);"),
+            devserver_arm.contains("return close_devserver_window(app, window, page, surface);"),
             "the close of a devserver window does not reach close_devserver_window"
         );
     }
@@ -28012,41 +28246,107 @@ mod tests {
             }
         }
 
-        /// Every `freeze_and_verify` the driver sent names the request id of a
-        /// preflight report it asked that window for; no other finalize
-        /// action names one.
+        /// Every `freeze_and_verify` the driver sent names the request id of
+        /// the preflight report its window was last asked for when the freeze
+        /// went out; no other finalize action names one.
         fn assert_freezes_name_their_reports(
             driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
         ) {
-            let asked: Vec<(String, String)> = driver
-                .dispatched_preflight()
-                .into_iter()
-                .map(|(label, detail)| (label, detail.request_id))
-                .collect();
-            let finalizes = driver.dispatched_finalize();
-            assert!(
-                finalizes
-                    .iter()
-                    .any(|(_, d)| d.action == close_preflight::FinalizeAction::FreezeAndVerify),
-                "no freeze_and_verify was sent"
-            );
-            for (label, detail) in finalizes {
-                if detail.action == close_preflight::FinalizeAction::FreezeAndVerify {
-                    let id = detail.report_request_id.as_deref().unwrap_or_else(|| {
-                        panic!("freeze_and_verify on {label} names no report request")
-                    });
-                    assert!(
-                        asked.iter().any(|(l, r)| l == &label && r == id),
-                        "freeze_and_verify on {label} names {id}, not a report it asked for"
-                    );
-                } else {
+            use crate::preflight_driver::test_driver::DispatchedEvent;
+
+            let mut last_asked: HashMap<String, String> = HashMap::new();
+            let mut froze = false;
+            for (label, event) in driver.dispatched_events() {
+                let detail = match event {
+                    DispatchedEvent::Preflight(detail) => {
+                        last_asked.insert(label, detail.request_id);
+                        continue;
+                    }
+                    DispatchedEvent::Finalize(detail) => detail,
+                };
+                if detail.action != close_preflight::FinalizeAction::FreezeAndVerify {
                     assert_eq!(
                         detail.report_request_id, None,
                         "{:?} on {label} names a report request",
                         detail.action
                     );
+                    continue;
                 }
+                froze = true;
+                let id = detail.report_request_id.as_deref().unwrap_or_else(|| {
+                    panic!("freeze_and_verify on {label} names no report request")
+                });
+                assert_eq!(
+                    last_asked.get(&label).map(String::as_str),
+                    Some(id),
+                    "freeze_and_verify on {label} names {id}, not the report it was last asked for"
+                );
             }
+            assert!(froze, "no freeze_and_verify was sent");
+        }
+
+        /// A window asked for two reports and then frozen for `named`.
+        fn driver_frozen_after_a_second_report(
+            dir: &Path,
+            named: &str,
+        ) -> crate::preflight_driver::test_driver::ScriptedDesktopDriver {
+            use crate::preflight_driver::PreflightPageHost;
+
+            let driver =
+                crate::preflight_driver::test_driver::ScriptedDesktopDriver::new(test_state(dir));
+            let label = "local::w-a";
+            driver.add_registered_window(label, "Window A", "doc-a");
+            for request_id in ["report-1", "report-2"] {
+                driver
+                    .dispatch_preflight_event(
+                        label,
+                        &close_preflight::ClosePreflightEventDetail {
+                            request_id: request_id.to_string(),
+                            document_id: Some("doc-a".to_string()),
+                            action: close_preflight::ClosePreflightAction::Quit,
+                            mode: close_preflight::ClosePreflightMode::ReportOnly,
+                            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+                            active_transfer: close_preflight::ActiveTransferKind::None,
+                        },
+                    )
+                    .expect("preflight");
+            }
+            driver
+                .dispatch_finalize_event(
+                    label,
+                    &close_preflight::ClosePreflightFinalizeDetail::freeze_and_verify(
+                        "op-1".to_string(),
+                        "finalize-1".to_string(),
+                        named.to_string(),
+                        "doc-a".to_string(),
+                        FinalizeIntent::KeepOnDevice,
+                        true,
+                        1,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                )
+                .expect("freeze");
+            driver
+        }
+
+        #[test]
+        fn a_freeze_naming_its_windows_latest_report_passes_the_report_check() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            assert_freezes_name_their_reports(&driver_frozen_after_a_second_report(
+                dir.path(),
+                "report-2",
+            ));
+        }
+
+        #[test]
+        #[should_panic(expected = "names report-1, not the report it was last asked for")]
+        fn a_freeze_naming_a_superseded_report_fails_the_report_check() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            assert_freezes_name_their_reports(&driver_frozen_after_a_second_report(
+                dir.path(),
+                "report-1",
+            ));
         }
 
         mod native_close_gate {
@@ -28055,9 +28355,101 @@ mod tests {
                 ClosePreflightFinalizeDetail, FinalizeAction, HideClassification,
                 HideConfirmOutcome, LocalFinalizeArgs, VerifiedTarget,
             };
-            use crate::native_close::{Answer, CloseAnswer, Decision, RemoteClose};
+            use crate::native_close::{
+                Answer, CloseAnswer, Decision, RemoteClose, TestGateClock, WindowCloseOutcome,
+            };
             use crate::preflight_driver::test_driver::{ScriptedDesktopDriver, ScriptedWindow};
             use std::time::Duration;
+
+            /// The whole native admission lease: a clock moved this far ahead
+            /// in a turn makes that turn late whatever the scheduler did.
+            const LEASE: Duration = Duration::from_millis(close_preflight::HOST_COMMIT_LEASE_MS);
+            /// The whole commit window that follows a page's proof.
+            const COMMIT_WINDOW: Duration =
+                Duration::from_millis(close_preflight::BACKSTOP_COMMIT_WINDOW_MS);
+
+            /// A clock that jumps `by` ahead when the driver's main turn
+            /// number `turn` starts.
+            fn clock_late_at(
+                driver: &ScriptedDesktopDriver,
+                turn: usize,
+                by: Duration,
+            ) -> TestGateClock {
+                let clock = TestGateClock::default();
+                let ahead = clock.clone();
+                driver.set_on_main_hook(move |_, at| {
+                    if at == turn {
+                        ahead.advance(by);
+                    }
+                });
+                clock
+            }
+
+            /// A Keep proof request naming one protected tab: the shape that
+            /// promises the page its edits stay on this device.
+            fn keep_proof(document_id: &str, revision: u64) -> LocalFinalizeArgs {
+                local_finalize(
+                    document_id,
+                    FinalizeIntent::KeepOnDevice,
+                    revision,
+                    vec![VerifiedTarget::from(&dirty_tab_token("1"))],
+                )
+            }
+
+            /// A Keep proof request of a clean window: nothing is protected.
+            fn clean_proof(document_id: &str, revision: u64) -> LocalFinalizeArgs {
+                local_finalize(
+                    document_id,
+                    FinalizeIntent::KeepOnDevice,
+                    revision,
+                    Vec::new(),
+                )
+            }
+
+            /// Whether a quit now would hold out for the webview's storage. A
+            /// browser process that ended badly leaves the flush unverified
+            /// only while a keep promise is latched.
+            async fn quit_would_verify_flush(
+                driver: &ScriptedDesktopDriver,
+                state: &Arc<AppState>,
+            ) -> bool {
+                let tracker = &state.close_preflight.webview2;
+                let (generation, _signal) =
+                    tracker.record_process(close_preflight::WebView2Udf::Workspace, 4242);
+                assert!(tracker.record_process_exit(
+                    close_preflight::WebView2Udf::Workspace,
+                    generation,
+                    4242,
+                    false,
+                ));
+                close_remaining_webviews_and_verify_flush(driver, state, false).await
+                    != close_preflight::TeardownFlushProof::VerifiedClean
+            }
+
+            fn reserved_labels(state: &AppState) -> std::collections::HashSet<String> {
+                state.last_window_gate.lock().unwrap().pending_labels()
+            }
+
+            fn disconnect_claim(
+                state: &AppState,
+                label: &str,
+            ) -> close_preflight::WindowClaimGuard {
+                state
+                    .close_preflight
+                    .claims
+                    .claim_single(
+                        label.to_string(),
+                        close_preflight::WindowClaim {
+                            op_id: uuid::Uuid::new_v4(),
+                            kind: close_preflight::ClaimKind::Disconnect,
+                            native_incarnation: 0,
+                            document_id: None,
+                            started_gen: 0,
+                            invalidation: close_preflight::ClaimInvalidation::Active,
+                        },
+                    )
+                    .expect("disconnect claim")
+            }
 
             /// The proof request a page sends with a gated close or hide.
             fn local_finalize(
@@ -28448,32 +28840,13 @@ mod tests {
                     let decision = prepare_scripted(&driver, label, "occ", 3);
                     let mut proof_revision = 3;
                     let mut other_claim = None;
+                    // Only the late case moves the clock: every other case
+                    // runs under the whole real lease, so its own refusal is
+                    // what answers.
+                    let mut clock = TestGateClock::default();
                     match case {
-                        "late admission" => driver.set_on_main_hook(|_, turn| {
-                            if turn == 1 {
-                                std::thread::sleep(Duration::from_millis(150));
-                            }
-                        }),
-                        "claimed elsewhere" => {
-                            other_claim = Some(
-                                state
-                                    .close_preflight
-                                    .claims
-                                    .claim_single(
-                                        label.to_string(),
-                                        close_preflight::WindowClaim {
-                                            op_id: uuid::Uuid::new_v4(),
-                                            kind: close_preflight::ClaimKind::Disconnect,
-                                            native_incarnation: 0,
-                                            document_id: None,
-                                            started_gen: 0,
-                                            invalidation:
-                                                close_preflight::ClaimInvalidation::Active,
-                                        },
-                                    )
-                                    .expect("disconnect claim"),
-                            );
-                        }
+                        "late admission" => clock = clock_late_at(&driver, 1, LEASE),
+                        "claimed elsewhere" => other_claim = Some(disconnect_claim(&state, label)),
                         "other revision" => proof_revision = 4,
                         "control terminal" => {}
                         _ => {
@@ -28500,9 +28873,8 @@ mod tests {
                         }
                     }
 
-                    let answer = crate::native_close::with_test_host_commit_lease(
-                        Duration::from_millis(50),
-                        crate::native_close::answer_on(
+                    let answer = clock
+                        .scope(crate::native_close::answer_on(
                             &driver,
                             &state,
                             label,
@@ -28510,16 +28882,10 @@ mod tests {
                                 &decision,
                                 "occ",
                                 3,
-                                Some(local_finalize(
-                                    "doc-a",
-                                    FinalizeIntent::KeepOnDevice,
-                                    proof_revision,
-                                    Vec::new(),
-                                )),
+                                Some(clean_proof("doc-a", proof_revision)),
                             ),
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
 
                     assert_eq!(answer, Ok(Answer::Stale), "{case}");
                     assert!(
@@ -28554,16 +28920,11 @@ mod tests {
                     install_proving_page(&driver);
                     let decision = prepare_scripted(&driver, label, "occ", 2);
                     // Turn 1 admits, turn 2 sends the discard, turn 3 commits.
-                    driver.set_on_main_hook(|_, turn| {
-                        if turn == 3 {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                    });
+                    let clock = clock_late_at(&driver, 3, COMMIT_WINDOW);
                     let targets = vec![VerifiedTarget::from(&dirty_tab_token("1"))];
 
-                    let answer = close_preflight::with_test_backstop_commit_window(
-                        300,
-                        crate::native_close::answer_on(
+                    let answer = clock
+                        .scope(crate::native_close::answer_on(
                             &driver,
                             &state,
                             label,
@@ -28573,9 +28934,8 @@ mod tests {
                                 2,
                                 Some(local_finalize("doc-a", FinalizeIntent::Discard, 2, targets)),
                             ),
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
 
                     assert_eq!(answer, Ok(Answer::Stale));
                     let sent = sent_to(&driver, label);
@@ -28616,27 +28976,51 @@ mod tests {
                     driver.add_registered_window(label, "Window A", "doc-a");
                     driver.add_registered_window("local::w-b", "Window B", "doc-b");
                     let decision = prepare_scripted(&driver, label, "occ", 2);
-                    driver.set_on_main_hook(|_, turn| {
-                        if turn == 2 {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                    });
+                    // Turn 1 admits, turn 2 commits.
+                    let clock = clock_late_at(&driver, 2, LEASE);
 
-                    let answer = crate::native_close::with_test_host_commit_lease(
-                        Duration::from_millis(300),
-                        crate::native_close::answer_on(
+                    let answer = clock
+                        .scope(crate::native_close::answer_on(
                             &driver,
                             &state,
                             label,
                             close_answer(&decision, "occ", 2, None),
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
 
                     assert_eq!(answer, Ok(Answer::Stale));
                     assert!(driver.dispatched_finalize().is_empty());
                     assert!(driver.committed_window_closes().is_empty());
                     assert!(driver.destroyed_windows().is_empty());
+                }
+                // A commit turn that starts with half of either bound still
+                // to run closes: the late cases above are the bound's doing.
+                for finalized in [true, false] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 2);
+                    let (bound, proof) = if finalized {
+                        (COMMIT_WINDOW, Some(clean_proof("doc-a", 2)))
+                    } else {
+                        (LEASE, None)
+                    };
+                    let clock = clock_late_at(&driver, 2, bound / 2);
+
+                    let answer = clock
+                        .scope(crate::native_close::answer_on(
+                            &driver,
+                            &state,
+                            label,
+                            close_answer(&decision, "occ", 2, proof),
+                        ))
+                        .await;
+
+                    assert_eq!(answer, Ok(Answer::Closed), "finalized: {finalized}");
                 }
             }
 
@@ -28940,10 +29324,57 @@ mod tests {
                 );
                 assert_eq!(driver.buried_labels(), vec![label.to_string()]);
                 assert!(driver.restored_labels().is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_gated_burial_refused_at_admission_has_used_its_decision() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                let label = "local::w-a";
+                driver.add_registered_window(label, "Window A", "doc-a");
+                driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                install_proving_page(&driver);
+                let decision = prepare_scripted(&driver, label, "occ", 5);
+
+                // The page asks for proof of a revision the decision was not
+                // read against, so nothing is admitted.
                 assert_eq!(
-                    hide_from_close_confirm(&driver, &state, label, request()).await,
+                    hide_from_close_confirm(
+                        &driver,
+                        &state,
+                        label,
+                        gated_hide(&decision, "occ", 5, Some(clean_proof("doc-a", 6))),
+                    )
+                    .await,
+                    Ok(HideConfirmOutcome::Stale)
+                );
+                // The window is unchanged and this request would be admitted
+                // under a fresh decision; the used one admits nothing.
+                assert_eq!(
+                    hide_from_close_confirm(
+                        &driver,
+                        &state,
+                        label,
+                        gated_hide(&decision, "occ", 5, Some(clean_proof("doc-a", 5))),
+                    )
+                    .await,
                     Ok(HideConfirmOutcome::Stale),
-                    "a used decision admitted a second burial"
+                    "a used decision admitted a burial"
+                );
+                assert!(driver.dispatched_finalize().is_empty());
+                assert!(driver.buried_labels().is_empty());
+
+                let fresh = prepare_scripted(&driver, label, "occ", 5);
+                assert_eq!(
+                    hide_from_close_confirm(
+                        &driver,
+                        &state,
+                        label,
+                        gated_hide(&fresh, "occ", 5, Some(clean_proof("doc-a", 5))),
+                    )
+                    .await,
+                    Ok(HideConfirmOutcome::Departing)
                 );
             }
 
@@ -29023,32 +29454,16 @@ mod tests {
                 install_proving_page(&driver);
                 let decision = prepare_scripted(&driver, label, "occ", 5);
                 // Turn 1 admits, turn 2 buries.
-                driver.set_on_main_hook(|_, turn| {
-                    if turn == 2 {
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                });
+                let clock = clock_late_at(&driver, 2, COMMIT_WINDOW);
 
-                let res = close_preflight::with_test_backstop_commit_window(
-                    300,
-                    hide_from_close_confirm(
+                let res = clock
+                    .scope(hide_from_close_confirm(
                         &driver,
                         &state,
                         label,
-                        gated_hide(
-                            &decision,
-                            "occ",
-                            5,
-                            Some(local_finalize(
-                                "doc-a",
-                                FinalizeIntent::KeepOnDevice,
-                                5,
-                                Vec::new(),
-                            )),
-                        ),
-                    ),
-                )
-                .await;
+                        gated_hide(&decision, "occ", 5, Some(clean_proof("doc-a", 5))),
+                    ))
+                    .await;
 
                 assert_eq!(res, Ok(HideConfirmOutcome::Stale));
                 let sent = sent_to(&driver, label);
@@ -29067,6 +29482,523 @@ mod tests {
                     .unwrap()
                     .pending_labels()
                     .is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_kept_close_latches_its_promise_and_asks_its_window_to_close() {
+                for case in ["clean", "kept", "kept last window", "kept remote window"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let remote = case == "kept remote window";
+                    let state = if remote {
+                        remote_window_state(dir.path(), "ds-r", "lib-r")
+                    } else {
+                        test_state(dir.path())
+                    };
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = if remote { "lib-r::w-1" } else { "local::w-a" };
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    // The last shown window's close quits chan right after.
+                    let last = matches!(case, "kept last window" | "kept remote window");
+                    if !last {
+                        driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    }
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 6);
+                    assert_eq!(decision.last_shown, last, "{case}");
+                    let kept = case != "clean";
+                    let proof = if kept {
+                        keep_proof("doc-a", 6)
+                    } else {
+                        clean_proof("doc-a", 6)
+                    };
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 6, Some(proof)),
+                    )
+                    .await;
+
+                    assert_eq!(answer, Ok(Answer::Closed), "{case}");
+                    assert_eq!(
+                        actions(&sent_to(&driver, label)),
+                        vec![FinalizeAction::FreezeAndVerify, FinalizeAction::CommitPoint],
+                        "{case}"
+                    );
+                    assert!(!driver.has_window(label), "{case}");
+                    assert_eq!(driver.quits_after_close(), usize::from(last), "{case}");
+                    let closed = vec![label.to_string()];
+                    let (asked, destroyed) = if kept {
+                        (closed, Vec::new())
+                    } else {
+                        (Vec::new(), closed)
+                    };
+                    assert_eq!(driver.graceful_closes(), asked, "{case}: asked to close");
+                    assert_eq!(driver.destroyed_windows(), destroyed, "{case}: destroyed");
+                    assert_eq!(
+                        state
+                            .close_preflight
+                            .webview2
+                            .keep_promised_since_verified_exit(),
+                        kept,
+                        "{case}: the keep promise latch"
+                    );
+                    assert_eq!(
+                        quit_would_verify_flush(&driver, &state).await,
+                        kept,
+                        "{case}: the quit that follows waits for the webview's storage"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn a_kept_burial_latches_its_promise_and_asks_its_window_to_close() {
+                for kept in [false, true] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 5);
+                    let proof = if kept {
+                        keep_proof("doc-a", 5)
+                    } else {
+                        clean_proof("doc-a", 5)
+                    };
+
+                    let res = hide_from_close_confirm(
+                        &driver,
+                        &state,
+                        label,
+                        gated_hide(&decision, "occ", 5, Some(proof)),
+                    )
+                    .await;
+
+                    assert_eq!(res, Ok(HideConfirmOutcome::Departing), "kept: {kept}");
+                    assert_eq!(driver.buried_labels(), vec![label.to_string()]);
+                    let asked = if kept {
+                        vec![label.to_string()]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(driver.graceful_closes(), asked, "kept: {kept}");
+                    assert!(driver.destroyed_windows().is_empty(), "kept: {kept}");
+                    assert_eq!(
+                        state
+                            .close_preflight
+                            .webview2
+                            .keep_promised_since_verified_exit(),
+                        kept,
+                        "the keep promise latch"
+                    );
+                    assert_eq!(
+                        quit_would_verify_flush(&driver, &state).await,
+                        kept,
+                        "kept: {kept}: a later quit waits for the webview's storage"
+                    );
+                }
+            }
+
+            /// A desktop whose window `local::w-a` stays open when it is asked
+            /// to close, with a close decision prepared for it.
+            fn desk_with_a_window_that_stays(
+                dir: &Path,
+            ) -> (Arc<AppState>, ScriptedDesktopDriver, Decision) {
+                let state = test_state(dir);
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.add_registered_window("local::w-a", "Window A", "doc-a");
+                driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                driver.ignore_close_requests("local::w-a");
+                install_proving_page(&driver);
+                let decision = prepare_scripted(&driver, "local::w-a", "occ", 5);
+                (state, driver, decision)
+            }
+
+            // Paused time: the wait for the surface runs out without the test
+            // waiting for it.
+            #[tokio::test(start_paused = true)]
+            async fn a_kept_close_waits_for_its_surface_and_destroys_one_that_stays() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (state, driver, decision) = desk_with_a_window_that_stays(dir.path());
+                let label = "local::w-a";
+
+                let answer = crate::native_close::answer_on(
+                    &driver,
+                    &state,
+                    label,
+                    close_answer(&decision, "occ", 5, Some(keep_proof("doc-a", 5))),
+                )
+                .await;
+
+                assert_eq!(answer, Ok(Answer::Closed));
+                assert_eq!(driver.graceful_closes(), vec![label.to_string()]);
+                assert_eq!(
+                    driver.destroyed_windows(),
+                    vec![label.to_string()],
+                    "the answer did not wait for the surface to go"
+                );
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_kept_burial_waits_for_its_surface_and_destroys_one_that_stays() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (state, driver, decision) = desk_with_a_window_that_stays(dir.path());
+                let label = "local::w-a";
+
+                let res = hide_from_close_confirm(
+                    &driver,
+                    &state,
+                    label,
+                    gated_hide(&decision, "occ", 5, Some(keep_proof("doc-a", 5))),
+                )
+                .await;
+
+                assert_eq!(res, Ok(HideConfirmOutcome::Departing));
+                assert_eq!(driver.graceful_closes(), vec![label.to_string()]);
+                assert_eq!(
+                    driver.destroyed_windows(),
+                    vec![label.to_string()],
+                    "the answer did not wait for the surface to go"
+                );
+            }
+
+            #[tokio::test]
+            async fn a_window_close_refused_after_the_commit_point_restores_the_page() {
+                for case in ["not committed", "failed"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 3);
+                    let refusal = match case {
+                        "failed" => Err("the window would not close".to_string()),
+                        _ => Ok(WindowCloseOutcome::NotCommitted),
+                    };
+                    driver.refuse_window_close(label, refusal);
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 3, Some(clean_proof("doc-a", 3))),
+                    )
+                    .await;
+
+                    let expected = match case {
+                        "failed" => Err("the window would not close".to_string()),
+                        _ => Ok(Answer::Stale),
+                    };
+                    assert_eq!(answer, expected, "{case}");
+                    let sent = sent_to(&driver, label);
+                    assert_eq!(
+                        actions(&sent),
+                        vec![
+                            FinalizeAction::FreezeAndVerify,
+                            FinalizeAction::CommitPoint,
+                            FinalizeAction::ResumeAndRestore,
+                        ],
+                        "{case}"
+                    );
+                    assert_eq!(sent[2].operation_id, sent[0].operation_id, "{case}");
+                    assert!(driver.has_window(label), "{case}");
+                    assert!(driver.committed_window_closes().is_empty(), "{case}");
+                    assert_eq!(driver.quits_after_close(), 0, "{case}");
+                    assert!(
+                        reserved_labels(&state).is_empty(),
+                        "{case}: a refused close kept its reservation"
+                    );
+                    assert!(
+                        try_claim_single_window(
+                            &state,
+                            label,
+                            close_preflight::ClaimKind::SingleClose
+                        )
+                        .is_ok(),
+                        "{case}: a refused close kept its claim"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn a_close_whose_window_changed_after_its_proof_restores_and_closes_nothing() {
+                for case in ["replaced", "destroyed"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 2);
+                    // Turn 1 admits and turn 2 commits; the window changes
+                    // between the page's proof and that commit turn.
+                    driver.set_on_main_hook(move |drv, turn| {
+                        if turn != 2 {
+                            return;
+                        }
+                        if case == "replaced" {
+                            drv.replace_window(label, "Window A", Some("doc-a"));
+                        } else {
+                            drv.destroy_window_externally(label);
+                        }
+                    });
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 2, Some(clean_proof("doc-a", 2))),
+                    )
+                    .await;
+
+                    assert_eq!(answer, Ok(Answer::Stale), "{case}");
+                    // The restore reaches whatever page the label shows now;
+                    // a window that is gone has none.
+                    let expected = if case == "replaced" {
+                        vec![
+                            FinalizeAction::FreezeAndVerify,
+                            FinalizeAction::ResumeAndRestore,
+                        ]
+                    } else {
+                        vec![FinalizeAction::FreezeAndVerify]
+                    };
+                    assert_eq!(actions(&sent_to(&driver, label)), expected, "{case}");
+                    assert_eq!(driver.has_window(label), case == "replaced", "{case}");
+                    assert!(driver.committed_window_closes().is_empty(), "{case}");
+                    assert!(driver.destroyed_windows().is_empty(), "{case}");
+                    assert_eq!(driver.quits_after_close(), 0, "{case}");
+                    assert!(reserved_labels(&state).is_empty(), "{case}");
+                }
+            }
+
+            #[tokio::test]
+            async fn a_discard_whose_window_changed_or_whose_lease_ran_low_is_never_sent() {
+                for case in ["replaced", "lease ran low"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 2);
+                    // Turn 1 admits and turn 2 sends the discard. A second of
+                    // the page's short lease is less than the discard's round
+                    // trip needs.
+                    let clock = TestGateClock::default();
+                    let ahead = clock.clone();
+                    driver.set_on_main_hook(move |drv, turn| {
+                        if turn != 2 {
+                            return;
+                        }
+                        if case == "replaced" {
+                            drv.replace_window(label, "Window A", Some("doc-a"));
+                        } else {
+                            ahead.advance(LEASE - Duration::from_secs(1));
+                        }
+                    });
+                    let targets = vec![VerifiedTarget::from(&dirty_tab_token("1"))];
+
+                    let answer = clock
+                        .scope(crate::native_close::answer_on(
+                            &driver,
+                            &state,
+                            label,
+                            close_answer(
+                                &decision,
+                                "occ",
+                                2,
+                                Some(local_finalize("doc-a", FinalizeIntent::Discard, 2, targets)),
+                            ),
+                        ))
+                        .await;
+
+                    assert_eq!(answer, Ok(Answer::Stale), "{case}");
+                    assert_eq!(
+                        actions(&sent_to(&driver, label)),
+                        vec![
+                            FinalizeAction::FreezeAndVerify,
+                            FinalizeAction::ResumeAndRestore,
+                        ],
+                        "{case}: a discard or a commit point went out"
+                    );
+                    assert!(driver.has_window(label), "{case}");
+                    assert!(driver.committed_window_closes().is_empty(), "{case}");
+                    assert!(driver.destroyed_windows().is_empty(), "{case}");
+                }
+            }
+
+            // Paused time: the reply that never comes times out without the
+            // test waiting for it.
+            #[tokio::test(start_paused = true)]
+            async fn a_freeze_reply_that_is_no_proof_restores_the_page_and_closes_nothing() {
+                for case in [
+                    "stale",
+                    "newly protected",
+                    "no reply",
+                    "lease not disarmed",
+                    "lease not disarmed, terminal moved",
+                ] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    driver.set_finalize_handler(move |drv, lbl, detail| {
+                        if detail.action != FinalizeAction::FreezeAndVerify {
+                            return Ok(());
+                        }
+                        let status = match case {
+                            "stale" => FinalizeStatus::Stale,
+                            "newly protected" => FinalizeStatus::NewlyProtected,
+                            "no reply" => return Ok(()),
+                            _ => FinalizeStatus::FrozenOk,
+                        };
+                        // A disarmed lease under another status proves
+                        // nothing either.
+                        let disarmed = !case.starts_with("lease not disarmed");
+                        drv.state()
+                            .close_preflight
+                            .registry
+                            .handle_finalized(lbl, reply(detail, status, disarmed))
+                    });
+                    let decision = prepare_scripted(&driver, label, "occ", 8);
+                    // An empty Discard has no discard step to disarm the
+                    // page's short lease, so its freeze must.
+                    let mut close = close_answer(
+                        &decision,
+                        "occ",
+                        8,
+                        Some(local_finalize(
+                            "doc-a",
+                            FinalizeIntent::Discard,
+                            8,
+                            Vec::new(),
+                        )),
+                    );
+                    if case.ends_with("terminal moved") {
+                        // The refusal comes before the moved terminal's
+                        // detach, which this window has no owner to take.
+                        close.moved = Some(
+                            serde_json::from_value(serde_json::json!({ "session": null }))
+                                .expect("a moved terminal"),
+                        );
+                    }
+
+                    let answer =
+                        crate::native_close::answer_on(&driver, &state, label, close).await;
+
+                    assert_eq!(answer, Ok(Answer::Stale), "{case}");
+                    assert_eq!(
+                        actions(&sent_to(&driver, label)),
+                        vec![
+                            FinalizeAction::FreezeAndVerify,
+                            FinalizeAction::ResumeAndRestore,
+                        ],
+                        "{case}: a discard or a commit point went out"
+                    );
+                    assert!(driver.has_window(label), "{case}");
+                    assert!(driver.committed_window_closes().is_empty(), "{case}");
+                    assert!(driver.destroyed_windows().is_empty(), "{case}");
+                    assert!(reserved_labels(&state).is_empty(), "{case}");
+                }
+            }
+
+            #[tokio::test]
+            async fn a_burial_with_a_decision_and_no_proof_is_admitted_as_a_close_is() {
+                for case in [
+                    "current",
+                    "other occupancy",
+                    "no occupancy",
+                    "claimed elsewhere",
+                ] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-a";
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                    let decision = prepare_scripted(&driver, label, "occ", 5);
+                    assert_eq!(decision.hide_consequence, HideClassification::Departing);
+                    let mut request = gated_hide(&decision, "occ", 5, None);
+                    let mut other_claim = None;
+                    match case {
+                        "other occupancy" => request.occupancy = Some("another pane".into()),
+                        "no occupancy" => request.occupancy = None,
+                        "claimed elsewhere" => other_claim = Some(disconnect_claim(&state, label)),
+                        _ => {}
+                    }
+
+                    let res = hide_from_close_confirm(&driver, &state, label, request).await;
+
+                    if case == "current" {
+                        assert_eq!(res, Ok(HideConfirmOutcome::Departing));
+                        assert_eq!(driver.buried_labels(), vec![label.to_string()]);
+                    } else {
+                        assert_eq!(res, Ok(HideConfirmOutcome::Stale), "{case}");
+                        assert!(driver.buried_labels().is_empty(), "{case}");
+                        assert!(reserved_labels(&state).is_empty(), "{case}");
+                    }
+                    assert!(driver.dispatched_finalize().is_empty(), "{case}");
+                    drop(other_claim);
+                    assert!(
+                        try_claim_single_window(
+                            &state,
+                            label,
+                            close_preflight::ClaimKind::SingleHide
+                        )
+                        .is_ok(),
+                        "{case}: the burial kept its claim"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn a_burial_admitted_past_its_lease_buries_nothing() {
+                for case in ["gated", "decided", "bare"] {
+                    // Half the lease still admits; the whole of it does not.
+                    for late in [false, true] {
+                        let dir = tempfile::tempdir().expect("tempdir");
+                        let state = test_state(dir.path());
+                        let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                        let label = "local::w-a";
+                        driver.add_registered_window(label, "Window A", "doc-a");
+                        driver.add_registered_window("local::w-b", "Window B", "doc-b");
+                        install_proving_page(&driver);
+                        let decision = prepare_scripted(&driver, label, "occ", 5);
+                        let request = match case {
+                            "gated" => {
+                                gated_hide(&decision, "occ", 5, Some(clean_proof("doc-a", 5)))
+                            }
+                            "decided" => gated_hide(&decision, "occ", 5, None),
+                            _ => HideRequest::default(),
+                        };
+                        // Turn 1 admits the burial.
+                        let ahead = if late { LEASE } else { LEASE / 2 };
+                        let clock = clock_late_at(&driver, 1, ahead);
+
+                        let res = clock
+                            .scope(hide_from_close_confirm(&driver, &state, label, request))
+                            .await;
+
+                        if late {
+                            assert_eq!(res, Ok(HideConfirmOutcome::Stale), "{case}");
+                            assert!(driver.buried_labels().is_empty(), "{case}");
+                            assert!(driver.dispatched_finalize().is_empty(), "{case}");
+                            assert!(reserved_labels(&state).is_empty(), "{case}");
+                        } else {
+                            assert_eq!(res, Ok(HideConfirmOutcome::Departing), "{case}");
+                            assert_eq!(driver.buried_labels(), vec![label.to_string()]);
+                        }
+                    }
+                }
             }
         }
 
