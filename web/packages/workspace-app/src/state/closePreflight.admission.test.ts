@@ -172,6 +172,51 @@ describe("the wait for the desktop's freeze", () => {
     expect({ waiting, ...page(b) }).toEqual({ waiting: true, reply: "stale", frozen: false, phase: "idle", status: null });
   });
 
+  test("of a burial Hide ends by the clock too: a freeze naming its gate 6,100 ms after the answer is stale though the wait's timer has not run, and the page is restored", async () => {
+    const b = await boot();
+    await asked(b);
+    const answer = deferred<unknown>();
+    const calls: Answer[] = [];
+    host.answer("hide_window_from_close_confirm", (args) => {
+      calls.push(args as Answer);
+      return answer.promise;
+    });
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const waiting = { frozen: b.barrier.isPageFrozen(), intent: calls[0]?.finalize?.intent };
+    vi.setSystemTime(Date.now() + 6_100);
+    gateFreeze(b, calls[0]!);
+    await settled(b);
+
+    expect({ waiting, ...page(b) }).toEqual({
+      waiting: { frozen: true, intent: "keep_on_device" },
+      reply: "stale",
+      frozen: false,
+      phase: "idle",
+      status: null,
+    });
+  });
+
+  test("of a burial Hide still stands just before its end: a freeze naming its gate 5,999 ms after the answer holds", async () => {
+    const b = await boot();
+    await asked(b);
+    const answer = deferred<unknown>();
+    const calls: Answer[] = [];
+    host.answer("hide_window_from_close_confirm", (args) => {
+      calls.push(args as Answer);
+      return answer.promise;
+    });
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    vi.setSystemTime(Date.now() + 5_999);
+    gateFreeze(b, calls[0]!);
+    await settled(b);
+
+    expect({ reply: reply(), frozen: b.barrier.isPageFrozen() }).toEqual({ reply: "frozen_ok", frozen: true });
+    answer.resolve("departing");
+    await settled(b);
+  });
+
   test("still stands just before its end: a freeze naming the gate 5,999 ms after the answer holds", async () => {
     const b = await boot();
     const gate = await admitted(b);

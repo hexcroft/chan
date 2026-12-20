@@ -634,6 +634,37 @@ describe("the capture check at the answer", () => {
     }).toEqual({ prepares: 2, newQuestion: true, answers: [], frozen: false });
   });
 
+  test("input a hold hands to the page through a pending Svelte update lands before the answer is checked: the page moved, so it asks again and the desktop hears no answer", async () => {
+    const b = await boot();
+    const { pendingUpdate } = (await import("../__tests__/pendingUpdate.svelte")) as typeof import("../__tests__/pendingUpdate.svelte");
+    const update = pendingUpdate((text) => b.p.tabs.setTabContentByPerson(b.p.harness.readTab("t1")!, text));
+    let armed = false;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => {
+        if (armed) update.queue("typed as the answer came");
+        armed = false;
+        return false;
+      },
+    });
+    await asked(b);
+    const first = b.cp.closeView.question!.serial;
+    armed = true;
+    b.cp.answerWindowQuestion("discard");
+    // Read in the answer's own turn, before anything else flushes Svelte.
+    const atAnswer = { text: b.p.harness.readTab("t1")!.content, frozen: b.barrier.isPageFrozen() };
+    await settled(b);
+    stop();
+    update.stop();
+
+    expect({
+      atAnswer,
+      prepares: host.sent("prepare_window_close").length,
+      newQuestion: (b.cp.closeView.question?.serial ?? first) > first,
+      answers: host.sent("answer_window_close"),
+    }).toEqual({ atAnswer: { text: "typed as the answer came", frozen: false }, prepares: 2, newQuestion: true, answers: [] });
+  });
+
   test("an edit made while the question is up is stored before the question is asked again: Keep and Hide stay offered and no storage failure is claimed", async () => {
     const b = await boot();
     await asked(b);
@@ -1215,6 +1246,37 @@ describe("Hide", () => {
     },
   );
 
+  test.each([["kept_open"], ["hidden_live"]])(
+    "a live hide (%s) reads no editor at the answer and proves no copy: the desktop is asked with the decision alone",
+    async (consequence) => {
+      const b = await boot(undefined, { decision: { hide_consequence: consequence } });
+      let holds = 0;
+      const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => ((holds += 1), false) });
+      await asked(b);
+      const drained = holds;
+      // A copy storage lost since the question: a capture check would store
+      // it again before the desktop is asked.
+      for (const key of recoveryKeys()) localStorage.removeItem(key);
+      const seen: Array<{ holds: number; keys: number }> = [];
+      host.answer("hide_window_from_close_confirm", (args) => {
+        seen.push({ holds: holds - drained, keys: recoveryKeys().length });
+        return (args as Answer).expectedConsequence;
+      });
+      b.cp.answerWindowQuestion("hide");
+      await settled(b);
+      stop();
+      const call = host.sent("hide_window_from_close_confirm")[0] as Record<string, unknown>;
+
+      expect({ drained, seen, after: holds - drained, sent: Object.keys(call).sort(), decision: typeof call.decision }).toEqual({
+        drained: 2,
+        seen: [{ holds: 0, keys: 0 }],
+        after: 0,
+        sent: ["decision", "documentEditRevision", "expectedConsequence", "occupancy"],
+        decision: "string",
+      });
+    },
+  );
+
   test("a live hide answered stale prepares again and follows the new decision", async () => {
     const b = await boot(undefined, { decision: { hide_consequence: "hidden_live" } });
     await asked(b);
@@ -1607,6 +1669,31 @@ describe("handoffs to the host's own question", () => {
       phase: b.cp.closeView.phase,
       keys: recoveryKeys().length,
     }).toEqual({ frozenSeen: [false], sent: [{ terminalSessionId: "sess-1" }], phase: "departed", keys: 1 });
+  });
+
+  test.each([
+    ["Detach", { tmuxSessionId: "s-1" }, {}, "detach", "request_tmux_detach", { outcome: "cancelled" }],
+    ["a Hide whose consequence is detach_tmux", {}, { hide_consequence: "detach_tmux" }, "hide", "hide_window_from_close_confirm", "cancelled"],
+    ["a control terminal's Close", {}, { close_redirects_to_host: true }, "close", "answer_window_close", "kept"],
+  ] as const)("%s reads no editor and proves no copy before the desktop is asked", async (_name, request, over, choice, cmd, answer) => {
+    const b = await boot(undefined, { decision: over });
+    let holds = 0;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => ((holds += 1), false) });
+    await asked(b, request);
+    const drained = holds;
+    // A copy storage lost since the question: a capture check would store
+    // it again before the desktop is asked.
+    for (const key of recoveryKeys()) localStorage.removeItem(key);
+    const seen: Array<{ holds: number; keys: number; frozen: boolean }> = [];
+    host.answer(cmd, () => {
+      seen.push({ holds: holds - drained, keys: recoveryKeys().length, frozen: b.barrier.isPageFrozen() });
+      return answer;
+    });
+    b.cp.answerWindowQuestion(choice);
+    await settled(b);
+    stop();
+
+    expect({ drained, seen }).toEqual({ drained: 2, seen: [{ holds: 0, keys: 0, frozen: false }] });
   });
 
   test("after a Detach that detached, another red dot starts no close on the page that went", async () => {

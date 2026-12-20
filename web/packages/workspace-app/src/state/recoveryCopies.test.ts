@@ -2160,6 +2160,94 @@ describe("a close's discard", () => {
       });
     });
 
+    // A commit fences every target and only then removes, in one call no
+    // shipped store calls back into, so nothing in a browser runs between the
+    // two. A store whose removal runs a writer shows the order: while the
+    // second target's key goes, the first target's key is already gone, the
+    // third still holds its key and its proof, and a writer that met either
+    // unfenced would store it again.
+    test.each([
+      ["a store of every copy", (p: Page) => void p.copies.storeAllCopiesNow()],
+      ["a store of the target whose key just went", (p: Page) => void p.copies.storeCopyNow(life(p, "t1"))],
+      ["a storage event naming the key of a target still waiting its turn", (p: Page, keys: string[], bytes: Array<string | null>) =>
+        storageEvent(p, keys[2]!, bytes[2]!, null)],
+      ["a storage event clearing the store", (p: Page) => storageEvent(p, null, null, null)],
+    ])("%s, run from inside a discard's removal, writes nothing: every target is fenced before the first key goes", async (_name, writer) => {
+      const { p, keys } = await provedTabs("first", "second", "third");
+      const bytes = keys.map((k) => localStorage.getItem(k));
+      freezeFor(p);
+      const targets = targetsOf(p, ["t1", "t2", "t3"]);
+      const mark = ops.length;
+      const during: Array<{ gone: boolean[]; fenced: boolean[] }> = [];
+      removeFault = (k) => {
+        if (k !== keys[1] || during.length > 0) return false;
+        during.push({
+          gone: keys.map((key) => localStorage.getItem(key) === null),
+          fenced: ["t1", "t2", "t3"].map((id) => p.copies.isWriteFenced(life(p, id))),
+        });
+        writer(p, keys, bytes);
+        return false;
+      };
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      removeFault = null;
+
+      expect({ during, commit: commit.results.map((r) => r.status), writes: writesSince(mark), keys: recoveryKeys() }).toEqual({
+        during: [{ gone: [true, false, false], fenced: [true, true, true] }],
+        commit: ["success", "success", "success"],
+        writes: [],
+        keys: [],
+      });
+    });
+
+    test("a store of every copy run from inside a removal the store then refuses writes nothing either, and the copies are stored again only once the fences lift", async () => {
+      const { p, keys } = await provedTabs("first", "second");
+      freezeFor(p);
+      const targets = targetsOf(p, ["t1", "t2"]);
+      const mark = ops.length;
+      let inside: Op[] | null = null;
+      removeFault = (k) => {
+        if (k !== keys[1]) return false;
+        if (inside === null) {
+          p.copies.storeAllCopiesNow();
+          inside = writesSince(mark);
+        }
+        return true;
+      };
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      removeFault = null;
+
+      expect({
+        inside,
+        commit: commit.results.map((r) => r.status),
+        after: writesSince(mark).map((o) => o.value?.text),
+        fenced: ["t1", "t2"].map((id) => p.copies.isWriteFenced(life(p, id))),
+        stored: ["t1", "t2"].map((id) => status(p, id).stored),
+      }).toEqual({ inside: [], commit: ["success", "failure"], after: ["first"], fenced: [false, false], stored: [true, true] });
+    });
+
+    test("a lifetime already discarded names no stored key when read again, and a second commit of it removes and writes nothing", async () => {
+      const { p, key, targets } = await discarded();
+      const mark = ops.length;
+      const again = targetsOf(p);
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), again);
+
+      expect({
+        first: targets.map((t) => t.storageKey),
+        again: again.map((t) => ({ copyId: t.copyId === targets[0]!.copyId, storageKey: t.storageKey })),
+        commit,
+        touched: ops.slice(mark),
+        proved: status(p).proved,
+        fenced: p.copies.isWriteFenced(life(p)),
+      }).toEqual({
+        first: [key],
+        again: [{ copyId: true, storageKey: null }],
+        commit: { aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] },
+        touched: [],
+        proved: false,
+        fenced: true,
+      });
+    });
+
     test("clearDiscardFences lifts only the fences its own operation set, and a store then writes the lifted lifetime's copy alone", async () => {
       const { p } = await provedTabs("first", "second");
       const barrier = freezeFor(p);

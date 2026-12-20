@@ -1259,6 +1259,69 @@ describe("a discard", () => {
     }).toEqual({ reply: ["remove_failed", false], fenced: false, frozen: false, keys: 1 });
   });
 
+  test("a doubt armed at the commit answers remove_failed naming in-doubt, not disarmed: nothing is removed or fenced, the freeze is lifted and the copy stays", async () => {
+    const { b, op, targets } = await discardFrozen();
+    const keys = recoveryKeys();
+    const bytes = keys.map((k) => localStorage.getItem(k));
+    // The browser freezes the page, which arms a doubt.
+    freezePage(b.p);
+    commit(b, op, targets);
+    await settled(b);
+
+    expect({
+      doubt: b.p.copies.doubtArmed(),
+      reply: [lastReply().status, lastReply().reasons, lastReply().shortLeaseDisarmed],
+      kept: keys.map((k, i) => localStorage.getItem(k) === bytes[i]),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      frozen: b.barrier.isPageFrozen(),
+    }).toEqual({ doubt: true, reply: ["remove_failed", ["in-doubt"], false], kept: [true], fenced: false, frozen: false });
+  });
+
+  // The server's own discard or hide of the window reaches the page through
+  // its watch, and can come long after the close that caused it. The page
+  // then flushes every copy before it leaves.
+  const pushes = [["window_discarded"], ["window_hidden"]] as const;
+
+  async function push(b: Booted, command: string): Promise<void> {
+    const store = (await import("./store.svelte")) as typeof import("./store.svelte");
+    const { sessionWindowId } = (await import("../api/client")) as typeof import("../api/client");
+    store.onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command });
+    await settled(b);
+  }
+
+  test.each(pushes)("the server's %s push heard after discarded_ok stores no copy of the discarded tab again", async (command) => {
+    const { b, op, targets } = await discardFrozen();
+    commit(b, op, targets);
+    await settled(b);
+    const committed = lastReply().status;
+    await push(b, command);
+
+    expect({ committed, keys: recoveryKeys(), fenced: b.p.copies.isWriteFenced(life(b.p)), frozen: b.barrier.isPageFrozen() }).toEqual({
+      committed: "discarded_ok",
+      keys: [],
+      fenced: true,
+      frozen: true,
+    });
+  });
+
+  test.each(pushes)("the server's %s push on a page frozen for a keep stores a copy storage lost: only the discard's fence stops that flush", async (command) => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "hide" });
+    await settled(b);
+    b.cp.answerHostQuestion("keep");
+    await settled(b);
+    freeze(b, lastReport());
+    await settled(b);
+    const frozen = [lastReply().status, b.barrier.isPageFrozen()];
+    for (const key of recoveryKeys()) localStorage.removeItem(key);
+    await push(b, command);
+
+    expect({ frozen, texts: recoveryKeys().map((k) => JSON.parse(localStorage.getItem(k)!).text) }).toEqual({
+      frozen: ["frozen_ok", true],
+      texts: ["unsaved one"],
+    });
+  });
+
   test("a person's edit between the freeze and the commit is stale: nothing removed or fenced, the freeze lifted", async () => {
     const { b, op, targets } = await discardFrozen();
     commit(b, op, targets, 99);
@@ -1428,6 +1491,41 @@ describe("collisions with a local close", () => {
     await settled(b);
   });
 
+  test.each([["report_only"], ["drain_only"]])(
+    "a %s request during a local close in the desktop's hands reports the page as it is with no decision, installs no receipt, and its freeze is stale",
+    async (mode) => {
+      const b = await boot([{ content: "unsaved one" }]);
+      const answer = deferred<string>();
+      host.answer("prepare_window_close", () => ({
+        id: "dec-1",
+        last_shown: false,
+        other_sessions: 0,
+        terminal_exit: false,
+        close_redirects_to_host: false,
+        hide_consequence: "departing",
+      }));
+      host.answer("answer_window_close", () => answer.promise);
+      b.cp.beginWindowClose({ source: "red-dot" });
+      vi.advanceTimersByTime(0);
+      await settled(b);
+      b.cp.answerWindowQuestion("discard");
+      await settled(b);
+      const requestId = request(b, { action: "quit", mode });
+      await settled(b);
+      const report = lastReport();
+      freeze(b, report);
+      await settled(b);
+
+      expect({
+        report: [report.requestId, report.phase, report.decision, report.unconfirmedCount],
+        reply: lastReply().status,
+        frozen: b.barrier.isPageFrozen(),
+      }).toEqual({ report: [requestId, "done", null, 1], reply: "stale", frozen: true });
+      answer.resolve("kept");
+      await settled(b);
+    },
+  );
+
   test("a host request during an unfrozen local question resolves it as Keep editing and proceeds", async () => {
     const b = await boot([{ content: "unsaved one" }]);
     host.answer("prepare_window_close", () => ({
@@ -1481,5 +1579,86 @@ describe("a reload freeze", () => {
     await settled(b);
 
     expect({ marks: reloadMarks, reply: lastReply().status }).toEqual({ marks: [], reply: "frozen_ok" });
+  });
+});
+
+describe("what a close reads of an editor's input", () => {
+  test.each([
+    ["keeps input it could not read", (): boolean => true],
+    ["throws", (): boolean => {
+      throw new Error("the hold failed");
+    }],
+  ])("a clean tab whose editor's hold %s is reported at risk for its input, its copy not kept", async (_name, hold) => {
+    const b = await boot();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold });
+    request(b, { action: "quit", mode: "report_only" });
+    await settled(b);
+    stop();
+    const report = lastReport();
+
+    expect({
+      count: report.unconfirmedCount,
+      stored: report.allCopiesStored,
+      reasons: report.copyFailureReasons,
+      needsCopy: (report.tabs as Token[]).map((t) => t.needsCopy),
+      uncaptured: b.p.copies.inputUncaptured(life(b.p)),
+    }).toEqual({ count: 1, stored: false, reasons: ["input"], needsCopy: [true], uncaptured: true });
+  });
+
+  test("a clean tab whose editor's hold reads all of its input is reported with nothing at risk", async () => {
+    const b = await boot();
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => false });
+    request(b, { action: "quit", mode: "report_only" });
+    await settled(b);
+    stop();
+
+    expect([lastReport().unconfirmedCount, lastReport().allCopiesStored, lastReport().copyFailureReasons]).toEqual([0, true, []]);
+  });
+
+  test("input a hold hands to the page through a pending Svelte update is in the page before a freeze reads it: the freeze is stale, with nothing frozen", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    const { pendingUpdate } = (await import("../__tests__/pendingUpdate.svelte")) as typeof import("../__tests__/pendingUpdate.svelte");
+    const update = pendingUpdate((text) => b.p.tabs.setTabContentByPerson(b.p.harness.readTab("t1")!, text));
+    onTestFinished(update.stop);
+    let armed = false;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => {
+        if (armed) update.queue("typed as the freeze came");
+        armed = false;
+        return false;
+      },
+    });
+    request(b, { action: "quit", mode: "report_only" });
+    await settled(b);
+    const report = lastReport();
+    armed = true;
+    freeze(b, report);
+    // Read in the freeze's own turn, before anything else flushes Svelte.
+    const atFreeze = { reply: lastReply().status, text: b.p.harness.readTab("t1")!.content, frozen: b.barrier.isPageFrozen() };
+    await settled(b);
+    stop();
+
+    expect({ reported: report.unconfirmedCount, atFreeze }).toEqual({
+      reported: 1,
+      atFreeze: { reply: "stale", text: "typed as the freeze came", frozen: false },
+    });
+  });
+
+  test("a freeze whose hold hands the page nothing holds: frozen_ok behind the barrier", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    const { pendingUpdate } = (await import("../__tests__/pendingUpdate.svelte")) as typeof import("../__tests__/pendingUpdate.svelte");
+    const update = pendingUpdate((text) => b.p.tabs.setTabContentByPerson(b.p.harness.readTab("t1")!, text));
+    onTestFinished(update.stop);
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => false });
+    request(b, { action: "quit", mode: "report_only" });
+    await settled(b);
+    freeze(b, lastReport());
+    const atFreeze = { reply: lastReply().status, frozen: b.barrier.isPageFrozen() };
+    await settled(b);
+    stop();
+
+    expect(atFreeze).toEqual({ reply: "frozen_ok", frozen: true });
   });
 });

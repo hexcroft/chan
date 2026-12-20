@@ -172,6 +172,33 @@ describe("the window's own close", () => {
     });
   });
 
+  test("an autosave armed before the close began comes due under its question and writes nothing; Keep editing arms it again and it writes once", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    b.p.tabs.scheduleAutosave(b.pane, "t1");
+    await vi.advanceTimersByTimeAsync(300);
+    const armed = { writes: write.mock.calls.length, held: held(b) };
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    await settled(b);
+    const asking = { named: named(b), held: held(b) };
+    await vi.advanceTimersByTimeAsync(600);
+    const due = write.mock.calls.length;
+    b.cp.answerWindowQuestion("keep-editing");
+    await settled(b);
+    await vi.advanceTimersByTimeAsync(799);
+    const early = write.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ armed, asking, due, early, after: write.mock.calls.length, saved: tab(b).saved }).toEqual({
+      armed: { writes: 0, held: false },
+      asking: { named: ["t1"], held: true },
+      due: 0,
+      early: 0,
+      after: 1,
+      saved: "unsaved one",
+    });
+  });
+
   test("an autosave that comes due while it drains writes nothing", async () => {
     const b = await boot("typed\n", "unsaved two");
     const first = deferred<WriteAnswer>();
