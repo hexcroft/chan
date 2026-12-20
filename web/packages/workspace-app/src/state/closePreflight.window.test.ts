@@ -1652,6 +1652,185 @@ describe("Hide", () => {
 });
 
 describe("handoffs to the host's own question", () => {
+  async function pendingDetach(b: Booted): Promise<Deferred<unknown>> {
+    await asked(b, { tmuxSessionId: "sess-1" });
+    const detach = holdAnswer("request_tmux_detach");
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    expect(b.cp.closeView.phase).toBe("handoff");
+    return detach.answer;
+  }
+
+  function expectDeparture(b: Booted, recovery = ["t1"]): void {
+    expect({
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+      recovery: b.cp.closeView.recovery.map((t) => t.tabId),
+      frozen: b.barrier.isPageFrozen(),
+    }).toEqual({ phase: "departed", question: null, recovery, frozen: true });
+  }
+
+  test.each(["before", "after"])("the host accepts asking %s Detach departs and receives exactly one cancel", async (when) => {
+    const b = await boot();
+    const detach = await pendingDetach(b);
+    const acceptance = holdAnswer("close_preflight_report");
+    const reports = () => host.reports().map((r) => [r.requestId, r.phase, r.decision]);
+    host.request({ requestId: "overlap", documentId: b.docId, action: "close", mode: "interactive", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    expect(reports()).toEqual([["overlap", "asking", null]]);
+    if (when === "before") {
+      acceptance.answer.resolve(undefined);
+      await settled(b);
+      expect(b.cp.closeView.question?.owner).toBe("host");
+    }
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    expectDeparture(b);
+    if (when === "after") {
+      expect(reports()).toEqual([["overlap", "asking", null]]);
+      acceptance.answer.resolve(undefined);
+      await settled(b);
+      expectDeparture(b);
+    }
+
+    const hold = vi.fn(() => false);
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { hold, send: () => {} });
+    b.cp.answerHostQuestion("discard");
+    stop();
+    expect(hold).not.toHaveBeenCalled();
+    expect(reports()).toEqual([["overlap", "asking", null], ["overlap", "done", "cancel"]]);
+    expectDeparture(b);
+  });
+
+  test("the host ACK arriving after Detach departs cannot recapture the editors or report", async () => {
+    const b = await boot();
+    const detach = await pendingDetach(b);
+    const ack = holdAnswer("close_preflight_ack");
+    const hold = vi.fn(() => false);
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { hold, send: () => {} });
+    host.request({ requestId: "waiting", documentId: b.docId, action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    expect(ack.calls).toHaveLength(1);
+    expect(hold).toHaveBeenCalledTimes(2);
+    hold.mockClear();
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    ack.answer.resolve(undefined);
+    await settled(b);
+    stop();
+
+    expect(hold).not.toHaveBeenCalled();
+    expect(host.reports()).toEqual([]);
+    expectDeparture(b);
+  });
+
+  test.each(["interactive", "report_only"])("Detach aborts a %s host drain waiting for a classic save without leaving a report or receipt", async (mode) => {
+    // The interactive request would report clean. The report-only request
+    // still has a tab at risk, so its receipt would hold writes for 180 s.
+    const dirty = mode === "report_only";
+    const b = await boot([{ content: "saving", savedMtimeNs: "100" }, { path: "notes/b.md", content: dirty ? "another edit" : SAVED }]);
+    const detach = await pendingDetach(b);
+    const { api } = await import("../api/client");
+    type WriteAnswer = Awaited<ReturnType<typeof api.write>>;
+    const write = deferred<WriteAnswer>();
+    vi.spyOn(api, "write").mockImplementationOnce(() => write.promise);
+    const saving = b.p.tabs.saveTab(b.p.harness.readTab("t1")!);
+    const hold = vi.fn(() => false);
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { hold, send: () => {} });
+    host.request({ requestId: "saving", documentId: b.docId, action: "close", mode, drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    expect(b.p.tabs.runningClassicSave("t1")).not.toBeNull();
+    expect(hold).toHaveBeenCalledTimes(1);
+    expect(host.reports()).toEqual([]);
+    const timers = vi.getTimerCount();
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    const cancelled = timers - vi.getTimerCount();
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    write.resolve({ mtime: 200, mtime_ns: "200000000000" } as WriteAnswer);
+    await saving;
+    await settled(b);
+    stop();
+    const receipts = scheduled.mock.calls.filter(([, delay]) => delay === 180_000).length;
+    scheduled.mockRestore();
+
+    const holder = b.barrier.closeBarrierOp()!;
+    expect(b.p.harness.readTab("t1")!.saved).toBe("saving");
+    expect(b.state.readClose({ kind: "page" }).unconfirmedCount).toBe(dirty ? 1 : 0);
+    expect({
+      cancelled,
+      captures: hold.mock.calls.length,
+      reports: host.reports(),
+      receipts,
+      held: b.p.tabs.classicWriteSuspended(life(b.p)),
+      otherHold: b.p.tabs.classicWriteSuspended(life(b.p, "t2"), holder),
+    }).toEqual({ cancelled: 1, captures: 1, reports: [], receipts: 0, held: true, otherHold: false });
+    expectDeparture(b, dirty ? ["t1", "t2"] : ["t1"]);
+  });
+
+  test("Detach offers recovery for a tab first edited during the handoff and frozen by the host", async () => {
+    const b = await boot([{}]);
+    const detach = await pendingDetach(b);
+    type(b.p, "edited before the host freeze");
+    hostFreeze(b, await hostReported(b, "detach-1"), "agg-1");
+    await settled(b);
+    expect(lastReply().status).toBe("frozen_ok");
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+
+    expectDeparture(b);
+    expect(b.p.tabs.classicWriteSuspended(life(b.p))).toBe(true);
+  });
+
+  test.each(["restored", "removed"] as const)("Detach keeps the whole page frozen when an admitted local close finishes (%s)", async (outcome) => {
+    const b = await boot([{ content: "unsaved one" }, { path: "notes/b.md" }]);
+    const detach = await pendingDetach(b);
+    const lifetime = life(b.p);
+    const local = b.cp.beginLocalClose([lifetime], []);
+    expect(local).not.toBeNull();
+    const reading = await b.cp.drainLocalClose(local!);
+    expect(reading).not.toBeNull();
+    expect(b.cp.recordLocalConsent(local!, reading!)).not.toBeNull();
+    expect(b.cp.checkLocalClose(local!, { needStored: false }).kind).toBe("ok");
+    expect(b.barrier.closeBarrierOp()).toBe(local!.opId);
+    if (outcome === "removed") {
+      expect(b.cp.discardLocalCopies(local!, [lifetime]).aborted).toBeNull();
+      b.p.harness.resetLayout([b.p.harness.readTab("t2")!]);
+      expect(b.p.copies.isWriteFenced(lifetime)).toBe(true);
+    }
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    const during = b.barrier.isPageFrozen();
+    b.cp.finishLocalClose(local!, outcome);
+    expect({
+      phase: b.cp.closeView.phase,
+      during,
+      after: b.barrier.isPageFrozen(),
+      editor: b.barrier.isLifetimeFrozen(life(b.p, "t2")),
+      fenced: b.p.copies.isWriteFenced(lifetime),
+    }).toEqual({ phase: "departed", during: true, after: true, editor: true, fenced: false });
+  });
+
+  test("Detach refuses a pending local close that reaches admission after departure", async () => {
+    const b = await boot();
+    const detach = await pendingDetach(b);
+    const local = b.cp.beginLocalClose([life(b.p)], []);
+    expect(local).not.toBeNull();
+    const reading = await b.cp.drainLocalClose(local!);
+    expect(reading).not.toBeNull();
+    expect(b.cp.recordLocalConsent(local!, reading!)).not.toBeNull();
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    expectDeparture(b);
+    let result: ReturnType<typeof b.cp.checkLocalClose> | undefined;
+    expect(() => {
+      result = b.cp.checkLocalClose(local!, { needStored: false });
+    }).not.toThrow();
+    expect(result).toEqual({ kind: "gone" });
+    b.cp.finishLocalClose(local!, "restored");
+    expectDeparture(b);
+  });
+
   test("a local close that finishes after the handoff leaves the recovery notice intact", async () => {
     const b = await boot();
     await asked(b, { tmuxSessionId: "sess-1" });

@@ -651,6 +651,7 @@ function retireReceipts(): void {
 /// report the host refused, by a newer close, or `REPORT_LIFE_MS` after the
 /// report with no freeze.
 function reportDone(op: HostOp, consent: Consent, decision: ClosePreflightDecision | null): void {
+  if (departedByHandoff) return;
   let receipt: Receipt | null = null;
   if (decision !== "cancel") {
     const holds = consent.reading.unconfirmedCount > 0;
@@ -756,7 +757,7 @@ function supersede(op: HostOp): void {
 /// wait for this page always ends.
 function reportCancel(op: HostOp): void {
   op.phase = "reported";
-  clearQuestion(op);
+  if (!departedByHandoff) clearQuestion(op);
   const reading = op.consent?.reading ?? readClose({ kind: "page" });
   reportClosePreflight(reportFor(op.request, reading, "done", "cancel")).catch((err) =>
     console.warn("[chan] close preflight: the host refused the report", err),
@@ -770,7 +771,7 @@ async function hostDrainAndReport(op: HostOp, deadline: number): Promise<void> {
     releasePageWrites(op);
     return;
   }
-  if (!isCurrent(op)) return;
+  if (departedByHandoff || !isCurrent(op)) return;
   captureAndStore(scopeTabs(op.scope));
   const reading = readClose({ kind: "page" });
   const consent = snapshot(reading, nativeCloseOccupancy(), null);
@@ -814,7 +815,7 @@ async function askHost(op: HostOp, consent: Consent, sentence: string | null): P
     releasePageWrites(op);
     return;
   }
-  if (op.superseded || !isCurrent(op)) {
+  if (departedByHandoff || op.superseded || !isCurrent(op)) {
     reportCancel(op);
     return;
   }
@@ -822,6 +823,7 @@ async function askHost(op: HostOp, consent: Consent, sentence: string | null): P
 }
 
 function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null): void {
+  if (departedByHandoff) return;
   holdPageWrites(op);
   op.consent = consent;
   op.phase = "asking";
@@ -863,7 +865,7 @@ function saveSentence(reading: CloseReading): string | null {
 /// the question showed.
 export function answerHostQuestion(choice: CloseButtonId): void {
   const op = slot;
-  if (checking || op === null || op.owner !== "host" || op.phase !== "asking" || op.consent === null) return;
+  if (departedByHandoff || checking || op === null || op.owner !== "host" || op.phase !== "asking" || op.consent === null) return;
   if (choice === "keep-editing" || choice === "keep-open" || choice === "cancel") {
     reportDone(op, op.consent, "cancel");
     return;
@@ -1848,10 +1850,20 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
     // keeps its barrier and fences, and from here nothing of its own (its
     // backstop, its lease, a page shown again) restores it.
     departedByHandoff = true;
-    if (closeBarrierOp() === null) raiseCloseBarrier(op.id, { kind: "page" });
+    // Take over the writes before releasing any overlapping close, so its
+    // release cannot rearm autosave.
     holdPageWrites(op);
+    if (slot !== null && slot.owner === "local") {
+      // A tab or pane close can hold a narrower barrier. Retire it before
+      // taking the page so its next check and cleanup find no operation.
+      if (slot.scope.kind === "lifetimes") clearDiscardFences(slot.id, slot.scope.lifetimes);
+      endLocal(slot, null);
+    }
+    if (closeBarrierOp() === null) raiseCloseBarrier(op.id, { kind: "page" });
     closeView.phase = "departed";
-    closeView.recovery = atRiskTabs(consent.reading);
+    closeView.question = null;
+    closeView.recovery = atRiskTabs(frozen?.op.consent?.reading ?? consent.reading);
+    if (slot !== null && slot.owner === "host") supersede(slot);
     return;
   }
   // A host operation that froze this page meanwhile ends by its own steps:
