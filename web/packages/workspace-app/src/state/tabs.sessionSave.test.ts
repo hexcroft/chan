@@ -4,9 +4,12 @@
 // session holds waits on that session and writes through no request of its
 // own, so a close of the tab reads the session for it: once the session's
 // exact echo came, a save still waiting on the flush neither holds the close
-// nor makes it ask. And a classic write that is out for a path keeps a tab
-// on that path from taking a live session until it answers, also where the
-// tab that sent it closed and the file was opened again meanwhile.
+// nor makes it ask, and a close of the window that names the tab for edits
+// the session has not confirmed does not say a save is still running, as it
+// does once the save's own request is out. And a classic write that is out
+// for a path keeps a tab on that path from taking a live session until it
+// answers, also where the tab that sent it closed and the file was opened
+// again meanwhile.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
@@ -16,7 +19,7 @@ import { deferred, fakeHost, microtasks, type FakeHost } from "../__tests__/clos
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
-import { resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
+import { answerWindowQuestion, beginWindowClose, closeView, resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { applyPaneExec } from "./store.svelte";
 import { acquireDocSession, releaseDocSession, resetDocSyncForTests, type DocSession } from "./docSync.svelte";
@@ -197,6 +200,75 @@ describe("a save that waits on the tab's live session", () => {
     await saving;
 
     expect({ out, after: saveInFlightOrFailed(readTab("s3")!) }).toEqual({ out: { sent: 1, writes: true }, after: false });
+  });
+});
+
+describe("the window's question about a tab whose save waits on its live session", () => {
+  const SAVE_RUNNING = "A save is still running and may still complete.";
+
+  /// The window's close started on a desktop that asks, and its question
+  /// once the drain's 2,000 ms passed.
+  async function windowQuestion(): Promise<{ named: string[] | undefined; saveSentence: string | null | undefined }> {
+    host!.answer("prepare_window_close", () => ({
+      id: "dec-1",
+      last_shown: false,
+      other_sessions: 0,
+      terminal_exit: false,
+      close_redirects_to_host: false,
+      hide_consequence: "departing",
+    }));
+    expect(beginWindowClose({ source: "red-dot" })).toBe("started");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await microtasks(80);
+    return { named: closeView.question?.atRisk.map((t) => t.tabId), saveSentence: closeView.question?.saveSentence };
+  }
+
+  test("names the tab for an edit typed after the save's exact echo, and does not say a save is still running", async () => {
+    const { view, socket } = await attached("q1");
+    await started();
+    const write = vi.spyOn(api, "write").mockResolvedValue(WRITTEN);
+    typeAtEnd(view, "A");
+    await microtasks();
+    const saving = saveTab(readTab("q1")!).catch(() => {});
+    await microtasks();
+    echo(socket);
+    await microtasks();
+    typeAtEnd(view, "B");
+    await microtasks();
+    const question = await windowQuestion();
+    const withSession = { writes: saveInFlightOrFailed(readTab("q1")!), sent: write.mock.calls.length };
+    answerWindowQuestion("keep-editing");
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await saving;
+
+    expect({ question, withSession }).toEqual({
+      question: { named: ["q1"], saveSentence: null },
+      withSession: { writes: false, sent: 0 },
+    });
+  });
+
+  test("says a save is still running once the session let go and the save's own request is out", async () => {
+    const { view, socket } = await attached("q2");
+    await started();
+    const write = deferred<typeof WRITTEN>();
+    const writes = vi.spyOn(api, "write").mockImplementation(() => write.promise as never);
+    typeAtEnd(view, "A");
+    await microtasks();
+    echo(socket);
+    await microtasks();
+    const saving = saveTab(readTab("q2")!).catch(() => {});
+    await microtasks();
+    releaseDocSession("q2", { immediate: true });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await microtasks();
+    const sent = writes.mock.calls.length;
+    const question = await windowQuestion();
+    answerWindowQuestion("keep-editing");
+    write.resolve(WRITTEN);
+    await saving;
+
+    expect({ sent, question }).toEqual({ sent: 1, question: { named: ["q2"], saveSentence: SAVE_RUNNING } });
   });
 });
 

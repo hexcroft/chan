@@ -19,6 +19,7 @@
     makeFindAdapter,
     makeThemeCompartment,
   } from "./base";
+  import { cmInputPending, newInputWatch } from "../state/replica/cmInput";
   import { chanMarkdown } from "./markdown/grammar";
   import { chanDecorations } from "./decorations";
   import { tagDecorations } from "./widgets/tag";
@@ -473,6 +474,19 @@
     const v = view;
     if (!v) return false;
     return untrack(() => inputWatch.drain(v));
+  }
+  /// Whether the view holds DOM input CodeMirror has not read, asked without
+  /// having it read. A close that holds the editor frozen asks this way: a
+  /// frozen editor drops the person's edits as it reads them, so a drain
+  /// there would lose the input and then answer that none is left. False
+  /// with no view. The watch it reads by is one whose timed window is open:
+  /// where an internal the reading needs is missing nothing here can tell,
+  /// and the answer is that input may be held.
+  export function inputPending(): boolean {
+    const v = view;
+    if (!v) return false;
+    const now = Date.now();
+    return cmInputPending(v, { ...newInputWatch(), endedAt: now }, now);
   }
   /// Every view update throws away the DOM input CodeMirror has not read
   /// yet, so a reconfigure, which nothing typed asked for, has the view read

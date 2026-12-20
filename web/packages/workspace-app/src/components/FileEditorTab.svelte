@@ -195,6 +195,7 @@
   import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
   import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
+  import { notePersonWrite } from "../state/closePreflight.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -356,8 +357,11 @@
   //
   // While a close holds the editors frozen, a text editor is not read: the
   // frozen editor drops what it reads and then answers that nothing is left,
-  // so the input would be lost and counted as read. The hold answers that
-  // the input is not read instead, and what the editor holds stays with it.
+  // so the input would be lost and counted as read. The hold asks the editor
+  // whether it holds input without having it read: input it holds counts as
+  // not read and stays with it, and an editor that holds none counts as
+  // read, so a flush that lands while the close decides does not fail the
+  // close over input nobody typed.
   $effect(() =>
     registerPendingEditFlush(tab.id, {
       send: () => {
@@ -368,15 +372,20 @@
       },
       hold: () => {
         const canvasUncaptured = canvasRef?.holdPendingEdits() === true;
-        if (editorsFrozen()) return canvasUncaptured || wysiwygRef !== undefined || sourceRef !== undefined;
+        if (editorsFrozen()) return canvasUncaptured || wysiwygRef?.inputPending() === true || sourceRef?.inputPending() === true;
         const wysiwygUnread = wysiwygRef?.drainInput() === true;
         const sourceUnread = sourceRef?.drainInput() === true;
         return canvasUncaptured || wysiwygUnread || sourceUnread;
       },
     }),
   );
-  // The person's own edit in an editor or a board of this tab.
-  const countLocalEdit = () => bumpLocalEdit(tab.tabLifetimeId);
+  // The person's own edit in an editor or a board of this tab. It also ends
+  // the wait of a close the host reported and never froze, which holds this
+  // tab's autosave until then: the person went on with the tab.
+  const countLocalEdit = () => {
+    bumpLocalEdit(tab.tabLifetimeId);
+    notePersonWrite(tab.tabLifetimeId);
+  };
   // Whether a close holds this tab's editors frozen. Each editor asks for
   // this tab alone, so a close of another pane's tab leaves them writable.
   const editorsFrozen = () => isLifetimeFrozen(tab.tabLifetimeId);

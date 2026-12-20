@@ -8,7 +8,10 @@
 // reports its hold as uncaptured, so a close's capture check stops before it
 // freezes anything, whether or not the drawing's copy was already kept.
 // A text editor a close holds frozen is not read: input it has not read stays
-// with it and counts as not read, at a recovery flush and at a send.
+// with it and counts as not read, at a recovery flush and at a send. One
+// that holds no input counts as read, so a flush that lands behind a close's
+// barrier leaves the close's later check standing; where the editor cannot
+// tell whether it holds input, it counts as not read.
 
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
@@ -53,7 +56,15 @@ import { boardPropsFromRender, excalidrawBoard } from "../__tests__/excalidrawLi
 import { installRecovery } from "../__tests__/recoveryStorage";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
-import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
+import { closeBarrierOp, isLifetimeFrozen, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
+import {
+  beginLocalClose,
+  checkLocalClose,
+  drainLocalClose,
+  finishLocalClose,
+  recordLocalConsent,
+  resetClosePreflightForTests,
+} from "../state/closePreflight.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import { copyStatus, flushEditsToRecovery, inputUncaptured, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
@@ -86,6 +97,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  resetClosePreflightForTests();
   const op = closeBarrierOp();
   if (op !== null) lowerCloseBarrier(op);
   for (const component of mounted.splice(0)) unmount(component);
@@ -250,6 +262,65 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab's input its editor has n
     await settle(1);
 
     expect({ notRead, text: tab.content }).toEqual({ notRead: false, text: "helloX" });
+  });
+});
+
+describe.each(["source", "wysiwyg"] as const)("a %s tab a close holds frozen whose editor holds no input", (mode) => {
+  test("counts as read, at a recovery flush and by the tab's hold", async () => {
+    stopRecovery = installRecovery();
+    const [{ tab }] = await host(fileTab({ id: "quiet-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    flushEditsToRecovery();
+
+    expect({ notRead: inputUncaptured(tab.tabLifetimeId), held: holdTabEdits(tab.id), text: tab.content }).toEqual({
+      notRead: false,
+      held: false,
+      text: "hello",
+    });
+  });
+
+  test("counts as not read while its editor cannot tell whether it holds input, and as read once it can", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "blind-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    // The view's way of scheduling its next read, gone as after an upgrade
+    // that renames it.
+    const observer = (editorView(target) as unknown as { observer: { flushSoon?: unknown } }).observer;
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    observer.flushSoon = undefined;
+    const blind = holdTabEdits(tab.id);
+    delete observer.flushSoon;
+
+    expect({ blind, seeing: holdTabEdits(tab.id) }).toEqual({ blind: true, seeing: false });
+  });
+});
+
+describe.each(["source", "wysiwyg"] as const)("a close's later check of a %s tab, after a recovery flush landed behind the barrier its first check raised", (mode) => {
+  /// A close of the tab taken to its first check, which raises the barrier
+  /// over the tab; then a recovery flush, as a page hide runs one, after
+  /// `between`; then the close's next check. The editor takes the freeze as
+  /// the check's turn ends, before anything can be typed into it.
+  async function laterCheck(between: (view: EditorView) => void) {
+    stopRecovery = installRecovery();
+    const [{ tab, target, pane }] = await host(fileTab({ id: "checked-tab", path: PATH, mode, content: "hello, not saved", saved: "hello" }));
+    const close = beginLocalClose([tab.tabLifetimeId], [pane])!;
+    recordLocalConsent(close, (await drainLocalClose(close))!);
+    const first = checkLocalClose(close, { needStored: false }).kind;
+    const frozen = isLifetimeFrozen(tab.tabLifetimeId);
+    await settle(1);
+    between(editorView(target));
+    flushEditsToRecovery();
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+    return { first, frozen, later, text: tab.content };
+  }
+
+  test("holds when nothing was typed", async () => {
+    expect(await laterCheck(() => {})).toEqual({ first: "ok", frozen: true, later: "ok", text: "hello, not saved" });
+  });
+
+  test("stops on input typed into the frozen editor, which nothing read", async () => {
+    expect(await laterCheck((view) => typeIntoDom(view, "X"))).toEqual({ first: "ok", frozen: true, later: "input", text: "hello, not saved" });
   });
 });
 

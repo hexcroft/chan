@@ -93,7 +93,6 @@ import {
   flushEditsToRecovery,
   holdClassicWrites,
   holdTabEdits,
-  isClassicSaveRunning,
   layout,
   openFileTabs,
   releaseClassicWrites,
@@ -858,11 +857,13 @@ function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null)
   });
 }
 
-/// The sentence a question adds while a classic save of a tab it names at
-/// risk is still running as it is shown: that save was not waited out, and
-/// it may still write the tab's text.
+/// The sentence a question adds while a save of a tab it names at risk is
+/// still out as it is shown and can still write the tab's text by a request
+/// of its own: that save was not waited out. A save still with the tab's
+/// live session is not one: the session writes for it, and the reading
+/// already answers for the session.
 function saveSentence(reading: CloseReading): string | null {
-  return reading.tabs.some((t) => t.needsCopy && isClassicSaveRunning(t.tabId)) ? SAVE_RUNNING_SENTENCE : null;
+  return reading.tabs.some((t) => t.needsCopy && runningClassicSave(t.tabId) !== null) ? SAVE_RUNNING_SENTENCE : null;
 }
 
 /// The person's answer to the host's question. Cancel resolves at once. Any

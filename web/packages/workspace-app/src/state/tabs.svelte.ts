@@ -5020,7 +5020,8 @@ function settledBy(waits: readonly Promise<unknown>[], deadline: number): Promis
 /// already running, all within the drain's budget; then the reading of the
 /// targets as they are.
 /// The save's outcome is read from the tab, never from the save's answer.
-/// Null once the close is no longer the page's (a host request took over).
+/// Null once the close is no longer the page's (a host request took over),
+/// also when it was taken while the close waited on a save.
 async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true): Promise<CloseReading | null> {
   // The drain reads the editors' input and sends it before its first wait,
   // so a save started below writes what the editors held.
@@ -5046,6 +5047,11 @@ async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true):
   }
   if (waits.length > 0) await settledBy(waits, owned.deadline);
   if ((await drained) === null) return null;
+  // The drain can answer before a save it did not wait on ends, and a host
+  // request that comes in between takes the page from this close. The drain
+  // is asked again once the saves ended: it answers only for a close the
+  // page still holds, so one that was displaced asks the person nothing.
+  if (waits.length > 0 && (await owned.cp.drainLocalClose(owned.close)) === null) return null;
   return owned.state.readClose({ kind: "lifetimes", lifetimes: owned.lifetimes });
 }
 

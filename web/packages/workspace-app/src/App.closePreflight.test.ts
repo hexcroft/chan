@@ -6,28 +6,31 @@
 // tabs' edits only in the close's own drain and asks the window's
 // question, which names the tabs at risk. A window whose desktop the page
 // could not read is never discarded by the title bar's close, even empty:
-// the close is refused with a status line. Closing the last pane of the
-// window is the window's close alone, asked as the title bar's close asks,
-// with no pane question before or after it. The terminal exit the app asks
-// about at its boot, with none pending, says nothing.
+// the page sends no DELETE for its session and the close is refused with a
+// status line. Closing the last pane of the window is the window's close
+// alone, asked as the title bar's close asks, with no pane question before
+// or after it. The terminal exit the app asks about at its boot, with none
+// pending, says nothing.
 //
 // A fake desktop answers each invoke; the real app runs over the in-memory
-// demo transport.
+// demo transport, and over a recorded one where a test reads the requests
+// the page sends.
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./terminal/backend", async (original) =>
   (await import("./__tests__/ghosttyTab")).ghosttyBackendModule(original));
 
 import { fakeHost, type FakeHost } from "./__tests__/closePreflightHost";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
+import { json, recordRequests } from "./__tests__/fetch";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { api } from "./api/client";
 import { resetHostVocabularyForTests } from "./api/nativeVocabulary";
 import { resolveConfirm } from "./state/confirm.svelte";
 import { registerPendingEditFlush } from "./state/tabs.svelte";
-import { ui } from "./state/store.svelte";
+import { __testResetSessionDiscarded, __testResetSessionWrites, ui } from "./state/store.svelte";
 
 stubAppEnvironment();
 
@@ -60,10 +63,6 @@ async function drain(turns = 6): Promise<void> {
   for (let i = 0; i < turns; i += 1) await settle();
 }
 
-beforeEach(() => {
-  vi.spyOn(api, "deleteSession");
-});
-
 afterEach(async () => {
   resolveConfirm(false);
   await unmountApp();
@@ -71,6 +70,8 @@ afterEach(async () => {
   cp.resetClosePreflightForTests();
   host?.remove();
   resetHostVocabularyForTests();
+  __testResetSessionDiscarded();
+  __testResetSessionWrites();
   vi.restoreAllMocks();
 });
 
@@ -195,11 +196,14 @@ describe("the app on a desktop the page could not read", () => {
     await boot(null);
     resetLayout([]);
     await drain();
+    // The session's discard goes out as a request of its own, so the count
+    // is of what the page sends from here on.
+    const requests = recordRequests(() => json({}));
     hostCommand("app.window.confirmClose");
     await drain();
 
     expect({
-      deletes: vi.mocked(api.deleteSession).mock.calls.length,
+      deletes: requests.filter((r) => r.path === "/api/session" && r.method === "DELETE").length,
       closes: host.commands().filter((c) => c === "request_close_window" || c === "answer_window_close"),
       status: document.querySelector(".close-status")?.textContent?.trim() ?? ui.status,
     }).toEqual({

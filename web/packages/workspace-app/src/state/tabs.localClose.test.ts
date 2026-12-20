@@ -5,12 +5,14 @@
 // its questions, the capture check that freezes the close's own tabs only,
 // the steps that cannot be undone re-checked one by one, the discard of the
 // departing tabs' recovery copies with their removal, and the classic writes
-// the close holds from its drain to its end. Each page here is a fresh load
-// over the shared jsdom storage (`recoveryHarness`).
+// the close holds from its drain to its end. A close a host request took the
+// page from, also while the close waited on its own save, asks the person
+// nothing afterwards. Each page here is a fresh load over the shared jsdom
+// storage (`recoveryHarness`).
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { deferred } from "../__tests__/closePreflightHost";
+import { deferred, fakeHost, type FakeHost } from "../__tests__/closePreflightHost";
 import { FakeLockManager } from "../__tests__/fakeLocks";
 import { closePages, openPage, recoveryKeys, stored, type Page } from "../__tests__/recoveryHarness";
 import { newUuid } from "./ids";
@@ -26,6 +28,7 @@ const WRITTEN = { mtime: 200, mtime_ns: "200000000000" };
 
 let manager: FakeLockManager;
 let controller: Controller | null = null;
+let host: FakeHost | null = null;
 
 beforeEach(() => {
   manager = new FakeLockManager();
@@ -35,6 +38,8 @@ beforeEach(() => {
 afterEach(() => {
   controller?.resetClosePreflightForTests();
   controller = null;
+  host?.remove();
+  host = null;
   closePages();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -662,6 +667,59 @@ describe("a pane's close whose tab is another by the time it is answered", () =>
     const closed = await closing;
 
     expect({ closed, open: (b.p.tabs.layout.nodes[b.paneA] as LeafNode | undefined)?.tabs.map((t) => t.id) ?? [] }).toEqual({ closed: true, open: [] });
+  });
+});
+
+describe("a close a host request took the page from while the close's own save was out", () => {
+  test.each([
+    ["a tab's close", (b: Booted) => b.p.tabs.closeTab(b.paneA, "t1")],
+    ["a pane's close", (b: Booted) => b.p.tabs.closePane(b.paneA)],
+  ])("%s asks nothing once that save ends: the tab stays open with its edits", async (_name, close) => {
+    host = fakeHost();
+    const b = await boot([fileTabOf("t1", "notes/a.md", "saved\ntyped one\n", SAVED, { savedMtimeNs: "100" })]);
+    await vi.waitFor(() => expect(b.cp.closeDocumentId()).not.toBeNull());
+    const out = deferred<never>();
+    const write = vi.spyOn(b.api, "write").mockImplementation(() => out.promise);
+    const closing = close(b);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    const before = b.p.confirm.confirmState.open;
+    host.request({ requestId: "r-quit", documentId: b.cp.closeDocumentId(), action: "quit", mode: "report_only", drainMs: 0, activeTransfer: "none" });
+    await vi.waitFor(() => expect(host!.reports()).toHaveLength(1));
+    const reported = host.reports().map((r) => [r.phase, r.unconfirmedCount, r.decision]);
+    out.reject(new b.errors.ApiError(500, "write failed", { code: "io" }));
+    await turns(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await turns(200);
+    const asked = b.p.confirm.confirmState.open ? b.p.confirm.confirmState.message : null;
+    if (b.p.confirm.confirmState.open) b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ before, reported, asked, open: b.p.harness.readTab("t1") !== undefined, text: b.p.harness.readTab("t1")?.content }).toEqual({
+      before: false,
+      reported: [["done", 1, null]],
+      asked: null,
+      open: true,
+      text: "saved\ntyped one\n",
+    });
+  });
+
+  test("a close no host request met still asks once its save was refused", async () => {
+    host = fakeHost();
+    const b = await boot([fileTabOf("t1", "notes/a.md", "saved\ntyped one\n", SAVED, { savedMtimeNs: "100" })]);
+    await vi.waitFor(() => expect(b.cp.closeDocumentId()).not.toBeNull());
+    const out = deferred<never>();
+    const write = vi.spyOn(b.api, "write").mockImplementation(() => out.promise);
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    out.reject(new b.errors.ApiError(500, "write failed", { code: "io" }));
+    const message = await asked(b.p);
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ message, open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      message: "a.md was not saved because the save request failed (write failed). Its changes will be lost.",
+      open: true,
+    });
   });
 });
 

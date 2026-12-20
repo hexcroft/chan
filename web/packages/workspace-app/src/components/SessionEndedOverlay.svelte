@@ -9,7 +9,7 @@
   import { windowLifecycle } from "../state/windowLifecycle.svelte";
   import { clientSession, reconnectClient } from "../state/clientSession.svelte";
   import { setCoverBlocking, topCoverRoot } from "../state/store.svelte";
-  import { mayFocus, registerKeyboardTaker } from "../state/keyboardOwner.svelte";
+  import { coverTabRing, mayFocus, registerKeyboardTaker, stepTabRing } from "../state/keyboardOwner.svelte";
 
   let overlayEl: HTMLDivElement | null = $state(null);
   let closeBtn: HTMLButtonElement | null = $state(null);
@@ -77,10 +77,14 @@
     }
   }
 
+  // Tab stays on this cover's button, never reaching the dead UI behind,
+  // unless a close's recovery notice paints over the cover: then it walks on
+  // through the notice's Copy text and Download and back round, since those
+  // are the only way a tab's text leaves a page that has stopped writing.
   function trapTab(e: KeyboardEvent): void {
     if (e.key !== "Tab") return;
     e.preventDefault();
-    closeBtn?.focus();
+    stepTabRing(coverTabRing(overlayEl), e.shiftKey);
   }
 </script>
 
