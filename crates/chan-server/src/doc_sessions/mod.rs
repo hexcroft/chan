@@ -2747,16 +2747,18 @@ impl NotRecorded {
 /// `text` with every absolute place on the server it names in `workspace`
 /// cut down to what follows it, so a page is told a file by its name inside
 /// them: the editor-session store's root, the workspace's metadata root, the
-/// chan home and the workspace's root, the longest first. A place named
-/// alone becomes `.`. Both the shown form of a place and its quoted form
-/// (`{:?}`) are cut.
+/// chan home and both the registered and canonical workspace roots, the
+/// longest first. A place named alone becomes `.`. Both the shown form of
+/// a place and its quoted form (`{:?}`) are cut.
 fn without_server_places(text: &str, workspace: &Workspace) -> String {
     let paths = workspace.paths();
+    let canonical = workspace.canonical_root();
     let mut places: Vec<&std::path::Path> = [
         Some(paths.editor_sessions.as_path()),
         Some(paths.root.as_path()),
         paths.root.ancestors().nth(2),
         Some(workspace.root()),
+        Some(canonical.as_path()),
     ]
     .into_iter()
     .flatten()
@@ -40106,6 +40108,35 @@ mod tests {
             println!(
                 "SEEN=told {}",
                 told.map(|(_, words)| words).unwrap_or_default()
+            );
+        }
+
+        /// The registered root can acquire a symlinked parent before open.
+        /// A fault can name either spelling of the same file.
+        #[cfg(unix)]
+        #[test]
+        fn a_fault_names_a_file_inside_the_canonical_workspace_root() {
+            let cfg = TempDir::new().unwrap();
+            let tree = TempDir::new().unwrap();
+            let parent = tree.path().join("registered");
+            let moved = tree.path().join("moved");
+            let root = parent.join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+            lib.register_workspace(&root).unwrap();
+            std::fs::rename(&parent, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &parent).unwrap();
+            let ws = lib.open_workspace(&root).unwrap();
+            let canonical = ws.canonical_root();
+            assert_ne!(ws.root(), canonical.as_path());
+            let fault = format!(
+                "cannot sync {} or {:?}",
+                canonical.join("a.md").display(),
+                ws.root().join("a.md")
+            );
+            assert_eq!(
+                without_server_places(&fault, &ws),
+                r#"cannot sync a.md or "a.md""#
             );
         }
 
