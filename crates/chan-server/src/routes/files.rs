@@ -1980,7 +1980,9 @@ pub async fn api_resolve_session_conflict(
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
                     ConflictResolutionAction::Reload => {
-                        session.reload_from_disk(&workspace, editors, &chosen).await
+                        session
+                            .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
+                            .await
                     }
                     ConflictResolutionAction::Overwrite => {
                         session

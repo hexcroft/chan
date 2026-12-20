@@ -6091,6 +6091,8 @@ impl DocSession {
     /// sync that fails, refuses the reload with nothing changed; `Unknown`
     /// commits all the same.
     ///
+    /// A reload asked while a flush's intent is outstanding settles it first,
+    ///
     /// A file whose text the session does not admit under the write budget
     /// the file's size leaves ([`admitted_within`]) refuses the reload with
     /// nothing changed, as a file it cannot read does, once the reload's
@@ -6099,11 +6101,14 @@ impl DocSession {
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
     ) -> Resolution {
         let io = self.lock_io().await;
-        let (resolution, _io) = self.reload_locked(workspace, editors, chosen, io).await;
+        let (resolution, _io) = self
+            .reload_locked(workspace, self_writes, editors, chosen, io)
+            .await;
         #[cfg(test)]
         if resolution == Resolution::Resolved {
             self.wait_at_resolve_gate().await;
@@ -6136,10 +6141,30 @@ impl DocSession {
     async fn reload_locked(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
         mut io: IoGuard,
     ) -> (Resolution, IoGuard) {
+        let refused = self.reload_refusal(&self.lock_state(), editors, chosen);
+        if let Some(refused) = refused {
+            return (refused, io);
+        }
+        // The slot is waited for here only where the state says it holds an
+        // intent: a reload with none takes the slot after its read and its
+        // decision, so it waits behind a push's step only to commit.
+        let intent = self.lock_state().intent_outstanding;
+        if intent {
+            let settled;
+            (settled, io) = settle_first(self, workspace, self_writes, io).await;
+            if settled == Settle::Outstanding {
+                tracing::warn!(
+                    path = %self.path,
+                    "a reload met a flush's intent it could not settle; the reload is refused"
+                );
+                return (Resolution::Failed, io);
+            }
+        }
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
         let read = tokio::task::spawn_blocking(move || read_disk(&ws, &path)).await;
@@ -11345,7 +11370,12 @@ pub(crate) async fn characterization_http_trace(
 
     assert_eq!(
         session
-            .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+            .reload_from_disk(
+                &workspace,
+                &SelfWrites::new(),
+                &Freezes::default(),
+                &ChosenOver::UNNAMED
+            )
             .await,
         Resolution::Resolved
     );
@@ -12581,7 +12611,12 @@ mod tests {
         fx.external_write("a.md", "a\nB\nc\n");
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -13036,7 +13071,12 @@ mod tests {
 
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -13164,7 +13204,12 @@ mod tests {
         fx.external_write("a.md", disk_two);
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -14275,7 +14320,12 @@ mod tests {
         fx.external_write("a.md", "reloaded");
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -14283,7 +14333,12 @@ mod tests {
         // An unchanged reload answers with a snapshot.
         assert_eq!(
             ha.session()
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -15151,7 +15206,12 @@ mod tests {
         drop(handle);
         backdate_detach(&session);
         let resolution = session
-            .reload_from_disk(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
+            .reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         fx.registry.reap_pass();
         session.persist_recovery(&fx.workspace).await;
@@ -15256,6 +15316,7 @@ mod tests {
                         session
                             .reload_from_disk(
                                 &fx.workspace,
+                                &fx.self_writes,
                                 fx.registry.freezes(),
                                 &ChosenOver::UNNAMED,
                             )
@@ -15339,7 +15400,12 @@ mod tests {
             let workspace = Arc::clone(&fx.workspace);
             tokio::spawn(async move {
                 session
-                    .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                    .reload_from_disk(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
                     .await
             })
         };
@@ -15456,7 +15522,12 @@ mod tests {
         assert!(session.closed.load(Ordering::Relaxed), "fixture: closed");
         let record_before = record_on_disk(&fx, "a.md");
         let resolution = session
-            .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+            .reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         assert_eq!(
             (
@@ -15505,7 +15576,12 @@ mod tests {
             )
             .await;
         let reload = session
-            .reload_from_disk(&fx.workspace, fx.registry.freezes(), &ChosenOver::UNNAMED)
+            .reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            )
             .await;
         let overwrite = session
             .overwrite_conflict(
@@ -16055,7 +16131,12 @@ mod tests {
                 tokio::spawn(async move {
                     if reload {
                         session
-                            .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                            .reload_from_disk(
+                                &workspace,
+                                &SelfWrites::new(),
+                                &Freezes::default(),
+                                &ChosenOver::UNNAMED,
+                            )
                             .await;
                     } else {
                         reconcile_session(&session, &workspace).await;
@@ -19293,7 +19374,12 @@ mod tests {
         let session = restarted.get("a.md").unwrap();
         assert_eq!(
             session
-                .reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
                 .await,
             Resolution::Resolved
         );
@@ -24241,6 +24327,7 @@ mod tests {
         async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
             bounded(session.reload_from_disk(
                 &fx.workspace,
+                &fx.self_writes,
                 &Freezes::default(),
                 &ChosenOver::UNNAMED,
             ))
@@ -24267,7 +24354,12 @@ mod tests {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
                 session
-                    .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                    .reload_from_disk(
+                        &workspace,
+                        &SelfWrites::new(),
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    )
                     .await
             })
         }
@@ -25324,10 +25416,11 @@ mod tests {
         /// A reconcile that reads the file holding a maybe-published intent's
         /// own bytes (a flush whose writer answered `Unknown`) changes
         /// nothing: no adoption, the session unwritten and its pair kept, the
-        /// intent in the slot. A reload that takes the file's text leaves the
-        /// session as it leaves it with none, clean over the file's text and
-        /// its pair invalidated, keeps the intent in the slot as maybe
-        /// published, and writes nothing to the file.
+        /// intent in the slot, the file untouched. A reload asked over the
+        /// file the intent was captured over settles the intent first: it
+        /// publishes the intent's bytes again, which leaves the session clean
+        /// over them and its pair gone, and then takes the file, which holds
+        /// those bytes.
         #[tokio::test]
         async fn an_adoption_and_a_reload_over_a_maybe_published_intent_keep_it_and_write_nothing()
         {
@@ -25345,10 +25438,11 @@ mod tests {
                 } else {
                     Some(reload(&session, &fx).await)
                 };
-                let text = if site == "adoption" {
-                    "hello!"
+                let adoption = site == "adoption";
+                let held = if adoption {
+                    (Some((intent, IntentNote::MaybePublished)), true)
                 } else {
-                    "hello"
+                    (None, false)
                 };
                 assert_eq!(
                     (
@@ -25356,20 +25450,22 @@ mod tests {
                         state_of(&session),
                         pair_on_disk(&fx, "a.md").0.is_some(),
                         intent_held(&session),
-                        file_at(&fx, "a.md")
+                        file_at(&fx, "a.md") == file,
+                        file_at(&fx, "a.md").0
                     ),
                     (
-                        (site == "reload").then_some(Resolution::Resolved),
+                        (!adoption).then_some(Resolution::Resolved),
                         (
-                            text.to_string(),
-                            if site == "adoption" { "dirty" } else { "clean" }
+                            "hello!".to_string(),
+                            if adoption { "dirty" } else { "clean" }
                         ),
-                        site == "adoption",
-                        (Some((intent, IntentNote::MaybePublished)), true),
-                        file
+                        adoption,
+                        held,
+                        adoption,
+                        "hello!".to_string()
                     ),
                     "{site}: (the reload, the session, the record kept, the slot's intent \
-                     and the state's mark, the file and its time)"
+                     and the state's mark, the file and its time unchanged, the file's text)"
                 );
             }
         }
@@ -26194,6 +26290,7 @@ mod tests {
             );
             let resolution = bounded(session.reload_from_disk(
                 &fx.workspace,
+                &fx.self_writes,
                 &Freezes::default(),
                 &ChosenOver::UNNAMED,
             ))
@@ -26582,6 +26679,7 @@ mod tests {
             let (_handle, session) = clean_over(&fx, &file, &control).await;
             let resolution = bounded(session.reload_from_disk(
                 &fx.workspace,
+                &fx.self_writes,
                 &Freezes::default(),
                 &ChosenOver::UNNAMED,
             ))
@@ -26607,6 +26705,7 @@ mod tests {
                 let _frozen = fx.registry.freeze();
                 bounded(session.reload_from_disk(
                     &fx.workspace,
+                    &fx.self_writes,
                     fx.registry.freezes(),
                     &ChosenOver::UNNAMED,
                 ))
@@ -28346,6 +28445,7 @@ mod tests {
         async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
             bounded(session.reload_from_disk(
                 &fx.workspace,
+                &fx.self_writes,
                 &Freezes::default(),
                 &ChosenOver::UNNAMED,
             ))
@@ -31011,6 +31111,49 @@ mod tests {
             );
         }
 
+        /// The target's bytes under a time the stat cannot give, with the
+        /// head moved on: the writer could publish nothing over that file, so
+        /// the read supersedes the intent at once and the session enters the
+        /// conflict over it; a reload asked then is taken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_target_with_no_usable_time_supersedes_the_intent_at_once() {
+            let name = "timeless.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, session, _seam) = unknown_at_the_name(&fx, name).await;
+            assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())");
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(fx.root.path().join(name))
+                .unwrap();
+            file.set_times(
+                std::fs::FileTimes::new().set_modified(UNIX_EPOCH - Duration::from_secs(86_400)),
+            )
+            .unwrap();
+            assert_eq!(
+                fx.workspace.stat(name).unwrap().mtime_ns,
+                None,
+                "fixture: no usable time"
+            );
+            reconcile_once(&session, &fx).await;
+            let entered = (conflict_of(&session), note(&session));
+            let reloaded = bounded(session.reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await;
+            assert_eq!(
+                (entered, reloaded, state_of(&session)),
+                (
+                    (Some(content_hash("helloX")), None),
+                    Resolution::Resolved,
+                    ("helloX".to_string(), false)
+                ),
+                "((the conflict's side, note), the reload, (text, unwritten))"
+            );
+        }
+
         /// With the flusher's tick stopped, a watcher's event over another
         /// file at the old file's time, under a maybe-published intent, reads
         /// it: no stat's token stands for a read, and it is left pending.
@@ -31033,6 +31176,57 @@ mod tests {
                 Some((content_hash("X"), Some(token))),
                 "the pending read"
             );
+        }
+
+        /// The file truncated to nothing under a maybe-published intent is
+        /// not refused as a placeholder: once it has held, the session enters
+        /// the conflict over it, the intent gone, and a reload or an
+        /// overwrite asked then is taken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_empty_file_that_has_held_supersedes_the_intent() {
+            for (name, resolve) in [
+                ("empty-reload.md", "reload"),
+                ("empty-keep.md", "overwrite"),
+            ] {
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, session, _seam) = unknown_before_the_name(&fx, name).await;
+                fx.external_write(name, "");
+                reconcile_held(&session, &fx).await;
+                let entered = (
+                    conflict_of(&session),
+                    note(&session),
+                    intent_in_store(&fx, name),
+                );
+                let resolved = if resolve == "reload" {
+                    bounded(session.reload_from_disk(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    ))
+                    .await
+                } else {
+                    bounded(session.overwrite_conflict(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &Freezes::default(),
+                        &ChosenOver::UNNAMED,
+                    ))
+                    .await
+                };
+                let kept = if resolve == "reload" { "" } else { "helloX" };
+                assert_eq!(
+                    (entered, resolved, file_of(&fx, name), state_of(&session)),
+                    (
+                        (Some(content_hash("")), None, None),
+                        Resolution::Resolved,
+                        kept.to_string(),
+                        (kept.to_string(), false)
+                    ),
+                    "{resolve}: ((the conflict's side, note, intent in the store), the \
+                     resolution, the file, (text, unwritten))"
+                );
+            }
         }
 
         /// A conflicted session under a maybe-published intent, the state an
@@ -31419,6 +31613,114 @@ mod tests {
                 "(an absence pending once the file is back, then once it is gone again, the \\
                  conflict, note)"
             );
+        }
+
+        /// A reload over a flush's intent that may have been published, with
+        /// the head moved on past it: once the reload that settled the intent
+        /// commits, the slot holds none and flusher passes after it publish
+        /// nothing, so the file stays the text the reload took, the one the
+        /// person chose. Settled by its bytes, at the name, published again,
+        /// or superseded by another program's text that has held. A reload
+        /// refused while the intent stands (its republication refused)
+        /// changes nothing, in the session or the store, and arms no mark.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_that_settled_an_intent_leaves_nothing_for_a_later_pass() {
+            for row in ["target", "superseded", "refused"] {
+                let name: &'static str = match row {
+                    "target" => "settled-target.md",
+                    "superseded" => "settled-superseded.md",
+                    _ => "settled-refused.md",
+                };
+                let fx = fixture(&[(name, "hello")]);
+                // The publication calls of `name`, counted by the seam that
+                // answered the flush.
+                type Count = Box<dyn Fn() -> usize>;
+                let (handle, session, published) = if row == "superseded" {
+                    let (handle, session, seam) = unknown_before_the_name(&fx, name).await;
+                    (handle, session, Box::new(move || seam.publishes()) as Count)
+                } else {
+                    let (handle, session, seam) = unknown_at_the_name(&fx, name).await;
+                    (handle, session, Box::new(move || seam.seen().0) as Count)
+                };
+                assert_eq!(
+                    append(&handle, &fx, 1, "Y").await,
+                    "Ok(())",
+                    "{row}: fixture: Y"
+                );
+                let refusing =
+                    (row == "refused").then(|| WriterSeam::new(&fx, name, At::TempSync, false));
+                if row == "superseded" {
+                    fx.external_write(name, "theirs");
+                    reconcile_once(&session, &fx).await;
+                    backdate_pending_fold(&session);
+                }
+                let stored = || (record_in_store(&fx, name), intent_in_store(&fx, name));
+                let before = (stored(), published());
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED,
+                ))
+                .await;
+                let reload = (
+                    reloaded,
+                    state_of(&session),
+                    note(&session),
+                    file_of(&fx, name),
+                    recovery::marked(&fx.workspace, name),
+                    published() - before.1,
+                );
+                if let Some(refusing) = refusing {
+                    assert_eq!(
+                        (reload, stored() == before.0, refusing.fired()),
+                        (
+                            (
+                                Resolution::Failed,
+                                ("helloXY".to_string(), true),
+                                Some(IntentNote::MaybePublished),
+                                "helloX".to_string(),
+                                false,
+                                0
+                            ),
+                            true,
+                            1
+                        ),
+                        "{row}: ((the reload, (text, unwritten), note, file, marked, \
+                         publications), the store unchanged, the refusing seam fired)"
+                    );
+                    continue;
+                }
+                let (taken, publications) = if row == "target" {
+                    ("helloX", 1)
+                } else {
+                    ("theirs", 0)
+                };
+                pass(&fx).await;
+                pass(&fx).await;
+                assert_eq!(
+                    (
+                        reload,
+                        (note(&session), file_of(&fx, name), published() - before.1),
+                        stored().1
+                    ),
+                    (
+                        (
+                            Resolution::Resolved,
+                            (taken.to_string(), false),
+                            None,
+                            taken.to_string(),
+                            false,
+                            publications
+                        ),
+                        (None, taken.to_string(), publications),
+                        None
+                    ),
+                    "{row}: ((the reload, (text, unwritten), note, file, marked, publications \
+                     since the fixture), after two passes (note, file, publications since the \
+                     fixture), intent in the store)"
+                );
+            }
         }
     }
 
@@ -32277,6 +32579,7 @@ mod tests {
                 let republished = (note(&session), limits(&session), caps(&session));
                 let reloaded = bounded(session.reload_from_disk(
                     &fx.workspace,
+                    &fx.self_writes,
                     &Freezes::default(),
                     &ChosenOver::UNNAMED,
                 ))
@@ -32448,6 +32751,7 @@ mod tests {
                         }
                         let reloaded = bounded(session.reload_from_disk(
                             &fx.workspace,
+                            &fx.self_writes,
                             &Freezes::default(),
                             &ChosenOver::UNNAMED,
                         ))
@@ -35430,7 +35734,12 @@ mod tests {
             let marked_before = marked(&fx);
             let resolution = tokio::time::timeout(
                 GATE_BOUND,
-                session.reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED),
+                session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED,
+                ),
             )
             .await
             .expect("the reload ends");
@@ -36255,8 +36564,12 @@ mod tests {
                 "the reload's removal failed",
             );
             let editors = Freezes::default();
-            let resolution =
-                session.reload_from_disk(&fx.workspace, &editors, &ChosenOver::UNNAMED);
+            let resolution = session.reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                &editors,
+                &ChosenOver::UNNAMED,
+            );
             let resolution = tokio::time::timeout(GATE_BOUND, resolution)
                 .await
                 .expect("the reload ends");
