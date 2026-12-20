@@ -123,9 +123,9 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [creates and uploads that replace][filesafety] | built | landed |
 | [rename compares two versions][renameversions] | part built | build last |
-| [a push acked before it is durable][durableack] | not started | build |
-| [version and id end with the object][lineage] | not started | build |
-| [lost answers settled by inference][settlement] | not started | build |
+| [a push acked before it is durable][durableack] | built | landed |
+| [version and id end with the object][lineage] | not started | review |
+| [lost answers settled by inference][settlement] | not started | review |
 | [edits live in an editor mount][replica] | part built | build |
 | [one recovery copy per file][recoverycopy] | part built | build |
 | [a late classic save doubles][latesave] | not started | build |
