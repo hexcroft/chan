@@ -9341,11 +9341,57 @@ async fn flush_task(
         session.note_flush_failure(error);
         return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
     }
-    let ws = Arc::clone(&workspace);
+    let publication = Publication {
+        text,
+        expected_mtime_ns,
+        expected_disk,
+        epoch,
+        intent,
+    };
+    let (flushed, io) = publish(&session, &workspace, publication, attempt, io).await;
+    (FlushEnd::Write(flushed), io)
+}
+
+/// What one publication of an intent's bytes is handed: the bytes, the
+/// compare-and-swap they are written under, and the intent they are.
+struct Publication {
+    /// The exact bytes the writer is handed, the text of `epoch`.
+    text: Arc<str>,
+    expected_mtime_ns: Option<i64>,
+    expected_disk: Option<String>,
+    epoch: u64,
+    /// The intent the slot holds for these bytes.
+    intent: journal::Intent,
+}
+
+/// Steps 6 and 7 of a flush ([`flush_task`]): the file's write with the
+/// reported writer, in a job that owns `io` for the write, without the slot;
+/// then, under one hold of the slot, the writer's answer noted and acted on
+/// as the slot's note of the intent says. Success runs
+/// [`DocSession::finish_flush`] and then the settlement; `No` withdraws an
+/// open intent, and one that may have published stays unless its creation
+/// could not be made whole on any attempt; `Unknown` keeps the intent, now
+/// maybe published. A `WriteConflict` on `attempt` 0 goes back to the caller,
+/// which reconciles.
+async fn publish(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    publication: Publication,
+    attempt: u32,
+    io: IoGuard,
+) -> (FlushWrite, IoGuard) {
+    let Publication {
+        text,
+        expected_mtime_ns,
+        expected_disk,
+        epoch,
+        intent,
+    } = publication;
+    let ws = Arc::clone(workspace);
     let path = session.path.clone();
     let content = Arc::clone(&text);
     #[cfg(test)]
-    let writer = Arc::clone(&session);
+    let writer = Arc::clone(session);
     #[cfg(test)]
     let file_write_gate = Arc::new(Mutex::new(
         session
@@ -9390,7 +9436,7 @@ async fn flush_task(
             // so with no flush running.
             session.note_flush_failure(join.to_string());
             return (
-                FlushEnd::Write(FlushWrite::Failed { committed: true }),
+                FlushWrite::Failed { committed: true },
                 session.lock_io().await,
             );
         }
@@ -9405,7 +9451,7 @@ async fn flush_task(
     }
     let mut held = SlotHeld::new(
         Arc::clone(&session.record_slot).lock_owned().await,
-        Arc::clone(&session),
+        Arc::clone(session),
     );
     let ours = held
         .slot
@@ -9416,7 +9462,7 @@ async fn flush_task(
         Ok(stat) => {
             session.finish_flush(&mut held.slot, epoch, &stat, &text);
             if let (_, Err(error)) = session
-                .step_and_clean(held, &workspace, Recording::Always)
+                .step_and_clean(held, workspace, Recording::Always)
                 .await
             {
                 tracing::warn!(
@@ -9425,7 +9471,7 @@ async fn flush_task(
                     "a published flush's settlement is not done; the next pass tries again"
                 );
             }
-            (FlushEnd::Write(FlushWrite::Written), io)
+            (FlushWrite::Written, io)
         }
         Err(WriteFailure {
             error,
@@ -9439,7 +9485,7 @@ async fn flush_task(
             session.lock_state().write_budget.stick_open_cap();
             drop(held);
             session.note_flush_failure(error.to_string());
-            (FlushEnd::Write(FlushWrite::Failed { committed: true }), io)
+            (FlushWrite::Failed { committed: true }, io)
         }
         Err(WriteFailure {
             error,
@@ -9455,19 +9501,18 @@ async fn flush_task(
                 && (held.slot.intent_note() == Some(IntentNote::Open)
                     || matches!(error, ChanError::NoReplaceUnsupported { .. }));
             if withdraw {
-                session.withdraw_intent(held, &workspace, &intent).await;
+                session.withdraw_intent(held, workspace, &intent).await;
             } else {
                 session.lock_state().write_budget.drop_open_cap();
                 drop(held);
             }
             match error {
-                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => (
-                    FlushEnd::Write(FlushWrite::Conflict { current_mtime_ns }),
-                    io,
-                ),
+                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => {
+                    (FlushWrite::Conflict { current_mtime_ns }, io)
+                }
                 error => {
                     session.note_flush_failure(error.to_string());
-                    (FlushEnd::Write(FlushWrite::Failed { committed: false }), io)
+                    (FlushWrite::Failed { committed: false }, io)
                 }
             }
         }
