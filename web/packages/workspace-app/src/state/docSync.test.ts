@@ -2609,17 +2609,17 @@ describe("save funnel", () => {
     const started = Date.now();
     const closing = closeTab(pane.id, t.id);
     await vi.dynamicImportSettled();
-    // The close's save waits on a session with no answer, past the close's
-    // drain: the question comes at the drain's bound and says that save may
-    // still complete.
+    // The close starts no save of a tab its session owns: it waits on the
+    // session within its drain, and the question at the drain's bound names
+    // the edits as not confirmed, with no save said to be running.
     await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     expect(confirmState.open).toBe(true);
-    expect(confirmState.message).toContain("A save is still running and may still complete.");
+    expect(confirmState.message).toBe("a.md holds edits that are not confirmed saved. They will be lost.");
     resolveConfirm(false);
     await closing;
-    // The session holds the save at its own bound and says why.
+    // No save was held, so none says why past the session's own bound.
     await vi.advanceTimersByTimeAsync(started + DOC_FLUSH_TIMEOUT_MS + 50 - Date.now());
-    expect(readTab(t.id)!.saveError).toBe("Save unconfirmed: reconnecting. Your text is still in this tab.");
+    expect(readTab(t.id)!.saveError ?? null).toBeNull();
 
     expect(write).not.toHaveBeenCalled();
     expect(readTab(t.id)).toBeDefined();

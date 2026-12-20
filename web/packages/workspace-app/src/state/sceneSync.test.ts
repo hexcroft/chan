@@ -1923,7 +1923,7 @@ describe("a drawing whose server says it could not write a stroke it took, or cl
       before: { unsaved: false, mark: false, line: null, state: "attached" },
       after: { unsaved: true, mark: true, line: errorLine("disk full"), state: "attached" },
       board: { seeded: 1, updates: 0 },
-      close: { asked: true, open: true, writes: 1 },
+      close: { asked: true, open: true, writes: 0 },
     });
   });
 

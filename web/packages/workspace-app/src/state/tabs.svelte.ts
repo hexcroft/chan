@@ -95,6 +95,7 @@ import {
   flushEditsBeforeLeave as leaveWithEditsKept,
   flushEditsToRecovery as storeEditsForRecovery,
   inputUncaptured,
+  isWriteFenced,
   localEditRevision,
   noteInputHold,
   registerRecoveryHost,
@@ -3855,7 +3856,7 @@ async function confirmCloseTabs(
     try {
       await performSave(tab);
     } catch (e) {
-      const live = liveFileTabById(tab.id) ?? tab;
+      const live = tabOfLife(tab) ?? tab;
       live.saveError = classicSaveFailure(e);
     }
     const live = liveFileTabById(tab.id) ?? tab;
@@ -4926,18 +4927,21 @@ function liveTarget(tab: Tab): Tab | null {
 /// a new draft's discard, a stale answer's retry) waits: a save of the tab
 /// runs, or its editor holds input it could not read.
 function automationHeld(t: FileTab): boolean {
-  return untrack(() => savingTabs.has(t.id)) || inputUncaptured(t.tabLifetimeId);
+  return untrack(() => savingTabs.has(t.tabLifetimeId)) || inputUncaptured(t.tabLifetimeId);
 }
 
 /// Whether the close tries its one save of `t`: a tab holding unsaved text,
-/// not loading, with no save running (that one is observed instead). The
-/// save asks a live session first, which flushes what it holds and never
-/// sends a classic write while it is live (`performSaveOnce`). A draft's tab
-/// is saved only where its draft flow would save it: its draft is there, and
-/// it holds text a save can write (not blank, and a drawing that parses).
+/// not loading, with no save running (that one is observed instead), whose
+/// text the classic path writes. A tab a live session owns takes none: its
+/// text reaches the file through that session alone, which the close's drain
+/// sends to and waits on, and a save would wait on the session's flush past
+/// the answer the drain ends at. A draft's tab is saved only where its draft
+/// flow would save it: its draft is there, and it holds text a save can
+/// write (not blank, and a drawing that parses).
 function savesOnClose(t: FileTab): boolean {
   if (t.loading || !isDirty(t)) return false;
-  if (untrack(() => savingTabs.has(t.id))) return false;
+  if (untrack(() => savingTabs.has(t.tabLifetimeId))) return false;
+  if (liveSessionOwnsSaves(t)) return false;
   if (!isDraftTab(t)) return true;
   if (t.fileMissing || t.content.trim().length === 0) return false;
   return !isExcalidraw(t.path) || validateJsonBuffer(t.content) === null;
@@ -4969,7 +4973,7 @@ async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true):
     if (tab.kind !== "file") continue;
     const live = liveFileTabById(tab.id);
     if (live === null) continue;
-    const running = untrack(() => savingTabs.get(live.id));
+    const running = untrack(() => savingTabs.get(live.tabLifetimeId));
     if (running !== undefined) {
       waits.push(running.catch(() => {}));
     } else if (save && savesOnClose(live)) {
@@ -5060,7 +5064,7 @@ async function askBeforeClose(tabs: readonly Tab[], reading: CloseReading, extra
     if (tab.kind !== "file") continue;
     const live = liveFileTabById(tab.id) ?? tab;
     if (!atRisk.has(live.tabLifetimeId)) continue;
-    if (untrack(() => savingTabs.has(live.id))) saveRunning = true;
+    if (untrack(() => savingTabs.has(live.tabLifetimeId))) saveRunning = true;
     if (holdsUnsavedText(live) && (live.loading || live.saveError || live.fileMissing)) refused.push(live);
     else if (holdsMissingFileText(live) || holdsGoneDraftText(live)) onlyCopy.push(live);
     else if (holdsUncheckedFileText(live)) unchecked.push(live);
@@ -5633,7 +5637,7 @@ async function planDraftClose(tab: FileTab, read: () => CloseReading, extra: str
 function notifyUnsaved(tab: FileTab): void {
   const live = liveFileTabById(tab.id) ?? tab;
   if (live.saveError) notify(namedSaveError(live, live.saveError));
-  else if (untrack(() => savingTabs.has(live.id))) notify(`${tabLabel(live)} was not saved because its save is still running.`);
+  else if (untrack(() => savingTabs.has(live.tabLifetimeId))) notify(`${tabLabel(live)} was not saved because its save is still running.`);
   else notify(`${tabLabel(live)} was not saved because ${unsavedReason(null)}.`);
 }
 
@@ -5698,7 +5702,7 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
   try {
     held = await performSave(tab);
   } catch (e) {
-    const live = liveFileTabById(tab.id) ?? tab;
+    const live = tabOfLife(tab) ?? tab;
     live.saveError = classicSaveFailure(e);
   }
   const live = liveFileTabById(tab.id) ?? tab;
@@ -8112,23 +8116,34 @@ export function isDirty(t: Tab): boolean {
 // hammer the disk + watcher.
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-/// The running save of each tab that has one, which a later call joins.
-/// Reactive, for `saveInFlightOrFailed`.
+/// The running save of each tab that has one, by the tab's lifetime, which
+/// a later call for that life joins. A tab reopened under a closed tab's id
+/// is another life: its save is its own, and never the closed life's, whose
+/// write may still be out. Reactive, for `saveInFlightOrFailed`.
 const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
 const savingTabActivity = $state<Record<string, boolean>>({});
+
+/// The lifetime of the tab the layout holds under `tabId`. Read untracked,
+/// so a caller's effect follows the save state it reads and not the layout.
+function openLifetimeOf(tabId: string): string | undefined {
+  return untrack(() => liveFileTabById(tabId)?.tabLifetimeId);
+}
 
 /// Reactive membership for session acquisition. The editor observes this
 /// only while it has no session, so an attached save never releases one.
 export function isClassicSaveRunning(tabId: string): boolean {
-  return savingTabActivity[tabId] === true;
+  const lifetime = openLifetimeOf(tabId);
+  return lifetime !== undefined && savingTabActivity[lifetime] === true;
 }
 
 /// The end of the save of `tabId` running now, queued passes included, as a
 /// promise that never rejects; null when none runs. Read untracked.
 export function runningClassicSave(tabId: string): Promise<void> | null {
-  const running = untrack(() => savingTabs.get(tabId));
+  const lifetime = openLifetimeOf(tabId);
+  const running = lifetime === undefined ? undefined : untrack(() => savingTabs.get(lifetime));
   return running === undefined ? null : running.then(() => {}, () => {});
 }
+/// The lifetimes whose running save is followed by another pass.
 const saveAgainAfterCurrent = new Set<string>();
 
 /// The tab lifetimes whose classic writes a close holds, each with the ops
@@ -8925,7 +8940,7 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
     // The modal awaits nothing of the click, so a failed write is said on
     // the tab's save line, as a failed autosave is. The write took a turn
     // or more: the layout may hold another object for the tab by then.
-    const live = liveFileTabById(tabId) ?? found.tab;
+    const live = tabOfLife(found.tab) ?? found.tab;
     live.saveError = classicSaveFailure(e);
   }
 }
@@ -9246,7 +9261,7 @@ export function isLocalUnflushed(tabId: string): boolean {
 /// while its text is not its saved text. An error left on a tab whose text
 /// is its saved text guards nothing. Reactive.
 export function saveInFlightOrFailed(t: FileTab): boolean {
-  return savingTabs.has(t.id) || (t.saveError != null && t.content !== t.saved);
+  return savingTabs.has(t.tabLifetimeId) || (t.saveError != null && t.content !== t.saved);
 }
 
 /// Release a tab's live session, if any. Every registered hook runs (a
@@ -9293,9 +9308,15 @@ export function isDocAttached(t: FileTab): boolean {
 /// a document session holds the save in every state until it has stopped
 /// for good, and a drawing's while a connection outage is being retried.
 export function isDocSavePaused(t: FileTab): boolean {
-  if (isDocAttached(t)) return true;
-  if (t.unresolvedLivePush) return true;
-  return docSavePausedQueries.some((q) => q(t.id));
+  return liveSessionOwnsSaves(t) || t.unresolvedLivePush === true;
+}
+
+/// Whether a live session is the writer of `t`'s text now: the mirrored
+/// status says one has the tab (`isDocAttached`), or the tab's session says
+/// it holds the save. A push a session that ended left unresolved pauses the
+/// classic write too (`isDocSavePaused`), with no session left to own it.
+function liveSessionOwnsSaves(t: FileTab): boolean {
+  return isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id));
 }
 
 /// Mirror mutator for docSync's status/peers writes. Called from socket
@@ -9333,28 +9354,50 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// authority writes it; the JSON tree is where a `.json` that does not
 /// parse is said.
 ///
-/// A tab has one save running at a time. A call made while it runs marks
-/// the tab to be saved again and answers with that running save, so every
-/// caller's await ends where the save ends, the follow-up write included,
-/// and reads the tab as the save left it; a save that fails fails each of
-/// them.
+/// A tab's life has one save running at a time. A call made while it runs
+/// marks that life to be saved again and answers with that running save, so
+/// every caller's await ends where the save ends, the follow-up write
+/// included, and reads the tab as the save left it; a save that fails fails
+/// each of them. A save belongs to the life it started for
+/// (`tabLifetimeId`): a tab reopened under the same id starts its own, whose
+/// promise settles on its own write, and takes nothing of the answer to a
+/// write of the life that closed.
 ///
-/// While a close holds the tab's writes (`classicWriteSuspended`) nothing is
-/// written unless the save is that close's own attempt (`byOp`): a save
-/// asked for then does not run, and a pass queued behind a running save
-/// writes nothing when its turn comes (`performSaveOnce`).
+/// While a close refuses the tab's writes (`closeRefusesWrite`) nothing is
+/// written: a save asked for then does not run, and a pass queued behind a
+/// running save writes nothing when its turn comes (`performSaveOnce`).
 function performSave(t: FileTab, byOp?: string): Promise<SaveHold> {
   // Read untracked: a save started from an effect must not make that effect
   // depend on the entry the save then writes.
-  const running = untrack(() => savingTabs.get(t.id));
+  const running = untrack(() => savingTabs.get(t.tabLifetimeId));
   if (running) {
-    saveAgainAfterCurrent.add(t.id);
+    saveAgainAfterCurrent.add(t.tabLifetimeId);
     return running;
   }
-  if (writeHeldByClose(t, byOp)) return Promise.resolve("held");
+  if (closeRefusesWrite(t, byOp)) return Promise.resolve("held");
   const run = runSave(t, byOp);
-  savingTabs.set(t.id, run);
+  savingTabs.set(t.tabLifetimeId, run);
   return run;
+}
+
+/// Whether a close refuses a classic write of `t`'s text now: one holds the
+/// tab's writes, its barrier is up over the tab, or it discarded the tab's
+/// recovery copies, which the person chose to lose with the text. The hold
+/// and the barrier let the close's own attempt (`byOp`) through; a discard
+/// lets nothing through. Read untracked, as a save started from an effect
+/// reads it.
+function closeRefusesWrite(t: FileTab, byOp?: string): boolean {
+  if (writeHeldByClose(t, byOp) || isWriteFenced(t.tabLifetimeId)) return true;
+  return untrack(() => closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp));
+}
+
+/// The tab the layout holds for the life `t` is of: null once that life
+/// closed, also where a tab reopened under its id since, which is another
+/// life. A move keeps the life and replaces the object, so what is applied
+/// to a tab after an await is applied to this one.
+function tabOfLife(t: FileTab): FileTab | null {
+  const now = liveFileTabById(t.id);
+  return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
 /// Why a save's last pass left the buffer unwritten without a reason on the
@@ -9363,11 +9406,12 @@ function performSave(t: FileTab, byOp?: string): Promise<SaveHold> {
 type SaveHold = "refused" | "paused" | "held" | null;
 
 async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
-  savingTabActivity[t.id] = true;
+  const lifetime = t.tabLifetimeId;
+  savingTabActivity[lifetime] = true;
   try {
     let held: SaveHold;
     do {
-      saveAgainAfterCurrent.delete(t.id);
+      saveAgainAfterCurrent.delete(lifetime);
       // A pass queued behind a close's own attempt is not the close's: it
       // writes nothing while the close holds the tab (`performSaveOnce`).
       held = await performSaveOnce(t, byOp);
@@ -9375,19 +9419,19 @@ async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
       // A queued pass runs only for the tab's same life while it is open: a
       // tab closed meanwhile, or reopened as a new life, takes no write of
       // the text the closed life held.
-    } while (saveAgainAfterCurrent.has(t.id) && stillOpenAndDirty(t));
+    } while (saveAgainAfterCurrent.has(lifetime) && stillOpenAndDirty(t));
     return held;
   } finally {
-    savingTabs.delete(t.id);
-    delete savingTabActivity[t.id];
-    saveAgainAfterCurrent.delete(t.id);
+    savingTabs.delete(lifetime);
+    delete savingTabActivity[lifetime];
+    saveAgainAfterCurrent.delete(lifetime);
   }
 }
 
 /// Whether the tab of `t`'s life is open and holds unsaved text.
 function stillOpenAndDirty(t: FileTab): boolean {
-  const now = liveFileTabById(t.id);
-  return now !== null && now.tabLifetimeId === t.tabLifetimeId && isDirty(now);
+  const now = tabOfLife(t);
+  return now !== null && isDirty(now);
 }
 
 async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
@@ -9429,14 +9473,20 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     for (const delegate of docSaveDelegates) {
       const r = await delegate(t);
       if (r === "classic") continue;
+      // The delegate can wait for seconds. Its answer is the tab's only
+      // while the life it was asked for is open: a tab closed meanwhile, or
+      // reopened under the same id, takes none of it.
       if (r === "saved") {
-        const live = liveFileTabById(t.id) ?? t;
-        live.error = null;
-        clearUnresolvedLiveSave(live);
+        const live = tabOfLife(t);
+        if (live !== null) {
+          live.error = null;
+          clearUnresolvedLiveSave(live);
+        }
         return null;
       }
       if (r === "unresolved") {
-        withholdUnresolvedLiveSave(t);
+        const live = tabOfLife(t);
+        if (live !== null) withholdUnresolvedLiveSave(live);
         return null;
       }
       if (r === "held") return null;
@@ -9449,14 +9499,21 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // replaces the tab object: the suppression gate would read a mirror
   // nothing updates any more, and the CAS token would be stamped where
   // the next save cannot find it.
-  const live = liveFileTabById(t.id) ?? t;
+  //
+  // A tab closed in that window is written by nothing: the object handed in
+  // is all that is left of it, its session went with it, and its text is
+  // what the person closed. Nor is a tab reopened under its id, another
+  // life whose text this save was never asked for.
+  const live = tabOfLife(t);
+  if (live === null) return null;
   // A load that started while the delegate waited is the person's choice of
   // the file's text: the buffer is the load's, not the text the save was
   // asked for, and nothing is written.
   if (live.loading) return null;
-  // A save asked for before a close began holding the tab's writes writes
-  // nothing once it holds them.
-  if (writeHeldByClose(live, byOp)) return "held";
+  // A save asked for before a close began refusing the tab's writes writes
+  // nothing once it refuses them. From here to the request below nothing
+  // awaits, so what is checked here is what holds as the write goes out.
+  if (closeRefusesWrite(live, byOp)) return "held";
   // The gate every classic write of a tab's text passes. A document
   // session that has not stopped for good holds the save whatever its
   // socket's state, and its delegate has answered for it above, so the
@@ -9574,8 +9631,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // read from, and a tab that holds none sends the request a server that
     // names no object expects.
     // A stale answer to a draft's write is decided by the drafts list, as
-    // its read is; its one retry is not sent once a close holds the tab's
-    // writes.
+    // its read is. The list takes a round trip, so its one retry is sent
+    // only where the first write still would be: the tab's same life is
+    // open, no live session took its saves, and no close refuses its writes.
     const r = await decidingStale(path, () =>
       creating
         ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText, authorityEpoch, true)
@@ -9584,7 +9642,10 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
           : loadedText === null
             ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion)
             : api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText),
-      () => !writeHeldByClose(liveFileTabById(t.id) ?? live, byOp),
+      () => {
+        const now = tabOfLife(live);
+        return now !== null && !isDocSavePaused(now) && !closeRefusesWrite(now, byOp);
+      },
     );
     // Resolved again: the write is the second await a move can land in. A
     // tab closed meanwhile, or reopened under the same id as a new life,
@@ -9716,16 +9777,20 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // says the file was moved or deleted and keeps the buffer, and no
       // prompt asks to reload a file that has nothing to read.
       const renames = renamesFollowed(t.id);
-      if (await writeMetFileGone(path, data)) {
+      const fileGone = await writeMetFileGone(path, data);
+      // The read took a round trip: a tab closed in it, or reopened under
+      // the same id, is marked by nothing of the refusal and asked nothing.
+      const asked = tabOfLife(live);
+      if (asked === null) return null;
+      if (fileGone) {
         // The read was of the path the write went to: a tab a move took from
         // it meanwhile is not missing the file it went with.
-        const gone = liveFileTabById(t.id) ?? live;
-        if (noFileReadSaysGone(gone.id, path, renames) && !gone.fileMissing) markTabFileMissing(gone.id);
+        if (noFileReadSaysGone(asked.id, path, renames) && !asked.fileMissing) markTabFileMissing(asked.id);
         return null;
       }
       // A create only refused: a file took the name. The tab is no longer
       // missing its file; it meets that one as the write conflict below.
-      if (creating) (liveFileTabById(t.id) ?? live).fileMissing = null;
+      if (creating) asked.fileMissing = null;
       // A close's own attempt opens no dialog: the tab stays unsaved with the
       // conflict on its save line, and the close's question names it.
       if (byOp !== undefined) {
@@ -9764,8 +9829,11 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // the session is gone.
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
-      const current = liveFileTabById(t.id) ?? live;
-      const named = current.path === path && typeof data?.authority_version === "number" &&
+      // A tab closed while the write was out, or reopened under the same id
+      // as a new life, names nothing of the answer: its saved text, version
+      // and mark are its own.
+      const current = tabOfLife(live);
+      const named = current !== null && current.path === path && typeof data?.authority_version === "number" &&
         holdsWhatWasSentOver(current, sentOver);
       if (named) {
         current.saved = content;
@@ -9778,11 +9846,16 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // object from here, which stands in for the token it lacks.
         current.createOnly = false;
       }
-      if (overwriting || named) overwritePending.delete(current.id);
+      if (overwriting || named) overwritePending.delete(live.id);
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
-    // says so the way a tab whose file vanished does.
-    if (e instanceof DraftGoneError) markFileMissing(liveFileTabById(t.id) ?? live);
+    // says so the way a tab whose file vanished does. A tab closed since has
+    // no text left to say it of, and one reopened under the same id is
+    // another life, which the answer says nothing of.
+    if (e instanceof DraftGoneError) {
+      const gone = tabOfLife(live);
+      if (gone !== null) markFileMissing(gone);
+    }
     throw e;
   }
 }
@@ -9905,8 +9978,9 @@ export function scheduleAutosave(paneId: string, tabId: string): void {
     } catch (e) {
       // The save took a turn or more, so the object `t` is not necessarily
       // the one the layout holds any more; a message written on the old one
-      // is never shown.
-      const live = liveFileTabById(tabId) ?? t;
+      // is never shown. A tab reopened under the same id meanwhile is another
+      // life, and the failure is not its save's.
+      const live = tabOfLife(t) ?? t;
       live.saveError = classicSaveFailure(e);
     }
   }, AUTOSAVE_DEBOUNCE_MS);
@@ -11105,7 +11179,7 @@ export async function closeFileTabAfterMove(
     try {
       await performSave(tab);
     } catch (e) {
-      const live = liveFileTabById(tab.id) ?? tab;
+      const live = tabOfLife(tab) ?? tab;
       live.saveError = classicSaveFailure(e);
       notify(`${tabLabel(live)} was not saved and stays in this window.`);
       return;
@@ -11647,7 +11721,7 @@ function reconcileProtectedTab(t: Tab): boolean {
   if (t.kind === "file") sendTabEdits(t.id);
   return (
     t.kind === "file" &&
-    (savingTabs.has(t.id) || holdsOnlyCopyText(t))
+    (savingTabs.has(t.tabLifetimeId) || holdsOnlyCopyText(t))
   );
 }
 
@@ -12061,7 +12135,7 @@ function firstLeafId(nodeId: string): string {
 export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   if (t.kind !== "file") return;
   if (closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp)) return;
-  await performSave(t);
+  await performSave(t, byOp);
 }
 
 /// End the missing state of a tab a move of the page's took to the path its
@@ -12588,7 +12662,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
   try {
     await performSave(live);
   } catch (e) {
-    const after = liveFileTabById(tabId) ?? live;
+    const after = tabOfLife(live) ?? live;
     after.saveError = classicSaveFailure(e);
     notify(`Save failed: ${(e as Error).message}`);
   }

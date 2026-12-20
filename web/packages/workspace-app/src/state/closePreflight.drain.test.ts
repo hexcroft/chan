@@ -5,7 +5,10 @@
 // transport can still answer, within the request's `drainMs` from receipt
 // (or 2000 ms from the person's gesture), ends at the exact echo, takes no
 // timer when nothing is pending, and releases its wait when a newer request
-// takes over.
+// takes over. A tab's close of a live document is drained the same way and
+// starts no save of its own: it ends at the exact echo with nothing asked,
+// asks at once when the transport is down, and no write of the tab's text
+// follows its removal.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
@@ -13,10 +16,12 @@ import { EditorView } from "@codemirror/view";
 
 import { fakeHost, microtasks, type FakeHost } from "../__tests__/closePreflightHost";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { resetClosePreflightForTests, startClosePreflight, closeDocumentId, beginWindowClose } from "./closePreflight.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { acquireDocSession, releaseDocSession, resetDocSyncForTests, type DocSession } from "./docSync.svelte";
-import type { FileTab } from "./tabs.svelte";
+import { closeTab, isClassicSaveRunning, saveTab, type FileTab } from "./tabs.svelte";
 
 class FakeSocket {
   readyState = 0;
@@ -63,6 +68,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (confirmState.open) resolveConfirm(false);
   resetClosePreflightForTests();
   cleanup?.();
   cleanup = null;
@@ -74,11 +80,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/// A document tab in the layout with a bound editor and an attached session
-/// on an open socket whose `hello` is `hello`.
-async function attached(hello: unknown = { type: "hello" }): Promise<{ tab: FileTab; session: DocSession; socket: FakeSocket; view: EditorView }> {
-  resetLayout([fileTab({ id: "t1", path: "notes/a.md", content: "hello", saved: "hello", savedMtimeNs: "1000000000", mode: "source" })]);
-  const tab = readTab("t1")!;
+/// A document tab `id` in the layout with a bound editor and an attached
+/// session on an open socket whose `hello` is `hello`.
+async function attached(hello: unknown = { type: "hello" }, id = "t1"): Promise<{ tab: FileTab; session: DocSession; socket: FakeSocket; view: EditorView }> {
+  resetLayout([fileTab({ id, path: "notes/a.md", content: "hello", saved: "hello", savedMtimeNs: "1000000000", mode: "source" })]);
+  const tab = readTab(id)!;
   const session = acquireDocSession(tab)!;
   const target = document.createElement("div");
   document.body.append(target);
@@ -204,5 +210,129 @@ describe("the drain over a live session", () => {
     await microtasks();
 
     expect({ before, after: host.sent("prepare_window_close").length }).toEqual({ before: 0, after: 1 });
+  });
+});
+
+describe("a tab's close over a live session", () => {
+  const WRITTEN = { mtime: 200, mtime_ns: "200000000000" };
+  // Each test names its own tab, so a save one leaves running is never
+  // another's.
+
+  /// The session's push of the typed text echoed exactly on a socket that
+  /// records before it echoes, with `push-ok` and the flush held back.
+  function echo(socket: FakeSocket): void {
+    socket.frame({ type: "updates", version: 0, updates: socket.pushes()[0]!.updates });
+  }
+
+  test("ends at the exact echo with push-ok held past 2 s: nothing is asked, no save runs and the tab closes", async () => {
+    const { view, socket } = await attached({ type: "hello", caps: ["durable-ack"] }, "c1");
+    await started();
+    const write = vi.spyOn(api, "write").mockResolvedValue(WRITTEN);
+    typeAtEnd(view, "A");
+    await microtasks();
+    const closing = closeTab("pane-test", "c1");
+    await vi.advanceTimersByTimeAsync(100);
+    const saving = isClassicSaveRunning("c1");
+    echo(socket);
+    await vi.advanceTimersByTimeAsync(0);
+    await microtasks(80);
+    const atEcho = { asked: confirmState.open, open: readTab("c1") !== undefined };
+    await vi.advanceTimersByTimeAsync(2_100);
+    const late = { asked: confirmState.open, open: readTab("c1") !== undefined };
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    expect({ saving, atEcho, late, writes: write.mock.calls.length }).toEqual({
+      saving: false,
+      atEcho: { asked: false, open: false },
+      late: { asked: false, open: false },
+      writes: 0,
+    });
+  });
+
+  test("asks at once when the transport is down, and does not say a save is running", async () => {
+    const { view, socket } = await attached({ type: "hello" }, "c2");
+    await started();
+    typeAtEnd(view, "A");
+    await microtasks();
+    socket.drop();
+    const closing = closeTab("pane-test", "c2");
+    await microtasks(80);
+    const atOnce = { asked: confirmState.open, message: confirmState.open ? confirmState.message : null, saving: isClassicSaveRunning("c2") };
+    if (confirmState.open) resolveConfirm(false);
+    await vi.advanceTimersByTimeAsync(2_100);
+    if (confirmState.open) resolveConfirm(false);
+    await closing;
+
+    // The session said why on the tab's save line when its socket dropped.
+    expect(atOnce).toEqual({
+      asked: true,
+      message: "a.md: Save unconfirmed: reconnecting. Your text is still in this tab. Its changes will be lost.",
+      saving: false,
+    });
+  });
+
+  test("leaves no write behind once the tab is gone and its editor is released", async () => {
+    const { view, socket } = await attached({ type: "hello", caps: ["durable-ack"] }, "c3");
+    await started();
+    const write = vi.spyOn(api, "write").mockResolvedValue(WRITTEN);
+    typeAtEnd(view, "A");
+    await microtasks();
+    const closing = closeTab("pane-test", "c3");
+    await vi.advanceTimersByTimeAsync(100);
+    echo(socket);
+    await vi.advanceTimersByTimeAsync(2_100);
+    // Close without saving, where the close asked.
+    if (confirmState.open) resolveConfirm(true);
+    await closing;
+    const removed = readTab("c3") === undefined;
+    cleanup?.();
+    cleanup = null;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await microtasks(80);
+
+    expect({ removed, writes: write.mock.calls.map((c) => c[0]) }).toEqual({ removed: true, writes: [] });
+  });
+
+  test("a save waiting on the session's flush writes nothing once its tab has closed", async () => {
+    const { view, socket } = await attached({ type: "hello", caps: ["durable-ack"] }, "c4");
+    const write = vi.spyOn(api, "write").mockResolvedValue(WRITTEN);
+    typeAtEnd(view, "A");
+    await microtasks();
+    echo(socket);
+    await microtasks();
+    const saving = saveTab(readTab("c4")!).catch(() => {});
+    await microtasks();
+    const waiting = isClassicSaveRunning("c4");
+    await closeTab("pane-test", "c4", { force: true });
+    cleanup?.();
+    cleanup = null;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await saving;
+
+    expect({ waiting, removed: readTab("c4") === undefined, writes: write.mock.calls.map((c) => c[0]) }).toEqual({
+      waiting: true,
+      removed: true,
+      writes: [],
+    });
+  });
+
+  test("a save waiting on the session's flush is written by the classic path when the session is released and the tab stays", async () => {
+    const { view, socket } = await attached({ type: "hello", caps: ["durable-ack"] }, "c5");
+    const write = vi.spyOn(api, "write").mockResolvedValue(WRITTEN);
+    typeAtEnd(view, "A");
+    await microtasks();
+    echo(socket);
+    await microtasks();
+    const saving = saveTab(readTab("c5")!).catch(() => {});
+    await microtasks();
+    releaseDocSession("c5", { immediate: true });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await saving;
+
+    expect({ open: readTab("c5") !== undefined, writes: write.mock.calls.map((c) => [c[0], c[1]]) }).toEqual({
+      open: true,
+      writes: [["notes/a.md", "helloA"]],
+    });
   });
 });

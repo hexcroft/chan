@@ -1762,13 +1762,14 @@ describe("every caller of a save, while the session keeps it", () => {
     });
   });
 
-  test("a close's save writes nothing, and the close asks", async () => {
+  test("a close starts no save of its own, writes nothing and asks", async () => {
     await keeping();
     const closing = closeTab("pane-test", "writer");
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
-    expect({ writes, asked: confirmState.open, title: confirmState.title,
-      names: confirmState.message.includes(SENTENCES.timedOut) }).toEqual({
-      writes: [], asked: true, title: "Close without saving?", names: true,
+    expect({ writes, asked: confirmState.open, title: confirmState.title, message: confirmState.message, ...kept() }).toEqual({
+      writes: [], asked: true, title: "Close without saving?",
+      message: "a.md holds edits that are not confirmed saved. They will be lost.",
+      line: null, unsaved: true, pushUnanswered: false, held: true,
     });
     resolveConfirm(false);
     await closing;
@@ -9329,7 +9330,7 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
       .toEqual({ asked: true, resolved: 1, reads: 0, tab: "hello" });
   });
 
-  test("Z typed while the mode is up and the session is degraded, then the tab's close: the session holds the close's save and says why, the close asks, and kept open, the tab and its editor keep Z after Escape, with nothing written", async () => {
+  test("Z typed while the mode is up and the session is degraded, then the tab's close: no save is started, the close asks, and kept open, the tab and its editor keep Z after Escape, with nothing written", async () => {
     const f = await setup();
     await typedWhileDegraded(f);
     const notice = vi.spyOn(notifications, "notify");
@@ -9342,12 +9343,12 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      closing: { asked: "a.md holds edits that are not confirmed saved. They will be lost.", open: true, said: [] },
       tab: "helloZ", editor: "helloZ", writes: [],
     });
   });
 
-  test("a tab that opened empty, text typed while the mode is up and the session is degraded, then the tab's close: no delete is sent, the session holds the close's save and the close asks, and kept open, the tab keeps the text after Escape", async () => {
+  test("a tab that opened empty, text typed while the mode is up and the session is degraded, then the tab's close: no delete is sent, no save is started and the close asks, and kept open, the tab keeps the text after Escape", async () => {
     const f = await setup("");
     writer().openedEmpty = true;
     await typedWhileDegraded(f, "important notes");
@@ -9363,7 +9364,7 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { removes: 0, asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      closing: { removes: 0, asked: "a.md holds edits that are not confirmed saved. They will be lost.", open: true, said: [] },
       tab: "important notes", editor: "important notes", writes: [],
     });
   });
