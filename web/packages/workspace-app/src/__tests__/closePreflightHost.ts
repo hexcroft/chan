@@ -3,6 +3,13 @@
 // preflight answers), and the two host events dispatched on the window as
 // the desktop's evaluated scripts dispatch them. Nothing here is a real host;
 // a test reads what the page sent and drives what the host would send next.
+//
+// One rule of the desktop's is kept here whatever a test answers: a prepared
+// close decision is answered once, and only by an answer that states the
+// occupancy and the edit revision the page stated when it asked for the
+// decision, a revision left out being no match for one that was stated. Any
+// other answer is `stale`, as the desktop answers it, and the terminal exit
+// the decision held stays pending.
 
 import { vi, type Mock } from "vitest";
 
@@ -42,6 +49,13 @@ export interface FakeHost {
   reports(): Array<Record<string, unknown>>;
   /// The finalize replies the page sent.
   replies(): Array<Record<string, unknown>>;
+  /// The ids of the decisions the desktop took a Keep for (an answer with
+  /// `close: false` that matched what the decision was prepared for), in
+  /// order.
+  keeps(): string[];
+  /// The ids of the decisions holding a terminal exit that the desktop let
+  /// go of when it took their Keep, in order.
+  exitsConsumed(): string[];
   /// Dispatch a `chan:close-preflight` request.
   request(detail: Record<string, unknown>): void;
   /// Dispatch a `chan:close-preflight-finalize` step.
@@ -74,9 +88,40 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     return { version: "0.140.0", build: "t", commands: options.commands ?? PREFLIGHT_COMMANDS };
   });
   responders.set("close_preflight_register", () => ({ replacementGeneration: 0, latestReadySequence: null }));
+  // The decisions prepared and not answered yet, each with what the page
+  // stated when it asked; a desktop without the native join compares none
+  // of it, so its decisions are not kept here.
+  const pending = new Map<string, { occupancy: unknown; documentEditRevision: unknown; exit: boolean }>();
+  const keeps: string[] = [];
+  const exitsConsumed: string[] = [];
   const invoke = vi.fn(async (cmd: string, args?: unknown) => {
     const respond = responders.get(cmd);
-    return respond ? await respond(args) : undefined;
+    if (cmd === "answer_window_close") {
+      const answer = (args ?? {}) as { decision?: string; occupancy?: unknown; documentEditRevision?: unknown; close?: boolean };
+      const prepared = answer.decision === undefined ? undefined : pending.get(answer.decision);
+      if (prepared !== undefined) {
+        pending.delete(answer.decision!);
+        if (prepared.occupancy !== answer.occupancy || prepared.documentEditRevision !== answer.documentEditRevision) return "stale";
+        if (answer.close === false) {
+          keeps.push(answer.decision!);
+          if (prepared.exit) exitsConsumed.push(answer.decision!);
+          if (!respond) return "kept";
+        }
+      }
+    }
+    const answered = respond ? await respond(args) : undefined;
+    if (cmd === "prepare_window_close") {
+      const stated = (args ?? {}) as { occupancy?: unknown; documentEditRevision?: unknown };
+      const made = answered as { id?: unknown; terminal_exit?: unknown; close_redirects_to_host?: unknown } | null | undefined;
+      if (made && typeof made.id === "string" && typeof made.close_redirects_to_host === "boolean") {
+        pending.set(made.id, {
+          occupancy: stated.occupancy,
+          documentEditRevision: stated.documentEditRevision,
+          exit: made.terminal_exit === true,
+        });
+      }
+    }
+    return answered;
   });
   Object.defineProperty(window, "__TAURI_INTERNALS__", {
     value: { invoke, metadata: { currentWindow: { label }, currentWebview: { label } } },
@@ -106,6 +151,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     commands: () => invoke.mock.calls.map(([c]) => c),
     reports: () => sent("close_preflight_report").map((a) => (a as { report: Record<string, unknown> }).report),
     replies: () => sent("close_preflight_finalized").map((a) => (a as { reply: Record<string, unknown> }).reply),
+    keeps: () => [...keeps],
+    exitsConsumed: () => [...exitsConsumed],
     request: (detail) => window.dispatchEvent(new CustomEvent("chan:close-preflight", { detail })),
     finalize: (detail) => window.dispatchEvent(new CustomEvent("chan:close-preflight-finalize", { detail })),
     remove: () => {

@@ -23,9 +23,12 @@ export interface MobileRecoveryStatePayload {
   replacementGeneration?: number | null;
 }
 
+/// Installs the handler on the host's event bridge and resolves with its
+/// unlisten, or with null when the page has no event bridge to install it
+/// on: nothing was installed, and nothing may be taken for a listener.
 type RecoveryEventBridge = (
   handler: (payload: MobileRecoveryStatePayload) => void,
-) => Promise<() => void>;
+) => Promise<(() => void) | null>;
 
 /// A consumer of replacements and whether a replacement is still owed to it:
 /// set for every consumer when one arrives, cleared once its callback returned.
@@ -172,7 +175,7 @@ function wanted(): boolean {
 
 /// Ask `useBridge` for the listener. A registered bridge is asked in the
 /// caller's own task, so an event the host sends right after is heard.
-function listenWith(useBridge: RecoveryEventBridge): Promise<() => void> {
+function listenWith(useBridge: RecoveryEventBridge): Promise<(() => void) | null> {
   try {
     return useBridge(dispatch);
   } catch (err) {
@@ -189,8 +192,10 @@ function loadBridge(): Promise<RecoveryEventBridge> {
   });
 }
 
-/// Install the listener once, whoever asks. A failed install leaves nothing
-/// installed and nothing pending, so the next ask tries again.
+/// Install the listener once, whoever asks. A failed install, and a page
+/// with no event bridge to install on, leave nothing installed and nothing
+/// pending, so the next ask tries again: a bridge that comes later is
+/// listened to then.
 function attach(): Promise<void> {
   if (unlisten !== null) return Promise.resolve();
   if (attaching !== null) return attaching;
@@ -198,6 +203,7 @@ function attach(): Promise<void> {
   const listening = bridge !== null ? listenWith(bridge) : loadBridge().then(listenWith);
   const pending = listening
     .then((fn) => {
+      if (fn === null) return;
       if (epoch !== listenEpoch || !wanted()) {
         fn();
         return;
@@ -223,11 +229,13 @@ function ensureListening(): void {
 
 /// Install the page's `mobile-recovery-state` listener and keep it for the
 /// page's life. Resolves once the host's event bridge has installed it, and
-/// rejects when the bridge refused or failed it: nothing is installed then,
-/// and a later call tries again.
+/// rejects when the bridge refused or failed it or the page has none:
+/// nothing is installed then, and a later call tries again.
 export function listenForTransportReplacement(): Promise<void> {
   listenerPinned = true;
-  return attach();
+  return attach().then(() => {
+    if (unlisten === null) throw new Error("no transport recovery listener was installed");
+  });
 }
 
 /// Register the desktop/mobile Tauri event bridge synchronously when

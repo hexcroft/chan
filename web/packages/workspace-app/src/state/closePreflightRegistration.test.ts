@@ -195,6 +195,115 @@ describe("registration", () => {
     expect(registrations().map((r) => r.recoveryListenerReady)).toEqual([false, true]);
   });
 
+  test.each([
+    ["focus", () => focus()],
+    ["the page becoming visible", () => void document.dispatchEvent(new Event("visibilitychange"))],
+    ["a close the person starts", () => void cp.beginWindowClose({ source: "red-dot" })],
+    ["a phone's Close of the window", () => void cp.requestPhoneWindowClose()],
+  ])("a ready registration that failed is sent again on %s, with the listener installed once, and the replacement its answer names is taken", async (_name, again) => {
+    await load({ events: true });
+    const bridge = (window as unknown as { __TAURI__: { event: { listen: (...args: unknown[]) => Promise<unknown> } } }).__TAURI__.event;
+    const listen = vi.spyOn(bridge, "listen");
+    let lose = true;
+    host.answer("close_preflight_register", (args) => {
+      const ready = (args as { recoveryListenerReady: boolean }).recoveryListenerReady;
+      if (ready && lose) throw new Error("answer lost");
+      return { replacementGeneration: ready ? 1 : 0, latestReadySequence: null };
+    });
+    let deliveries = 0;
+    recovery.onMobileTransportReplaced(() => deliveries++);
+    await start();
+    const first = registrations().map((r) => r.recoveryListenerReady);
+    lose = false;
+    vi.advanceTimersByTime(1_000);
+    again();
+    await microtasks(40);
+
+    expect({
+      first,
+      after: registrations().slice(first.length).map((r) => [r.recoveryListenerReady, r.acknowledgedReplacementGeneration ?? null]),
+      listens: listen.mock.calls.length,
+      deliveries,
+    }).toEqual({
+      first: [false, true],
+      after: [
+        [true, null],
+        [true, 1],
+      ],
+      listens: 1,
+      deliveries: 1,
+    });
+  });
+
+  test("an event bridge that comes after the page's consumers subscribed is listened to at the next retry, and only then is the listener called ready", async () => {
+    await load();
+    let deliveries = 0;
+    recovery.onMobileTransportReplaced(() => deliveries++);
+    await start();
+    const before = registrations().map((r) => r.recoveryListenerReady);
+    const handlers: Array<(e: { payload: unknown }) => void> = [];
+    const listen = vi.fn(async (_event: string, handler: (e: { payload: unknown }) => void) => {
+      handlers.push(handler);
+      return () => {};
+    });
+    Object.defineProperty(window, "__TAURI__", { configurable: true, value: { event: { listen } } });
+    vi.advanceTimersByTime(1_000);
+    focus();
+    await microtasks(40);
+    const payload = { phase: "ready", sequence: 3, replaced: true, affectsCurrentPage: true, gatewayId: null, error: null, replacementGeneration: 1 };
+    for (const handler of handlers) handler({ payload });
+    await microtasks(40);
+
+    expect({
+      before,
+      listens: listen.mock.calls.map(([event]) => event),
+      registered: registrations().map((r) => [r.recoveryListenerReady, r.acknowledgedReplacementGeneration ?? null]),
+      deliveries,
+    }).toEqual({
+      before: [false],
+      listens: ["mobile-recovery-state"],
+      registered: [
+        [false, null],
+        [true, null],
+        [true, 1],
+      ],
+      deliveries: 1,
+    });
+  });
+
+  test("an acknowledgement sent before the host heard the listener is ready counts for nothing: it is sent again on a registration that says ready", async () => {
+    await load({ events: true });
+    const bridge = (window as unknown as { __TAURI__: { event: { listen: (...args: unknown[]) => Promise<unknown> } } }).__TAURI__.event;
+    const install = bridge.listen;
+    let allow = false;
+    bridge.listen = async (...args: unknown[]) => {
+      if (!allow) throw new Error("listen not allowed");
+      return install(...args);
+    };
+    host.answer("close_preflight_register", () => ({ replacementGeneration: 2, latestReadySequence: null }));
+    recovery.onMobileTransportReplaced(() => {});
+    await start();
+    const early = registrations().map((r) => [r.recoveryListenerReady, r.acknowledgedReplacementGeneration ?? null]);
+    allow = true;
+    vi.advanceTimersByTime(1_000);
+    focus();
+    await microtasks(40);
+
+    expect({
+      early,
+      after: registrations().slice(early.length).map((r) => [r.recoveryListenerReady, r.acknowledgedReplacementGeneration ?? null]),
+    }).toEqual({
+      early: [
+        [false, null],
+        [false, 2],
+      ],
+      after: [
+        [true, null],
+        [true, 2],
+      ],
+    });
+  });
+
   test("a recovery listener the bridge refuses never reads as ready", async () => {
     await load({ events: true });
     (window as unknown as { __TAURI__: { event: { listen: unknown } } }).__TAURI__.event.listen = async () => {

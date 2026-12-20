@@ -132,7 +132,14 @@ type Finalize = {
   expectedProtectedTabLifetimeIds: string[];
   targets: Array<Record<string, unknown>>;
 };
-type Answer = { decision: string; occupancy: string; close?: boolean; finalize?: Finalize; expectedConsequence?: string };
+type Answer = {
+  decision: string;
+  occupancy: string;
+  close?: boolean;
+  documentEditRevision?: number;
+  finalize?: Finalize;
+  expectedConsequence?: string;
+};
 
 /// Holds the desktop's answer to `cmd` open, recording each call.
 function holdAnswer(cmd: string): { calls: Answer[]; answer: Deferred<unknown> } {
@@ -286,6 +293,65 @@ describe("starting a window close", () => {
     expect({ answers: host.sent("answer_window_close").map((a) => (a as Answer).close), question: b.cp.closeView.question }).toEqual({
       answers: [false],
       question: null,
+    });
+  });
+
+  test.each([
+    ["a page nobody edited, whose revision is 0", false],
+    ["an edited page", true],
+  ])("a terminal exit with other content on %s is kept with the edit revision its decision was prepared for, and the desktop lets go of the exit", async (_name, edited) => {
+    const b = await boot([{}]);
+    if (edited) type(b.p, "edited before the exit");
+    host.answer("prepare_window_close", () => decision({ terminal_exit: true }));
+    b.cp.beginWindowClose({ source: "terminal-exit" });
+    await settled(b);
+    const prepared = (host.sent("prepare_window_close").at(-1) as { documentEditRevision: number }).documentEditRevision;
+    const keep = host.sent("answer_window_close").at(-1) as Answer;
+    const id = `dec-${nextDecision - 1}`;
+
+    expect({
+      revisionMoved: prepared > 0,
+      keep: [keep.decision, keep.close, keep.documentEditRevision],
+      keeps: host.keeps(),
+      exitsLetGo: host.exitsConsumed(),
+      question: b.cp.closeView.question,
+    }).toEqual({ revisionMoved: edited, keep: [id, false, prepared], keeps: [id], exitsLetGo: [id], question: null });
+  });
+
+  test("Cancel on a terminal exit's question keeps with the revision 0 its decision was prepared for, and the desktop lets go of the exit", async () => {
+    const b = await boot([]);
+    host.answer("prepare_window_close", () => decision({ terminal_exit: true, last_shown: true }));
+    b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true });
+    await settled(b);
+    const offered = buttons(b);
+    b.cp.answerWindowQuestion("cancel");
+    await settled(b);
+    const keep = host.sent("answer_window_close").at(-1) as Answer;
+    const id = `dec-${nextDecision - 1}`;
+
+    expect({
+      offered,
+      keep: [keep.decision, keep.close, keep.documentEditRevision],
+      keeps: host.keeps(),
+      exitsLetGo: host.exitsConsumed(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ offered: ["cancel", "close"], keep: [id, false, 0], keeps: [id], exitsLetGo: [id], phase: "idle" });
+  });
+
+  test("Keep editing on an edited page keeps with the edit revision its decision was prepared for", async () => {
+    const b = await boot([{}]);
+    type(b.p, "edited before the red dot");
+    await asked(b);
+    const prepared = (host.sent("prepare_window_close").at(-1) as { documentEditRevision: number }).documentEditRevision;
+    b.cp.answerWindowQuestion("keep-editing");
+    await settled(b);
+    const keep = host.sent("answer_window_close").at(-1) as Answer;
+    const id = `dec-${nextDecision - 1}`;
+
+    expect({ revisionMoved: prepared > 0, keep: [keep.decision, keep.close, keep.documentEditRevision], keeps: host.keeps() }).toEqual({
+      revisionMoved: true,
+      keep: [id, false, prepared],
+      keeps: [id],
     });
   });
 
@@ -1543,6 +1609,23 @@ describe("handoffs to the host's own question", () => {
     }).toEqual({ frozenSeen: [false], sent: [{ terminalSessionId: "sess-1" }], phase: "departed", keys: 1 });
   });
 
+  test("after a Detach that detached, another red dot starts no close on the page that went", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    host.answer("request_tmux_detach", () => ({ outcome: "detached" }));
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    const again = b.cp.beginWindowClose({ source: "red-dot" });
+    await settled(b);
+
+    expect({ again, prepares: host.sent("prepare_window_close").length, question: b.cp.closeView.question, phase: b.cp.closeView.phase }).toEqual({
+      again: "busy",
+      prepares: 1,
+      question: null,
+      phase: "departed",
+    });
+  });
+
   test("after a Detach that detached, a freeze matched to a later report is stale and the page stays frozen", async () => {
     const b = await boot();
     await asked(b, { tmuxSessionId: "sess-1" });
@@ -1765,6 +1848,172 @@ describe("handoffs to the host's own question", () => {
     await settled(b);
 
     expect({ frozen: b.barrier.isPageFrozen(), prepares: host.sent("prepare_window_close").length }).toEqual({ frozen: false, prepares: 2 });
+  });
+
+  /// A report-only request of the host's own operation, reported.
+  async function hostReported(b: Booted, requestId: string, action = "detach"): Promise<Record<string, unknown>> {
+    host.request({ requestId, documentId: b.docId, action, mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    return host.reports().at(-1)!;
+  }
+
+  /// The host's keep freeze naming `report`.
+  function hostFreeze(b: Booted, report: Record<string, unknown>, operationId: string, over: Record<string, unknown> = {}): void {
+    host.finalize({
+      operationId,
+      requestId: `fin-${operationId}`,
+      documentId: b.docId,
+      action: "freeze_and_verify",
+      reportRequestId: report.requestId,
+      intent: "keep_on_device",
+      disarmShortLease: true,
+      leaseMs: 6000,
+      deadHostBackstopMs: 180000,
+      expectedDocumentEditRevision: report.documentEditRevision,
+      expectedProtectedTabLifetimeIds: [life(b.p)],
+      targets: (report.tabs as Array<Record<string, unknown>>).map(({ needsCopy: _n, ...t }) => t),
+      ...over,
+    });
+  }
+
+  /// A Detach handed to the host, whose own operation reported and froze
+  /// this page: the outer answer is still held.
+  async function detachFrozen(): Promise<{ b: Booted; detach: ReturnType<typeof holdAnswer> }> {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    const detach = holdAnswer("request_tmux_detach");
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    hostFreeze(b, await hostReported(b, "detach-1"), "agg-1");
+    await settled(b);
+    return { b, detach };
+  }
+
+  test("a freeze that comes late, naming the report of a detach the host cancelled, is stale: the question asked again stays, with nothing frozen", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    const detach = holdAnswer("request_tmux_detach");
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    const report = await hostReported(b, "detach-1");
+    detach.answer.resolve({ outcome: "cancelled" });
+    await settled(b);
+    const again = b.cp.closeView.question?.serial;
+    hostFreeze(b, report, "agg-late");
+    await settled(b);
+
+    expect({
+      askedAgain: again !== undefined,
+      replies: host.replies().map((r) => [r.operationId, r.status]),
+      question: [b.cp.closeView.question?.owner, b.cp.closeView.question?.serial === again],
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ askedAgain: true, replies: [["agg-late", "stale"]], question: ["local", true], frozen: false, phase: "asking" });
+  });
+
+  test.each([
+    ["a page shown again from the back-forward cache", () => void persistedPageshow()],
+    ["the host operation's 180 s backstop", () => void vi.advanceTimersByTime(180_000)],
+  ])("after a Detach that detached while the host's operation held the page frozen, %s restores nothing", async (_name, later) => {
+    const { b, detach } = await detachFrozen();
+    detach.answer.resolve({ outcome: "detached" });
+    await settled(b);
+    const departed = { frozen: b.barrier.isPageFrozen(), phase: b.cp.closeView.phase };
+    later();
+    await settled(b);
+
+    expect({
+      departed,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+      status: b.cp.closeView.status,
+      held: b.p.tabs.classicWriteSuspended(life(b.p)),
+    }).toEqual({ departed: { frozen: true, phase: "departed" }, frozen: true, phase: "departed", status: null, held: true });
+  });
+
+  test("after a Detach that detached while the host's operation held the page frozen, a freeze naming a later report is stale and replaces nothing", async () => {
+    const { b, detach } = await detachFrozen();
+    detach.answer.resolve({ outcome: "detached" });
+    await settled(b);
+    const replies = host.replies().length;
+    hostFreeze(b, await hostReported(b, "quit-2", "quit"), "agg-2");
+    await settled(b);
+    step(b, "resume_and_restore", "agg-2");
+    await settled(b);
+
+    expect({
+      replies: host.replies().slice(replies).map((r) => [r.operationId, r.status]),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ replies: [["agg-2", "stale"]], frozen: true, phase: "departed" });
+  });
+
+  test("a newer freeze that replaces the host operation a cancelled handoff waits on starts nothing in its middle: the handoff asks again once the newer one restores", async () => {
+    const { b, detach } = await detachFrozen();
+    detach.answer.resolve({ outcome: "cancelled" });
+    await settled(b);
+    hostFreeze(b, await hostReported(b, "quit-2", "quit"), "agg-2");
+    await settled(b);
+    const replaced = {
+      reply: [lastReply().operationId, lastReply().status],
+      prepares: host.sent("prepare_window_close").length,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+    };
+    step(b, "resume_and_restore", "agg-2");
+    await settled(b);
+
+    expect({
+      replaced,
+      after: {
+        prepares: host.sent("prepare_window_close").length,
+        frozen: b.barrier.isPageFrozen(),
+        phase: b.cp.closeView.phase,
+        question: b.cp.closeView.question?.owner,
+      },
+    }).toEqual({
+      replaced: { reply: ["agg-2", "frozen_ok"], prepares: 1, frozen: true, phase: "handoff", question: null },
+      after: { prepares: 2, frozen: false, phase: "asking", question: "local" },
+    });
+  });
+
+  test("a newer freeze that replaces the host operation a cancelled handoff waits on and then cannot hold lets the handoff ask again", async () => {
+    const { b, detach } = await detachFrozen();
+    detach.answer.resolve({ outcome: "cancelled" });
+    await settled(b);
+    const report = await hostReported(b, "quit-2", "quit");
+    hostFreeze(b, report, "agg-2", { expectedDocumentEditRevision: (report.documentEditRevision as number) + 1 });
+    await settled(b);
+
+    expect({
+      reply: [lastReply().operationId, lastReply().status],
+      prepares: host.sent("prepare_window_close").length,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question?.owner,
+    }).toEqual({ reply: ["agg-2", "stale"], prepares: 2, frozen: false, phase: "asking", question: "local" });
+  });
+
+  test("an explicit Close of a clean control terminal's window that is not the last shown goes to the host with no question, barrier or finalize", async () => {
+    const b = await boot([{}], { decision: { close_redirects_to_host: true, hide_consequence: "hidden_live" } });
+    const close = holdAnswer("answer_window_close");
+    expect(b.cp.beginWindowClose({ source: "explicit" })).toBe("started");
+    await settled(b);
+    const handed = {
+      question: b.cp.closeView.question,
+      calls: close.calls.map((c) => [c.close, c.finalize, c.documentEditRevision]),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    };
+    close.answer.resolve("closed");
+    await settled(b);
+
+    expect({ handed, phase: b.cp.closeView.phase, frozen: b.barrier.isPageFrozen() }).toEqual({
+      handed: { question: null, calls: [[true, undefined, 0]], frozen: false, phase: "handoff" },
+      phase: "departed",
+      frozen: true,
+    });
   });
 
   test("a Hide whose consequence is detach_tmux hands off with expectedConsequence detach_tmux and no finalize", async () => {

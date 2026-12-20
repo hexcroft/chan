@@ -7,6 +7,14 @@
 // (on focus, on becoming visible, on a close the person starts, at most once
 // a second), and meanwhile the page takes no destructive step on its own.
 //
+// The page's recovery listener has two facts kept apart: that it is
+// installed on the host's event bridge, and that the host has accepted a
+// registration saying so. Only the second ends the page's part: until then
+// the host replays no replacement to the page, so a ready registration that
+// failed is sent again on the same occasions, and an acknowledgement counts
+// only when it rode a registration that said the listener was ready, which
+// is the only kind the host credits.
+//
 // Every registration answer is consumed. A replacement generation the page
 // has not acknowledged is delivered to every transport consumer (the
 // document and drawing sessions and the watches, through
@@ -59,7 +67,10 @@ export function mayMutateServerBeforeHost(): boolean {
 }
 
 let documentId: string | null = null;
-let listenerReady = false;
+/// The strict recovery listener is installed on the host's event bridge.
+let listenerInstalled = false;
+/// The host accepted a registration that said the listener is ready.
+let listenerReported = false;
 let lastAttempt = Number.NEGATIVE_INFINITY;
 let attempt: Promise<void> | null = null;
 /// The highest replacement generation the host has heard this page take.
@@ -86,28 +97,32 @@ function stopRegistration(): void {
 }
 
 /// Try again, at most once per `REGISTRATION_RETRY_MS`, while the standing
-/// is indeterminate, the registered page's recovery listener is missing, or
-/// an acknowledgement's answer was lost.
+/// is indeterminate, the host has not heard that the registered page's
+/// recovery listener is ready, or an acknowledgement's answer was lost. The
+/// listener's report goes first: the host credits no acknowledgement before
+/// it, and its answer replays the replacement an acknowledgement would name.
 export function retryRegistration(): void {
   if (documentId === null || attempt !== null || !isTauriDesktop()) return;
   if (Date.now() - lastAttempt < REGISTRATION_RETRY_MS) return;
   const standing = closePreflightStanding();
   if (standing === "registered") {
-    const owed = consumedReplacementGeneration();
-    if (owed > ackedGeneration) {
+    if (!needsListener()) {
+      const owed = consumedReplacementGeneration();
+      if (owed <= ackedGeneration) return;
       lastAttempt = Date.now();
       void acknowledge(owed);
       return;
     }
-    if (!needsListener()) return;
   } else if (standing !== "indeterminate") {
     return;
   }
   void establish();
 }
 
+/// Whether the host is still to hear that the recovery listener is ready,
+/// on a page that has an event bridge to install it on.
 function needsListener(): boolean {
-  return !listenerReady && hasTauriEventBridge();
+  return !listenerReported && hasTauriEventBridge();
 }
 
 function establish(): Promise<void> {
@@ -126,14 +141,16 @@ function establish(): Promise<void> {
     }
     if (closePreflightStanding() !== "registered" && !(await register(undefined))) return;
     if (!needsListener()) return;
-    try {
-      await listenForTransportReplacement();
-    } catch (err) {
-      console.warn("[chan] close preflight: the transport recovery listener failed", err);
-      return;
+    if (!listenerInstalled) {
+      try {
+        await listenForTransportReplacement();
+      } catch (err) {
+        console.warn("[chan] close preflight: the transport recovery listener failed", err);
+        return;
+      }
+      if (documentId !== id) return;
+      listenerInstalled = true;
     }
-    if (documentId !== id) return;
-    listenerReady = true;
     await register(undefined);
   })().finally(() => {
     attempt = null;
@@ -142,17 +159,21 @@ function establish(): Promise<void> {
   return run;
 }
 
-/// One registration, its answer consumed. False when it failed: the standing
-/// is then indeterminate unless the page is already registered, which a
-/// later refusal does not undo.
+/// One registration, its answer consumed. It says the listener is ready
+/// exactly when the listener is installed, and only its success makes that
+/// heard. False when it failed: the standing is then indeterminate unless
+/// the page is already registered, which a later refusal does not undo. An
+/// acknowledgement is counted as heard only on a registration that said the
+/// listener was ready: the host drops one that comes before.
 async function register(acknowledged: number | undefined): Promise<boolean> {
   const id = documentId;
   if (id === null) return false;
+  const ready = listenerInstalled;
   let answer: ClosePreflightRegistration;
   try {
     answer = await registerClosePreflight({
       documentId: id,
-      recoveryListenerReady: listenerReady,
+      recoveryListenerReady: ready,
       ...(acknowledged === undefined ? {} : { acknowledgedReplacementGeneration: acknowledged }),
     });
   } catch (err) {
@@ -161,7 +182,10 @@ async function register(acknowledged: number | undefined): Promise<boolean> {
     return false;
   }
   if (documentId !== id) return false;
-  if (acknowledged !== undefined) ackedGeneration = Math.max(ackedGeneration, acknowledged);
+  if (ready) {
+    listenerReported = true;
+    if (acknowledged !== undefined) ackedGeneration = Math.max(ackedGeneration, acknowledged);
+  }
   consumeRegistration(answer);
   return true;
 }
@@ -190,7 +214,8 @@ async function acknowledge(generation: number): Promise<void> {
 /// production.
 export function resetRegistrationForTests(): void {
   stopRegistration();
-  listenerReady = false;
+  listenerInstalled = false;
+  listenerReported = false;
   lastAttempt = Number.NEGATIVE_INFINITY;
   attempt = null;
   ackedGeneration = 0;

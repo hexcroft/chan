@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } fro
 
 import { deferred, fakeHost, microtasks, type FakeHost } from "../__tests__/closePreflightHost";
 import { FakeLockManager } from "../__tests__/fakeLocks";
-import { closePages, openPage, pageshow, recoveryKeys, settle, type Page } from "../__tests__/recoveryHarness";
+import { closePages, freeze as freezePage, openPage, pageshow, recoveryKeys, settle, type Page } from "../__tests__/recoveryHarness";
 import type { FileTab } from "./tabs.svelte";
 
 type Controller = typeof import("./closePreflight.svelte");
@@ -477,6 +477,86 @@ describe("the action and mode matrix", () => {
       newQuestion: b.cp.closeView.question!.serial > first,
       atRisk: b.cp.closeView.question!.atRisk.map((t) => t.tabId),
     }).toEqual({ reports: ["asking"], newQuestion: true, atRisk: ["t1", "t2"] });
+  });
+
+  test.each([["discard"], ["keep"]])(
+    "an answer of %s once the page moved to nothing at risk reports clean and asks nothing over an empty list",
+    async (choice) => {
+      const b = await boot([{ content: "unsaved one" }]);
+      request(b, { action: "close" });
+      await settled(b);
+      const asked = b.cp.closeView.question?.atRisk.map((t) => t.tabId);
+      // The person puts the text back as it was saved while the question is up.
+      type(b.p, SAVED);
+      b.cp.answerHostQuestion(choice as "discard" | "keep");
+      await settled(b);
+
+      expect({
+        asked,
+        reports: host.reports().map((r) => [r.phase, r.decision, r.unconfirmedCount]),
+        question: b.cp.closeView.question,
+        phase: b.cp.closeView.phase,
+      }).toEqual({
+        asked: ["t1"],
+        reports: [
+          ["asking", null, 1],
+          ["done", "clean", 0],
+        ],
+        question: null,
+        phase: "idle",
+      });
+    },
+  );
+
+  test("an answer after the page moved while a transfer still runs asks again, also with nothing at risk any more", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "close", activeTransfer: "local" });
+    await settled(b);
+    const first = b.cp.closeView.question!.serial;
+    type(b.p, SAVED);
+    b.cp.answerHostQuestion("discard");
+    await settled(b);
+
+    expect({
+      reports: host.reports().map((r) => r.phase),
+      newQuestion: b.cp.closeView.question!.serial > first,
+      atRisk: b.cp.closeView.question!.atRisk,
+      buttons: b.cp.closeView.question!.buttons.map((x) => x.id),
+    }).toEqual({ reports: ["asking"], newQuestion: true, atRisk: [], buttons: ["keep-open", "cancel-transfer-close"] });
+  });
+
+  test.each([
+    ["an editor holds input it cannot give up", () => true],
+    [
+      "an editor's hold throws",
+      () => {
+        throw new Error("the board's count threw");
+      },
+    ],
+  ])("Close without these edits while %s asks again with the input sentence and reports nothing", async (_name, hold) => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "close" });
+    await settled(b);
+    const first = b.cp.closeView.question!.serial;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold });
+    b.cp.answerHostQuestion("discard");
+    await settled(b);
+    stop();
+
+    expect({
+      reports: host.reports().map((r) => [r.phase, r.decision]),
+      newQuestion: (b.cp.closeView.question?.serial ?? 0) > first,
+      sentence: b.cp.closeView.question?.sentence,
+      atRisk: b.cp.closeView.question?.atRisk.map((t) => t.tabId),
+      frozen: b.barrier.isPageFrozen(),
+    }).toEqual({
+      reports: [["asking", null]],
+      newQuestion: true,
+      sentence: "Recovery copy may be missing your latest input: the editor could not read it in time.",
+      atRisk: ["t1"],
+      frozen: false,
+    });
   });
 });
 
@@ -949,23 +1029,32 @@ describe("a discard", () => {
     ]);
   });
 
-  test("commits: the copies removed, the fence armed, discarded_ok with the final proof; a duplicate answers the same", async () => {
+  test("commits: the copies removed, the fence armed, discarded_ok with the final proof; a duplicate after a doubt armed gets one more reply of its own, with the targets first verified", async () => {
     const { b, op, targets } = await discardFrozen();
     commit(b, op, targets);
     await settled(b);
     const first = lastReply();
+    const before = host.replies().length;
+    // The browser freezes the page, which arms a doubt.
+    freezePage(b.p);
+    const duplicateId = `fin-${nextStep}`;
     commit(b, op, targets);
     await settled(b);
+    const again = host.replies().slice(before);
 
     expect({
-      first: [first.status, first.shortLeaseDisarmed],
-      second: [lastReply().status, lastReply().shortLeaseDisarmed, lastReply().verifiedTargets],
+      first: [first.status, first.shortLeaseDisarmed, first.verifiedTargets],
+      doubt: b.p.copies.doubtArmed(),
+      again: again.map((r) => [r.requestId, r.operationId, r.status, r.shortLeaseDisarmed, r.verifiedTargets]),
+      ownRequest: duplicateId !== first.requestId,
       keys: recoveryKeys(),
       fenced: b.p.copies.isWriteFenced(life(b.p)),
       frozen: b.barrier.isPageFrozen(),
     }).toEqual({
-      first: ["discarded_ok", true],
-      second: ["discarded_ok", true, first.verifiedTargets],
+      first: ["discarded_ok", true, targets],
+      doubt: true,
+      again: [[duplicateId, op, "discarded_ok", true, targets]],
+      ownRequest: true,
       keys: [],
       fenced: true,
       frozen: true,
@@ -1201,6 +1290,29 @@ describe("a keep", () => {
       reloadSteps: reloadMarks,
       frozen: b.barrier.isPageFrozen(),
     }).toEqual({ reported: "keep_on_device", reply: ["copy_unavailable", false, ["quota"]], reloadSteps: [], frozen: false });
+  });
+
+  test("whose copy proof is lost at the freeze says why on the status line, while a freeze that is only stale says nothing", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "reload" });
+    await settled(b);
+    freeze(b, lastReport(), { expectedDocumentEditRevision: 99 });
+    await settled(b);
+    const stale = { reply: lastReply().status, status: b.cp.closeView.status };
+    request(b, { action: "reload" });
+    await settled(b);
+    const report = lastReport();
+    localStorage.clear();
+    writeFault = (k) => (k.startsWith("chan:recovery:") ? quota() : undefined);
+    freeze(b, report);
+    await settled(b);
+
+    expect({ stale, reply: lastReply().status, status: b.cp.closeView.status, frozen: b.barrier.isPageFrozen() }).toEqual({
+      stale: { reply: "stale", status: null },
+      reply: "copy_unavailable",
+      status: "Recovery copy not kept: this device's storage is full.",
+      frozen: false,
+    });
   });
 
   test("after quota frees, the next round's keep freeze holds", async () => {

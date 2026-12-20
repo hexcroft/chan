@@ -206,6 +206,25 @@ describe("transport replacement delivery", () => {
     expect(cb).toHaveBeenCalledTimes(1);
   });
 
+  test("a page with no event bridge installs nothing: the listener the page vouches for rejects, and a bridge that comes later is listened to", async () => {
+    let present = false;
+    let installs = 0;
+    setMobileRecoveryEventBridge((h) => {
+      if (!present) return Promise.resolve(null);
+      installs += 1;
+      handler = h;
+      return Promise.resolve(() => {});
+    });
+    const cb = vi.fn();
+    onMobileTransportReplaced(cb);
+    await expect(mobileRecovery.listenForTransportReplacement()).rejects.toThrow("no transport recovery listener was installed");
+    present = true;
+    await expect(mobileRecovery.listenForTransportReplacement()).resolves.toBeUndefined();
+    emit(replaced(1, 1));
+
+    expect({ installs, heard: cb.mock.calls.length }).toEqual({ installs: 1, heard: 1 });
+  });
+
   test("the listener the page asked for stays when its last consumer leaves", async () => {
     await mobileRecovery.listenForTransportReplacement();
     const off = onMobileTransportReplaced(() => {});

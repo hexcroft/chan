@@ -692,6 +692,70 @@ describe("a report the host may still freeze", () => {
     });
   });
 
+  test("the person's edit after a report that named edits at risk ends the report's hold: autosave is armed again and writes", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const reported = { count: host.reports().at(-1)?.unconfirmedCount, held: held(b) };
+    b.p.tabs.setTabContentByPerson(tab(b), "typed after the host's own dialog was cancelled");
+    b.p.flush();
+    await settled(b);
+    const edited = { held: held(b), writes: write.mock.calls.length };
+    await vi.advanceTimersByTimeAsync(801);
+
+    expect({ reported, edited, writes: write.mock.calls.length, saved: tab(b).saved }).toEqual({
+      reported: { count: 1, held: true },
+      edited: { held: false, writes: 0 },
+      writes: 1,
+      saved: "typed after the host's own dialog was cancelled",
+    });
+  });
+
+  test("a save the person asks for after a report that named edits at risk writes at once, and a freeze naming that report afterwards is stale", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    const notify = (await import("./notify.svelte")) as typeof import("./notify.svelte");
+    const notices: string[] = [];
+    notify.setNotifyHandler((msg) => notices.push(msg));
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    const reported = held(b);
+    const saved = await b.p.tabs.saveTabEdits(tab(b));
+    const asked = { saved, writes: write.mock.calls.length, text: tab(b).saved, held: held(b), notices: [...notices] };
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ reported, asked, late: host.replies().at(-1)?.status, held: held(b) }).toEqual({
+      reported: true,
+      asked: { saved: true, writes: 1, text: "unsaved one", held: false, notices: [] },
+      late: "stale",
+      held: false,
+    });
+  });
+
+  test("an autosave that comes due after a report that named edits at risk, with no new edit, ends nothing: no write, and the freeze naming the report holds", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    b.p.tabs.scheduleAutosave(b.pane, "t1");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settled(b);
+    const due = { held: held(b), writes: write.mock.calls.length };
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ due, reply: host.replies().at(-1)?.status, held: held(b), writes: write.mock.calls.length }).toEqual({
+      due: { held: true, writes: 0 },
+      reply: "frozen_ok",
+      held: true,
+      writes: 0,
+    });
+  });
+
   test("a report that names nothing at risk keeps no hold: an edit after it is autosaved as usual", async () => {
     const b = await boot(SAVED);
     const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);

@@ -43,6 +43,7 @@ import {
   requestCloseWindow,
   requestTmuxDetach,
   returnMobileToComputersIfSupported,
+  setClosePreflightStanding,
   type ClosePreflightAction,
   type ClosePreflightDecision,
   type ClosePreflightFinalize,
@@ -313,6 +314,11 @@ let slot: Op | null = null;
 let frozen: Frozen | null = null;
 const receipts = new Map<string, Receipt>();
 let handoff: Handoff | null = null;
+/// Set once the host answered a handoff as gone: the page stays inert for
+/// good. Nothing restores a host operation still frozen on it (a page shown
+/// again, the operation's timers, a newer freeze), since the window it would
+/// hand back to the person has gone.
+let departedByHandoff = false;
 /// The operation a tab's or a pane's discard binds for its one synchronous
 /// commit.
 let discardingFor: string | null = null;
@@ -451,9 +457,12 @@ function raiseBarrierFor(op: Op): void {
 }
 
 /// The drain's capture: the input read, then each tab's copy stored now.
-function captureAndStore(tabs: readonly FileTab[]): void {
-  capture(tabs);
+/// False when the input was not all read (`capture`); the copies are stored
+/// either way.
+function captureAndStore(tabs: readonly FileTab[]): boolean {
+  const read = capture(tabs);
   for (const tab of tabs) storeCopyNow(tab.tabLifetimeId);
+  return read;
 }
 
 type Settles = { settledNow(): "settled" | "down" | null; whenSettled(deadline: number, signal?: AbortSignal): Promise<unknown> };
@@ -634,6 +643,21 @@ function retireReceipt(receipt: Receipt): void {
 
 function retireReceipts(): void {
   for (const receipt of [...receipts.values()]) retireReceipt(receipt);
+}
+
+/// The person's own write to the tab of `tabLifetimeId`, a new edit or a
+/// save they asked for, while a report still holds that tab's classic writes
+/// for a freeze that has not come. The host tells the page nothing when it
+/// drops a report it never froze (the person answered Keep editing in the
+/// host's own dialog), so the person going on with the tab is what ends the
+/// wait: the report is retired with its hold, autosave is armed again, and a
+/// freeze naming the report afterwards is stale, as one that follows an edit
+/// is anyway. A write no person asked for (an autosave that comes due)
+/// never calls this.
+export function notePersonWrite(tabLifetimeId: string): void {
+  for (const receipt of [...receipts.values()]) {
+    if (receipt.holder !== null && receipt.consent.lifetimes.includes(tabLifetimeId)) retireReceipt(receipt);
+  }
 }
 
 /// The `done` report: its receipt (none for `cancel`) installed and the slot
@@ -842,9 +866,14 @@ function saveSentence(reading: CloseReading): string | null {
 }
 
 /// The person's answer to the host's question. Cancel resolves at once. Any
-/// other answer reads the page again: a reading that moved, or a Keep whose
-/// copies are no longer all kept, is a new question; otherwise the report
-/// carries the answer and the consent the question showed.
+/// other answer reads the page again. Input an editor could not give up is a
+/// new question that says so: a report sent over it would only come back
+/// from the freeze as stale, with nothing said to the person. A reading that
+/// moved, or a Keep whose copies are no longer all kept, is a new question
+/// too, unless the page as it reads now would not have been asked about (its
+/// edits settled meanwhile): the report then says so with no question over
+/// an empty list. Otherwise the report carries the answer and the consent
+/// the question showed.
 export function answerHostQuestion(choice: CloseButtonId): void {
   const op = slot;
   if (checking || op === null || op.owner !== "host" || op.phase !== "asking" || op.consent === null) return;
@@ -852,14 +881,23 @@ export function answerHostQuestion(choice: CloseButtonId): void {
     reportDone(op, op.consent, "cancel");
     return;
   }
-  captureAndStore(scopeTabs(op.scope));
+  const captured = captureAndStore(scopeTabs(op.scope));
   const reading = readClose({ kind: "page" });
   const consent = op.consent;
+  if (!captured) {
+    showHostQuestion(op, snapshot(reading, nativeCloseOccupancy(), null), COPY_FAILURE_SENTENCES.input);
+    return;
+  }
   const moved = consentMoved(consent, reading, { page: true, occupancy: false });
   const keepLost = choice === "keep" && !reading.allCopiesStored;
   const cleanLost = choice === "cancel-transfer-close" && reading.unconfirmedCount > 0;
   if (moved || keepLost || cleanLost) {
-    showHostQuestion(op, snapshot(reading, nativeCloseOccupancy(), null), keepLost ? failureSentence(reading) : null);
+    const now = snapshot(reading, nativeCloseOccupancy(), null);
+    if (!hostAsks(op.request, reading)) {
+      reportDone(op, now, reading.unconfirmedCount === 0 ? "clean" : "keep_on_device");
+      return;
+    }
+    showHostQuestion(op, now, keepLost ? failureSentence(reading) : null);
     return;
   }
   const decision: ClosePreflightDecision =
@@ -1015,7 +1053,7 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
   const matched = matchFreeze(step.reportRequestId);
   const holder = closeBarrierOp();
   const ownBarrier = matched?.kind === "gate" ? matched.op.id : frozen?.op.owner === "host" ? frozen.op.id : null;
-  if (matched === null || (holder !== null && holder !== ownBarrier)) {
+  if (matched === null || departedByHandoff || (holder !== null && holder !== ownBarrier)) {
     reply(step, { status: "stale" });
     return;
   }
@@ -1024,9 +1062,6 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
   let action: ClosePreflightAction | null;
   if (matched.kind === "receipt") {
     takeReceipt(matched.receipt);
-    // A freeze matched to a newer report replaces a page left frozen by an
-    // older operation whose end was lost, with no answer to the older one.
-    if (frozen !== null && frozen.op.owner === "host") restore(frozen, null);
     retireReceipts();
     consent = matched.receipt.consent;
     action = matched.receipt.action;
@@ -1050,8 +1085,17 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
       superseded: false,
       decision: matched.receipt.decision,
     };
-    if (slot !== null && slot.owner === "host") supersede(slot);
+    // A freeze matched to a newer report replaces a page left frozen by an
+    // older operation whose end was lost, with no answer to the older one.
+    // The newer operation takes the slot first and the older one ends as
+    // replaced, so nothing that waited on the older one's end (a handoff the
+    // host cancelled) starts in the middle of this freeze: it waits for the
+    // newer operation's end instead.
+    const replaced = frozen !== null && frozen.op.owner === "host" ? frozen : null;
+    const prior = slot;
     slot = op;
+    if (replaced !== null) restore(replaced, null, true);
+    if (prior !== null && prior.owner === "host" && prior !== replaced?.op) supersede(prior);
     // From the freeze the host commits or restores; until then no classic
     // write lands under it. The matched report's own hold ends under this
     // one, so no tab is let go in between.
@@ -1162,6 +1206,9 @@ function failFreeze(op: Op, step: Extract<ClosePreflightFinalize, { action: "fre
       op.phase = "restored";
     }
     releasePageWrites(op);
+    // The host hears the reason in the reply; the person, whose page stays,
+    // reads it here, also when the tab it names is not the one in view.
+    if (verdict.kind === "copy_unavailable") closeView.status = COPY_FAILURE_SENTENCES[verdict.failure];
   }
   if (verdict.kind === "stale") {
     reply(step, { status: "stale" });
@@ -1175,6 +1222,9 @@ function failFreeze(op: Op, step: Extract<ClosePreflightFinalize, { action: "fre
   } else {
     reply(step, { status: "copy_unavailable", reasons: verdict.reasons });
   }
+  // A handoff that waited on an operation this freeze replaced waits on
+  // nothing now: no host operation is frozen on the page any more.
+  if (op.owner === "host" && handoff?.waiting === true && frozen === null) resumeHandoff(handoff);
 }
 
 function armLease(f: Frozen, leaseMs: number): void {
@@ -1217,10 +1267,12 @@ function giveFinalProof(f: Frozen, backstopMs: number): void {
 
 /// The page's restore for a frozen operation: its fences lifted, every copy
 /// stored, the freeze and its timers ended. Idempotent: a second call for
-/// an operation no longer frozen changes nothing.
-function restore(f: Frozen, notice: string | null): void {
+/// an operation no longer frozen changes nothing. `replaced` is the end of a
+/// host operation a newer freeze takes the page from: a handoff that waited
+/// on its end goes on waiting, for the newer one's.
+function restore(f: Frozen, notice: string | null, replaced = false): void {
   // A committed departure stays inert for good.
-  if (frozen !== f || (f.op.owner === "local" && f.op.phase === "departed")) return;
+  if (frozen !== f || departedByHandoff || (f.op.owner === "local" && f.op.phase === "departed")) return;
   frozen = null;
   if (f.leaseTimer !== null) clearTimeout(f.leaseTimer);
   if (f.backstopTimer !== null) clearTimeout(f.backstopTimer);
@@ -1233,9 +1285,10 @@ function restore(f: Frozen, notice: string | null): void {
     if (slot === f.op) slot = null;
     f.op.phase = "restored";
     releasePageWrites(f.op);
+    if (slot === null && handoff === null) closeView.phase = "idle";
     if (notice !== null) closeView.status = notice;
   }
-  if (handoff?.waiting === true && f.op.owner === "host") resumeHandoff(handoff);
+  if (!replaced && handoff?.waiting === true && f.op.owner === "host") resumeHandoff(handoff);
 }
 
 function onPageShow(event: Event): void {
@@ -1269,7 +1322,10 @@ export function beginWindowClose(request: WindowCloseRequest): WindowCloseStart 
     refuseUnconfirmed();
     return "refused";
   }
-  if (slot !== null || frozen !== null || handoff !== null) return "busy";
+  // A registered page that still owes the host a word (its recovery
+  // listener's readiness, an acknowledgement) says it at a close too.
+  retryRegistration();
+  if (slot !== null || frozen !== null || handoff !== null || departedByHandoff) return "busy";
   if (request.source === "terminal-exit") {
     if (probing) return "busy";
     void probeTerminalExit(request, Date.now());
@@ -1341,7 +1397,7 @@ async function probeTerminalExit(request: WindowCloseRequest, gestureAt: number)
   }
   // Another close took the page while the desktop answered: the exit is left
   // to the desktop, as one that comes while another close holds the page is.
-  if (decision === null || slot !== null || frozen !== null || handoff !== null) return;
+  if (decision === null || slot !== null || frozen !== null || handoff !== null || departedByHandoff) return;
   await runWindowClose(takeWindowSlot(request, gestureAt), { decision, occupancy, documentEditRevision: revision });
 }
 
@@ -1404,16 +1460,34 @@ async function prepareAndAsk(
   // no fresh terminal is seeded in the exited one's place.
   if (request.source === "terminal-exit") retainNativeTerminalExit();
   if (request.source === "terminal-exit" && hasOtherContent()) {
-    answerNativeWindowClose({ decision: decision.id, occupancy, close: false }).catch(() => {});
+    keepWindow(consent);
     endLocal(op, null);
     return;
   }
   const asks = mustAsk || request.source === "red-dot" || decision.last_shown || reading.unconfirmedCount > 0;
   if (!asks) {
-    void admit(op, consent, "keep_on_device", "close");
+    // A control terminal's Close is the host's to ask about, for every
+    // window it ends: nothing is frozen or proved on this page first, and
+    // the desktop refuses a local finish for it.
+    if (closeDecisionJoined(decision) && decision.close_redirects_to_host) void handOff(op, "control-close");
+    else void admit(op, consent, "keep_on_device", "close");
     return;
   }
   showWindowQuestion(op, consent, sentence);
+}
+
+/// Answer the desktop's decision of `consent` as kept. The answer states the
+/// occupancy and the edit revision the decision was prepared for: the
+/// desktop takes a Keep, and lets go of the terminal exit it holds for the
+/// window, only when both are the ones it was told then, and a revision
+/// left out is not the revision 0 it was told.
+function keepWindow(consent: Consent): void {
+  answerNativeWindowClose({
+    decision: consent.decision!.id,
+    occupancy: consent.occupancy,
+    close: false,
+    documentEditRevision: consent.documentEditRevision,
+  }).catch(() => {});
 }
 
 function showWindowQuestion(op: LocalOp, consent: Consent, sentence: string | null): void {
@@ -1451,7 +1525,7 @@ export function answerWindowQuestion(choice: CloseButtonId): void {
   const decision = consent.decision!;
   const request = op.window!;
   if (choice === "cancel" || choice === "keep-editing") {
-    answerNativeWindowClose({ decision: decision.id, occupancy: consent.occupancy, close: false }).catch(() => {});
+    keepWindow(consent);
     endLocal(op, null);
     return;
   }
@@ -1785,6 +1859,10 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
   if (handoff !== h) return;
   if (departed) {
     handoff = null;
+    // The departure is committed: a host operation still frozen on the page
+    // keeps its barrier and fences, and from here nothing of its own (its
+    // backstop, its lease, a page shown again) restores it.
+    departedByHandoff = true;
     if (closeBarrierOp() === null) raiseCloseBarrier(op.id, { kind: "page" });
     holdPageWrites(op);
     closeView.phase = "departed";
@@ -1811,10 +1889,10 @@ function resumeHandoff(h: Handoff): void {
   if (slot !== null || frozen !== null) return;
   const reading = readClose({ kind: "page" });
   if (consentMoved(h.consent, reading, { page: true, occupancy: true })) return;
-  const op = newLocalOp(PAGE, h.request);
-  slot = op;
-  closeView.phase = "busy";
-  void prepareAndAsk(op, null, null, true);
+  // The slot is taken as any window close takes it, so every report the
+  // host's cancelled operation left behind is retired with it: a late freeze
+  // naming one is stale and cannot take the page from under the question.
+  void prepareAndAsk(takeWindowSlot(h.request, Date.now()), null, null, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,6 +2029,7 @@ export function refuseUnconfirmed(): string {
 /// the page and tries nothing else; only a stay the person did not choose
 /// says why.
 export async function requestPhoneWindowClose(): Promise<boolean> {
+  retryRegistration();
   const result = await requestCloseWindow();
   if (result.ok) return true;
   if (result.reason !== "user_cancelled") closeView.status = `close kept: ${result.reason}`;
@@ -2026,10 +2105,12 @@ export function resetClosePreflightForTests(): void {
   for (const receipt of receipts.values()) if (receipt.timer !== null) clearTimeout(receipt.timer);
   receipts.clear();
   handoff = null;
+  departedByHandoff = false;
   discardingFor = null;
   checking = false;
   probing = false;
   resetRegistrationForTests();
+  setClosePreflightStanding("undeclared");
   closeView.phase = "idle";
   closeView.question = null;
   closeView.recovery = [];

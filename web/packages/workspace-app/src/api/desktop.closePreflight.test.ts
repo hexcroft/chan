@@ -845,14 +845,14 @@ describe("host event listeners", () => {
     const target = { kind: "WebviewWindow" as const, label: "lib-0a1b::w-1" };
     const off = await listenTauriEventStrict("mobile-recovery-state", (payload) => heard.push(payload), target);
     deliver!({ payload: { phase: "ready" } });
-    off();
+    off!();
     expect(heard).toEqual([{ phase: "ready" }]);
     expect(unlisten).toHaveBeenCalledTimes(1);
     expect(listen).toHaveBeenCalledWith("mobile-recovery-state", expect.any(Function), { target });
   });
 
   test("a page with no event bridge installs nothing and says so", async () => {
-    await expect(listenTauriEventStrict("mobile-recovery-state", () => {})).resolves.toBeTypeOf("function");
+    await expect(listenTauriEventStrict("mobile-recovery-state", () => {})).resolves.toBeNull();
     expect(hasTauriEventBridge()).toBe(false);
     eventBridge(() => Promise.resolve(() => {}));
     expect(hasTauriEventBridge()).toBe(true);

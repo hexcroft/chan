@@ -372,15 +372,16 @@ export async function onTauriEvent<T>(
 /// the transport recovery listener whose readiness the page reports when it
 /// registers: it rejects when the host refuses the listener, since a listener
 /// that was never installed must not pass for a live one. A page with no
-/// event bridge at all (`hasTauriEventBridge`) resolves a no-op: there is
-/// nothing to hear.
+/// event bridge at all (`hasTauriEventBridge`) resolves null, never a no-op
+/// unlisten: nothing was installed, and a caller that kept a no-op as its
+/// listener would never listen once the bridge is there.
 export async function listenTauriEventStrict<T>(
   event: string,
   handler: (payload: T) => void,
   target?: TauriEventTarget,
-): Promise<UnlistenFn> {
+): Promise<UnlistenFn | null> {
   const api = (window as TauriWindow).__TAURI__?.event;
-  if (!api?.listen) return () => {};
+  if (!api?.listen) return null;
   const deliver = (e: { payload: T }) => handler(e.payload);
   return await (target ? api.listen<T>(event, deliver, { target }) : api.listen<T>(event, deliver));
 }

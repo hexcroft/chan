@@ -5699,6 +5699,7 @@ function refreshAfterDraftChange(): Promise<unknown> {
 /// what held the save.
 export async function saveTabEdits(tab: FileTab): Promise<boolean> {
   let held: SaveHold = null;
+  if (writeHeldByClose(tab)) (await import("./closePreflight.svelte")).notePersonWrite(tab.tabLifetimeId);
   try {
     held = await performSave(tab);
   } catch (e) {
@@ -8604,6 +8605,7 @@ export function noteLocalEdit(tabId: string): void {
   localEdits.set(tabId, (localEdits.get(tabId) ?? 0) + 1);
   const tab = untrack(() => liveFileTabById(tabId));
   if (tab) bumpLocalEdit(tab.tabLifetimeId);
+  if (tab && writeHeldByClose(tab)) void import("./closePreflight.svelte").then((cp) => cp.notePersonWrite(tab.tabLifetimeId));
 }
 
 function localEditsOf(tabId: string): number {
