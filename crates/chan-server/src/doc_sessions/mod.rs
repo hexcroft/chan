@@ -1350,7 +1350,9 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// intent (`intent_outstanding`) and whether it owes a look (`look_owed`).
 struct SlotHeld {
     /// The mark of a push's step from before its first I/O until the step is
-    /// known `NotDone` or committed. Declared first, so a mark dropped armed
+    /// known `NotDone` or committed, and of a reload's invalidation that lets
+    /// unwritten text go until it is known `Done` or `NotDone`
+    /// ([`Self::arm_discard`]). Declared first, so a mark dropped armed
     /// marks the path before the slot's guard is released and no load passes
     /// between the two.
     mark: Option<recovery::ArmedMark>,
@@ -1394,6 +1396,25 @@ impl SlotHeld {
     /// `in_flight` and disarms the step's mark, the two together.
     fn push_settled(&mut self) {
         self.slot.in_flight = false;
+        if let Some(mark) = self.mark.take() {
+            mark.disarm();
+        }
+    }
+
+    /// Arm the mark of an invalidation that lets unwritten text go (a
+    /// reload's), before its first I/O into `workspace`'s store, with a
+    /// handle of the workspace kept until after the mark, as a push's step
+    /// keeps one: dropped armed, the guard marks the path, since the pair may
+    /// still hold the text let go under a session that serves the file.
+    fn arm_discard(&mut self, workspace: &Arc<Workspace>) {
+        self.mark = Some(recovery::ArmedMark::arm(workspace, &self.session.path));
+        self._workspace = Some(Arc::clone(workspace));
+    }
+
+    /// The invalidation of [`Self::arm_discard`] is known `Done` (no pair
+    /// holds the text) or `NotDone` (the session still holds it): its mark
+    /// is disarmed.
+    fn disarm_discard(&mut self) {
         if let Some(mark) = self.mark.take() {
             mark.disarm();
         }
@@ -5683,7 +5704,16 @@ impl DocSession {
                 );
                 return (Resolution::Failed, io);
             }
-            let (back, ended) = self.invalidate_held(held, workspace).await;
+            // Unwritten text let go arms the mark for the invalidation, left
+            // armed where its outcome is not known: the pair may still hold
+            // that text under the session, clean, that serves the file.
+            if self.lock_state().session_state.is_dirty() {
+                held.arm_discard(workspace);
+            }
+            let (mut back, ended) = self.invalidate_held(held, workspace).await;
+            if !matches!(ended, StepEnd::Unknown(_)) {
+                back.disarm_discard();
+            }
             if let StepEnd::NotDone(error) = &ended {
                 tracing::warn!(
                     path = %self.path,
@@ -5738,7 +5768,15 @@ impl DocSession {
             }
             st.version
         };
-        let (held, end) = self.invalidate_held(held, workspace).await;
+        // Unwritten text let go arms the mark, as over a file.
+        let mut held = held;
+        if self.lock_state().session_state.is_dirty() {
+            held.arm_discard(workspace);
+        }
+        let (mut held, end) = self.invalidate_held(held, workspace).await;
+        if !matches!(end, StepEnd::Unknown(_)) {
+            held.disarm_discard();
+        }
         match &end {
             StepEnd::NotDone(error) => {
                 tracing::warn!(
@@ -23589,18 +23627,17 @@ mod tests {
         }
     }
 
-    // ---- a pair a load left unproven goes behind a look of its own ---------
+    // ---- an owed removal reads first; a discarding reload's mark ----------
 
     mod owed_removal {
-        use super::census::bounded;
-        #[cfg(unix)]
-        use super::census::state_of;
+        use super::census::{bounded, over_a_pair, state_of};
         #[cfg(unix)]
         use super::pair_load::at_every_look;
+        use super::pair_load::{fail_stage, ID};
         #[cfg(unix)]
-        use super::pair_load::{put_clean_pair, synced_then_removed, watch_syncs_and_removals, ID};
-        #[cfg(unix)]
+        use super::pair_load::{put_clean_pair, synced_then_removed, watch_syncs_and_removals};
         use super::record_slot::pair_on_disk;
+        use super::void_mark::{marked, served_by_a_later_session};
         use super::*;
         use chan_workspace::sidecar_store::stages::{self, Stage};
 
@@ -24134,6 +24171,209 @@ mod tests {
                 ),
                 "(the answer, the looks, the syncs and removals, the session, the pair)"
             );
+        }
+
+        /// The record and the directory of `a.md`'s pair in a store.
+        const RECORD: &str = "v1/documents/a.md.json";
+        const DOCUMENTS: &str = "v1/documents";
+
+        /// A reload of `session` that names nothing it was shown.
+        async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
+            bounded(session.reload_from_disk(
+                &fx.workspace,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await
+        }
+
+        /// Close `fx`'s sessions for good with no workspace, so no record
+        /// step runs, then attach `a.md` through a new registry of this
+        /// process ([`served_by_a_later_session`]).
+        async fn closed_and_reopened(
+            fx: &Fixture,
+        ) -> (
+            Result<Value, String>,
+            Vec<(String, String)>,
+            (Option<(String, u64, Option<String>)>, bool),
+            bool,
+        ) {
+            bounded(
+                fx.registry
+                    .close_all_at_shutdown(None, &fx.self_writes, StopKind::Close),
+            )
+            .await;
+            served_by_a_later_session(fx).await
+        }
+
+        /// Make the next removal of `a.md`'s record in `fx`'s store not known
+        /// with the record still there, as an unlink that did not take: at
+        /// the sync of the record's directory the record is put back as it
+        /// was and the sync fails, once. The count of those failures.
+        fn unlink_not_taken(fx: &Fixture) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let record = std::fs::read(root.join(RECORD)).unwrap();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            let observing = stages::observe(move |at, rel, stage| {
+                if at == root.as_path()
+                    && rel == DOCUMENTS
+                    && stage == Stage::UnlinkDirSync
+                    && counted
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    std::fs::write(root.join(RECORD), &record)?;
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+            (observing, fired)
+        }
+
+        /// A reload that lets unwritten text go arms the void mark for its
+        /// invalidation and leaves it armed where that is not known: here the
+        /// record's removal is not known with the record still in the store,
+        /// its unlink not taken. Closed and loaded again in this process
+        /// before any repair ran, the load keeps the discarded head as a
+        /// draft, removes the pair and clears the mark, for a reload over the
+        /// file and one over a file that is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_whose_removal_is_not_known_leaves_its_mark_for_the_next_load() {
+            for gone in [false, true] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                if gone {
+                    std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                }
+                let (restoring, failed) = unlink_not_taken(&fx);
+                let resolution = reload(&session, &fx).await;
+                drop(restoring);
+                let after = (
+                    resolution,
+                    failed.load(Ordering::SeqCst),
+                    state_of(&session).1,
+                    marked(&fx),
+                    pair_on_disk(&fx, "a.md").0.is_some(),
+                );
+                let (served, drafts, pair, marked_after) = closed_and_reopened(&fx).await;
+                assert_eq!(
+                    (after, served.ok(), drafts, pair, marked_after),
+                    (
+                        (
+                            Resolution::Resolved,
+                            1,
+                            if gone { "removed" } else { "clean" },
+                            true,
+                            true
+                        ),
+                        (!gone).then(|| json!("hello")),
+                        vec![("recovered-a.md".to_string(), "hello!".to_string())],
+                        (None, false),
+                        false
+                    ),
+                    "gone: {gone}: ((the reload, its failures, the session, marked, the record \
+                     kept), then a later session's (text served, drafts, pair, marked))"
+                );
+            }
+        }
+
+        /// A reload that lets unwritten text go, its record's unlink done and
+        /// the sync of its directory failing, leaves the mark armed, and the
+        /// tick's repair, its empty record's publication failing, leaves it
+        /// too. Closed and loaded again in this process, the load finds no
+        /// record, keeps no draft, serves the file and clears the mark.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_whose_unlink_took_leaves_its_mark_and_the_next_load_keeps_no_draft() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let (failing, synced) = fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS);
+            let resolution = reload(&session, &fx).await;
+            drop(failing);
+            let after_reload = (
+                resolution,
+                synced.load(Ordering::SeqCst),
+                marked(&fx),
+                pair_on_disk(&fx, "a.md").0.is_none(),
+            );
+            let (failing, published) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            bounded(session.persist_pending_recovery(&fx.workspace)).await;
+            drop(failing);
+            let after_repair = (published.load(Ordering::SeqCst), marked(&fx));
+            let (served, drafts, pair, marked_after) = closed_and_reopened(&fx).await;
+            assert_eq!(
+                (
+                    after_reload,
+                    after_repair,
+                    served,
+                    drafts,
+                    pair,
+                    marked_after
+                ),
+                (
+                    (Resolution::Resolved, 1, true, true),
+                    (1, true),
+                    Ok(json!("hello")),
+                    Vec::new(),
+                    (None, false),
+                    false
+                ),
+                "((the reload, its failures, marked, the record gone), (the repair's failures, \
+                 marked), then a later session's (text served, drafts, pair, marked))"
+            );
+        }
+
+        /// A reload that lets unwritten text go disarms its mark once its
+        /// invalidation is known. `Done`: the pair is gone and the path is not
+        /// marked, and a later load serves the file with no draft. `NotDone`:
+        /// the reload is refused, the session as it was and the path not
+        /// marked, and a later load serves the pair's head with no draft.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reloads_mark_is_disarmed_once_its_removal_is_done_or_not_done() {
+            for done in [true, false] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                let failing = (!done).then(|| fail_stage(&fx, Stage::Unlink, RECORD));
+                let resolution = reload(&session, &fx).await;
+                let failed = failing.map(|(failing, failed)| {
+                    drop(failing);
+                    failed.load(Ordering::SeqCst)
+                });
+                let after = (resolution, failed, state_of(&session), marked(&fx));
+                let later = closed_and_reopened(&fx).await;
+                let expected = if done {
+                    (
+                        (
+                            Resolution::Resolved,
+                            None,
+                            ("hello".to_string(), "clean"),
+                            false,
+                        ),
+                        (Ok(json!("hello")), Vec::new(), (None, false), false),
+                    )
+                } else {
+                    (
+                        (
+                            Resolution::Failed,
+                            Some(1),
+                            ("hello!".to_string(), "dirty"),
+                            false,
+                        ),
+                        (
+                            Ok(json!("hello!")),
+                            Vec::new(),
+                            (Some(("hello?".to_string(), 1, Some(ID.to_string()))), true),
+                            false,
+                        ),
+                    )
+                };
+                assert_eq!(
+                    (after, later),
+                    expected,
+                    "done: {done}: ((the reload, its failures, the session, marked), then a \
+                     later session's (text served, drafts, pair, marked))"
+                );
+            }
         }
     }
 
