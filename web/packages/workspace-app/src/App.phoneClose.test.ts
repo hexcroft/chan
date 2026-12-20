@@ -280,6 +280,29 @@ describe("on a phone app with the close preflight", () => {
 });
 
 describe("on a phone app older than the close preflight", () => {
+  test("the prompt's Hide shows a refusal inline and stays open for another choice", async () => {
+    const refusal = "The app could not hide this window.";
+    await mountOnPhone([...OLDER_PHONE_COMMANDS, "hide_window_from_close_confirm"], (h) =>
+      h.answer("hide_window_from_close_confirm", () => { throw new Error(refusal); }),
+    );
+    const answer = uiCloseConfirm();
+    await drain();
+    document.querySelector<HTMLButtonElement>(".actions button.hide")!.click();
+    await drain();
+
+    expect({
+      asked: host.sent("hide_window_from_close_confirm"),
+      fallback: host.sent("mobile_back_to_computers"),
+      deletes: sessionDeletes(),
+      prompt: closeConfirmState.open,
+      refusal: closeConfirmState.refusal,
+      inline: document.querySelector('.overlay .refusal[role="alert"]')?.textContent,
+      status: closeView.status,
+    }).toEqual({ asked: [undefined], fallback: [], deletes: 0, prompt: true, refusal, inline: refusal, status: null });
+    document.querySelector<HTMLButtonElement>(".actions button.cancel")!.click();
+    await expect(answer).resolves.toBe("cancel");
+  });
+
   test.each(callers)("%s deletes the session, then asks the app to close", async (caller) => {
     const order: string[] = [];
     await mountOnPhone(OLDER_PHONE_COMMANDS, (h) => h.answer("request_close_window", () => void order.push("app asked to close")));

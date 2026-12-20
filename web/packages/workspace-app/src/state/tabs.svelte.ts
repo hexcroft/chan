@@ -10183,22 +10183,17 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // file lacks the text. The save still failed, which the caller says. A
     // tab that holds another buffer than the one the write was sent over
     // names nothing of the answer.
-    //
-    // The answer carries out an Overwrite's choice the write was made under,
-    // wherever the tab is now, and a tab that names the text it sent names
-    // its base again: the choice ends either way, so the next save names the
-    // hash of the tab's base, not the choice's token alone, which a file
-    // another program wrote within one tick of that token would pass once
-    // the session is gone.
     if (e instanceof ApiError && e.status === 503 && apiErrorCode(e) === "write_unflushed") {
       const data = e.data as { authority_version?: number | null; authority_epoch?: string | null } | null;
-      // A tab closed while the write was out, or reopened under the same id
-      // as a new life, names nothing of the answer: its saved text, version
-      // and mark are its own.
+      // Without a version the tab has no new base and the choice still
+      // applies to its retry.
+      if (typeof data?.authority_version !== "number") throw e;
       const current = tabOfLife(live);
-      const named = answerOverwrite(overwriting) && current !== null && current.path === path && typeof data?.authority_version === "number" &&
-        holdsWhatWasSentOver(current, sentOver);
-      if (named) {
+      if (current === null || current.path !== path) {
+        // A moved or reopened tab keeps its own base. Retire the old
+        // choice so its token alone cannot overwrite a file there.
+        answerOverwrite(overwriting);
+      } else if (holdsWhatWasSentOver(current, sentOver) && answerOverwrite(overwriting)) {
         current.saved = content;
         current.authorityVersion = data.authority_version;
         current.authorityEpoch = data.authority_epoch ?? null;
@@ -10209,7 +10204,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // object from here, which stands in for the token it lacks.
         current.createOnly = false;
       }
-      if (named) overwritePending.delete(live.tabLifetimeId);
     }
     // The draft is gone: the tab holds the only copy of what was typed, and
     // says so the way a tab whose file vanished does. A tab closed since has

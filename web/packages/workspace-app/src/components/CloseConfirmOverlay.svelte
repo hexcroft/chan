@@ -28,6 +28,7 @@
   } from "../state/closeConfirm.svelte";
   import { answerHostQuestion, answerWindowQuestion, closeView, dismissCloseStatus } from "../state/closePreflight.svelte";
   import type { CloseButtonId, CloseQuestion } from "../state/closePreflightQuestion";
+  import { mayMutateServerBeforeHost } from "../state/closePreflightRegistration";
   import { appInputBlocked, discardWindowSession, setTransientStatus, topCoverRoot, ui } from "../state/store.svelte";
   import { tmuxPaneTabs } from "../state/tabs.svelte";
   import { api } from "../api/client";
@@ -146,9 +147,9 @@
     const prompt = closeConfirmState.resolve;
     const refused = await flushAndHideWindow();
     if (closeConfirmState.resolve !== prompt) return;
-    // The phone's own question has ended. A stay cancels the original
-    // prompt, with any refusal left on the status line.
-    if (refused && isTauriMobileShell()) {
+    // A phone with the close preflight reports a stay on the status line.
+    // An older phone still needs the prompt to show the refusal.
+    if (refused && isTauriMobileShell() && !mayMutateServerBeforeHost()) {
       resolveCloseConfirm("cancel");
       return;
     }

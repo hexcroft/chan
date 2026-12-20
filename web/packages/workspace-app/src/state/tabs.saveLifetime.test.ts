@@ -445,6 +445,33 @@ describe("what asked for a save, once a tab opened under the id while the save r
   });
 });
 
+test.each([
+  { reply: "no version", data: {}, saved: SAVED },
+  { reply: "a non-numeric version", data: { authority_version: "7" }, saved: SAVED },
+  { reply: "a version for a replaced base", data: { authority_version: 7 }, saved: "mirrored\n" },
+])("a 503 write_unflushed with $reply leaves Overwrite in effect on retry", async ({ data, saved }) => {
+  const b = await boot();
+  const writes = vi.spyOn(b.api, "write")
+    .mockRejectedValueOnce(new b.errors.ApiError(409, "conflict", { code: "write_conflict", current_mtime: 5, current_mtime_ns: "500" }))
+    .mockImplementationOnce(async () => {
+      tab(b).saved = saved;
+      throw new b.errors.ApiError(503, "unflushed", { code: "write_unflushed", ...data });
+    })
+    .mockResolvedValue(WRITTEN);
+  await b.p.tabs.saveTab(tab(b));
+  expect(b.p.tabs.conflictDialog.open).toBe(true);
+  await b.p.tabs.overwriteConflictedTab();
+  expect(base(tab(b))).toMatchObject({ saved, mtimeNs: "500", version: null, unsavedMark: false });
+  await b.p.tabs.saveTab(tab(b));
+
+  expect(writes.mock.calls.map((call) => [call[2], call[5] ?? null])).toEqual([
+    ["100", SAVED],
+    ["500", null],
+    ["500", null],
+  ]);
+  expect(tab(b).saved).toBe(TYPED);
+});
+
 describe("an Overwrite's choice whose write is answered after its tab closed", () => {
   /// `t1` refused by the file, Overwrite chosen, its write held, and the
   /// tab closed and reopened under its id while that write is out.
