@@ -752,6 +752,33 @@ describe("a later step of a pane's close, behind the barrier its first check rai
 });
 
 describe("a forced close of a pane, which asks nothing", () => {
+  test("a close that ended while the editor sent its changes cannot start a save", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved", SAVED, { savedMtimeNs: "100" })]);
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    const begin = vi.spyOn(b.cp, "beginLocalClose");
+    const send = vi.fn(() => {
+      const close = begin.mock.results[0]?.value;
+      if (close) b.cp.finishLocalClose(close, "restored");
+    });
+    b.p.tabs.registerPendingEditFlush("t1", { send, hold: () => false });
+    await b.p.tabs.closePane(b.paneA);
+    expect(send).toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(b.p.harness.readTab("t1")?.content).toBe("unsaved");
+  });
+
+  test("the drain never writes a tab reopened under a target's id before the first save", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "first life", SAVED, { savedMtimeNs: "100" })]);
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    const closing = b.p.tabs.closePane(b.paneA);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const other = fileTabOf("t1", "notes/a.md", "second life", SAVED, { savedMtimeNs: "100" });
+    pane.tabs = [other];
+    await closing;
+    expect(write).not.toHaveBeenCalled();
+    expect(b.p.harness.readTab("t1")?.tabLifetimeId).toBe(other.tabLifetimeId);
+  });
+
   test("leaves a tab opened under one of its tabs' ids while it waited on a shell", async () => {
     const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), terminalOf("sh1", "build")]);
     const sink = deferred<boolean>();

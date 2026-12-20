@@ -16,6 +16,7 @@ import { deferred, fakeHost } from "../__tests__/closePreflightHost";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import { api, sessionWindowId } from "../api/client";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { isLifetimeFrozen } from "./closeBarrier.svelte";
 import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
 import { installRecoveryCopies, storeCopyNow } from "./recoveryCopies.svelte";
 import { applyPaneExec, onWatchEvent } from "./store.svelte";
@@ -283,7 +284,7 @@ describe("a forced close whose target changed while it waited", () => {
   test("a tab typed into while the close waits on a shell stays, blocked as changed, and the shell is reported closed", async () => {
     started();
     panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
-    // The editor never gives up its input, so the close cannot freeze it.
+    // Model a late change delivered outside the editor despite the barrier.
     editor("t1", { send: () => {}, hold: () => true });
     const sink = deferred<boolean>();
     const sinking = vi.fn(() => sink.promise);
@@ -304,6 +305,28 @@ describe("a forced close whose target changed while it waited", () => {
       },
       text: "typed meanwhile\n",
     });
+  });
+
+  test("a forced close over unread input checks the file revision before closing the next shell", async () => {
+    started();
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md"), terminalTab({ id: "sh2", title: "logs" })]);
+    editor("t1", { send: () => {}, hold: () => true });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    const next = vi.fn(async () => true);
+    stops.push(registerTerminalCloseSink("sh", sinking), registerTerminalCloseSink("sh2", next));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    setTabContentByPerson(readTab("t1")!, "late edit\n");
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect(next).not.toHaveBeenCalled();
+    expect(answer.blocked).toEqual([
+      { tab: "logs", reason: "changed during close" },
+      { tab: "a.md", reason: "changed during close" },
+    ]);
+    expect(readTab("t1")?.content).toBe("late edit\n");
   });
 
   test("a tab nobody touched while the close waits on a shell closes, its unread input said as a copy not kept", async () => {
@@ -348,31 +371,29 @@ describe("a forced close whose target changed while it waited", () => {
     });
   });
 
-  test("a close the host's own close took the page from closes nothing more, and the shell that closed is reported closed", async () => {
+  test("a forced close over unread input holds the page while the shell closes and reports a host collision", async () => {
     const host = fakeHost();
     stops.push(() => host.remove());
     started();
     panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
-    // The editor never gives up its input, so the close cannot freeze the tab
-    // and still gives way to a close the host asks for.
+    // Force waives the unread input alone. The shell close cannot be undone.
     editor("t1", { send: () => {}, hold: () => true });
     const sink = deferred<boolean>();
     const sinking = vi.fn(() => sink.promise);
     stops.push(registerTerminalCloseSink("sh", sinking));
     exec({ kind: "close_pane", pane_id: "pane-0", force: true });
     await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
-    host.request({ requestId: "quit-1", documentId: closeDocumentId(), action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    const frozen = isLifetimeFrozen(readTab("t1")!.tabLifetimeId);
+    host.request({ requestId: "quit-1", documentId: closeDocumentId(), action: "quit", mode: "interactive", drainMs: 2000, activeTransfer: "none" });
+    await vi.waitFor(() => expect(host.reports().length).toBeGreaterThan(0));
     sink.resolve(true);
     const answer = await reply();
 
-    expect({ answer, open: readTab("t1") !== undefined }).toEqual({
-      answer: {
-        ok: false,
-        summary: "closed 1 tab(s); blocked 1 tab(s); recovery copy not kept for a.md (input)",
-        blocked: [{ tab: "a.md", reason: "changed during close" }],
-        closed: ["build"],
-      },
-      open: true,
+    expect({ answer, frozen, open: readTab("t1") !== undefined, reports: host.reports().map((r) => [r.phase, r.decision]) }).toEqual({
+      answer: { ok: true, summary: "closed pane pane-0; recovery copy not kept for a.md (input)", blocked: [] },
+      frozen: true,
+      open: false,
+      reports: [["done", "cancel"]],
     });
   });
 

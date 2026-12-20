@@ -6,7 +6,7 @@
   // default); with edits at risk it names the tabs, says why Keep is not
   // offered when it is not, and offers the controller's buttons in order,
   // the first (Keep editing) being the default and the one Escape answers.
-  // Older desktops, and windows the desktop does not manage, keep the
+  // Older desktops and the phone's title-bar close keep the
   // Hide / Close / Cancel prompt, Cancel or Keep Window being the safe
   // default and Escape action.
   //
@@ -32,7 +32,7 @@
   import { tmuxPaneTabs } from "../state/tabs.svelte";
   import { api } from "../api/client";
   import { errorText } from "../api/errors";
-  import type { ClosePreflightAction } from "../api/desktop";
+  import { isTauriMobileShell, type ClosePreflightAction } from "../api/desktop";
   import { connectionHealth } from "../state/connectionHealth.svelte";
   import {
     CLOSE_RECOVERY_TAG,
@@ -146,6 +146,12 @@
     const prompt = closeConfirmState.resolve;
     const refused = await flushAndHideWindow();
     if (closeConfirmState.resolve !== prompt) return;
+    // The phone's own question has ended. A stay cancels the original
+    // prompt, with any refusal left on the status line.
+    if (refused && isTauriMobileShell()) {
+      resolveCloseConfirm("cancel");
+      return;
+    }
     if (refused) {
       closeConfirmState.refusal = refused;
       return;

@@ -15,6 +15,7 @@ import { deferred } from "../__tests__/closePreflightHost";
 import { draftPath } from "../__tests__/drafts";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import type { FileResponse } from "../api/types";
 import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { resetClosePreflightForTests } from "./closePreflight.svelte";
@@ -32,8 +33,11 @@ import {
   overwriteConflictedTab,
   overwriteDiskConflict,
   releaseClassicWrites,
+  reloadConflictedTab,
+  reloadTabFromDisk,
   saveGoneDraftAsNewDraft,
   saveInFlightOrFailed,
+  TAB_LOAD_STALL_MS,
   type FileTab,
   type LeafNode,
 } from "./tabs.svelte";
@@ -156,6 +160,48 @@ describe("Save as new draft and a close", () => {
     making.resolve({ path: NEW, name: "untitled-10" });
 
     expect({ saved: await first, written: r.write.mock.calls.length }).toEqual({ saved: false, written: 0 });
+  });
+
+  test.each([
+    ["moved to another missing draft", () => { tab().path = draftPath("other"); }],
+    ["found its draft again", () => { tab().fileMissing = null; }],
+    ["received newer text", () => { tab().content = "another buffer"; }],
+  ] as const)("a tab that %s while its draft was being made sends nothing", async (_when, change) => {
+    const r = gone();
+    const making = deferred<{ path: string; name: string }>();
+    r.create.mockImplementationOnce(() => making.promise);
+    const first = saveGoneDraftAsNewDraft(TAB);
+    expect(r.create).toHaveBeenCalledOnce();
+    change();
+    making.resolve({ path: NEW, name: "untitled-10" });
+
+    expect({ saved: await first, written: r.write.mock.calls.length }).toEqual({ saved: false, written: 0 });
+  });
+
+  test("a new life on the same gone draft cannot retry the first life's unanswered write", async () => {
+    const r = gone();
+    r.write.mockRejectedValueOnce(new Error("lost reply"));
+    expect(await saveGoneDraftAsNewDraft(TAB)).toBe(false);
+    reopenUnderSameId({ content: "other words" });
+    const newer = draftPath("untitled-11");
+    r.create.mockResolvedValueOnce({ path: newer, name: "untitled-11" });
+    const saved = await saveGoneDraftAsNewDraft(TAB);
+
+    expect({ saved, reads: r.read.mock.calls.length, writes: r.write.mock.calls.map(([path, text]) => [path, text]) })
+      .toEqual({ saved: true, reads: 0, writes: [[NEW, TEXT], [newer, "other words"]] });
+  });
+
+  test("a write that completed after the gone draft's text was cleared leaves the tab in place", async () => {
+    const r = gone();
+    const writing = deferred<{ mtime: number; mtime_ns: string }>();
+    r.write.mockImplementationOnce(() => writing.promise as never);
+    const first = saveGoneDraftAsNewDraft(TAB);
+    await turns();
+    expect(r.write).toHaveBeenCalledOnce();
+    tab().content = "";
+    writing.resolve({ mtime: 12, mtime_ns: "12" });
+
+    expect({ saved: await first, path: tab().path, token: tab().savedMtimeNs }).toEqual({ saved: true, path: GONE, token: "10" });
   });
 
   test("a tab opened under its id while the draft was being made has nothing written for it", async () => {
@@ -366,6 +412,217 @@ describe("Reload from disk, answered once a close froze the tab", () => {
     await asking;
 
     expect({ reads: readStream.mock.calls.length, text: other.content }).toEqual({ reads: 0, text: "another life's words" });
+  });
+});
+
+describe("a streamed Reload's answer", () => {
+  test.each([
+    ["the page froze", () => raiseCloseBarrier(OP, PAGE)],
+    ["the source moved", () => { tab().path = "notes/b.md"; }],
+    ["the id was reused", () => { reopenUnderSameId({ loading: true }); }],
+  ] as const)("keeps the text, base and token after %s", async (_when, change) => {
+    resetLayout([fileTab({ id: TAB, path: "notes/a.md", content: "mine", saved: "base", savedMtimeNs: "10" })]);
+    const reading = deferred<FileResponse>();
+    vi.spyOn(api, "readStream").mockImplementationOnce(() => reading.promise);
+    const loading = reloadTabFromDisk(TAB);
+    expect(tab().loading).toBe(true);
+    change();
+    reading.resolve({ content: "from disk", mtime_ns: "20", writable: true } as FileResponse);
+    await loading;
+
+    expect(tab()).toMatchObject({ content: "mine", saved: "base", savedMtimeNs: "10", loading: _when === "the id was reused" });
+  });
+
+  test("an initial read cannot replace text that reached the tab before the freeze", async () => {
+    resetLayout([fileTab({ id: TAB, loading: true, content: "", saved: "", savedMtime: null })]);
+    const reading = deferred<FileResponse>();
+    vi.spyOn(api, "readStream").mockImplementationOnce(() => reading.promise);
+    const loading = reloadTabFromDisk(TAB);
+    Object.assign(tab(), { content: "newer", saved: "newer", savedMtimeNs: "30" });
+    raiseCloseBarrier(OP, PAGE);
+    reading.resolve({ content: "from disk", mtime_ns: "20", writable: true } as FileResponse);
+    await loading;
+
+    expect(tab()).toMatchObject({ content: "newer", saved: "newer", savedMtimeNs: "30" });
+  });
+
+  test("a missing answer behind the barrier leaves the tab's marks alone", async () => {
+    resetLayout([fileTab({ id: TAB, path: "notes/a.md", content: "mine", saved: "base" })]);
+    const reading = deferred<FileResponse>();
+    vi.spyOn(api, "readStream").mockImplementationOnce(() => reading.promise);
+    const loading = reloadTabFromDisk(TAB);
+    raiseCloseBarrier(OP, PAGE);
+    reading.reject(new ApiError(404, "no such file"));
+    await loading;
+
+    expect(tab()).toMatchObject({ fileMissing: null, content: "mine", loading: false });
+  });
+
+  test.each(["freeze", "timeout"])("a stale draft read makes no retry after a %s", async (end) => {
+    vi.useFakeTimers();
+    resetLayout([fileTab({ id: TAB, path: GONE, content: TEXT, saved: DRAFT_SEED })]);
+    const list = deferred<Awaited<ReturnType<typeof api.listDrafts>>>();
+    vi.spyOn(api, "listDrafts").mockImplementationOnce(() => list.promise);
+    const read = vi.spyOn(api, "readStream")
+      .mockRejectedValueOnce(new ApiError(409, "stale", { code: "draft_stale", name: "untitled-9" }))
+      .mockResolvedValue({ content: "from disk", mtime_ns: "20", writable: true } as FileResponse);
+    const loading = reloadTabFromDisk(TAB);
+    await turns();
+    expect(api.listDrafts).toHaveBeenCalledOnce();
+    if (end === "freeze") raiseCloseBarrier(OP, PAGE);
+    else await vi.advanceTimersByTimeAsync(TAB_LOAD_STALL_MS);
+    list.resolve({ drafts: [{ draftId: "life-untitled-9", name: "untitled-9" }], warnings: [] } as never);
+    await loading;
+    await turns();
+
+    expect({ reads: read.mock.calls.length, text: tab().content }).toEqual({ reads: 1, text: TEXT });
+  });
+});
+
+describe("an outstanding session resolution", () => {
+  const path = "notes/a.md";
+  const answer = { path, content: "from disk", mtime: 5, mtime_ns: "50", authority_version: 4, writable: true } as FileResponse;
+  const stale = () => new ApiError(409, "changed", { code: "stale_resolution" });
+
+  function choose(action: "Reload" | "Overwrite" | "Reload from disk" | "Overwrite disk"): Promise<void> {
+    if (action === "Reload from disk" || action === "Overwrite disk") {
+      const asking = action === "Reload from disk" ? forceReloadFromDisk(TAB) : overwriteDiskConflict(TAB);
+      expect(confirmState.open).toBe(true);
+      resolveConfirm(true);
+      return asking;
+    }
+    Object.assign(conflictDialog, {
+      open: true, kind: "classic", tabId: TAB, path, currentAuthorityVersion: 3,
+      diskConflicted: true, diskMtimeNs: "5", diskSide: "first",
+    });
+    return action === "Reload" ? reloadConflictedTab() : overwriteConflictedTab();
+  }
+
+  beforeEach(() => {
+    resetLayout([fileTab({
+      id: TAB, path, mode: "source", content: "mine", saved: "mine", savedMtimeNs: "10", authorityVersion: 3,
+      diskConflicted: true, diskConflictMtimeNs: "5", diskConflictSide: "first",
+    })]);
+  });
+
+  test.each(["Reload", "Overwrite", "Reload from disk", "Overwrite disk"] as const)("%s leaves a frozen tab as captured", async (action) => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
+    const resolving = choose(action);
+    await turns();
+    expect(api.resolveSessionConflict).toHaveBeenCalledOnce();
+    raiseCloseBarrier(OP, PAGE);
+    reply.resolve(answer);
+    await resolving;
+
+    expect(tab()).toMatchObject({ content: "mine", saved: "mine", savedMtimeNs: "10", diskConflicted: true });
+  });
+
+  test.each(["Reload", "Reload from disk"] as const)("%s does not install on another life at the same path", async (action) => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
+    const resolving = choose(action);
+    await turns();
+    reopenUnderSameId();
+    reply.resolve(answer);
+    await resolving;
+
+    expect(tab()).toMatchObject({ content: "mine", savedMtimeNs: "10", diskConflicted: true });
+  });
+
+  test.each(["Reload", "Reload from disk"] as const)("%s makes no fallback read for a frozen tab", async (action) => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
+    const read = vi.spyOn(api, "readStream").mockResolvedValue(answer);
+    const resolving = choose(action);
+    await turns();
+    raiseCloseBarrier(OP, PAGE);
+    reply.reject(new ApiError(404, "no session"));
+    await resolving;
+
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test.each(["Overwrite", "Overwrite disk"] as const)("%s makes no follow-up read after the tab froze", async (action) => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
+    const read = vi.spyOn(api, "read").mockResolvedValue(answer);
+    const resolving = choose(action);
+    await turns();
+    raiseCloseBarrier(OP, PAGE);
+    reply.reject(stale());
+    await resolving;
+
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test.each(["Reload", "Overwrite", "Reload from disk"] as const)("%s does not reopen a question after the re-read crossed a freeze", async (action) => {
+    const read = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValueOnce(stale());
+    vi.spyOn(api, "read").mockImplementationOnce(() => read.promise);
+    const resolving = choose(action);
+    await turns();
+    expect(api.read).toHaveBeenCalledOnce();
+    raiseCloseBarrier(OP, PAGE);
+    read.resolve(answer);
+    await turns();
+    const asked = confirmState.open || conflictDialog.open;
+    if (confirmState.open) resolveConfirm(false);
+    await resolving;
+
+    expect(asked).toBe(false);
+  });
+
+  test.each(["Reload from disk", "Overwrite disk"] as const)("%s does not follow a rename during the question", async (action) => {
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer);
+    const asking = action === "Reload from disk" ? forceReloadFromDisk(TAB) : overwriteDiskConflict(TAB);
+    expect(confirmState.open).toBe(true);
+    tab().path = "notes/other.md";
+    resolveConfirm(true);
+    await asking;
+
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  test("the response to an older Overwrite cannot replace the later Reload", async () => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise).mockResolvedValue(answer);
+    const resolving = choose("Overwrite");
+    await choose("Reload");
+    expect(tab().content).toBe(answer.content);
+    reply.resolve({ ...answer, content: "older", mtime_ns: "40" });
+    await resolving;
+
+    expect(tab()).toMatchObject({ content: answer.content, savedMtimeNs: "50" });
+  });
+
+  test("a classic Overwrite supersedes a session Overwrite still awaiting an answer", async () => {
+    const reply = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
+    const resolving = choose("Overwrite");
+    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: TAB, path, diskConflicted: false, currentMtimeNs: "60" });
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 7, mtime_ns: "70" });
+    await overwriteConflictedTab();
+    const before = tab().savedMtimeNs;
+    reply.resolve(answer);
+    await resolving;
+
+    expect(tab()).toMatchObject({ content: "mine", savedMtimeNs: before });
+  });
+
+  test("a newer Reload supersedes a stale resolution's second question", async () => {
+    vi.spyOn(api, "read").mockResolvedValue(answer);
+    const stream = vi.spyOn(api, "readStream").mockResolvedValue(answer);
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValueOnce(stale()).mockResolvedValue(answer);
+    const asking = choose("Reload from disk");
+    await turns();
+    expect(confirmState.open).toBe(true);
+    await choose("Reload");
+    resolveConfirm(true);
+    await asking;
+
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(stream).not.toHaveBeenCalled();
   });
 });
 

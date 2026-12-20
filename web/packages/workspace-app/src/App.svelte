@@ -16,8 +16,6 @@
     flushAndCloseWindow,
     flushAndHideWindow,
     nativeCloseOccupancy,
-    phoneAppOwnsClose,
-    startWindowClose,
     uiCloseConfirm,
     requestNativeWindowClose,
   } from "./state/closeConfirm.svelte";
@@ -1500,8 +1498,9 @@
         // close alone, asked as the title bar's close asks (the window's
         // choices, and the edits at risk): no pane question comes before or
         // after it. Only an older desktop asks about the pane first.
-        if (isManagedNativeCloseSurface() && startWindowClose("red-dot") !== "legacy") {
+        if (!isTauriMobileShell() && !mayMutateServerBeforeHost()) {
           refused = true;
+          await uiCloseConfirm();
           return;
         }
         if (isManagedNativeCloseSurface() && await supportsNativeWindowClose()) {
@@ -1564,7 +1563,7 @@
     lastPaneCloseInFlight += 1;
     try {
       const moved = peekLastMovedOutSession();
-      if (isManagedNativeCloseSurface() && await requestNativeWindowClose({ moved: moved ? { session: moved.session ?? null } : null })) return;
+      if (await requestNativeWindowClose({ moved: moved ? { session: moved.session ?? null } : null })) return;
       const refusal = await closeWindowRefusal();
       if (refusal) {
         setTransientStatus(refusal);
@@ -1872,20 +1871,12 @@
         if (!requestTmuxWindow()) setTransientStatus("not a tmux window");
         return;
       // Native admission includes empty and covered windows. Older hosts
-      // retain their immediate empty/disconnected close. A managed window on
-      // a desktop with the close preflight (or one that cannot say yet) sends
-      // no edit and changes nothing on the server here: the close controller
-      // drains and asks, or refuses. Nor does a phone app that asks the page
-      // before it closes (or one that cannot say yet): its empty or covered
-      // window closes through the app alone, which removes the window's
-      // record itself, and any other window asks first.
+      // retain their immediate empty/disconnected close. A desktop with the
+      // close preflight owns the close, including a standalone terminal.
+      // The phone offers Hide or Close first unless empty or covered.
       case "app.window.confirmClose":
-        if (isManagedNativeCloseSurface() && !mayMutateServerBeforeHost()) {
-          void uiCloseConfirm();
-          return;
-        }
-        if (phoneAppOwnsClose()) {
-          if (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen)) void flushAndCloseWindow();
+        if (!mayMutateServerBeforeHost()) {
+          if (isTauriMobileShell() && (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen))) void flushAndCloseWindow();
           else void uiCloseConfirm();
           return;
         }

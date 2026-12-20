@@ -9,6 +9,13 @@ vi.mock("../api/desktop", async (importOriginal) => ({
   requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
 }));
 
+// The desktop in this fixture predates the close preflight.
+vi.mock("./closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./closePreflightRegistration")>()),
+  closeHostMode: () => "legacy" as const,
+  mayMutateServerBeforeHost: () => true,
+}));
+
 import { closeWindowRefusal, hideWindowFromCloseConfirm, requestCloseWindow } from "../api/desktop";
 import {
   closeConfirmState,

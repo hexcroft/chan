@@ -23,11 +23,12 @@ import Wysiwyg from "./Wysiwyg.svelte";
 
 installEditorDom();
 
-type Editor = { drainInput(): boolean };
+type Editor = { drainInput(): boolean; inputPending(): boolean };
 type Props = {
   value: string;
   autoFocus: boolean;
   valueSync?: boolean;
+  frozen?: () => boolean;
   extraExtensions?: Extension[];
   onLocalEdit?: () => void;
 };
@@ -102,6 +103,23 @@ function hubOver(text: string): Mirror {
 
 describe.each(EDITORS)("%s", (_name, component) => {
   describe("drainInput()", () => {
+    test("reports a DOM edit blocked during reconfiguration until the view thaws", async () => {
+      let frozen = false;
+      const { editor, view, props } = await open(component, { frozen: () => frozen });
+      frozen = true;
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      props.extraExtensions = [];
+      flushSync();
+      const pending = editor.inputPending();
+      const drained = editor.drainInput();
+      const text = view.state.doc.toString();
+      frozen = false;
+
+      expect({ pending, drained, text, retry: editor.drainInput(), after: editor.inputPending() }).toEqual({
+        pending: true, drained: true, text: "abc", retry: false, after: false,
+      });
+    });
+
     test("reads false while CodeMirror holds nothing unread", async () => {
       const { editor } = await open(component);
       expect(editor.drainInput()).toBe(false);

@@ -91,13 +91,15 @@ import {
   editFlushTabIds,
   flushEditsBeforeLeave,
   flushEditsToRecovery,
-  holdClassicWrites,
+  holdPageClassicWrites,
   holdTabEdits,
   layout,
   openFileTabs,
   releaseClassicWrites,
+  resetPageHoldsForTests,
   runningClassicSave,
   sendTabEdits,
+  tabInputPending,
   type FileTab,
 } from "./tabs.svelte";
 import {
@@ -438,15 +440,13 @@ function flushPending(): boolean {
   return true;
 }
 
-/// The capture of `op`'s capture check. A check made while `op` already
-/// holds the barrier reads no editor again: the editors' filter is up, and a
-/// read through it drops input an editor had not read yet while the editor
-/// answers that nothing is left. Such a check fails on input an earlier hold
-/// left unread and otherwise goes on behind the barrier as it stands.
+/// Behind the barrier a drain would drop local edits. Check both what an
+/// earlier hold could not read and what reached the editor since that hold.
 function captureForCheck(op: Op): boolean {
   const tabs = scopeTabs(op.scope);
   if (closeBarrierOp() !== op.id) return capture(tabs);
   if (tabs.some((t) => inputUncaptured(t.tabLifetimeId))) return false;
+  if (tabs.some((t) => tabInputPending(t.id))) return false;
   return flushPending();
 }
 
@@ -500,13 +500,10 @@ function savesSettled(saves: readonly Promise<void>[], deadline: number, signal:
   });
 }
 
-/// Hold the classic writes of every open file tab for `op`, a close of the
-/// whole page, until it ends: an autosave that comes due, a pass queued
-/// behind a running save and every other write of a tab's text write
-/// nothing meanwhile. Called again as the page is read for a question, so
-/// a tab opened since is held too. A close of tabs or panes holds its own.
+/// A page close also holds tabs opened while it waits for another save.
+/// A close of tabs or panes holds its own.
 function holdPageWrites(op: Op): void {
-  if (op.scope.kind === "page") holdClassicWrites(op.id, openFileTabs().map((t) => t.tabLifetimeId));
+  if (op.scope.kind === "page") holdPageClassicWrites(op.id);
 }
 
 /// End `op`'s hold where the page goes on: a tab it held that is still open
@@ -562,10 +559,10 @@ type CheckResult =
 /// the page compared with the consent, and with `needStored` every target's
 /// copy proved now. Every failure past the barrier lowers it again, also the
 /// barrier an earlier check of this close left up.
-function checkLocal(op: LocalOp, consent: Consent, needStored: boolean, departed?: ReadonlySet<string>): CheckResult {
+function checkLocal(op: LocalOp, consent: Consent, needStored: boolean, departed?: ReadonlySet<string>, allowUncapturedInput = false): CheckResult {
   checking = true;
   try {
-    if (!captureForCheck(op)) {
+    if (!captureForCheck(op) && !allowUncapturedInput) {
       lowerCloseBarrier(op.id);
       return { kind: "input" };
     }
@@ -644,21 +641,6 @@ function retireReceipts(): void {
   for (const receipt of [...receipts.values()]) retireReceipt(receipt);
 }
 
-/// The person's own write to the tab of `tabLifetimeId`, a new edit or a
-/// save they asked for, while a report still holds that tab's classic writes
-/// for a freeze that has not come. The host tells the page nothing when it
-/// drops a report it never froze (the person answered Keep editing in the
-/// host's own dialog), so the person going on with the tab is what ends the
-/// wait: the report is retired with its hold, autosave is armed again, and a
-/// freeze naming the report afterwards is stale, as one that follows an edit
-/// is anyway. A write no person asked for (an autosave that comes due)
-/// never calls this.
-export function notePersonWrite(tabLifetimeId: string): void {
-  for (const receipt of [...receipts.values()]) {
-    if (receipt.holder !== null && receipt.consent.lifetimes.includes(tabLifetimeId)) retireReceipt(receipt);
-  }
-}
-
 /// The `done` report: its receipt (none for `cancel`) installed and the slot
 /// released before the invoke, since the host can wake its waiter before
 /// the invoke resolves. A report freezes nothing: the editors go on taking
@@ -682,7 +664,11 @@ function reportDone(op: HostOp, consent: Consent, decision: ClosePreflightDecisi
       until: holds ? Date.now() + REPORT_LIFE_MS : Number.POSITIVE_INFINITY,
       timer: null,
     };
-    if (holds) made.timer = setTimeout(() => retireReceipt(made), REPORT_LIFE_MS);
+    if (holds) {
+      const retire = () => retireReceipt(made);
+      holdPageClassicWrites(op.id, { lifetimes: new Set(consent.lifetimes), retire });
+      made.timer = setTimeout(retire, REPORT_LIFE_MS);
+    }
     receipts.set(made.requestId, made);
     receipt = made;
   }
@@ -723,7 +709,7 @@ function localPastAsking(op: Op | null): boolean {
 function runHostRequest(request: ClosePreflightRequest, ack: Promise<boolean>, receivedAt: number): void {
   retireReceipts();
   const held = slot;
-  if (localPastAsking(held) || (frozen !== null && frozen.op.owner === "local")) {
+  if (departedByHandoff || localPastAsking(held) || (frozen !== null && frozen.op.owner === "local")) {
     void reportTruth(request, ack);
     return;
   }
@@ -1740,9 +1726,7 @@ function endLocal(op: LocalOp, notice: string | null): void {
   lowerCloseBarrier(op.id);
   releasePageWrites(op);
   if (slot === op) slot = null;
-  clearQuestion(op);
-  if (slot === null && handoff === null) closeView.phase = "idle";
-  closeView.recovery = [];
+  clearQuestion(op, true);
   if (notice !== null) closeView.status = notice;
 }
 
@@ -1916,7 +1900,7 @@ export function beginLocalClose(
   panes: readonly string[],
   receivedAt: number = Date.now(),
 ): LocalClose | null {
-  if (slot !== null || frozen !== null) return null;
+  if (slot !== null || frozen !== null || departedByHandoff) return null;
   const op = newLocalOp({ kind: "lifetimes", lifetimes: [...lifetimes], panes: [...panes] }, null, receivedAt);
   slot = op;
   retireReceipts();
@@ -1926,6 +1910,12 @@ export function beginLocalClose(
 function localOf(close: LocalClose): LocalOp | null {
   const op = slot;
   return op !== null && op.owner === "local" && op.id === close.opId ? op : null;
+}
+
+/// Sending pending editor changes can synchronously displace the drain.
+export function ownsLocalTarget(close: LocalClose, lifetime: string): boolean {
+  const op = localOf(close);
+  return op?.scope.kind === "lifetimes" && op.scope.lifetimes.includes(lifetime);
 }
 
 /// The drain of a local close, within `LOCAL_DRAIN_MS` of its start (or of
@@ -1961,11 +1951,11 @@ export type LocalCheck =
 /// the lifetimes this close itself already removed.
 export function checkLocalClose(
   close: LocalClose,
-  opts: { needStored: boolean; departed?: ReadonlySet<string> },
+  opts: { needStored: boolean; departed?: ReadonlySet<string>; allowUncapturedInput?: boolean },
 ): LocalCheck {
   const op = localOf(close);
   if (op === null || op.consent === null || checking) return { kind: "gone" };
-  const result = checkLocal(op, op.consent, opts.needStored, opts.departed);
+  const result = checkLocal(op, op.consent, opts.needStored, opts.departed, opts.allowUncapturedInput);
   if (result.kind === "ok") op.phase = "admitting";
   return result;
 }
@@ -2008,10 +1998,17 @@ function showQuestion(op: Op, question: CloseQuestion): void {
 }
 
 /// Take down `op`'s question; another operation's stays.
-function clearQuestion(op: Op): void {
+function clearQuestion(op: Op, endingLocal = false): void {
   if (op.question !== null && closeView.question?.serial === op.question) closeView.question = null;
   op.question = null;
-  if (closeView.phase === "asking" && closeView.question === null) closeView.phase = slot === null ? "idle" : "busy";
+  if (departedByHandoff) return;
+  if (closeView.phase === "asking" && closeView.question === null) {
+    closeView.phase = slot === null ? "idle" : "busy";
+  }
+  if (endingLocal) {
+    if (slot === null && handoff === null) closeView.phase = "idle";
+    closeView.recovery = [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2025,11 +2022,14 @@ export function refuseUnconfirmed(): string {
   return UNCONFIRMED_SENTENCE;
 }
 
-/// The phone's Close of this window: the app asks the page first and removes
-/// the window's record itself once the page left. A stay or an error keeps
-/// the page and tries nothing else; only a stay the person did not choose
-/// says why.
-export async function requestPhoneWindowClose(): Promise<boolean> {
+/// A phone or a standalone terminal host owns the whole close. Its command
+/// asks the page about edits. A stay or an error keeps the page and tries
+/// nothing else. Only a stay the person did not choose says why.
+export async function requestHostWindowClose(): Promise<boolean> {
+  if (closeHostMode() !== "preflight") {
+    refuseUnconfirmed();
+    return false;
+  }
   retryRegistration();
   const result = await requestCloseWindow();
   if (result.ok) return true;
@@ -2092,6 +2092,7 @@ function stopClosePreflight(): void {
 /// Never called in production.
 export function resetClosePreflightForTests(): void {
   stopClosePreflight();
+  resetPageHoldsForTests();
   if (frozen !== null) {
     if (frozen.leaseTimer !== null) clearTimeout(frozen.leaseTimer);
     if (frozen.backstopTimer !== null) clearTimeout(frozen.backstopTimer);

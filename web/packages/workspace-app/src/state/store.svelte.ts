@@ -156,7 +156,6 @@ import {
 } from "./transfers.svelte";
 import {
   isTauriDesktop,
-  isTauriMobileShell,
   nativeTerminalState,
   isManagedNativeCloseSurface,
   supportsNativeWindowClose,
@@ -212,8 +211,8 @@ import { forgetLinkKinds, forgetLinkKindsAtFrame } from "../editor/widgets/wikil
 import { chanFetch, withTokenQuery } from "../api/transport";
 import { closeConfirmState } from "./closeConfirm.svelte";
 import { closeBarrierRefuses } from "./closeBarrier.svelte";
-import { refuseUnconfirmed, requestPhoneWindowClose, returnToComputersForced } from "./closePreflight.svelte";
-import { closeHostMode, mayMutateServerBeforeHost } from "./closePreflightRegistration";
+import { requestHostWindowClose, returnToComputersForced } from "./closePreflight.svelte";
+import { mayMutateServerBeforeHost } from "./closePreflightRegistration";
 import { confirmState, uiConfirm } from "./confirm.svelte";
 import { applyEditorToolPreferences } from "./editorTools.svelte";
 import {
@@ -5020,13 +5019,10 @@ export async function closeEmptiedWindow(opts: {
     const { requestNativeWindowClose } = await import("./closeConfirm.svelte");
     if (await requestNativeWindowClose({ moved: opts.movedOut ? { session: opts.movedOut.session ?? null } : null })) return;
   }
-  // A phone app with the close preflight asks the page first and removes the
-  // window's record itself once the page left, so the page discards nothing
-  // before it: a stay keeps the page as it is and tries nothing else. While
-  // the app has not confirmed the page, nothing is closed.
-  if (isTauriMobileShell() && !mayMutateServerBeforeHost()) {
-    if (closeHostMode() === "preflight") await requestPhoneWindowClose();
-    else refuseUnconfirmed();
+  // On a phone or in a standalone terminal the host owns the close, even
+  // when the window is empty. A stay must keep the session and move marker.
+  if (!mayMutateServerBeforeHost()) {
+    await requestHostWindowClose();
     return;
   }
   consumeLastMovedOutSession();

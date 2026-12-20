@@ -90,7 +90,8 @@
     forceReloadFromDisk,
     isDocAttached,
     isClassicSaveRunning,
-    classicWriteSuspended,
+    activeClassicWriteHold,
+    notePersonWrite,
     isDirty,
     holdsGoneDraftText,
     holdsMissingFileText,
@@ -195,7 +196,6 @@
   import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
   import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
-  import { notePersonWrite } from "../state/closePreflight.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -355,15 +355,12 @@
   // tab with nothing sent, for a recovery copy written while the page
   // hides, and says whether an editor still holds input it could not read.
   //
-  // While a close holds the editors frozen, a text editor is not read: the
-  // frozen editor drops what it reads and then answers that nothing is left,
-  // so the input would be lost and counted as read. The hold asks the editor
-  // whether it holds input without having it read: input it holds counts as
-  // not read and stays with it, and an editor that holds none counts as
-  // read, so a flush that lands while the close decides does not fail the
-  // close over input nobody typed.
+  // A frozen editor drops local edits as it reads them. Both a recovery
+  // hold and a close checking its earlier capture must ask without draining.
+  const textInputPending = () => wysiwygRef?.inputPending() === true || sourceRef?.inputPending() === true;
   $effect(() =>
     registerPendingEditFlush(tab.id, {
+      pending: textInputPending,
       send: () => {
         canvasRef?.flushPendingEdits();
         if (editorsFrozen()) return;
@@ -372,7 +369,7 @@
       },
       hold: () => {
         const canvasUncaptured = canvasRef?.holdPendingEdits() === true;
-        if (editorsFrozen()) return canvasUncaptured || wysiwygRef?.inputPending() === true || sourceRef?.inputPending() === true;
+        if (editorsFrozen()) return canvasUncaptured || textInputPending();
         const wysiwygUnread = wysiwygRef?.drainInput() === true;
         const sourceUnread = sourceRef?.drainInput() === true;
         return canvasUncaptured || wysiwygUnread || sourceUnread;
@@ -1517,7 +1514,7 @@
   let savingAsNewDraft = $state(false);
   /// Save as new draft writes the tab's text, so it is not offered while a
   /// close holds the tab's writes or has frozen its editors.
-  const newDraftRefused = $derived(classicWriteSuspended(tab.tabLifetimeId) || isLifetimeFrozen(tab.tabLifetimeId));
+  const newDraftRefused = $derived(activeClassicWriteHold(tab.tabLifetimeId) || isLifetimeFrozen(tab.tabLifetimeId));
 
   async function doSaveAsNewDraft(): Promise<void> {
     if (savingAsNewDraft) return;

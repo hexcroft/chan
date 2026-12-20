@@ -13,10 +13,10 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 
-import { deferred, type Deferred } from "../__tests__/closePreflightHost";
+import { deferred, fakeHost, type Deferred } from "../__tests__/closePreflightHost";
 import { draftPath } from "../__tests__/drafts";
 import { FakeLockManager } from "../__tests__/fakeLocks";
-import { closePages, openPage, type Page } from "../__tests__/recoveryHarness";
+import { closePages, openPage, settle, type Page } from "../__tests__/recoveryHarness";
 import type { FileTab } from "./tabs.svelte";
 
 type BarrierModule = typeof import("./closeBarrier.svelte");
@@ -80,6 +80,70 @@ function tab(b: Booted, id = "t1"): FileTab {
 function life(b: Booted, id = "t1"): string {
   return tab(b, id).tabLifetimeId;
 }
+
+describe("a person resumes writing after the host requested a report", () => {
+  let host: ReturnType<typeof fakeHost>;
+
+  afterEach(() => host?.remove());
+
+  async function report(b: Booted): Promise<void> {
+    host = fakeHost();
+    controller = await import("./closePreflight.svelte");
+    controller.startClosePreflight();
+    await settle(b.p);
+    await turns();
+    host.request({
+      requestId: "report", documentId: controller.closeDocumentId()!, action: "close",
+      mode: "report_only", drainMs: 2000, activeTransfer: "none",
+    });
+    await turns();
+    await settle(b.p);
+    await turns();
+    expect(host.reports()).toHaveLength(1);
+    expect(b.p.tabs.classicWriteSuspended(life(b))).toBe(true);
+  }
+
+  test("Save as new draft writes the only copy and moves the tab onto it", async () => {
+    const b = await boot(draftPath("gone"));
+    tab(b).fileMissing = { path: tab(b).path, fragment: null };
+    const path = draftPath("fresh");
+    vi.spyOn(b.api, "createDraft").mockResolvedValue({ path, name: "fresh" });
+    vi.spyOn(b.api, "listDrafts").mockResolvedValue({ drafts: [{ name: "fresh", draftId: "life-fresh" }], warnings: [] } as never);
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    await report(b);
+    const saved = await b.p.tabs.saveGoneDraftAsNewDraft("t1");
+
+    expect({ saved, path: tab(b).path, writes: write.mock.calls, held: b.p.tabs.classicWriteSuspended(life(b)) })
+      .toEqual({ saved: true, path, writes: [[path, `${SAVED}typed one\n`]], held: false });
+  });
+
+  test("Overwrite sends the chosen token and releases the report", async () => {
+    const b = await boot();
+    const write = vi.spyOn(b.api, "write")
+      .mockRejectedValueOnce(new b.errors.ApiError(409, "changed", { code: "write_conflict", current_mtime_ns: "500" }))
+      .mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+    expect(b.p.tabs.conflictDialog.open).toBe(true);
+    await report(b);
+    await b.p.tabs.overwriteConflictedTab();
+
+    expect({ tokens: write.mock.calls.map((call) => call[2]), held: b.p.tabs.classicWriteSuspended(life(b)) })
+      .toEqual({ tokens: ["100", "500"], held: false });
+  });
+});
+
+test("an active close keeps the classic Overwrite prompt and the original token", async () => {
+  const b = await boot();
+  const write = vi.spyOn(b.api, "write")
+    .mockRejectedValueOnce(new b.errors.ApiError(409, "changed", { code: "write_conflict", current_mtime_ns: "500" }));
+  await b.p.tabs.saveTab(tab(b));
+  expect(b.p.tabs.conflictDialog.open).toBe(true);
+  b.p.tabs.holdClassicWrites(OP, [life(b)]);
+  await b.p.tabs.overwriteConflictedTab();
+
+  expect({ open: b.p.tabs.conflictDialog.open, token: tab(b).savedMtimeNs, writes: write.mock.calls.length })
+    .toEqual({ open: true, token: "100", writes: 1 });
+});
 
 /// Let pending continuations run without moving any clock.
 async function turns(n = 40): Promise<void> {

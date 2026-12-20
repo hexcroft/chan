@@ -14,7 +14,7 @@
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { fakeHost, microtasks, PREFLIGHT_COMMANDS, type FakeHost } from "../__tests__/closePreflightHost";
+import { fakeHost, microtasks, OLDER_COMMANDS, PREFLIGHT_COMMANDS, type FakeHost } from "../__tests__/closePreflightHost";
 import { fileTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import { closeConfirmState, shownCloseQuestion } from "../state/closeConfirm.svelte";
 import { answerWindowQuestion, closeView, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
@@ -100,6 +100,38 @@ describe("the window showing this page", () => {
     await buryLibraryWindow(deck, record("w-self"), true);
 
     expect({ actions: deck.runAction.mock.calls.length, phase: closeView.phase }).toEqual({ actions: 0, phase: "busy" });
+  });
+
+  test.each([
+    [{ outcome: "stayed_on_page", reason: "launcher_unavailable" }, "launcher_unavailable"],
+    [{ outcome: "stayed_on_page", reason: "" }, "The app kept this window open"],
+    [{ outcome: "unknown" }, "unreadable answer"],
+    [null, "unreadable answer"],
+    [new Error("the app refused the switch"), "the app refused the switch"],
+  ] as const)("a phone Hide that stays on this page reports %s without another action", async (answer, reason) => {
+    const h = await page("mobile", PHONE_COMMANDS);
+    h.answer("mobile_back_to_computers", () => {
+      if (answer instanceof Error) throw answer;
+      return answer;
+    });
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), false);
+
+    expect({
+      status: closeView.status,
+      asked: h.sent("mobile_back_to_computers"),
+      actions: deck.runAction.mock.calls,
+      refresh: deck.refresh.mock.calls,
+    }).toEqual({ status: `hide kept: ${reason}`, asked: [undefined], actions: [], refresh: [] });
+  });
+
+  test("a phone without a return command explains why Hide kept the window", async () => {
+    const h = await page("mobile", PREFLIGHT_COMMANDS);
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), false);
+    expect({ status: closeView.status, asked: h.sent("mobile_back_to_computers"), actions: deck.runAction.mock.calls }).toEqual({
+      status: "hide kept: Back to Computers is unavailable", asked: [], actions: [],
+    });
   });
 
   test("while the app has not confirmed the page, Close does nothing but say so", async () => {
@@ -211,12 +243,27 @@ describe("a desktop window's Hide and Close of the window showing this page", ()
   });
 });
 
-describe("a desktop window the close preflight does not manage", () => {
+describe("a desktop window without a native close decision", () => {
+  test.each([
+    ["Hide", false, 0, "This window cannot be hidden."],
+    ["Close", true, 1, null],
+  ] as const)("%s never runs a server action before the desktop asks this page", async (_what, close, count, status) => {
+    host = fakeHost({ label: "terminal-exec" });
+    startClosePreflight();
+    await microtasks(40);
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), close);
+
+    expect({ actions: deck.runAction.mock.calls, closes: host.sent("request_close_window").length, status: closeView.status }).toEqual({
+      actions: [], closes: count, status,
+    });
+  });
+
   test.each([
     ["Hide", false, { action: "set_window_visibility", window_id: "w-self", hidden: true }],
     ["Close", true, { action: "close_window", window_id: "w-self" }],
   ] as const)("%s keeps the server's action", async (_what, close, action) => {
-    host = fakeHost({ label: "terminal-mode", commands: PREFLIGHT_COMMANDS });
+    host = fakeHost({ label: "terminal-mode", commands: OLDER_COMMANDS });
     startClosePreflight();
     await microtasks(40);
     const deck = bridge();

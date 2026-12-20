@@ -4,8 +4,8 @@
 // close and hide of the window goes through the close controller
 // (`closePreflight.svelte.ts`), which drains, asks and hands the finish to the
 // desktop, and nothing here sends an edit or touches the server first. Older
-// desktops keep the Hide / Close / Cancel flow below, and so do windows the
-// desktop does not manage.
+// desktops keep the Hide / Close / Cancel flow below. A standalone terminal
+// with the preflight leaves the entire close to its host.
 
 import { untrack } from "svelte";
 
@@ -20,6 +20,7 @@ import {
   isTauriDesktop,
   isTauriMobileShell,
   requestCloseWindow,
+  requestMobileReturnToComputers,
   saveBytesToDownloads,
 } from "../api/desktop";
 import { downloadBytes } from "../api/download";
@@ -30,12 +31,12 @@ import {
   beginWindowClose,
   closeView,
   refuseUnconfirmed,
-  requestPhoneWindowClose,
+  requestHostWindowClose,
   type WindowCloseRequest,
   type WindowCloseStart,
 } from "./closePreflight.svelte";
 import type { CloseQuestion } from "./closePreflightQuestion";
-import { closeHostMode, mayMutateServerBeforeHost } from "./closePreflightRegistration";
+import { closeHostMode, mayMutateServerBeforeHost, retryRegistration } from "./closePreflightRegistration";
 import { basename } from "./format";
 import {
   copyTextToClipboard,
@@ -199,7 +200,11 @@ function armHideGesture(): void {
 /// confirmed the page, and the answer is `null`. Otherwise it opens the
 /// prompt and resolves with the choice.
 export async function uiCloseConfirm(): Promise<CloseConfirmChoice | null> {
-  if (!isManagedNativeCloseSurface()) return openConfirm(null, null);
+  if (!isManagedNativeCloseSurface()) {
+    if (isTauriMobileShell() || mayMutateServerBeforeHost()) return openConfirm(null, null);
+    await requestHostWindowClose();
+    return null;
+  }
   if (startWindowClose("red-dot") !== "legacy") return null;
   try {
     const native = await prepareNativeWindowClose(nativeCloseOccupancy());
@@ -219,7 +224,13 @@ export async function requestNativeWindowClose(options: {
   terminalExit?: boolean;
   moved?: MovedNativeTerminal | null;
 } = {}): Promise<boolean> {
-  if (!isManagedNativeCloseSurface()) return false;
+  if (!isManagedNativeCloseSurface()) {
+    // The boot probe asks about a pending terminal exit. Only a managed
+    // desktop can answer it, and a probe must never start a close.
+    if (options.terminalExit || mayMutateServerBeforeHost()) return false;
+    await requestHostWindowClose();
+    return true;
+  }
   const start = startWindowClose(options.terminalExit ? "terminal-exit" : "explicit", { moved: options.moved });
   if (start !== "legacy") return true;
   return olderDesktopClose(options);
@@ -310,8 +321,9 @@ export function cancelCloseConfirmForConnectionChange(): void {
 
 /// Hide this window. On a desktop with the close preflight the controller
 /// prepares the hide and the hide goes ahead unasked when nothing is at
-/// risk; with edits at risk the window's question asks first. Elsewhere,
-/// write every tab's unsaved input to its recovery buffer, then ask the
+/// risk; with edits at risk the window's question asks first. A phone with
+/// the preflight leaves for Computers through its own question and reports
+/// a stay. On an older host, write every tab's unsaved input, then ask the
 /// desktop to bury this window. The prompt's Hide, the hide chord, the host's
 /// hide command and the command deck's row all hide through here. The bury
 /// closes a workspace window's webview, and the page cannot count on an
@@ -326,25 +338,30 @@ export async function flushAndHideWindow(): Promise<string | null> {
     if (start === "started") armHideGesture();
     if (start !== "legacy") return null;
   }
+  if (!mayMutateServerBeforeHost()) {
+    if (closeHostMode() !== "preflight") return refuseUnconfirmed();
+    if (!isTauriMobileShell()) {
+      closeView.status = "This window cannot be hidden.";
+      return closeView.status;
+    }
+    retryRegistration();
+    const result = await requestMobileReturnToComputers();
+    if (result?.outcome === "navigated") return null;
+    const reason = result === null ? "unreadable answer" : result.reason || "The app kept this window open";
+    if (reason !== "user_cancelled") closeView.status = `hide kept: ${reason}`;
+    return reason;
+  }
   flushEditsBeforeLeave();
   const refusal = await hideWindowFromCloseConfirm();
   if (refusal) setTransientStatus(refusal);
   return refusal;
 }
 
-/// Whether the phone app, not the page, owns the close of this window: a
-/// phone app that asks the page before it closes, or one the page could not
-/// read. Only a phone app whose vocabulary was read and lacks the close
-/// preflight leaves the close to the page, as a browser does.
-export function phoneAppOwnsClose(): boolean {
-  return isTauriMobileShell() && !mayMutateServerBeforeHost();
-}
-
 /// Close this window. On a desktop with the close preflight the controller
 /// drains, asks and has the desktop close it, and the caller's discard never
-/// runs: the desktop removes the window's record itself. A phone app with
-/// the close preflight is asked to close and nothing else: it asks the page
-/// about its edits and removes the record once the page left, so no edit is
+/// runs: the desktop removes the window's record itself. A phone or a
+/// standalone terminal with the preflight is asked to close: it asks the page
+/// about its edits and handles any cleanup itself, so no edit is
 /// sent, no refusal asked for and nothing discarded ahead of it, and a
 /// window it keeps is left as it was. A discard before the app asked would
 /// end the window's terminals even when the person then keeps the window.
@@ -361,9 +378,8 @@ export async function flushAndCloseWindow(options?: {
   stillWanted?: () => boolean;
 }): Promise<string | null> {
   if (isManagedNativeCloseSurface() && startWindowClose("explicit") !== "legacy") return null;
-  if (phoneAppOwnsClose()) {
-    if (closeHostMode() === "preflight") await requestPhoneWindowClose();
-    else refuseUnconfirmed();
+  if (!mayMutateServerBeforeHost()) {
+    await requestHostWindowClose();
     return null;
   }
   flushEditsBeforeLeave();

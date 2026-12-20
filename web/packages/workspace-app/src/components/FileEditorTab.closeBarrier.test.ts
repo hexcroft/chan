@@ -14,7 +14,7 @@
 // tell whether it holds input, it counts as not read.
 
 import { EditorView } from "@codemirror/view";
-import { mount, tick, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const { render, unmountRoot, countFails } = vi.hoisted(() => ({
@@ -292,6 +292,78 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab a close holds frozen who
     delete observer.flushSoon;
 
     expect({ blind, seeing: holdTabEdits(tab.id) }).toEqual({ blind: true, seeing: false });
+  });
+});
+
+describe.each(["source", "wysiwyg"] as const)("a close's later check of a frozen %s tab with no intervening recovery flush", (mode) => {
+  async function checkedEditor() {
+    stopRecovery = installRecovery();
+    const [{ tab, target, pane }] = await host(fileTab({ id: "checked-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const close = beginLocalClose([tab.tabLifetimeId], [pane])!;
+    recordLocalConsent(close, (await drainLocalClose(close))!);
+    expect(checkLocalClose(close, { needStored: false }).kind).toBe("ok");
+    await settle(1);
+    expect(isLifetimeFrozen(tab.tabLifetimeId)).toBe(true);
+    return { tab, view: editorView(target), close };
+  }
+
+  test("stops on newly pending DOM input without reading it", async () => {
+    const { tab, view, close } = await checkedEditor();
+    typeIntoDom(view, "X");
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    const frozen = isLifetimeFrozen(tab.tabLifetimeId);
+    finishLocalClose(close, "restored");
+
+    expect({ later, frozen, shown: shownLine(view), text: tab.content, doc: view.state.doc.toString() }).toEqual({
+      later: "input", frozen: false, shown: "helloX", text: "hello", doc: "hello",
+    });
+  });
+
+  test("stops when the editor cannot check its pending input", async () => {
+    const { view, close } = await checkedEditor();
+    const observer = (view as unknown as { observer: { pendingRecords(): unknown[] } }).observer;
+    const peek = vi.spyOn(observer, "pendingRecords").mockImplementationOnce(() => { throw new Error("observer failed"); });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    peek.mockRestore();
+    finishLocalClose(close, "restored");
+
+    expect(later).toBe("input");
+  });
+
+  test("still stops after a read-only reconfigure consumed the DOM change", async () => {
+    const { tab, view, close } = await checkedEditor();
+    expect(view.state.readOnly).toBe(true);
+    typeIntoDom(view, "X");
+    tab.highlightTrailingWhitespace = !tab.highlightTrailingWhitespace;
+    flushSync();
+    const text = tab.content;
+    const held = holdTabEdits(tab.id);
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+    await settle(1);
+    const after = holdTabEdits(tab.id);
+
+    expect({ held, later, after, text }).toEqual({ held: true, later: "input", after: false, text: "hello" });
+  });
+
+  test("remembers a filtered local edit through more reconfigures until the close lets go", async () => {
+    const { tab, view, close } = await checkedEditor();
+    typeAtEnd(view, "X");
+    tab.highlightTrailingWhitespace = !tab.highlightTrailingWhitespace;
+    flushSync();
+    const held = holdTabEdits(tab.id);
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+    await settle(1);
+    typeAtEnd(view, "?");
+    await settle(1);
+    const retry = beginLocalClose([tab.tabLifetimeId], [])!;
+    recordLocalConsent(retry, (await drainLocalClose(retry))!);
+    const retried = checkLocalClose(retry, { needStored: false }).kind;
+    finishLocalClose(retry, "restored");
+
+    expect({ held, later, retried, text: tab.content }).toEqual({ held: true, later: "input", retried: "ok", text: "hello?" });
   });
 });
 

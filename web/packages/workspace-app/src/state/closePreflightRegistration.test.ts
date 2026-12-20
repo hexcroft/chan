@@ -188,6 +188,23 @@ describe("registration", () => {
     });
   });
 
+  test("a phone's Hide retries an unacknowledged recovery listener before leaving for Computers", async () => {
+    await load({ events: true, label: "main", commands: ["close_preflight_register", "mobile_back_to_computers"] });
+    const { flushAndHideWindow } = await import("./closeConfirm.svelte");
+    host.answer("close_preflight_register", () => {
+      if (registrations().length === 2) throw new Error("ready answer lost");
+      return { replacementGeneration: 0, latestReadySequence: null };
+    });
+    host.answer("mobile_back_to_computers", () => ({ outcome: "navigated" }));
+    await start();
+    vi.advanceTimersByTime(1_000);
+    await flushAndHideWindow();
+    await microtasks(40);
+
+    expect(registrations().map((r) => r.recoveryListenerReady)).toEqual([false, true, true]);
+    expect(host.sent("mobile_back_to_computers")).toEqual([undefined]);
+  });
+
   test("with an event bridge, registers not ready, confirms the strict recovery listener, then registers ready", async () => {
     await load({ events: true });
     await start();
@@ -199,7 +216,7 @@ describe("registration", () => {
     ["focus", () => focus()],
     ["the page becoming visible", () => void document.dispatchEvent(new Event("visibilitychange"))],
     ["a close the person starts", () => void cp.beginWindowClose({ source: "red-dot" })],
-    ["a phone's Close of the window", () => void cp.requestPhoneWindowClose()],
+    ["a phone's Close of the window", () => void cp.requestHostWindowClose()],
   ])("a ready registration that failed is sent again on %s, with the listener installed once, and the replacement its answer names is taken", async (_name, again) => {
     await load({ events: true });
     const bridge = (window as unknown as { __TAURI__: { event: { listen: (...args: unknown[]) => Promise<unknown> } } }).__TAURI__.event;

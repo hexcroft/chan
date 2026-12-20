@@ -276,8 +276,12 @@ export function isLocalEdit(tr: Transaction): boolean {
 /// text it captured. Read-only mode alone does not stop a key CodeMirror reads
 /// late, nor a widget's dispatch. What a peer, the bound value, a live session
 /// or a hub brings still applies, and so does a change of the selection.
-export function frozenEditFilter(frozen: () => boolean): Extension {
-  return EditorState.transactionFilter.of((tr) => (isLocalEdit(tr) && frozen() ? [] : tr));
+export function frozenEditFilter(frozen: () => boolean, blocked: () => void): Extension {
+  return EditorState.transactionFilter.of((tr) => {
+    if (!isLocalEdit(tr) || !frozen()) return tr;
+    blocked();
+    return [];
+  });
 }
 
 /// One editor's watch on the input its view has not read, as the hub keeps
@@ -285,18 +289,22 @@ export function frozenEditFilter(frozen: () => boolean): Extension {
 /// ends it saw, and the frames counted since, which close the timed window
 /// that stands in for a CodeMirror internal the reading cannot find.
 export interface ViewInputWatch {
+  /// An edit refused since the close captured this view.
+  readonly blocked: boolean;
+  block(): void;
   /// Records whether the view composes; called at every view update, so an
   /// end is seen even when nothing else reads the view.
   note(view: EditorView): void;
   /// Has the view read, now, the input CodeMirror still holds, and answers
   /// whether some stays unread (`cmInputPending`).
-  drain(view: EditorView): boolean;
+  drain(view: EditorView, frozen: boolean): boolean;
   /// Stops counting frames, for a view that goes.
   stop(): void;
 }
 
 export function createViewInputWatch(): ViewInputWatch {
   const watch = newInputWatch();
+  let blocked = false;
   let frame: { win: Window; handle: number } | null = null;
   let stopped = false;
   // One frame at a time, on the view's own window, while the window is in
@@ -320,11 +328,21 @@ export function createViewInputWatch(): ViewInputWatch {
     countFrames(view);
   }
   return {
+    get blocked() {
+      return blocked;
+    },
+    block() {
+      blocked = true;
+    },
     note,
-    drain(view) {
+    drain(view, frozen) {
+      // A read-only view can consume DOM mutations before they reach the
+      // filter. Remember them across reconfigures until the close lets go.
+      if (!frozen) blocked = false;
+      else if (cmInputPending(view, watch, Date.now())) blocked = true;
       cmDrainInput(view);
       note(view);
-      return cmInputPending(view, watch, Date.now());
+      return blocked || cmInputPending(view, watch, Date.now());
     },
     stop() {
       stopped = true;

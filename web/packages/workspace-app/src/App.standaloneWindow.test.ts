@@ -30,6 +30,13 @@ vi.mock("./api/desktop", async (importOriginal) => ({
   requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
 }));
 
+// This desktop predates the close preflight and relies on page cleanup.
+vi.mock("./state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./state/closePreflightRegistration")>()),
+  closeHostMode: () => (host.desktop ? "legacy" : "browser"),
+  mayMutateServerBeforeHost: () => true,
+}));
+
 vi.mock("./api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api/client")>();
   return {

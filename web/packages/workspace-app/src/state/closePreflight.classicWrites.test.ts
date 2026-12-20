@@ -396,6 +396,89 @@ describe("the window's own close", () => {
 });
 
 describe("a close the host asks about", () => {
+  test("a tab opened during the drain waits for the host both before and after the report", async () => {
+    const b = await boot("saving");
+    const first = deferred<WriteAnswer>();
+    const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => first.promise).mockResolvedValue(WRITTEN);
+    const saving = b.p.tabs.saveTab(tab(b));
+    request(b, "req-1", "report_only");
+    await settled(b);
+    open(b, 2, "opened during drain");
+    const during = held(b, "t2");
+    b.p.tabs.scheduleAutosave(b.pane, "t2");
+    await vi.advanceTimersByTimeAsync(801);
+    first.resolve(WRITTEN);
+    await saving;
+    await settled(b);
+    b.p.tabs.scheduleAutosave(b.pane, "t2");
+    await vi.advanceTimersByTimeAsync(801);
+    expect({ during, after: held(b, "t2"), count: host.reports().at(-1)?.unconfirmedCount, writes: write.mock.calls.length })
+      .toEqual({ during: true, after: true, count: 1, writes: 1 });
+  });
+
+  test.each(["save", "move", "save here"])("an explicit %s after a report sends the person's text", async (action) => {
+    const b = await boot("unsaved one");
+    const t = tab(b);
+    if (action === "save here") t.fileMissing = { path: t.path, fragment: null };
+    vi.spyOn(b.api, "read").mockResolvedValue({ path: t.path, content: SAVED } as Awaited<ReturnType<typeof b.api.read>>);
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    expect(held(b)).toBe(true);
+    if (action === "move") await b.p.tabs.closeFileTabAfterMove(b.pane, t.id);
+    else if (action === "save here") await b.p.tabs.saveMissingTabHere(t.id);
+    else await b.p.tabs.saveTab(t);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(b.p.tabs.classicWriteSuspended(t.tabLifetimeId)).toBe(false);
+  });
+
+  test.each(["replace", "strip"])("a hub edit after a report releases the hold on %s", async (action) => {
+    const b = await boot(SAVED);
+    localStorage.setItem("chan.replica", "1");
+    const t = tab(b);
+    vi.spyOn(b.api, "readStream").mockResolvedValue({
+      path: t.path, content: SAVED, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: 2097152,
+    });
+    expect(await b.p.tabs.refreshTabFromDisk(t.id)).toBe("installed");
+    const { tabDocFor } = await import("./tabDocs.svelte");
+    expect(typeof tabDocFor(t.id)).toBe("object");
+    b.p.tabs.setTabContentByPerson(t, "unsaved  ");
+    request(b, "req-1", "report_only");
+    await settled(b);
+    expect(held(b)).toBe(true);
+    if (action === "replace") b.p.tabs.setTabContentByPerson(t, "changed");
+    else b.p.tabs.stripTabTrailingWhitespace(t);
+    expect(held(b)).toBe(false);
+  });
+
+  test.each(["already frozen", "frozen during read", "held during read", "replacement"])(
+    "Save here preserves the missing-file state when %s",
+    async (when) => {
+      const b = await boot(SAVED);
+      const t = tab(b);
+      const missing = { path: t.path, fragment: null };
+      t.fileMissing = missing;
+      const barrier = await import("./closeBarrier.svelte");
+      const pending = deferred<Awaited<ReturnType<typeof b.api.read>>>();
+      const read = vi.spyOn(b.api, "read").mockImplementation(() => pending.promise);
+      const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+      if (when === "already frozen") barrier.raiseCloseBarrier("closing", { kind: "page" });
+      const saving = b.p.tabs.saveMissingTabHere(t.id);
+      if (when === "frozen during read") barrier.raiseCloseBarrier("closing", { kind: "page" });
+      if (when === "held during read") b.p.tabs.holdClassicWrites("holding", [t.tabLifetimeId]);
+      if (when === "replacement") {
+        const pane = b.p.tabs.layout.nodes[b.pane] as LeafNode;
+        pane.tabs = [{ ...classic(b.p, 1, SAVED), fileMissing: missing }];
+      }
+      pending.resolve({ path: t.path, content: "other" } as Awaited<ReturnType<typeof b.api.read>>);
+      await saving;
+      barrier.lowerCloseBarrier("closing");
+      b.p.tabs.releaseClassicWrites("holding");
+      expect({ reads: read.mock.calls.length, writes: write.mock.calls.length, missing: tab(b).fileMissing })
+        .toEqual({ reads: when === "already frozen" ? 0 : 1, writes: 0, missing });
+    },
+  );
+
   test("a save running at the request that ends within its drain is waited on, and the report names nothing at risk", async () => {
     const b = await boot("typed\n");
     const first = deferred<WriteAnswer>();

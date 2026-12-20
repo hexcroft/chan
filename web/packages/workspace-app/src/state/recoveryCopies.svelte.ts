@@ -607,7 +607,7 @@ function removeOwned(l: Lifetime, key: string, value: string): boolean {
 
 /// The tab no longer needs a copy: its own keys go, never another's.
 function removeOwnCopy(l: Lifetime): void {
-  if (doubtArmed() || isWriteFenced(l.id)) return;
+  if (doubtArmed() || isWriteFenced(l.id) || closeBarrier?.covers(l.id)) return;
   const proved = l.proof?.key;
   for (const [key, entry] of [...l.owned]) {
     if (removeOwned(l, key, entry.value)) {
@@ -648,10 +648,17 @@ function schedule(l: Lifetime): void {
 /// Runs the tab's hold and records whether its input stayed uncaptured.
 function holdLifetime(l: Lifetime): void {
   if (!host?.flushTabIds().includes(l.tabId)) {
-    uncaptured.delete(l.id);
+    clearInputHold(l.id);
     return;
   }
   noteInputHold(l.tabId, host.holdEdits(l.tabId));
+}
+
+/// A frozen editor can only check for input. Its queue can empty without
+/// the tab ever receiving that input, so only a later unfrozen hold clears
+/// an unread mark.
+function clearInputHold(lifetime: string): void {
+  if (!closeBarrier?.covers(lifetime)) uncaptured.delete(lifetime);
 }
 
 /// Records the result of a tab's hold: input it could not read keeps the
@@ -660,12 +667,12 @@ export function noteInputHold(tabId: string, stillUncaptured: boolean): void {
   const tab = host?.tabById(tabId);
   if (!tab) return;
   if (stillUncaptured) uncaptured.add(tab.tabLifetimeId);
-  else uncaptured.delete(tab.tabLifetimeId);
+  else clearInputHold(tab.tabLifetimeId);
   tick(tab.tabLifetimeId);
 }
 
-/// Whether the editor of `lifetime`'s tab holds input its last hold could
-/// not read, read reactively; it writes nothing. The record stands where the
+/// Whether a hold left unread input and no unfrozen hold has cleared it,
+/// read reactively; it writes nothing. The record stands where the
 /// copy status cannot show it: beside a refusal the status names in its
 /// place, and before the lifetime starts here.
 export function inputUncaptured(lifetime: string): boolean {

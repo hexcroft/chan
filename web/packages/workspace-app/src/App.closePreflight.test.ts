@@ -21,16 +21,18 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 vi.mock("./terminal/backend", async (original) =>
   (await import("./__tests__/ghosttyTab")).ghosttyBackendModule(original));
 
-import { fakeHost, type FakeHost } from "./__tests__/closePreflightHost";
+import { fakeHost, PREFLIGHT_COMMANDS, type FakeHost } from "./__tests__/closePreflightHost";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { json, recordRequests } from "./__tests__/fetch";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { api } from "./api/client";
 import { resetHostVocabularyForTests } from "./api/nativeVocabulary";
+import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
+import { UNCONFIRMED_SENTENCE } from "./state/closePreflightQuestion";
 import { resolveConfirm } from "./state/confirm.svelte";
-import { registerPendingEditFlush } from "./state/tabs.svelte";
-import { __testResetSessionDiscarded, __testResetSessionWrites, ui } from "./state/store.svelte";
+import { hasAnyTab, registerPendingEditFlush } from "./state/tabs.svelte";
+import { __testResetSessionDiscarded, __testResetSessionWrites, closeEmptiedWindow, ui } from "./state/store.svelte";
 
 stubAppEnvironment();
 
@@ -64,7 +66,9 @@ async function drain(turns = 6): Promise<void> {
 }
 
 afterEach(async () => {
+  resolveCloseConfirm("cancel");
   resolveConfirm(false);
+  ui.disconnectBlocking = false;
   await unmountApp();
   const cp = await import("./state/closePreflight.svelte");
   cp.resetClosePreflightForTests();
@@ -188,6 +192,76 @@ describe("closing the last pane of a window that is not the last shown", () => {
       tabs: document.querySelectorAll('[role="tab"]').length > 0,
       terminalsClosed: closeTerminal.mock.calls.length,
     }).toEqual({ closes: [false], tabs: true, terminalsClosed: 0 });
+  });
+});
+
+describe("a desktop terminal window without a native close decision", () => {
+  test("an emptied window gives the entire close to its host", async () => {
+    host = fakeHost({ label: "terminal-exec" });
+    await mountApp();
+    resetLayout([]);
+    await drain();
+    const discard = vi.fn(async () => {});
+    await closeEmptiedWindow({ movedOut: null, discard });
+
+    expect({ discards: discard.mock.calls, asks: host.sent("request_close_window"), buttons: labels() }).toEqual({
+      discards: [], asks: [undefined], buttons: [],
+    });
+  });
+
+  test.each([
+    ["title bar", "occupied", "app.window.confirmClose"],
+    ["title bar", "empty", "app.window.confirmClose"],
+    ["title bar", "covered", "app.window.confirmClose"],
+    ["Close window", "occupied", "app.window.close"],
+    ["Close window", "empty", "app.window.close"],
+    ["last pane", "occupied", "app.pane.kill"],
+  ] as const)("%s with the window %s asks only the host and preserves the session on refusal", async (_entry, state, command) => {
+    host = fakeHost({ label: "terminal-exec" });
+    host.answer("request_close_window", () => { throw new Error("desktop busy"); });
+    await mountApp();
+    resetLayout(state === "empty" ? [] : [fileTab({ id: "t1", path: "README.md", content: "edited", saved: "hello" })]);
+    await drain();
+    if (state === "covered") ui.disconnectBlocking = true;
+    const edits: string[] = [];
+    const stop = registerPendingEditFlush("t1", { send: () => void edits.push("send"), hold: () => (edits.push("hold"), false) });
+    const requests = recordRequests(() => json({}));
+    hostCommand(command);
+    await drain();
+    stop();
+
+    expect({
+      edits,
+      deletes: requests.filter((r) => r.path === "/api/session" && r.method === "DELETE"),
+      invokes: host.commands().filter((c) => c.includes("window") && c.includes("close")),
+      buttons: labels(),
+      occupied: hasAnyTab(),
+      status: document.querySelector(".close-status .status-text")?.textContent,
+    }).toEqual({
+      edits: [], deletes: [], invokes: ["request_close_window"], buttons: [], occupied: state !== "empty", status: "close kept: desktop busy",
+    });
+  });
+
+  test.each(["vocabulary", "registration"])("a failed %s leaves the title bar and the emptied window unable to discard", async (failure) => {
+    host = fakeHost({ label: "terminal-exec", commands: failure === "vocabulary" ? null : PREFLIGHT_COMMANDS });
+    host.answer("close_preflight_register", () => { throw new Error("registration unavailable"); });
+    await mountApp();
+    resetLayout([]);
+    await drain();
+    const requests = recordRequests(() => json({}));
+    hostCommand("app.window.confirmClose");
+    await drain();
+    const status = document.querySelector(".close-status .status-text")?.textContent;
+    const discard = vi.fn(async () => {});
+    await closeEmptiedWindow({ movedOut: null, discard });
+
+    expect({
+      status,
+      deletes: requests.filter((r) => r.path === "/api/session" && r.method === "DELETE"),
+      discards: discard.mock.calls,
+      closes: host.sent("request_close_window"),
+      buttons: labels(),
+    }).toEqual({ status: UNCONFIRMED_SENTENCE, deletes: [], discards: [], closes: [], buttons: [] });
   });
 });
 

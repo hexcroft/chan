@@ -26,7 +26,7 @@ import { json, recordRequests, type RecordedRequest } from "./__tests__/fetch";
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { setClosePreflightStanding } from "./api/desktop";
 import { resetHostVocabularyForTests } from "./api/nativeVocabulary";
-import { closeConfirmState, resolveCloseConfirm } from "./state/closeConfirm.svelte";
+import { closeConfirmState, resolveCloseConfirm, uiCloseConfirm } from "./state/closeConfirm.svelte";
 import { closeView, resetClosePreflightForTests } from "./state/closePreflight.svelte";
 import { UNCONFIRMED_SENTENCE } from "./state/closePreflightQuestion";
 import { allCommands } from "./state/commands";
@@ -182,6 +182,45 @@ async function stillSaves(): Promise<boolean> {
 }
 
 describe("on a phone app with the close preflight", () => {
+  test.each([
+    ["navigated", { outcome: "navigated" }, "hide", null],
+    ["cancelled", { outcome: "stayed_on_page", reason: "user_cancelled" }, "cancel", null],
+    ["refused", { outcome: "stayed_on_page", reason: "launcher_unavailable" }, "cancel", "hide kept: launcher_unavailable"],
+    ["rejected", new Error("the app is busy"), "cancel", "hide kept: the app is busy"],
+  ] as const)("the prompt's Hide asks the app before sending any edit and respects its answer (%s)", async (_what, outcome, choice, status) => {
+    await mountOnPhone(PHONE_COMMANDS, (h) => h.answer("mobile_back_to_computers", () => {
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    }));
+    const answer = uiCloseConfirm();
+    await drain();
+    document.querySelector<HTMLButtonElement>(".actions button.hide")!.click();
+    await drain();
+
+    expect({
+      edits,
+      asked: host.sent("mobile_back_to_computers"),
+      fallback: host.commands().filter((c) => c === "request_close_window" || c === "hide_window_from_close_confirm"),
+      deletes: sessionDeletes(),
+      prompt: closeConfirmState.open,
+      status: document.querySelector(".close-status .status-text")?.textContent ?? null,
+    }).toEqual({ edits: [], asked: [undefined], fallback: [], deletes: 0, prompt: false, status });
+    await expect(answer).resolves.toBe(choice);
+    if (choice === "cancel") expect(await stillSaves()).toBe(true);
+  });
+
+  test("the title bar prompt's Hide refuses an unconfirmed phone without sending edits", async () => {
+    await mountOnPhone(null);
+    hostCommand("app.window.confirmClose");
+    await drain();
+    document.querySelector<HTMLButtonElement>(".actions button.hide")!.click();
+    await drain();
+
+    expect({ edits, asked: host.sent("mobile_back_to_computers"), prompt: closeConfirmState.open, status: closeView.status }).toEqual({
+      edits: [], asked: [], prompt: false, status: UNCONFIRMED_SENTENCE,
+    });
+  });
+
   test.each(callers)("%s, cancelled in the app's question, deletes and discards nothing", async (caller) => {
     await mountOnPhone(PHONE_COMMANDS, (h) =>
       h.answer("request_close_window", () => ({ outcome: "stayed_on_page", reason: "user_cancelled" })),

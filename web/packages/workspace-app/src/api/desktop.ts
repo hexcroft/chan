@@ -656,30 +656,35 @@ export type ForcedComputersReturn = {
   windowId: string;
 };
 
-/// Return the single-webview mobile host to Computers when the running Tauri
-/// shell advertises `mobile_back_to_computers` (chan-ios). No-op on multi-window
-/// desktop builds and plain browsers. True once the page went.
+/// Ask the single-webview mobile host to return to Computers. Keep the
+/// reason for a stay so Hide can explain it without trying another command.
 ///
 /// Without `forced` the return is the user's, and the app asks the page about
-/// unconfirmed edits first, so the page can stay (false). `forced` names the
+/// unconfirmed edits first, so the page can stay. `forced` names the
 /// server's own discard or hide of this window, which the app does not ask
 /// about; only that push, or its session write's refusal, passes it.
-export async function returnMobileToComputersIfSupported(
+export async function requestMobileReturnToComputers(
   forced?: ForcedComputersReturn,
-): Promise<boolean> {
-  if (!isTauriDesktop()) return false;
+): Promise<MobileLeaveOutcome | null> {
   const vocab = await hostVocabulary();
-  if (!vocab?.has("mobile_back_to_computers")) return false;
+  if (!vocab?.has("mobile_back_to_computers")) {
+    return { outcome: "stayed_on_page", reason: "Back to Computers is unavailable" };
+  }
   try {
     const answer = await tauriInvoke(
       "mobile_back_to_computers",
       forced ? { reason: forced.reason, windowId: forced.windowId } : undefined,
     );
-    const outcome = decodeLeaveOutcome(answer);
-    return outcome === null || outcome.outcome === "navigated";
-  } catch {
-    return false;
+    return decodeLeaveOutcome(answer);
+  } catch (err) {
+    return { outcome: "stayed_on_page", reason: errorText(err).trim() };
   }
+}
+
+/// A forced return or an older app's leave needs only whether the page went.
+export async function returnMobileToComputersIfSupported(forced?: ForcedComputersReturn): Promise<boolean> {
+  const result = await requestMobileReturnToComputers(forced);
+  return result === null || result.outcome === "navigated";
 }
 
 /// Upper bound on best-effort library discard during the legacy mobile close

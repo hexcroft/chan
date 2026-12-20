@@ -470,6 +470,39 @@ describe("an Overwrite's choice whose write is answered after its tab closed", (
     return (writes.mock.calls.at(-1) as unknown[])[5] ?? null;
   }
 
+  test.each(["accepted", "conflict", "unflushed"])("an old write answered %s leaves a newer unanswered Overwrite on the reopened tab", async (reply) => {
+    const { b, write, writes } = await chosenThenReopened();
+    const changed = new b.errors.ApiError(409, "conflict", { code: "write_conflict", current_mtime: 6, current_mtime_ns: "600" });
+    writes.mockRejectedValueOnce(changed);
+    await b.p.tabs.saveTab(tab(b));
+    expect(b.p.tabs.conflictDialog.currentMtimeNs).toBe("600");
+    writes.mockRejectedValueOnce(new Error("network"));
+    await b.p.tabs.overwriteConflictedTab();
+    expect(tab(b).savedMtimeNs).toBe("600");
+
+    if (reply === "accepted") write.resolve(WRITTEN);
+    else if (reply === "conflict") write.reject(changed);
+    else write.reject(new b.errors.ApiError(503, "unflushed", { code: "write_unflushed", authority_version: 7 }));
+    await turns();
+    writes.mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+
+    expect({ count: writes.mock.calls.length, token: writes.mock.calls.at(-1)?.[2], base: namedBase(writes) })
+      .toEqual({ count: 5, token: "600", base: null });
+  });
+
+  test("a replacement under the id without a reopen never borrows the closed tab's choice", async () => {
+    const { b, write, writes } = await chosenThenReopened();
+    const pane = b.p.tabs.layout.nodes[PANE] as LeafNode;
+    pane.tabs = [b.p.harness.fileTab({ id: "t1", path: "notes/a.md", mode: "source", savedMtimeNs: "900", saved: "other", content: "another edit" })];
+    writes.mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+    write.resolve(WRITTEN);
+    await turns();
+
+    expect({ token: writes.mock.calls.at(-1)?.[2], base: namedBase(writes) }).toEqual({ token: "900", base: "other" });
+  });
+
   test("taken: the tab reopened under the id names its own base at its next save", async () => {
     const { b, write, writes } = await chosenThenReopened();
     write.resolve(WRITTEN);

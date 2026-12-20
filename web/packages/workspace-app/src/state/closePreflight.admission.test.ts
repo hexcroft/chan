@@ -308,6 +308,39 @@ describe("a freeze for a window that is no longer the one the answer was about",
 });
 
 describe("a freeze behind the barrier the answer raised", () => {
+  test("asks about new input without draining it and refuses admission when some is pending", async () => {
+    const b = await boot();
+    const gate = await admitted(b);
+    let holds = 0;
+    const editor = { send: () => {}, hold: () => ((holds += 1), false), pending: () => true };
+    const stop = b.p.tabs.registerPendingEditFlush("t1", editor);
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    stop();
+
+    expect({ holds, ...page(b) }).toEqual({ holds: 0, reply: "stale", frozen: false, phase: "idle", status: STALE });
+  });
+
+  test.each(["empty", "unmounted"])("a frozen editor whose queue became %s cannot clear an earlier unread mark", async (queue) => {
+    const b = await boot();
+    const gate = await admitted(b);
+    let unread = true;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => unread });
+    b.p.copies.flushEditsToRecovery();
+    expect(b.p.copies.inputUncaptured(life(b.p))).toBe(true);
+    unread = false;
+    if (queue === "unmounted") stop();
+    b.p.copies.flushEditsToRecovery();
+    const marked = b.p.copies.inputUncaptured(life(b.p));
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    b.p.copies.flushEditsToRecovery();
+    const after = b.p.copies.inputUncaptured(life(b.p));
+    stop();
+
+    expect({ marked, after, ...page(b) }).toEqual({ marked: true, after: false, reply: "stale", frozen: false, phase: "idle", status: STALE });
+  });
+
   test("reads no editor again, and is stale when an editor holds input a hold since the answer could not read", async () => {
     const b = await boot();
     const gate = await admitted(b);

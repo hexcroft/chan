@@ -107,8 +107,12 @@ test("a failed close immediately restores the hash so reload keeps the layout", 
   const before = tabs.serializeLayout();
   Object.defineProperty(window, "__TAURI_INTERNALS__", {
     configurable: true,
-    value: { invoke: async () => { throw "destroy failed"; } },
+    value: { invoke: async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { commands: ["request_close_window"] };
+      throw "destroy failed";
+    } },
   });
+  await (await import("../api/nativeVocabulary")).hostVocabulary();
   await store.closeEmptiedWindow({ movedOut: null });
   expect(store.__testReadLayoutReloadSnapshot()).toBeNull();
   expect(new URLSearchParams(window.location.hash.slice(1)).has("search")).toBe(true);

@@ -298,11 +298,11 @@ describe("the phone's leaves", () => {
   test("a Close the app kept keeps the page, tries nothing else, and says why unless the person chose it", async () => {
     const b = await boot();
     host.answer("request_close_window", () => ({ outcome: "stayed_on_page", reason: "launcher_unavailable" }));
-    const kept = await b.cp.requestPhoneWindowClose();
+    const kept = await b.cp.requestHostWindowClose();
     const status = b.cp.closeView.status;
     b.cp.dismissCloseStatus();
     host.answer("request_close_window", () => ({ outcome: "stayed_on_page", reason: "user_cancelled" }));
-    const cancelled = await b.cp.requestPhoneWindowClose();
+    const cancelled = await b.cp.requestHostWindowClose();
 
     expect({
       kept,

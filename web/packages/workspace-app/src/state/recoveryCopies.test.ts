@@ -1535,6 +1535,17 @@ describe("a close's discard", () => {
     return p.copies.prepareDiscard(op, ids.map((id) => life(p, id)));
   }
 
+  test("a save settling after a freeze keeps the copy the host was promised", async () => {
+    const { p, key } = await proved();
+    const before = localStorage.getItem(key);
+    const barrier = freezeFor(p);
+    barrier.covers = (id) => id === life(p);
+    tab(p).saved = tab(p).content;
+    await settle(p);
+    expect(before).not.toBeNull();
+    expect(localStorage.getItem(key)).toBe(before);
+  });
+
   /// Reads the targets of the tabs `ids` and commits their discard now.
   function discard(p: Page, ids: string[] = ["t1"], op = OP): DiscardCommit {
     return p.copies.commitDiscard(op, DOC, p.copies.documentEditRevision(), targetsOf(p, ids, op));

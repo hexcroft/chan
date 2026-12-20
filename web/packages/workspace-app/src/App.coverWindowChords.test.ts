@@ -27,6 +27,13 @@ vi.mock("./api/desktop", async (importOriginal) => ({
   isTauriDesktop: () => host.desktop,
 }));
 
+// The desktop in this fixture predates the close preflight.
+vi.mock("./state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./state/closePreflightRegistration")>()),
+  closeHostMode: () => (host.desktop ? "legacy" : "browser"),
+  mayMutateServerBeforeHost: () => true,
+}));
+
 import { mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { resolveCloseConfirm, uiCloseConfirm } from "./state/closeConfirm.svelte";

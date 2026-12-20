@@ -1652,6 +1652,53 @@ describe("Hide", () => {
 });
 
 describe("handoffs to the host's own question", () => {
+  test("a local close that finishes after the handoff leaves the recovery notice intact", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    const detach = deferred<unknown>();
+    host.answer("request_tmux_detach", () => detach.promise);
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    const local = b.cp.beginLocalClose([life(b.p)], []);
+    expect(local).not.toBeNull();
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    const recovery = [...b.cp.closeView.recovery];
+    b.cp.finishLocalClose(local!, "restored");
+    expect(b.cp.closeView.phase).toBe("departed");
+    expect(b.cp.closeView.recovery).toEqual(recovery);
+  });
+
+  test.each(["interactive", "report_only"])("a %s request after departure reports without touching the editors", async (mode) => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    host.answer("request_tmux_detach", () => ({ outcome: "detached" }));
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    const recovery = [...b.cp.closeView.recovery];
+    const send = vi.fn();
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send, hold: () => false });
+    host.request({ requestId: "late", documentId: b.docId, action: "quit", mode, drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    stop();
+    expect({
+      sent: send.mock.calls.length,
+      phase: b.cp.closeView.phase,
+      recovery: b.cp.closeView.recovery,
+      reports: host.reports().map((r) => [r.phase, r.decision]),
+    }).toEqual({ sent: 0, phase: "departed", recovery, reports: [["done", mode === "interactive" ? "cancel" : null]] });
+  });
+
+  test("a departed page admits no local close over its recovery notice", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    host.answer("request_tmux_detach", () => ({ outcome: "detached" }));
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    expect(b.cp.beginLocalClose([life(b.p)], [])).toBeNull();
+    expect(b.cp.closeView.phase).toBe("departed");
+  });
+
   test("Detach hands the window to the desktop with no capture check, barrier or discard first; detached is inert", async () => {
     const b = await boot();
     await asked(b, { tmuxSessionId: "sess-1" });

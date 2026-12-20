@@ -14,6 +14,8 @@ import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import { fakeHost } from "../__tests__/closePreflightHost";
+import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
 import { demoFile, draftPath } from "../__tests__/drafts";
 import { closeTabsAndForgetKeptDrafts, fileTab } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -379,6 +381,25 @@ describe("Save as new draft, from the missing state", () => {
 });
 
 describe("Save as new draft, while a close decides about the tab", () => {
+  test("an idle report leaves the recovery action available on the read-only text", async () => {
+    const { target } = await host(goneTab(TEXT));
+    const desktop = fakeHost();
+    try {
+      startClosePreflight();
+      await settle();
+      desktop.request({
+        requestId: "quit", documentId: closeDocumentId(), action: "quit", mode: "report_only",
+        drainMs: 2000, activeTransfer: "none",
+      });
+      await vi.waitFor(() => expect(desktop.reports().at(-1)?.unconfirmedCount).toBe(1));
+      await settle();
+      expect(button(target, "Save as new draft").disabled).toBe(false);
+    } finally {
+      resetClosePreflightForTests();
+      desktop.remove();
+    }
+  });
+
   test.each([
     ["has frozen the page", () => raiseCloseBarrier("op-close", { kind: "page" }), () => lowerCloseBarrier("op-close")],
     ["has frozen the tab", (tab: FileTab) => raiseCloseBarrier("op-close", { kind: "targets", lifetimes: new Set([tab.tabLifetimeId]), panes: new Set<string>() }), () => lowerCloseBarrier("op-close")],

@@ -473,18 +473,16 @@
   export function drainInput(): boolean {
     const v = view;
     if (!v) return false;
-    return untrack(() => inputWatch.drain(v));
+    return untrack(() => inputWatch.drain(v, frozen()));
   }
-  /// Whether the view holds DOM input CodeMirror has not read, asked without
-  /// having it read. A close that holds the editor frozen asks this way: a
-  /// frozen editor drops the person's edits as it reads them, so a drain
-  /// there would lose the input and then answer that none is left. False
-  /// with no view. The watch it reads by is one whose timed window is open:
+  /// Whether input waits in the DOM or was blocked while the view was
+  /// frozen. The watch it reads by is one whose timed window is open:
   /// where an internal the reading needs is missing nothing here can tell,
   /// and the answer is that input may be held.
   export function inputPending(): boolean {
     const v = view;
     if (!v) return false;
+    if (inputWatch.blocked) return true;
     const now = Date.now();
     return cmInputPending(v, { ...newInputWatch(), endedAt: now }, now);
   }
@@ -712,7 +710,7 @@
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
         frozenCompartment.of(frozenReadOnly(frozenApplied)),
-        frozenEditFilter(() => frozen()),
+        frozenEditFilter(() => frozen(), inputWatch.block),
         EditorView.updateListener.of((u) => {
           inputWatch.note(u.view);
           if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
