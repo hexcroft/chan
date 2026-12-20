@@ -1121,12 +1121,12 @@ impl RecordSlot {
 enum Recording {
     /// What is owed only: a rebase of unwritten text whose pair is not
     /// current, an invalidation over a slot that is not absent. The
-    /// flusher's tick.
+    /// flusher's tick and the final check in [`flush_session`].
     Owed,
     /// The record of the committed state whatever the slot holds: a rebase
     /// of unwritten text, a compaction where its pair is current, and an
     /// invalidation of a state with nothing unwritten over a slot that is not
-    /// absent. Every record step but the tick's.
+    /// absent. A flush's settlement takes this step under the slot.
     Always,
 }
 
@@ -3683,8 +3683,7 @@ impl DocSession {
         ))
     }
 
-    /// The record step of every caller but the flusher's tick: the record
-    /// of the session's state now, whatever its slot holds
+    /// Record the session's state now, whatever its slot holds
     /// ([`Recording::Always`]). See [`Self::record_step`].
     async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
         self.record_step(workspace, Recording::Always).await
@@ -4111,9 +4110,9 @@ impl DocSession {
     /// committed state reads now, with `slot` held. Clears
     /// `recovery_pending`, as a capture does.
     ///
-    /// The tick asks whether the pair is current before it builds a record,
-    /// which copies the text and the baseline under the state lock: a pair
-    /// that is current owes nothing, and only unwritten text can be current.
+    /// Check whether the pair is current before building a record, which
+    /// copies the text and the baseline under the state lock. A current pair
+    /// owes no rebase, and only unwritten text can be current.
     ///
     /// A state with nothing unwritten plans no step over an absent slot,
     /// whoever asks: the store holds no record of the session to remove. Nor
@@ -9290,7 +9289,7 @@ pub(crate) async fn flush_session(
 ) -> bool {
     let io = session.lock_io().await;
     let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
-    if let Err(error) = session.persist_record(workspace).await {
+    if let Err(error) = session.record_step(workspace, Recording::Owed).await {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
     durable
@@ -40631,6 +40630,64 @@ mod tests {
                 "(a push recorded, the reload refused, the fault latched over the pair, the \
                  removal's error lines, each naming the document, the words of a later push \
                  refused for its deadline, the fault told): {seen:#?} {errors:#?}"
+            );
+        }
+
+        /// A flush during whose write a push is acknowledged publishes the
+        /// record once, in its settlement: the pair that leaves replays to
+        /// the head, so the flush's own record step owes nothing. A copy of
+        /// the store cut once the flush returns serves the pushed text.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_flush_during_whose_write_a_push_lands_publishes_the_record_once() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            assert_eq!(append(&handle, &fx, 0, "X").await, "Ok(())", "fixture: X");
+            let session = Arc::clone(handle.session());
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let published = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&published);
+            let counting = stages::observe(move |at, named, stage| {
+                if at == root.as_path() && named == RECORD && stage == Stage::PublishStart {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                tokio::spawn(async move {
+                    flush_session(&session, &workspace, &SelfWrites::new()).await
+                })
+            };
+            assert!(held.entered(), "fixture: the flush reached its write");
+            let pushed = append(&handle, &fx, 1, "Y").await;
+            assert!(held.release_and_end(), "the write's job ended");
+            let flushed = tokio::time::timeout(GATE_BOUND, flush)
+                .await
+                .expect("the flush ends")
+                .unwrap();
+            let publications = published.load(Ordering::SeqCst);
+            drop(counting);
+            let copy = crashed_copy(&fx);
+            let (_copied, served) = served(&copy, "a.md").await;
+            assert_eq!(
+                (
+                    pushed,
+                    flushed,
+                    fx.workspace.read_text("a.md").unwrap(),
+                    publications,
+                    served
+                ),
+                (
+                    "Ok(())".to_string(),
+                    true,
+                    "helloX".to_string(),
+                    1,
+                    json!("helloXY")
+                ),
+                "(the push during the write, the flush, the file, the record's publications \
+                 from the flush's start to its return, what a copy cut then serves)"
             );
         }
     }
