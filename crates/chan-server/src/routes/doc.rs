@@ -141,6 +141,14 @@ pub(crate) struct PeerCursor {
     pub(crate) version: u64,
 }
 
+/// The word a document socket's `hello` names in its `caps`: an edit pushed
+/// on the socket is echoed to it and to every other attachment, and its
+/// `push-ok` sent, only after the edit's record step is durable in the
+/// editor-session store. A page may therefore let go of its own copy of an
+/// edit once the edit is acknowledged: a process that ends after the
+/// acknowledgement leaves a record that replays to the edit.
+const DURABLE_ACK: &str = "durable-ack";
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerFrame {
@@ -148,9 +156,14 @@ pub(crate) enum ServerFrame {
     /// session is attached. The page counts any frame it can parse as its
     /// socket's first and stops its attach timer there, so a snapshot that
     /// takes long to build or to send is not read as a dial that failed.
-    /// The frame carries nothing else.
+    ///
+    /// `caps` names what the server promises of this socket: [`DURABLE_ACK`]
+    /// alone. A page that does not know the field reads `type` and ignores
+    /// it. A page that knows it takes a `hello` with no `caps`, or without
+    /// [`DURABLE_ACK`] in them, as one from a server that makes no such
+    /// promise: an older server's socket and a drawing's send such a `hello`.
     #[serde(rename = "hello")]
-    Hello,
+    Hello { caps: &'static [&'static str] },
     /// Full document state: answers an attach without a usable
     /// `?version=`, and any hard resync. `mtime_ns` is the
     /// flushed-to-disk CAS token as a decimal string (the `/api/fs`
@@ -779,10 +792,14 @@ fn push_error_reason(e: &PushError) -> &'static str {
     }
 }
 
-/// Send the opening `hello`. False when the peer is already gone.
+/// Send the opening `hello`, naming [`DURABLE_ACK`]. False when the peer is
+/// already gone. A frame that cannot be serialized falls back to a bare
+/// `hello`, which promises nothing.
 async fn send_hello(socket: &mut WebSocket) -> bool {
-    let frame = serde_json::to_string(&ServerFrame::Hello)
-        .unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string());
+    let hello = ServerFrame::Hello {
+        caps: &[DURABLE_ACK],
+    };
+    let frame = serde_json::to_string(&hello).unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string());
     socket.send(Message::text(frame)).await.is_ok()
 }
 
@@ -2470,7 +2487,12 @@ mod tests {
 
     #[test]
     fn server_lifecycle_frames_pin_the_wire_shape() {
-        assert_eq!(enc(&ServerFrame::Hello), r#"{"type":"hello"}"#);
+        assert_eq!(
+            enc(&ServerFrame::Hello {
+                caps: &[DURABLE_ACK]
+            }),
+            r#"{"type":"hello","caps":["durable-ack"]}"#
+        );
         assert_eq!(enc(&ServerFrame::Removed), r#"{"type":"removed"}"#);
         assert_eq!(
             enc(&ServerFrame::Error {
@@ -2508,7 +2530,7 @@ mod tests {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    const HELLO: &str = r#"{"type":"hello"}"#;
+    const HELLO: &str = r#"{"type":"hello","caps":["durable-ack"]}"#;
 
     /// The page's attach window: how long it waits for a socket's first
     /// frame before it counts the dial as failed.
@@ -2661,6 +2683,27 @@ mod tests {
                 assert_eq!(second["doc"], "one note\n", "{second}");
                 server.abort();
             });
+    }
+
+    /// A document socket's first frame is its `hello`, whose `caps` name
+    /// `durable-ack` and nothing else, and the frame carries no other field.
+    #[tokio::test]
+    async fn a_document_socket_opens_with_a_hello_whose_caps_are_durable_ack() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let mut page = dial(address, "a.md").await;
+        let first: Value = serde_json::from_str(
+            &text_within(&mut page, ATTACH_WINDOW)
+                .await
+                .expect("a first frame inside the page's attach window"),
+        )
+        .expect("server frames are JSON");
+        assert_eq!(
+            first,
+            serde_json::json!({"type": "hello", "caps": ["durable-ack"]}),
+            "the first frame of a document socket, whole"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -3806,6 +3849,97 @@ mod tests {
                 Some("one note\n")
             ),
             "(the answer, its reason, the close, the session's text): {answer}"
+        );
+        server.abort();
+    }
+
+    /// What a `hello`'s `durable-ack` promises, at the socket: while the
+    /// editor-session store holds a push's record step, the record written
+    /// and its publication not yet answered, the pushing socket hears
+    /// neither the echo nor a `push-ok`, and another socket of the document
+    /// no update: neither hears anything. Once the step is let go, the
+    /// pushing socket hears the echo and its `push-ok`, and the other socket
+    /// the update.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_is_echoed_and_answered_only_once_its_record_step_is_durable() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, _root, state) = note_state();
+        let root = state
+            .try_workspace()
+            .unwrap()
+            .editor_sessions()
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let (mut peer, _) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        // Hold the note's first record publication at its end, the record
+        // renamed over its name and synced, until the test lets go, or for
+        // ten seconds, so a test that never lets go still ends.
+        let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, released) = (
+            std::sync::Mutex::new(Some(entered_tx)),
+            std::sync::Mutex::new(released),
+        );
+        let _holding = stages::observe(move |at, named, reached| {
+            if at != root.as_path()
+                || named != "v1/documents/a.md.json"
+                || reached != Stage::PublishEnd
+            {
+                return Ok(());
+            }
+            let first = entered_tx.lock().unwrap().take();
+            if let Some(entered_tx) = first {
+                let _ = entered_tx.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Ok(())
+        });
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let held = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await,
+            Ok(Ok(()))
+        );
+        let (page_heard, peer_heard) =
+            tokio::join!(frames_until_quiet(&mut page), frames_until_quiet(&mut peer));
+        assert_eq!(
+            (held, page_heard, peer_heard),
+            (true, vec![], vec![]),
+            "(the step is held, what the pushing socket and the other socket hear while it is)"
+        );
+
+        let _ = release.send(());
+        let (before, answer, close) = answer_to_push(&mut page).await;
+        let update = next_frame(&mut peer).await;
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        let echo: Value = serde_json::from_str(&format!(
+            r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            (before, answer, close, update, text.as_deref()),
+            (
+                vec![echo.clone()],
+                serde_json::json!({"type": "push-ok", "version": 1, "epoch": epoch}),
+                None,
+                echo,
+                Some("one note\nx")
+            ),
+            "(once the step is let go: the pushing socket's frames before its answer, the \
+             answer, a close, the other socket's update, the session's text)"
         );
         server.abort();
     }
