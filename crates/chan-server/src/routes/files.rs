@@ -34,6 +34,7 @@ enum ReadFileResult {
         content: String,
         mtime: Option<i64>,
         mtime_ns: Option<i64>,
+        authority: Option<(String, u64)>,
         writable: bool,
         path_class: Option<chan_workspace::PathClass>,
     },
@@ -303,9 +304,8 @@ pub(crate) struct FileResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mtime_ns: Option<String>,
     pub(crate) authority_version: Option<u64>,
-    /// The id of the document session object `authority_version` counts
-    /// in. Absent where the path has no document session: a version of a
-    /// drawing session names no object.
+    /// Document history in which the version counts. Absent for disk bytes
+    /// without a matching clean checkpoint and for drawing sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) authority_epoch: Option<String>,
     pub(crate) disk_conflicted: bool,
@@ -323,12 +323,8 @@ pub(crate) struct FileResponse {
     pub(crate) conflict_disk_side: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) path_class: Option<chan_workspace::PathClass>,
-    /// Filesystem-level writability. False when the path lacks the
-    /// user-write bit (e.g. `chmod -w`); the editor uses this to
-    /// lock the per-tab read mode regardless of user choice. Sourced
-    /// from `metadata().permissions().readonly()` on the resolved
-    /// workspace-internal path so symlink escapes are still refused
-    /// upstream by chan-workspace.
+    /// Workspace reads check the target and parent permissions without
+    /// creating anything. The write still performs its own preflight.
     pub(crate) writable: bool,
     /// One server-owned threshold shared by buffered editor reads and the
     /// incremental indexer. The chunked read still reports it so clients can
@@ -389,56 +385,68 @@ fn path_class_for_wire(
     }
 }
 
-/// Project the canonical strict write preflight onto read metadata.
-/// Every caller already runs on a blocking worker.
 fn workspace_path_writable(workspace: &chan_workspace::Workspace, rel: &str) -> bool {
-    workspace.ensure_writable(rel).is_ok()
+    workspace.writable_hint(rel)
+}
+
+struct DiskText {
+    read: chan_workspace::ColdTextRead,
+    authority: Option<(String, u64)>,
+}
+
+/// A cold GET owns the path and pin through the bounded read and checkpoint
+/// comparison. A removed session's resolution falls through to disk without
+/// a lookup. Larger files return at their initial stat, before any sniff.
+fn read_disk_text(
+    workspace: &chan_workspace::Workspace,
+    path: &str,
+    held: Option<(crate::doc_sessions::ReadHold, bool)>,
+) -> chan_workspace::Result<DiskText> {
+    let read = workspace.read_cold_text(path)?;
+    let authority = match (&held, &read) {
+        (Some((_, true)), chan_workspace::ColdTextRead::Buffered { content, stat }) => {
+            crate::doc_sessions::cold_authority(workspace, path, content, stat)
+        }
+        _ => None,
+    };
+    drop(held);
+    Ok(DiskText { read, authority })
 }
 
 fn read_file_sync(
     workspace: &chan_workspace::Workspace,
     path: &str,
+    held: Option<(crate::doc_sessions::ReadHold, bool)>,
 ) -> chan_workspace::Result<ReadFileResult> {
-    // Image / PDF paths are consumed by `<img>` / `<embed>` tags
-    // pointing at this route, so they come back as raw bytes with an
-    // image content-type REGARDLESS of what their content looks like.
-    // Without this gate an SVG (XML text) passes the editable-text
-    // content sniff below and ships as the editor's JSON envelope --
-    // making every `<img src=.../api/fs/x.svg>` render broken
-    // while binary formats (png/jpg) work fine. FileClass::Image's
-    // own contract is read-only via `read` / `write_bytes`.
-    match chan_workspace::fs_ops::classify(path) {
-        chan_workspace::fs_ops::FileClass::Image | chan_workspace::fs_ops::FileClass::Pdf => {
-            return Ok(ReadFileResult::Binary);
-        }
-        chan_workspace::fs_ops::FileClass::Other if !workspace.sniff_is_text(path) => {
-            return Ok(ReadFileResult::Binary);
-        }
-        _ => {}
+    // An SVG can pass a text sniff but an image embed needs the bytes.
+    if matches!(
+        chan_workspace::classify(path),
+        chan_workspace::FileClass::Image | chan_workspace::FileClass::Pdf
+    ) {
+        return Ok(ReadFileResult::Binary);
     }
-    let stat = workspace.stat(path)?;
-    if stat.size > chan_workspace::TEXT_WRITE_LIMIT {
-        return Ok(ReadFileResult::TooLarge {
-            size: stat.size,
-            limit: chan_workspace::TEXT_WRITE_LIMIT,
-        });
-    }
-    // `read_text_with_stat` applies the content-aware editable gate, so
-    // an extensionless / odd-suffix text file (`.zshrc`, `*.service`)
-    // reads as text here. A genuinely binary file fails the gate with
-    // `NotEditableText`; that is the only error we swallow into a binary
-    // read. Any other error (invalid UTF-8 deeper than the sniff window,
-    // I/O failure) propagates so the editor sees the real cause.
-    match workspace.read_text_with_stat(path) {
-        Ok((content, stat)) => Ok(ReadFileResult::Text {
+    let disk = match read_disk_text(workspace, path, held) {
+        Ok(disk) => disk,
+        Err(chan_workspace::ChanError::NotEditableText(_)) => return Ok(ReadFileResult::Binary),
+        Err(error) => return Err(error),
+    };
+    match disk.read {
+        chan_workspace::ColdTextRead::Buffered { content, stat } => Ok(ReadFileResult::Text {
             content,
             mtime: stat.mtime,
             mtime_ns: stat.mtime_ns,
+            authority: disk.authority,
             writable: workspace_path_writable(workspace, path),
             path_class: path_class_for_wire(workspace, path),
         }),
-        Err(chan_workspace::ChanError::NotEditableText(_)) => Ok(ReadFileResult::Binary),
-        Err(e) => Err(e),
+        chan_workspace::ColdTextRead::Large(mut reader) => match reader.text_stat() {
+            Ok(stat) => Ok(ReadFileResult::TooLarge {
+                size: stat.size,
+                limit: chan_workspace::TEXT_WRITE_LIMIT,
+            }),
+            Err(chan_workspace::ChanError::NotEditableText(_)) => Ok(ReadFileResult::Binary),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -465,6 +473,7 @@ fn draft_read_file_sync(pin: &DraftPin, path: &str) -> chan_workspace::Result<Re
             content,
             mtime: stat.mtime,
             mtime_ns: stat.mtime_ns,
+            authority: None,
             writable: files.ensure_writable(path, pin.id()).is_ok(),
             path_class: None,
         }),
@@ -491,53 +500,68 @@ pub(crate) fn ndjson_error_bytes(error: String) -> Bytes {
 fn stream_read_file_sync<F>(
     workspace: &chan_workspace::Workspace,
     path: &str,
+    disk: DiskText,
     mut emit: F,
 ) -> chan_workspace::Result<()>
 where
     F: FnMut(Bytes) -> bool,
 {
+    use chan_workspace::{ColdTextRead, TextReadEvent};
     let mut encode_error = None;
-    let result = workspace.read_text_with_stat_chunked(
-        path,
-        chan_workspace::TEXT_READ_CHUNK_SIZE,
-        |event| {
-            let event = match event {
-                chan_workspace::TextReadEvent::Meta(stat) => FileStreamEvent::Meta {
-                    path,
-                    size: stat.size,
-                    mtime: stat.mtime,
-                    mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
-                    authority_version: None,
-                    authority_epoch: None,
-                    disk_conflicted: false,
-                    conflict_disk_mtime_ns: None,
-                    conflict_disk_side: None,
-                    path_class: path_class_for_wire(workspace, path),
-                    writable: workspace_path_writable(workspace, path),
-                    max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
-                },
-                chan_workspace::TextReadEvent::Chunk(content) => FileStreamEvent::Chunk {
-                    content,
-                    bytes: content.len(),
-                },
-                chan_workspace::TextReadEvent::Done => FileStreamEvent::Done,
-            };
-            match ndjson_bytes(&event) {
-                Ok(bytes) => emit(bytes),
-                Err(e) => {
-                    encode_error = Some(chan_workspace::ChanError::Io(format!(
-                        "failed to encode file stream event: {e}"
-                    )));
-                    false
+    let mut send = |event: TextReadEvent<'_>| {
+        let event = match event {
+            TextReadEvent::Meta(stat) => FileStreamEvent::Meta {
+                path,
+                size: stat.size,
+                mtime: stat.mtime,
+                mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
+                authority_version: disk.authority.as_ref().map(|(_, version)| *version),
+                authority_epoch: disk.authority.as_ref().map(|(epoch, _)| epoch.as_str()),
+                disk_conflicted: false,
+                conflict_disk_mtime_ns: None,
+                conflict_disk_side: None,
+                path_class: path_class_for_wire(workspace, path),
+                writable: workspace_path_writable(workspace, path),
+                max_editable_bytes: chan_workspace::TEXT_WRITE_LIMIT,
+            },
+            TextReadEvent::Chunk(content) => FileStreamEvent::Chunk {
+                content,
+                bytes: content.len(),
+            },
+            TextReadEvent::Done => FileStreamEvent::Done,
+        };
+        match ndjson_bytes(&event) {
+            Ok(bytes) => emit(bytes),
+            Err(e) => {
+                encode_error = Some(chan_workspace::ChanError::Io(format!(
+                    "failed to encode file stream event: {e}"
+                )));
+                false
+            }
+        }
+    };
+    match disk.read {
+        ColdTextRead::Buffered { content, stat } => {
+            if send(TextReadEvent::Meta(&stat)) {
+                let mut rest = content.as_str();
+                while !rest.is_empty() {
+                    let end = rest.floor_char_boundary(chan_workspace::TEXT_READ_CHUNK_SIZE);
+                    let (chunk, tail) = rest.split_at(end);
+                    if !send(TextReadEvent::Chunk(chunk)) {
+                        break;
+                    }
+                    rest = tail;
+                }
+                if rest.is_empty() {
+                    send(TextReadEvent::Done);
                 }
             }
-        },
-    );
-    result?;
-    if let Some(e) = encode_error {
-        Err(e)
-    } else {
-        Ok(())
+        }
+        ColdTextRead::Large(reader) => reader.stream(send)?,
+    }
+    match encode_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -1610,30 +1634,25 @@ pub async fn api_read_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    // A live doc session is the authority for this path: every read
-    // mode serves the session text under the session CAS token, so a
-    // client about to attach sees exactly the bytes its snapshot will
-    // carry, and an old client's read-modify-PUT loop stays
-    // token-consistent with the PUT divert below.
-    //
-    // A session in the removed state holds no text the file lacks and
-    // serves nothing: the read goes to the disk, which answers a gone file
-    // with 404 and a file recreated before the watcher reconciles with its
-    // own text.
-    if let Some(session) = state.doc_sessions.get(&path).filter(|s| !s.is_removed()) {
-        return read_via_session(&workspace, session.http_read_view(), &path, &query).await;
-    }
-    // Same divert for a live scene session: every read mode serves the
-    // scene's file form (exactly what a flush would write) under the
-    // session token.
+    // Copy a live view atomically. A cold lookup carries the path guard and
+    // the pin only as far as the disk read, never into the response body.
+    let held = match state.doc_sessions.http_read(&path).await {
+        crate::doc_sessions::DocRead::Live(view) => {
+            return read_via_session(&workspace, view, &path, &query).await;
+        }
+        crate::doc_sessions::DocRead::Cold { hold, may_label } => (hold, may_label),
+    };
     if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
-        return read_via_session(&workspace, session.http_read_view(), &path, &query).await;
+        let view = session.http_read_view();
+        drop(held);
+        return read_via_session(&workspace, view, &path, &query).await;
     }
     let range_header = headers
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
     if query_flag(&query.download) {
+        drop(held);
         let tracking =
             match crate::routes::transfer::TransferTracking::noncancellable(&headers, &state) {
                 Ok(tracking) => tracking,
@@ -1656,10 +1675,26 @@ pub async fn api_read_file(
     }
 
     if query_flag(&query.stream) {
-        return stream_read_file_response(state.bulk_transfer.stall_signal(), workspace, path)
-            .await;
+        let ws = Arc::clone(&workspace);
+        let rel = path.clone();
+        let disk = match run_blocking("read file stream", move || {
+            read_disk_text(&ws, &rel, Some(held))
+        })
+        .await
+        {
+            Ok(Ok(disk)) => disk,
+            Ok(Err(error)) => return err_from(&error),
+            Err(failed) => return failed.into_response(),
+        };
+        return stream_read_file_response(
+            state.bulk_transfer.stall_signal(),
+            workspace,
+            path,
+            disk,
+        )
+        .await;
     }
-    disk_read_response(&state, workspace, path, range_header).await
+    disk_read_response(&state, workspace, path, range_header, Some(held)).await
 }
 
 /// A read of `path` from the disk in the default mode, as `GET` answers it
@@ -1671,11 +1706,12 @@ async fn disk_read_response(
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     range_header: Option<String>,
+    held: Option<(crate::doc_sessions::ReadHold, bool)>,
 ) -> Response {
     let read_workspace = workspace.clone();
     let path_for_read = path.clone();
     let result = run_blocking("read file", move || {
-        read_file_sync(&read_workspace, &path_for_read)
+        read_file_sync(&read_workspace, &path_for_read, held)
     })
     .await;
 
@@ -1684,6 +1720,7 @@ async fn disk_read_response(
             content,
             mtime,
             mtime_ns,
+            authority,
             writable,
             path_class,
         })) => Json(FileResponse {
@@ -1692,8 +1729,8 @@ async fn disk_read_response(
             content,
             mtime,
             mtime_ns: mtime_ns.map(|ns| ns.to_string()),
-            authority_version: None,
-            authority_epoch: None,
+            authority_version: authority.as_ref().map(|(_, version)| *version),
+            authority_epoch: authority.map(|(epoch, _)| epoch),
             disk_conflicted: false,
             conflict_disk_mtime_ns: None,
             conflict_disk_side: None,
@@ -1781,7 +1818,7 @@ async fn read_draft_file(
     })
     .await;
     match result {
-        Ok(Ok((ReadFileResult::Text { content, mtime, mtime_ns, writable, path_class }, _pin))) => {
+        Ok(Ok((ReadFileResult::Text { content, mtime, mtime_ns, writable, path_class, .. }, _pin))) => {
             Json(FileResponse {
                 path_class,
                 path,
@@ -1954,23 +1991,46 @@ pub async fn api_resolve_session_conflict(
         Err(e) => return err_state(&e),
     };
     // A path the workspace refuses has no session either: the 404 below.
-    let path = session_path(&body.path).unwrap_or_else(|_| body.path.clone());
+    let Ok(path) = session_path(&body.path) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "path has no live document or scene session".into(),
+        );
+    };
 
     // While a close, a reset or an import holds the editors, a resolve
     // changes no session, as a push or a classic write does not: 503 with
     // `Retry-After`, and the page asks again once the workspace is open.
-    if let Some(session) = state.doc_sessions.get(&path) {
+    let writer = match document_writer(&state, &workspace, &path, false).await {
+        Ok(writer) => writer,
+        Err(response) => return response,
+    };
+    if let Some(writer) = writer {
+        let session = Arc::clone(&writer.session);
         // The resolve runs as a task of its own: a request dropped meanwhile
         // drops only its wait, so an overwrite still takes in its writer's
         // answer, and a reload still records the state it leaves.
         let resolving = crate::routes::run_to_end("resolution", {
-            let (state, workspace, session) = (
-                Arc::clone(&state),
-                Arc::clone(&workspace),
-                Arc::clone(&session),
-            );
+            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
             let (action, chosen) = (body.action, chosen.clone());
             async move {
+                let session = &writer.session;
+                let _path = state.doc_sessions.path_locks().lock(&session.path).await;
+                if editors_closing(&state) {
+                    return Resolution::Frozen;
+                }
+                if !state
+                    .doc_sessions
+                    .get(&session.path)
+                    .is_some_and(|live| Arc::ptr_eq(session, &live))
+                {
+                    return Resolution::Closed;
+                }
+                if session.is_removed()
+                    && crate::doc_sessions::file_is_back(&workspace, &session.path).await
+                {
+                    return Resolution::Stale;
+                }
                 let editors = state.doc_sessions.freezes();
                 match action {
                     // Reload deliberately works in EVERY session state, not
@@ -2013,7 +2073,7 @@ pub async fn api_resolve_session_conflict(
         // disk's, as a read of the path gets, so a gone file is 404 and the
         // let-go text is never answered as the file's.
         if session.is_removed() {
-            return disk_read_response(&state, workspace, path, None).await;
+            return disk_read_response(&state, workspace, path, None, None).await;
         }
         return read_via_session(
             &workspace,
@@ -2064,7 +2124,7 @@ pub async fn api_resolve_session_conflict(
         }
         // As for a document: a removed session serves no read.
         if session.is_removed() {
-            return disk_read_response(&state, workspace, path, None).await;
+            return disk_read_response(&state, workspace, path, None, None).await;
         }
         return read_via_session(
             &workspace,
@@ -2100,7 +2160,7 @@ pub(crate) fn is_active_content_path(path: &str) -> bool {
 /// authority content under the session CAS token, in whichever of the
 /// three read modes the query picked. The wire shapes are those of the
 /// disk path with the authority's version filled in and, for a document
-/// session, the id of the session object that counts it.
+/// session, the id of its history.
 async fn read_via_session(
     workspace: &Arc<chan_workspace::Workspace>,
     view: HttpReadView,
@@ -2148,7 +2208,7 @@ async fn read_via_session(
         }
         return response;
     }
-    // Classification and the write-bit probe touch the filesystem;
+    // Classification and the writability hint touch the filesystem;
     // keep them off the async worker like every other read path.
     let ws = workspace.clone();
     let rel = path.to_string();
@@ -2218,9 +2278,12 @@ async fn stream_read_file_response(
     signal: crate::bulk_transfer::BulkCancel,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
+    disk: DiskText,
 ) -> Response {
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_read_file_sync(&workspace, &path, |bytes| {
+        let result = stream_read_file_sync(&workspace, &path, disk, |bytes| {
+            #[cfg(test)]
+            write_tests::before_stream_send(workspace.root(), &path);
             frames.send(FileStreamMessage::Data(bytes))
         });
         if let Err(e) = result {
@@ -3337,14 +3400,12 @@ async fn write_streamed_text(
     let (tx, mut rx) = mpsc::channel(8);
     let cancel = state.bulk_transfer.stall_signal();
     let stage = {
-        let state = Arc::clone(state);
         let workspace = Arc::clone(&workspace);
         let path = path.clone();
         let preconditions = preconditions.clone();
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             let measured = judged_reads::measure(workspace.root(), &path);
-            let mut took = false;
             let mut body_digest = BodyDigest::new();
             let digest = || {
                 digest_file(|take| {
@@ -3370,15 +3431,7 @@ async fn write_streamed_text(
             let staged = workspace.stage_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
                 consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
                     if let Some(judgment) = early.take() {
-                        match judgment.advance(chunk, holds, judge_now) {
-                            Ok(next) => early = next,
-                            Err(refusal) => {
-                                // Refused whatever the rest holds; a session
-                                // that took the path meanwhile answers first.
-                                took = session_took(&state, &path);
-                                return Err(refusal);
-                            }
-                        }
+                        early = judgment.advance(chunk, holds, judge_now)?;
                     }
                     body_digest.update(chunk);
                     sink.write_chunk(chunk)
@@ -3388,29 +3441,39 @@ async fn write_streamed_text(
             let measured = measured.map(judged_reads::Measured::carry);
             #[cfg(not(test))]
             let measured = ();
-            match staged {
-                Ok(staged) => Ok(Staged::Body(super::DropOnPool::new(Box::new(StagedBody {
+            staged.map(|staged| {
+                super::DropOnPool::new(Box::new(StagedBody {
                     staged,
                     body_digest,
                     measured,
                     #[cfg(test)]
                     dropped: staged_drop_hold::Probe::take(workspace.root(), &path),
-                })))),
-                Err(_) if took => Ok(Staged::SessionTook),
-                Err(error) => Err(error),
-            }
+                }))
+            })
         })
     };
-    let staged = feed_body_until_consumed(body, tx, stage)
+    let staged = match feed_body_until_consumed(body, tx, stage)
         .await
-        .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))??;
-    let Staged::Body(staged) = staged else {
-        return Ok(DiskWrite::SessionTook);
+        .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
+    {
+        Err(chan_workspace::ChanError::WriteConflict { .. }) if session_took(state, &path) => {
+            return Ok(DiskWrite::SessionTook);
+        }
+        other => other?,
     };
     // A request dropped while it waits for the path (a closed connection, a
     // tunnel substream gone) drops the staged body here, and its temporary's
     // removal asks the workspace's filesystem: the pool takes that.
-    let path_lock = state.doc_sessions.path_locks().lock(&path).await;
+    let Some(path_lock) = state.doc_sessions.disk_writer(&workspace, &path).await? else {
+        return Ok(if editors_closing(state) {
+            DiskWrite::Frozen
+        } else {
+            DiskWrite::SessionTook
+        });
+    };
+    if session_took(state, &path) {
+        return Ok(DiskWrite::SessionTook);
+    }
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         let StagedBody {
@@ -3427,10 +3490,8 @@ async fn write_streamed_text(
         #[cfg(not(test))]
         let () = measured;
         // Held through the rename, or the discarded temporary.
+        let create_only = path_lock.create_only || preconditions.creates_only_without_a_session();
         let _path_lock = path_lock;
-        if session_took(&state, &path) {
-            return Ok(DiskWrite::SessionTook);
-        }
         let digest = || {
             digest_file(|take| {
                 workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
@@ -3466,7 +3527,7 @@ async fn write_streamed_text(
         // A write judged create-only found no file at its look, and takes the
         // name only where nothing has it by its rename: a file another
         // program put there meanwhile is the write conflict, not replaced.
-        let committed = if preconditions.creates_only_without_a_session() {
+        let committed = if create_only {
             workspace.commit_staged_create_only(staged)
         } else {
             workspace.commit_staged(staged)
@@ -3481,17 +3542,6 @@ async fn write_streamed_text(
     })
     .await
     .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
-}
-
-/// What the first step of a disk-path write ([`write_streamed_text`]) left
-/// for its commit.
-enum Staged {
-    /// The body, whole in its temporary, and its digest, dropped on the
-    /// blocking pool if its commit never takes it.
-    Body(super::DropOnPool<Box<StagedBody>>),
-    /// Refused early while a document or drawing session took the path:
-    /// the session's conflict answers.
-    SessionTook,
 }
 
 /// A disk-path write's body, staged for its commit.
@@ -3583,25 +3633,9 @@ pub async fn api_write_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    // A live doc session is the authority for this path: divert the
-    // write into the session. CAS runs against the SESSION token (the
-    // same token the GET divert serves and flush frames carry), the
-    // body lands as a synthetic `$http` update fanned live to every
-    // attachment, and the reply awaits a forced flush so a 200 keeps
-    // meaning "bytes on disk". flush_session notes the self-write
-    // itself, so the early note below stays disk-path-only.
-    //
-    // Exception: a session in the removed state (file deleted)
-    // deliberately flushes nothing, so an equal-content PUT
-    // would 200 with the file still absent. A PUT there is an explicit
-    // re-create intent: take the classic disk path below (which
-    // recreates) and let the reconciler fold the new file back into
-    // the session. Conflicted sessions always stay on the divert,
-    // including a delete conflict whose disk token is None. The write
-    // that takes the disk path is judged there as any write the disk path
-    // takes: the session's id and version are compared only by the session
-    // that takes a write.
-    //
+    // A live or persisted document owns its path. Its detached writer
+    // holds no attachment, and no path guard while the body arrives.
+    // A proved removal can admit a new file under the final guard.
     // A session a close took after this lookup (the reaper's, or a
     // registry's), or that turned removed while the body arrived, takes
     // nothing, and the write is judged again by what holds the path now,
@@ -3624,7 +3658,12 @@ pub async fn api_write_file(
         if dispatches > SESSION_WRITE_DISPATCHES {
             return session_closed_response("write");
         }
-        if let Some(session) = state.doc_sessions.get(&path) {
+        let writer = match document_writer(&state, &workspace, &path, true).await {
+            Ok(writer) => writer,
+            Err(response) => return response,
+        };
+        if let Some(writer) = writer {
+            let session = &writer.session;
             if session.diverts_http_write() {
                 let view = session.http_write_view();
                 if let Some(side) = view.conflict_mtime_ns {
@@ -3657,17 +3696,13 @@ pub async fn api_write_file(
                 // a task of their own: a request dropped meanwhile drops only
                 // its wait, never the flush's bookkeeping or its record.
                 let applied = crate::routes::run_to_end("write", {
-                    let (state, workspace, session) = (
-                        Arc::clone(&state),
-                        Arc::clone(&workspace),
-                        Arc::clone(&session),
-                    );
+                    let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
                     let preconditions = preconditions.clone();
                     async move {
                         let answer = write_via_session(
                             &state,
                             &workspace,
-                            &session,
+                            &writer.session,
                             preconditions,
                             &content,
                         )
@@ -3819,6 +3854,46 @@ pub async fn api_write_file(
         disk_conflicted: false,
     })
     .into_response()
+}
+
+/// Loading may publish recovery before returning the detached writer.
+/// Keep its owner alive on disconnect and refuse uncertain authority.
+async fn document_writer(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    may_stage: bool,
+) -> Result<Option<crate::doc_sessions::DocWriter>, Response> {
+    use crate::doc_sessions::AttachError;
+
+    let load = crate::routes::run_to_end("document lookup", {
+        let (docs, workspace, path) = (
+            Arc::clone(&state.doc_sessions),
+            Arc::clone(workspace),
+            path.to_owned(),
+        );
+        async move { docs.http_writer(&workspace, &path, may_stage).await }
+    })
+    .await;
+    match load {
+        Ok(Ok(writer)) => Ok(writer),
+        Ok(Err(_)) if editors_closing(state) => Err(editors_frozen_response(if may_stage {
+            "write"
+        } else {
+            "resolution"
+        })),
+        Ok(Err(error @ AttachError::RecordTooLarge)) => {
+            Err(err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()))
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(path, %error, "could not load document for a writer");
+            Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the document history could not be loaded".into(),
+            ))
+        }
+        Err(failed) => Err(failed.into_response()),
+    }
 }
 
 /// How many times a classic write is dispatched to the session that holds
@@ -4104,23 +4179,18 @@ struct WriteUnflushedBody {
 /// The answer to a classic write a session took, at version `applied`, once
 /// its forced flush ended `flushed` or not.
 ///
-/// A conflict that arrives between replace and flush is still a 409. Other
-/// failed forced flushes answer 503 with the code `write_unflushed`: a 200
-/// must keep meaning "bytes on disk", but the session holds the write's text
-/// and every page sees it, so the answer names the version the session holds
-/// it at, and for a document the object, as a 200 does. The page bases its
-/// next save on that text and version, with the text still unsaved, and the
-/// save is not refused as a conflict with the page's own write; a retry of
-/// the same text is equal and taken as before.
+/// A document always answers with the pair it applied. An intervening
+/// conflict leaves that write unflushed. A drawing still answers a conflict
+/// with its disk side and uses the current version on success.
 fn session_write_flush_response(
     flushed: bool,
     applied: u64,
     view: impl FnOnce() -> HttpWriteView,
-    noun: &'static str,
+    applied_epoch: Option<String>,
 ) -> Response {
     let view = view();
     if !flushed {
-        if let Some(side) = view.conflict_mtime_ns {
+        if let (None, Some(side)) = (&applied_epoch, view.conflict_mtime_ns) {
             return session_disk_conflict_response(
                 side,
                 side,
@@ -4128,21 +4198,30 @@ fn session_write_flush_response(
                 view.authority(),
             );
         }
+        let noun = if applied_epoch.is_some() {
+            "doc"
+        } else {
+            "scene"
+        };
         return err_code(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{noun} session accepted the write but the disk flush failed; retry"),
             "write_unflushed",
             WriteUnflushedBody {
                 authority_version: applied,
-                authority_epoch: view.epoch,
+                authority_epoch: applied_epoch,
             },
         );
     }
     Json(WriteResponse {
         mtime: view.disk_mtime_ns.map(|ns| ns / 1_000_000_000),
         mtime_ns: view.disk_mtime_ns.map(|ns| ns.to_string()),
-        authority_version: Some(view.authority_version),
-        authority_epoch: view.epoch,
+        authority_version: Some(if applied_epoch.is_some() {
+            applied
+        } else {
+            view.authority_version
+        }),
+        authority_epoch: applied_epoch,
         disk_conflicted: false,
     })
     .into_response()
@@ -4186,14 +4265,9 @@ fn session_write_flush_response(
 /// `None`: once its step's I/O began the store may hold it, so it is not
 /// judged again and the disk path never writes the file behind it.
 ///
-/// For a write that names no file token the path's lock is held across the
-/// session's step, through its last judgment, which reads the look made
-/// under that lock; it is let go before the flush. That lock covers the
-/// look, the session's diff of the text and the deadline's length after that
-/// diff, and a second diff where the head moved meanwhile, which the deadline
-/// does not cut short. A second such write of the same path waits behind
-/// it, and its own clock starts once it holds the lock and the session has
-/// diffed it.
+/// A write to a session with no file time keeps the path guard through
+/// its final judgment. Other writes release it after the identity check
+/// and rely on the session slot and generation through the record step.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4201,8 +4275,20 @@ async fn write_via_session(
     mut preconditions: WritePreconditions,
     content: &str,
 ) -> Option<Response> {
-    let path_lock = if !preconditions.names_a_file_token() {
-        let held = state.doc_sessions.path_locks().lock(&session.path).await;
+    use crate::doc_sessions::DocReplaceOutcome;
+
+    let held = state.doc_sessions.path_locks().lock(&session.path).await;
+    if editors_closing(state) {
+        return Some(editors_frozen_response("write"));
+    }
+    if !state
+        .doc_sessions
+        .get(&session.path)
+        .is_some_and(|live| Arc::ptr_eq(session, &live))
+    {
+        return None;
+    }
+    if !preconditions.names_a_file_token() {
         let look = run_blocking("write look", {
             let (workspace, path) = (Arc::clone(workspace), session.path.clone());
             move || workspace.classify_workspace_path(&path)
@@ -4216,12 +4302,16 @@ async fn write_via_session(
             Ok(Err(error)) => return Some(err_from(&error)),
             Err(failed) => return Some(failed.into_response()),
         };
-        Some(held)
-    } else {
-        None
-    };
+    }
+    // Only an absent file needs protection through the session's step.
+    // A concurrent attach may still fence an ephemeral session's write.
+    let path_lock = session
+        .http_write_view()
+        .disk_mtime_ns
+        .is_none()
+        .then_some(held);
     let outcome = match session
-        .apply_http_replace(
+        .replace_document(
             workspace,
             "$http",
             content,
@@ -4231,7 +4321,10 @@ async fn write_via_session(
         )
         .await
     {
-        Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return None,
+        Ok(DocReplaceOutcome::Refused {
+            outcome: HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed,
+            ..
+        }) => return None,
         Ok(outcome) => outcome,
         Err(HttpWriteError::Apply(e)) => {
             // DocTooLarge is the only reachable variant here: the
@@ -4241,17 +4334,21 @@ async fn write_via_session(
         Err(HttpWriteError::Unrecorded) => return Some(write_unrecorded_response()),
     };
     drop(path_lock);
-    let HttpReplaceOutcome::Applied { version: applied } = outcome else {
-        return session_replace_response(outcome, Some(session.epoch()), || {
-            session.http_write_view()
-        });
+    let (applied, epoch) = match outcome {
+        DocReplaceOutcome::Applied {
+            applied_version,
+            applied_epoch,
+        } => (applied_version, applied_epoch),
+        DocReplaceOutcome::Refused { outcome, epoch } => {
+            return session_replace_response(outcome, Some(&epoch), || session.http_write_view());
+        }
     };
     let flushed = flush_session(session, workspace, &state.self_writes).await;
     Some(session_write_flush_response(
-        flushed,
+        flushed && !session.is_removed(),
         applied,
         || session.http_write_view(),
-        "doc",
+        Some(epoch),
     ))
 }
 
@@ -4322,7 +4419,7 @@ async fn write_via_scene_session(
     };
     let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
     let response =
-        session_write_flush_response(flushed, applied, || session.http_write_view(), "scene");
+        session_write_flush_response(flushed, applied, || session.http_write_view(), None);
     (Some(response), content)
 }
 
@@ -4420,7 +4517,7 @@ pub(crate) struct DeleteFileQuery {
     root: Option<FileRoot>,
     draft_id: Option<String>,
     /// Delete only while the file is empty (`1` or `true`): the close's
-    /// discard of a file it found empty ([`delete_if_empty`]).
+    /// discard of a file it found empty ([`delete_file`]).
     if_empty: Option<String>,
 }
 
@@ -4452,25 +4549,54 @@ pub async fn api_create_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    let path = body.path.clone();
-    // Record the self-write before the blocking create so the
-    // watcher's echo carries the requesting window without racing the await;
-    // see api_write_file for the timing rationale. A create that fails wrote
-    // nothing, so its reservation is withdrawn: left in place it would hide
-    // a real external change to the same path for the whole window.
-    let reservation = state.self_writes.reserve_from(&path, window.window());
-    let result = run_blocking("create file", move || create_file_sync(&workspace, body)).await;
-    match result {
-        Ok(Ok(())) => StatusCode::CREATED.into_response(),
-        Ok(Err(e)) => {
-            state.self_writes.cancel(reservation);
-            err_from(&e)
+    let path = match session_path(&body.path) {
+        Ok(path) => path,
+        Err(error) => return err_from(&error),
+    };
+    crate::routes::run_to_end("create file", async move {
+        let _paths =
+            match MutationPaths::acquire(&state, &workspace, std::slice::from_ref(&path)).await {
+                Ok(paths) => paths,
+                Err(error) => return err_from(&error),
+            };
+        if editors_closing(&state) {
+            return editors_frozen_response("create");
         }
-        Err(failed) => {
-            state.self_writes.cancel(reservation);
-            failed.into_response()
+        if let Err(error) = state
+            .doc_sessions
+            .prepare_destination(&path, &workspace)
+            .await
+        {
+            return err_from(&error);
         }
-    }
+        // Record the self-write before the blocking create so the
+        // watcher's echo carries the requesting window without racing the await;
+        // see api_write_file for the timing rationale. A create that fails wrote
+        // nothing, so its reservation is withdrawn: left in place it would hide
+        // a real external change to the same path for the whole window.
+        let reservation = state.self_writes.reserve_from(&path, window.window());
+        let result = run_blocking("create file", {
+            let state = Arc::clone(&state);
+            move || {
+                if editors_closing(&state) {
+                    return None;
+                }
+                Some(create_file_sync(&workspace, body))
+            }
+        })
+        .await;
+        if !matches!(result, Ok(Some(Ok(())))) {
+            state.self_writes.cancel(reservation);
+        }
+        match result {
+            Ok(Some(Ok(()))) => StatusCode::CREATED.into_response(),
+            Ok(Some(Err(error))) => err_from(&error),
+            Ok(None) => editors_frozen_response("create"),
+            Err(failed) => failed.into_response(),
+        }
+    })
+    .await
+    .into_response()
 }
 
 fn create_file_sync(
@@ -4482,6 +4608,8 @@ fn create_file_sync(
     }
     #[cfg(test)]
     create_race_window::open();
+    #[cfg(test)]
+    crate::collab_sessions::worked_on::note(&body.path);
     if body.is_dir {
         // The look above is an early refusal only: the leaf is made by an
         // exclusive mkdir, so an entry of any kind that takes the name after
@@ -4614,7 +4742,7 @@ async fn workspace_upload_response(
                     self_writes: Arc::clone(&state.self_writes),
                     export_job,
                     source_w,
-                    path_locks: Arc::clone(state.doc_sessions.path_locks()),
+                    documents: Arc::clone(&state.doc_sessions),
                 },
                 destination,
                 field,
@@ -5019,7 +5147,7 @@ struct WorkspaceUploadWriter {
     self_writes: Arc<crate::self_writes::SelfWrites>,
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
-    path_locks: Arc<crate::path_locks::PathLocks>,
+    documents: Arc<crate::doc_sessions::DocRegistry>,
 }
 
 /// A workspace upload's body, staged in a temporary beside its target and
@@ -5075,7 +5203,7 @@ async fn stream_workspace_upload(
         self_writes,
         export_job,
         source_w,
-        path_locks,
+        documents,
     } = writer;
     let staging = Arc::clone(&workspace);
     let fed = feed_upload(events, tracking, field, err_from, |mut rx, control| {
@@ -5114,7 +5242,7 @@ async fn stream_workspace_upload(
                 export_job,
                 source_w,
             };
-            let outcome = commit_parked_upload(parked, &path_locks, commit).await;
+            let outcome = commit_parked_upload(parked, documents, commit).await;
             return render_upload(
                 outcome,
                 |error| workspace_upload_refusal(&rel, error),
@@ -5133,12 +5261,12 @@ async fn stream_workspace_upload(
 /// parked with its staged body.
 async fn commit_parked_upload(
     parked: crate::bulk_transfer::ParkedBulkJob<ParkedUpload>,
-    path_locks: &Arc<crate::path_locks::PathLocks>,
+    documents: Arc<crate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
 ) -> crate::bulk_transfer::BulkOutcome<chan_workspace::Result<UploadFileResponse>> {
     let key = parked.staged().lock_key.clone();
     let path_lock = tokio::select! {
-        path_lock = path_locks.lock(&key) => path_lock,
+        admission = documents.disk_writer(&commit.workspace, &key) => admission,
         () = parked.cancelled() => return parked.abandon(),
     };
     // A request dropped while this waits drops the resumed job's handle,
@@ -5146,7 +5274,22 @@ async fn commit_parked_upload(
     // removes the staged body instead of publishing it. One dropped after
     // the claim leaves the commit to run to its end.
     parked
-        .resume(move |staged, cancel| commit.run(staged.into_inner(), path_lock, cancel))
+        .resume(move |staged, cancel| {
+            // A raw rename would bypass a document's history. Dispose of
+            // a refused body on the same lane that staged it.
+            let staged = staged.into_inner();
+            let Some(guard) = path_lock? else {
+                return Err(chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                });
+            };
+            if documents.freezes().held() || (guard.create_only && staged.judgment.is_some()) {
+                return Err(chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                });
+            }
+            commit.run(staged, guard, cancel)
+        })
         .outcome()
         .await
 }
@@ -5172,7 +5315,7 @@ impl WorkspaceUploadCommit {
     fn run(
         self,
         staged: StagedUpload,
-        path_lock: crate::path_locks::PathGuard,
+        path_lock: crate::doc_sessions::DiskWriter,
         cancel: &crate::bulk_transfer::BulkCancel,
     ) -> chan_workspace::Result<UploadFileResponse> {
         let _path_lock = path_lock;
@@ -6021,7 +6164,7 @@ mod file_browser_listing_tests {
 
     #[cfg(unix)]
     #[test]
-    fn writable_metadata_projects_the_canonical_preflight() {
+    fn writable_metadata_checks_the_target_without_a_write_probe() {
         use std::os::unix::fs::PermissionsExt;
 
         let cfg = tempfile::TempDir::new().unwrap();
@@ -6147,6 +6290,19 @@ mod file_browser_listing_tests {
 mod write_tests {
     use super::*;
 
+    type MetaHolds = std::collections::HashMap<std::path::PathBuf, crate::doc_sessions::StoreGate>;
+    static META_HOLDS: std::sync::LazyLock<std::sync::Mutex<MetaHolds>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Park the producer on its first frame, before the bridge can accept it.
+    pub(super) fn before_stream_send(root: &std::path::Path, path: &str) {
+        let gate = META_HOLDS.lock().unwrap().remove(&root.join(path));
+        if let Some(gate) = gate {
+            gate.hold();
+            gate.landed();
+        }
+    }
+
     /// The bound on a wait for a stalled transfer to give up. The client
     /// side stays silent and connected through the wait (its sender or
     /// receiver is held until after it), so a transfer that waits on the
@@ -6200,16 +6356,18 @@ mod write_tests {
         let workspace = lib.open_workspace(root.path()).unwrap();
         workspace.write_text("note.md", "hello").unwrap();
 
-        let result = read_file_sync(&workspace, "note.md").unwrap();
+        let result = read_file_sync(&workspace, "note.md", None).unwrap();
 
         match result {
             ReadFileResult::Text {
                 content,
                 mtime,
                 mtime_ns,
+                authority,
                 writable,
                 path_class,
             } => {
+                assert_eq!(authority, None);
                 assert_eq!(content, "hello");
                 assert!(mtime.is_some());
                 assert!(mtime_ns.is_some());
@@ -6234,7 +6392,7 @@ mod write_tests {
         let workspace = lib.open_workspace(root.path()).unwrap();
         std::fs::write(root.path().join("image.bin"), [0, 1, 2, 3]).unwrap();
 
-        let result = read_file_sync(&workspace, "image.bin").unwrap();
+        let result = read_file_sync(&workspace, "image.bin", None).unwrap();
 
         assert!(matches!(result, ReadFileResult::Binary));
     }
@@ -6258,7 +6416,7 @@ mod write_tests {
         std::fs::write(root.path().join("logo.svg"), svg).unwrap();
 
         assert!(matches!(
-            read_file_sync(&workspace, "logo.svg").unwrap(),
+            read_file_sync(&workspace, "logo.svg", None).unwrap(),
             ReadFileResult::Binary
         ));
     }
@@ -6279,7 +6437,7 @@ mod write_tests {
         )
         .unwrap();
 
-        match read_file_sync(&workspace, "deploy.service").unwrap() {
+        match read_file_sync(&workspace, "deploy.service", None).unwrap() {
             ReadFileResult::Text { content, .. } => {
                 assert_eq!(content, "[Unit]\nDescription=demo\n");
             }
@@ -6302,7 +6460,7 @@ mod write_tests {
             .unwrap();
 
         assert!(matches!(
-            read_file_sync(&workspace, "oversized.md").unwrap(),
+            read_file_sync(&workspace, "oversized.md", None).unwrap(),
             ReadFileResult::TooLarge {
                 size,
                 limit: chan_workspace::TEXT_WRITE_LIMIT,
@@ -6350,7 +6508,8 @@ mod write_tests {
         workspace.write_text("note.md", "hello").unwrap();
         let mut lines = Vec::new();
 
-        stream_read_file_sync(&workspace, "note.md", |bytes| {
+        let disk = read_disk_text(&workspace, "note.md", None).unwrap();
+        stream_read_file_sync(&workspace, "note.md", disk, |bytes| {
             lines.push(String::from_utf8(bytes.to_vec()).unwrap());
             true
         })
@@ -6384,7 +6543,8 @@ mod write_tests {
         workspace.write_text("split.md", &content).unwrap();
         let mut chunks = String::new();
 
-        stream_read_file_sync(&workspace, "split.md", |bytes| {
+        let disk = read_disk_text(&workspace, "split.md", None).unwrap();
+        stream_read_file_sync(&workspace, "split.md", disk, |bytes| {
             let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             if event["type"] == "chunk" {
                 chunks.push_str(event["content"].as_str().unwrap());
@@ -6406,13 +6566,231 @@ mod write_tests {
         workspace.write_text("note.md", "hello").unwrap();
         let mut lines = 0usize;
 
-        stream_read_file_sync(&workspace, "note.md", |_| {
+        let disk = read_disk_text(&workspace, "note.md", None).unwrap();
+        stream_read_file_sync(&workspace, "note.md", disk, |_| {
             lines += 1;
             false
         })
         .unwrap();
 
         assert_eq!(lines, 1);
+    }
+
+    async fn disk_get(
+        state: &Arc<AppState>,
+        path: &str,
+        stream: bool,
+    ) -> (serde_json::Value, String) {
+        let response = api_read_file(
+            State(state.clone()),
+            AxumPath(format!("./{path}")),
+            Query(ReadFileQuery {
+                stream: stream.then(|| "1".into()),
+                ..Default::default()
+            }),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        if !stream {
+            let file: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let text = file["content"].as_str().unwrap().to_string();
+            return (file, text);
+        }
+        let mut lines = std::str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let meta = lines.next().unwrap();
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(lines.next_back().unwrap()["type"], "done");
+        let mut text = String::new();
+        for event in lines {
+            assert_eq!(event["type"], "chunk");
+            let chunk = event["content"].as_str().unwrap();
+            assert_eq!(event["bytes"], chunk.len() as u64);
+            text.push_str(chunk);
+        }
+        assert_eq!(meta["size"], text.len() as u64);
+        (meta, text)
+    }
+
+    #[tokio::test]
+    async fn cold_get_and_stream_label_only_a_proved_raw_checkpoint() {
+        let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+        let ws = state.try_workspace().unwrap();
+        for (path, text) in [
+            ("match.service", "one\n"),
+            ("crlf.md", "one\r\n"),
+            ("cr.md", "one\r"),
+            ("digest.md", "two\n"),
+            ("stale.md", "one\n"),
+            ("unknown.md", "one\n"),
+            ("record.md", "one\n"),
+            ("journal.md", "one\n"),
+        ] {
+            std::fs::write(root.path().join(path), text).unwrap();
+            let mtime = ws.stat(path).unwrap().mtime_ns.unwrap();
+            let recorded_time = match path {
+                "stale.md" => Some(mtime - 1),
+                "unknown.md" => None,
+                _ => Some(mtime),
+            };
+            let recorded = if path == "digest.md" { "one\n" } else { text };
+            let epoch = crate::doc_sessions::seed_cold_checkpoint(
+                &ws,
+                path,
+                recorded.as_bytes(),
+                recorded_time,
+                7,
+            );
+            if matches!(path, "record.md" | "journal.md") {
+                let dir = ws.paths().editor_sessions.join("v1/documents");
+                std::fs::create_dir_all(&dir).unwrap();
+                let suffix = if path == "record.md" {
+                    "json"
+                } else {
+                    "journal"
+                };
+                std::fs::write(dir.join(format!("{path}.{suffix}")), b"unsettled").unwrap();
+            }
+            for stream in [false, true] {
+                let (meta, body) = disk_get(&state, path, stream).await;
+                assert_eq!(body, text);
+                assert_eq!(meta["path"], path);
+                assert_eq!(meta["mtime_ns"], mtime.to_string());
+                assert_eq!(meta["max_editable_bytes"], chan_workspace::TEXT_WRITE_LIMIT);
+                if path == "match.service" {
+                    assert_eq!(meta["authority_epoch"], epoch);
+                    assert_eq!(meta["authority_version"], 7);
+                } else {
+                    assert!(meta.get("authority_epoch").is_none(), "{meta}");
+                    assert_eq!(
+                        meta.get("authority_version"),
+                        Some(&serde_json::Value::Null)
+                    );
+                }
+                assert!(state.doc_sessions.get(path).is_none());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_get_and_stream_leave_no_store_or_transient_write_probe() {
+        let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+        let ws = state.try_workspace().unwrap();
+        std::fs::write(root.path().join("note.md"), "text").unwrap();
+        let dir = std::fs::File::open(root.path()).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        dir.set_modified(old).unwrap();
+        for stream in [false, true] {
+            let (meta, _) = disk_get(&state, "note.md", stream).await;
+            assert_eq!(meta["writable"], true);
+            assert_eq!(dir.metadata().unwrap().modified().unwrap(), old);
+            assert!(!ws.paths().editor_sessions.exists());
+            assert!(state.doc_sessions.get("note.md").is_none());
+        }
+        ws.ensure_writable("note.md").unwrap();
+        assert_ne!(dir.metadata().unwrap().modified().unwrap(), old);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_stream_releases_the_guard_and_pin_before_meta_can_block() {
+        use crate::doc_sessions::changes::{replace_diff, UpdateJson};
+
+        for (path, text) in [
+            ("lf.md", "one\n".to_owned()),
+            ("crlf.md", "one\r\n".to_owned()),
+            ("cr.md", "one\r".to_owned()),
+            (
+                "large.service",
+                "x".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1),
+            ),
+        ] {
+            let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+            let ws = state.try_workspace().unwrap();
+            std::fs::write(root.path().join(path), &text).unwrap();
+            let epoch = crate::doc_sessions::seed_cold_checkpoint(
+                &ws,
+                path,
+                text.as_bytes(),
+                ws.stat(path).unwrap().mtime_ns,
+                3,
+            );
+            let large = text.len() as u64 > chan_workspace::TEXT_WRITE_LIMIT;
+            if large {
+                let response = api_read_file(
+                    State(state.clone()),
+                    AxumPath(path.into()),
+                    Query(ReadFileQuery::default()),
+                    HeaderMap::new(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let session = Arc::clone(&state.doc_sessions);
+            let (seen, mut checked) = tokio::sync::oneshot::channel();
+            let _hook = chan_workspace::look_hooks::before_chunked_read_first_change_time(
+                &ws.root().join(path),
+                move || {
+                    let _ =
+                        seen.send((session.path_locks().users(path), session.has_read_pin(path)));
+                    Ok(())
+                },
+            );
+            let (held, gate) = crate::doc_sessions::HeldWrite::new();
+            META_HOLDS
+                .lock()
+                .unwrap()
+                .insert(ws.root().join(path), gate);
+            let app = state.clone();
+            let reading = tokio::spawn(async move { disk_get(&app, path, true).await });
+            assert!(held.entered(), "stream never reached its metadata send");
+            assert_eq!(checked.try_recv().unwrap(), (1, true));
+            assert_eq!(state.doc_sessions.path_locks().users(path), 0);
+            assert!(!state.doc_sessions.has_read_pin(path));
+
+            // Replace the file through the session and reap it before the
+            // first send. The stream still owes the original bytes and label.
+            let progress = std::time::Duration::from_secs(8);
+            state.doc_sessions.test_set_push_deadline(progress);
+            tokio::time::timeout(progress, async {
+                let docs = &state.doc_sessions;
+                let page = docs.attach(&ws, path, "writer", None).await.unwrap();
+                let base = if large { text.as_str() } else { "one\n" };
+                assert_eq!(page.session().authority_view().0, base);
+                let update = UpdateJson {
+                    client_id: "writer".into(),
+                    changes: replace_diff(base, "changed\n"),
+                };
+                page.push(Ok(&ws), 3, Some(&epoch), vec![update])
+                    .await
+                    .unwrap();
+                assert!(flush_session(page.session(), &ws, &state.self_writes).await);
+                assert_eq!(ws.read_text(path).unwrap(), "changed\n");
+                drop(page);
+                docs.test_reap_detached(path);
+            })
+            .await
+            .expect("blocked metadata send stalled a session writer");
+            assert!(held.release_and_end());
+            let (meta, body) = reading.await.unwrap();
+            if path == "lf.md" {
+                assert_eq!(meta["authority_epoch"], epoch);
+                assert_eq!(meta["authority_version"], 3);
+            } else {
+                assert_eq!(
+                    meta.get("authority_version"),
+                    Some(&serde_json::Value::Null)
+                );
+                assert!(meta.get("authority_epoch").is_none());
+            }
+            assert_eq!(body, text);
+        }
     }
 
     /// The text stream a page loads a file through never ends in `done`
@@ -6426,11 +6804,16 @@ mod write_tests {
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
         lib.register_workspace(root.path()).unwrap();
         let workspace = lib.open_workspace(root.path()).unwrap();
-        workspace.write_text("note.md", "important").unwrap();
+        std::fs::write(
+            root.path().join("note.md"),
+            "a".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1),
+        )
+        .unwrap();
         let file = root.path().join("note.md");
         let mut types = Vec::new();
 
-        let result = stream_read_file_sync(&workspace, "note.md", |bytes| {
+        let disk = read_disk_text(&workspace, "note.md", None).unwrap();
+        let result = stream_read_file_sync(&workspace, "note.md", disk, |bytes| {
             let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             if event["type"] == "meta" {
                 std::fs::OpenOptions::new()
@@ -7997,7 +8380,7 @@ mod write_tests {
                         self_writes: Arc::new(crate::self_writes::SelfWrites::new()),
                         export_job: None,
                         source_w: None,
-                        path_locks: Default::default(),
+                        documents: Default::default(),
                     },
                     destination,
                     field,
@@ -8083,7 +8466,8 @@ mod write_tests {
         )
         .unwrap();
         let mut frames = 0;
-        stream_read_file_sync(&workspace, "big.md", |_| {
+        let disk = read_disk_text(&workspace, "big.md", None).unwrap();
+        stream_read_file_sync(&workspace, "big.md", disk, |_| {
             frames += 1;
             true
         })
@@ -8094,9 +8478,10 @@ mod write_tests {
         );
         let (_lane, bulk) = crate::bulk_transfer::test_support::isolated_tenant();
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
+        let disk = read_disk_text(&workspace, "big.md", None).unwrap();
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "workspace text stream",
-            || stream_read_file_response(bulk.stall_signal(), workspace, "big.md".into()),
+            || stream_read_file_response(bulk.stall_signal(), workspace, "big.md".into(), disk),
         );
         assert!(
             body.is_err(),
@@ -8835,24 +9220,25 @@ mod write_tests {
     fn api_create_file_runs_off_runtime_thread() {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-            let created = root.path().join("created.md");
-            let response = crate::state::test_support::assert_uses_blocking_pool_with_effect(
-                api_create_file(
-                    State(state),
-                    Query(MutationWindowQuery::default()),
-                    Json(CreateBody {
-                        path: "created.md".to_string(),
-                        is_dir: false,
-                        content: Some("made".to_string()),
-                        tag: Default::default(),
-                    }),
-                ),
-                || created.exists(),
-            )
+            // Inventory and retirement can each queue separate jobs before
+            // publication. Observe the thread at publication itself.
+            let path = "created-on-the-pool.md";
+            let worked = crate::collab_sessions::worked_on::watch(path);
+            let response = crate::state::test_support::assert_uses_blocking_pool(api_create_file(
+                State(state),
+                Query(MutationWindowQuery::default()),
+                Json(CreateBody {
+                    path: path.to_string(),
+                    is_dir: false,
+                    content: Some("made".to_string()),
+                    tag: Default::default(),
+                }),
+            ))
             .await;
             assert_eq!(response.status(), StatusCode::CREATED);
+            assert_ne!(worked.try_recv().unwrap(), std::thread::current().id());
             assert_eq!(
-                std::fs::read_to_string(root.path().join("created.md")).unwrap(),
+                std::fs::read_to_string(root.path().join(path)).unwrap(),
                 "made"
             );
         });
@@ -8862,19 +9248,19 @@ mod write_tests {
     fn api_delete_file_runs_off_runtime_thread() {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
-            let doomed = root.path().join("doomed.md");
+            let path = "deleted-on-the-pool.md";
+            let worked = crate::collab_sessions::worked_on::watch(path);
+            let doomed = root.path().join(path);
             std::fs::write(&doomed, "x").unwrap();
-            let response = crate::state::test_support::assert_uses_blocking_pool_with_effect(
-                api_delete_file(
-                    State(state),
-                    Query(DeleteFileQuery::default()),
-                    AxumPath("doomed.md".to_string()),
-                ),
-                || !doomed.exists(),
-            )
+            let response = crate::state::test_support::assert_uses_blocking_pool(api_delete_file(
+                State(state),
+                Query(DeleteFileQuery::default()),
+                AxumPath(path.to_string()),
+            ))
             .await;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
-            assert!(!root.path().join("doomed.md").exists());
+            assert_ne!(worked.try_recv().unwrap(), std::thread::current().id());
+            assert!(!doomed.exists());
         });
     }
 
@@ -9149,143 +9535,114 @@ pub async fn api_delete_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    if query_flag(&query.if_empty) {
-        return delete_if_empty(&state, workspace, &path, query.window()).await;
-    }
-    // Register the self-write before the blocking remove so the
-    // watcher's Removed event carries the requesting window without racing
-    // the await (see api_write_file: a note taken after the await would
-    // report a phantom external removal).
-    // A remove that fails deleted nothing, so its reservation is withdrawn.
-    let reservation = state.self_writes.reserve_from(&path, query.window());
-    let path_for_remove = path.clone();
-    match run_blocking("delete file", move || workspace.remove(&path_for_remove)).await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(e)) => {
-            state.self_writes.cancel(reservation);
-            err_from(&e)
-        }
-        Err(failed) => {
-            state.self_writes.cancel(reservation);
-            failed.into_response()
-        }
-    }
-}
-
-/// The close's discard of a file it found empty: delete `raw` only while it
-/// is empty as a read of it finds it, 204 then; otherwise 409 with the code
-/// `file_not_empty`, the file kept. A file another writer filled since the
-/// tab read it is not empty, and nor is an empty file whose live session
-/// holds text, which a read serves; a directory or a special file at the
-/// path is kept too. A gone file answers as a delete of it does. A live
-/// document session that holds empty text writes it first, after any write
-/// of it in flight, so a tab emptied and closed at once is answered by the
-/// text its session writes; a write that fails leaves the file to be judged
-/// as it is. While a close of the editors is under way (a removal's or a
-/// turn-off's hold, a reset, an import, a stop) nothing is written or
-/// removed: 503 with `Retry-After`, as the classic writes answer. That is
-/// looked at under the path's lock before the session writes, and again
-/// just before the removal.
-///
-/// The path's lock is held from the look through the removal, as a classic
-/// write on the disk path holds it from its last look through its rename, so
-/// a classic write lands before the look or after the removal. It is taken
-/// without a thread, and the blocking job that looks and removes owns it.
-/// Another program's write is judged by the file itself
-/// ([`chan_workspace::Workspace::remove_if_empty`]): the file is moved aside
-/// before it is judged, so one filled after the look goes back to its name,
-/// or is kept beside it (`kept_as`) when another file took the name. A
-/// program that holds the file open from before the move and writes after
-/// the moved file's look sends that text to the trash with the file.
-async fn delete_if_empty(
-    state: &Arc<AppState>,
-    workspace: Arc<chan_workspace::Workspace>,
-    raw: &str,
-    window: Option<&str>,
-) -> Response {
-    let path = match session_path(raw) {
+    let path = match session_path(&path) {
         Ok(path) => path,
         Err(error) => return err_from(&error),
     };
-    let path_lock = state.doc_sessions.path_locks().lock(&path).await;
-    // The session's write below writes the file, and no write lands while
-    // a close of the editors is under way.
-    if editors_closing(state) {
+    crate::routes::run_to_end("delete file", delete_file(state, workspace, path, query))
+        .await
+        .into_response()
+}
+
+/// Keep the exact locks and the subtree claim from the live text check
+/// through retirement, even if the client drops its response.
+async fn delete_file(
+    state: Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    path: String,
+    query: DeleteFileQuery,
+) -> Response {
+    let paths = match MutationPaths::acquire(&state, &workspace, std::slice::from_ref(&path)).await
+    {
+        Ok(paths) => paths,
+        Err(error) => return err_from(&error),
+    };
+    if editors_closing(&state) {
         return editors_frozen_response("delete");
     }
-    // A live document session whose text a page emptied writes that text on
-    // its own clock, and a write of it may be in flight: the session writes
-    // now, after one in flight, so the look below meets the text the session
-    // will write rather than the file before it. A drawing session's text is
-    // its serialized scene, never empty, so it always counts as text below.
-    if let Some(session) = state
+    if let Err(error) = state
         .doc_sessions
-        .get(&path)
-        .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
+        .check_cold_sources(&workspace, &paths.keys)
+        .await
     {
-        flush_session(&session, &workspace, &state.self_writes).await;
+        return err_from(&error);
     }
-    let holds_text = state
+    let if_empty = query_flag(&query.if_empty);
+    // A page that emptied its session just before closing may still be
+    // waiting on the flusher. Finish that write before taking the slots.
+    if if_empty {
+        if let Some(session) = state
+            .doc_sessions
+            .get(&path)
+            .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
+        {
+            flush_session(&session, &workspace, &state.self_writes).await;
+        }
+    }
+    let held = state.doc_sessions.hold_delete(&paths.keys).await;
+    if if_empty && (!held.can_discard() || session_holds_text(&state, &path)) {
+        return file_not_empty_response(None);
+    }
+    if !held.can_remove() {
+        return err_from(&chan_workspace::ChanError::Io(
+            "document recovery is unsettled".into(),
+        ));
+    }
+    // Withdraw the watcher's note before a file found filled goes back,
+    // so its return reads as any other program's create.
+    let reservation = state.self_writes.reserve_from(&path, query.window());
+    let removed = run_blocking("delete file", {
+        let state = Arc::clone(&state);
+        let workspace = Arc::clone(&workspace);
+        move || {
+            if editors_closing(&state) {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            crate::collab_sessions::worked_on::note(&path);
+            if if_empty {
+                workspace
+                    .remove_if_empty(&path, || state.self_writes.cancel(reservation))
+                    .map(Some)
+            } else {
+                workspace
+                    .remove(&path)
+                    .map(|_| Some(chan_workspace::EmptyRemoval::Removed))
+            }
+        }
+    })
+    .await;
+    use chan_workspace::EmptyRemoval;
+    if !matches!(removed, Ok(Ok(Some(EmptyRemoval::Removed)))) {
+        state.self_writes.cancel(reservation);
+    }
+    match removed {
+        Ok(Ok(Some(EmptyRemoval::Removed))) => match held.retire_removed(&workspace).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(error) => err_from(&error),
+        },
+        Ok(Ok(None)) => editors_frozen_response("delete"),
+        Ok(Ok(Some(EmptyRemoval::Kept))) => file_not_empty_response(None),
+        Ok(Ok(Some(EmptyRemoval::KeptBeside(beside)))) => file_not_empty_response(Some(beside)),
+        Ok(Err(error)) => err_from(&error),
+        Err(failed) => failed.into_response(),
+    }
+}
+
+fn session_holds_text(state: &AppState, path: &str) -> bool {
+    state
         .doc_sessions
-        .get(&path)
+        .get(path)
         .filter(|session| !session.is_removed())
         .map(|session| !session.http_read_view().content.is_empty())
         .or_else(|| {
             state
                 .scene_sessions
-                .get(&path)
+                .get(path)
                 .filter(|session| !session.is_removed())
                 .map(|session| !session.http_read_view().content.is_empty())
         })
-        .unwrap_or(false);
-    if holds_text {
-        return file_not_empty_response(None);
-    }
-    // Noted before the file is moved aside, whose leaving the watcher reports
-    // as the path's removal, and withdrawn before a file found filled goes
-    // back, so its return reads as any other program's create.
-    let reservation = state.self_writes.reserve_from(&path, window);
-    let removed = run_blocking("delete empty file", {
-        let state = Arc::clone(state);
-        move || {
-            let _path_lock = path_lock;
-            // Looked at last, as close to the removal as a classic write's
-            // commit looks before its rename: nothing is removed while a
-            // close of the editors is under way.
-            if editors_closing(&state) {
-                return Ok(None);
-            }
-            workspace
-                .remove_if_empty(&path, || state.self_writes.cancel(reservation))
-                .map(Some)
-        }
-    })
-    .await;
-    match removed {
-        Ok(Ok(Some(chan_workspace::EmptyRemoval::Removed))) => {
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(Ok(None)) => {
-            state.self_writes.cancel(reservation);
-            editors_frozen_response("delete")
-        }
-        Ok(Ok(Some(chan_workspace::EmptyRemoval::Kept))) => {
-            state.self_writes.cancel(reservation);
-            file_not_empty_response(None)
-        }
-        Ok(Ok(Some(chan_workspace::EmptyRemoval::KeptBeside(beside)))) => {
-            state.self_writes.cancel(reservation);
-            file_not_empty_response(Some(beside))
-        }
-        Ok(Err(error)) => {
-            state.self_writes.cancel(reservation);
-            err_from(&error)
-        }
-        Err(failed) => {
-            state.self_writes.cancel(reservation);
-            failed.into_response()
-        }
-    }
+        .unwrap_or(false)
 }
 
 /// The body of [`file_not_empty_response`].
@@ -9297,7 +9654,7 @@ struct FileNotEmptyBody {
     kept_as: Option<String>,
 }
 
-/// The refusal of [`delete_if_empty`]: the file is not empty, and is kept,
+/// The refusal of a conditional delete. The file is not empty and is kept
 /// at its name or at `kept_as`.
 fn file_not_empty_response(kept_as: Option<String>) -> Response {
     let error = match &kept_as {
@@ -9314,38 +9671,137 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
-/// What a move holds from the write of the sessions it takes through its
-/// rename ([`write_sessions_a_move_takes`]): the path lock of each, and each
-/// session it wrote, marked removed, with that session's io lock, until
-/// [`settle`](Self::settle). Dropped unsettled, each session takes its mark
-/// back. The sessions and their io locks drop before the path locks taken
-/// before them.
-#[derive(Default)]
-pub(crate) struct MoveHold {
-    documents: Vec<crate::doc_sessions::Leaving>,
-    drawings: Vec<crate::scene_sessions::Leaving>,
-    paths: Vec<crate::path_locks::PathGuard>,
+/// Exact guards serialize existing writers. The prefix claim keeps a new
+/// admission from adding a descendant after the final inventory check.
+struct MutationPaths {
+    keys: Vec<String>,
+    _claim: crate::doc_sessions::Claim,
+    _guards: Vec<crate::path_locks::PathGuard>,
 }
 
-impl MoveHold {
-    /// Once the move's rename is done or has failed, in the blocking job that
-    /// ran it: a session whose file is no longer at its path stays removed
-    /// and tells its pages so, and one whose file is still there is as it
-    /// was. A path the workspace cannot look at is taken to hold its file.
-    fn settle(&mut self, workspace: &chan_workspace::Workspace) {
-        let gone = |path: &str| !workspace.try_exists(path).unwrap_or(true);
-        for leaving in self.documents.drain(..) {
-            let gone = gone(leaving.path());
-            leaving.settle(gone);
+impl MutationPaths {
+    fn keys(state: &AppState, prefixes: &[String], indexed: &[String]) -> Vec<String> {
+        let mut paths = indexed.to_vec();
+        for prefix in prefixes {
+            paths.extend(state.doc_sessions.paths_at_or_under(prefix));
+            paths.extend(state.scene_sessions.paths_at_or_under(prefix));
         }
-        for leaving in self.drawings.drain(..) {
-            let gone = gone(leaving.path());
-            leaving.settle(gone);
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    async fn acquire(
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+        prefixes: &[String],
+    ) -> chan_workspace::Result<Self> {
+        let docs = &state.doc_sessions;
+        docs.ensure_inventory(workspace).await;
+        loop {
+            let indexed = docs.indexed_paths(prefixes)?;
+            let keys = Self::keys(state, prefixes, &indexed);
+            let mut guards = Vec::with_capacity(keys.len());
+            for path in &keys {
+                guards.push(docs.path_locks().lock(path).await);
+            }
+            if let Some(claim) = docs.try_claim(prefixes, &indexed)? {
+                let checked = docs.indexed_paths(prefixes)?;
+                if indexed == checked && keys == Self::keys(state, prefixes, &checked) {
+                    return Ok(Self {
+                        keys,
+                        _claim: claim,
+                        _guards: guards,
+                    });
+                }
+            }
+            // A claimant or a changed set can need an earlier exact lock.
+            drop(guards);
+            tokio::task::yield_now().await;
         }
+    }
+
+    async fn prepare_destinations(
+        &self,
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+        items: &[TransferItem],
+    ) -> chan_workspace::Result<()> {
+        for path in &self.keys {
+            if items
+                .iter()
+                .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
+            {
+                state
+                    .doc_sessions
+                    .prepare_destination(path, workspace)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Write every live document and drawing session at one of `sources`, or
+use chan_workspace::workspace::RenameDestination;
+
+/// Drop unsettled marks before releasing the claim and exact locks.
+struct MoveHold {
+    documents: Vec<crate::doc_sessions::Leaving>,
+    drawings: Vec<crate::scene_sessions::Leaving>,
+    gone: std::collections::BTreeSet<String>,
+    destination: RenameDestination,
+    paths: MutationPaths,
+}
+
+impl MoveHold {
+    /// A successful move to a free name vacates the whole source subtree.
+    /// A later look can already see a replacement created during link
+    /// rewriting. An alias rename leaves the source reachable.
+    fn rename(
+        &mut self,
+        workspace: &chan_workspace::Workspace,
+        from: &str,
+        to: &str,
+    ) -> chan_workspace::Result<chan_workspace::RenameOutcome> {
+        let outcome = workspace.rename_with_link_rewrite_checked(from, to, self.destination)?;
+        // A test holding the pre-rename hook can arm a second step here.
+        #[cfg(test)]
+        move_rename_hold::run(workspace.root(), from);
+        if self.destination == RenameDestination::Absent {
+            for path in &self.paths.keys {
+                if crate::collab_sessions::at_or_under(path, from) {
+                    self.gone.insert(path.clone());
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn settle(
+        self,
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+    ) -> chan_workspace::Result<()> {
+        for leaving in self.documents {
+            let gone = self.gone.contains(leaving.path());
+            leaving.settle(gone);
+        }
+        for leaving in self.drawings {
+            let gone = self.gone.contains(leaving.path());
+            leaving.settle(gone);
+        }
+        // Finish all successful entries even when one history needs repair.
+        let mut result = Ok(());
+        for path in self.gone {
+            if let Err(error) = state.doc_sessions.retire_removed(&path, workspace).await {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+/// Write every live document and drawing session at a source path, or
 /// under one of them as a folder, before a move renames them, each under its
 /// path's lock; the answer holds those locks, for the caller to keep through
 /// its rename and [`MoveHold::settle`]. A session that still holds text its
@@ -9366,26 +9822,41 @@ impl MoveHold {
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
-    sources: &[&str],
+    items: &[TransferItem],
+    locked: MutationPaths,
+    destination: RenameDestination,
 ) -> Result<MoveHold, Response> {
-    let mut paths = Vec::new();
-    for source in sources {
-        // A path the workspace refuses holds no session; the move refuses it.
-        let Ok(source) = session_path(source) else {
-            continue;
-        };
-        paths.extend(state.doc_sessions.paths_at_or_under(&source));
-        paths.extend(state.scene_sessions.paths_at_or_under(&source));
+    if editors_closing(state) {
+        return Err(editors_frozen_response("move"));
     }
-    // Every move takes its locks in one order, so two moves never each hold
-    // a lock the other waits for.
-    paths.sort();
-    paths.dedup();
-    let mut hold = MoveHold::default();
-    for path in &paths {
-        hold.paths
-            .push(state.doc_sessions.path_locks().lock(path).await);
+    if destination == RenameDestination::Absent {
+        locked
+            .prepare_destinations(state, workspace, items)
+            .await
+            .map_err(|error| err_from(&error))?;
     }
+    let paths: Vec<_> = locked
+        .keys
+        .iter()
+        .filter(|path| {
+            items
+                .iter()
+                .any(|item| crate::collab_sessions::at_or_under(path, &item.from))
+        })
+        .cloned()
+        .collect();
+    state
+        .doc_sessions
+        .check_cold_sources(workspace, &paths)
+        .await
+        .map_err(|error| err_from(&error))?;
+    let mut hold = MoveHold {
+        documents: Vec::new(),
+        drawings: Vec::new(),
+        gone: Default::default(),
+        destination,
+        paths: locked,
+    };
     // Every session first, so a refusal names each file that holds text it
     // lacks and marks no session.
     let mut unwritten = Vec::new();
@@ -9514,63 +9985,93 @@ pub async fn api_move(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    // The sessions the move takes write first, so the file moves with every
-    // edit its pages were told was taken; their path locks are held through
-    // the rename, and the sessions stay marked removed until it is done.
-    let hold = match write_sessions_a_move_takes(&state, &workspace, &[body.from.as_str()]).await {
-        Ok(hold) => hold,
-        Err(refusal) => return refusal,
+    let (from, to) = match (session_path(&body.from), session_path(&body.to)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(error), _) | (_, Err(error)) => return err_from(&error),
     };
-    let from = body.from.clone();
-    let to = body.to.clone();
-    // Rename emits two notify events on most kernels (a Removed at
-    // `from` and a Created at `to`); the rewrite pass also touches
-    // every rewritten source. Note the endpoints before the blocking
-    // rename (paths known up front) and the rewritten sources inside
-    // the task as the rewrite reports them - all BEFORE the await
-    // returns. A named window receives the name events with its writer;
-    // a note taken after the await would race the watcher (see
-    // api_write_file).
-    // A failed rename moved nothing, so both endpoint reservations are
-    // withdrawn on error.
-    let reservations = [
-        state.self_writes.reserve_from(&body.from, window.window()),
-        state.self_writes.reserve_from(&body.to, window.window()),
-    ];
-    let self_writes = Arc::clone(&state.self_writes);
-    let outcome = match run_blocking("move", move || {
-        let mut hold = hold;
-        #[cfg(test)]
-        move_rename_hold::run(workspace.root(), &from);
-        let outcome = workspace.rename_with_link_rewrite(&from, &to);
-        hold.settle(&workspace);
-        let outcome = outcome?;
-        for path in &outcome.rewritten {
-            self_writes.note(path);
+    crate::routes::run_to_end("move", async move {
+        let paths =
+            match MutationPaths::acquire(&state, &workspace, &[from.clone(), to.clone()]).await {
+                Ok(paths) => paths,
+                Err(error) => return err_from(&error),
+            };
+        let destination = match run_blocking("plan move", {
+            let workspace = Arc::clone(&workspace);
+            let (from, to) = (from.clone(), to.clone());
+            move || workspace.preflight_rename(&from, &to)
+        })
+        .await
+        {
+            Ok(Ok(destination)) => destination,
+            Ok(Err(error)) => return err_from(&error),
+            Err(failed) => return failed.into_response(),
+        };
+        let items = [TransferItem { from, to }];
+        let mut hold =
+            match write_sessions_a_move_takes(&state, &workspace, &items, paths, destination).await
+            {
+                Ok(hold) => hold,
+                Err(refusal) => return refusal,
+            };
+        let [TransferItem { from, to }] = items;
+        // Rename emits two notify events on most kernels (a Removed at
+        // `from` and a Created at `to`); the rewrite pass also touches
+        // every rewritten source. Note the endpoints before the blocking
+        // rename (paths known up front) and the rewritten sources inside
+        // the task as the rewrite reports them - all BEFORE the await
+        // returns. A named window receives the name events with its writer;
+        // a note taken after the await would race the watcher (see
+        // api_write_file).
+        // A failed rename moved nothing, so both endpoint reservations are
+        // withdrawn on error.
+        let reservations = [
+            state.self_writes.reserve_from(&from, window.window()),
+            state.self_writes.reserve_from(&to, window.window()),
+        ];
+        let moved = run_blocking("move", {
+            let workspace = Arc::clone(&workspace);
+            let state = Arc::clone(&state);
+            move || {
+                #[cfg(test)]
+                move_rename_hold::run(workspace.root(), &from);
+                if editors_closing(&state) {
+                    return (hold, None);
+                }
+                let outcome = hold.rename(&workspace, &from, &to);
+                if let Ok(outcome) = &outcome {
+                    for path in &outcome.rewritten {
+                        state.self_writes.note(path);
+                    }
+                }
+                (hold, Some(outcome))
+            }
+        })
+        .await;
+        if !matches!(moved, Ok((_, Some(Ok(_))))) {
+            for reservation in reservations {
+                state.self_writes.cancel(reservation);
+            }
         }
-        Ok::<_, chan_workspace::ChanError>(outcome)
+        let (hold, result) = match moved {
+            Ok(done) => done,
+            Err(failed) => return failed.into_response(),
+        };
+        if let Err(error) = hold.settle(&state, &workspace).await {
+            return err_from(&error);
+        }
+        let outcome = match result {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(error)) => return err_from(&error),
+            None => return editors_frozen_response("move"),
+        };
+        Json(MoveResponse {
+            renamed: outcome.renamed,
+            rewritten: outcome.rewritten,
+            conflicts: outcome.conflicts,
+        })
+        .into_response()
     })
     .await
-    {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            for reservation in reservations {
-                state.self_writes.cancel(reservation);
-            }
-            return err_from(&e);
-        }
-        Err(failed) => {
-            for reservation in reservations {
-                state.self_writes.cancel(reservation);
-            }
-            return failed.into_response();
-        }
-    };
-    Json(MoveResponse {
-        renamed: outcome.renamed,
-        rewritten: outcome.rewritten,
-        conflicts: outcome.conflicts,
-    })
     .into_response()
 }
 
@@ -9611,7 +10112,7 @@ pub(crate) struct TransferResponse {
     pub(crate) conflicts: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 pub(crate) struct TransferItem {
     pub(crate) from: String,
     pub(crate) to: String,
@@ -9643,9 +10144,8 @@ pub async fn api_fs_transfer(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    let dest_dir = body.dest_dir.trim_end_matches('/').to_string();
     let op = body.op;
-    let sources = body.sources;
+    let body = Arc::new(body);
     let self_writes = Arc::clone(&state.self_writes);
     let source_w = window.window().map(str::to_string);
 
@@ -9663,18 +10163,18 @@ pub async fn api_fs_transfer(
     } else {
         None
     };
-    let result = match op {
+    match op {
         TransferOp::Copy => {
-            let job = match state.bulk_transfer.submit(move |cancel| {
-                fs_transfer_batch_sync(
-                    &workspace,
-                    &self_writes,
-                    op,
-                    &dest_dir,
-                    &sources,
-                    source_w.as_deref(),
-                    Some(cancel),
-                )
+            use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+            // Keep one admission through publication, releasing the worker
+            // while the exact locks and session slots are acquired.
+            let job = match state.bulk_transfer.submit_parking({
+                let workspace = Arc::clone(&workspace);
+                let body = Arc::clone(&body);
+                move |_| match TransferPlan::resolve(&workspace, &body) {
+                    Ok(plan) => Staging::Park(plan),
+                    Err(error) => Staging::Done(error),
+                }
             }) {
                 Ok(job) => job,
                 Err(full) => return full.into_response(),
@@ -9689,133 +10189,259 @@ pub async fn api_fs_transfer(
                     alive_rx,
                 );
             }
-            match job.outcome().await {
-                crate::bulk_transfer::BulkOutcome::Done(result) => result,
-                // A copy streams through no client channel, so its job never
-                // parks at the no-progress bound.
-                crate::bulk_transfer::BulkOutcome::Cancelled
-                | crate::bulk_transfer::BulkOutcome::ClientCancelled
-                | crate::bulk_transfer::BulkOutcome::Stalled => {
-                    return err(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "copy did not complete".into(),
-                    )
+            let cancelled = || {
+                err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "copy did not complete".into(),
+                )
+            };
+            let parked = match job.outcome().await {
+                BulkOutcome::Done(Staged::Parked(parked)) => parked,
+                BulkOutcome::Done(Staged::Done(error)) => return err_from(&error),
+                _ => return cancelled(),
+            };
+            let checked = tokio::select! {
+                checked = TransferPlan::checked(&state, &workspace, &body, parked.staged()) => checked,
+                _ = parked.cancelled() => return cancelled(),
+            };
+            let (plan, paths) = match checked {
+                Ok(checked) => checked,
+                Err(response) => return response,
+            };
+            if editors_closing(&state) {
+                return editors_frozen_response("copy");
+            }
+            // A disconnected caller may cancel the parked copy, but the
+            // retirement already under way must finish under its claim.
+            let preparation = crate::routes::run_to_end("prepare copy", {
+                let state = Arc::clone(&state);
+                let workspace = Arc::clone(&workspace);
+                async move {
+                    paths
+                        .prepare_destinations(&state, &workspace, &plan.items)
+                        .await?;
+                    Ok::<_, chan_workspace::ChanError>((plan, paths))
                 }
+            })
+            .await;
+            let (plan, paths) = match preparation {
+                Ok(Ok(ready)) => ready,
+                Ok(Err(error)) => return err_from(&error),
+                Err(failed) => return failed.into_response(),
+            };
+            let job = parked.resume(move |_, cancel| {
+                let _paths = paths;
+                if editors_closing(&state) {
+                    return None;
+                }
+                Some(plan.publish(
+                    &workspace,
+                    &self_writes,
+                    source_w.as_deref(),
+                    TransferWork::Copy(cancel),
+                ))
+            });
+            match job.outcome().await {
+                BulkOutcome::Done(Some(Ok(response))) => Json(response).into_response(),
+                BulkOutcome::Done(Some(Err(error))) => err_from(&error),
+                BulkOutcome::Done(None) => editors_frozen_response("copy"),
+                _ => cancelled(),
             }
         }
         TransferOp::Move => {
-            // As a move does: the sessions of every source the batch moves
-            // write first, and any that cannot refuses the whole batch.
-            let moving: Vec<&str> = sources
-                .iter()
-                .map(String::as_str)
-                .filter(|src| parent_dir(src) != dest_dir)
-                .collect();
-            let hold = match write_sessions_a_move_takes(&state, &workspace, &moving).await {
-                Ok(hold) => hold,
-                Err(refusal) => return refusal,
+            let initial = match TransferPlan::resolve_async(&workspace, &body).await {
+                Ok(plan) => plan,
+                Err(response) => return response,
             };
-            match run_blocking("transfer", move || {
-                let mut hold = hold;
-                #[cfg(test)]
-                for source in &sources {
-                    move_rename_hold::run(workspace.root(), source);
-                }
-                let moved = fs_transfer_batch_sync(
+            if initial.items.is_empty() {
+                return Json(TransferResponse {
+                    skipped: initial.skipped,
+                    ..Default::default()
+                })
+                .into_response();
+            }
+            let (plan, paths) =
+                match TransferPlan::checked(&state, &workspace, &body, &initial).await {
+                    Ok(checked) => checked,
+                    Err(response) => return response,
+                };
+            crate::routes::run_to_end("transfer", async move {
+                let mut hold = match write_sessions_a_move_takes(
+                    &state,
                     &workspace,
-                    &self_writes,
-                    op,
-                    &dest_dir,
-                    &sources,
-                    source_w.as_deref(),
-                    None,
-                );
-                hold.settle(&workspace);
-                moved
+                    &plan.items,
+                    paths,
+                    RenameDestination::Absent,
+                )
+                .await
+                {
+                    Ok(hold) => hold,
+                    Err(refusal) => return refusal,
+                };
+                let moved = run_blocking("transfer", {
+                    let state = Arc::clone(&state);
+                    let workspace = Arc::clone(&workspace);
+                    move || {
+                        #[cfg(test)]
+                        for item in &plan.items {
+                            move_rename_hold::run(workspace.root(), &item.from);
+                        }
+                        if editors_closing(&state) {
+                            return (hold, None);
+                        }
+                        let result = plan.publish(
+                            &workspace,
+                            &self_writes,
+                            source_w.as_deref(),
+                            TransferWork::Move(&mut hold),
+                        );
+                        (hold, Some(result))
+                    }
+                })
+                .await;
+                let (hold, result) = match moved {
+                    Ok(moved) => moved,
+                    Err(failed) => return failed.into_response(),
+                };
+                if let Err(error) = hold.settle(&state, &workspace).await {
+                    return err_from(&error);
+                }
+                match result {
+                    Some(Ok(response)) => Json(response).into_response(),
+                    Some(Err(error)) => err_from(&error),
+                    None => editors_frozen_response("move"),
+                }
             })
             .await
-            {
-                Ok(result) => result,
-                Err(failed) => return failed.into_response(),
-            }
+            .into_response()
         }
-    };
-
-    let resp = match result {
-        Ok(v) => v,
-        Err(e) => return err_from(&e),
-    };
-    Json(resp).into_response()
+    }
 }
 
-/// Run one copy or move batch synchronously.
-///
-/// Created, moved and rewritten paths are noted after each workspace op reports
-/// them. The watcher may publish an event before its note, without a writer;
-/// a name event after a named note carries that window. Rewritten existing files
-/// use windowless notes, which suppress matching events after the note.
-///
-/// `cancel` is `Some` only on the admitted copy path; a move holds no
-/// admission, so it has no signal to observe.
-fn fs_transfer_batch_sync(
-    workspace: &chan_workspace::Workspace,
-    self_writes: &crate::self_writes::SelfWrites,
-    op: TransferOp,
-    dest_dir: &str,
-    sources: &[String],
-    source_w: Option<&str>,
-    cancel: Option<&crate::bulk_transfer::BulkCancel>,
-) -> chan_workspace::Result<TransferResponse> {
-    let mut resp = TransferResponse::default();
-    for src in sources {
-        // Checked per source, so an abandoned batch returns its admission slot
-        // at the next entry rather than at the end of the batch. One entry is
-        // the finest granularity available here: `Workspace::copy` owns the
-        // per-file work and takes no cancellation signal, so a single very
-        // large file still holds its slot until that file finishes.
-        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
-            return Err(chan_workspace::ChanError::Io(
-                "transfer cancelled before it completed".into(),
-            ));
-        }
-        let name = basename(src);
-        // A move into the source's own current parent is a no-op
-        // (and would otherwise resolve a needless " copy" suffix).
-        if op == TransferOp::Move && parent_dir(src) == dest_dir {
-            resp.skipped.push(src.clone());
-            continue;
-        }
-        // Resolve a non-colliding destination name; both copy and a
-        // cut-into-a-collision get a Finder-style " copy" suffix so
-        // we never overwrite.
-        let dest = workspace.resolve_free_name(dest_dir, name)?;
-        match op {
-            TransferOp::Move => {
-                let outcome = workspace.rename_with_link_rewrite(src, &dest)?;
-                for (from, to) in &outcome.renamed {
-                    self_writes.note_from(from, source_w);
-                    self_writes.note_from(to, source_w);
-                }
-                for path in &outcome.rewritten {
-                    self_writes.note(path);
-                }
-                resp.conflicts.extend(outcome.conflicts);
+enum TransferWork<'a> {
+    Copy(&'a crate::bulk_transfer::BulkCancel),
+    Move(&'a mut MoveHold),
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct TransferPlan {
+    items: Vec<TransferItem>,
+    skipped: Vec<String>,
+}
+
+impl TransferPlan {
+    fn resolve(
+        workspace: &chan_workspace::Workspace,
+        body: &TransferBody,
+    ) -> chan_workspace::Result<Self> {
+        let mut plan = Self::default();
+        let mut reserved = std::collections::HashSet::new();
+        let dest_dir = match session_path(&body.dest_dir) {
+            Ok(dir) => dir,
+            Err(chan_workspace::ChanError::PathEmpty) => String::new(),
+            Err(error) => return Err(error),
+        };
+        for src in &body.sources {
+            let from = session_path(src)?;
+            if body.op == TransferOp::Move && parent_dir(&from) == dest_dir {
+                plan.skipped.push(src.clone());
+                continue;
             }
-            TransferOp::Copy => {
-                let outcome = workspace.copy(src, &dest)?;
-                for path in &outcome.created {
-                    self_writes.note_from(path, source_w);
-                }
-            }
+            let to =
+                workspace.resolve_free_name_excluding(&dest_dir, basename(&from), &reserved)?;
+            reserved.insert(to.clone());
+            plan.items.push(TransferItem { from, to });
         }
-        self_writes.note_from(src, source_w);
-        self_writes.note_from(&dest, source_w);
-        resp.moved.push(TransferItem {
-            from: src.clone(),
-            to: dest,
-        });
+        Ok(plan)
     }
-    Ok(resp)
+
+    async fn resolve_async(
+        workspace: &Arc<chan_workspace::Workspace>,
+        body: &Arc<TransferBody>,
+    ) -> Result<Self, Response> {
+        let workspace = Arc::clone(workspace);
+        let body = Arc::clone(body);
+        run_blocking("plan transfer", move || Self::resolve(&workspace, &body))
+            .await
+            .map_err(IntoResponse::into_response)?
+            .map_err(|error| err_from(&error))
+    }
+
+    async fn checked(
+        state: &AppState,
+        workspace: &Arc<chan_workspace::Workspace>,
+        body: &Arc<TransferBody>,
+        initial: &Self,
+    ) -> Result<(Self, MutationPaths), Response> {
+        let mut next = None;
+        loop {
+            let planned = next.as_ref().unwrap_or(initial);
+            let mut prefixes = Vec::new();
+            for item in &planned.items {
+                if body.op == TransferOp::Move {
+                    prefixes.push(item.from.clone());
+                }
+                prefixes.push(item.to.clone());
+            }
+            prefixes.sort();
+            prefixes.dedup();
+            let paths = MutationPaths::acquire(state, workspace, &prefixes)
+                .await
+                .map_err(|error| err_from(&error))?;
+            let checked = Self::resolve_async(workspace, body).await?;
+            if &checked == planned {
+                return Ok((checked, paths));
+            }
+            drop(paths);
+            next = Some(checked);
+        }
+    }
+
+    /// Publish exactly the checked names. If an outside writer has taken
+    /// one since the recheck, the workspace refuses to clobber it.
+    fn publish(
+        self,
+        workspace: &chan_workspace::Workspace,
+        self_writes: &crate::self_writes::SelfWrites,
+        source_w: Option<&str>,
+        mut work: TransferWork<'_>,
+    ) -> chan_workspace::Result<TransferResponse> {
+        let mut conflicts = Vec::new();
+        for TransferItem { from, to } in &self.items {
+            match &mut work {
+                TransferWork::Move(hold) => {
+                    let outcome = hold.rename(workspace, from, to)?;
+                    for (from, to) in &outcome.renamed {
+                        self_writes.note_from(from, source_w);
+                        self_writes.note_from(to, source_w);
+                    }
+                    for path in &outcome.rewritten {
+                        self_writes.note(path);
+                    }
+                    conflicts.extend(outcome.conflicts);
+                }
+                TransferWork::Copy(cancel) => {
+                    // Workspace::copy cannot be interrupted within an entry.
+                    if cancel.is_cancelled() {
+                        return Err(chan_workspace::ChanError::Io(
+                            "transfer cancelled before it completed".into(),
+                        ));
+                    }
+                    let outcome = workspace.copy(from, to)?;
+                    for path in &outcome.created {
+                        self_writes.note_from(path, source_w);
+                    }
+                }
+            }
+            self_writes.note_from(from, source_w);
+            self_writes.note_from(to, source_w);
+        }
+        Ok(TransferResponse {
+            moved: self.items,
+            skipped: self.skipped,
+            conflicts,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -9922,7 +10548,7 @@ mod tests {
                 view,
             )
             .expect("a refusal");
-            let unflushed = session_write_flush_response(false, 5, view, "scene");
+            let unflushed = session_write_flush_response(false, 5, view, None);
             outcomes.push((body(refused).await, body(unflushed).await));
         }
         let named = |time: serde_json::Value, name: &str| {
@@ -10022,23 +10648,29 @@ mod tests {
                 false,
                 5,
                 || view(epoch, Some(Some(3_000_000_000))),
-                "doc",
+                epoch.map(str::to_owned),
             );
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let refused = body(response).await;
-            assert_eq!(refused["disk_conflicted"], true, "{refused}");
-            assert_eq!(
-                refused
-                    .get("current_authority_epoch")
-                    .cloned()
-                    .unwrap_or_default(),
-                named,
-                "{refused}"
-            );
+            if epoch.is_some() {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let accepted = body(response).await;
+                assert_eq!(accepted["code"], "write_unflushed");
+                assert_eq!(accepted["authority_epoch"], named);
+                assert_eq!(accepted["authority_version"], 5);
+            } else {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let refused = body(response).await;
+                assert_eq!(refused["disk_conflicted"], true, "{refused}");
+                assert!(refused.get("current_authority_epoch").is_none());
+            }
 
             // The session moved past the write before its flush failed: the
             // answer names the version that holds the write's own text.
-            let response = session_write_flush_response(false, 4, || view(epoch, None), "doc");
+            let response = session_write_flush_response(
+                false,
+                4,
+                || view(Some("rotated"), None),
+                epoch.map(str::to_owned),
+            );
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let unflushed = body(response).await;
             assert_eq!(unflushed["code"], "write_unflushed", "{unflushed}");
@@ -10052,10 +10684,18 @@ mod tests {
                 "{unflushed}"
             );
 
-            let response = session_write_flush_response(true, 5, || view(epoch, None), "doc");
+            let response = session_write_flush_response(
+                true,
+                4,
+                || view(Some("rotated"), None),
+                epoch.map(str::to_owned),
+            );
             assert_eq!(response.status(), StatusCode::OK);
             let written = body(response).await;
-            assert_eq!(written["authority_version"], 5, "{written}");
+            assert_eq!(
+                written["authority_version"],
+                if epoch.is_some() { 4 } else { 5 }
+            );
             assert_eq!(
                 written.get("authority_epoch").cloned().unwrap_or_default(),
                 named,
@@ -11388,26 +12028,33 @@ mod doc_divert_tests {
         path: AxumPath<String>,
         Json(body): Json<WriteBody>,
     ) -> axum::response::Response {
-        let rel = path.0.clone();
-        let authority_version = state
+        let view = state
             .0
             .doc_sessions
-            .get(&rel)
-            .map(|session| session.http_write_view().authority_version)
+            .get(&path.0)
+            .map(|session| session.http_write_view())
             .or_else(|| {
                 state
                     .0
                     .scene_sessions
-                    .get(&rel)
-                    .map(|session| session.http_write_view().authority_version)
+                    .get(&path.0)
+                    .map(|session| session.http_write_view())
             });
-        raw_put(
+        let authority_version = view.as_ref().map(|view| view.authority_version);
+        let authority_epoch = view
+            .filter(|_| body.expected_mtime.is_some() || body.expected_mtime_ns.is_some())
+            .and_then(|view| view.epoch);
+        api_write_file_raw(
             state,
             path,
-            body.content,
-            body.expected_mtime,
-            body.expected_mtime_ns,
-            authority_version,
+            Query(WriteFileQuery {
+                expected_mtime: body.expected_mtime,
+                expected_mtime_ns: body.expected_mtime_ns,
+                authority_version,
+                authority_epoch,
+                ..WriteFileQuery::default()
+            }),
+            Body::from(body.content),
         )
         .await
     }
@@ -13553,9 +14200,8 @@ mod scene_divert_tests {
         }
     }
 
-    /// A document's version counts in one session object: a resolve that
-    /// names another object is refused whatever version it names, and one
-    /// that names a version and no object is judged by the version alone.
+    /// A resolution names one document history. A legacy request
+    /// omitting the epoch is judged by the version alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_document_resolution_asked_over_another_object_takes_nothing() {
         for action in ["reload", "overwrite"] {
@@ -16731,6 +17377,913 @@ mod text_safety_tests {
         );
     }
 
+    /// Keep the old stat so a replacement with a different timestamp
+    /// cannot mask an old checkpoint left behind by the operation.
+    fn cold_history(
+        workspace: &Arc<chan_workspace::Workspace>,
+        path: &str,
+    ) -> impl Fn() -> Option<(String, u64)> {
+        let workspace = Arc::clone(workspace);
+        let path = path.to_owned();
+        workspace.write_text(&path, "same").unwrap();
+        let stat = workspace.stat(&path).unwrap();
+        let id =
+            crate::doc_sessions::seed_cold_checkpoint(&workspace, &path, b"same", stat.mtime_ns, 7);
+        let read = move || crate::doc_sessions::cold_authority(&workspace, &path, "same", &stat);
+        assert_eq!(read(), Some((id, 7)));
+        read
+    }
+
+    #[tokio::test]
+    async fn delete_then_identical_replacement_starts_without_a_log_or_receipts() {
+        for method in ["POST", "PUT", "external"] {
+            for reap in [false, true] {
+                check_replacement(method, reap).await;
+            }
+        }
+    }
+
+    async fn check_replacement(method: &str, reap: bool) {
+        use crate::doc_sessions::{OutItem, PushError, Resume};
+        use crate::routes::doc::WireUpdate;
+
+        fn opening(handle: &mut DocAttachHandle) -> Value {
+            let OutItem::Frame(frame) = handle.take_items().try_recv().unwrap() else {
+                panic!("expected an opening frame")
+            };
+            serde_json::from_str(&frame).unwrap()
+        }
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let docs = &state.doc_sessions;
+        let path = "old.md";
+        workspace.write_text(path, "same").unwrap();
+        let mut old = docs
+            .attach_wire(&workspace, path, "old", None, Some("page"), None, false)
+            .await
+            .unwrap();
+        let mut items = old.take_items();
+        let epoch = old.session().epoch();
+        old.push_wire_at(
+            std::time::Instant::now(),
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![WireUpdate {
+                client_id: "page".into(),
+                changes: update("page", json!([4, [0, "!"]])).changes,
+                seq: Some(json!(7)),
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(flush_session(old.session(), &workspace, &state.self_writes).await);
+        let stat = workspace.stat(path).unwrap();
+        let history = || crate::doc_sessions::cold_authority(&workspace, path, "same!", &stat);
+        let old = if reap {
+            drop(old);
+            docs.test_reap_detached(path);
+            None
+        } else {
+            Some(old)
+        };
+        assert_eq!(history(), Some((epoch.clone(), 1)));
+        let (status, body) = http(&state, "DELETE", "/api/fs/old.md", "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(history(), None, "DELETE must retire before any replacement");
+        if let Some(old) = &old {
+            assert!(old.session().is_removed());
+            assert!(matches!(
+                old.push(Ok(&workspace), 1, Some(&epoch), Vec::new()).await,
+                Err(PushError::Removed)
+            ));
+        }
+        match method {
+            "POST" => {
+                let body = r#"{"path":"./old.md","is_dir":false,"content":"same!"}"#;
+                let (status, answer) = http(&state, "POST", "/api/fs", body).await;
+                assert_eq!(status, StatusCode::CREATED, "{answer}");
+            }
+            "PUT" => {
+                let (status, answer) =
+                    http(&state, "PUT", "/api/fs/old.md?if_absent=1", "same!").await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+            }
+            "external" => {
+                workspace.write_text(path, "same!").unwrap();
+                let (status, body) = http(&state, "GET", "/api/fs/old.md", "").await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["content"], "same!");
+                assert!(body["authority_epoch"].is_null());
+                if let Some(old) = &old {
+                    assert!(!old.terminated(), "GET evicted the removed session");
+                }
+            }
+            _ => unreachable!(),
+        }
+        if let Some(old) = &old {
+            assert_eq!(old.terminated(), method != "external");
+        }
+        let hash = hex(&chan_workspace::loaded_text_sha256("same!"));
+        let mut fresh = docs
+            .attach_wire(
+                &workspace,
+                path,
+                "new",
+                Some(Resume {
+                    epoch: Some(&epoch),
+                    version: 1,
+                }),
+                Some("page"),
+                Some(&hash),
+                false,
+            )
+            .await
+            .unwrap();
+        let snapshot = opening(&mut fresh);
+        assert_ne!(snapshot["epoch"], epoch);
+        assert_eq!(snapshot["reset"], "lineage");
+        assert_eq!(snapshot["landed"], 0);
+        assert_eq!(snapshot["version"], 0);
+        assert_eq!(snapshot["doc"], "same!");
+        if let Some(old) = old {
+            assert!(old.terminated());
+            let end = std::iter::from_fn(|| items.try_recv().ok()).find_map(|item| match item {
+                OutItem::ErrorClose {
+                    frame,
+                    code,
+                    reason,
+                } => Some((frame, code, reason)),
+                OutItem::Frame(_) => None,
+            });
+            let (frame, code, reason) = end.expect("the old handle must close");
+            let error: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(error["reason"], "wrong-epoch");
+            assert_eq!((code, reason), (1008, "wrong-epoch"));
+            assert!(items.try_recv().is_err());
+        }
+        let mut resume = docs
+            .attach_wire(
+                &workspace,
+                path,
+                "another",
+                Some(Resume {
+                    epoch: snapshot["epoch"].as_str(),
+                    version: 0,
+                }),
+                Some("other"),
+                Some(&hash),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opening(&mut resume),
+            json!({"type":"updates","version":0,"epoch":snapshot["epoch"],"updates":[]})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_retirement_probe_cannot_revive_a_deleted_history_after_reap() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+        let epoch = page.session().epoch();
+        assert!(flush_session(page.session(), &workspace, &state.self_writes).await);
+        let stat = workspace.stat("a.md").unwrap();
+        let (fault, count) = fail_in_store(&state, Stage::ReadLook, "v1/documents/a.md.json");
+        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        drop(fault);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(status.is_server_error(), "{body}");
+        assert!(!workspace.try_exists("a.md").unwrap());
+        assert_eq!(
+            crate::doc_sessions::cold_authority(&workspace, "a.md", "helloY", &stat),
+            Some((epoch.clone(), 1)),
+            "the failed probe left the old selector on disk"
+        );
+        drop(page);
+        state
+            .doc_sessions
+            .flush_pass(&workspace, &state.self_writes)
+            .await;
+        state.doc_sessions.test_reap_detached("a.md");
+        workspace.write_text("a.md", "helloY").unwrap();
+        let (_new, _, snapshot) = attach_page(&state, "a.md", "new").await;
+        assert_ne!(snapshot["epoch"], epoch);
+        assert_eq!(snapshot["version"], 0);
+    }
+
+    #[tokio::test]
+    async fn delete_reports_a_failed_conflict_record_and_keeps_the_unwritten_text() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+        let (fault, count) = fail_in_store(&state, Stage::PublishStart, "v1/documents/a.md.json");
+        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        drop(fault);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(status.is_server_error(), "{body}");
+        assert!(!workspace.try_exists("a.md").unwrap());
+        assert_eq!(
+            page.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        let body = r#"{"path":"a.md","is_dir":false,"content":"lost"}"#;
+        let (status, answer) = http(&state, "POST", "/api/fs", body).await;
+        assert!(!status.is_success(), "{answer}");
+        assert_eq!(page.session().authority_view().0, "helloY");
+        assert!(!workspace.try_exists("a.md").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_directory_delete_holds_descendants_through_retirement() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let source = cold_history(&workspace, "notes/a.md");
+        let docs = &state.doc_sessions;
+        docs.load_recoveries(&workspace).await;
+        let held = StoreHold::new(&state, Stage::Unlink, "lineage/d/notes/f/a.md/record");
+        let removing = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { http(&state, "DELETE", "/api/fs/notes", "").await }
+        });
+        assert!(held.entered(), "the delete never reached retirement");
+        removing.abort();
+        let _ = removing.await;
+        assert!(!workspace.try_exists("notes").unwrap());
+        assert_eq!(docs.path_locks().users("notes/a.md"), 1);
+        let mut pending = std::pin::pin!(docs.http_read("notes/new.md"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(!docs.has_read_pin("notes/new.md"));
+        held.release();
+        let _read = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+            .await
+            .expect("the delete released the prefix");
+        assert_eq!(source(), None);
+    }
+
+    #[tokio::test]
+    async fn directory_delete_retires_live_and_unloaded_children_and_preserves_dirty_text() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let cold = cold_history(&workspace, "notes/sub/cold.md");
+        let sibling = cold_history(&workspace, "notes2/sub/cold.md");
+        let original = sibling();
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.write_text("notes/live.md", "same").unwrap();
+        let (old, _frames, before) = attach_page(&state, "notes/live.md", "old").await;
+        let (dirty, _dirty_frames) = confirmed_unwritten_edit(&state, "notes/dirty.md").await;
+        let (status, body) = http(&state, "DELETE", "/api/fs/notes", "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(old.session().is_removed());
+        assert_eq!(cold(), None);
+        assert_eq!(sibling(), original);
+        assert_eq!(dirty.session().authority_view().0, "helloY");
+        assert_eq!(
+            dirty.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+
+        let (status, body) = http(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"./notes//live.md","is_dir":false,"content":"same"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (_new, _, after) = attach_page(&state, "notes/live.md", "new").await;
+        assert!(old.terminated());
+        assert_ne!(before["epoch"], after["epoch"]);
+        assert_eq!(after["version"], 0);
+        assert_eq!(after["doc"], "same");
+
+        let (status, _) = http(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"notes/dirty.md","is_dir":false,"content":"replacement"}"#,
+        )
+        .await;
+        assert!(!status.is_success());
+        assert!(!workspace.try_exists("notes/dirty.md").unwrap());
+        assert_eq!(dirty.session().authority_view().0, "helloY");
+    }
+
+    #[tokio::test]
+    async fn unloaded_put_keeps_history_and_a_base_hash_cannot_override_a_stale_position() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let cold = cold_history(&workspace, "notes/n.md");
+        let id = cold().unwrap().0;
+        let hash = hex(&chan_workspace::loaded_text_sha256("same"));
+        let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
+        assert!(state.doc_sessions.get("notes/n.md").is_none());
+        for (query, expected) in [
+            (
+                format!("authority_epoch={id}&authority_version=6&base_sha256={hash}"),
+                StatusCode::CONFLICT,
+            ),
+            (
+                format!("authority_epoch=other&authority_version=7&base_sha256={hash}"),
+                StatusCode::CONFLICT,
+            ),
+            (
+                format!("authority_version=7&expected_mtime_ns={token}"),
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (
+                format!("base_sha256={hash}"),
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+        ] {
+            let uri = format!("/api/fs/notes//n.md?{query}");
+            let (status, body) = http(&state, "PUT", &uri, "lost").await;
+            assert_eq!(status, expected, "{body}");
+            assert_eq!(body["current_authority_epoch"], id);
+            assert_eq!(body["current_authority_version"], 7);
+            assert_eq!(workspace.read_text("notes/n.md").unwrap(), "same");
+        }
+        let writer = state.doc_sessions.get("notes/n.md").unwrap();
+        assert_eq!(writer.attach_count(), 0);
+        let uri = format!("/api/fs/notes/n.md?authority_epoch={id}&authority_version=7");
+        for text in ["new\r\n", "new\r"] {
+            let (status, body) = http(&state, "PUT", &uri, text).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["authority_epoch"], id);
+            assert_eq!(body["authority_version"], 8);
+            assert_eq!(workspace.read_text("notes/n.md").unwrap(), "new\n");
+        }
+        let (_page, _, snapshot) = attach_page(&state, "notes/n.md", "reader").await;
+        assert_eq!(snapshot["epoch"], id);
+        assert_eq!(snapshot["version"], 8);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_time_alone_requires_the_same_bytes_and_a_clean_head() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "same").unwrap();
+        let time = stamp_past_mtime(root.path(), "n.md");
+        let id =
+            crate::doc_sessions::seed_cold_checkpoint(&workspace, "n.md", b"same", Some(time), 7);
+        let uri = format!("/api/fs/n.md?expected_mtime_ns={time}");
+        let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
+        workspace.write_text("n.md", "swap").unwrap();
+        stamp_past_mtime(root.path(), "n.md");
+        assert_eq!(
+            http(&state, "PUT", &uri, "mine").await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(workspace.read_text("n.md").unwrap(), "swap");
+        workspace.write_text("n.md", "same").unwrap();
+        stamp_past_mtime(root.path(), "n.md");
+        let (status, body) = http(&state, "PUT", &uri, "mine").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["authority_epoch"], id);
+        assert_eq!(body["authority_version"], 8);
+        let uri = format!(
+            "/api/fs/n.md?expected_mtime_ns={}",
+            body["mtime_ns"].as_str().unwrap()
+        );
+        page.push(
+            Ok(&workspace),
+            8,
+            Some(&id),
+            vec![update("peer", json!([4]))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            http(&state, "PUT", &uri, "lost").await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(page.session().http_write_view().authority_version, 9);
+        assert_eq!(workspace.read_text("n.md").unwrap(), "mine");
+    }
+
+    #[tokio::test]
+    async fn unloaded_resolution_loads_the_conflict_before_checking_the_choice() {
+        for action in ["reload", "overwrite"] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("n.md", "base").unwrap();
+            crate::doc_sessions::leave_dirty_record_in(&workspace, "n.md", json!([[4, "mine"]]))
+                .await;
+            workspace.write_text("n.md", "theirs").unwrap();
+            let route = "/api/session-conflicts/resolve";
+            let mut choice = json!({"path":"./n.md","action":action,"authority_epoch":"wrong"});
+            let (status, body) = http(&state, "POST", route, &choice.to_string()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "stale_resolution");
+            let session = state.doc_sessions.get("n.md").unwrap();
+            assert_eq!(session.attach_count(), 0);
+            let view = session.http_read_view();
+            assert!(view.disk_conflicted);
+            assert_eq!(view.content, "mine");
+            assert_eq!(workspace.read_text("n.md").unwrap(), "theirs");
+            choice["authority_epoch"] = json!(view.epoch);
+            choice["authority_version"] = json!(view.authority_version);
+            choice["disk_side"] = json!(view.conflict_disk_side);
+            let (status, body) = http(&state, "POST", route, &choice.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let expected = if action == "reload" { "theirs" } else { "mine" };
+            assert_eq!(workspace.read_text("n.md").unwrap(), expected);
+            assert_eq!(body["authority_epoch"], choice["authority_epoch"]);
+            assert_eq!(
+                body["authority_version"],
+                view.authority_version + u64::from(action == "reload")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn put_answers_its_own_position_when_a_peer_push_lands_during_flush() {
+        for fail in [false, true] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let cold = cold_history(&workspace, "n.md");
+            let id = cold().unwrap().0;
+            let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (release, resume) = tokio::sync::oneshot::channel();
+            page.session()
+                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                    entered,
+                    release: resume,
+                });
+            let uri = format!("/api/fs/n.md?authority_epoch={id}&authority_version=7");
+            let put = put_task(&state, uri, "mine");
+            tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+                .await
+                .expect("the forced flush reached its write")
+                .unwrap();
+            page.push(
+                Ok(&workspace),
+                8,
+                Some(&id),
+                vec![update("peer", json!([4, [0, "!"]]))],
+            )
+            .await
+            .unwrap();
+            if fail {
+                page.session().test_fail_after_preflight();
+            }
+            release.send(()).unwrap();
+            let (status, body) = put_ended(put).await;
+            if fail {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert_eq!(body["code"], "write_unflushed");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            assert_eq!(body["authority_epoch"], id);
+            assert_eq!(body["authority_version"], 8);
+            assert_eq!(page.session().http_read_view().authority_version, 9);
+            assert_eq!(page.session().http_read_view().content, "mine!");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_put_rechecks_unloaded_history_before_rename() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "base").unwrap();
+        let token = workspace.stat("n.md").unwrap().mtime_ns.unwrap();
+        let (put, body) = put_judged_at_start(&state, root.path(), token).await;
+        let id =
+            crate::doc_sessions::seed_cold_checkpoint(&workspace, "n.md", b"base", Some(token), 7);
+        let (status, body) = finish_answered(put, body, "lost").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(workspace.read_text("n.md").unwrap(), "base");
+        assert!(state.doc_sessions.get("n.md").is_none());
+        let (_page, _, snapshot) = attach_page(&state, "n.md", "reader").await;
+        assert_eq!(snapshot["epoch"], id);
+        assert_eq!(snapshot["version"], 7);
+    }
+
+    #[tokio::test]
+    async fn creating_put_retires_identical_live_and_unloaded_histories() {
+        for live in [false, true] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let cold = cold_history(&workspace, "gone.md");
+            let id = cold().unwrap().0;
+            let old = if live {
+                let old = attach_page(&state, "gone.md", "old").await;
+                assert_eq!(
+                    http(&state, "DELETE", "/api/fs/gone.md", "").await.0,
+                    StatusCode::NO_CONTENT
+                );
+                Some(old)
+            } else {
+                workspace.remove("gone.md").unwrap();
+                None
+            };
+            let (status, body) = http(&state, "PUT", "/api/fs/gone.md?if_absent=1", "same").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(cold(), None);
+            if let Some((old, _, _)) = old {
+                assert!(old.terminated());
+            }
+            let (_new, _, snapshot) = attach_page(&state, "gone.md", "new").await;
+            assert_ne!(snapshot["epoch"], id);
+            assert_eq!(snapshot["version"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn post_retires_a_missing_unloaded_history_even_for_identical_content() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let cold = cold_history(&workspace, "gone.md");
+        let id = cold().unwrap().0;
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.remove("gone.md").unwrap();
+        let (status, body) = http(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"gone.md","is_dir":false,"content":"same"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(cold(), None);
+        let (_new, _, snapshot) = attach_page(&state, "gone.md", "new").await;
+        assert_ne!(snapshot["epoch"], id);
+        assert_eq!(snapshot["version"], 0);
+    }
+
+    #[tokio::test]
+    async fn move_and_transfer_retire_the_checked_subtrees_including_duplicate_basenames() {
+        for op in ["rename", "move", "copy"] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let source = cold_history(&workspace, "one/notes/sub/a.md");
+            let source_id = source();
+            let other = cold_history(&workspace, "two/notes/sub/a.md");
+            let other_id = other();
+            let taken = cold_history(&workspace, "to/notes/sub/a.md");
+            let taken_id = taken();
+            let first = cold_history(&workspace, "to/notes copy/sub/a.md");
+            let second = cold_history(&workspace, "to/notes copy 2/sub/a.md");
+            let second_id = second();
+            state.doc_sessions.load_recoveries(&workspace).await;
+            workspace.write_text("one/notes/live.md", "same").unwrap();
+            workspace
+                .write_text("to/notes copy/live.md", "same")
+                .unwrap();
+            let (old, _frames, before) = attach_page(&state, "to/notes copy/live.md", "old").await;
+            workspace.remove("to/notes copy").unwrap();
+            workspace.remove("to/notes copy 2").unwrap();
+            let (status, body) = if op == "rename" {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"./one/notes","to":"to/notes copy"}"#,
+                )
+                .await
+            } else {
+                let body = json!({"op": op, "sources":["one/notes","two/notes"], "dest_dir":"to"});
+                http(&state, "POST", "/api/fs/transfer", &body.to_string()).await
+            };
+            assert_eq!(status, StatusCode::OK, "{op}: {body}");
+            assert_eq!(taken(), taken_id);
+            assert_eq!(first(), None);
+            assert_eq!(source(), if op == "copy" { source_id } else { None });
+            assert_eq!(other(), if op == "move" { None } else { other_id });
+            assert_eq!(second(), if op == "rename" { second_id } else { None });
+            if op != "rename" {
+                assert_eq!(body["moved"][0]["to"], "to/notes copy");
+                assert_eq!(body["moved"][1]["to"], "to/notes copy 2");
+            }
+            let (_new, _, after) = attach_page(&state, "to/notes copy/live.md", "new").await;
+            assert!(old.terminated());
+            assert_ne!(before["epoch"], after["epoch"]);
+            assert_eq!(after["version"], 0);
+            assert_eq!(after["doc"], "same");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_destination_child_blocks_copy_and_move() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .write_text("notes/sub/a.md", "replacement")
+            .unwrap();
+        let (old, _frames) = confirmed_unwritten_edit(&state, "to/notes/sub/a.md").await;
+        workspace.remove("to/notes").unwrap();
+        for op in ["copy", "move"] {
+            let body = json!({"op": op, "sources":["notes"], "dest_dir":"to"});
+            let (status, answer) =
+                http(&state, "POST", "/api/fs/transfer", &body.to_string()).await;
+            assert!(!status.is_success(), "{op}: {answer}");
+            assert!(!workspace.try_exists("to/notes").unwrap());
+            assert_eq!(
+                workspace.read_text("notes/sub/a.md").unwrap(),
+                "replacement"
+            );
+            assert_eq!(old.session().authority_view().0, "helloY");
+            assert_eq!(
+                old.session().http_write_view().conflict_mtime_ns,
+                Some(None)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unloaded_recovery_pair_blocks_source_removal_before_publication() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "notes/sub/a.md";
+        workspace.write_text(path, "base").unwrap();
+        let record =
+            crate::doc_sessions::leave_dirty_record_in(&workspace, path, json!([[4, "mine"]]))
+                .await;
+        assert!(state.doc_sessions.get(path).is_none());
+        for (method, uri, body) in [
+            ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            ("DELETE", "/api/fs/notes", ""),
+        ] {
+            let (status, answer) = http(&state, method, uri, body).await;
+            assert!(status.is_server_error(), "{uri}: {answer}");
+            assert!(answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("document source needs recovery"));
+            assert_eq!(workspace.read_text(path).unwrap(), "base");
+            assert!(record.is_file());
+            assert!(!workspace.try_exists("saved").unwrap());
+            assert!(!workspace.try_exists("to/notes").unwrap());
+        }
+        let (_page, _, snapshot) = attach_page(&state, path, "new").await;
+        assert_eq!(snapshot["doc"], "mine");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_inventory_blocks_subtree_changes_before_publication() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/sub/a.md", "intact").unwrap();
+        workspace
+            .editor_sessions()
+            .unwrap()
+            .write_atomic_stream(
+                "lineage/unclassified",
+                chan_workspace::AtomicWriteKind::Bytes,
+                |sink| sink.write_chunk(b"unknown"),
+            )
+            .unwrap();
+        state.doc_sessions.load_recoveries(&workspace).await;
+        assert!(state.doc_sessions.indexed_paths(&["notes".into()]).is_err());
+        for (method, uri, body) in [
+            ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"copy","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            ("DELETE", "/api/fs/notes", ""),
+        ] {
+            let (status, answer) = http(&state, method, uri, body).await;
+            assert!(status.is_server_error(), "{uri}: {answer}");
+            assert!(answer["error"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete history inventory"));
+            assert_eq!(workspace.read_text("notes/sub/a.md").unwrap(), "intact");
+            assert!(!workspace.try_exists("saved").unwrap());
+            assert!(!workspace.try_exists("to/notes").unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_replans_a_taken_name_and_skips_the_same_parent_before_locking() {
+        for op in ["move", "copy"] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let stale = cold_history(&workspace, "to/a copy.md");
+            state.doc_sessions.load_recoveries(&workspace).await;
+            workspace.remove("to/a copy.md").unwrap();
+            workspace.write_text("a.md", "same").unwrap();
+            let locks = state.doc_sessions.path_locks();
+            let taken = locks.lock("to/a.md").await;
+            let _skipped = locks.lock("to/skip.md").await;
+            let request = tokio::spawn({
+                let state = Arc::clone(&state);
+                let sources = if op == "move" {
+                    vec!["to/skip.md", "a.md"]
+                } else {
+                    vec!["a.md"]
+                };
+                let body = json!({"op":op, "sources":sources, "dest_dir":"./to/"}).to_string();
+                async move { http(&state, "POST", "/api/fs/transfer", &body).await }
+            });
+            let deadline = std::time::Duration::from_secs(10);
+            tokio::time::timeout(deadline, async {
+                while locks.users("to/a.md") < 2 {
+                    assert!(
+                        !request.is_finished(),
+                        "did not wait for the first destination"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("transfer requested its planned path");
+            workspace.write_text("to/a.md", "theirs").unwrap();
+            drop(taken);
+            let (status, body) = tokio::time::timeout(deadline, request)
+                .await
+                .expect("the move must not wait for its skipped source")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{op}: {body}");
+            assert_eq!(body["moved"][0]["to"], "to/a copy.md");
+            if op == "move" {
+                assert_eq!(body["skipped"], json!(["to/skip.md"]));
+            }
+            assert_eq!(workspace.read_text("to/a.md").unwrap(), "theirs");
+            assert_eq!(workspace.read_text("to/a copy.md").unwrap(), "same");
+            assert_eq!(stale(), None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreated_move_source_cannot_keep_its_old_histories() {
+        for (uri, body) in [
+            ("/api/move", r#"{"from":"from","to":"to/from"}"#),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["from"],"dest_dir":"to"}"#,
+            ),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("to").unwrap();
+            let live = cold_history(&workspace, "from/live.md");
+            let cold = cold_history(&workspace, "from/sub/cold.md");
+            let old_cold = cold().unwrap().0;
+            state.doc_sessions.load_recoveries(&workspace).await;
+            let (old, _frames, before) = attach_page(&state, "from/live.md", "old").await;
+            assert_eq!(before["version"], 7);
+            let (moving, held) = held_at_rename(&state, "from", uri, body.into()).await;
+            let writer = Arc::clone(&workspace);
+            super::move_rename_hold::set(
+                workspace.root(),
+                "from",
+                Box::new(move || {
+                    writer.write_text("from/live.md", "same").unwrap();
+                    writer.write_text("from/sub/cold.md", "same").unwrap();
+                }),
+            );
+            let (status, answer) = release_move(moving, held).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+            assert!(old.session().is_removed());
+            assert_eq!(live(), None);
+            assert_eq!(cold(), None);
+            for (path, epoch) in [
+                ("from/live.md", before["epoch"].as_str().unwrap()),
+                ("from/sub/cold.md", old_cold.as_str()),
+            ] {
+                assert_eq!(workspace.read_text(&format!("to/{path}")).unwrap(), "same");
+                let (_new, _, after) = attach_page(&state, path, "new").await;
+                assert_eq!(after["version"], 0);
+                assert_ne!(after["epoch"], epoch);
+                assert_eq!(after["doc"], "same");
+            }
+            assert!(old.terminated());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_preserves_the_source_history_only_when_the_destination_is_an_alias() {
+        for to in ["./Note.md", "note.md"] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let history = cold_history(&workspace, "Note.md");
+            let before = history();
+            let alias = workspace.try_exists(to).unwrap();
+            let (page, _frames, _) = attach_page(&state, "Note.md", "old").await;
+            let body = json!({ "from": "Note.md", "to": to }).to_string();
+            let (status, answer) = http(&state, "POST", "/api/move", &body).await;
+            assert_eq!(status, StatusCode::OK, "{to}: {answer}");
+            assert_eq!(workspace.read_text(to).unwrap(), "same");
+            assert_eq!(page.session().is_removed(), !alias);
+            assert_eq!(history(), if alias { before } else { None });
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_refuses_a_destination_that_switched_between_alias_and_absence() {
+        for was_alias in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let history = cold_history(&workspace, "source.md");
+            let before = history();
+            let src = root.path().join("source.md");
+            let dst = root.path().join("alias.md");
+            if was_alias {
+                std::fs::hard_link(&src, &dst).unwrap();
+            }
+            let (moving, held) = held_move(&state, "source.md", "alias.md").await;
+            if was_alias {
+                std::fs::remove_file(&dst).unwrap();
+            } else {
+                std::fs::hard_link(&src, &dst).unwrap();
+            }
+            let (status, answer) = release_move(moving, held).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(workspace.read_text("source.md").unwrap(), "same");
+            assert_eq!(workspace.try_exists("alias.md").unwrap(), !was_alias);
+            assert_eq!(history(), before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_collision_does_not_reselect_a_name_or_retire_the_failed_source() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("to").unwrap();
+        let first = cold_history(&workspace, "first.md");
+        state.doc_sessions.load_recoveries(&workspace).await;
+        let (page, _frames) = confirmed_unwritten_edit(&state, "last.md").await;
+        let (moving, held) = held_at_rename(
+            &state,
+            "last.md",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["first.md","last.md"],"dest_dir":"to"}"#.into(),
+        )
+        .await;
+        workspace.write_text("to/last.md", "theirs").unwrap();
+        let (status, body) = release_move(moving, held).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(first(), None);
+        assert!(workspace.try_exists("to/first.md").unwrap());
+        assert_eq!(workspace.read_text("to/last.md").unwrap(), "theirs");
+        assert!(!workspace.try_exists("to/last copy.md").unwrap());
+        assert!(!page.session().is_removed());
+        page.push(
+            Ok(&workspace),
+            1,
+            None,
+            vec![update("page", json!([6, [0, "Z"]]))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.session().authority_view().0, "helloYZ");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_move_keeps_the_claim_and_retires_unloaded_source_descendants() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let source = cold_history(&workspace, "from/sub/a.md");
+        let destination = cold_history(&workspace, "to/sub/a.md");
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.remove("to").unwrap();
+        let (moving, held) = held_move(&state, "from", "to").await;
+        moving.abort();
+        let _ = moving.await;
+        let docs = &state.doc_sessions;
+        assert_eq!(destination(), None);
+        assert!(source().is_some());
+        assert_eq!(docs.path_locks().users("to/sub/a.md"), 1);
+        let mut pending_source = std::pin::pin!(docs.http_read("from/new.md"));
+        assert!(futures::poll!(&mut pending_source).is_pending());
+        assert!(!docs.has_read_pin("from/new.md"));
+        let mut pending = std::pin::pin!(docs.http_read("to/new.md"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(!docs.has_read_pin("to/new.md"));
+        assert_eq!(docs.path_locks().users("from/sub/a.md"), 1);
+        let mut sibling = std::pin::pin!(docs.http_read("together/new.md"));
+        assert!(futures::poll!(&mut sibling).is_ready());
+        assert!(held.release_and_end());
+        let _read = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+            .await
+            .expect("the move released the destination prefix");
+        assert_eq!(source(), None);
+        assert_eq!(workspace.read_text("to/sub/a.md").unwrap(), "same");
+    }
+
     /// A move writes the document session at the moved path before its
     /// rename: a confirmed edit the flusher has not written yet goes into the
     /// file first, so the page that follows the file attaches at the new
@@ -18771,59 +20324,48 @@ mod text_safety_tests {
         );
     }
 
-    /// Another window's push into the clean session of an empty file while
-    /// the discard has the file aside: the discard goes ahead, and the
-    /// session keeps the pushed text and asks about the removal, as it does
-    /// for any file removed under text it holds. Nothing pushed is lost.
+    /// The empty check and the retirement use the same slot. A push that
+    /// meets the file aside must retry on a new document.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_push_racing_an_empty_file_discard_is_kept_and_asked_about() {
+    async fn a_push_racing_an_empty_file_discard_waits_for_the_removal() {
         use chan_workspace::workspace::empty_removal_hooks::{at, Step};
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("e.md", "").unwrap();
-        let (page, _frames, snapshot) = attach_page(&state, "e.md", "w-page").await;
+        let (page, _frames, _) = attach_page(&state, "e.md", "w-page").await;
         let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
-        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        let pushed_into = Arc::clone(&workspace);
-        // The hook runs on the blocking pool, where the push is driven to its
-        // end through the runtime's handle.
-        let runtime = tokio::runtime::Handle::current();
-        let _push = at(
+        let (held, gate) = HeldWrite::new();
+        let _hook = at(
             &workspace.root().join("e.md"),
             Step::MovedAside,
             move || {
-                runtime
-                    .block_on(other.push(
-                        Ok(&pushed_into),
-                        0,
-                        Some(&epoch),
-                        vec![update("other", json!([[0, "typed"]]))],
-                    ))
-                    .unwrap();
+                gate.hold();
+                gate.landed();
             },
         );
-
-        let (status, body) = http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await;
-        assert_eq!(
-            (status, root.path().join("e.md").exists()),
-            (StatusCode::NO_CONTENT, false),
-            "{body}"
+        let removal = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { http(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await }
+        });
+        assert!(held.entered(), "the file was never moved aside");
+        let mut push = std::pin::pin!(other.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("other", json!([[0, "typed"]]))],
+        ));
+        let waiting = futures::poll!(&mut push).is_pending();
+        assert!(held.release_and_end());
+        let (removed, pushed) = tokio::join!(removal, push);
+        let (status, body) = removed.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(waiting, "the push overtook the empty check");
+        assert!(
+            matches!(pushed, Err(crate::doc_sessions::PushError::Removed)),
+            "{pushed:?}"
         );
-        let removed = WatchEvent::file(WatchKind::Removed, "e.md", WorkspaceGeneration::default());
-        state
-            .doc_sessions
-            .reconcile_event(&workspace, removed)
-            .await;
-        page.session().test_backdate_pending_removal();
-        state.doc_sessions.reconcile_pending(&workspace).await;
-        assert_eq!(
-            (
-                page.session().authority_view().0,
-                page.session().http_write_view().conflict_mtime_ns,
-            ),
-            ("typed".to_string(), Some(None)),
-            "(the session's text, the removal it asks about)"
-        );
+        assert!(!root.path().join("e.md").exists());
+        assert!(page.session().is_removed());
     }
 
     /// A classic write's body enters a document session as every other text
@@ -18889,12 +20431,10 @@ mod text_safety_tests {
         );
     }
 
-    /// An attach to a removed session whose file is back (Save here, another
-    /// program) before the watcher told the session: the file folds in under
-    /// the path's lock first, so the page gets the file's text and no
-    /// `removed`, and a page already attached stays live and holds the file.
-    /// While the file is still absent the attach gets the removed session and
-    /// `removed`. Documents and drawings alike.
+    /// After Save here recreates a document, the previous handle ends and
+    /// an attach gets the new file. A drawing put back by another program
+    /// also opens with the new content. While a file is still absent the
+    /// attach gets the removed session and `removed`.
     #[tokio::test]
     async fn an_attach_to_a_removed_session_whose_file_is_back_gets_the_file() {
         let (_cfg, root, state) = divert_app();
@@ -18982,7 +20522,7 @@ mod text_safety_tests {
                 kinds(&second_frames).contains(&"removed".to_string()),
                 canvas_frames[0]["elements"][0]["id"].as_str(),
                 kinds(&canvas_frames).contains(&"removed".to_string()),
-                first.session().authority_view().0,
+                first.terminated(),
                 kinds(&first_heard).contains(&"closed".to_string()),
             ),
             (
@@ -18991,11 +20531,11 @@ mod text_safety_tests {
                 false,
                 Some("new"),
                 false,
-                "brand new\n".to_string(),
+                true,
                 false,
             ),
             "(document snapshot, it names a file time, removed follows; drawing snapshot's \
-             element, removed follows; the first page's session text, it heard closed)"
+             element, removed follows; the first page's handle ended, it heard closed)"
         );
         assert_eq!(
             (
@@ -19007,13 +20547,10 @@ mod text_safety_tests {
         );
     }
 
-    /// A removed session holds no text of its own: a file put back at its
-    /// path folds in as it is, an empty one too, even right after the
-    /// session's own write, when an empty read is otherwise waited out as a
-    /// placeholder. A read serves the file, never the text the session held
-    /// before the removal. Documents and drawings alike.
+    /// Even an empty replacement starts a fresh document history.
+    /// Reads of either kind must serve the replacement immediately.
     #[tokio::test]
-    async fn an_empty_file_back_at_a_removed_sessions_path_folds_in() {
+    async fn an_empty_replacement_starts_a_fresh_document_and_discards_the_old_drawing() {
         let (_cfg, root, state) = divert_app();
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("n.md", "hello").unwrap();
@@ -19092,24 +20629,26 @@ mod text_safety_tests {
         assert_eq!(
             (
                 read["content"].as_str(),
-                page.session().authority_view().0,
+                page.session().is_removed(),
                 drawing["content"]
                     .as_str()
                     .is_some_and(|scene| scene.contains("stale")),
             ),
-            (Some(""), String::new(), false),
-            "(the document read, the document session's text, the drawing read holds the \
-             element from before the removal)"
+            (Some(""), true, false)
         );
+        let (_new, _frames, fresh) = attach_page(&state, "n.md", "w-new").await;
+        assert_ne!(fresh["epoch"], snapshot["epoch"]);
+        assert_eq!(fresh["version"], 0);
+        assert_eq!(fresh["doc"], "");
+        assert!(page.terminated());
     }
 
     /// A file back at a removed session's path that the session cannot take
     /// (bytes that are not UTF-8; for a drawing, text that is not a scene)
     /// leaves the session removed: it never comes back as a conflict over
     /// the text it let go, and keeps no record of that text. A read answers
-    /// as it does for the same file at a path no session holds, and an
-    /// attach meets the removed session, as while the file was absent.
-    /// Documents and drawings.
+    /// as it does for the same file at a path no session holds. Document
+    /// attach must validate the replacement independently of the old handle.
     #[tokio::test]
     async fn a_file_back_that_cannot_be_read_leaves_a_removed_session_removed() {
         use crate::doc_sessions::recovery::{self, RecoveryKind};
@@ -19215,19 +20754,24 @@ mod text_safety_tests {
             );
         }
 
-        // An attach meets the removed session and hears `removed`.
+        // Only drawings retain the removed session on reattachment.
         let kinds = |frames: Vec<Value>| {
             frames
                 .iter()
                 .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
                 .collect::<Vec<_>>()
         };
-        let mut second = state
+        let second = state
             .doc_sessions
             .attach(&workspace, "n.md", "w-second", None)
-            .await
-            .unwrap();
-        let mut heard = vec![kinds(drain(&mut second.take_frames()))];
+            .await;
+        assert!(matches!(
+            second,
+            Err(crate::doc_sessions::AttachError::Workspace(_))
+        ));
+        assert!(page.terminated());
+        assert!(state.doc_sessions.get("n.md").is_none());
+        let mut heard = Vec::new();
         for name in ["b.excalidraw", "c.excalidraw"] {
             let mut canvas = state
                 .scene_sessions
@@ -19244,7 +20788,7 @@ mod text_safety_tests {
                     .collect::<Vec<_>>(),
                 all_removed(&canvases),
             ),
-            (vec![true; 3], true),
+            (vec![true; 2], true),
             "(each attach heard removed, every session still removed): {heard:?}"
         );
     }
@@ -21758,7 +23302,7 @@ mod text_safety_tests {
                 )
                 .await;
                 let first = put_answered(put).await;
-                let session_text = state.doc_sessions.get(path).unwrap().http_read_view();
+                assert!(state.doc_sessions.get(path).is_none());
                 drop(page);
                 assert_eq!(
                     (
@@ -21774,9 +23318,7 @@ mod text_safety_tests {
                         "two\n".to_string()
                     ),
                     "(the recreating write's answer, the removed session took the first write \
-                     while it held the path, the first write's answer, the file); the session \
-                     holds {:?}",
-                    session_text.content
+                     while it held the path, the first write's answer, the file)"
                 );
             } else {
                 tx.send(Ok(Bytes::from(seed.clone()))).unwrap();
@@ -22186,6 +23728,10 @@ mod text_safety_tests {
             fields(&body),
         );
 
+        // Finish the fenced write's repair first. The fault must hit
+        // the new write rather than stabilization of the old selector.
+        page.session().persist_recovery(&workspace).await;
+        assert_eq!(recorded_text(&workspace), None);
         let (failing, failed) = fail_in_store(&state, Stage::PublishEnd, RECORD);
         let (status, body) = put_ended(put_task(&state, uri.clone(), "helloZ")).await;
         drop(failing);
@@ -23074,10 +24620,9 @@ mod workspace_upload_ordering_tests {
     /// A replace upload of a path whose first attach holds the path's lock,
     /// from before the attach's disk read through its insert, waits parked
     /// with its slot and publishes nothing: the attach reads the file as it
-    /// was. Once the attach lets the path go, the upload takes the lock,
-    /// judges the file, which the attach did not write, and commits.
+    /// was. The upload then finds an authority it cannot replace by rename.
     #[tokio::test]
-    async fn a_replace_upload_waits_for_a_first_attach_of_its_path_and_then_commits() {
+    async fn a_replace_upload_waits_for_a_first_attach_and_keeps_its_authority() {
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "original\n").unwrap();
         let workspace = fx.state.try_workspace().unwrap();
@@ -23129,18 +24674,47 @@ mod workspace_upload_ordering_tests {
             (
                 attached,
                 status,
-                body["path"].as_str().map(str::to_string),
+                body["code"].as_str(),
                 std::fs::read_to_string(fx.path("a.md")).unwrap(),
             ),
             (
                 Ok("original\n".to_string()),
-                StatusCode::OK,
-                Some("a.md".to_string()),
-                "upload\n".to_string(),
+                StatusCode::CONFLICT,
+                Some("write_conflict"),
+                "original\n".to_string(),
             ),
-            "(the text the attach read, the upload's status and path, the file)"
+            "(the text the attach read, the upload's status and code, the file)"
         );
-        assert_clean(&fx, &[""], "a.md", Some(true)).await;
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+    }
+
+    #[tokio::test]
+    async fn replace_upload_keeps_an_unloaded_history_even_if_it_appears_during_staging() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "same").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        let mut upload = Upload::start(&fx.state, Target::Replace("./a.md"), HeaderMap::new());
+        upload.send(b"lost");
+        streaming(fx.root.path()).await;
+        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "a.md",
+            b"same",
+            stat.mtime_ns,
+            7,
+        );
+        upload.finish(b"\n");
+        let (status, body) = upload.answer().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "write_conflict");
+        assert!(fx.state.doc_sessions.get("a.md").is_none());
+        assert_eq!(workspace.read_text("a.md").unwrap(), "same");
+        assert_eq!(
+            crate::doc_sessions::cold_authority(&workspace, "a.md", "same", &stat),
+            Some((epoch, 7))
+        );
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
     }
 
     /// Two uploads parked on one locked path hold both slots and their

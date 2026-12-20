@@ -17,6 +17,8 @@
 //! failure, each printed.
 #![cfg(unix)]
 
+mod lineage_cuts;
+
 use super::tests::{crashed_copy, drain, fixture, Fixture};
 use super::*;
 use chan_workspace::fs_ops::durability_hooks::{self, Node, Op as WriterOp};
@@ -962,7 +964,7 @@ async fn load(copy: &Fixture, path: &str) -> Got {
         Ok(handle) => {
             let st = handle.session().lock_state();
             got.text.clone_from(&st.text);
-            got.version = st.version;
+            got.version = st.image.version;
             got.lifecycle = match st.session_state {
                 SessionState::Clean => Lifecycle::Clean,
                 SessionState::Dirty { .. } => Lifecycle::Dirty,
@@ -970,7 +972,8 @@ async fn load(copy: &Fixture, path: &str) -> Got {
                 _ => Lifecycle::Other,
             };
             got.disk_updates = st
-                .log
+                .tail
+                .entries
                 .iter()
                 .filter(|update| update.client_id == DISK_CLIENT)
                 .count();
@@ -1599,7 +1602,7 @@ impl Run {
             clean && disk == self.model.confirmed.text && st.text == disk,
             format!(
                 "live session clean={clean} at v{}, the file holds {}",
-                st.version,
+                st.image.version,
                 self.name(&disk)
             ),
         )
@@ -1612,8 +1615,9 @@ impl Run {
             let st = self.session.lock_state();
             (
                 st.text.clone(),
-                st.version,
-                st.log
+                st.image.version,
+                st.tail
+                    .entries
                     .iter()
                     .filter(|update| update.client_id == DISK_CLIENT)
                     .count(),

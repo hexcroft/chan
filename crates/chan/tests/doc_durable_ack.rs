@@ -4,9 +4,10 @@
 //! workspace root, plays a page over the document socket (`/api/doc/ws`)
 //! with a WebSocket client, crashes the server with `Child::kill` (SIGKILL on
 //! Unix, `TerminateProcess` on Windows), starts a new `chan serve` over the
-//! same home and root, and reads what a fresh attach serves. A `push-ok` is
-//! the server's word that the edit is kept, so the restarted server serves
-//! every acknowledged edit, in order, and nothing else.
+//! same home and root, and reads what a fresh attach serves. An echo already
+//! commits the edit, even if the page never reads `push-ok`. A restart must
+//! recover the text and its history together. An unanswered push may survive
+//! whole or be missing.
 //!
 //! Every server runs in the sandbox `devserver_resilience.rs` uses: a cleared
 //! environment rebuilt with the `CHAN_*` namespace removed, its own temporary
@@ -16,9 +17,9 @@
 //! never strands one. On Windows the library is isolated by `CHAN_HOME`
 //! alone, since a Windows profile is not found through `HOME`.
 //!
-//! The tests keep the default run short: a few kills each. Another run
-//! sets `CHAN_TEST_DURABLE_ACK_ROUNDS` to the number of kills each test makes,
-//! a positive count.
+//! The lineage cases have fixed crash points. The timing tests keep the
+//! default run short. Set `CHAN_TEST_DURABLE_ACK_ROUNDS` to a positive count
+//! for a longer run.
 //! This process reads it, and no server sees it, since a child's `CHAN_*`
 //! namespace is removed. Every round runs to its end and a test fails once,
 //! at its end, naming every round that lost or changed text, so a long run
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -48,7 +50,7 @@ use support::{Server, Transcript};
 /// The built `chan` binary under test (Cargo points this at the target dir).
 const CHAN: &str = env!("CARGO_BIN_EXE_chan");
 
-/// The number of kills each test makes, read by this process alone.
+/// The round count for timing tests, read by this process alone.
 const ROUNDS_VAR: &str = "CHAN_TEST_DURABLE_ACK_ROUNDS";
 
 /// The document every test edits, and its text before the first edit. The
@@ -438,7 +440,7 @@ type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// A page attached to [`DOC`]: its socket, the text the server acknowledged
-/// and the version and session object that text is at.
+/// and the version and lineage that text is at.
 struct Page {
     socket: Socket,
     text: String,
@@ -447,25 +449,25 @@ struct Page {
 }
 
 impl Page {
-    /// A first attach: dial, hear the hello, and take the snapshot.
-    async fn attach(endpoint: &Endpoint) -> (Self, Value) {
+    /// The attach answer must be the first frame after hello.
+    async fn dial(endpoint: &Endpoint, query: &str) -> (Socket, Value) {
         let (mut socket, _) = tokio::time::timeout(
             FRAME_BOUND,
-            tokio_tungstenite::connect_async_with_config(endpoint.doc_url(), None, true),
+            tokio_tungstenite::connect_async_with_config(endpoint.doc_url() + query, None, true),
         )
         .await
         .expect("the document socket answers the dial within the bound")
         .expect("dial the document socket");
         let hello = next_frame(&mut socket).await;
         assert_eq!(hello["type"], "hello", "the first frame: {hello}");
-        let snapshot = loop {
-            let frame = next_frame(&mut socket).await;
-            match frame["type"].as_str() {
-                Some("snapshot") => break frame,
-                Some("error" | "closed") => panic!("the attach was refused: {frame}"),
-                _ => {}
-            }
-        };
+        let answer = next_frame(&mut socket).await;
+        (socket, answer)
+    }
+
+    /// A first attach starts from a snapshot.
+    async fn attach(endpoint: &Endpoint, query: &str) -> (Self, Value) {
+        let (socket, snapshot) = Self::dial(endpoint, query).await;
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         let page = Self {
             socket,
             text: snapshot["doc"]
@@ -477,7 +479,7 @@ impl Page {
                 .expect("the snapshot's version"),
             epoch: snapshot["epoch"]
                 .as_str()
-                .expect("the snapshot's session object")
+                .expect("the snapshot's lineage")
                 .to_string(),
         };
         (page, snapshot)
@@ -485,11 +487,16 @@ impl Page {
 
     /// Send one push of `changes` on top of the acknowledged version.
     async fn send(&mut self, changes: Value) {
+        self.send_updates(&[json!({ "clientID": CLIENT_ID, "changes": changes })])
+            .await;
+    }
+
+    async fn send_updates(&mut self, updates: &[Value]) {
         let frame = json!({
             "type": "push",
             "version": self.version,
             "epoch": self.epoch,
-            "updates": [{ "clientID": CLIENT_ID, "changes": changes }],
+            "updates": updates,
         });
         tokio::time::timeout(
             FRAME_BOUND,
@@ -512,7 +519,7 @@ impl Page {
                     self.version = frame["version"].as_u64().expect("push-ok's version");
                     return at;
                 }
-                Some("push-stale" | "error" | "closed" | "removed") => {
+                Some("push-stale" | "push-failed" | "error" | "closed" | "removed") => {
                     panic!("the push was not acknowledged: {frame}")
                 }
                 _ => {}
@@ -603,12 +610,21 @@ struct Run {
 impl Run {
     /// A sandbox with [`DOC`] in its workspace, served and attached.
     async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    async fn named() -> Self {
+        Self::start_with(&format!("&client={CLIENT_ID}")).await
+    }
+
+    async fn start_with(query: &str) -> Self {
         let sandbox = Sandbox::new();
         let root = sandbox.workspace("notes");
         std::fs::write(root.join(DOC), FIRST_TEXT).expect("write the document");
         let live = Live::spawn(&sandbox, &root, None).await;
-        let (page, snapshot) = Page::attach(&live.endpoint).await;
+        let (page, snapshot) = Page::attach(&live.endpoint, query).await;
         assert_eq!(snapshot["path"], DOC, "{snapshot}");
+        assert_eq!(page.version, 0);
         assert_eq!(page.text, FIRST_TEXT, "the first attach serves the file");
         Self {
             page,
@@ -622,8 +638,7 @@ impl Run {
 
     /// Kill the server, run `before_restart` over the workspace root while
     /// no server runs, start a new serve over the same home and root, and
-    /// attach to the document afresh. The restarted server must serve the
-    /// same document path from a new session object.
+    /// attach to the document afresh.
     async fn crash_and_restart(
         &mut self,
         round: usize,
@@ -656,23 +671,36 @@ impl Run {
 
     /// Start a new serve over the same home and root, the restart of
     /// `round` (`None` before the first round), and attach to the document
-    /// afresh. The restarted server must serve the same document path from
-    /// a new session object. Returns the attach's snapshot.
+    /// afresh. Returns the attach's snapshot.
     async fn restart(&mut self, round: Option<usize>) -> Value {
         let label = round.map_or_else(
             || "before the first round".to_string(),
             |round| format!("round {round}"),
         );
         let live = Live::spawn(&self.sandbox, &self.root, round).await;
-        let (page, snapshot) = Page::attach(&live.endpoint).await;
+        let (page, snapshot) = Page::attach(&live.endpoint, "").await;
         assert_eq!(
             snapshot["path"], DOC,
             "{label}: the restarted server served another document: {snapshot}"
         );
-        assert_ne!(
-            page.epoch, self.page.epoch,
-            "{label}: the attach after the restart met the killed server's session"
-        );
+        // A never-edited file may have only an in-memory id.
+        if self.page.version > 0 && page.epoch != self.page.epoch {
+            self.fail(
+                round,
+                format!("{label}: restart lost the acknowledged lineage"),
+            );
+        }
+        // Only one extra edit can be in flight at a timing test's kill.
+        let expected = self.page.version + u64::from(page.text != self.page.text);
+        if page.version != expected {
+            self.fail(
+                round,
+                format!(
+                    "{label}: expected version {expected}, served {}",
+                    page.version
+                ),
+            );
+        }
         self.live = live;
         self.page = page;
         snapshot
@@ -895,6 +923,521 @@ async fn wait_past(acked_at: Instant, kill_after: Duration) {
     if !kill_after.is_zero() {
         tokio::time::sleep_until(tokio::time::Instant::from_std(acked_at + kill_after)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lineage on the first socket opened after a kill.
+// ---------------------------------------------------------------------------
+
+fn named_base(epoch: &str, version: u64, text: &str) -> String {
+    let hash = Sha256::digest(text.as_bytes());
+    format!("&client={CLIENT_ID}&epoch={epoch}&version={version}&base_sha256={hash:x}")
+}
+
+fn numbered(seq: u64, changes: Value) -> Value {
+    json!({ "clientID": CLIENT_ID, "seq": seq, "changes": changes })
+}
+
+fn updates_frame(epoch: &str, version: u64, updates: &[Value]) -> Value {
+    json!({ "type": "updates", "epoch": epoch, "version": version, "updates": updates })
+}
+
+impl Page {
+    /// Stop reading at the echo so a crash need not wait for push-ok.
+    async fn echo(&mut self, updates: &[Value]) {
+        self.send_updates(updates).await;
+        loop {
+            let frame = next_frame(&mut self.socket).await;
+            match frame["type"].as_str() {
+                Some("flush" | "conflict" | "cursor-gone") => continue,
+                _ => {
+                    assert_eq!(frame, updates_frame(&self.epoch, self.version, updates));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Run {
+    /// Leave the first dial to the caller. A prior anonymous attach would
+    /// exercise recovery on a different request from the resume.
+    async fn reopen(&mut self) {
+        self.live = Live::spawn(&self.sandbox, &self.root, None).await;
+    }
+
+    fn store(&self) -> &Path {
+        self.store.as_deref().expect("the store is resolved")
+    }
+
+    fn lineage(&self) -> PathBuf {
+        self.store().join("lineage/f").join(DOC)
+    }
+
+    async fn resume(&self, epoch: &str, version: u64, text: &str, updates: &[Value]) -> Socket {
+        let query = named_base(epoch, version, text);
+        let (socket, answer) = Page::dial(&self.live.endpoint, &query).await;
+        assert_eq!(answer, updates_frame(epoch, version, updates));
+        socket
+    }
+
+    async fn reset(
+        &self,
+        query: &str,
+        reason: &str,
+        landed: Value,
+        version: u64,
+        text: &str,
+    ) -> Page {
+        let (page, snapshot) = Page::attach(&self.live.endpoint, query).await;
+        assert_eq!(snapshot["path"], DOC);
+        assert_eq!(snapshot["reset"], reason, "{snapshot}");
+        assert_eq!(snapshot["landed"], landed, "{snapshot}");
+        assert_eq!(page.version, version);
+        assert_eq!(page.text, text);
+        page
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_an_unnumbered_first_echo_resumes_after_a_kill() {
+    bounded(1, async {
+        let mut run = Run::start().await;
+        let updates =
+            [json!({ "clientID": CLIENT_ID, "changes": append_changes(FIRST_TEXT, "!") })];
+        run.page.echo(&updates).await;
+        run.kill_server().await;
+        run.reopen().await;
+        let epoch = &run.page.epoch;
+        let query = format!("&epoch={epoch}&version=0");
+        let (_socket, answer) = Page::dial(&run.live.endpoint, &query).await;
+        assert_eq!(answer, updates_frame(epoch, 0, &updates));
+        let (_socket, answer) =
+            Page::dial(&run.live.endpoint, &format!("&epoch={epoch}&version=1")).await;
+        assert_eq!(answer, updates_frame(epoch, 1, &[]));
+        run.end().await;
+    })
+    .await;
+}
+
+/// The middle update retains the entire document. Its receipt and its
+/// position in the log matter even though the text is unchanged.
+fn edits() -> [Value; 3] {
+    [
+        numbered(7, json!([[FIRST_TEXT.encode_utf16().count(), "hello"]])),
+        numbered(8, json!([5])),
+        numbered(9, append_changes("hello", "!")),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_kill_after_the_first_numbered_echo_preserves_the_receipt() {
+    bounded(1, async {
+        let mut run = Run::named().await;
+        let epoch = run.page.epoch.clone();
+        let edits = edits();
+        run.page.echo(&edits[..1]).await;
+        run.kill_server().await;
+        run.reopen().await;
+        let _base = run.resume(&epoch, 0, FIRST_TEXT, &edits[..1]).await;
+        let _head = run.resume(&epoch, 1, "hello", &[]).await;
+        let query = named_base(&epoch, 1, "hello") + "&snapshot=1";
+        let page = run.reset(&query, "gap", json!(7), 1, "hello").await;
+        assert_eq!(page.epoch, epoch);
+        run.end().await;
+    })
+    .await;
+}
+
+/// Kill with a one-update record and a two-update journal. Reading the
+/// cache on both sides of the append catches a rewrite even if a restarted
+/// server could reconstruct the same head from its journal.
+async fn killed_append() -> Run {
+    // Resolve the store while the unedited server is down. The first edit
+    // and its journal append can then run in one uninterrupted session.
+    let mut run = Run::start().await;
+    run.kill_server().await;
+    run.reopen().await;
+    let (page, _) = Page::attach(&run.live.endpoint, &format!("&client={CLIENT_ID}")).await;
+    run.page = page;
+    let edits = edits();
+    let dir = records_dir(run.store());
+    let tail = run.lineage().join("tail");
+    run.page.echo(&edits[..1]).await;
+    run.page.ack().await;
+    assert_eq!(run.page.version, 1);
+    let before = std::fs::read(&tail).expect("the first record's cache");
+    let owner = read_record(&dir)
+        .expect("the first record")
+        .0
+        .expect("the record names a journal");
+    run.page.echo(&edits[1..]).await;
+    run.kill_server().await;
+    assert_eq!(
+        std::fs::read(&tail).expect("the cache after append"),
+        before
+    );
+    assert_eq!(read_record(&dir), Some((Some(owner), "hello".to_owned())));
+    assert!(dir.join(format!("{DOC}.journal")).is_file());
+    run
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_an_append_echo_preserves_the_record_tail_and_replays_through_a_rebase() {
+    bounded(2, async {
+        let mut run = killed_append().await;
+        let epoch = run.page.epoch.clone();
+        let dir = records_dir(run.store());
+        let old = read_record(&dir).expect("the record before replay").0;
+        run.reopen().await;
+        let mut history = edits().to_vec();
+        let _base = run.resume(&epoch, 0, FIRST_TEXT, &history).await;
+        let _head = run.resume(&epoch, 3, "hello!", &[]).await;
+        let query = named_base(&epoch, 3, "hello!") + "&snapshot=1";
+        run.page = run.reset(&query, "gap", json!(9), 3, "hello!").await;
+        assert_eq!(run.page.epoch, epoch);
+
+        // The journal belongs to the killed process. A further push must
+        // make a new record, preserving both halves of the resumed suffix.
+        history.push(numbered(10, append_changes("hello!", "?")));
+        run.page.echo(&history[3..]).await;
+        run.kill_server().await;
+        let (owner, text) = read_record(&dir).expect("a rebase over the foreign journal");
+        assert!(owner.is_some());
+        assert_ne!(owner, old);
+        assert_eq!(text, "hello!?");
+        run.reopen().await;
+        let _base = run.resume(&epoch, 0, FIRST_TEXT, &history).await;
+        let _head = run.resume(&epoch, 4, "hello!?", &[]).await;
+        run.end().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_kill_after_journal_overflow_preserves_the_trimmed_suffix() {
+    bounded(1, async {
+        let mut run = Run::named().await;
+        let epoch = run.page.epoch.clone();
+        // Each batch fits independently. Together they exceed both the
+        // journal and the cache, so only the last update can be resumed.
+        let before = "a".repeat(132 * 1024);
+        let after = "b".repeat(before.len());
+        let first = numbered(8, json!([[5, before]]));
+        let last = [numbered(9, json!([[before.len(), after]]))];
+        run.page.echo(&edits()[..1]).await;
+        run.page.ack().await;
+        run.page.echo(&[first]).await;
+        run.page.ack().await;
+        run.page.echo(&last).await;
+        run.kill_server().await;
+        let pair = read_json(&records_dir(run.store()).join(format!("{DOC}.json")));
+        assert_eq!(pair["authority_version"], 3);
+        let tail = read_json(&run.lineage().join("tail"));
+        assert_eq!(tail["base"], 2);
+        run.reopen().await;
+        let _base = run.resume(&epoch, 2, &before, &last).await;
+        let _head = run.resume(&epoch, 3, &after, &[]).await;
+        let page = run
+            .reset(&named_base(&epoch, 1, "hello"), "gap", json!(9), 3, &after)
+            .await;
+        assert_eq!(page.epoch, epoch);
+        run.end().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_missing_or_torn_tail_resumes_at_the_record_after_a_kill() {
+    bounded(2, async {
+        for missing in [true, false] {
+            let mut run = killed_append().await;
+            let epoch = run.page.epoch.clone();
+            let tail = run.lineage().join("tail");
+            if missing {
+                std::fs::remove_file(tail).expect("drop the cache");
+            } else {
+                std::fs::write(tail, b"{").expect("tear the cache");
+            }
+            run.reopen().await;
+            let _base = run.resume(&epoch, 1, "hello", &edits()[1..]).await;
+            let page = run
+                .reset(
+                    &named_base(&epoch, 0, FIRST_TEXT),
+                    "gap",
+                    json!(9),
+                    3,
+                    "hello!",
+                )
+                .await;
+            assert_eq!(page.epoch, epoch);
+            assert!(set_aside(run.store()).is_empty());
+            run.end().await;
+        }
+    })
+    .await;
+}
+
+fn read_json(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
+}
+
+/// A fresh history over unwritten work starts at zero. The file on disk
+/// cannot at the same time be that zero's checkpoint.
+fn check_unwritten(run: &Run, epoch: &str, text: &str, state: &str) {
+    let pair = read_json(&records_dir(run.store()).join(format!("{DOC}.json")));
+    assert_eq!(pair["authority"], text);
+    assert_eq!(pair["authority_version"], 0);
+    assert_eq!(pair["lifecycle"]["state"], state);
+    assert_eq!(pair["baseline"]["authority_version"], 0);
+    if state == "conflicted" {
+        assert_eq!(pair["lifecycle"]["conflict"]["authority_version"], 0);
+    }
+    let owner = pair["journal"].as_str().expect("a new journal owner");
+    let record = read_json(&run.lineage().join("record"));
+    let image = record["images"]
+        .as_array()
+        .expect("images")
+        .iter()
+        .find(|image| image["owner"] == owner)
+        .expect("the image selected by the recovery record");
+    assert_eq!(image["id"], epoch);
+    assert_eq!(image["version"], 0);
+    assert_eq!(image["receipts"], json!({}));
+    assert_eq!(image["eviction_floor"], 0);
+    let checkpoint = image.get("checkpoint").expect("checkpoint field");
+    assert!(
+        checkpoint.is_null() || checkpoint.get("version") == Some(&Value::Null),
+        "{checkpoint}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_kill_after_lost_keeps_the_rotation_and_forgets_old_receipts() {
+    bounded(3, async {
+        for (version, text, suffix) in [
+            (3, "wrong", "&snapshot=1"),
+            (4, "hello!", ""),
+            (2, "hello", ""),
+        ] {
+            let mut run = Run::named().await;
+            let old = run.page.epoch.clone();
+            run.page.echo(&edits()).await;
+            run.page.ack().await;
+            assert_eq!(run.page.version, 3);
+            // Version two lies inside the batch. Even the right text there
+            // has no stored hash against which the server can verify it.
+            let query = named_base(&old, version, text) + suffix;
+            let rotated = run
+                .reset(&query, "lost", json!("unknown"), 0, "hello!")
+                .await;
+            run.kill_server().await;
+            assert_ne!(rotated.epoch, old);
+            check_unwritten(&run, &rotated.epoch, "hello!", "dirty");
+            run.reopen().await;
+            let redial = run
+                .reset(
+                    &named_base(&old, 3, "hello!"),
+                    "lineage",
+                    json!(0),
+                    0,
+                    "hello!",
+                )
+                .await;
+            assert_eq!(redial.epoch, rotated.epoch);
+            let _current = run.resume(&rotated.epoch, 0, "hello!", &[]).await;
+            run.end().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_missing_or_damaged_metadata_preserves_journal_text_after_a_kill() {
+    bounded(2, async {
+        for missing in [true, false] {
+            let mut run = killed_append().await;
+            let old = run.page.epoch.clone();
+            let path = run.lineage().join("record");
+            if missing {
+                std::fs::remove_file(&path).expect("drop lineage record");
+            } else {
+                let mut record = read_json(&path);
+                let checksum = "0".repeat(64);
+                assert_ne!(record["sha256"], checksum);
+                record["sha256"] = json!(checksum);
+                std::fs::write(&path, record.to_string()).expect("corrupt image checksum");
+            }
+            run.reopen().await;
+            let page = run
+                .reset(
+                    &named_base(&old, 3, "hello!"),
+                    "lineage",
+                    json!(0),
+                    0,
+                    "hello!",
+                )
+                .await;
+            run.kill_server().await;
+            assert_ne!(page.epoch, old);
+            check_unwritten(&run, &page.epoch, "hello!", "dirty");
+            assert!(set_aside(run.store()).is_empty(), "the journal is valid");
+            run.reopen().await;
+            let _current = run.resume(&page.epoch, 0, "hello!", &[]).await;
+            run.end().await;
+        }
+    })
+    .await;
+}
+
+/// Receiving flush does not prove that the recovery pair is gone. A named
+/// registration waits for the flusher's slot, and the stopped store proves
+/// the clean image actually stands alone.
+async fn killed_clean() -> Run {
+    let mut run = Run::named().await;
+    run.page.echo(&edits()[..1]).await;
+    run.page.ack().await;
+    let flush = next_frame(&mut run.page.socket).await;
+    assert_eq!(flush["type"], "flush", "{flush}");
+    assert_eq!(flush["dirty"], false, "{flush}");
+    let _current = run.resume(&run.page.epoch, 1, "hello", &[]).await;
+    run.kill_server().await;
+    check_clean(&run, 1, "hello");
+    run
+}
+
+fn check_clean(run: &Run, version: u64, text: &str) {
+    let dir = records_dir(run.store());
+    assert!(read_record(&dir).is_none());
+    assert!(!dir
+        .join(format!("{DOC}.journal"))
+        .try_exists()
+        .expect("probe journal"));
+    let record = read_json(&run.lineage().join("record"));
+    let clean = record["images"]
+        .as_array()
+        .expect("images")
+        .iter()
+        .find(|image| image.get("owner") == Some(&Value::Null))
+        .expect("clean image");
+    assert_eq!(clean["id"], run.page.epoch);
+    assert_eq!(clean["version"], version);
+    assert_eq!(clean["checkpoint"]["version"], version);
+    assert_eq!(
+        clean["checkpoint"]["sha256"],
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(run.root.join(DOC)).expect("the published file"),
+        text
+    );
+}
+
+fn set_mtime(path: &Path, time: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open to stamp")
+        .set_modified(time)
+        .expect("stamp the file");
+    let actual = std::fs::metadata(path)
+        .expect("stamped file")
+        .modified()
+        .expect("file mtime");
+    assert_eq!(
+        actual, time,
+        "the filesystem must preserve the test timestamp"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_same_stat_offline_edit_advances_once_across_kills() {
+    bounded(3, async {
+        let mut run = killed_clean().await;
+        let epoch = run.page.epoch.clone();
+        run.reopen().await;
+        let _base = run.resume(&epoch, 0, FIRST_TEXT, &edits()[..1]).await;
+        let _head = run.resume(&epoch, 1, "hello", &[]).await;
+        run.kill_server().await;
+
+        let path = run.root.join(DOC);
+        let saved = std::fs::metadata(&path)
+            .expect("the clean file")
+            .modified()
+            .expect("saved time");
+        std::fs::write(&path, "HELLO").expect("an offline edit of equal length");
+        set_mtime(&path, saved);
+        run.reopen().await;
+        let old = named_base(&epoch, 1, "hello");
+        let page = run.reset(&old, "gap", json!(7), 2, "HELLO").await;
+        assert_eq!(page.epoch, epoch);
+        run.kill_server().await;
+        check_clean(&run, 2, "HELLO");
+
+        set_mtime(&path, saved + Duration::from_secs(10));
+        run.reopen().await;
+        let _head = run.resume(&epoch, 2, "HELLO", &[]).await;
+        let page = run.reset(&old, "gap", json!(7), 2, "HELLO").await;
+        assert_eq!(page.epoch, epoch);
+        run.end().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_legacy_unwritten_records_never_select_a_stale_clean_image() {
+    // Stable recovery hashes for "hello" and the empty string.
+    const HELLO: u64 = 0xa430_d846_80aa_bd0b;
+    const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+    bounded(2, async {
+        for conflicted in [false, true] {
+            let mut run = killed_clean().await;
+            let old = run.page.epoch.clone();
+            let (baseline, hash, lifecycle) = if conflicted {
+                ("", EMPTY, json!({"state": "conflicted", "conflict": {
+                    "id": "doc-1", "baseline_version": EMPTY, "disk_version": HELLO,
+                    "authority_version": 1, "disk_mtime_ns": null
+                }}))
+            } else {
+                ("hello", HELLO, json!({"state": "dirty"}))
+            };
+            // The version deliberately matches the stale clean image. An
+            // omitted journal on unwritten work cannot select a null owner.
+            let record = json!({
+                "format": 1, "kind": "document", "path": DOC, "authority": "local",
+                "authority_version": 1, "write_budget": 1024, "flushed_mtime_ns": null,
+                "baseline": { "content": baseline, "content_hash": hash, "mtime_ns": null, "authority_version": 0 },
+                "lifecycle": lifecycle
+            });
+            let dir = records_dir(run.store());
+            std::fs::create_dir_all(&dir).expect("the legacy store");
+            std::fs::write(dir.join(format!("{DOC}.json")), record.to_string()).expect("the legacy record");
+            run.reopen().await;
+            let page = run.reset(&named_base(&old, 1, "hello"), "lineage", json!(0), 0, "local").await;
+            run.kill_server().await;
+            assert_ne!(page.epoch, old);
+            check_unwritten(&run, &page.epoch, "local", lifecycle["state"].as_str().expect("state"));
+            run.reopen().await;
+            let _current = run.resume(&page.epoch, 0, "local", &[]).await;
+            let (_, snapshot) = Page::attach(&run.live.endpoint, "").await;
+            assert_eq!(snapshot["conflicted"], conflicted);
+            assert_eq!(snapshot["doc"], "local");
+            assert!(snapshot.get("landed").is_none());
+            assert!(snapshot.get("reset").is_none());
+            if conflicted {
+                let query = named_base(&page.epoch, 1, "local");
+                let rotated = run.reset(&query, "lost", json!("unknown"), 0, "local").await;
+                run.kill_server().await;
+                assert_ne!(rotated.epoch, page.epoch);
+                check_unwritten(&run, &rotated.epoch, "local", "conflicted");
+                run.reopen().await;
+                let _current = run.resume(&rotated.epoch, 0, "local", &[]).await;
+            }
+            run.end().await;
+        }
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

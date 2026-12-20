@@ -13,16 +13,12 @@
 //! session is attached. The snapshot or the catch-up follows it, or the
 //! `error` frame of a dial this route refuses.
 //!
-//! A version counts the updates of one session object, and a path gets a
-//! new object whenever its session is built again: after the reaper dropped
-//! a clean one, and after a restart. Every versioned frame therefore names
-//! its object by `epoch`, an opaque id minted with the object and never
-//! stored. A client names the id it holds beside the version it resumes
-//! from and on each push, so a number is never read against an object that
-//! did not issue it. The field is optional in both directions. A resume
-//! that names none gets a snapshot, which a client of the previous release,
-//! which names none, takes as it takes any; a push or a write that names
-//! none is judged as the previous release judges it.
+//! A version counts updates within a document lineage. Every versioned
+//! frame carries that lineage's opaque `epoch`, which can survive reaping
+//! and restart. A resume without both fields gets a snapshot. A named
+//! client also proves the text of its base and numbers its edits so it can
+//! settle an unanswered push. Unnamed clients may still omit the epoch on
+//! a push.
 //!
 //! The frame enums below ARE the wire contract the SPA's docSync layer
 //! builds against; the serde tests in this module pin every tag, field
@@ -32,16 +28,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{Sink, SinkExt, Stream};
 use serde::{Deserialize, Serialize};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::doc_sessions::changes::{ApplyError, UpdateJson};
-use crate::doc_sessions::{AttachError, DocAttachHandle, PushError, RefusedPush, Resume};
+use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
+use crate::doc_sessions::{AttachError, DocAttachHandle, OutItem, PushError, RefusedPush, Resume};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -53,25 +49,20 @@ pub struct DocQuery {
     h: Option<String>,
     /// Workspace-relative POSIX path of the document to attach.
     path: String,
-    /// The attaching window's `window_id`. Presence only: it labels this
-    /// attachment's cursor via the session roster. Collab identity is the
-    /// per-attachment `clientID` inside `push` frames, never `w` (two
-    /// panes of one window may attach the same doc).
+    /// The window labels this cursor. Two panes of one window can attach
+    /// the same document with distinct client ids.
     w: String,
-    /// Reconnect hint: the client's confirmed version. At or above the
-    /// session's log base it earns an incremental `updates` catch-up;
-    /// below the base or absent it earns a fresh `snapshot`.
+    /// A named attachment can settle its numbered edits on reconnect.
+    client: Option<String>,
+    /// A complete named base includes the hash of the synced UTF-8 text.
+    base_sha256: Option<String>,
+    /// Request a snapshot even when the log covers the base.
+    snapshot: Option<String>,
+    /// The confirmed version in the lineage named by `epoch`.
     version: Option<u64>,
-    /// The id of the session object `version` was read from. Another
-    /// object's id earns a `snapshot` whatever the version; this object's
-    /// id makes the incremental answer open with an `updates` frame, empty
-    /// when the client is current. Read only beside `version`.
-    #[serde(default)]
     epoch: Option<String>,
-    /// The file root the dial names. A session serves the workspace root
-    /// alone, as `names_another_root` says.
-    #[serde(default)]
-    root: Option<FileRoot>,
+    /// Even an unknown root must hear the permanent refusal after hello.
+    root: Option<String>,
     /// A draft's lifetime id. Carrying one names the draft root.
     #[serde(default)]
     draft_id: Option<String>,
@@ -91,29 +82,34 @@ pub(crate) fn names_another_root(root: Option<FileRoot>, draft_id: Option<&str>)
 const WORKSPACE_FILES_ONLY: &str = "document sessions serve workspace files only: \
      a draft is read and written through /api/fs with root=draft";
 
+/// CodeMirror's update with an optional document sequence number. Leave
+/// the number untyped until the attachment is known. A named peer gets
+/// `bad-seq` for an invalid value and an unnamed peer can send any value.
+/// The change grammar is structural on both paths. Effects are ignored.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct WireUpdate {
+    #[serde(rename = "clientID")]
+    pub(crate) client_id: String,
+    pub(crate) changes: ChangeSetJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) seq: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum ClientFrame {
     /// Submit local updates on top of `version` (the client's confirmed
     /// version). Accepted only when it matches the authority's current
-    /// version. ONE push in flight per client at a time. Update entries
-    /// are `{clientID, changes}` (`doc_sessions::changes::UpdateJson`,
-    /// which tolerates and drops a client `effects` field): the
-    /// ChangeSet section grammar is enforced by that type's serde, so a
-    /// malformed `changes` fails the frame decode and the error+close
-    /// path fires before the session is ever touched. `epoch` names the
-    /// session object the client believes it pushes into: another
-    /// object's id is refused with the `wrong-epoch` error and nothing is
-    /// applied.
+    /// version. Only one push is in flight per attachment. A malformed
+    /// `changes` rejects the entire frame before the session sees it.
     #[serde(rename = "push")]
     Push {
         version: u64,
         #[serde(default)]
         epoch: Option<String>,
-        updates: Vec<UpdateJson>,
+        updates: Vec<WireUpdate>,
     },
-    /// Explicit catch-up request from `version`. `epoch` is read as on a
-    /// resume: another object's id is answered with a snapshot.
+    /// An explicit pull from another lineage is answered with a snapshot.
     #[serde(rename = "pull")]
     Pull {
         version: u64,
@@ -171,8 +167,8 @@ pub(crate) enum ServerFrame {
     /// precision), null when the disk state is unknown. `size` is the
     /// saved file size paired with that token, omitted when unknown.
     /// `conflicted` mirrors the retained disk-conflict state so a fresh attach can
-    /// surface the resolve UI immediately. `epoch` names the session
-    /// object `version` counts in, here and on the three frames below.
+    /// surface the resolve UI immediately. Every versioned answer names
+    /// the lineage that issued its version.
     #[serde(rename = "snapshot")]
     Snapshot {
         path: String,
@@ -197,19 +193,24 @@ pub(crate) enum ServerFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
         cursors: Vec<PeerCursor>,
+        /// A named attach alone gets the cause of the reset and the
+        /// client's last recorded sequence number, or "unknown".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reset: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        landed: Option<serde_json::Value>,
     },
     /// Committed updates, broadcast to every attachment INCLUDING the
     /// sender: the own-clientID echo is the sender's confirmation
     /// (standard `@codemirror/collab` pattern). `version` is the base the
     /// first update applies to; each socket sees strictly increasing,
-    /// gapless versions. A resume that named this object's id is answered
-    /// with one of these first, with no update in it when the client is
-    /// current: it is the frame that says which object answers.
+    /// gapless versions. An incremental resume opens with one of these
+    /// frames even when the client is current and the array is empty.
     #[serde(rename = "updates")]
     Updates {
         version: u64,
         epoch: String,
-        updates: Vec<UpdateJson>,
+        updates: Vec<WireUpdate>,
     },
     /// The in-flight push committed; `version` is the authority version
     /// after the commit.
@@ -221,6 +222,14 @@ pub(crate) enum ServerFrame {
     /// re-push.
     #[serde(rename = "push-stale")]
     PushStale { version: u64, epoch: String },
+    /// The named push could not be recorded. Keep the socket open and
+    /// the edits pending for retry.
+    #[serde(rename = "push-failed")]
+    PushFailed {
+        version: u64,
+        epoch: String,
+        message: String,
+    },
     /// A peer's cursor moved. Same fields as a `snapshot.cursors` entry.
     #[serde(rename = "cursor")]
     Cursor {
@@ -311,33 +320,50 @@ pub async fn api_doc_ws(
             holder,
             window,
             "document",
-            move |mut socket, client| async move {
+            move |socket, client| async move {
                 let _client = client;
-                // The hello is the first frame of every accepted upgrade: nothing
-                // that can take time or fail runs between the upgrade and it. The
-                // look for the workspace ran before the upgrade and its answer is
-                // read after the hello. A peer that is already gone gets no
-                // session.
-                if !send_hello(&mut socket).await {
-                    return;
-                }
-                // Ahead of the workspace's answer: a tenant with no workspace
-                // tells a dial to come back, and no redial of this one can attach.
-                // The reason is the one a page stops redialing on.
-                if names_another_root(query.root, query.draft_id.as_deref()) {
-                    error_close(&mut socket, WORKSPACE_FILES_ONLY, "attach-failed").await;
-                    return;
-                }
-                match workspace {
-                    Ok(workspace) => {
-                        doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await
-                    }
-                    Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
-                }
+                upgraded_ws(socket, state, workspace, query).await;
             },
         )
     })
     .into_response()
+}
+
+async fn upgraded_ws<S>(
+    mut socket: S,
+    state: Arc<AppState>,
+    workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
+    query: DocQuery,
+) where
+    S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    // Even a refused dial must open with hello. A permanent refusal takes
+    // precedence over the temporary absence of a workspace.
+    if !send_hello(&mut socket).await {
+        return;
+    }
+    if query.draft_id.is_some() || !matches!(query.root.as_deref(), None | Some("workspace")) {
+        error_close(&mut socket, WORKSPACE_FILES_ONLY, "attach-failed").await;
+        return;
+    }
+    if query.snapshot.as_deref().is_some_and(|flag| flag != "1") {
+        error_close(&mut socket, "snapshot must be 1", "attach-failed").await;
+        return;
+    }
+    match workspace {
+        Ok(workspace) => doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await,
+        Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
+    }
+}
+
+/// Drive the same upgrade and socket pump over a schedule's transport.
+#[cfg(test)]
+pub(crate) async fn schedule_ws<S>(socket: S, state: Arc<AppState>, query: DocQuery)
+where
+    S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    let workspace = state.try_workspace();
+    upgraded_ws(socket, state, workspace, query).await;
 }
 
 /// How long a document socket has, from the instant it read a push frame,
@@ -362,9 +388,22 @@ enum Answer {
     /// The push was refused: its answer is the error frame, with what the
     /// page is told, and the close.
     Refused(RefusedPush),
+    /// The outbox owns the error and close. Keep the answer's bound while
+    /// writing all preceding frames and both parts of the terminal item.
+    Closing,
 }
 
 impl Owed {
+    fn closing(handle: &DocAttachHandle, by: Instant, message: &str, reason: &'static str) -> Self {
+        // The state lock chooses whichever error ended this attachment
+        // first. If already sealed or detached, drain the original ending.
+        handle.error_close(error_frame(message, reason), 1008, reason);
+        Self {
+            by,
+            answer: Answer::Closing,
+        }
+    }
+
     fn running(&self) -> bool {
         matches!(self.answer, Answer::Running(_))
     }
@@ -422,7 +461,7 @@ fn spawn_push(
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     version: u64,
     epoch: Option<String>,
-    updates: Vec<UpdateJson>,
+    updates: Vec<WireUpdate>,
 ) -> JoinHandle<Result<u64, RefusedPush>> {
     let handle = Arc::clone(handle);
     tokio::spawn(async move {
@@ -431,7 +470,7 @@ fn spawn_push(
             Err(e) => Err(e),
         };
         handle
-            .push_read_at(
+            .push_wire_at(
                 read_at.into_std(),
                 workspace,
                 version,
@@ -442,33 +481,38 @@ fn spawn_push(
     })
 }
 
-/// What a test has the socket of the tenant over a root wait once, between
-/// reading a push's frame and starting its task, and the flag set once it
-/// waited.
+/// Tests can hold a push between the socket reading its frame and the task
+/// starting, until a deadline or a competing attach has passed.
 #[cfg(test)]
-type PushTaskWaits =
-    std::collections::HashMap<std::path::PathBuf, (Duration, Arc<std::sync::atomic::AtomicBool>)>;
+type PushTaskWaits = std::collections::HashMap<
+    std::path::PathBuf,
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
 
 /// Test seam: the waits of [`PushTaskWaits`], keyed by the tenant's root.
 #[cfg(test)]
 static TEST_PUSH_TASK_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Have the next push a socket of the tenant over `root` reads start its
-/// task `wait` after its frame's read, as a runtime that polls the task late
-/// would; the flag answered is set once the socket waited.
+/// Signal the read of the next push on this tenant, then wait for release.
 #[cfg(test)]
 fn test_wait_before_next_push_task(
     root: &std::path::Path,
-    wait: Duration,
-) -> Arc<std::sync::atomic::AtomicBool> {
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (signal, read) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
     TEST_PUSH_TASK_WAITS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(root, (wait, Arc::clone(&waited)));
-    waited
+        .insert(root, (signal, released));
+    (read, release)
 }
 
 /// The wait [`test_wait_before_next_push_task`] set for `state`'s tenant,
@@ -481,9 +525,9 @@ async fn wait_before_push_task(state: &AppState) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .remove(&root);
-    if let Some((wait, waited)) = taken {
-        waited.store(true, Ordering::SeqCst);
-        tokio::time::sleep(wait).await;
+    if let Some((signal, released)) = taken {
+        let _ = signal.send(());
+        let _ = released.await;
     }
 }
 
@@ -574,7 +618,15 @@ async fn doc_ws<S>(
     });
     let mut handle = match state
         .doc_sessions
-        .attach(&workspace, &query.path, &query.w, resume)
+        .attach_wire(
+            &workspace,
+            &query.path,
+            &query.w,
+            resume,
+            query.client.as_deref(),
+            query.base_sha256.as_deref(),
+            query.snapshot.is_some(),
+        )
         .await
     {
         Ok(handle) => handle,
@@ -594,7 +646,7 @@ async fn doc_ws<S>(
     // keep a storage reset or a metadata import from draining it. Nothing
     // the socket does from here reads the workspace.
     drop(workspace);
-    let mut frames = handle.take_frames();
+    let mut frames = handle.take_items();
     // Shared with the task of a push, which holds it until the push settles.
     let handle = Arc::new(handle);
     let mut shutdown_rx = state.shutdown_rx.clone();
@@ -609,10 +661,8 @@ async fn doc_ws<S>(
     // transport ends. It waits for that close until this instant, or until
     // the tenant's tasks have ended without it.
     let mut shutting_down: Option<Instant> = None;
-    // The frames taken from the outbox and written to the socket. Frames the
-    // route writes by itself (`hello`, an error and its close, the shutdown's
-    // own frames, a close) are not counted: the count is compared with an
-    // answer's position in the outbox.
+    // Count only outbox positions. A terminal item owns both the error and
+    // the close, and no further position can follow it.
     let mut written: u64 = 0;
     // The answer of the push read last, from the instant its frame was read
     // until the socket holds it. No client frame is read meanwhile, so one
@@ -625,16 +675,22 @@ async fn doc_ws<S>(
             answer: Answer::Refused(refused),
         }) = &owed
         {
-            // A refused push's answer, the error frame and the close, is
-            // owed by the same bound; past it the socket is dropped. The
-            // frame's message is what the page is told, its reason the
-            // error's.
             let reason = push_error_reason(refused.error());
-            refuse_by(&mut socket, refused.told(), reason, *by).await;
-            break;
+            owed = Some(Owed::closing(&handle, *by, refused.told(), reason));
         }
         let due = owed.as_ref().map(|owed| owed.by);
         let running = owed.as_ref().is_some_and(Owed::running);
+        // A select guard alone is checked just once. If the socket and
+        // terminal item wake together, polling the socket could consume a
+        // client close and prevent delivery of the queued refusal. The
+        // outbox wakes this select when the attachment ends.
+        let incoming = std::future::poll_fn(|cx| {
+            if handle.terminated() {
+                std::task::Poll::Pending
+            } else {
+                std::pin::Pin::new(&mut socket).poll_next(cx)
+            }
+        });
         tokio::select! {
             biased;
             changed = shutdown_rx.changed(), if shutting_down.is_none() => {
@@ -644,8 +700,12 @@ async fn doc_ws<S>(
                     );
                 }
             }
-            msg = socket.next(), if shutting_down.is_none() && owed.is_none() => {
+            msg = incoming, if shutting_down.is_none() && owed.is_none() => {
                 let read_at = Instant::now();
+                // A replacement can end this attachment while select waits.
+                if handle.terminated() {
+                    continue;
+                }
                 let Some(msg) = msg else { break };
                 match msg {
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {
@@ -676,25 +736,23 @@ async fn doc_ws<S>(
                             // A frame this route cannot parse means a
                             // desynced or drifted peer: per the contract,
                             // error loudly and close, never a silent drop.
-                            error_close(
-                                &mut socket,
+                            owed = Some(Owed::closing(
+                                &handle,
+                                read_at + answer_limit,
                                 &format!("invalid doc frame: {e}"),
                                 "malformed-frame",
-                            )
-                            .await;
-                            break;
+                            ));
                         }
                     },
                     // The contract is JSON text frames only; binary is a
                     // drifted peer, same loud path as malformed JSON.
                     Ok(Message::Binary(_)) => {
-                        error_close(
-                            &mut socket,
+                        owed = Some(Owed::closing(
+                            &handle,
+                            read_at + answer_limit,
                             "binary frames are not in the doc contract",
                             "malformed-frame",
-                        )
-                        .await;
-                        break;
+                        ));
                     }
                     Ok(Message::Close(_)) => {
                         super::flush_client_close(&mut socket).await;
@@ -717,7 +775,7 @@ async fn doc_ws<S>(
                     // Frames are pre-serialized under the session state
                     // lock; forward verbatim so per-socket order stays
                     // version-consistent.
-                    Some(raw) => {
+                    Some(OutItem::Frame(raw)) => {
                         let wrote = write(&mut socket, Message::text(raw), &mut owed, written).await;
                         if wrote != Wrote::Sent {
                             break;
@@ -726,6 +784,20 @@ async fn doc_ws<S>(
                         if owed.as_ref().is_some_and(|owed| owed.written_by(written)) {
                             owed = None;
                         }
+                    }
+                    Some(OutItem::ErrorClose { frame, code, reason }) => {
+                        // This item settles even a raced push. Do not wait
+                        // for its task or let a late result send a refusal.
+                        owed = Some(Owed {
+                            by: due.unwrap_or_else(|| Instant::now() + answer_limit),
+                            answer: Answer::Closing,
+                        });
+                        for part in goodbye(frame, code, reason) {
+                            if write(&mut socket, part, &mut owed, written).await != Wrote::Sent {
+                                break;
+                            }
+                        }
+                        break;
                     }
                     // Outbox senders gone: registry teardown (`closed`
                     // was the final frame, but for the process's exit) or
@@ -743,6 +815,9 @@ async fn doc_ws<S>(
             () = super::editor_close_unanswered(shutting_down, &mut tasks_ended),
                 if shutting_down.is_some() =>
             {
+                if handle.terminated() {
+                    continue;
+                }
                 // The close's frames did not come: the page hears what the
                 // session shows of its text, then, at a close for good,
                 // that its live editing ended, as the close would have said;
@@ -780,6 +855,10 @@ async fn doc_ws<S>(
 /// Map a rejected push onto the contract's `error.reason` values.
 fn push_error_reason(e: &PushError) -> &'static str {
     match e {
+        PushError::Superseded => "superseded",
+        PushError::BadSeq => "bad-seq",
+        PushError::BehindReceipt => "behind-receipt",
+        PushError::VersionOverflow => "version-overflow",
         PushError::ReservedClientId(_) => "reserved-client-id",
         PushError::Apply(ApplyError::DocTooLarge { .. }) => "doc-too-large",
         PushError::Apply(_) => "bad-changeset",
@@ -795,7 +874,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
 /// Send the opening `hello`, naming [`DURABLE_ACK`]. False when the peer is
 /// already gone. A frame that cannot be serialized falls back to a bare
 /// `hello`, which promises nothing.
-async fn send_hello(socket: &mut WebSocket) -> bool {
+async fn send_hello<S: Sink<Message> + Unpin>(socket: &mut S) -> bool {
     let hello = ServerFrame::Hello {
         caps: &[DURABLE_ACK],
     };
@@ -803,52 +882,32 @@ async fn send_hello(socket: &mut WebSocket) -> bool {
     socket.send(Message::text(frame)).await.is_ok()
 }
 
-/// The contract's loud goodbye: an `error` frame naming the reason,
-/// then a policy-violation close. Send failures are ignored (the peer
-/// may already be gone); dropping the attach handle afterwards is what
-/// actually detaches.
+/// Before registration there is no outbox. A failed dial sends the error
+/// and its policy close directly.
 async fn error_close<S>(socket: &mut S, message: &str, reason: &'static str)
 where
     S: Sink<Message> + Unpin,
 {
-    for frame in goodbye(message, reason) {
+    for frame in goodbye(error_frame(message, reason), 1008, reason) {
         let _ = socket.send(frame).await;
     }
 }
 
-/// A refused push's answer, [`error_close`]'s two frames, each handed to the
-/// transport only while `by` has not passed ([`bounded_send`]): once it has,
-/// or a send fails, nothing more is sent.
-async fn refuse_by<S>(socket: &mut S, message: &str, reason: &'static str, by: Instant)
-where
-    S: Sink<Message> + Unpin,
-{
-    for frame in goodbye(message, reason) {
-        let mut send = socket.send(frame);
-        let sent = tokio::select! {
-            biased;
-            sent = bounded_send(&mut send, by) => sent,
-            () = tokio::time::sleep_until(by) => None,
-        };
-        if !matches!(sent, Some(Ok(()))) {
-            return;
-        }
-    }
+fn error_frame(message: &str, reason: &'static str) -> String {
+    serde_json::to_string(&ServerFrame::Error {
+        message: message.to_string(),
+        reason,
+    })
+    .expect("an error frame has only string fields")
 }
 
 /// The frames of the contract's loud goodbye: an `error` frame naming the
 /// reason, then a policy-violation close.
-fn goodbye(message: &str, reason: &'static str) -> [Message; 2] {
-    let frame = ServerFrame::Error {
-        message: message.to_string(),
-        reason,
-    };
+fn goodbye(frame: String, code: u16, reason: &'static str) -> [Message; 2] {
     [
-        Message::text(serde_json::to_string(&frame).unwrap_or_else(|e| {
-            format!(r#"{{"type":"error","message":"serialize failed: {e}"}}"#)
-        })),
+        Message::text(frame),
         Message::Close(Some(CloseFrame {
-            code: 1008,
+            code,
             reason: reason.into(),
         })),
     ]
@@ -857,7 +916,7 @@ fn goodbye(message: &str, reason: &'static str) -> [Message; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc_sessions::changes::{apply_all, replace_diff, utf16_len};
+    use crate::doc_sessions::changes::{apply_all, replace_diff, utf16_len, UpdateJson};
     use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry};
     use crate::self_writes::SelfWrites;
     use chan_workspace::{WatchEvent, WatchKind, Workspace};
@@ -1024,6 +1083,9 @@ mod tests {
                     h: None,
                     path: "a.md".to_string(),
                     w: "win-1".to_string(),
+                    client: None,
+                    base_sha256: None,
+                    snapshot: None,
                     version: None,
                     epoch: None,
                     root: None,
@@ -1535,14 +1597,14 @@ mod tests {
         async fn a_push_whose_task_starts_past_its_deadline_writes_nothing_and_is_refused() {
             let (_cfg, root, state) = note_state();
             state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
-            let waited = test_wait_before_next_push_task(
-                root.path(),
-                PUSH_DEADLINE + Duration::from_millis(200),
-            );
+            let (read, release) = test_wait_before_next_push_task(root.path());
             let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
             let opened = route.next().await;
             let (counting, reached) = store_reaches(&state);
             route.send(append(0, 9));
+            tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+            tokio::time::sleep(PUSH_DEADLINE + Duration::from_millis(200)).await;
+            release.send(()).unwrap();
             let answered = (
                 route.next().await,
                 next_with_reason(&mut route).await,
@@ -1557,7 +1619,6 @@ mod tests {
             assert_eq!(
                 (
                     opened,
-                    waited.load(Ordering::SeqCst),
                     answered,
                     ended,
                     reached.load(Ordering::SeqCst),
@@ -1565,7 +1626,6 @@ mod tests {
                 ),
                 (
                     "snapshot".to_string(),
-                    true,
                     (
                         "read".to_string(),
                         "error not-recorded".to_string(),
@@ -1575,8 +1635,8 @@ mod tests {
                     0,
                     Some("one note\n")
                 ),
-                "(the opening, the socket waited before the push's task, what the transport \
-                 saw, the socket ended, the stages reached in the store, the session's text)"
+                "(the opening, what the transport saw, the socket ended, the stages reached \
+                 in the store, the session's text)"
             );
         }
 
@@ -1648,6 +1708,9 @@ mod tests {
                 h: None,
                 path: "a.md".to_string(),
                 w: "win-1".to_string(),
+                client: None,
+                base_sha256: None,
+                snapshot: None,
                 version: None,
                 epoch: None,
                 root: None,
@@ -1691,6 +1754,112 @@ mod tests {
                 (vec!["error".to_string()], true),
                 "(what the transport took after the push's read, the socket ended)"
             );
+        }
+
+        /// Leave a read pending, then wake both the client input and the
+        /// terminal item before the next poll of the socket pump.
+        #[tokio::test]
+        async fn a_pending_socket_read_stops_polling_on_supersession() {
+            let (_cfg, _root, state) = note_state();
+            let (page, from_page) = mpsc::unbounded_channel();
+            let (told, mut seen) = mpsc::unbounded_channel();
+            let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(TAKES_ALL)));
+            let query =
+                serde_json::from_str(r#"{"path":"a.md","w":"win-1","client":"c"}"#).unwrap();
+            let mut pump = Box::pin(schedule_ws(pipe, Arc::clone(&state), query));
+            for expected in ["hello", "snapshot"] {
+                tokio::select! {
+                    biased;
+                    () = &mut pump => panic!("pump ended before {expected}"),
+                    event = seen.recv() => assert_eq!(named(&event.unwrap()), expected),
+                    () = tokio::time::sleep(WAIT) => panic!("no {expected}"),
+                }
+            }
+            assert!(futures::poll!(pump.as_mut()).is_pending());
+            let workspace = state.try_workspace().unwrap();
+            let _replacement = state
+                .doc_sessions
+                .attach_wire(&workspace, "a.md", "win-2", None, Some("c"), None, false)
+                .await
+                .unwrap();
+            page.send(Message::Close(None)).unwrap();
+            tokio::time::timeout(WAIT, pump).await.unwrap();
+            let remaining: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok())
+                .map(|event| named(&event))
+                .collect();
+            assert_eq!(remaining, ["error", "close 1008"]);
+        }
+
+        /// A real client stops reading at the first close. This transport
+        /// counts every send, including any attempted second close, while a
+        /// committed push still awaits delivery.
+        #[tokio::test]
+        async fn a_terminal_item_follows_the_owed_echo_and_ok_and_closes_exactly_once() {
+            for reason in ["superseded", "wrong-epoch"] {
+                let (_cfg, _root, state) = note_state();
+                let (_peer, mut frames) = peer(&state, "peer").await;
+                let opening: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                let epoch = epoch_of(&opening);
+                let (page, from_page) = mpsc::unbounded_channel();
+                let (told, seen) = mpsc::unbounded_channel();
+                let taking = Arc::new(Semaphore::new(2));
+                let pipe = Pipe::new(from_page, told, Arc::clone(&taking));
+                let query =
+                    serde_json::from_str(r#"{"path":"a.md","w":"win-1","client":"c"}"#).unwrap();
+                let ended = tokio::spawn(schedule_ws(pipe, Arc::clone(&state), query));
+                let mut route = Route { page, seen, ended };
+                assert_eq!(route.next().await, "hello");
+                assert_eq!(route.next().await, "snapshot");
+                let push = serde_json::json!({
+                    "type":"push", "version":0, "epoch":epoch,
+                    "updates":[{"clientID":"c","seq":1,"changes":[9,[0,"x"]]}],
+                });
+                route.send(push.to_string());
+                assert_eq!(route.next().await, "read");
+                assert_eq!(next_queued(&mut frames).await, "updates");
+
+                let workspace = state.try_workspace().unwrap();
+                let (client, resume) = if reason == "superseded" {
+                    ("c", None)
+                } else {
+                    (
+                        "other",
+                        Some(Resume {
+                            version: 2,
+                            epoch: Some(&epoch),
+                        }),
+                    )
+                };
+                let _replacement = state
+                    .doc_sessions
+                    .attach_wire(
+                        &workspace,
+                        "a.md",
+                        "win-2",
+                        resume,
+                        Some(client),
+                        Some(&"0".repeat(64)),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                // Once ended, the old socket must not take another input,
+                // even one that would normally generate its own refusal.
+                route.send("malformed".into());
+                taking.add_permits(TAKES_ALL);
+                assert_eq!(route.next().await, "updates");
+                assert_eq!(route.next().await, "push-ok");
+                assert_eq!(
+                    next_with_reason(&mut route).await,
+                    format!("error {reason}")
+                );
+                assert_eq!(route.next().await, "close 1008");
+                tokio::time::timeout(WAIT, &mut route.ended)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(route.rest(), Vec::<String>::new(), "{reason}");
+            }
         }
 
         /// A socket whose task is cancelled while its push's step is held in
@@ -2299,6 +2468,8 @@ mod tests {
     fn server_snapshot_pins_the_wire_shape() {
         let full = ServerFrame::Snapshot {
             path: "notes/a.md".into(),
+            reset: None,
+            landed: None,
             version: 3,
             epoch: "0123456789abcdef0123456789abcdef".into(),
             doc: "hi".into(),
@@ -2324,6 +2495,8 @@ mod tests {
         // omitted; the client stamps savedMtimeNs unconditionally.
         let unknown = ServerFrame::Snapshot {
             path: "a".into(),
+            reset: None,
+            landed: None,
             version: 0,
             epoch: "e".into(),
             doc: String::new(),
@@ -2350,6 +2523,8 @@ mod tests {
         ] {
             let conflicted = ServerFrame::Snapshot {
                 path: "a".into(),
+                reset: None,
+                landed: None,
                 version: 1,
                 epoch: "e".into(),
                 doc: "mine".into(),
@@ -2402,9 +2577,9 @@ mod tests {
 
     #[test]
     fn server_updates_and_push_acks_pin_the_wire_shape() {
-        // Round-trip through UpdateJson: the broadcast serialization must
+        // Round-trip through WireUpdate: the broadcast serialization must
         // stay byte-identical to the client's `ChangeSet.toJSON()` form.
-        let entry: UpdateJson =
+        let entry: WireUpdate =
             serde_json::from_value(serde_json::json!({"clientID":"$disk","changes":[2,[1,"z"]]}))
                 .unwrap();
         let updates = ServerFrame::Updates {
@@ -2439,6 +2614,26 @@ mod tests {
                 epoch: "e".into(),
             }),
             r#"{"type":"push-stale","version":9,"epoch":"e"}"#
+        );
+        assert_eq!(
+            enc(&ServerFrame::PushFailed {
+                version: 9,
+                epoch: "e".into(),
+                message: "write failed".into(),
+            }),
+            r#"{"type":"push-failed","version":9,"epoch":"e","message":"write failed"}"#
+        );
+        let entry: WireUpdate = serde_json::from_str(
+            r#"{"clientID":"c","seq":9007199254740991,"changes":[2],"effects":[true]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            enc(&ServerFrame::Updates {
+                version: 9,
+                epoch: "e".into(),
+                updates: vec![entry],
+            }),
+            r#"{"type":"updates","version":9,"epoch":"e","updates":[{"clientID":"c","changes":[2],"seq":9007199254740991}]}"#
         );
     }
 
@@ -2843,7 +3038,12 @@ mod tests {
     async fn a_draft_id_alone_and_the_filesystem_root_are_refused_as_the_draft_root_is() {
         let (_cfg, _root, state) = draft_spelling_state(Some("user text\n"));
         let (address, server) = serve(state.clone()).await;
-        for tag in ["root=draft", "draft_id=d1", "root=filesystem"] {
+        for tag in [
+            "root=draft",
+            "draft_id=d1",
+            "root=filesystem",
+            "root=elsewhere",
+        ] {
             assert_root_refusal(address, &format!("path=untitled/draft.md&w=win-1&{tag}")).await;
             assert!(
                 state.doc_sessions.get(DRAFT_SPELLING).is_none(),
@@ -2881,21 +3081,20 @@ mod tests {
         server.abort();
     }
 
-    /// A root the server does not know is a request error: the handshake is
-    /// refused before any upgrade.
+    /// Structural query errors fail before the upgrade.
     #[tokio::test]
-    async fn a_dial_naming_an_unknown_root_fails_the_handshake() {
+    async fn a_dial_naming_a_non_numeric_version_fails_the_handshake() {
         let (_cfg, _root, state) = draft_spelling_state(Some("user text\n"));
         let (address, server) = serve(state).await;
         let dial = tokio_tungstenite::connect_async(format!(
-            "ws://{address}/api/doc/ws?path=untitled/draft.md&w=win-1&root=elsewhere"
+            "ws://{address}/api/doc/ws?path=untitled/draft.md&w=win-1&version=invalid"
         ))
         .await;
         match dial {
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 assert_eq!(response.status().as_u16(), 400);
             }
-            Ok(_) => panic!("a dial naming an unknown root upgraded"),
+            Ok(_) => panic!("a dial naming an invalid version upgraded"),
             Err(other) => panic!("expected the handshake refused with a status, got {other:?}"),
         }
         server.abort();
@@ -2963,6 +3162,20 @@ mod tests {
             .expect("send a client frame");
     }
 
+    async fn assert_policy_close(client: &mut Client, reason: &str) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
+
+        let close = tokio::time::timeout(ATTACH_WINDOW, client.next())
+            .await
+            .expect("a policy close after the error");
+        let Some(Ok(Sent::Close(Some(frame)))) = close else {
+            panic!("expected a policy close, got {close:?}");
+        };
+        assert_eq!(u16::from(frame.code), 1008);
+        assert_eq!(frame.reason.as_str(), reason);
+    }
+
     /// A first attach of the note: the socket after its hello and snapshot,
     /// and the snapshot.
     async fn attach_note(address: std::net::SocketAddr) -> (Client, Value) {
@@ -2971,6 +3184,356 @@ mod tests {
         let snapshot = next_frame(&mut client).await;
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
         (client, snapshot)
+    }
+
+    async fn open_note_with(address: std::net::SocketAddr, extra: &str) -> (Client, Value) {
+        let mut client = dial_query(address, &format!("path=a.md&w=win-1&{extra}")).await;
+        assert_eq!(next_texts(&mut client, 1).await, [HELLO]);
+        let opening = next_frame(&mut client).await;
+        (client, opening)
+    }
+
+    async fn assert_push_refused(client: &mut Client, push: &Value, reason: &str) {
+        send_text(client, push.to_string()).await;
+        let error = next_frame(client).await;
+        assert_eq!(error["type"], "error", "{push}: {error}");
+        assert_eq!(error["reason"], reason, "{push}: {error}");
+        assert_policy_close(client, reason).await;
+    }
+
+    #[tokio::test]
+    async fn named_attach_validates_client_snapshot_and_complete_base_after_hello() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        for extra in [
+            "client=",
+            "client=a.b",
+            "client=%C3%A9",
+            &format!("client={}", "a".repeat(65)),
+            "snapshot=0",
+            "snapshot=true",
+            "client=c&epoch=e&version=0",
+            "client=c&epoch=e&version=0&base_sha256=",
+            "client=c&epoch=e&version=0&base_sha256=1234",
+            &format!("client=c&epoch=e&version=0&base_sha256={}", "z".repeat(64)),
+        ] {
+            let (mut client, error) = open_note_with(address, extra).await;
+            assert_eq!(error["type"], "error", "{extra}: {error}");
+            assert_eq!(error["reason"], "attach-failed", "{extra}: {error}");
+            assert_policy_close(&mut client, "attach-failed").await;
+            assert!(state.doc_sessions.get("a.md").is_none(), "{extra}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn named_snapshots_classify_partial_forced_and_mismatched_bases() {
+        use sha2::Digest;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let name = format!("A_0-{}", "a".repeat(60));
+        let (_, first) = open_note_with(
+            address,
+            &format!("client={name}&version=0&base_sha256=bad&mtime_ns=bad"),
+        )
+        .await;
+        let epoch = epoch_of(&first);
+        assert_eq!(
+            first,
+            serde_json::json!({
+                "type":"snapshot", "path":"a.md", "version":0, "epoch":epoch,
+                "doc":"one note\n", "dirty":false, "conflicted":false,
+                "mtime_ns":first["mtime_ns"], "size":9, "cursors":[],
+                "reset":"first", "landed":0,
+            }),
+        );
+        let base = format!("client={name}&epoch={epoch}&version=0");
+        let hash = format!("{:X}", sha2::Sha256::digest(b"one note\n"));
+        let (_, answer) = open_note_with(address, &format!("{base}&base_sha256={hash}")).await;
+        assert_eq!(
+            answer,
+            serde_json::json!({"type":"updates","version":0,"epoch":epoch,"updates":[]}),
+        );
+        let (_, gap) =
+            open_note_with(address, &format!("{base}&base_sha256={hash}&snapshot=1")).await;
+        let mut expected = first;
+        expected["reset"] = "gap".into();
+        assert_eq!(gap, expected);
+
+        let (_, lost) = open_note_with(
+            address,
+            &format!("{base}&base_sha256={}&snapshot=1", "0".repeat(64)),
+        )
+        .await;
+        assert_ne!(epoch_of(&lost), epoch);
+        expected["epoch"] = lost["epoch"].clone();
+        expected["reset"] = "lost".into();
+        expected["landed"] = "unknown".into();
+        assert_eq!(lost, expected);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_bad_seq_is_fatal_only_for_named_pushes_and_unnamed_echoes_omit_it() {
+        use serde_json::json;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut legacy, opening) = attach_note(address).await;
+        let epoch = epoch_of(&opening);
+        assert!(opening.get("landed").is_none() && opening.get("reset").is_none());
+        for (version, seq) in [
+            None,
+            Some(Value::Null),
+            Some(json!("1")),
+            Some(json!({"n":1})),
+            Some(json!([1])),
+            Some(json!(true)),
+            Some(json!(-1)),
+            Some(json!(0)),
+            Some(json!(1.5)),
+            Some(json!(9007199254740992_u64)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut named, snapshot) = open_note_with(address, "client=c").await;
+            assert_eq!(snapshot["version"], version, "{snapshot}");
+            assert_eq!(snapshot["landed"], 0, "{snapshot}");
+            let mut update = json!({"clientID":"c","changes":[9]});
+            if let Some(seq) = &seq {
+                update["seq"] = seq.clone();
+            }
+            let mut push =
+                json!({"type":"push","version":version,"epoch":epoch,"updates":[update]});
+            assert_push_refused(&mut named, &push, "bad-seq").await;
+
+            push["updates"][0]["clientID"] = "legacy".into();
+            send_text(&mut legacy, push.to_string()).await;
+            assert_eq!(
+                next_frame(&mut legacy).await,
+                json!({"type":"updates","version":version,"epoch":epoch,
+                    "updates":[{"clientID":"legacy","changes":[9]}]}),
+                "{seq:?}",
+            );
+            assert_eq!(
+                next_frame(&mut legacy).await,
+                json!({"type":"push-ok","version":version + 1,"epoch":epoch}),
+                "{seq:?}",
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn named_push_checks_reserved_author_then_epoch_then_the_whole_batch_before_version() {
+        use serde_json::json;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut legacy, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        let (mut named, _) = open_note_with(address, "client=c").await;
+        let mut push =
+            json!({"type":"push","version":0,"updates":[{"clientID":"c","changes":[9]}]});
+        assert_push_refused(&mut legacy, &push, "reserved-client-id").await;
+        assert_push_refused(&mut named, &push, "wrong-epoch").await;
+        let (mut named, _) = open_note_with(address, "client=c").await;
+        push["updates"][0]["clientID"] = "$disk".into();
+        assert_push_refused(&mut named, &push, "reserved-client-id").await;
+
+        let first = json!({"clientID":"c","seq":2,"changes":[9,[0,"x"]]});
+        for (author, seq) in [("other", 3), ("c", 1), ("c", 2), ("c", 4)] {
+            for version in [0, 1] {
+                let (mut named, opening) = open_note_with(address, "client=c").await;
+                assert_eq!(opening["version"], 0);
+                assert_eq!(opening["doc"], "one note\n");
+                assert_eq!(opening["landed"], 0);
+                let push = json!({
+                    "type":"push","version":version,"epoch":epoch,
+                    "updates":[first,{"clientID":author,"seq":seq,"changes":[10]}],
+                });
+                assert_push_refused(&mut named, &push, "bad-seq").await;
+            }
+        }
+        let (_, opening) = open_note_with(address, "client=c").await;
+        assert_eq!(opening["version"], 0);
+        assert_eq!(opening["doc"], "one note\n");
+        assert_eq!(opening["landed"], 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_pushes_keep_their_numbers_and_at_head_the_receipt_precedes_apply() {
+        use serde_json::json;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let (mut legacy, opening) = attach_note(address).await;
+        let epoch = epoch_of(&opening);
+        let (mut named, _) = open_note_with(address, "client=c").await;
+        // The first entry maps to no change but still consumes one number
+        // and one version. Numbers between batches may have been retired.
+        for (base, updates, head) in [
+            (
+                0,
+                json!([
+                    {"clientID":"c","seq":1,"changes":[9]},
+                    {"clientID":"c","seq":2,"changes":[9,[0,"x"]]},
+                ]),
+                2,
+            ),
+            (
+                2,
+                json!([{"clientID":"c","seq":7,"changes":[10,[0,"y"]]}]),
+                3,
+            ),
+        ] {
+            let mut push = json!({"type":"push","version":0,"epoch":epoch,"updates":updates});
+            if base != 0 {
+                send_text(&mut named, push.to_string()).await;
+                assert_eq!(
+                    next_frame(&mut named).await,
+                    json!({"type":"push-stale","version":base,"epoch":epoch}),
+                );
+                push["version"] = base.into();
+            }
+            send_text(&mut named, push.to_string()).await;
+            let echo = json!({"type":"updates","version":base,"epoch":epoch,"updates":updates});
+            assert_eq!(next_frame(&mut named).await, echo);
+            assert_eq!(next_frame(&mut legacy).await, echo);
+            assert_eq!(
+                next_frame(&mut named).await,
+                json!({"type":"push-ok","version":head,"epoch":epoch}),
+            );
+        }
+        let (_, resumed) = open_note_with(
+            address,
+            &format!("epoch={epoch}&version=2&base_sha256=ignored"),
+        )
+        .await;
+        assert_eq!(
+            resumed,
+            json!({"type":"updates","version":2,"epoch":epoch,
+            "updates":[{"clientID":"c","seq":7,"changes":[10,[0,"y"]]}]})
+        );
+        let mut duplicate = json!({"type":"push","version":2,"epoch":epoch,
+            "updates":[{"clientID":"c","seq":7,"changes":[10,[0,"y"]]}]});
+        send_text(&mut named, duplicate.to_string()).await;
+        assert_eq!(
+            next_frame(&mut named).await,
+            json!({"type":"push-stale","version":3,"epoch":epoch}),
+        );
+        duplicate["version"] = 3.into();
+        assert_push_refused(&mut named, &duplicate, "behind-receipt").await;
+        assert_push_refused(&mut legacy, &duplicate, "reserved-client-id").await;
+        let (_, snapshot) = open_note_with(address, "client=c").await;
+        assert_eq!(snapshot["doc"], "one note\nxy");
+        assert_eq!(snapshot["version"], 3);
+        assert_eq!(snapshot["landed"], 7);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_named_failed_push_retries_on_the_same_socket_with_its_number() {
+        use serde_json::json;
+
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut named, opening) = open_note_with(address, "client=c").await;
+        let epoch = epoch_of(&opening);
+        let updates = json!([{"clientID":"c","seq":7,"changes":[9,[0,"x"]]}]);
+        let push = json!({"type":"push","version":0,"epoch":epoch,"updates":updates});
+        state.doc_sessions.test_set_push_deadline(Duration::ZERO);
+        send_text(&mut named, push.to_string()).await;
+        let failed = next_frame(&mut named).await;
+        let message = failed["message"].as_str().unwrap();
+        assert!(!message.is_empty());
+        assert_eq!(
+            failed,
+            json!({"type":"push-failed","version":0,"epoch":epoch,"message":message}),
+        );
+        state
+            .doc_sessions
+            .test_set_push_deadline(Duration::from_millis(1500));
+        send_text(&mut named, push.to_string()).await;
+        assert_eq!(
+            next_frame(&mut named).await,
+            json!({"type":"updates","version":0,"epoch":epoch,"updates":updates}),
+        );
+        assert_eq!(
+            next_frame(&mut named).await,
+            json!({"type":"push-ok","version":1,"epoch":epoch}),
+        );
+        let (_, snapshot) = open_note_with(address, "client=c").await;
+        assert_eq!(snapshot["doc"], "one note\nx");
+        assert_eq!(snapshot["landed"], 7);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_changes_precede_the_named_seq_check() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        for line in ["x\ny", "x\ry"] {
+            let (mut named, snapshot) = open_note_with(address, "client=c").await;
+            let push = serde_json::json!({
+                "type":"push", "version":0, "epoch":snapshot["epoch"],
+                "updates":[{"clientID":"c","seq":"bad","changes":[9,[0,line]]}],
+            });
+            assert_push_refused(&mut named, &push, "malformed-frame").await;
+        }
+        server.abort();
+    }
+
+    /// Hold the old socket after it read a push. Queue a peer frame, then
+    /// end the attachment via a real second dial before that push runs.
+    #[tokio::test]
+    async fn a_replaced_socket_drains_its_fifo_then_errors_and_closes_despite_a_raced_push() {
+        for reason in ["superseded", "wrong-epoch"] {
+            let (_cfg, root, state) = note_state();
+            let (address, server) = serve(state.clone()).await;
+            let (mut old, first) = open_note_with(address, "client=c").await;
+            let epoch = epoch_of(&first);
+            let workspace = state.try_workspace().unwrap();
+            let peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let push = serde_json::json!({
+                "type":"push", "version":0, "epoch":epoch,
+                "updates":[{"clientID":"c","seq":1,"changes":[9,[0,"x"]]}],
+            });
+            send_text(&mut old, push.to_string()).await;
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .unwrap()
+                .unwrap();
+            peer.cursor(1, 2);
+            let replacement = if reason == "superseded" {
+                "client=c".to_string()
+            } else {
+                format!(
+                    "client=other&epoch={epoch}&version=1&base_sha256={}",
+                    "0".repeat(64)
+                )
+            };
+            let (_new, snapshot) = open_note_with(address, &replacement).await;
+            release.send(()).unwrap();
+            assert_eq!(snapshot["doc"], "one note\n", "{reason}: {snapshot}");
+            assert_eq!(snapshot["version"], 0, "{reason}: {snapshot}");
+            assert_eq!(epoch_of(&snapshot) == epoch, reason == "superseded");
+            let cursor = next_frame(&mut old).await;
+            assert_eq!(cursor["type"], "cursor", "{reason}: {cursor}");
+            let error = next_frame(&mut old).await;
+            assert_eq!(error["type"], "error", "{reason}: {error}");
+            assert_eq!(error["reason"], reason, "{error}");
+            assert_policy_close(&mut old, reason).await;
+            server.abort();
+        }
     }
 
     /// The id a frame names its session object by.
@@ -3189,9 +3752,6 @@ mod tests {
 
     #[tokio::test]
     async fn epoch_push_naming_another_object_is_refused_and_applies_nothing() {
-        use futures::StreamExt;
-        use tokio_tungstenite::tungstenite::Message as Sent;
-
         let (_cfg, _root, state) = note_state();
         let (address, server) = serve(state.clone()).await;
         let (mut writer, _) = attach_note(address).await;
@@ -3207,16 +3767,7 @@ mod tests {
         let refusal = next_frame(&mut writer).await;
         assert_eq!(refusal["type"], "error", "{refusal}");
         assert_eq!(refusal["reason"], "wrong-epoch", "{refusal}");
-        let close = tokio::time::timeout(std::time::Duration::from_secs(30), writer.next())
-            .await
-            .expect("the close within the deadline");
-        match close {
-            Some(Ok(Sent::Close(Some(frame)))) => {
-                assert_eq!(u16::from(frame.code), 1008);
-                assert_eq!(frame.reason.to_string(), "wrong-epoch");
-            }
-            other => panic!("expected the policy close, got {other:?}"),
-        }
+        assert_policy_close(&mut writer, "wrong-epoch").await;
 
         let session = state.doc_sessions.get("a.md").expect("the session lives");
         assert_eq!(session.authority_view().0, "one note\n");
@@ -3380,7 +3931,7 @@ mod tests {
             let frame = next_frame(client).await;
             if matches!(
                 frame["type"].as_str(),
-                Some("push-ok" | "push-stale" | "error")
+                Some("push-ok" | "push-stale" | "push-failed" | "error")
             ) {
                 break frame;
             }
@@ -3612,9 +4163,6 @@ mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = note_state();
             let workspace = state.try_workspace().unwrap();
-            if rename_fails {
-                workspace.write_text("b.md", "taken\n").unwrap();
-            }
             let (address, server) = serve(state.clone()).await;
             let (mut page, snapshot) = attach_note(address).await;
             let epoch = epoch_of(&snapshot);
@@ -3624,6 +4172,11 @@ mod tests {
             let held = crate::routes::files::move_rename_hold::hold(workspace.root(), "a.md");
             let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
             assert!(held.entered(), "fixture: the move reaches its seam");
+            // An occupied destination at preflight refuses the move before
+            // the source is marked. Race the exclusive rename itself.
+            if rename_fails {
+                workspace.write_text("b.md", "taken\n").unwrap();
+            }
             send_text(&mut page, push.clone()).await;
             let (_, refusal, refusal_close) = answer_to_push(&mut page).await;
             let mut redial = dial_query(

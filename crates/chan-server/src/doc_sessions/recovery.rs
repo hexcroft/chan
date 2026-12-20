@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changes::utf16_len;
 use super::journal::{self, Intent, Judgement, RecordView, Replayed};
+use super::lineage;
 use crate::collab_sessions::RecoveryNotice;
 
 const RECOVERY_FORMAT: u8 = 1;
@@ -1110,6 +1111,15 @@ fn set_aside_pair_in(
             CopyAside::NotDone(error) | CopyAside::Unknown(error) => return Err(error),
         }
     }
+    // Once the unusable record is gone an older clean image would
+    // become selectable. Retire it while the record still fences the key.
+    let key = lineage::Key::new(path)?;
+    match key.read(store)? {
+        lineage::Metadata::Damaged => key.quarantine(store)?,
+        lineage::Metadata::Missing | lineage::Metadata::Images(_) => {
+            key.publish(store, None, None).into_result()?;
+        }
+    }
     store.remove_reported(&record).into_result()?;
     remove_journal(store, path);
     tracing::warn!(
@@ -1445,6 +1455,8 @@ pub(crate) struct Load {
     /// Whether the record's name holds an older release's skipped marker,
     /// which the open sweeps.
     pub skipped: bool,
+    /// An unusable document pair was preserved and its selector removed.
+    pub discarded: bool,
     /// The files this load set aside, each where it is now, for the load to
     /// tell of.
     pub aside: Vec<UnusableRecord>,
@@ -1554,6 +1566,45 @@ pub(crate) enum Pair {
     Refused { file: String, kind: &'static str },
     /// A read that failed for an I/O error: no verdict on either file.
     Unreadable { file: String, error: ChanError },
+}
+
+/// A cold reader or eviction may rely only on proved absence. The
+/// zero-byte bound avoids reading an entire record to learn it exists.
+pub(super) fn pair_absent(store: &SidecarStore, path: &str) -> Result<bool, ChanError> {
+    for name in [
+        recovery_path(RecoveryKind::Document, path)?,
+        journal_path(path)?,
+    ] {
+        if !matches!(store.read_strict(&name, 0)?, StrictRead::Absent) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A failed cold publication has no live session to perform repair.
+/// Stabilize the selector before a new load may discard either owner.
+pub(super) fn stabilize_load(workspace: &Workspace, path: &str) -> Result<(), ChanError> {
+    let store = workspace.editor_sessions()?;
+    match read_pair_in(store, path)? {
+        Pair::Record { record, .. } => store_reported(workspace, &record).into_result(),
+        Pair::Nothing | Pair::Alone(_) | Pair::Skipped(_) => {
+            let key = lineage::Key::new(path)?;
+            let lineage::Metadata::Images(images) = key.read(store)? else {
+                return Err(ChanError::Io(
+                    "unsettled document selector is missing".into(),
+                ));
+            };
+            if images.iter().any(|image| image.owner.is_some()) {
+                // The absent name may be an uncertain invalidation.
+                store_reported(workspace, &super::empty_record(path)).into_result()
+            } else {
+                key.publish(store, None, images.first()).into_result()
+            }
+        }
+        Pair::Unreadable { error, .. } | Pair::Unusable(error) => Err(error),
+        Pair::Refused { file, kind } => Err(ChanError::Io(format!("{file} is a {kind}"))),
+    }
 }
 
 /// Read `path`'s document pair in `store`: the record, bounded by
@@ -1694,6 +1745,7 @@ fn load_document_in<'a>(
                     refused(kind, path, &format!("it cannot be set aside: {error}"))
                 })?;
             load.aside.extend(aside);
+            load.discarded = true;
         }
         Pair::Refused { file, kind: found } => {
             return Err(refused(
@@ -1774,6 +1826,19 @@ fn preserve_journal(
             &format!("its journal cannot be preserved: {error}"),
         )
     })
+}
+
+/// A receipt delta can be judged only after the base image is known.
+/// Preserve a failed replay just as for other content damage.
+pub(super) fn discard_damaged_journal(
+    workspace: &Workspace,
+    path: &str,
+    reason: &str,
+) -> Result<Option<UnusableRecord>, ChanError> {
+    let store = workspace.editor_sessions()?;
+    let aside = preserve_journal(store, path, reason)?;
+    remove_journal(store, path);
+    Ok(aside)
 }
 
 /// Keep `path`'s journal, set aside for `reason`: a verified copy of it at
@@ -2001,6 +2066,24 @@ pub(crate) fn keep_as_draft(
     text: &str,
     told: impl FnOnce(RecoveryNotice),
 ) -> Result<RecoveryNotice, ChanError> {
+    keep_as_draft_with_index(
+        workspace,
+        record,
+        text,
+        told,
+        &lineage::index::Index::default(),
+    )
+}
+
+/// A document's live index must retire its history under the draft hold,
+/// before the path can admit a replacement.
+pub(super) fn keep_as_draft_with_index(
+    workspace: &std::sync::Arc<Workspace>,
+    record: &RecoveryRecord,
+    text: &str,
+    told: impl FnOnce(RecoveryNotice),
+    index: &lineage::index::Index,
+) -> Result<RecoveryNotice, ChanError> {
     let path = record.path.as_str();
     let base = draft_name(record.kind, path);
     let mut tries = std::iter::once(base.clone())
@@ -2047,12 +2130,17 @@ pub(crate) fn keep_as_draft(
         }
         Ok(RecoveredDraft::Unproven { error, .. }) | Err(error) => return Err(error),
     }
-    let store = workspace.editor_sessions()?;
-    store
-        .remove_reported(&recovery_path(record.kind, path)?)
-        .into_result()?;
-    if record.kind == RecoveryKind::Document {
-        remove_journal(store, path);
+    match record.kind {
+        RecoveryKind::Document => {
+            lineage::History::retire_pair(workspace, index, path, || remove_pair(workspace, path))
+                .into_result()?;
+        }
+        RecoveryKind::Scene => {
+            workspace
+                .editor_sessions()?
+                .remove_reported(&recovery_path(record.kind, path)?)
+                .into_result()?;
+        }
     }
     Ok(notice)
 }
@@ -4656,6 +4744,76 @@ mod tests {
                     "{kind}: the forget is refused"
                 );
                 assert_eq!(library.list_workspaces().len(), 1, "{kind}");
+            }
+        }
+
+        #[tokio::test]
+        async fn clean_lineage_survives_state_reset_and_is_wiped_by_everything_and_forget() {
+            use crate::doc_sessions::changes::{replace_diff, UpdateJson};
+            use crate::doc_sessions::DocRegistry;
+            use crate::self_writes::SelfWrites;
+            use std::sync::Arc;
+
+            for forget in [false, true] {
+                let (config, root, workspace) = fixture();
+                workspace.put_session("win-1", b"layout").unwrap();
+                workspace.write_text("a.md", "base").unwrap();
+                let registry = Arc::new(DocRegistry::new());
+                let page = registry
+                    .attach(&workspace, "a.md", "win-1", None)
+                    .await
+                    .unwrap();
+                let update = UpdateJson {
+                    client_id: "c1".into(),
+                    changes: replace_diff("base", "saved"),
+                };
+                page.push(Ok(&workspace), 0, None, vec![update])
+                    .await
+                    .unwrap();
+                let unwritten = registry.flush_all(&workspace, &SelfWrites::new()).await;
+                assert!(unwritten.is_empty(), "{unwritten:?}");
+                drop(page);
+                drop(registry);
+
+                let store = sessions(&workspace);
+                let key = lineage::Key::new("a.md").unwrap();
+                let image = key
+                    .read(store)
+                    .unwrap()
+                    .select(lineage::Selector::Clean)
+                    .unwrap();
+                assert_eq!(key.load_tail(store, &image, "saved").entries.len(), 1);
+                assert!(unsettled(&workspace, RecoveryKind::Document).is_empty());
+                let store = store.root().to_path_buf();
+                let bytes =
+                    || [&key.record, &key.tail].map(|rel| std::fs::read(store.join(rel)).unwrap());
+                let before = bytes();
+                drop(workspace);
+
+                let library = Library::open_at(config.path().join("config.toml")).unwrap();
+                let reset = library
+                    .reset_workspace(root.path(), ResetMode::State)
+                    .unwrap();
+                assert!(reset.removed_entries > 0, "the State reset did no work");
+                assert_eq!(bytes(), before);
+                chan_workspace::sidecar_store::refuse_over_unsaved_text(&store, None).unwrap();
+                if forget {
+                    let removed = library.unregister_workspace(
+                        root.path(),
+                        UnsavedText::Refuse,
+                        &settle_recovery_records,
+                    );
+                    assert!(removed.unwrap());
+                } else {
+                    library
+                        .reset_workspace(root.path(), ResetMode::Everything)
+                        .unwrap();
+                }
+                assert!(library.list_workspaces().is_empty());
+                assert!(
+                    !store.join("lineage").try_exists().unwrap(),
+                    "forget={forget}"
+                );
             }
         }
 

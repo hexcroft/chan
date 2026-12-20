@@ -10,13 +10,12 @@
 //! (the own-clientID echo is the sender's confirmation). The authority
 //! never transforms.
 //!
-//! A version counts the updates of one `DocSession` object and says
-//! nothing of another's. A path gets a new object, numbered from the disk
-//! or from a recovery record, whenever its session is built again, so every
-//! object mints an opaque `epoch` and puts it on each versioned frame and
-//! HTTP view. A client that names the epoch it holds is answered
-//! incrementally only by the object that issued its version, and its push
-//! or write is refused by any other. See [`DocSession::epoch`].
+//! A version counts the updates of one document history. Its random
+//! `epoch` travels on each versioned frame and HTTP view. The first
+//! recorded edit persists the history so a rebuilt session can resume
+//! from its bounded log. A named client also proves its base text.
+//! A divergent base within the log starts a new history before the
+//! server answers and invalidates the old attachments.
 //!
 //! Fan-out uses one unbounded mpsc outbox per attachment, and every
 //! server->client frame is enqueued while the session state lock is
@@ -80,11 +79,14 @@ mod crash_model;
 #[cfg(test)]
 pub(crate) mod held_cell;
 mod journal;
+mod lineage;
 pub(crate) mod recovery;
+#[cfg(test)]
+mod schedules;
 
 use crate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -112,7 +114,7 @@ use crate::doc_sessions::recovery::{
     RecoveryState,
 };
 use crate::path_locks::PathLocks;
-use crate::routes::doc::{PeerCursor, ServerFrame};
+use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
     WritePreconditions,
@@ -120,6 +122,8 @@ use crate::self_writes::{
 use crate::state::StateAccessError;
 use crate::state::WorkspaceCellLock;
 use changes::{changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson};
+pub(crate) use lineage::index::Claim;
+use lineage::{Checkpoint, Image};
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -209,6 +213,88 @@ const RESERVED_CLIENT_PREFIX: char = '$';
 const DISK_CLIENT: &str = "$disk";
 static NEXT_CONFLICT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Only a verified cold file can borrow a clean image's position.
+/// An unreadable sidecar need not prevent reading the file itself.
+pub(crate) fn cold_authority(
+    workspace: &Workspace,
+    path: &str,
+    content: &str,
+    stat: &FileStat,
+) -> Option<(String, u64)> {
+    if content.len() > journal::HASHED_TEXT_LIMIT
+        || content.contains('\r')
+        || stat.size != content.len() as u64
+        || recovery::marked(workspace, path)
+    {
+        return None;
+    }
+    let token = stat.mtime_ns?.to_string();
+    let key = lineage::Key::new(path).ok()?;
+    let store = recovery::existing_store(workspace).ok()??;
+    if !recovery::pair_absent(&store, path).ok()? {
+        return None;
+    }
+    let image = key.read(&store).ok()?.select(lineage::Selector::Clean)?;
+    let checkpoint = image.checkpoint?;
+    (checkpoint.version == Some(image.version)
+        && checkpoint.mtime_ns.as_ref() == Some(&token)
+        && checkpoint.matches(content.as_bytes()))
+    .then_some((image.id, image.version))
+}
+
+#[cfg(test)]
+pub(crate) fn seed_cold_checkpoint(
+    workspace: &Workspace,
+    path: &str,
+    bytes: &[u8],
+    mtime_ns: Option<i64>,
+    version: u64,
+) -> String {
+    let checkpoint = lineage::Checkpoint::new(Some(version), mtime_ns, bytes);
+    let image = lineage::Image::new(version, Some(checkpoint));
+    lineage::Key::new(path)
+        .unwrap()
+        .publish(workspace.editor_sessions().unwrap(), None, Some(&image))
+        .into_result()
+        .unwrap();
+    image.id
+}
+
+pub(crate) struct ReadHold {
+    _pin: lineage::index::Pin,
+    _guard: crate::path_locks::PathGuard,
+}
+
+/// A classic writer needs the same session through its flush. It has no
+/// attachment and sends no detach event when it releases the session.
+pub(crate) struct DocWriter {
+    pub(crate) session: Arc<DocSession>,
+}
+
+impl Drop for DocWriter {
+    fn drop(&mut self) {
+        self.session.writers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A raw publication retains its path and eviction guards until the
+/// workspace has either renamed or discarded the staged file.
+pub(crate) struct DiskWriter {
+    _hold: ReadHold,
+    pub(crate) create_only: bool,
+}
+
+enum HttpHistory {
+    None,
+    Stored,
+    Gone,
+}
+
+pub(crate) enum DocRead {
+    Live(HttpReadView),
+    Cold { hold: ReadHold, may_label: bool },
+}
+
 /// All live doc sessions, keyed by workspace-relative POSIX path.
 pub struct DocRegistry {
     sessions: Mutex<HashMap<String, Arc<DocSession>>>,
@@ -223,6 +309,9 @@ pub struct DocRegistry {
     /// The tenant's per-path locks, shared with the drawing registry and
     /// the disk path of the files route.
     path_locks: Arc<PathLocks>,
+    histories: lineage::index::Index,
+    started: u64,
+    inventoried: tokio::sync::OnceCell<()>,
     /// What the loads of recovery records recovered as a conflict or a
     /// draft, and the files they set aside, for the person to be told.
     /// Shared with each load's blocking job, which tells of its drafts and
@@ -243,23 +332,15 @@ pub struct DocRegistry {
 pub struct DocSession {
     /// Workspace-relative POSIX path; the registry key.
     pub path: String,
-    /// The id of this session object: 128 bits from the operating system's
-    /// generator, minted when the object is built and printed as hex.
-    ///
-    /// `DocState::version` counts this object's updates, so the number
-    /// means something only beside this id. It is fixed for the object's
-    /// life, through every logged update, disk merge and log eviction: each
-    /// path that changes the authority text logs an update, so one object
-    /// is one continuous history. It is never a counter and never written
-    /// to the recovery record or anywhere else: an object rebuilt from a
-    /// record can be behind what its predecessor issued under the same
-    /// numbers, and a fresh id is what tells a client so. Clients compare
-    /// it for equality and read nothing else from it.
-    epoch: String,
+    /// Held through the last job that can still publish a selector.
+    history_pin: Option<lineage::index::Pin>,
+    histories: lineage::index::Index,
     state: Mutex<DocState>,
     /// Mirror of `state.attaches.len()` maintained on attach/detach,
     /// readable without the state lock.
     attach_count: AtomicUsize,
+    /// Acquired under the registry map lock, checked there by the reaper.
+    writers: AtomicUsize,
     /// Unix millis stamped when the last attachment dropped; 0 while
     /// attached. The reaper ages fully detached sessions from here.
     detached_at: AtomicI64,
@@ -417,6 +498,8 @@ struct RecordSlot {
     /// ([`empty_record`]), since a removal of a name that may be gone already
     /// proves nothing by itself.
     removal_issued: bool,
+    /// An uncertain selector can require repair even with no recovery pair.
+    lineage_unsettled: bool,
     /// The one intent a flush holds outstanding ([`SlotIntent`]), from the
     /// moment it is `Done` in the store until its publication is settled. No
     /// flush captures again while one is outstanding: each further target
@@ -606,6 +689,7 @@ impl RecordSlot {
             fault: None,
             fault_logged: None,
             removal_issued: false,
+            lineage_unsettled: false,
             intent: None,
             look_owed: false,
         }
@@ -748,7 +832,8 @@ impl RecordSlot {
     /// Whether the store's pair is current for `st` as [`Self::current`]
     /// says, but carrying `intent` as its outstanding intent.
     fn current_with(&self, st: &DocState, intent: Option<&journal::Intent>) -> bool {
-        self.recorded_version == Some(st.version)
+        !self.lineage_unsettled
+            && self.recorded_version == Some(st.image.version)
             && matches!(
                 &self.holds,
                 Holds::Recorded(recorded)
@@ -792,6 +877,7 @@ impl RecordSlot {
     /// closed, that no journal of the slot's covers.
     fn take_unsettled_step(&mut self) {
         if std::mem::take(&mut self.in_flight) {
+            self.lineage_unsettled = true;
             self.holds = Holds::Unsettled;
             if let SlotJournal::None { owed } = &mut self.journal {
                 *owed = true;
@@ -876,12 +962,11 @@ impl RecordSlot {
         landed
     }
 
-    /// Whether `st` holds unwritten text that no pair in the store is known
-    /// to replay to: the store may hold the head in an older form or a newer
-    /// one, but not an older head. What a close and a removal's hold judge
-    /// a session by.
+    /// A reversible close keeps the repair owner until the selector
+    /// is proved. Any unwritten text must also replay to the same head.
     fn unrecorded(&self, st: &DocState) -> bool {
-        st.session_state.is_dirty() && self.recorded_version != Some(st.version)
+        self.lineage_unsettled
+            || st.session_state.is_dirty() && self.recorded_version != Some(st.image.version)
     }
 
     /// Whether anything is owed for `st`: a rebase of unwritten text whose
@@ -889,7 +974,8 @@ impl RecordSlot {
     /// unwritten over a slot that is not absent, a journal's removal, or the
     /// settling of a step whose outcome nobody took.
     fn owes(&self, st: &DocState) -> bool {
-        self.in_flight
+        self.lineage_unsettled
+            || self.in_flight
             || self.journal_owed()
             || match &self.holds {
                 Holds::Unsettled => true,
@@ -901,7 +987,7 @@ impl RecordSlot {
     /// Whether the reaper may close the session: the slot is absent and
     /// settled, with nothing owed.
     fn reapable(&self) -> bool {
-        matches!(self.holds, Holds::Absent) && !self.in_flight && !self.journal_owed()
+        matches!(self.holds, Holds::Absent) && !self.unsettled() && !self.journal_owed()
     }
 
     /// Whether the removal of a file at the journal's name is owed.
@@ -913,7 +999,7 @@ impl RecordSlot {
     /// a step whose outcome nobody settled, or one that was not known. The
     /// slot's repair, a record step, settles it.
     fn unsettled(&self) -> bool {
-        self.in_flight || matches!(self.holds, Holds::Unsettled)
+        self.lineage_unsettled || self.in_flight || matches!(self.holds, Holds::Unsettled)
     }
 
     /// Whether the store holds no record of this slot's session, as far as
@@ -922,7 +1008,7 @@ impl RecordSlot {
     /// with nothing unwritten then takes no invalidation.
     fn found_absent(&mut self) -> bool {
         self.take_unsettled_step();
-        matches!(self.holds, Holds::Absent)
+        !self.lineage_unsettled && matches!(self.holds, Holds::Absent)
     }
 
     /// Mark a push's step as issued, and answer the version the slot held
@@ -1067,6 +1153,13 @@ impl RecordSlot {
                 }
             },
             Ran::Remove(outcome) => self.removed(outcome, before),
+            Ran::Metadata(outcome) => match outcome {
+                Outcome::Done(()) => {
+                    self.fault = None;
+                    Ok(())
+                }
+                Outcome::NotDone(error) | Outcome::Unknown(error) => Err(self.note(error)),
+            },
             Ran::Empty {
                 wrote,
                 published,
@@ -1167,6 +1260,8 @@ enum Ran {
         outcome: Outcome<()>,
     },
     Remove(Outcome<()>),
+    /// The recovery name was proved absent and was never touched.
+    Metadata(Outcome<()>),
     /// The empty record's publication and, where that is `Done`, its
     /// removal.
     Empty {
@@ -1178,15 +1273,42 @@ enum Ran {
 
 impl Plan {
     /// Do the plan's I/O for `path`'s pair in `workspace`. Blocking.
-    fn run(self, workspace: &Workspace, path: &str) -> Ran {
+    fn run(
+        self,
+        workspace: &Workspace,
+        path: &str,
+        index: &lineage::index::Index,
+        history: Option<lineage::History>,
+        repair: bool,
+        absent: bool,
+    ) -> Ran {
+        let select = |action: &mut dyn FnMut() -> Outcome<()>| match &history {
+            Some(history) if repair && !absent => {
+                history.repair_clean(workspace, index, path, action)
+            }
+            Some(history) => history.clean(workspace, index, path, action),
+            None => lineage::History::retire_with(workspace, index, path, action, |error| {
+                // The recovery name is already invalidated. Commit Removed,
+                // and let the slot retry the cache and selector unlinks.
+                tracing::warn!(path, %error, "document history cleanup is pending");
+                index.protect(path, true);
+                Outcome::Done(())
+            }),
+        };
         match self {
             Self::Rebase(record) => Ran::Rebase {
                 wrote: Wrote::of(&record),
-                outcome: recovery::store_reported(workspace, &record),
+                outcome: history
+                    .as_ref()
+                    .expect("a rebase carries its history")
+                    .store(workspace, index, &record, repair),
             },
-            Self::Remove => Ran::Remove(recovery::remove_document_record(workspace, path)),
+            Self::Remove if absent => Ran::Metadata(select(&mut || Outcome::Done(()))),
+            Self::Remove => Ran::Remove(select(&mut || {
+                recovery::remove_document_record(workspace, path)
+            })),
             Self::Empty(record) => {
-                let published = recovery::store_reported(workspace, &record);
+                let published = select(&mut || recovery::store_reported(workspace, &record));
                 let removed = matches!(published, Outcome::Done(()))
                     .then(|| recovery::remove_document_record(workspace, path));
                 Ran::Empty {
@@ -1205,7 +1327,9 @@ impl Ran {
     /// publication, which voids the old pair whatever its removal answers.
     fn first(&self) -> &Outcome<()> {
         match self {
-            Self::Rebase { outcome, .. } | Self::Remove(outcome) => outcome,
+            Self::Rebase { outcome, .. } | Self::Remove(outcome) | Self::Metadata(outcome) => {
+                outcome
+            }
             Self::Empty { published, .. } => published,
         }
     }
@@ -1300,7 +1424,7 @@ fn record_of(path: &str, st: &DocState) -> Option<RecoveryRecord> {
         st,
         lifecycle,
         st.text.clone(),
-        st.version,
+        st.image.version,
     ))
 }
 
@@ -1608,6 +1732,9 @@ struct PushJob {
     version: u64,
     budget: u64,
     updates: Vec<UpdateJson>,
+    history: lineage::History,
+    first_seq: Option<u64>,
+    sighting: journal::Sighting,
     /// Whether the pair is current for the head ([`RecordSlot::current`]).
     current: bool,
     /// The record of the next head, its text left for the job to fill
@@ -1633,7 +1760,9 @@ struct Stepped {
     before: Option<u64>,
     /// The text the batch makes, where it changed the text.
     text: Option<changes::Applied>,
-    updates: Vec<UpdateJson>,
+    history: lineage::History,
+    entries: Vec<Arc<LoggedUpdate>>,
+    eviction: Option<lineage::Eviction>,
 }
 
 /// The store I/O a push's job chose.
@@ -1710,6 +1839,9 @@ impl PushJob {
             version,
             budget,
             updates,
+            mut history,
+            first_seq,
+            sighting,
             current,
             mut record,
         } = self;
@@ -1747,7 +1879,50 @@ impl PushJob {
                 }),
             );
         }
-        let step = choose_step(&held.slot, current, version, &updates, next_text);
+        let Some(head) = version
+            .checked_add(updates.len() as u64)
+            .filter(|&head| head <= lineage::MAX_VERSION)
+        else {
+            return JobEnd::Refused(held, PushError::VersionOverflow);
+        };
+        let numbered = first_seq.map(|first| {
+            (
+                updates[0].client_id.as_str(),
+                first,
+                first + updates.len() as u64 - 1,
+            )
+        });
+        if history
+            .image
+            .advance(
+                head,
+                numbered,
+                sighting.seen_ms.unwrap_or_default(),
+                sighting.eviction.as_ref(),
+            )
+            .is_err()
+        {
+            return JobEnd::Refused(held, PushError::BadSeq);
+        }
+        let eviction = sighting.eviction.clone();
+        let step = choose_step(
+            &held.slot, current, version, &updates, next_text, first_seq, sighting,
+        );
+        let mut hash = lineage::text_hash(next_text);
+        let count = updates.len();
+        let entries = updates
+            .into_iter()
+            .enumerate()
+            .map(|(i, update)| {
+                let entry = Arc::new(LoggedUpdate::new(
+                    update,
+                    first_seq.map(|n| n + i as u64),
+                    if i + 1 == count { hash.take() } else { None },
+                ));
+                history.tail.push(Arc::clone(&entry));
+                entry
+            })
+            .collect();
         if Instant::now() >= deadline {
             return JobEnd::Refused(held, PushError::NotRecorded);
         }
@@ -1781,8 +1956,14 @@ impl PushJob {
                                 "a document's journal was not created; its record is written"
                             );
                         }
-                        let (wrote, outcome) =
-                            publish_pushed(&workspace, &mut record, &mut next, text);
+                        let (wrote, outcome) = publish_pushed(
+                            &workspace,
+                            &mut record,
+                            &mut next,
+                            text,
+                            &history,
+                            &held.session.histories,
+                        );
                         PushRan::Recorded {
                             wrote,
                             outcome,
@@ -1792,7 +1973,14 @@ impl PushJob {
                 }
             }
             PushStep::Record => {
-                let (wrote, outcome) = publish_pushed(&workspace, &mut record, &mut next, text);
+                let (wrote, outcome) = publish_pushed(
+                    &workspace,
+                    &mut record,
+                    &mut next,
+                    text,
+                    &history,
+                    &held.session.histories,
+                );
                 PushRan::Recorded {
                     wrote,
                     outcome,
@@ -1813,7 +2001,9 @@ impl PushJob {
             ran,
             before,
             text: next,
-            updates,
+            history,
+            entries,
+            eviction,
         }))
     }
 
@@ -1836,13 +2026,13 @@ impl PushJob {
                         return Err(NotRecorded::maybe_stored(
                             "the step was writing at the deadline",
                             session.copied_fault(),
-                        ))
+                        ));
                     }
                     _ => {
                         return Err(NotRecorded::new(
                             "the step had not begun to write by the deadline",
                             session.copied_fault(),
-                        ))
+                        ));
                     }
                 }
                 // It landed as the deadline came: its end is on its way, and
@@ -1869,11 +2059,14 @@ fn choose_step(
     version: u64,
     updates: &[UpdateJson],
     next_text: &str,
+    first_seq: Option<u64>,
+    sighting: journal::Sighting,
 ) -> PushStep {
     if !current || matches!(slot.journal, SlotJournal::Foreign) {
         return PushStep::Record;
     }
-    let Ok(frame) = journal::batch_frame(version, updates, next_text) else {
+    let Ok(frame) = journal::accepted_batch(version, updates, next_text, first_seq, sighting)
+    else {
         return PushStep::Record;
     };
     match (&slot.journal, &slot.holds) {
@@ -1929,7 +2122,7 @@ fn frame_step(
             Some(FrameStep::Append(frame))
         }
         (SlotJournal::None { .. }, Holds::Recorded(Recorded { id: Some(id), .. })) if create => {
-            let mut first = journal::start(id, st.version).ok()?;
+            let mut first = journal::start(id, st.image.version).ok()?;
             journal::fits(first.len(), 0, frame.len()).then(|| {
                 first.extend(frame);
                 FrameStep::Create(first)
@@ -1947,12 +2140,14 @@ fn publish_pushed(
     record: &mut RecoveryRecord,
     next: &mut Option<changes::Applied>,
     head: String,
+    history: &lineage::History,
+    index: &lineage::index::Index,
 ) -> (Wrote, Outcome<()>) {
     record.authority.content = match next {
         Some(applied) => std::mem::take(&mut applied.text),
         None => head,
     };
-    let outcome = recovery::store_reported(workspace, record);
+    let outcome = history.store(workspace, index, record, false);
     if let Some(applied) = next {
         applied.text = std::mem::take(&mut record.authority.content);
     }
@@ -1961,6 +2156,9 @@ fn publish_pushed(
 
 impl Drop for SlotHeld {
     fn drop(&mut self) {
+        if self.slot.unsettled() {
+            self.session.histories.protect(&self.session.path, true);
+        }
         let mut st = self.session.lock_state();
         if self.slot.owes(&st) {
             st.recovery_pending = true;
@@ -2118,6 +2316,7 @@ pub(crate) async fn settle(
 }
 
 struct AttachSink {
+    client: Option<String>,
     outbox: Outbox,
     window_id: String,
 }
@@ -2128,25 +2327,85 @@ struct AttachSink {
 /// [`Outbox::send`] under the session's state lock, so a count read under
 /// that lock is exact as of the last frame queued.
 struct Outbox {
-    tx: mpsc::UnboundedSender<String>,
+    tx: Output,
     queued: Arc<AtomicU64>,
+    terminal: Arc<AtomicBool>,
+}
+
+pub(crate) enum OutItem {
+    Frame(String),
+    ErrorClose {
+        frame: String,
+        code: u16,
+        reason: &'static str,
+    },
+}
+
+enum Output {
+    #[cfg(test)]
+    Text(mpsc::UnboundedSender<String>),
+    Wire(mpsc::UnboundedSender<OutItem>),
+}
+
+enum Frames {
+    #[cfg(test)]
+    Text(mpsc::UnboundedReceiver<String>),
+    Wire(mpsc::UnboundedReceiver<OutItem>),
 }
 
 impl Outbox {
-    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
-        Self {
-            tx,
-            queued: Arc::new(AtomicU64::new(0)),
+    fn new(wire: bool) -> (Self, Frames) {
+        let (tx, rx) = match wire {
+            #[cfg(test)]
+            false => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (Output::Text(tx), Frames::Text(rx))
+            }
+            _ => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (Output::Wire(tx), Frames::Wire(rx))
+            }
+        };
+        (
+            Self {
+                tx,
+                queued: Arc::default(),
+                terminal: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    fn enqueue(&self, item: OutItem) {
+        let sent = match &self.tx {
+            #[cfg(test)]
+            Output::Text(tx) => {
+                let (OutItem::Frame(frame) | OutItem::ErrorClose { frame, .. }) = item;
+                tx.send(frame).is_ok()
+            }
+            Output::Wire(tx) => tx.send(item).is_ok(),
+        };
+        if sent {
+            self.queued.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Queue `frame` and count it. A send only fails when the pump died, and
-    /// its handle drop cleans the attach up; such a frame is not queued and
-    /// not counted.
     fn send(&self, frame: String) {
-        if self.tx.send(frame).is_ok() {
-            self.queued.fetch_add(1, Ordering::Relaxed);
+        if !self.terminal.load(Ordering::Relaxed) {
+            self.enqueue(OutItem::Frame(frame));
         }
+    }
+
+    fn end(&self, frame: String, code: u16, reason: &'static str) -> bool {
+        if self.terminal.swap(true, Ordering::Release) {
+            return false;
+        }
+        self.enqueue(OutItem::ErrorClose {
+            frame,
+            code,
+            reason,
+        });
+        true
     }
 }
 
@@ -2157,12 +2416,7 @@ struct CursorPos {
     version: u64,
 }
 
-struct LoggedUpdate {
-    client_id: String,
-    changes: ChangeSetJson,
-    /// Approximate wire cost, counted against `DOC_LOG_MAX_BYTES`.
-    cost: usize,
-}
+use lineage::{LoggedUpdate, Tail};
 
 /// The update that turns `old` into `new` for `client_id`: its line hunks
 /// (`ChangedLines::hunks`) when the diff fits `budget`, they cost at most
@@ -2203,14 +2457,16 @@ struct Prepared {
 struct FoldKey {
     version: u64,
     baseline: u64,
+    generation: u64,
     dirty: bool,
 }
 
 impl FoldKey {
     fn of(st: &DocState) -> Self {
         Self {
-            version: st.version,
+            version: st.image.version,
             baseline: st.baseline.content_hash,
+            generation: st.generation,
             dirty: st.session_state.is_dirty(),
         }
     }
@@ -2341,12 +2597,11 @@ struct DocState {
     write_budget: WriteBudget,
     /// Cached UTF-16 length of `text`, kept incrementally.
     len16: u64,
-    /// Count of accepted updates since session creation.
-    version: u64,
-    /// Updates for versions `[log_base, version)`, oldest first.
-    log: VecDeque<Arc<LoggedUpdate>>,
-    log_base: u64,
-    log_bytes: usize,
+    /// Identity, head and receipts move with the text under one lock.
+    image: Image,
+    generation: u64,
+    /// The replayable suffix, oldest first.
+    tail: Tail,
     attaches: HashMap<u64, AttachSink>,
     cursors: HashMap<u64, CursorPos>,
     /// Explicit lifecycle state. Disk observations preserve the
@@ -2390,7 +2645,7 @@ struct DocState {
     disk_echo: DiskEchoRing,
     /// When the last attach that was answered with a snapshot was
     /// registered. A changed classic write that arrived before that instant
-    /// is refused; see `apply_http_replace`.
+    /// is refused; see `replace_document`.
     snapshot_fence: Option<Instant>,
     /// While a move of the file holds the session, from the move's write to
     /// its settle: the state the move's removed mark replaced, which the
@@ -2595,7 +2850,9 @@ pub struct DocAttachHandle {
     registry: Arc<DocRegistry>,
     session: Arc<DocSession>,
     attach_id: u64,
-    frames: Option<mpsc::UnboundedReceiver<String>>,
+    frames: Option<Frames>,
+    client: Option<String>,
+    terminal: Arc<AtomicBool>,
     /// The count of this attachment's [`Outbox`], read under the session's
     /// state lock.
     queued: Arc<AtomicU64>,
@@ -2625,14 +2882,21 @@ pub enum AttachError {
 /// nothing of it is committed, logged or fanned.
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
+    #[error("this attachment has been superseded")]
+    Superseded,
+    #[error("invalid sequence or client for this attachment")]
+    BadSeq,
+    #[error("this sequence has already landed")]
+    BehindReceipt,
+    #[error("document version limit reached")]
+    VersionOverflow,
     #[error("reserved client id {0:?}")]
     ReservedClientId(String),
     #[error(transparent)]
     Apply(#[from] ApplyError),
     #[error("session closed")]
     Closed,
-    /// The push names a session object other than the one this attachment
-    /// is bound to: its base version was read from another object.
+    /// The base version belongs to a different history.
     #[error("the push names another session object")]
     WrongEpoch,
     /// A storage reset is under way: the registry takes no edit until it
@@ -2664,8 +2928,30 @@ pub enum PushError {
     NotRecorded,
 }
 
+/// Capture both coordinates of a document write before a push or rotation
+/// can change either of them during the forced flush.
+pub(crate) enum DocReplaceOutcome {
+    Applied {
+        applied_version: u64,
+        applied_epoch: String,
+    },
+    Refused {
+        outcome: HttpReplaceOutcome,
+        epoch: String,
+    },
+}
+
+impl DocReplaceOutcome {
+    fn applied(st: &DocState) -> Self {
+        Self::Applied {
+            applied_version: st.image.version,
+            applied_epoch: st.image.id.clone(),
+        }
+    }
+}
+
 /// Why a whole-text write of a document applied nothing, beside the answers
-/// the session's judgment of it gives ([`DocSession::apply_http_replace`]).
+/// the session's judgment of it gives ([`DocSession::replace_document`]).
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HttpWriteError {
     /// The text the write makes is over the session's write limit, or its
@@ -2820,16 +3106,65 @@ impl RefusedPush {
     }
 }
 
-/// Where a reconnecting client asks to resume: the version it has
-/// confirmed and, when it holds one, the id of the session object that
-/// issued that version.
+/// The last position a reconnecting client confirmed. A version
+/// without its history id always requires a snapshot.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume<'a> {
     pub version: u64,
     pub epoch: Option<&'a str>,
 }
 
-/// Mint a session object's id: 128 bits from the operating system's
+#[derive(Clone, Copy)]
+struct AttachRequest<'a> {
+    resume: Option<Resume<'a>>,
+    client: Option<&'a str>,
+    base: Option<&'a str>,
+    snapshot: bool,
+    wire: bool,
+}
+
+impl AttachRequest<'_> {
+    fn lost(self, st: &DocState) -> bool {
+        let Some(Resume {
+            version,
+            epoch: Some(epoch),
+        }) = self.resume
+        else {
+            return false;
+        };
+        epoch == st.image.id
+            && (version > st.image.version
+                || self.client.is_some()
+                    && version >= st.tail.base
+                    && !st
+                        .tail
+                        .hash(version)
+                        .zip(self.base)
+                        .is_some_and(|(hash, base)| hash.eq_ignore_ascii_case(base)))
+    }
+
+    fn reset(self, st: &DocState, lost: bool) -> Option<&'static str> {
+        if lost {
+            return Some("lost");
+        }
+        let Some(Resume {
+            version,
+            epoch: Some(epoch),
+        }) = self.resume
+        else {
+            return Some("first");
+        };
+        if epoch != st.image.id {
+            Some("lineage")
+        } else if self.snapshot || version < st.tail.base {
+            Some("gap")
+        } else {
+            None
+        }
+    }
+}
+
+/// Mint a document history id using 128 bits from the operating system's
 /// generator, as 32 lowercase hex digits.
 fn mint_epoch() -> String {
     let mut bytes = [0u8; 16];
@@ -2972,6 +3307,10 @@ fn decode_scalar_lines(encoded: &str) -> Option<String> {
     Some(decoded)
 }
 
+fn now_ms() -> u64 {
+    now_unix_millis().max(0) as u64
+}
+
 fn now_unix_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2992,7 +3331,8 @@ fn updates_frame<'a>(
     entries: impl Iterator<Item = &'a Arc<LoggedUpdate>>,
 ) -> String {
     let updates = entries
-        .map(|e| UpdateJson {
+        .map(|e| WireUpdate {
+            seq: e.seq.map(Into::into),
             client_id: e.client_id.clone(),
             changes: e.changes.clone(),
         })
@@ -3005,6 +3345,15 @@ fn updates_frame<'a>(
 }
 
 fn snapshot_frame(session: &DocSession, st: &DocState) -> String {
+    snapshot_for(session, st, None, None)
+}
+
+fn snapshot_for(
+    session: &DocSession,
+    st: &DocState,
+    reset: Option<&'static str>,
+    landed: Option<serde_json::Value>,
+) -> String {
     let cursors = st
         .cursors
         .iter()
@@ -3017,9 +3366,11 @@ fn snapshot_frame(session: &DocSession, st: &DocState) -> String {
         })
         .collect();
     serialize(&ServerFrame::Snapshot {
+        reset,
+        landed,
         path: session.path.clone(),
-        version: st.version,
-        epoch: session.epoch.clone(),
+        version: st.image.version,
+        epoch: st.image.id.clone(),
         doc: st.text.clone(),
         dirty: st.session_state.is_dirty(),
         conflicted: matches!(st.session_state, SessionState::Conflicted(_)),
@@ -3064,6 +3415,45 @@ fn ended_conflict_frame(disk_mtime_ns: Option<i64>) -> String {
 }
 
 impl DocState {
+    fn named(&self, client: &str) -> bool {
+        self.attaches
+            .values()
+            .any(|sink| sink.client.as_deref() == Some(client))
+    }
+
+    fn end_handles(&mut self, replacement: Option<&str>, rotate: bool) {
+        let ended: Vec<_> = self
+            .attaches
+            .iter()
+            .filter_map(|(&id, sink)| {
+                let same = replacement.is_some() && sink.client.as_deref() == replacement;
+                (same || rotate).then_some((id, same))
+            })
+            .collect();
+        for (id, same) in ended {
+            let sink = self
+                .attaches
+                .remove(&id)
+                .expect("handle selected under state");
+            let (reason, error) = if same {
+                ("superseded", PushError::Superseded)
+            } else {
+                ("wrong-epoch", PushError::WrongEpoch)
+            };
+            sink.outbox.end(
+                serialize(&ServerFrame::Error {
+                    reason,
+                    message: error.to_string(),
+                }),
+                1008,
+                reason,
+            );
+            if self.cursors.remove(&id).is_some() && !rotate {
+                self.fan(&serialize(&ServerFrame::CursorGone { id }));
+            }
+        }
+    }
+
     fn fan(&self, json: &str) {
         for sink in self.attaches.values() {
             sink.outbox.send(json.to_owned());
@@ -3085,7 +3475,7 @@ impl DocState {
     }
 
     fn mark_dirty(&mut self) {
-        self.session_state.mark_dirty(self.version);
+        self.session_state.mark_dirty(self.image.version);
     }
 
     /// Move the session to `state`, answering the state it left. Every
@@ -3106,17 +3496,47 @@ impl DocState {
         self.recovery_pending = true;
     }
 
-    fn append_log(&mut self, entry: Arc<LoggedUpdate>) {
-        self.version += 1;
-        self.log_bytes += entry.cost;
-        self.log.push_back(entry);
-        while self.log.len() > DOC_LOG_MAX_UPDATES || self.log_bytes > DOC_LOG_MAX_BYTES {
-            let Some(evicted) = self.log.pop_front() else {
-                break;
-            };
-            self.log_base += 1;
-            self.log_bytes -= evicted.cost;
+    fn history(&self) -> lineage::History {
+        lineage::History {
+            image: self.image.clone(),
+            tail: self.tail.clone(),
         }
+    }
+
+    /// Capture the disk change under the slot, before exposing it to
+    /// readers. A merged baseline need not correspond to a head.
+    fn disk_history(
+        &self,
+        text: &str,
+        changes: Option<&ChangeSetJson>,
+        mut checkpoint: Checkpoint,
+        clean: bool,
+    ) -> Result<lineage::History, String> {
+        let mut next = self.history();
+        if let Some(changes) = changes {
+            next.image.version = next
+                .image
+                .version
+                .checked_add(1)
+                .filter(|v| *v <= lineage::MAX_VERSION)
+                .ok_or_else(|| "document version exhausted".to_string())?;
+            next.tail.push(Arc::new(LoggedUpdate::new(
+                UpdateJson {
+                    client_id: DISK_CLIENT.into(),
+                    changes: changes.clone(),
+                },
+                None,
+                lineage::text_hash(text),
+            )));
+        }
+        checkpoint.version = clean.then_some(next.image.version);
+        next.image.checkpoint = Some(checkpoint);
+        Ok(next)
+    }
+
+    fn append_log(&mut self, entry: Arc<LoggedUpdate>) {
+        self.image.version += 1;
+        self.tail.push(entry);
     }
 }
 
@@ -3146,15 +3566,18 @@ impl DocSession {
         disk_echo.note_adopted(content_hash(&text));
         Self {
             path: path.to_string(),
-            epoch: mint_epoch(),
+            history_pin: None,
+            histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
-                text,
+                generation: 0,
+                tail: Tail::new(0, &text),
                 write_budget: WriteBudget::new(semantic_write_budget(Some(stat.size))),
                 len16,
-                version: 0,
-                log: VecDeque::new(),
-                log_base: 0,
-                log_bytes: 0,
+                image: Image::new(
+                    0,
+                    verbatim.then(|| Checkpoint::new(Some(0), stat.mtime_ns, text.as_bytes())),
+                ),
+                text,
                 attaches: HashMap::new(),
                 cursors: HashMap::new(),
                 session_state: SessionState::Clean,
@@ -3176,6 +3599,7 @@ impl DocSession {
                 owed_look: OwedLookTries::default(),
             }),
             attach_count: AtomicUsize::new(0),
+            writers: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3351,7 +3775,10 @@ impl DocSession {
             // compare-and-swap checks the bytes it merged.
             let stat = disk_stat.as_ref().expect("a merge needs the disk");
             if merged != authority {
-                version += 1;
+                version = version
+                    .checked_add(1)
+                    .filter(|v| *v <= lineage::MAX_VERSION)
+                    .ok_or_else(|| "document version exhausted".to_string())?;
             }
             baseline = DurableBaseline {
                 content: disk_text.clone(),
@@ -3401,7 +3828,7 @@ impl DocSession {
                 ));
             }
             RecoveryState::Clean => {
-                return Err("document recovery is clean but the source file is missing".into())
+                return Err("document recovery is clean but the source file is missing".into());
             }
             RecoveryState::Dirty if disk_present && disk_text == authority => SessionState::Clean,
             RecoveryState::Dirty if disk_present && disk_text == baseline.content => {
@@ -3589,17 +4016,15 @@ impl DocSession {
         disk_echo.note_adopted(disk_hash);
         Self {
             path: path.to_string(),
-            // A new id, never the record's: the record holds none, and it
-            // can be behind what the object it was written by issued.
-            epoch: mint_epoch(),
+            history_pin: None,
+            histories: lineage::index::Index::default(),
             state: Mutex::new(DocState {
+                generation: 0,
                 len16: changes::utf16_len(&authority),
+                tail: Tail::new(version, &authority),
                 text: authority,
                 write_budget: WriteBudget::new(write_budget),
-                version,
-                log: VecDeque::new(),
-                log_base: version,
-                log_bytes: 0,
+                image: Image::new(version, None),
                 attaches: HashMap::new(),
                 cursors: HashMap::new(),
                 session_state,
@@ -3621,6 +4046,7 @@ impl DocSession {
                 owed_look: OwedLookTries::default(),
             }),
             attach_count: AtomicUsize::new(0),
+            writers: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3667,7 +4093,7 @@ impl DocSession {
             self.path.clone(),
             RecoveryAuthority {
                 content: st.text.clone(),
-                version: st.version,
+                version: st.image.version,
                 write_budget: st.write_budget.budget(),
                 flushed_mtime_ns: st.flushed_mtime_ns,
             },
@@ -3772,37 +4198,16 @@ impl DocSession {
         Some(held)
     }
 
-    /// The invalidation a change that leaves this session with nothing
-    /// unwritten (clean or removed) takes under `held` before it commits,
-    /// whatever the state reads until then: none where the slot is absent,
-    /// which is `Done`; otherwise the record's removal, or, after a removal
-    /// that was issued and not seen `Done`, the empty record published then
-    /// removed ([`empty_record`]).
-    ///
-    /// The invalidation is the change's commit point. `Done`: the change
-    /// commits, and the journal's removal follows as cleanup. `NotDone`:
-    /// nothing changed, the pair still replays to the head, and the change
-    /// is not taken. `Unknown`: the change commits all the same and the slot
-    /// is unsettled, for the tick's repair: the next state has nothing
-    /// unwritten, so the text the session will serve is in the file whatever
-    /// the store holds, and the old head, which may be gone from the store,
-    /// must not be served again.
-    ///
-    /// A blocking job that failed (it panicked, or the runtime is stopping)
-    /// took the guard with it, its step left in flight: its outcome is not
-    /// known either. The slot is taken again, that step taken as unsettled
-    /// ([`RecordSlot::take_unsettled_step`]), and the answer is `Unknown`
-    /// with the new guard, so the change goes forward as on any `Unknown`,
-    /// decided again under the state lock as after any wait. Where the
-    /// runtime is stopping and the slot cannot be had, nothing more happens.
+    /// Stage the exact post-change image before switching the recovery
+    /// selector. A retirement stages no clean fallback. A missing recovery
+    /// name skips pair I/O only, since a clean key may still exist.
     async fn invalidate_held(
         self: &Arc<Self>,
         mut held: SlotHeld,
         workspace: &Arc<Workspace>,
+        candidate: Option<lineage::History>,
     ) -> (SlotHeld, StepEnd) {
-        if held.slot.found_absent() {
-            return (held, StepEnd::Done { removed: Ok(()) });
-        }
+        held.slot.take_unsettled_step();
         let plan = if held.slot.removal_issued {
             Plan::Empty(Box::new(empty_record(&self.path)))
         } else {
@@ -3810,7 +4215,7 @@ impl DocSession {
         };
         #[cfg(test)]
         self.wait_at_record_gate().await;
-        match self.run_plan(held, workspace, plan).await {
+        match self.run_selection(held, workspace, plan, candidate).await {
             (Some(held), end) => (held, end),
             (None, end) => {
                 let mut held = self.hold_slot().await;
@@ -3867,11 +4272,35 @@ impl DocSession {
     /// with the job.
     async fn run_plan(
         &self,
-        mut held: SlotHeld,
+        held: SlotHeld,
         workspace: &Arc<Workspace>,
         plan: Plan,
     ) -> (Option<SlotHeld>, StepEnd) {
-        let before = held.slot.issue(&plan);
+        let history = {
+            let st = self.lock_state();
+            (!matches!(st.session_state, SessionState::Removed)).then(|| st.history())
+        };
+        self.run_selection(held, workspace, plan, history).await
+    }
+
+    async fn run_selection(
+        &self,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        plan: Plan,
+        history: Option<lineage::History>,
+    ) -> (Option<SlotHeld>, StepEnd) {
+        let repair = held.slot.lineage_unsettled || matches!(held.slot.holds, Holds::Unsettled);
+        let retiring = history.is_none();
+        let absent = matches!(held.slot.holds, Holds::Absent);
+        let metadata = absent && matches!(plan, Plan::Remove);
+        let before = if metadata {
+            // Cancellation leaves the selector fenced even with no v1 work.
+            held.slot.lineage_unsettled = true;
+            held.slot.recorded_version
+        } else {
+            held.slot.issue(&plan)
+        };
         #[cfg(test)]
         let store_gate = self
             .store_gate
@@ -3884,7 +4313,7 @@ impl DocSession {
             if let Some(gate) = &store_gate {
                 gate.hold();
             }
-            let ran = plan.run(&ws, &path);
+            let ran = plan.run(&ws, &path, &held.session.histories, history, repair, absent);
             #[cfg(test)]
             if let Some(gate) = &store_gate {
                 gate.landed();
@@ -3905,10 +4334,15 @@ impl DocSession {
                 return (
                     None,
                     StepEnd::Unknown(format!("document recovery write task failed: {error}")),
-                )
+                );
             }
         };
         let voids = matches!(ran.first(), Outcome::Done(()));
+        held.slot.lineage_unsettled = match ran.first() {
+            Outcome::Done(()) => retiring && self.histories.unsettled(&self.path),
+            Outcome::Unknown(_) => true,
+            Outcome::NotDone(_) => repair,
+        };
         let end: fn(Result<(), String>) -> StepEnd = match ran.first() {
             Outcome::Done(()) => |removed| StepEnd::Done { removed },
             Outcome::NotDone(_) => |settled| StepEnd::NotDone(settled.err().unwrap_or_default()),
@@ -4049,6 +4483,7 @@ impl DocSession {
         fallback: Option<Box<RecoveryRecord>>,
         carries: Option<journal::Intent>,
     ) -> (Option<SlotHeld>, Result<(), String>) {
+        let history = self.lock_state().history();
         held.slot.in_flight = true;
         let (ws, path) = (Arc::clone(workspace), self.path.clone());
         let ran = tokio::task::spawn_blocking(move || {
@@ -4078,7 +4513,12 @@ impl DocSession {
                             }
                             Framed::Rebased {
                                 wrote: Wrote::of(&record),
-                                outcome: recovery::store_reported(&ws, &record),
+                                outcome: history.store(
+                                    &ws,
+                                    &held.session.histories,
+                                    &record,
+                                    false,
+                                ),
                                 creation_unknown,
                             }
                         }
@@ -4121,7 +4561,7 @@ impl DocSession {
     fn record_plan(&self, slot: &RecordSlot, recording: Recording) -> Option<Plan> {
         let mut st = self.lock_state();
         st.recovery_pending = false;
-        if recording == Recording::Owed && slot.current(&st) {
+        if recording == Recording::Owed && !slot.unsettled() && slot.current(&st) {
             return None;
         }
         if let Some(record) = record_of(&self.path, &st) {
@@ -4129,7 +4569,7 @@ impl DocSession {
             record.intent = slot.intent_due().cloned();
             return Some(Plan::Rebase(Box::new(record)));
         }
-        if matches!(slot.holds, Holds::Absent) || slot.look_owed {
+        if matches!(slot.holds, Holds::Absent) && !slot.lineage_unsettled || slot.look_owed {
             return None;
         }
         Some(if slot.removal_issued {
@@ -4155,6 +4595,16 @@ impl DocSession {
         let (ws, path) = (Arc::clone(workspace), self.path.clone());
         let removed = tokio::task::spawn_blocking(move || {
             let removed = recovery::remove_document_journal(&ws, &path);
+            if matches!(removed, Outcome::Done(()))
+                && held.session.is_removed()
+                && matches!(held.slot.holds, Holds::Absent)
+                && !held.slot.unsettled()
+                && recovery::existing_store(&ws).is_ok_and(|store| {
+                    store.is_none_or(|store| recovery::pair_absent(&store, &path).unwrap_or(false))
+                })
+            {
+                held.session.histories.forgotten(&path);
+            }
             (held, removed)
         })
         .await;
@@ -4198,24 +4648,16 @@ impl DocSession {
     /// `deadline`: a step that carries new text starts only over a settled
     /// slot. `Err` where the repair is not `Done` by then.
     ///
-    /// But for a slot that owes a look before its pair goes
-    /// ([`RecordSlot::look_owed`]) under a state with nothing unwritten: its
-    /// repair would be the very removal that waits for the look, so none is
-    /// required. A step left in flight is taken as unsettled, and the
-    /// caller's step, over a pair that is not current, is the record's
-    /// publication of the session's next state, which settles the slot and
-    /// ends the owed look where it is `Done` and committed.
+    /// A clean state awaiting a file proof can accept a full record over
+    /// a settled pair. An uncertain selector must first be repaired by
+    /// the owner of that look, even if an earlier caller was cancelled.
     async fn repaired_by(
         self: &Arc<Self>,
-        mut held: SlotHeld,
+        held: SlotHeld,
         workspace: &Arc<Workspace>,
         deadline: Instant,
     ) -> Result<SlotHeld, NotRecorded> {
         if !held.slot.unsettled() {
-            return Ok(held);
-        }
-        if held.slot.look_owed && !self.lock_state().session_state.is_dirty() {
-            held.slot.take_unsettled_step();
             return Ok(held);
         }
         let repair = self.step_held(held, workspace, Recording::Owed);
@@ -4247,32 +4689,29 @@ impl DocSession {
         st: &mut DocState,
         held: &mut SlotHeld,
         text: Option<changes::Applied>,
-        updates: Vec<UpdateJson>,
+        history: lineage::History,
+        entries: Vec<Arc<LoggedUpdate>>,
+        eviction: Option<lineage::Eviction>,
     ) {
-        let base = st.version;
+        let base = st.image.version;
         if let Some(applied) = text {
             st.text = applied.text;
             st.len16 = applied.len16;
         }
-        let entries: Vec<Arc<LoggedUpdate>> = updates
-            .into_iter()
-            .map(|update| {
-                let cost = changeset_cost(&update.changes) + update.client_id.len();
-                Arc::new(LoggedUpdate {
-                    client_id: update.client_id,
-                    changes: update.changes,
-                    cost,
-                })
-            })
-            .collect();
-        let frame = updates_frame(&self.epoch, base, entries.iter());
-        for entry in entries {
-            st.append_log(entry);
+        let frame = updates_frame(&st.image.id, base, entries.iter());
+        st.image = history.image;
+        st.tail = history.tail;
+        if let Some(eviction) = eviction {
+            tracing::info!(
+                path = self.path,
+                last_version = eviction.post_version,
+                "evicted one document receipt"
+            );
         }
         st.mark_dirty();
         st.fan(&frame);
         held.push_settled();
-        held.slot.recorded_version = Some(st.version);
+        held.slot.recorded_version = Some(st.image.version);
         held.slot.look_owed = false;
     }
 
@@ -4600,24 +5039,29 @@ impl DocSession {
         if held.slot.intent.is_some() {
             return OwedRemoval::HeldBack;
         }
-        let stands = {
-            let st = self.lock_state();
-            !self.closed.load(Ordering::SeqCst)
-                && !st.session_state.is_dirty()
-                && match proof.holds() {
-                    None => true,
-                    Some(text) => {
-                        !matches!(st.session_state, SessionState::Removed) && st.text == text
-                    }
+        {
+            let mut st = self.lock_state();
+            if self.closed.load(Ordering::SeqCst) || st.session_state.is_dirty() {
+                return OwedRemoval::Kept;
+            }
+            match proof.holds() {
+                None if matches!(st.session_state, SessionState::Removed) => {}
+                None => {
+                    absence_held(&mut st);
+                    return OwedRemoval::Kept;
                 }
-        };
-        if !stands {
-            return OwedRemoval::Kept;
+                Some(text)
+                    if !matches!(st.session_state, SessionState::Removed) && st.text == text =>
+                {
+                    st.image.checkpoint = proof.checkpoint(st.image.version);
+                }
+                Some(_) => return OwedRemoval::Kept,
+            }
         }
-        if held.slot.found_absent() {
-            held.slot.look_owed = false;
-            return OwedRemoval::Removed;
-        }
+        held.slot.take_unsettled_step();
+        // A proved checkpoint now protects committed RAM. Any failed
+        // invalidation can retry against that exact checkpoint.
+        held.slot.look_owed = false;
         let plan = if held.slot.removal_issued {
             Plan::Empty(Box::new(empty_record(&self.path)))
         } else {
@@ -4754,12 +5198,15 @@ impl DocSession {
     /// Atomic GET view: authority bytes and every piece of metadata
     /// the client must retain for a subsequent CAS write.
     pub(crate) fn http_read_view(&self) -> HttpReadView {
-        let st = self.lock_state();
+        self.read_view(&self.lock_state())
+    }
+
+    fn read_view(&self, st: &DocState) -> HttpReadView {
         HttpReadView {
             content: st.text.clone(),
             disk_mtime_ns: st.flushed_mtime_ns,
-            authority_version: st.version,
-            epoch: Some(self.epoch.clone()),
+            authority_version: st.image.version,
+            epoch: Some(st.image.id.clone()),
             disk_conflicted: st.session_state.conflict_disk_mtime_ns().is_some(),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
             conflict_disk_side: st.session_state.conflict_disk_side(),
@@ -4772,17 +5219,18 @@ impl DocSession {
         let st = self.lock_state();
         HttpWriteView {
             disk_mtime_ns: st.flushed_mtime_ns,
-            authority_version: st.version,
-            epoch: Some(self.epoch.clone()),
+            authority_version: st.image.version,
+            epoch: Some(st.image.id.clone()),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
             conflict_disk_side: st.session_state.conflict_disk_side(),
             write_budget: st.write_limit(),
         }
     }
 
-    /// The id of this session object; see the field.
-    pub(crate) fn epoch(&self) -> &str {
-        &self.epoch
+    /// Capture the id with the text or version when returning a pair.
+    #[cfg(test)]
+    pub(crate) fn epoch(&self) -> String {
+        self.lock_state().image.id.clone()
     }
 
     /// Whether a PUT must stay on the session path. Only an explicitly
@@ -4821,6 +5269,36 @@ impl DocSession {
             st.recovery_pending = true;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn apply_http_replace(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        client_id: &str,
+        new_text: &str,
+        preconditions: WritePreconditions,
+        editors: &Freezes,
+        length: Duration,
+    ) -> Result<HttpReplaceOutcome, HttpWriteError> {
+        let result = self
+            .replace_document(
+                workspace,
+                client_id,
+                new_text,
+                preconditions,
+                editors,
+                length,
+            )
+            .await?;
+        Ok(match result {
+            DocReplaceOutcome::Applied {
+                applied_version, ..
+            } => HttpReplaceOutcome::Applied {
+                version: applied_version,
+            },
+            DocReplaceOutcome::Refused { outcome, .. } => outcome,
+        })
     }
 
     /// Apply an HTTP replacement only while automatic persistence is
@@ -4873,7 +5351,7 @@ impl DocSession {
     /// and with nothing looked for it misses its precondition. Only no file
     /// lets it apply, and its flush then creates the file.
     ///
-    /// The attach fence: a changed write that reached the server before the
+    /// Before first persistence, a changed write reaching the server before the
     /// last attach answered with a snapshot is refused as stale, whatever
     /// object, version or base hash it names. It was sent before a page
     /// judged that snapshot, which may hold the same edit as unsent text:
@@ -4910,7 +5388,7 @@ impl DocSession {
     /// path's lock orders it with any other write that recreates the file,
     /// and a write applied here would give the session text the file lacks
     /// while that other write publishes the path, or answer 200 over no file.
-    pub(crate) async fn apply_http_replace(
+    pub(crate) async fn replace_document(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         client_id: &str,
@@ -4918,7 +5396,7 @@ impl DocSession {
         preconditions: WritePreconditions,
         editors: &Freezes,
         length: Duration,
-    ) -> Result<HttpReplaceOutcome, HttpWriteError> {
+    ) -> Result<DocReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
         // unchanged save that spells the lines with CRLF is the text itself.
@@ -4929,23 +5407,51 @@ impl DocSession {
         } else {
             new_text
         };
-        let (version, authority) = {
+        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        let file = if persisted
+            && preconditions.names_a_file_token()
+            && preconditions.authority_epoch.is_none()
+            && preconditions.authority_version.is_none()
+        {
+            let (ws, path) = (Arc::clone(workspace), self.path.clone());
+            tokio::task::spawn_blocking(move || match ws.look(&path) {
+                Look::Present(file) => Some(Checkpoint {
+                    version: None,
+                    mtime_ns: file.stat().mtime_ns.map(|ns| ns.to_string()),
+                    size: file.stat().size,
+                    sha256: lower_hex(&file.sha256()),
+                }),
+                _ => None,
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let (generation, version, authority) = {
             let st = self.lock_state();
-            if let Some(refused) =
-                self.http_replace_refusal(&st, new_text, &preconditions, editors)?
-            {
-                return Ok(refused);
-            }
-            if new_text == st.text {
-                return Ok(HttpReplaceOutcome::Applied {
-                    version: st.version,
+            if let Some(outcome) = self.http_replace_refusal(
+                &st,
+                new_text,
+                &preconditions,
+                editors,
+                persisted,
+                file.as_ref(),
+            )? {
+                return Ok(DocReplaceOutcome::Refused {
+                    outcome,
+                    epoch: st.image.id.clone(),
                 });
             }
-            (st.version, st.text.clone())
+            (st.generation, st.image.version, st.text.clone())
         };
-        let prepared = self
-            .diff_off_lock(version, authority, new_text.to_owned(), client_id)
-            .await;
+        let prepared = if new_text == authority {
+            None
+        } else {
+            self.diff_off_lock(version, authority, new_text.to_owned(), client_id)
+                .await
+        };
         // The deadline counts from here: the diff holds neither the state lock
         // nor the record slot, and its time grows with the text, so the
         // deadline bounds what waits for the slot or holds it.
@@ -4960,10 +5466,16 @@ impl DocSession {
         // A freeze or a close that began while the write waited for the slot
         // refuses it before the repair writes anything.
         if editors.held() {
-            return Ok(HttpReplaceOutcome::Frozen);
+            return Ok(DocReplaceOutcome::Refused {
+                outcome: HttpReplaceOutcome::Frozen,
+                epoch: self.lock_state().image.id.clone(),
+            });
         }
         if self.closed.load(Ordering::SeqCst) {
-            return Ok(HttpReplaceOutcome::Closed);
+            return Ok(DocReplaceOutcome::Refused {
+                outcome: HttpReplaceOutcome::Closed,
+                epoch: self.lock_state().image.id.clone(),
+            });
         }
         if Instant::now() >= deadline {
             let fault = held.slot.fault.clone();
@@ -4975,20 +5487,48 @@ impl DocSession {
             .await
             .map_err(|missed| self.unrecorded(missed))?;
 
+        // Freeze this decision before issuing the step. Its own publication
+        // can be the first one to put the path in the index.
+        let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
         let job = {
             let st = self.lock_state();
-            if let Some(refused) =
-                self.http_replace_refusal(&st, new_text, &preconditions, editors)?
-            {
-                return Ok(refused);
-            }
-            if new_text == st.text {
-                return Ok(HttpReplaceOutcome::Applied {
-                    version: st.version,
+            if let Some(outcome) = self.http_replace_refusal(
+                &st,
+                new_text,
+                &preconditions,
+                editors,
+                persisted,
+                file.as_ref(),
+            )? {
+                return Ok(DocReplaceOutcome::Refused {
+                    outcome,
+                    epoch: st.image.id.clone(),
                 });
             }
+            // A changed write at this exact position carries the standing
+            // intent in its record. A retry cannot claim that intent landed.
+            let carries_intent = new_text != st.text
+                && preconditions.authority_epoch.as_deref() == Some(st.image.id.as_str())
+                && preconditions.authority_version == Some(st.image.version);
+            let unresolved = held
+                .slot
+                .intent
+                .as_ref()
+                .is_some_and(|intent| intent.note == IntentNote::MaybePublished);
+            if st.generation != generation || (unresolved && !carries_intent) {
+                return Ok(DocReplaceOutcome::Refused {
+                    outcome: HttpReplaceOutcome::Stale {
+                        current_version: st.image.version,
+                        disk_mtime_ns: st.flushed_mtime_ns,
+                    },
+                    epoch: st.image.id.clone(),
+                });
+            }
+            if new_text == st.text {
+                return Ok(DocReplaceOutcome::applied(&st));
+            }
             let changes = match prepared {
-                Some(prepared) if prepared.version == st.version => prepared.changes,
+                Some(prepared) if prepared.version == st.image.version => prepared.changes,
                 // When the blocking task failed (it panicked, or the runtime
                 // is shutting down), or when the version moved and the write
                 // still passed above: only a base hash admits a write over
@@ -5001,13 +5541,16 @@ impl DocSession {
                 record: Box::new(pushed_record(
                     &self.path,
                     &st,
-                    st.version.saturating_add(1),
+                    st.image.version.saturating_add(1),
                     held.slot.intent_due(),
                 )),
                 text: st.text.clone(),
                 len16: st.len16,
-                version: st.version,
+                version: st.image.version,
                 budget: st.write_limit(),
+                history: st.history(),
+                first_seq: None,
+                sighting: journal::Sighting::default(),
                 updates: vec![UpdateJson {
                     client_id: client_id.to_owned(),
                     changes,
@@ -5027,7 +5570,9 @@ impl DocSession {
             ran,
             before,
             text,
-            updates,
+            history,
+            entries,
+            eviction,
         } = match end {
             Ok(JobEnd::Stepped(stepped)) => *stepped,
             Ok(JobEnd::Refused(_, PushError::Apply(error))) => {
@@ -5052,8 +5597,19 @@ impl DocSession {
         #[cfg(test)]
         self.push_hooks.wait_at_commit().await;
         let mut st = self.lock_state();
-        let judged = self.http_replace_refusal(&st, new_text, &preconditions, editors);
-        if !matches!(judged, Ok(None)) || st.version != version || Instant::now() >= deadline {
+        let judged = self.http_replace_refusal(
+            &st,
+            new_text,
+            &preconditions,
+            editors,
+            persisted,
+            file.as_ref(),
+        );
+        if !matches!(judged, Ok(None))
+            || st.generation != generation
+            || st.image.version != version
+            || Instant::now() >= deadline
+        {
             // The step is in the store and the write is not committed.
             held.slot.holds = Holds::Unsettled;
             drop(st);
@@ -5063,11 +5619,8 @@ impl DocSession {
                 fault,
             )));
         }
-        self.commit_stepped(&mut st, &mut held, text, updates);
-        let version = st.version;
-        drop(st);
-        drop(held);
-        Ok(HttpReplaceOutcome::Applied { version })
+        self.commit_stepped(&mut st, &mut held, text, history, entries, eviction);
+        Ok(DocReplaceOutcome::applied(&st))
     }
 
     /// Refuse a whole-text write as not recorded, logging why.
@@ -5091,6 +5644,8 @@ impl DocSession {
         new_text: &str,
         preconditions: &WritePreconditions,
         editors: &Freezes,
+        persisted: bool,
+        file: Option<&Checkpoint>,
     ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
         if editors.held() {
             return Ok(Some(HttpReplaceOutcome::Frozen));
@@ -5108,13 +5663,21 @@ impl DocSession {
                 disk_side: conflict.disk_side(),
             }));
         }
+        if st.flushed_mtime_ns.is_none() && !preconditions.names_a_file_token() {
+            if let PathLook::File { mtime_ns } = preconditions.at_path {
+                return Ok(Some(HttpReplaceOutcome::FileAtPath {
+                    current_version: st.image.version,
+                    disk_mtime_ns: mtime_ns,
+                }));
+            }
+        }
         let content_equal = new_text == st.text;
         let fenced = st
             .snapshot_fence
             .is_some_and(|at| preconditions.arrived.is_some_and(|arrived| arrived <= at));
-        if fenced && !content_equal {
+        if !persisted && fenced && !content_equal {
             return Ok(Some(HttpReplaceOutcome::Stale {
-                current_version: st.version,
+                current_version: st.image.version,
                 disk_mtime_ns: st.flushed_mtime_ns,
             }));
         }
@@ -5122,51 +5685,43 @@ impl DocSession {
         let base_matches = preconditions
             .base_sha256
             .map(|base| chan_workspace::loaded_text_sha256(&st.text) == base);
-        match check_write_preconditions_based(
-            st.flushed_mtime_ns,
-            Some(LiveAuthority {
-                version: st.version,
-                epoch: Some(&self.epoch),
-            }),
-            content_equal,
-            base_matches,
-            preconditions,
-        ) {
+        let checked = if persisted && !content_equal {
+            Self::check_history(st, preconditions, base_matches, file)
+        } else {
+            check_write_preconditions_based(
+                st.flushed_mtime_ns,
+                Some(LiveAuthority {
+                    version: st.image.version,
+                    epoch: Some(&st.image.id),
+                }),
+                content_equal,
+                base_matches,
+                preconditions,
+            )
+        };
+        match checked {
             Ok(()) => {}
             Err(WritePreconditionError::Required) => {
                 return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
-                    current_version: st.version,
+                    current_version: st.image.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
                 }));
             }
             Err(WritePreconditionError::Conflict) => {
                 return Ok(Some(HttpReplaceOutcome::Stale {
-                    current_version: st.version,
+                    current_version: st.image.version,
                     disk_mtime_ns: st.flushed_mtime_ns,
                 }));
             }
         }
-        // A session that holds no file time has not read whatever file is at
-        // its path now, and a write that names no file token says nothing of
-        // one, whatever else it names (a version, the base hash of this text,
-        // this very text): such a write is held against what its route found
-        // at the path under the path's lock.
-        if st.flushed_mtime_ns.is_none() && !preconditions.names_a_file_token() {
-            match preconditions.at_path {
-                PathLook::NoFile => {}
-                PathLook::File { mtime_ns } => {
-                    return Ok(Some(HttpReplaceOutcome::FileAtPath {
-                        current_version: st.version,
-                        disk_mtime_ns: mtime_ns,
-                    }));
-                }
-                PathLook::NotLooked => {
-                    return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
-                        current_version: st.version,
-                        disk_mtime_ns: None,
-                    }));
-                }
-            }
+        if st.flushed_mtime_ns.is_none()
+            && !preconditions.names_a_file_token()
+            && matches!(preconditions.at_path, PathLook::NotLooked)
+        {
+            return Ok(Some(HttpReplaceOutcome::PreconditionRequired {
+                current_version: st.image.version,
+                disk_mtime_ns: None,
+            }));
         }
         if new_text.len() as u64 > st.write_limit() {
             return Err(ApplyError::DocTooLarge {
@@ -5175,6 +5730,47 @@ impl DocSession {
             });
         }
         Ok(None)
+    }
+
+    /// A base digest may narrow a proved position. It cannot identify a
+    /// history or distinguish two visits to the same text.
+    fn check_history(
+        st: &DocState,
+        requested: &WritePreconditions,
+        base_matches: Option<bool>,
+        file: Option<&Checkpoint>,
+    ) -> Result<(), WritePreconditionError> {
+        use WritePreconditionError::{Conflict, Required};
+        if requested.if_absent {
+            return Err(Conflict);
+        }
+        match (
+            requested.authority_epoch.as_deref(),
+            requested.authority_version,
+        ) {
+            (Some(id), Some(version)) => {
+                if id != st.image.id || version != st.image.version {
+                    return Err(Conflict);
+                }
+            }
+            (None, None) if requested.names_a_file_token() => {
+                let checkpoint = st.image.checkpoint.as_ref().ok_or(Conflict)?;
+                let file = file.ok_or(Conflict)?;
+                if !matches!(st.session_state, SessionState::Clean)
+                    || checkpoint.version != Some(st.image.version)
+                    || checkpoint.mtime_ns != file.mtime_ns
+                    || checkpoint.size != file.size
+                    || checkpoint.sha256 != file.sha256
+                {
+                    return Err(Conflict);
+                }
+            }
+            _ => return Err(Required),
+        }
+        if base_matches == Some(false) {
+            return Err(Conflict);
+        }
+        check_write_preconditions_based(st.flushed_mtime_ns, None, false, None, requested)
     }
 
     /// Diff `new` against the authority text `authority` read at `version`
@@ -5313,13 +5909,15 @@ impl DocSession {
         new_text: String,
         changes: ChangeSetJson,
     ) {
-        let cost = changeset_cost(&changes) + client_id.len();
-        let entry = Arc::new(LoggedUpdate {
-            client_id: client_id.to_string(),
-            changes,
-            cost,
-        });
-        let frame = updates_frame(&self.epoch, st.version, std::iter::once(&entry));
+        let entry = Arc::new(LoggedUpdate::new(
+            UpdateJson {
+                client_id: client_id.to_owned(),
+                changes,
+            },
+            None,
+            lineage::text_hash(&new_text),
+        ));
+        let frame = updates_frame(&st.image.id, st.image.version, std::iter::once(&entry));
         st.len16 = changes::utf16_len(&new_text);
         st.text = new_text;
         st.append_log(entry);
@@ -5360,6 +5958,7 @@ impl DocSession {
         intent: Option<&journal::Intent>,
     ) -> RecoveryRecord {
         let version = st
+            .image
             .version
             .saturating_add(u64::from(merged.changes.is_some()));
         let mut record = RecoveryRecord::new(
@@ -5414,7 +6013,7 @@ impl DocSession {
                     content: disk_text,
                     content_hash: disk_hash,
                     mtime_ns: stat.mtime_ns,
-                    authority_version: st.version,
+                    authority_version: st.image.version,
                     verbatim: disk_verbatim,
                 };
                 st.write_budget.set(semantic_write_budget(Some(stat.size)));
@@ -5455,7 +6054,7 @@ impl DocSession {
             id,
             baseline_version,
             disk_version,
-            authority_version: st.version,
+            authority_version: st.image.version,
             disk_mtime_ns,
             pending: None,
         };
@@ -5580,12 +6179,16 @@ impl DocSession {
         mut held: SlotHeld,
         workspace: &Arc<Workspace>,
         record: Box<RecoveryRecord>,
+        history: lineage::History,
     ) -> Ahead {
         held.slot.take_unsettled_step();
         #[cfg(test)]
         self.wait_at_record_gate().await;
         let before = held.issue_push(workspace);
-        match self.run_plan(held, workspace, Plan::Rebase(record)).await {
+        match self
+            .run_selection(held, workspace, Plan::Rebase(record), Some(history))
+            .await
+        {
             (Some(held), StepEnd::Done { .. }) => Ahead::Done(held),
             (Some(mut held), StepEnd::NotDone(error)) => {
                 held.push_settled();
@@ -5636,20 +6239,9 @@ impl DocSession {
     /// matches lets the slot go and is made again), then committed with the
     /// step the state it leaves calls for, before the slot is let go:
     ///
-    /// - An adoption, which leaves the session clean over the disk text (a
-    ///   dirty session's merge whose result is that text included), takes,
-    ///   unless the slot is absent, the invalidation the clean state rests on,
-    ///   then commits ([`Self::invalidate_held`]). Where the session held
-    ///   text the file now holds (an adoption of equal content, a dirty
-    ///   session's merge equal to the disk) that invalidation rests on bytes
-    ///   chan may not have written, so the read's look, the look that read
-    ///   them, is synced first ([`sync_read`]). So it is over a slot that owes
-    ///   a look ([`RecordSlot::look_owed`]), whatever the fold: the pair may
-    ///   be the only proven copy of the session's text, and goes only behind a
-    ///   synced look of its remover's own. An invalidation `NotDone`, or a
-    ///   sync that fails, takes no change: the read is kept as a pending
-    ///   observation ([`Self::observe_untaken`]) and the next reconcile plans
-    ///   again.
+    /// - An adoption syncs its look and stages the resulting history.
+    ///   The slot serializes this with the recovery pair's invalidation.
+    ///   An uncertain switch leaves the prior head pending repair.
     /// - A merge that leaves unwritten text takes the record step of the
     ///   state it would leave first ([`Self::merged_record`],
     ///   [`Self::record_ahead`]), and commits, and fans its update, only once
@@ -5704,6 +6296,12 @@ impl DocSession {
         let taken = loop {
             let next = {
                 let mut st = self.lock_state();
+                if self.closed.load(Ordering::SeqCst)
+                    || st.move_mark.is_some()
+                    || matches!(st.session_state, SessionState::Removed)
+                {
+                    return io;
+                }
                 let key = FoldKey::of(&st);
                 if key.dirty && !corroborated && disk_text != st.text {
                     Self::observe_untaken(&mut st, hash, stat.mtime_ns);
@@ -5727,15 +6325,6 @@ impl DocSession {
                     // A removed session let its text go with its file: a
                     // text it does not admit is not taken, and a conflict
                     // over it would bring the text it let go back.
-                    Some(DiskFold::Conflict)
-                        if matches!(st.session_state, SessionState::Removed) =>
-                    {
-                        tracing::debug!(
-                            path = %self.path,
-                            "a removed session's file holds a text it does not admit; it stays removed"
-                        );
-                        return io;
-                    }
                     Some(fold) => match held.take() {
                         None => {
                             prepared = Some(PreparedFold { key, fold });
@@ -5789,7 +6378,24 @@ impl DocSession {
                 return io;
             }
             Taken::Merge(merged, record, key, held) => {
-                let mut held = match self.record_ahead(held, workspace, record).await {
+                let proof = match sync_read(looked).await {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        tracing::debug!(path = %self.path, %error, "the merged baseline could not be synced");
+                        Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
+                        return io;
+                    }
+                };
+                let Ok(history) = self.lock_state().disk_history(
+                    &merged.text,
+                    merged.changes.as_ref(),
+                    proof,
+                    false,
+                ) else {
+                    return io;
+                };
+                let checkpoint = history.image.checkpoint.clone();
+                let mut held = match self.record_ahead(held, workspace, record, history).await {
                     Ahead::Done(held) => held,
                     Ahead::Missed(held, error) => {
                         tracing::debug!(
@@ -5823,6 +6429,7 @@ impl DocSession {
                         disk_verbatim,
                         DiskFold::Merged(merged),
                     );
+                    st.image.checkpoint = checkpoint;
                     held.push_settled();
                     st.recovery_pending = false;
                 }
@@ -5830,46 +6437,32 @@ impl DocSession {
                 return io;
             }
         };
-        if !held.slot.found_absent() {
-            // The invalidation rests on the file's bytes where the session
-            // held text the file now holds (an adoption of equal content, a
-            // dirty session's merge equal to the disk), and wherever the slot
-            // owes a look: its pair may be the only proven copy of the
-            // session's text, and goes only behind a synced look of its
-            // remover's own. Any other clean session's fold lets go of
-            // nothing the file lacks.
-            let synced = if changes.is_none() || key.dirty || held.slot.look_owed {
-                sync_read(looked).await
-            } else {
-                Ok(())
-            };
-            let ended = match synced {
-                Ok(()) => {
-                    let (back, ended) = self.invalidate_held(held, workspace).await;
-                    held = back;
-                    ended
-                }
-                Err(error) => StepEnd::NotDone(error),
-            };
-            match ended {
-                StepEnd::NotDone(error) => {
-                    tracing::debug!(
-                        path = %self.path,
-                        %error,
-                        "a disk adoption is not taken; its read is kept for the next reconcile"
-                    );
-                    Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
-                    return io;
-                }
-                StepEnd::Unknown(error) => {
-                    tracing::debug!(
-                        path = %self.path,
-                        %error,
-                        "a disk adoption's record removal is not known; the tick repairs it"
-                    );
-                }
-                StepEnd::Done { .. } => {}
+        let candidate = match sync_read(looked).await.and_then(|proof| {
+            self.lock_state()
+                .disk_history(&disk_text, changes.as_ref(), proof, true)
+        }) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::debug!(path = %self.path, %error, "the disk adoption lacks a checkpoint");
+                Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
+                return io;
             }
+        };
+        let checkpoint = candidate.image.checkpoint.clone();
+        if changes.is_some() || !held.slot.found_absent() || self.histories.persisted(&self.path) {
+            if key.dirty {
+                held.arm_discard(workspace);
+            }
+            let (mut back, end) = self.invalidate_held(held, workspace, Some(candidate)).await;
+            if !matches!(end, StepEnd::Unknown(_)) {
+                back.disarm_discard();
+            }
+            if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
+                tracing::debug!(path = %self.path, %error, "the disk adoption awaits a proved selector");
+                Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
+                return io;
+            }
+            held = back;
         }
         {
             let mut st = self.lock_state();
@@ -5889,6 +6482,7 @@ impl DocSession {
                 disk_verbatim,
                 DiskFold::Adopt(changes),
             );
+            st.image.checkpoint = checkpoint;
             st.recovery_pending = false;
         }
         self.finish_held(held, workspace).await;
@@ -5932,7 +6526,10 @@ impl DocSession {
             hash: content_hash(&disk_text),
             text: Some((disk_text, disk_verbatim)),
             stat: stat.clone(),
-            looked: None,
+            looked: match workspace.look(&self.path) {
+                Look::Present(file) => Some(Box::new(file)),
+                _ => None,
+            },
         };
         drop(
             self.merge_disk(workspace, read, corroborated, None, io)
@@ -5972,7 +6569,7 @@ impl DocSession {
             content: disk_text,
             content_hash: disk_hash,
             mtime_ns: stat.mtime_ns,
-            authority_version: st.version,
+            authority_version: st.image.version,
             verbatim: disk_verbatim,
         };
         st.write_budget.set(semantic_write_budget(Some(stat.size)));
@@ -6024,7 +6621,7 @@ impl DocSession {
         if let Some(superseded) = superseding {
             held.slot.supersede(superseded);
         }
-        let (held, end) = self.invalidate_held(held, workspace).await;
+        let (held, end) = self.invalidate_held(held, workspace, None).await;
         match &end {
             StepEnd::NotDone(error) => {
                 tracing::warn!(
@@ -6088,18 +6685,9 @@ impl DocSession {
     /// (another window's push, or one a page sent after giving up on its
     /// request) makes it [`Resolution::Stale`], with nothing discarded.
     ///
-    /// A reload that resolves takes, before it commits, the invalidation
-    /// its state rests on ([`Self::invalidate_held`]): it leaves the session
-    /// clean or removed, so the record goes first, unless the slot is absent.
-    /// It decides from a read of the file and the state as it finds them,
-    /// then takes the record slot, decides again from the state it finds
-    /// there (a push may have committed while it waited), takes the
-    /// invalidation and commits, all before it lets go of the slot and of
-    /// `io_lock`, which the reaper must take. Over a file it read, the read
-    /// is synced as read first ([`sync_read`]), since the pair is the only
-    /// other copy of what the file may hold. An invalidation `NotDone`, or a
-    /// sync that fails, refuses the reload with nothing changed; `Unknown`
-    /// commits all the same.
+    /// A reload rechecks the chosen version under the slot, syncs the
+    /// same file it read and publishes the resulting history. A failed
+    /// or uncertain selection leaves the old authority in memory.
     ///
     /// A reload asked while a flush's intent is outstanding settles it first,
     /// under the same hold of `io_lock` and before it reads the file
@@ -6154,7 +6742,7 @@ impl DocSession {
             return Some(Resolution::Closed);
         }
         chosen
-            .passed_by(st.version, Some(self.epoch()))
+            .passed_by(st.image.version, Some(&st.image.id))
             .then_some(Resolution::Stale)
     }
 
@@ -6261,11 +6849,16 @@ impl DocSession {
                 if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
                     return (refused, io);
                 }
+                // The name may have been recreated after the route checked
+                // it. Only a fresh session may adopt that file.
+                if matches!(st.session_state, SessionState::Removed) {
+                    return (Resolution::Stale, io);
+                }
                 let changes = if disk_text == st.text {
                     Some(None)
                 } else {
                     match prepared.take() {
-                        Some(prepared) if prepared.version == st.version => {
+                        Some(prepared) if prepared.version == st.image.version => {
                             Some(Some(prepared.changes))
                         }
                         _ if attempts == OFF_LOCK_ATTEMPTS => Some(Some(synthetic_changes(
@@ -6279,16 +6872,16 @@ impl DocSession {
                 };
                 match changes {
                     Some(changes) => match held.take() {
-                        Some(held) => Reload::Commit(changes, st.version, held),
+                        Some(held) => Reload::Commit(changes, st.image.version, held),
                         None => {
                             prepared = changes.map(|changes| Prepared {
-                                version: st.version,
+                                version: st.image.version,
                                 changes,
                             });
                             Reload::Slot
                         }
                     },
-                    None => Reload::Diff(st.version, st.text.clone()),
+                    None => Reload::Diff(st.image.version, st.text.clone()),
                 }
             };
             match next {
@@ -6304,59 +6897,45 @@ impl DocSession {
                 }
             }
         };
+        let candidate = match sync_read(looked).await.and_then(|proof| {
+            self.lock_state()
+                .disk_history(&disk_text, changes.as_ref(), proof, true)
+        }) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(path = %self.path, %error, "the reload lacks a proved checkpoint");
+                return (Resolution::Failed, io);
+            }
+        };
+        let checkpoint = candidate.image.checkpoint.clone();
         let mut held = held;
-        let mut end = StepEnd::Done { removed: Ok(()) };
-        if !held.slot.found_absent() {
-            if let Err(error) = sync_read(looked).await {
-                tracing::warn!(
-                    path = %self.path,
-                    %error,
-                    "a reload's read could not be synced; the reload is refused"
-                );
-                return (Resolution::Failed, io);
-            }
-            // Unwritten text let go arms the mark for the invalidation, left
-            // armed where its outcome is not known: the pair may still hold
-            // that text under the session, clean, that serves the file.
-            if self.lock_state().session_state.is_dirty() {
-                held.arm_discard(workspace);
-            }
-            let (mut back, ended) = self.invalidate_held(held, workspace).await;
-            if !matches!(ended, StepEnd::Unknown(_)) {
-                back.disarm_discard();
-            }
-            if let StepEnd::NotDone(error) = &ended {
-                tracing::warn!(
-                    path = %self.path,
-                    %error,
-                    "a reload's record removal is not done; the reload is refused"
-                );
-                return (Resolution::Failed, io);
-            }
-            (held, end) = (back, ended);
+        if self.lock_state().session_state.is_dirty() {
+            held.arm_discard(workspace);
+        }
+        let (mut held, end) = self.invalidate_held(held, workspace, Some(candidate)).await;
+        if !matches!(end, StepEnd::Unknown(_)) {
+            held.disarm_discard();
+        }
+        if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
+            tracing::warn!(path = %self.path, %error, "the reload awaits a proved selector");
+            return (Resolution::Failed, io);
         }
         {
             let mut st = self.lock_state();
             // Every change of the text takes `io_lock` or the slot, both held
             // since the decision; a text that moved all the same was not the
             // one chosen over, and the reload does not discard it.
-            if st.version != version {
+            if st.image.version != version {
                 return (Resolution::Stale, io);
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
+            st.image.checkpoint = checkpoint;
             st.recovery_pending = false;
             // An intent whose file held what it was captured over goes with
             // the reload's commit, under the guard that took its step.
             if let Some(superseded) = &superseding {
                 held.slot.supersede(superseded);
             }
-        }
-        if let StepEnd::Unknown(error) = &end {
-            tracing::warn!(
-                path = %self.path,
-                %error,
-                "a reload's record removal is not known; the tick repairs it"
-            );
         }
         self.finish_held(held, workspace).await;
         (Resolution::Resolved, io)
@@ -6384,14 +6963,14 @@ impl DocSession {
                 drop(st);
                 return refused;
             }
-            st.version
+            st.image.version
         };
         // Unwritten text let go arms the mark, as over a file.
         let mut held = held;
         if self.lock_state().session_state.is_dirty() {
             held.arm_discard(workspace);
         }
-        let (mut held, end) = self.invalidate_held(held, workspace).await;
+        let (mut held, end) = self.invalidate_held(held, workspace, None).await;
         if !matches!(end, StepEnd::Unknown(_)) {
             held.disarm_discard();
         }
@@ -6410,12 +6989,13 @@ impl DocSession {
                     %error,
                     "a reload's record removal is not known; the tick repairs it"
                 );
+                return Resolution::Failed;
             }
             StepEnd::Done { .. } => {}
         }
         {
             let mut st = self.lock_state();
-            if st.version != version {
+            if st.image.version != version {
                 return Resolution::Stale;
             }
             let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
@@ -6464,7 +7044,7 @@ impl DocSession {
             content: disk_text,
             content_hash: disk_hash,
             mtime_ns: disk_stat.mtime_ns,
-            authority_version: st.version,
+            authority_version: st.image.version,
             verbatim: disk_verbatim,
         };
         st.write_budget
@@ -6482,8 +7062,24 @@ impl DocSession {
             let frame = flush_frame(st);
             st.fan(&frame);
         } else {
-            let frame = snapshot_frame(self, st);
-            st.fan(&frame);
+            self.notify_unchanged(st, Some(flush_frame(st)));
+        }
+    }
+
+    /// A named replica may have unsent edits. An unsolicited snapshot would
+    /// replace its base without settling them. Overwrite already sent the
+    /// flush at publication, whereas an equal-text reload owes it here.
+    fn notify_unchanged(&self, st: &DocState, named_flush: Option<String>) {
+        let mut snapshot = None;
+        for sink in st.attaches.values() {
+            if sink.client.is_some() {
+                if let Some(frame) = &named_flush {
+                    sink.outbox.send(frame.clone());
+                }
+            } else {
+                let frame = snapshot.get_or_insert_with(|| snapshot_frame(self, st));
+                sink.outbox.send(frame.clone());
+            }
         }
     }
 
@@ -6521,7 +7117,8 @@ impl DocSession {
     /// version on and every record written meanwhile is a conflicted record
     /// that carries the intent. A publication ends the conflict where the
     /// baseline is adopted ([`Self::finish_flush`]), its pages told that, then
-    /// the flush, then the snapshot, and the request answers `Resolved`. A
+    /// the flush, then a snapshot for unnamed pages. The request answers
+    /// `Resolved`. A
     /// write answered `No` withdraws its intent and leaves the conflict as it
     /// was, a `WriteConflict` not tried again (its reconcile takes the changed
     /// file in as the conflict's side, and the person chooses again), and one
@@ -6585,14 +7182,13 @@ impl DocSession {
                 _ => None,
             };
             if let Some(version) = landed {
-                if chosen.passed_by(version, Some(self.epoch())) {
+                if chosen.passed_by(version, Some(&st.image.id)) {
                     return Resolution::Stale;
                 }
-                let frame = snapshot_frame(self, &st);
-                st.fan(&frame);
+                self.notify_unchanged(&st, None);
                 return Resolution::Resolved;
             }
-            if chosen.passed_by(st.version, Some(self.epoch()))
+            if chosen.passed_by(st.image.version, Some(&st.image.id))
                 || !chosen.finds(looked.as_ref().map(|looked| &looked.found), held)
             {
                 return Resolution::Stale;
@@ -6612,9 +7208,7 @@ impl DocSession {
         if !written {
             return Resolution::Failed;
         }
-        let st = self.lock_state();
-        let frame = snapshot_frame(self, &st);
-        st.fan(&frame);
+        self.notify_unchanged(&self.lock_state(), None);
         Resolution::Resolved
     }
 
@@ -6625,7 +7219,7 @@ impl DocSession {
         let mut st = self.lock_state();
         st.flush_now = false;
         st.session_state.dirty_since()?;
-        st.flush_epoch_version = st.version;
+        st.flush_epoch_version = st.image.version;
         // The baseline names the bytes last committed to or adopted
         // from disk, and is what makes a matching mtime verifiable.
         // It is offered only while the session vouches for it and its
@@ -6641,7 +7235,7 @@ impl DocSession {
             text: Arc::from(st.text.as_str()),
             expected_mtime_ns: st.flushed_mtime_ns,
             expected_disk,
-            epoch: st.version,
+            epoch: st.image.version,
             // With no token the writer publishes create-only: the flush
             // creates its file, captured over absence.
             over: match st.flushed_mtime_ns {
@@ -6662,12 +7256,12 @@ impl DocSession {
         let mut st = self.lock_state();
         st.flush_now = false;
         let disk_mtime_ns = st.session_state.conflict_disk_mtime_ns()?;
-        st.flush_epoch_version = st.version;
+        st.flush_epoch_version = st.image.version;
         Some(FlushJob {
             text: Arc::from(st.text.as_str()),
             expected_mtime_ns: disk_mtime_ns,
             expected_disk: side.expected_disk,
-            epoch: st.version,
+            epoch: st.image.version,
             over: side.over,
             overwrite: true,
         })
@@ -6697,6 +7291,11 @@ impl DocSession {
         }
         st.flushed_mtime_ns = stat.mtime_ns;
         st.flushed_size = stat.mtime_ns.map(|_| stat.size);
+        st.image.checkpoint = Some(Checkpoint::new(
+            Some(epoch),
+            stat.mtime_ns,
+            content.as_bytes(),
+        ));
         let flushed_hash = content_hash(content);
         st.disk_echo.note_written(flushed_hash);
         st.clear_flush_failures();
@@ -6711,7 +7310,7 @@ impl DocSession {
         st.write_budget
             .published(semantic_write_budget(Some(content.len() as u64)));
         if overwrite && matches!(st.session_state, SessionState::Conflicted(_)) {
-            let ended = if st.version == epoch {
+            let ended = if st.image.version == epoch {
                 SessionState::Clean
             } else {
                 SessionState::Dirty {
@@ -6721,7 +7320,7 @@ impl DocSession {
             st.set_session_state(ended);
             let frame = ended_conflict_frame(stat.mtime_ns);
             st.fan(&frame);
-        } else if st.version == epoch {
+        } else if st.image.version == epoch {
             st.clear_after_flush();
         }
         let frame = flush_frame(&st);
@@ -6752,6 +7351,96 @@ impl DocSession {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
 
+    /// The slot excludes commits and named registrations. No new
+    /// identity is visible until both stores agree on its owner.
+    async fn rotate(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        mut held: SlotHeld,
+        replacement: Option<&str>,
+    ) -> Result<SlotHeld, AttachError> {
+        let (generation, mut history, record) = {
+            let st = self.lock_state();
+            if matches!(st.session_state, SessionState::Removed)
+                || st.move_mark.is_some()
+                || held.slot.look_owed
+                || held.slot.unsettled()
+                || held.slot.intent.is_some()
+            {
+                return Err(AttachError::Task("document cannot be rotated".into()));
+            }
+            let generation = st
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| AttachError::Task("document generation exhausted".into()))?;
+            let dirty = st.session_state.is_dirty();
+            let mut checkpoint = st.image.checkpoint.clone();
+            if let Some(proof) = &mut checkpoint {
+                proof.version = (!dirty).then_some(0);
+            }
+            let history = lineage::History {
+                image: Image::new(0, checkpoint),
+                tail: Tail::new(0, &st.text),
+            };
+            let record = record_of(&self.path, &st).map(|mut record| {
+                record.authority.version = 0;
+                record.baseline.authority_version = 0;
+                if let RecoveryState::Conflicted { conflict } = &mut record.lifecycle {
+                    conflict.authority_version = 0;
+                }
+                record.with_journal(journal::new_id())
+            });
+            (generation, history, record)
+        };
+        let plan = if let Some(record) = record {
+            Plan::Rebase(Box::new(record))
+        } else {
+            // Never give a changed or unproved file the new zero.
+            let (ws, path) = (Arc::clone(workspace), self.path.clone());
+            let looked = tokio::task::spawn_blocking(move || match ws.look(&path) {
+                Look::Present(file) => Some(Box::new(file)),
+                _ => None,
+            })
+            .await
+            .map_err(|e| AttachError::Task(e.to_string()))?;
+            let mut proof = sync_read(looked).await.map_err(AttachError::Task)?;
+            if !history
+                .image
+                .checkpoint
+                .as_ref()
+                .is_some_and(|old| old.size == proof.size && old.sha256 == proof.sha256)
+            {
+                return Err(AttachError::Task("the file changed before rotation".into()));
+            }
+            proof.version = Some(0);
+            history.image.checkpoint = Some(proof);
+            Plan::Remove
+        };
+        held.arm_discard(workspace);
+        let (held, end) = self
+            .run_selection(held, workspace, plan, Some(history.clone()))
+            .await;
+        let mut held = held.ok_or_else(|| AttachError::Task("rotation task failed".into()))?;
+        if !matches!(end, StepEnd::Unknown(_)) {
+            held.disarm_discard();
+        }
+        if let StepEnd::Unknown(error) | StepEnd::NotDone(error) = end {
+            return Err(AttachError::Task(error));
+        }
+        let mut st = self.lock_state();
+        st.generation = generation;
+        st.image = history.image;
+        st.tail = history.tail;
+        st.baseline.authority_version = 0;
+        st.flush_epoch_version = 0;
+        if let SessionState::Conflicted(c) = &mut st.session_state {
+            c.authority_version = 0;
+        }
+        st.end_handles(replacement, true);
+        self.attach_count.store(0, Ordering::Relaxed);
+        Ok(held)
+    }
+
     /// The baseline hash of the conflict the session holds, if it holds one.
     fn conflict_baseline(&self) -> Option<u64> {
         match &self.lock_state().session_state {
@@ -6773,8 +7462,7 @@ fn flush_error_frame(message: &str) -> String {
 
 /// What a conflicted session's flush says: it writes nothing until the
 /// conflict is resolved.
-const CONFLICT_FLUSH_ERROR: &str =
-    "the file changed on disk and conflicts with this text; nothing is written until the conflict is resolved";
+const CONFLICT_FLUSH_ERROR: &str = "the file changed on disk and conflicts with this text; nothing is written until the conflict is resolved";
 
 /// What a conflict's overwrite says where a write of the session's text that
 /// may have reached the file is not settled yet: it writes nothing over it.
@@ -6967,8 +7655,31 @@ impl DocAttachHandle {
 
     /// The per-attachment frame stream, taken once by the socket pump.
     /// Every frame is a complete serialized `ServerFrame`.
+    #[cfg(test)]
     pub fn take_frames(&mut self) -> mpsc::UnboundedReceiver<String> {
-        self.frames.take().expect("doc attach frames taken twice")
+        let Some(Frames::Text(rx)) = self.frames.take() else {
+            panic!("expected an unused text attachment");
+        };
+        rx
+    }
+
+    pub(crate) fn take_items(&mut self) -> mpsc::UnboundedReceiver<OutItem> {
+        let Some(Frames::Wire(rx)) = self.frames.take() else {
+            panic!("expected an unused wire attachment");
+        };
+        rx
+    }
+
+    pub(crate) fn terminated(&self) -> bool {
+        self.terminal.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn error_close(&self, frame: String, code: u16, reason: &'static str) -> bool {
+        self.session
+            .lock_state()
+            .attaches
+            .get(&self.attach_id)
+            .is_some_and(|sink| sink.outbox.end(frame, code, reason))
     }
 
     /// A push whose frame is read now ([`Self::push_read_at`]): the form for a
@@ -7047,6 +7758,7 @@ impl DocAttachHandle {
     /// Ok carries the position of the answer (`push-ok` or `push-stale`) in
     /// this attachment's outbox: the number of frames queued to it from its
     /// registration up to and including that answer.
+    #[cfg(test)]
     pub(crate) async fn push_read_at(
         &self,
         read: Instant,
@@ -7055,20 +7767,98 @@ impl DocAttachHandle {
         epoch: Option<&str>,
         updates: Vec<UpdateJson>,
     ) -> Result<u64, RefusedPush> {
-        debug_assert!(
-            read <= Instant::now(),
-            "a push's frame is read before it is pushed"
-        );
-        let deadline = read + self.registry.push_deadline();
-        // The changes are already grammar-checked (UpdateJson carries a
-        // typed ChangeSetJson from frame decode); only the reserved
-        // synthetic-participant ids are ours to police.
-        for update in &updates {
-            if update.client_id.starts_with(RESERVED_CLIENT_PREFIX) {
-                return Err(PushError::ReservedClientId(update.client_id.clone()).into());
+        let updates = updates
+            .into_iter()
+            .map(|update| WireUpdate {
+                client_id: update.client_id,
+                changes: update.changes,
+                seq: None,
+            })
+            .collect();
+        self.push_wire_at(read, workspace, base_version, epoch, updates)
+            .await
+    }
+
+    pub(crate) async fn push_wire_at(
+        &self,
+        read: Instant,
+        workspace: Result<&Arc<Workspace>, StateAccessError>,
+        base_version: u64,
+        epoch: Option<&str>,
+        updates: Vec<WireUpdate>,
+    ) -> Result<u64, RefusedPush> {
+        let result = self
+            .record_push(read, workspace, base_version, epoch, updates)
+            .await;
+        if let Err(ref error) = result {
+            if self.client.is_some() && matches!(error.error, PushError::NotRecorded) {
+                let st = self.session.lock_state();
+                if self.terminated() || !st.attaches.contains_key(&self.attach_id) {
+                    return Err(PushError::Superseded.into());
+                }
+                st.send_to(
+                    self.attach_id,
+                    serialize(&ServerFrame::PushFailed {
+                        version: st.image.version,
+                        epoch: st.image.id.clone(),
+                        message: error.told.clone(),
+                    }),
+                );
+                return Ok(self.queued.load(Ordering::Relaxed));
             }
         }
-        self.check(epoch)?;
+        result
+    }
+
+    fn validate_batch(
+        &self,
+        st: &DocState,
+        epoch: Option<&str>,
+        updates: &[WireUpdate],
+    ) -> Result<Option<u64>, PushError> {
+        if self.terminated() {
+            return Err(PushError::Superseded);
+        }
+        for update in updates {
+            if update.client_id.starts_with(RESERVED_CLIENT_PREFIX)
+                || self.client.is_none()
+                    && (st.image.receipts.contains_key(&update.client_id)
+                        || st.named(&update.client_id))
+            {
+                return Err(PushError::ReservedClientId(update.client_id.clone()));
+            }
+        }
+        if let Some(error) = self.refusal(st, epoch) {
+            return Err(error);
+        }
+        let Some(client) = &self.client else {
+            return Ok(None);
+        };
+        let mut first = None;
+        for (i, update) in updates.iter().enumerate() {
+            let seq = update
+                .seq
+                .as_ref()
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| (1..=lineage::MAX_VERSION).contains(n))
+                .ok_or(PushError::BadSeq)?;
+            if update.client_id != *client || seq != *first.get_or_insert(seq) + i as u64 {
+                return Err(PushError::BadSeq);
+            }
+        }
+        Ok(first)
+    }
+
+    async fn record_push(
+        &self,
+        read: Instant,
+        workspace: Result<&Arc<Workspace>, StateAccessError>,
+        base_version: u64,
+        epoch: Option<&str>,
+        updates: Vec<WireUpdate>,
+    ) -> Result<u64, RefusedPush> {
+        let deadline = read + self.registry.push_deadline();
+        self.validate_batch(&self.session.lock_state(), epoch, &updates)?;
         let workspace = match workspace {
             Ok(workspace) => Arc::clone(workspace),
             Err(StateAccessError::Busy) => return Err(PushError::Resetting.into()),
@@ -7085,7 +7875,30 @@ impl DocAttachHandle {
             );
             return Err(self.not_recorded(missed, Some(&workspace)));
         };
-        self.check(epoch)?;
+        // Admission precedes even a repair. Refusing capacity must never
+        // arm a void mark, charge a store failure or disturb another receipt.
+        let (first_seq, sighting) = {
+            let st = self.session.lock_state();
+            let first = self.validate_batch(&st, epoch, &updates)?;
+            let mut sighting = journal::Sighting::default();
+            if let (Some(client), Some(seq)) = (&self.client, first) {
+                if st.image.version == base_version {
+                    if st.image.receipts.get(client).is_some_and(|r| seq <= r.seq) {
+                        return Err(PushError::BehindReceipt.into());
+                    }
+                    let now = now_ms();
+                    sighting.seen_ms = Some(now);
+                    sighting.eviction = st
+                        .image
+                        .admission(client, now, self.registry.started, |name| st.named(name))
+                        .map_err(|_| RefusedPush {
+                            error: PushError::NotRecorded,
+                            told: "document receipt capacity exhausted".to_string(),
+                        })?;
+                }
+            }
+            (first, sighting)
+        };
         if Instant::now() >= deadline {
             let fault = held.slot.fault.clone();
             let missed = NotRecorded::new("the deadline passed before the push's step", fault);
@@ -7102,23 +7915,28 @@ impl DocAttachHandle {
             if let Some(refused) = self.refusal(&st, epoch) {
                 return Err(refused.into());
             }
-            if st.version != base_version {
+            if st.image.version != base_version {
                 let frame = serialize(&ServerFrame::PushStale {
-                    version: st.version,
-                    epoch: self.session.epoch.clone(),
+                    version: st.image.version,
+                    epoch: st.image.id.clone(),
                 });
                 st.send_to(self.attach_id, frame);
                 return Ok(self.queued.load(Ordering::Relaxed));
             }
             if updates.is_empty() {
                 let ok = serialize(&ServerFrame::PushOk {
-                    version: st.version,
-                    epoch: self.session.epoch.clone(),
+                    version: st.image.version,
+                    epoch: st.image.id.clone(),
                 });
                 st.send_to(self.attach_id, ok);
                 return Ok(self.queued.load(Ordering::Relaxed));
             }
-            let next = st.version.saturating_add(updates.len() as u64);
+            let next = st
+                .image
+                .version
+                .checked_add(updates.len() as u64)
+                .filter(|v| *v <= lineage::MAX_VERSION)
+                .ok_or(PushError::VersionOverflow)?;
             PushJob {
                 current: held.slot.current(&st),
                 record: Box::new(pushed_record(
@@ -7129,9 +7947,18 @@ impl DocAttachHandle {
                 )),
                 text: st.text.clone(),
                 len16: st.len16,
-                version: st.version,
+                version: st.image.version,
                 budget: st.write_limit(),
-                updates,
+                updates: updates
+                    .into_iter()
+                    .map(|u| UpdateJson {
+                        client_id: u.client_id,
+                        changes: u.changes,
+                    })
+                    .collect(),
+                history: st.history(),
+                first_seq,
+                sighting,
                 held,
                 workspace: Arc::clone(&workspace),
                 word,
@@ -7164,7 +7991,9 @@ impl DocAttachHandle {
             ran,
             before,
             text,
-            updates,
+            history,
+            entries,
+            eviction,
         } = stepped;
         if let Err(missed) = held.took_step(ran, before) {
             return Err(self.not_recorded(missed, Some(&workspace)));
@@ -7173,7 +8002,9 @@ impl DocAttachHandle {
         #[cfg(test)]
         self.session.push_hooks.wait_at_commit().await;
         let mut st = self.session.lock_state();
-        if self.refusal(&st, epoch).is_some() || st.version != version || Instant::now() >= deadline
+        if self.refusal(&st, epoch).is_some()
+            || st.image.version != version
+            || Instant::now() >= deadline
         {
             // The step is in the store and the push is not committed.
             held.slot.holds = Holds::Unsettled;
@@ -7186,10 +8017,10 @@ impl DocAttachHandle {
             return Err(self.not_recorded(missed, Some(&workspace)));
         }
         self.session
-            .commit_stepped(&mut st, &mut held, text, updates);
+            .commit_stepped(&mut st, &mut held, text, history, entries, eviction);
         let ok = serialize(&ServerFrame::PushOk {
-            version: st.version,
-            epoch: self.session.epoch.clone(),
+            version: st.image.version,
+            epoch: st.image.id.clone(),
         });
         st.send_to(self.attach_id, ok);
         let position = self.queued.load(Ordering::Relaxed);
@@ -7198,24 +8029,22 @@ impl DocAttachHandle {
         Ok(position)
     }
 
-    /// Refuse this push by what the session's state holds now, read under
-    /// the state lock ([`Self::refusal`]).
-    fn check(&self, epoch: Option<&str>) -> Result<(), PushError> {
-        let st = self.session.lock_state();
-        self.refusal(&st, epoch).map_or(Ok(()), Err)
-    }
-
     /// What refuses a push into the session as `st` holds it, in this order:
     /// a close, the registry's freeze, another session object, a move's mark
     /// and the removed state. Read under the state lock.
     fn refusal(&self, st: &DocState, epoch: Option<&str>) -> Option<PushError> {
+        if self.terminated() {
+            return Some(PushError::Superseded);
+        }
         if self.session.closed.load(Ordering::Relaxed) {
             return Some(PushError::Closed);
         }
         if self.registry.freezes.held() {
             return Some(PushError::Resetting);
         }
-        if epoch.is_some_and(|named| named != self.session.epoch) {
+        if self.client.is_some() && epoch.is_none()
+            || epoch.is_some_and(|named| named != st.image.id)
+        {
             return Some(PushError::WrongEpoch);
         }
         // A move holds the session: the page dials again, and its attach
@@ -7257,13 +8086,16 @@ impl DocAttachHandle {
     /// socket is attached to, where a resume would answer a snapshot.
     pub fn pull(&self, version: u64, epoch: Option<&str>) {
         let st = self.session.lock_state();
-        let same_object = epoch.is_none_or(|named| named == self.session.epoch);
-        if same_object && version >= st.log_base && version <= st.version {
-            if version < st.version {
+        let same_object = epoch.is_none_or(|named| named == st.image.id);
+        if same_object && version >= st.tail.base && version <= st.image.version {
+            if version < st.image.version {
                 let frame = updates_frame(
-                    &self.session.epoch,
+                    &st.image.id,
                     version,
-                    st.log.iter().skip((version - st.log_base) as usize),
+                    st.tail
+                        .entries
+                        .iter()
+                        .skip((version - st.tail.base) as usize),
                 );
                 st.send_to(self.attach_id, frame);
             }
@@ -7281,13 +8113,14 @@ impl DocAttachHandle {
         let Some(window_id) = st
             .attaches
             .get(&self.attach_id)
+            .filter(|s| !s.outbox.terminal.load(Ordering::Relaxed))
             .map(|s| s.window_id.clone())
         else {
             return;
         };
         let anchor = anchor.min(st.len16);
         let head = head.min(st.len16);
-        let version = st.version;
+        let version = st.image.version;
         st.cursors.insert(
             self.attach_id,
             CursorPos {
@@ -7311,11 +8144,16 @@ impl DocAttachHandle {
 impl Drop for DocAttachHandle {
     fn drop(&mut self) {
         let mut st = self.session.lock_state();
-        st.attaches.remove(&self.attach_id);
+        if st.attaches.remove(&self.attach_id).is_none() {
+            return;
+        }
         if st.cursors.remove(&self.attach_id).is_some() {
             let frame = serialize(&ServerFrame::CursorGone { id: self.attach_id });
             st.fan(&frame);
         }
+        self.session
+            .attach_count
+            .store(st.attaches.len(), Ordering::Relaxed);
         let last = st.attaches.is_empty();
         if last && !self.session.closed.load(Ordering::Relaxed) {
             self.session
@@ -7324,10 +8162,108 @@ impl Drop for DocAttachHandle {
             st.flush_now = true;
         }
         drop(st);
-        self.session.attach_count.fetch_sub(1, Ordering::Relaxed);
         if last {
             self.registry.flush_wake.notify_one();
         }
+    }
+}
+
+pub(crate) struct DeleteHold {
+    slots: Vec<(SlotHeld, IoGuard)>,
+    cold: Vec<String>,
+    index: lineage::index::Index,
+}
+
+/// The blocking job retains the caller's guards even if the caller is
+/// cancelled before the job starts. Owned deletion tasks hold their own.
+async fn retire_history<G: Send + 'static>(
+    workspace: &Arc<Workspace>,
+    index: &lineage::index::Index,
+    path: &str,
+    guards: G,
+) -> Result<G, ChanError> {
+    let (workspace, index, path) = (Arc::clone(workspace), index.clone(), path.to_owned());
+    tokio::task::spawn_blocking(move || {
+        if let Some(store) = recovery::existing_store(&workspace)? {
+            index.retire(&store, &path)?;
+        }
+        Ok(guards)
+    })
+    .await
+    .map_err(|e| ChanError::Io(e.to_string()))?
+}
+
+impl DeleteHold {
+    fn ready(held: &SlotHeld) -> bool {
+        !held.slot.unsettled()
+            && held.slot.intent.is_none()
+            && !held.slot.look_owed
+            && (held.slot.reapable() || held.session.lock_state().session_state.is_dirty())
+    }
+
+    pub(crate) fn can_remove(&self) -> bool {
+        self.slots.iter().all(|(held, _)| Self::ready(held))
+    }
+
+    pub(crate) fn can_discard(&self) -> bool {
+        self.slots.iter().all(|(held, _)| {
+            held.slot.reapable() && !held.session.lock_state().session_state.is_dirty()
+        })
+    }
+
+    pub(crate) async fn retire_removed(self, workspace: &Arc<Workspace>) -> Result<(), ChanError> {
+        let mut result = Ok(());
+        let failed = |path: &str, error| {
+            // Pair-free at preflight or under the live slot. A failed
+            // recheck must not lend the old id to a file that comes back
+            // before the next lookup, including after a reap.
+            if !self.index.unsettled(path) {
+                self.index.retirement_owed(path);
+            }
+            Err(error)
+        };
+        for (held, _io) in self.slots {
+            let session = Arc::clone(&held.session);
+            if !Self::ready(&held) {
+                result = Err(ChanError::Io("document recovery is unsettled".into()));
+                continue;
+            }
+            if session.lock_state().session_state.is_dirty() {
+                // Keep the slot the delete acquired. Releasing and reacquiring
+                // it would let a push pass the removal while we still hold
+                // the later slots of a directory delete.
+                DocSession::enter_conflict_locked(
+                    &mut session.lock_state(),
+                    content_hash(REMOVED_DISK_MARKER),
+                    None,
+                );
+                let (_, recorded) = session
+                    .step_and_clean(held, workspace, Recording::Owed)
+                    .await;
+                if let Err(error) = recorded {
+                    tracing::warn!(path = session.path, %error, "the removal conflict is not recorded");
+                    result = Err(ChanError::Io(
+                        "document removal conflict is not recorded".into(),
+                    ));
+                }
+                continue;
+            }
+            {
+                let mut st = session.lock_state();
+                if !matches!(st.session_state, SessionState::Removed) {
+                    DocSession::removed_locked(&mut st);
+                }
+            }
+            if let Err(error) = retire_history(workspace, &self.index, &session.path, ()).await {
+                result = failed(&session.path, error);
+            }
+        }
+        for path in self.cold {
+            if let Err(error) = retire_history(workspace, &self.index, &path, ()).await {
+                result = failed(&path, error);
+            }
+        }
+        result
     }
 }
 
@@ -7340,24 +8276,36 @@ impl Default for DocRegistry {
 /// What a session for a path is built from on the disk.
 struct Seed {
     disk: Option<(String, FileStat)>,
+    looked: Option<chan_workspace::LookedFile>,
 }
 
 /// Read the disk for a session of `path` built from its file where no pair
 /// holds text for one: an attach's seeding read. A file present but not
 /// readable as text refuses the attach. Blocking.
 fn seed_read(ws: &Workspace, path: &str) -> Result<Seed, ChanError> {
-    let disk = match ws.classify_workspace_path(path)? {
-        WorkspacePath::Missing => None,
-        WorkspacePath::Regular(_) | WorkspacePath::Directory(_) => {
-            Some(ws.read_text_with_stat(path)?)
+    match look_until_stable(ws, path) {
+        Look::Present(file) => {
+            use chan_workspace::fs_ops::{is_editable_text, looks_like_text, TEXT_SNIFF_BYTES};
+            let bytes = file.bytes();
+            if !is_editable_text(path)
+                && !looks_like_text(&bytes[..bytes.len().min(TEXT_SNIFF_BYTES)])
+            {
+                return Err(ChanError::NotEditableText(path.to_owned()));
+            }
+            let text = std::str::from_utf8(file.bytes())
+                .map_err(|_| ChanError::Io("document is not UTF-8".into()))?
+                .to_owned();
+            Ok(Seed {
+                disk: Some((text, file.stat().clone())),
+                looked: Some(file),
+            })
         }
-        WorkspacePath::Special(_) => {
-            return Err(ChanError::Io(
-                "document session source is not a regular file".into(),
-            ));
-        }
-    };
-    Ok(Seed { disk })
+        Look::Absent(_) => Ok(Seed {
+            disk: None,
+            looked: None,
+        }),
+        Look::NoLook(error) | Look::CannotBeRead { error, .. } => Err(error),
+    }
 }
 
 /// A pair's file as its load found it, which the pair settles against.
@@ -7708,6 +8656,37 @@ fn lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Select on the record's original owner and version. A missing image
+/// costs settlement history only. The independent text and intent replay
+/// still belongs to the record.
+fn rehydrate(
+    workspace: &Workspace,
+    index: &lineage::index::Index,
+    record: &RecoveryRecord,
+    head: &mut Option<journal::Replayed>,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Result<Option<lineage::History>, ChanError> {
+    let path = &record.path;
+    let selector = lineage::Selector::Pair {
+        journal: record.journal.as_deref(),
+        version: record.authority.version,
+    };
+    let base = normalize_lf(record.authority.content.clone());
+    let read = || lineage::History::read(workspace, index, path, selector, &base);
+    let mut history = read()?;
+    if let (Some(history), Some(replayed)) = (&mut history, head.as_mut()) {
+        let suffix = std::mem::take(&mut replayed.suffix);
+        if let Err(reason) = history.tail.replay(&mut history.image, suffix) {
+            tracing::warn!(path, reason, "invalid document receipt replay");
+            let aside = recovery::discard_damaged_journal(workspace, path, reason)?;
+            tell(notices, set_aside_notices(aside.as_slice()));
+            *head = None;
+            return read();
+        }
+    }
+    Ok(history)
+}
+
 /// Load `path`'s pair for `loader`: the one load both loaders' jobs run,
 /// under the path's lock, which differ only in what they do with its
 /// answer. A path marked in its store ([`recovery::marked`]) is loaded as
@@ -7737,13 +8716,12 @@ fn lower_hex(bytes: &[u8]) -> String {
 ///    that finds gone a file its path was classified as holding, settles
 ///    nothing and refuses the load, the pair kept. A pair that carries an
 ///    outstanding intent is first told what its file is by that look's raw
-///    bytes ([`intent_at_load`]): over the intent's target the session is
-///    the pair's as it is, its slot holding the intent maybe published,
-///    nothing compared with the file and the pair not touched; over any
-///    other file it settles as any pair does, holding no intent, but that an
-///    outside edit enters the conflict where it would merge.
-/// 6. A merge whose text neither the pair nor the file holds has its record
-///    published before the session is served ([`record_merge`]).
+///    bytes ([`intent_at_load`]). A target keeps the intent for
+///    republication, except when a fresh history requires settlement in
+///    the original version space first. Any other file settles without
+///    the intent, and an outside edit enters conflict instead of merging.
+/// 6. A merge or a fresh history over recovered work needs its full
+///    generation before the session is served ([`record_merge`]).
 /// 7. A pair that settled clean is removed once the file that look read is
 ///    proven on stable storage, with no second read of it
 ///    ([`remove_settled_pair`]); where it is not, the pair stays, and a
@@ -7758,11 +8736,26 @@ fn load_pair(
     path: &str,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
 ) -> Loaded {
     if recovery::marked(workspace, path) {
-        return load_marked(workspace, path, loader, notices);
+        return load_marked(workspace, path, loader, notices, index);
     }
-    let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
+    if index.retiring(path) {
+        let retired = workspace
+            .editor_sessions()
+            .and_then(|store| index.retire(store, path));
+        if let Err(error) = retired {
+            return Loaded::Refused(error.into());
+        }
+    }
+    if index.unsettled(path) {
+        if let Err(error) = recovery::stabilize_load(workspace, path) {
+            return Loaded::Refused(error.into());
+        }
+        index.protect(path, false);
+    }
+    let mut loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
         Ok(loaded) => loaded,
         Err(error) => {
             tracing::warn!(
@@ -7774,9 +8767,21 @@ fn load_pair(
         }
     };
     tell(notices, set_aside_notices(&loaded.aside));
-    // A journal of the record's id is at its name: the session's slot starts
-    // over it as a foreign journal.
-    let foreign = loaded.head.is_some();
+    if loaded.discarded {
+        // The selector went before the unusable pair. A remaining void
+        // journal or orphan cache stays charged until removal is proved.
+        let retired = workspace.editor_sessions().and_then(|store| {
+            let key = lineage::Key::new(path)?;
+            if recovery::pair_absent(store, path)? {
+                store.remove_reported(&key.tail).into_result()?;
+                index.forgotten(path);
+            }
+            Ok(())
+        });
+        if let Err(error) = retired {
+            tracing::warn!(path, %error, "orphan document cache retained");
+        }
+    }
     let record = match loaded.record {
         Some(record)
             if !matches!(
@@ -7789,11 +8794,11 @@ fn load_pair(
         None if !loaded.skipped => {
             return Loaded::NoPair {
                 slot: RecordSlot::absent(),
-            }
+            };
         }
         record => {
             let slot = match &record {
-                Some(record) => RecordSlot::loaded(record, foreign),
+                Some(record) => RecordSlot::loaded(record, loaded.head.is_some()),
                 None => RecordSlot::marker(),
             };
             return Loaded::NoPair {
@@ -7801,11 +8806,16 @@ fn load_pair(
             };
         }
     };
+    let history = match rehydrate(workspace, index, &record, &mut loaded.head, notices) {
+        Ok(history) => history,
+        Err(error) => return Loaded::Refused(error.into()),
+    };
+    let foreign = loaded.head.is_some();
     let record = replayed_over(record, loaded.head);
     if !recovery::admits(&record, &record.authority.content)
         || !recovery::admits(&record, &record.baseline.content)
     {
-        return keep_unadmitted(workspace, record, loader, notices);
+        return keep_unadmitted(workspace, record, loader, notices, index);
     }
     // Only a file the workspace confirms missing, or whose path runs
     // through a file where a directory was, frees its path into a draft.
@@ -7835,7 +8845,13 @@ fn load_pair(
             }
             Loader::Open(GoneFiles::Draft) => {
                 let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
-                match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+                match recovery::keep_as_draft_with_index(
+                    workspace,
+                    &record,
+                    &record.authority.content,
+                    told,
+                    index,
+                ) {
                     Ok(_) => {
                         return Loaded::NoPair {
                             slot: RecordSlot::absent(),
@@ -7876,7 +8892,9 @@ fn load_pair(
     let slot = RecordSlot::loaded(&record, foreign);
     // A keep that answered an error may have removed the record.
     let slot = if draft_not_kept {
-        slot.draft_not_kept()
+        let mut slot = slot.draft_not_kept();
+        slot.lineage_unsettled = true;
+        slot
     } else {
         slot
     };
@@ -7888,63 +8906,119 @@ fn load_pair(
         }
         (_, disk) => (slot, disk),
     };
-    match DocSession::from_recovery(path, disk, unreadable_disk, record, at) {
-        Ok((mut session, Settled::Merged)) => match record_merge(workspace, &mut session) {
-            Ok(()) => Loaded::Built(Box::new(session), Settled::Merged),
+    let (mut session, mut settled) =
+        match DocSession::from_recovery(path, disk, unreadable_disk, record, at) {
+            Ok(result) => result,
             Err(error) => {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "the record of a merge at load could not be written; not served"
-                );
-                Loaded::Refused(AttachError::Workspace(error))
+                tracing::warn!(path, %error, "a document recovery record does not load; kept");
+                return Loaded::Refused(AttachError::Task(error));
             }
-        },
-        Ok((mut session, Settled::Clean)) => {
-            // Only a file a look read gives a settle a file to be clean on.
-            let removed = match looked {
-                Some(file) => remove_settled_pair(workspace, path, *file),
-                None => Err(ChanError::Io(format!(
-                    "{path} settled clean on no file a look read"
-                ))),
-            };
-            let slot = match removed {
-                Ok(removed) => slot.removed_at_load(removed),
-                // Its removal is owed, behind a look of its remover's own.
-                Err(error) => {
-                    tracing::warn!(
-                        path,
-                        %error,
-                        "a pair that settled clean stays: its file is not proven to hold its text"
-                    );
-                    slot.file_unproven()
-                }
-            };
-            session.set_record_slot(slot);
-            Loaded::Built(Box::new(session), Settled::Clean)
+        };
+    session.histories = index.clone();
+    let mut slot = slot;
+    let upgrade = history.is_none();
+    if upgrade && at == IntentAtLoad::Target {
+        // Settle V in the old version space. A newer H must remain
+        // unwritten, even if it differs by retain-only updates.
+        let Some(file) = looked.as_deref() else {
+            return Loaded::Refused(AttachError::Task("missing intent target".into()));
+        };
+        let target = slot.intent.as_ref().expect("matched a recorded intent");
+        let version = target.intent.version;
+        let bytes = Arc::clone(&target.bytes);
+        let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if version > st.image.version
+            || version == st.image.version && bytes.as_ref() != st.text
+            || bytes.contains('\r')
+        {
+            return Loaded::Refused(AttachError::Task("invalid document intent target".into()));
         }
-        Ok((mut session, settled)) => {
-            session.set_record_slot(slot);
-            Loaded::Built(Box::new(session), settled)
+        if version == st.image.version {
+            settled = Settled::Clean;
+        } else if let Err(error) = file.sync_as_read() {
+            return Loaded::Refused(error.into());
         }
-        Err(error) => {
-            tracing::warn!(path, %error, "a document recovery record does not load; kept");
-            Loaded::Refused(AttachError::Task(error))
+        session.finish_flush(&mut slot, version, file.stat(), &bytes);
+    }
+    let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if let Some(mut history) = history {
+        if history.image.version != st.image.version {
+            // A merge changed the replayed authority. Its preceding
+            // suffix cannot describe this new head.
+            changed = true;
+            history.image.version = st.image.version;
+            history.tail = Tail::new(st.image.version, &st.text);
+        }
+        st.image = history.image;
+        st.tail = history.tail;
+    } else {
+        st.image.version = 0;
+        st.tail = Tail::new(0, &st.text);
+        st.baseline.authority_version = 0;
+        st.flush_epoch_version = 0;
+        if let SessionState::Conflicted(conflict) = &mut st.session_state {
+            conflict.authority_version = 0;
         }
     }
+    if let Some(file) = looked.as_deref() {
+        // A merge can change the raw baseline without changing the
+        // authority. Only an exact prior proof can carry its version.
+        // A conflict's observed side is not a baseline.
+        if matches!(st.session_state, SessionState::Dirty { .. })
+            && (upgrade || at != IntentAtLoad::Target)
+        {
+            let version = st
+                .image
+                .checkpoint
+                .as_ref()
+                .filter(|proof| !upgrade && proof.matches(file.bytes()))
+                .and_then(|proof| proof.version);
+            st.image.checkpoint =
+                Some(Checkpoint::new(version, file.stat().mtime_ns, file.bytes()));
+        }
+    }
+    if settled == Settled::Clean {
+        let Some(file) = looked else {
+            return Loaded::Refused(AttachError::Task("missing clean document proof".into()));
+        };
+        let removed = remove_settled_pair(workspace, path, *file, st, index);
+        if matches!(removed, Ok(Outcome::Unknown(_))) {
+            index.protect(path, true);
+            slot.lineage_unsettled = true;
+        }
+        let slot = match removed {
+            Ok(Outcome::NotDone(error) | Outcome::Unknown(error)) | Err(error)
+                if upgrade || changed =>
+            {
+                return Loaded::Refused(error.into());
+            }
+            Ok(outcome) => slot.removed_at_load(outcome),
+            Err(error) => {
+                tracing::warn!(path, %error, "unproven document checkpoint, keeping the pair");
+                slot.file_unproven()
+            }
+        };
+        session.set_record_slot(slot);
+    } else if upgrade || settled == Settled::Merged {
+        if let Err(error) = record_merge(workspace, &mut session, draft_not_kept) {
+            tracing::warn!(path, %error, "recovered document generation could not be written");
+            return Loaded::Refused(error.into());
+        }
+    } else {
+        session.set_record_slot(slot);
+    }
+    Loaded::Built(Box::new(session), settled)
 }
 
-/// Publish the record of `session`, which a load settled on by merging an
-/// outside edit into a text neither the pair nor the file holds, before the
-/// session is served: the merged text over the file it read as its baseline,
-/// at the merge's version, under a new journal id. Until then the text is
-/// in neither, and a crash would lose a text a page may have been served.
-/// The old journal, which the new record's id voids, is removed after. A
-/// publication that is not `Done` is the error, and the session is not
-/// served: after `NotDone` the store holds the old pair, after `Unknown` the
-/// old pair or the new record whole, and a later load settles each on the
-/// same merged text at the same version.
-fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), ChanError> {
+/// Before serving a merged head or a fresh identity, publish its complete
+/// generation. The journal still belongs to the old record until the new
+/// owner is durably selected.
+fn record_merge(
+    workspace: &Workspace,
+    session: &mut DocSession,
+    stabilize: bool,
+) -> Result<(), ChanError> {
     let record = session.record_capture();
     // The flusher's next tick takes what is owed, as for every loaded
     // session: the record written here is current, so the tick leaves it and
@@ -7959,7 +9033,13 @@ fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), C
             "a merged session holds no unwritten text to record".into(),
         ));
     };
-    recovery::store_reported(workspace, &record).into_result()?;
+    let history = session.lock_state().history();
+    let index = &session.histories;
+    let outcome = history.store(workspace, index, &record, stabilize);
+    if matches!(outcome, Outcome::Unknown(_)) {
+        index.protect(&session.path, true);
+    }
+    outcome.into_result()?;
     session.set_record_slot(RecordSlot::loaded(&record, false));
     recovery::remove_void_journal(workspace, &session.path);
     Ok(())
@@ -7987,9 +9067,18 @@ fn remove_settled_pair(
     workspace: &Workspace,
     path: &str,
     file: chan_workspace::LookedFile,
+    st: &mut DocState,
+    index: &lineage::index::Index,
 ) -> Result<Outcome<()>, ChanError> {
     file.sync_as_read()?;
-    Ok(recovery::remove_pair(workspace, path))
+    st.image.checkpoint = Some(Checkpoint::new(
+        Some(st.image.version),
+        file.stat().mtime_ns,
+        file.bytes(),
+    ));
+    Ok(st.history().clean(workspace, index, path, || {
+        recovery::remove_pair(workspace, path)
+    }))
 }
 
 /// Sweep `path`'s pair, whose record holds nothing a file lacks: the record,
@@ -8017,6 +9106,7 @@ fn keep_unadmitted(
     record: RecoveryRecord,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
 ) -> Loaded {
     let path = record.path.as_str();
     if loader == Loader::Open(GoneFiles::Leave) {
@@ -8032,7 +9122,13 @@ fn keep_unadmitted(
         "a recovered document's text is past what its record can hold; kept as a draft"
     );
     let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
-    match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+    match recovery::keep_as_draft_with_index(
+        workspace,
+        &record,
+        &record.authority.content,
+        told,
+        index,
+    ) {
         Ok(_) => Loaded::NoPair {
             slot: RecordSlot::absent(),
         },
@@ -8070,6 +9166,7 @@ fn load_marked(
     path: &str,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
 ) -> Loaded {
     if loader == Loader::Open(GoneFiles::Leave) {
         tracing::info!(
@@ -8092,7 +9189,19 @@ fn load_marked(
         }
     };
     tell(notices, set_aside_notices(&loaded.aside));
-    let foreign = loaded.head.is_some();
+    let checked = recovery::existing_store(workspace).and_then(|store| {
+        let Some(store) = store else {
+            return Ok(());
+        };
+        let key = lineage::Key::new(path)?;
+        if matches!(key.read(&store)?, lineage::Metadata::Damaged) {
+            key.quarantine(workspace.editor_sessions()?)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = checked {
+        return Loaded::Refused(error.into());
+    }
     let slot = match loaded.record {
         Some(record)
             if !matches!(
@@ -8102,7 +9211,13 @@ fn load_marked(
         {
             let record = replayed_over(record, loaded.head);
             let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
-            match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+            match recovery::keep_as_draft_with_index(
+                workspace,
+                &record,
+                &record.authority.content,
+                told,
+                index,
+            ) {
                 Ok(_) => RecordSlot::absent(),
                 Err(error) => {
                     tracing::warn!(
@@ -8115,13 +9230,20 @@ fn load_marked(
                 }
             }
         }
-        None if !loaded.skipped => RecordSlot::absent(),
         record => {
-            let slot = match &record {
-                Some(record) => RecordSlot::loaded(record, foreign),
-                None => RecordSlot::marker(),
-            };
-            slot.removed_at_load(sweep_pair(workspace, path))
+            // A marked key can hold an uncommitted clean switch even
+            // when the record itself is absent. No old id may survive.
+            let removed = lineage::History::retire_pair(workspace, index, path, || {
+                if record.is_none() && !loaded.skipped {
+                    Outcome::Done(())
+                } else {
+                    sweep_pair(workspace, path)
+                }
+            });
+            if let Err(error) = removed.into_result() {
+                return Loaded::Refused(error.into());
+            }
+            RecordSlot::absent()
         }
     };
     recovery::unmark(workspace, path);
@@ -8134,19 +9256,86 @@ fn load_marked(
 /// restart can recover. Its record slot starts as `slot`, the load's: a
 /// slot that is not absent (a settled record whose removal was not `Done`)
 /// leaves the session's record step owed, which removes that record.
-fn build_from_file(path: &str, seed: Seed, slot: RecordSlot) -> Result<DocSession, AttachError> {
+fn build_from_file(
+    workspace: &Workspace,
+    index: &lineage::index::Index,
+    path: &str,
+    seed: Seed,
+    slot: RecordSlot,
+) -> Result<DocSession, AttachError> {
     let Some((text, stat)) = seed.disk else {
+        if slot.reapable()
+            && index.persisted(path)
+            && matches!(
+                workspace.classify_workspace_path(path)?,
+                WorkspacePath::Missing
+            )
+        {
+            if let Some(store) = recovery::existing_store(workspace)? {
+                index.retire(&store, path)?;
+            }
+        }
         return Err(AttachError::Workspace(ChanError::NotFound(format!(
             "not found: {path}"
         ))));
     };
     // Folding its line ends is the one change made to the text read.
     let verbatim = !text.contains('\r');
+    let proof = Checkpoint::new(Some(0), stat.mtime_ns, text.as_bytes());
     let mut session = DocSession::new(path, normalize_lf(text), &stat, verbatim);
     if !session.record_fits() {
         return Err(AttachError::RecordTooLarge);
     }
-    let owed = !matches!(slot.holds, Holds::Absent);
+    let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut history) =
+        lineage::History::read(workspace, index, path, lineage::Selector::Clean, &st.text)?
+    {
+        let prior = history
+            .image
+            .checkpoint
+            .as_ref()
+            .expect("a clean image proves the file");
+        if prior.sha256 != proof.sha256 || prior.size != proof.size {
+            let next = history
+                .image
+                .version
+                .checked_add(1)
+                .filter(|v| *v <= lineage::MAX_VERSION)
+                .ok_or_else(|| AttachError::Task("document version limit reached".into()))?;
+            seed.looked
+                .as_ref()
+                .expect("a present file has a look")
+                .sync_as_read()?;
+            let committed = history.image.clone();
+            history.image.version = next;
+            history.image.checkpoint = Some(Checkpoint {
+                version: Some(next),
+                ..proof
+            });
+            history.tail = Tail::new(next, &st.text);
+            let outcome = history.clean(workspace, index, path, || Outcome::Done(()));
+            if matches!(outcome, Outcome::Unknown(_)) {
+                // No session owns this path yet. Restore the previous
+                // selector under this pin while its tail is still intact.
+                index.protect(path, true);
+                let store = workspace.editor_sessions()?;
+                lineage::Key::new(path)?
+                    .publish(store, None, Some(&committed))
+                    .into_result()?;
+                index.protect(path, false);
+            }
+            outcome.into_result()?;
+        } else if let Some(checkpoint) = history.image.checkpoint.as_mut() {
+            checkpoint.mtime_ns = proof.mtime_ns;
+        }
+        st.image = history.image;
+        st.baseline.authority_version = st.image.version;
+        st.flush_epoch_version = st.image.version;
+        st.tail = history.tail;
+    } else {
+        st.image.checkpoint = Some(proof);
+    }
+    let owed = slot.owes(st);
     session.set_record_slot(slot);
     session
         .state
@@ -8162,13 +9351,14 @@ fn attach_load(
     ws: &Arc<Workspace>,
     path: &str,
     notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
 ) -> Result<DocSession, AttachError> {
-    match load_pair(ws, path, Loader::Attach, notices) {
+    match load_pair(ws, path, Loader::Attach, notices, index) {
         Loaded::Refused(error) => Err(error),
         Loaded::Left => Err(AttachError::Task(
             "the document's recovery record is left for a later load".into(),
         )),
-        Loaded::NoPair { slot } => build_from_file(path, seed_read(ws, path)?, slot),
+        Loaded::NoPair { slot } => build_from_file(ws, index, path, seed_read(ws, path)?, slot),
         Loaded::Built(session, _) => Ok(*session),
     }
 }
@@ -8251,6 +9441,9 @@ impl DocRegistry {
             next_attach_id: AtomicU64::new(1),
             freezes: Arc::default(),
             path_locks,
+            histories: lineage::index::Index::default(),
+            started: now_ms(),
+            inventoried: Default::default(),
             notices: Arc::default(),
             #[cfg(test)]
             build_gate: Mutex::new(None),
@@ -8273,7 +9466,7 @@ impl DocRegistry {
     }
 
     /// The length of a whole-text write's deadline, a push's, which the write
-    /// counts from the end of its diff ([`DocSession::apply_http_replace`]).
+    /// counts from the end of its diff ([`DocSession::replace_document`]).
     pub(crate) fn write_deadline_length(&self) -> Duration {
         self.push_deadline()
     }
@@ -8348,7 +9541,7 @@ impl DocRegistry {
     }
 
     /// The registry's freeze, for a classic write to read under its
-    /// session's state lock ([`DocSession::apply_http_replace`]).
+    /// session's state lock ([`DocSession::replace_document`]).
     pub(crate) fn freezes(&self) -> &Freezes {
         &self.freezes
     }
@@ -8404,6 +9597,176 @@ impl DocRegistry {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    pub(crate) fn indexed_paths(&self, prefixes: &[String]) -> Result<Vec<String>, ChanError> {
+        self.histories.paths(prefixes)
+    }
+
+    pub(crate) fn try_claim(
+        &self,
+        prefixes: &[String],
+        planned: &[String],
+    ) -> Result<Option<Claim>, ChanError> {
+        self.histories.try_claim(prefixes, planned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reap_detached(&self, path: &str) {
+        let session = self.get(path).unwrap();
+        assert_eq!(session.attach_count(), 0);
+        session.detached_at.store(1, Ordering::Relaxed);
+        self.reap_pass();
+        assert!(self.get(path).is_none(), "{path} was not reaped");
+    }
+
+    /// A cold source with a recovery pair cannot be flushed or marked
+    /// conflicted by the operation. Refuse before taking its file away.
+    /// The caller keeps the path guards and prefix claim through retirement.
+    pub(crate) async fn check_cold_sources(
+        &self,
+        workspace: &Arc<Workspace>,
+        paths: &[String],
+    ) -> Result<(), ChanError> {
+        let cold: Vec<_> = paths
+            .iter()
+            .filter(|path| self.get(path).is_none())
+            .cloned()
+            .collect();
+        if cold.is_empty() {
+            return Ok(());
+        }
+        let workspace = Arc::clone(workspace);
+        let index = self.histories.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = recovery::existing_store(&workspace)?;
+            for path in cold {
+                if index.unsettled(&path) || recovery::marked(&workspace, &path) {
+                    return Err(ChanError::Io("document recovery is unsettled".into()));
+                }
+                if let Some(store) = &store {
+                    if !recovery::pair_absent(store, &path)? {
+                        return Err(ChanError::Io("document source needs recovery".into()));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChanError::Io(e.to_string()))?
+    }
+
+    /// The caller holds the sorted path guards. Take all I/O guards
+    /// before the first slot so each flush can finish while we wait.
+    pub(crate) async fn hold_delete(&self, paths: &[String]) -> DeleteHold {
+        let mut live = Vec::new();
+        let mut cold = Vec::new();
+        for path in paths {
+            if let Some(session) = self.get(path) {
+                let io = session.lock_io().await;
+                if !session.closed.load(Ordering::SeqCst) {
+                    live.push((session, io));
+                    continue;
+                }
+            }
+            cold.push(path.clone());
+        }
+        let mut slots = Vec::new();
+        for (session, io) in live {
+            slots.push((session.hold_slot().await, io));
+        }
+        DeleteHold {
+            slots,
+            cold,
+            index: self.histories.clone(),
+        }
+    }
+
+    pub(crate) async fn retire_removed(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+    ) -> Result<(), ChanError> {
+        self.hold_delete(&[path.to_owned()])
+            .await
+            .retire_removed(workspace)
+            .await
+    }
+
+    async fn evict_removed<G: Send + 'static>(
+        &self,
+        session: &Arc<DocSession>,
+        workspace: &Arc<Workspace>,
+        guards: G,
+    ) -> Result<G, ChanError> {
+        let io = session.lock_io().await;
+        let slot = session.hold_slot().await;
+        if !slot.slot.reapable()
+            || !session.is_removed()
+            || session.closed.load(Ordering::SeqCst)
+            || session.lock_state().move_mark.is_some()
+            || !self
+                .get(&session.path)
+                .is_some_and(|s| Arc::ptr_eq(&s, session))
+        {
+            return Err(ChanError::Io("document removal is unsettled".into()));
+        }
+        let (_slot, _io, guards) = retire_history(
+            workspace,
+            &self.histories,
+            &session.path,
+            (slot, io, guards),
+        )
+        .await?;
+        let mut sessions = self.lock_sessions();
+        if sessions
+            .get(&session.path)
+            .is_some_and(|live| Arc::ptr_eq(live, session))
+        {
+            let mut st = session.lock_state();
+            if st.move_mark.is_some() || !matches!(st.session_state, SessionState::Removed) {
+                return Err(ChanError::Io("document removal changed".into()));
+            }
+            session.closed.store(true, Ordering::SeqCst);
+            st.end_handles(None, true);
+            session.attach_count.store(0, Ordering::Relaxed);
+            sessions.remove(&session.path);
+        }
+        Ok(guards)
+    }
+
+    /// Called under the path guard before exclusive publication. A dirty
+    /// deletion stays a conflict and cannot lend its name to a new file.
+    pub(crate) async fn prepare_destination(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+    ) -> Result<(), ChanError> {
+        self.ensure_inventory(workspace).await;
+        let (ws, at) = (Arc::clone(workspace), path.to_owned());
+        tokio::task::spawn_blocking(move || {
+            if !matches!(
+                recovery::classify_recorded_file(&ws, &at)?,
+                WorkspacePath::Missing
+            ) {
+                return Err(ChanError::PathAlreadyExists(at));
+            }
+            match ws.look(&at) {
+                Look::Absent(_) => Ok(()),
+                Look::Present(_) => Err(ChanError::PathAlreadyExists(at)),
+                Look::NoLook(error) | Look::CannotBeRead { error, .. } => Err(error),
+            }
+        })
+        .await
+        .map_err(|e| ChanError::Io(e.to_string()))??;
+        if let Some(session) = self.get(path) {
+            if !session.is_removed() {
+                self.retire_removed(path, workspace).await?;
+            }
+            self.evict_removed(&session, workspace, ()).await
+        } else {
+            retire_history(workspace, &self.histories, path, ()).await
+        }
+    }
+
     /// The live session for a path, if any (the GET/PUT diverts and
     /// the reconciler key on this).
     pub fn get(&self, path: &str) -> Option<Arc<DocSession>> {
@@ -8411,6 +9774,43 @@ impl DocRegistry {
             .get(path)
             .filter(|s| !s.closed.load(Ordering::Relaxed))
             .cloned()
+    }
+
+    /// The guard serializes a cold read with insertion and publication.
+    /// A prefix claim can itself need the guard, so retry outside it.
+    pub(crate) async fn http_read(&self, path: &str) -> DocRead {
+        loop {
+            let guard = self.path_locks.lock(path).await;
+            let Some(pin) = self.histories.try_pin(path) else {
+                drop(guard);
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let hold = ReadHold {
+                _guard: guard,
+                _pin: pin,
+            };
+            let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
+            let sessions = self.lock_sessions();
+            if let Some(session) = sessions.get(path) {
+                let st = session.lock_state();
+                if session.closed.load(Ordering::Relaxed)
+                    || matches!(st.session_state, SessionState::Removed)
+                {
+                    return DocRead::Cold {
+                        hold,
+                        may_label: false,
+                    };
+                }
+                return DocRead::Live(session.read_view(&st));
+            }
+            return DocRead::Cold { hold, may_label };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_read_pin(&self, path: &str) -> bool {
+        self.histories.pinned(path)
     }
 
     fn sessions_snapshot(&self) -> Vec<Arc<DocSession>> {
@@ -8423,6 +9823,7 @@ impl DocRegistry {
     /// `resume`, the incremental `updates` plus current
     /// cursors and flush state. Enqueued under the same lock that
     /// registers the attachment, so no update can slip in between.
+    #[cfg(test)]
     pub async fn attach(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -8430,94 +9831,350 @@ impl DocRegistry {
         window_id: &str,
         resume: Option<Resume<'_>>,
     ) -> Result<DocAttachHandle, AttachError> {
-        // The registry and the path locks key on one spelling of a path, the
-        // one every route and the loader use.
+        let request = AttachRequest {
+            resume,
+            client: None,
+            base: None,
+            snapshot: false,
+            wire: false,
+        };
+        self.attach_request(workspace, path, window_id, request)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_wire(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        resume: Option<Resume<'_>>,
+        client: Option<&str>,
+        base: Option<&str>,
+        snapshot: bool,
+    ) -> Result<DocAttachHandle, AttachError> {
+        if client.is_some_and(|id| !lineage::valid_client(id)) {
+            return Err(AttachError::Task("invalid document client".into()));
+        }
+        if client.is_some()
+            && resume.and_then(|r| r.epoch).is_some()
+            && !base
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(AttachError::Task("invalid document base hash".into()));
+        }
+        self.attach_request(
+            workspace,
+            path,
+            window_id,
+            AttachRequest {
+                resume,
+                client,
+                base,
+                snapshot,
+                wire: true,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
+        self.inventoried
+            .get_or_init(|| async {
+                let index = self.histories.clone();
+                let ws = Arc::clone(workspace);
+                if !matches!(
+                    tokio::task::spawn_blocking(move || index.inventory(&ws)).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("document history inventory incomplete");
+                }
+            })
+            .await;
+    }
+
+    async fn pin_path(&self, path: &str) -> (crate::path_locks::PathGuard, lineage::index::Pin) {
+        loop {
+            let guard = self.path_locks.lock(path).await;
+            if let Some(pin) = self.histories.try_pin(path) {
+                return (guard, pin);
+            }
+            drop(guard);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn pin_writer(&self, path: &str) -> Option<DocWriter> {
+        let sessions = self.lock_sessions();
+        let session = sessions.get(path)?;
+        if session.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        session.writers.fetch_add(1, Ordering::Relaxed);
+        Some(DocWriter {
+            session: Arc::clone(session),
+        })
+    }
+
+    /// A clean history at a positively missing name belongs to the deleted
+    /// file. A recovery pair, even without lineage, always needs the loader.
+    async fn http_history(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+    ) -> Result<HttpHistory, ChanError> {
+        if self.histories.unsettled(path) || self.histories.retiring(path) {
+            return Ok(HttpHistory::Stored);
+        }
+        let (ws, path) = (Arc::clone(workspace), path.to_owned());
+        tokio::task::spawn_blocking(move || {
+            if recovery::marked(&ws, &path) {
+                return Ok(HttpHistory::Stored);
+            }
+            let Some(store) = recovery::existing_store(&ws)? else {
+                return Ok(HttpHistory::None);
+            };
+            if !recovery::pair_absent(&store, &path)? {
+                return Ok(HttpHistory::Stored);
+            }
+            let key = lineage::Key::new(&path)?;
+            match key.read(&store)? {
+                lineage::Metadata::Missing => Ok(HttpHistory::None),
+                lineage::Metadata::Images(_)
+                    if matches!(ws.classify_workspace_path(&path)?, WorkspacePath::Missing)
+                        && matches!(ws.look(&path), Look::Absent(_)) =>
+                {
+                    Ok(HttpHistory::Gone)
+                }
+                _ => Ok(HttpHistory::Stored),
+            }
+        })
+        .await
+        .map_err(|e| ChanError::Io(e.to_string()))?
+    }
+
+    /// Resolve and PUT use the attach loader without registering a client.
+    /// A PUT with no indexed history can start staging immediately. Its
+    /// final admission checks the sidecars under the path guard regardless.
+    pub(crate) async fn http_writer(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        may_stage: bool,
+    ) -> Result<Option<DocWriter>, AttachError> {
+        if let Some(writer) = self.pin_writer(path) {
+            return Ok(Some(writer));
+        }
+        self.ensure_inventory(workspace).await;
+        if may_stage && !self.histories.persisted(path) && !recovery::marked(workspace, path) {
+            return Ok(None);
+        }
+        loop {
+            let (guard, pin) = self.pin_path(path).await;
+            if let Some(writer) = self.pin_writer(path) {
+                return Ok(Some(writer));
+            }
+            if !matches!(
+                self.http_history(workspace, path).await?,
+                HttpHistory::Stored
+            ) {
+                return Ok(None);
+            }
+            if self.freezes.held() {
+                return Err(AttachError::Task("document editors are frozen".into()));
+            }
+            let (_guard, _session) = self.load_guarded(workspace, path, guard, pin).await?;
+            if let Some(writer) = self.pin_writer(path) {
+                return Ok(Some(writer));
+            }
+        }
+    }
+
+    /// Wait outside the blocking pool. A cancellation during retirement
+    /// drops the wait alone, leaving both guards with the retiring task.
+    pub(crate) async fn disk_writer(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+    ) -> Result<Option<DiskWriter>, ChanError> {
+        self.ensure_inventory(workspace).await;
+        let (guard, pin) = self.pin_path(path).await;
+        let hold = ReadHold {
+            _guard: guard,
+            _pin: pin,
+        };
+        let retired = match self.pin_writer(path) {
+            Some(writer) if writer.session.is_removed() => Some(writer),
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        if retired.is_none() {
+            match self.http_history(workspace, path).await? {
+                HttpHistory::Stored => return Ok(None),
+                HttpHistory::None => {
+                    return Ok(Some(DiskWriter {
+                        _hold: hold,
+                        create_only: false,
+                    }));
+                }
+                HttpHistory::Gone => {}
+            }
+        }
+        let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
+        tokio::spawn(async move {
+            if docs.freezes.held() {
+                return Ok(None);
+            }
+            let mut create_only = true;
+            if let Some(writer) = retired {
+                docs.evict_removed(&writer.session, &ws, ()).await?;
+                create_only = !file_is_back(&ws, &path).await;
+            } else {
+                docs.prepare_destination(&path, &ws).await?;
+            }
+            Ok(Some(DiskWriter {
+                _hold: hold,
+                create_only,
+            }))
+        })
+        .await
+        .map_err(|e| ChanError::Io(e.to_string()))?
+    }
+
+    /// Cold readers and writers share this path-guarded load. The job owns
+    /// the guard and pin until all blocking work has ended even on cancellation.
+    async fn load_guarded(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        guard: crate::path_locks::PathGuard,
+        pin: lineage::index::Pin,
+    ) -> Result<(crate::path_locks::PathGuard, Arc<DocSession>), AttachError> {
+        #[cfg(test)]
+        self.wait_at_read_gate().await;
+        let ws = Arc::clone(workspace);
+        let at = path.to_owned();
+        let notices = Arc::clone(&self.notices);
+        let index = self.histories.clone();
+        let (guard, session) = tokio::task::spawn_blocking(move || {
+            let built = attach_load(&ws, &at, &notices, &index).map(|mut session| {
+                session.history_pin = Some(pin);
+                session.histories = index;
+                session
+                    .detached_at
+                    .store(now_unix_millis(), Ordering::Relaxed);
+                Arc::new(session)
+            });
+            (guard, built)
+        })
+        .await
+        .map_err(|e| AttachError::Task(e.to_string()))?;
+        let session = session?;
+        #[cfg(test)]
+        self.wait_at_build_gate().await;
+        let old = self
+            .lock_sessions()
+            .insert(path.to_owned(), Arc::clone(&session));
+        drop(old);
+        Ok((guard, session))
+    }
+
+    async fn attach_request(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+        request: AttachRequest<'_>,
+    ) -> Result<DocAttachHandle, AttachError> {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
+        self.ensure_inventory(workspace).await;
         loop {
-            // Fast path: live session. A removed one is attached to only
-            // under the path's lock, once the disk has been looked at.
+            let mut guards = self.pin_path(path).await;
+            if let Some(session) = self.get(path) {
+                if session.is_removed() && file_is_back(workspace, path).await {
+                    guards = self.evict_removed(&session, workspace, guards).await?;
+                }
+            }
+            let (guard, pin) = guards;
+            let (_path, session) = match self.get(path) {
+                Some(session) => (guard, session),
+                None => self.load_guarded(workspace, path, guard, pin).await?,
+            };
+            // Unnamed registration needs no settlement. A named attach
+            // takes the slot through the exact point its answer is queued.
+            let mut held = if request.client.is_some() {
+                Some(session.hold_slot().await)
+            } else {
+                None
+            };
+            if held.as_ref().is_some_and(|s| s.slot.unsettled()) {
+                held = Some(
+                    session
+                        .repaired_by(
+                            held.take().expect("slot checked"),
+                            workspace,
+                            Instant::now() + self.push_deadline(),
+                        )
+                        .await
+                        .map_err(|_| AttachError::Task("document history repair failed".into()))?,
+                );
+            }
+            if request.client.is_some()
+                && (self.freezes.held()
+                    || session.lock_state().move_mark.is_some()
+                    || held.as_ref().is_some_and(|s| s.slot.unsettled()))
             {
+                return Err(AttachError::Task("document is not ready".into()));
+            }
+            let mut io = None;
+            let mut lost = false;
+            if request.lost(&session.lock_state()) {
+                drop(held);
+                let (settled, guard) = settle_first(
+                    &session,
+                    workspace,
+                    &SelfWrites::new(),
+                    session.lock_io().await,
+                )
+                .await;
+                io = Some(guard);
+                if settled.stands() {
+                    return Err(AttachError::Task(
+                        "document publication is unresolved".into(),
+                    ));
+                }
+                let slot = session.hold_slot().await;
+                if session.closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if self.freezes.held() || slot.slot.unsettled() || slot.slot.intent.is_some() {
+                    return Err(AttachError::Task("document history is unsettled".into()));
+                }
+                held = Some(if request.lost(&session.lock_state()) {
+                    lost = true;
+                    session.rotate(workspace, slot, request.client).await?
+                } else {
+                    slot
+                });
+            }
+            let handle = {
                 let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path).filter(|session| !session.is_removed()) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id, resume) {
-                        return Ok(handle);
-                    }
-                    // Closed but not yet removed: fall through and
-                    // seed a replacement.
+                if request.client.is_some()
+                    && (self.freezes.held() || session.lock_state().move_mark.is_some())
+                {
+                    return Err(AttachError::Task("document is not ready".into()));
                 }
-            }
-
-            // First attach: the path's lock from before the disk read
-            // through the insert, so a classic write on the disk path
-            // either lands before this read or meets this session at its
-            // last check. The read itself runs outside every other lock (it
-            // enforces the editable-text gate, valid UTF-8, and the size
-            // cap).
-            let held = self.path_locks.lock(path).await;
-            let removed = self
-                .lock_sessions()
-                .get(path)
-                .filter(|session| session.is_removed())
-                .cloned();
-            if let Some(session) = removed {
-                // A file back at a removed session's path (Save here, another
-                // program) that the watcher has not told the session of yet:
-                // it folds in now, as the reconciler folds it, so the page
-                // gets the file and never the text the session let go, nor
-                // `removed`. The classic write that put it there holds this
-                // lock through its rename, so it is on disk by now.
-                if file_is_back(workspace, path).await {
-                    reconcile_session(&session, workspace).await;
-                }
-            }
-            {
-                let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id, resume) {
-                        return Ok(handle);
-                    }
-                }
-            }
-            #[cfg(test)]
-            self.wait_at_read_gate().await;
-            let ws = Arc::clone(workspace);
-            let read_path = path.to_string();
-            let notices = Arc::clone(&self.notices);
-            // The session is built where the disk was read, on the pool: a
-            // record's merge with the disk and the record's size check are
-            // bounded, not cheap, and a worker of the runtime serves sockets.
-            // The job owns the path's lock until its last write and hands it
-            // back with the session: a caller dropped meanwhile (a detach
-            // ends the `select!` an attach is awaited in) lets no other load
-            // of the path past the lock while the job can still write.
-            let (_path, built) = tokio::task::spawn_blocking(move || {
-                let built = attach_load(&ws, &read_path, &notices);
-                (held, built)
-            })
-            .await
-            .map_err(|e| AttachError::Task(e.to_string()))?;
-            let session = built?;
-            #[cfg(test)]
-            self.wait_at_build_gate().await;
-
-            let mut sessions = self.lock_sessions();
-            match sessions.get(path) {
-                Some(existing) if !existing.closed.load(Ordering::Relaxed) => {
-                    let session = existing.clone();
-                    if let Some(handle) = self.register_attach(session, window_id, resume) {
-                        return Ok(handle);
-                    }
-                    // Raced a close between the lookups; start over.
-                }
-                _ => {
-                    let session = Arc::new(session);
-                    sessions.insert(path.to_string(), session.clone());
-                    let handle = self
-                        .register_attach(session, window_id, resume)
-                        .expect("fresh session cannot be closed under the map lock");
-                    return Ok(handle);
-                }
+                sessions
+                    .get(path)
+                    .filter(|s| Arc::ptr_eq(s, &session))
+                    .and_then(|s| self.register_attach(Arc::clone(s), window_id, request, lost))
+            };
+            drop(held);
+            drop(io);
+            if let Some(handle) = handle {
+                self.histories.touch(path, now_ms());
+                return Ok(handle);
             }
         }
     }
@@ -8572,6 +10229,14 @@ impl DocRegistry {
     /// the job can still write, and leaves no draft untold. A conflict is told
     /// of once its session is in the map.
     pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+        let index = self.histories.clone();
+        let ws = Arc::clone(workspace);
+        match tokio::task::spawn_blocking(move || index.inventory(&ws)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "document history inventory incomplete"),
+            Err(error) => tracing::warn!(%error, "document history inventory failed"),
+        }
+        let _ = self.inventoried.set(());
         let listed = Arc::clone(workspace);
         let paths = match tokio::task::spawn_blocking(move || {
             recovery::list(&listed, RecoveryKind::Document)
@@ -8592,14 +10257,20 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let held = self.path_locks.lock(&path).await;
+            let (held, pin) = self.pin_path(&path).await;
             if self.get(&path).is_some() {
                 continue;
             }
             let (loading, at) = (Arc::clone(workspace), path.clone());
             let notices = Arc::clone(&self.notices);
+            let index = self.histories.clone();
             let (_path, session) = match tokio::task::spawn_blocking(move || {
-                let session = load_recovery(&loading, &at, gone, &notices);
+                let session =
+                    load_recovery(&loading, &at, gone, &notices, &index).map(|mut session| {
+                        session.histories = index;
+                        session.history_pin = Some(pin);
+                        session
+                    });
                 (held, session)
             })
             .await
@@ -8623,6 +10294,11 @@ impl DocRegistry {
                     conflict_baseline: Some(baseline),
                 }]);
             }
+        }
+        let index = self.histories.clone();
+        let ws = Arc::clone(workspace);
+        if let Err(error) = tokio::task::spawn_blocking(move || index.sweep(&ws, gone)).await {
+            tracing::warn!(%error,"document history sweep failed");
         }
         let looked_at = Arc::clone(workspace);
         if let Ok(unusable) = tokio::task::spawn_blocking(move || {
@@ -8656,27 +10332,30 @@ impl DocRegistry {
         self: &Arc<Self>,
         session: Arc<DocSession>,
         window_id: &str,
-        resume: Option<Resume<'_>>,
+        request: AttachRequest<'_>,
+        lost: bool,
     ) -> Option<DocAttachHandle> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let outbox = Outbox::new(tx);
+        let (outbox, rx) = Outbox::new(request.wire);
         let queued = Arc::clone(&outbox.queued);
+        let terminal = Arc::clone(&outbox.terminal);
         let mut st = session.lock_state();
         if session.closed.load(Ordering::Relaxed) {
             return None;
         }
-        let incremental = resume.filter(|resume| {
-            resume.epoch == Some(session.epoch.as_str())
-                && resume.version >= st.log_base
-                && resume.version <= st.version
-        });
+        let client = request.client;
+        if client.is_some() {
+            st.end_handles(client, false);
+        }
+        let reset = request.reset(&st, lost);
+        st.image.touch(client, now_ms());
+        let incremental = request.resume.filter(|_| reset.is_none());
         match incremental {
             Some(Resume { version: v, .. }) => {
                 let frame = updates_frame(
-                    &session.epoch,
+                    &st.image.id,
                     v,
-                    st.log.iter().skip((v - st.log_base) as usize),
+                    st.tail.entries.iter().skip((v - st.tail.base) as usize),
                 );
                 outbox.send(frame);
                 for (id, c) in &st.cursors {
@@ -8701,7 +10380,19 @@ impl DocRegistry {
                 outbox.send(flush_frame(&st));
             }
             None => {
-                outbox.send(snapshot_frame(&session, &st));
+                let landed = client.map(|id| {
+                    let position = request
+                        .resume
+                        .filter(|r| r.epoch == Some(st.image.id.as_str()))
+                        .map(|r| r.version);
+                    let known = if lost {
+                        None
+                    } else {
+                        st.image.landed(id, position)
+                    };
+                    known.map_or_else(|| serde_json::Value::from("unknown"), Into::into)
+                });
+                outbox.send(snapshot_for(&session, &st, client.and(reset), landed));
                 st.snapshot_fence = Some(Instant::now());
             }
         }
@@ -8717,18 +10408,23 @@ impl DocRegistry {
         st.attaches.insert(
             attach_id,
             AttachSink {
+                client: client.map(str::to_owned),
                 outbox,
                 window_id: window_id.to_string(),
             },
         );
+        session
+            .attach_count
+            .store(st.attaches.len(), Ordering::Relaxed);
         drop(st);
-        session.attach_count.fetch_add(1, Ordering::Relaxed);
         session.detached_at.store(0, Ordering::Relaxed);
         Some(DocAttachHandle {
             registry: Arc::clone(self),
             session,
             attach_id,
             frames: Some(rx),
+            client: client.map(str::to_owned),
+            terminal,
             queued,
         })
     }
@@ -8791,28 +10487,39 @@ impl DocRegistry {
     /// against.
     pub fn reap_pass(&self) {
         let now = now_unix_millis();
-        let mut sessions = self.lock_sessions();
-        sessions.retain(|_, session| {
+        for session in self.sessions_snapshot() {
+            // A reader or writer can still be between lookup and use.
+            let Some(_path) = futures::FutureExt::now_or_never(self.path_locks.lock(&session.path))
+            else {
+                continue;
+            };
+            let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
+            else {
+                continue;
+            };
+            if !slot.reapable() {
+                continue;
+            }
+            let mut sessions = self.lock_sessions();
+            if !sessions
+                .get(&session.path)
+                .is_some_and(|s| Arc::ptr_eq(s, &session))
+            {
+                continue;
+            }
             let st = session.lock_state();
             let detached_at = session.detached_at.load(Ordering::Relaxed);
-            let reap = st.attaches.is_empty()
+            if st.attaches.is_empty()
+                && session.writers.load(Ordering::Relaxed) == 0
                 && !st.session_state.is_dirty()
                 && !st.recovery_pending
                 && detached_at > 0
-                && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64;
-            if !reap {
-                return true;
+                && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64
+            {
+                session.closed.store(true, Ordering::SeqCst);
+                sessions.remove(&session.path);
             }
-            let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
-            else {
-                return true;
-            };
-            if !slot.reapable() {
-                return true;
-            }
-            session.closed.store(true, Ordering::SeqCst);
-            false
-        });
+        }
     }
 
     /// Registry-initiated close of a tenant that lives on (a storage reset,
@@ -8914,7 +10621,9 @@ impl DocRegistry {
             let mut st = session.lock_state();
             let unwritten = st.session_state.is_dirty();
             let unrecorded = slot.unrecorded(&st);
-            if unrecorded && !keep {
+            // Selector debt blocks a reversible close even for a clean
+            // session. Only unwritten text can be lost on shutdown.
+            if unwritten && unrecorded && !keep {
                 st.fan(&flush_error_frame(if end == CloseEnd::Exit {
                     LOST_AT_EXIT_ERROR
                 } else {
@@ -8943,6 +10652,7 @@ impl DocRegistry {
                 st.fan(&serialize(&ServerFrame::Closed { reason }));
             }
             st.attaches.clear();
+            session.attach_count.store(0, Ordering::Relaxed);
             st.cursors.clear();
             drop(st);
             let mut map = self.lock_sessions();
@@ -9096,6 +10806,26 @@ impl DocRegistry {
                     OwedRemoval::NotOwed | OwedRemoval::Removed => false,
                     OwedRemoval::Kept | OwedRemoval::HeldBack => true,
                 };
+            // Finish repair while the source is still Clean. The mark is
+            // reversible, so it must never drive a selector invalidation.
+            // Keep the slot through the mark to exclude a prepared push.
+            let held = session.hold_slot().await;
+            let held = if durable
+                && !unproven
+                && !removed
+                && !held.slot.reapable()
+                && !session.lock_state().session_state.is_dirty()
+            {
+                match session
+                    .step_and_clean(held, workspace, Recording::Owed)
+                    .await
+                {
+                    (Some(held), Ok(())) => held,
+                    _ => break MoveWrite::Unproven,
+                }
+            } else {
+                held
+            };
             let mut st = session.lock_state();
             if session.closed.load(Ordering::SeqCst)
                 || matches!(st.session_state, SessionState::Removed)
@@ -9106,6 +10836,9 @@ impl DocRegistry {
                 break MoveWrite::Unproven;
             }
             if durable && !st.session_state.is_dirty() {
+                if !held.slot.reapable() || held.slot.intent.is_some() || held.slot.look_owed {
+                    break MoveWrite::Unproven;
+                }
                 let left = st.set_session_state(SessionState::Removed);
                 st.move_mark = Some(left);
                 break MoveWrite::Leaving(Leaving {
@@ -9120,8 +10853,10 @@ impl DocRegistry {
                 break MoveWrite::Unwritten;
             }
         };
-        if let Err(error) = session.persist_record(workspace).await {
-            tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+        if !matches!(written, MoveWrite::Leaving(_)) {
+            if let Err(error) = session.persist_record(workspace).await {
+                tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+            }
         }
         written
     }
@@ -9138,15 +10873,15 @@ impl DocRegistry {
         match event.kind {
             WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    reconcile_session(&session, workspace).await;
+                    self.reconcile_live(&session, workspace).await;
                 }
             }
             WatchKind::Renamed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    reconcile_session(&session, workspace).await;
+                    self.reconcile_live(&session, workspace).await;
                 }
                 if let Some(session) = event.to.as_deref().and_then(|p| self.get(p)) {
-                    reconcile_session(&session, workspace).await;
+                    self.reconcile_live(&session, workspace).await;
                 }
             }
             WatchKind::ProviderError => self.reconcile_all(workspace).await,
@@ -9157,7 +10892,7 @@ impl DocRegistry {
     /// or unreliable watch stream.
     pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
         for session in self.sessions_snapshot() {
-            reconcile_session(&session, workspace).await;
+            self.reconcile_live(&session, workspace).await;
         }
     }
 
@@ -9173,8 +10908,29 @@ impl DocRegistry {
                 st.session_state.has_observation() || st.fold_owed
             };
             if pending {
-                reconcile_session(&session, workspace).await;
+                self.reconcile_live(&session, workspace).await;
             }
+        }
+    }
+
+    /// Re-entry for a replacement starts in path order. The watcher must
+    /// release the old object's I/O lock before taking the path lock.
+    async fn reconcile_live(&self, session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
+        if !session.is_removed() {
+            reconcile_session(session, workspace).await;
+            return;
+        }
+        let guards = self.pin_path(&session.path).await;
+        if !self
+            .get(&session.path)
+            .is_some_and(|live| Arc::ptr_eq(&live, session))
+            || !file_is_back(workspace, &session.path).await
+        {
+            return;
+        }
+        if let Err(error) = self.evict_removed(session, workspace, guards).await {
+            session.lock_state().fold_owed = true;
+            tracing::debug!(path = %session.path, %error, "the replacement awaits retirement");
         }
     }
 }
@@ -9254,11 +11010,19 @@ fn load_recovery(
     path: &str,
     gone: GoneFiles,
     notices: &Mutex<Vec<KeptNotice>>,
+    index: &lineage::index::Index,
 ) -> Option<DocSession> {
-    match load_pair(workspace, path, Loader::Open(gone), notices) {
+    match load_pair(workspace, path, Loader::Open(gone), notices, index) {
         Loaded::Refused(_) | Loaded::Left | Loaded::NoPair { .. } => None,
-        Loaded::Built(_, Settled::Clean) => None,
-        Loaded::Built(session, Settled::Held | Settled::Merged) => {
+        Loaded::Built(ref session, Settled::Clean)
+            if session
+                .record_slot
+                .try_lock()
+                .is_ok_and(|slot| slot.reapable()) =>
+        {
+            None
+        }
+        Loaded::Built(session, _) => {
             session
                 .detached_at
                 .store(now_unix_millis(), Ordering::Relaxed);
@@ -10013,7 +11777,7 @@ fn class_of(look: &Look, intent: &journal::Intent, over: &Over) -> Option<FileCl
             return Some(match over {
                 Over::Baseline(_) | Over::Kept { .. } | Over::Nothing => FileClass::Other,
                 Over::Absent => FileClass::DiskSide,
-            })
+            });
         }
         Look::CannotBeRead { .. } => return Some(FileClass::Other),
         Look::Present(looked) => looked,
@@ -10414,13 +12178,17 @@ fn disk_read_of(look: Look) -> Option<DiskRead> {
 /// nobody has synced. A read with no look (`None`) proves nothing and is the
 /// error, as a sync or a check that fails is: the caller takes no change.
 /// Off Unix the sync does nothing and proves nothing.
-async fn sync_read(looked: Option<Box<chan_workspace::LookedFile>>) -> Result<(), String> {
+async fn sync_read(looked: Option<Box<chan_workspace::LookedFile>>) -> Result<Checkpoint, String> {
     let Some(looked) = looked else {
         return Err("the file's text was not read through a look".to_string());
     };
-    tokio::task::spawn_blocking(move || looked.sync_as_read().map_err(|error| error.to_string()))
-        .await
-        .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
+    tokio::task::spawn_blocking(move || {
+        let proof = Checkpoint::new(None, looked.stat().mtime_ns, looked.bytes());
+        looked.sync_as_read().map_err(|error| error.to_string())?;
+        Ok(proof)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
 }
 
 /// The look at a session's file that the removal of a pair a load left
@@ -10441,16 +12209,26 @@ mod owed_proof {
 
     enum Proven {
         Gone,
-        Holds(String),
+        Holds(String, super::Checkpoint),
     }
 
     impl FileProof {
+        pub(super) fn checkpoint(&self, version: u64) -> Option<super::Checkpoint> {
+            match &self.0 {
+                Proven::Gone => None,
+                Proven::Holds(_, proof) => Some(super::Checkpoint {
+                    version: Some(version),
+                    ..proof.clone()
+                }),
+            }
+        }
+
         /// The text the file holds on stable storage under its path, its
         /// line ends folded; none where nothing has the file's name.
         pub(super) fn holds(&self) -> Option<&str> {
             match &self.0 {
                 Proven::Gone => None,
-                Proven::Holds(text) => Some(text),
+                Proven::Holds(text, _) => Some(text),
             }
         }
     }
@@ -10497,8 +12275,9 @@ mod owed_proof {
         /// check that fails is the error, and proves nothing. Off Unix the
         /// sync does nothing and proves nothing. Blocking.
         pub(super) fn synced(self) -> Result<FileProof, ChanError> {
+            let proof = super::Checkpoint::new(None, self.mtime_ns, self.looked.bytes());
             self.looked.sync_as_read()?;
-            Ok(FileProof(Proven::Holds(self.text)))
+            Ok(FileProof(Proven::Holds(self.text, proof)))
         }
     }
 
@@ -10566,7 +12345,7 @@ async fn reconcile_session_locked(
     force_read: bool,
     io: IoGuard,
 ) -> IoGuard {
-    if session.closed.load(Ordering::Relaxed) {
+    if session.closed.load(Ordering::Relaxed) || session.is_removed() {
         return io;
     }
     session.lock_state().fold_owed = false;
@@ -10950,7 +12729,7 @@ fn read_under_intent(
                     )
                 }),
                 _ => None,
-            })
+            });
         }
         Some(FileClass::Other) => {}
     }
@@ -11286,11 +13065,8 @@ fn conflicted_read(
 /// is taken and it is decided again from the state found there (a push may
 /// have committed while it waited, and a collapse to clean that no longer
 /// holds is another change), then committed and stepped before the slot is
-/// let go. The collapse to clean leaves nothing unwritten: unless the slot
-/// is absent its invalidation comes first ([`DocSession::invalidate_held`]),
-/// after the sync of the read it rests on (its look, [`sync_read`]), and a
-/// sync that fails or an invalidation `NotDone` takes no change, the read
-/// still pending for the next reconcile. The collapse to dirty and a new
+/// let go. A clean adoption syncs the file before staging the clean
+/// selector and commits only on a proved switch. A collapse to dirty and a new
 /// retained side are recorded by a rebase after the commit
 /// ([`DocSession::rebase_held`]).
 ///
@@ -11345,52 +13121,40 @@ async fn reconcile_conflicted(
                 DocSession::enter_conflict_locked(&mut st, hash, disk_stat.mtime_ns);
                 None
             }
-            ConflictedRead::Converged => Some(st.version),
+            ConflictedRead::Converged => Some(st.image.version),
         }
     };
     let Some(version) = converged else {
         session.rebase_held(held, workspace).await;
         return;
     };
-    if !held.slot.found_absent() {
-        if let Err(error) = sync_read(looked).await {
-            tracing::debug!(
-                path = %session.path,
-                %error,
-                "a conflict's collapse is not taken; its read stays pending"
-            );
-            return;
-        }
-        let (back, end) = session.invalidate_held(held, workspace).await;
-        match &end {
-            StepEnd::NotDone(error) => {
-                tracing::debug!(
-                    path = %session.path,
-                    %error,
-                    "a conflict's collapse is not taken; its read stays pending"
-                );
-                return;
-            }
-            StepEnd::Unknown(error) => {
-                tracing::debug!(
-                    path = %session.path,
-                    %error,
-                    "a conflict collapse's record removal is not known; the tick repairs it"
-                );
-            }
-            StepEnd::Done { .. } => {}
-        }
-        held = back;
+    let Ok(mut proof) = sync_read(looked).await else {
+        return;
+    };
+    proof.version = Some(version);
+    let mut history = session.lock_state().history();
+    history.image.checkpoint = Some(proof.clone());
+    held.arm_discard(workspace);
+    let (mut held, end) = session
+        .invalidate_held(held, workspace, Some(history))
+        .await;
+    if !matches!(end, StepEnd::Unknown(_)) {
+        held.disarm_discard();
+    }
+    if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
+        tracing::debug!(path = %session.path, %error, "the conflict collapse awaits a proved selector");
+        return;
     }
     {
         let mut st = session.lock_state();
         let Some((disk_text, disk_verbatim)) = disk else {
             return;
         };
-        if st.version != version {
+        if st.image.version != version {
             return;
         }
         converged_locked(&mut st, disk_text, disk_verbatim, disk_stat, hash);
+        st.image.checkpoint = Some(proof);
         st.recovery_pending = false;
     }
     session.finish_held(held, workspace).await;
@@ -11413,7 +13177,7 @@ fn converged_locked(
         content: disk_text,
         content_hash: hash,
         mtime_ns: disk_stat.mtime_ns,
-        authority_version: st.version,
+        authority_version: st.image.version,
         verbatim: disk_verbatim,
     };
     st.write_budget
@@ -11973,7 +13737,7 @@ mod tests {
     use tempfile::TempDir;
 
     pub(super) struct Fixture {
-        _cfg: TempDir,
+        pub(super) _cfg: TempDir,
         pub(super) root: TempDir,
         pub(super) workspace: Arc<Workspace>,
         pub(super) registry: Arc<DocRegistry>,
@@ -12326,7 +14090,7 @@ mod tests {
         assert_eq!(st.baseline.content, disk);
         assert_eq!(st.baseline.content_hash, content_hash(&disk));
         assert_eq!(st.baseline.mtime_ns, stat.mtime_ns);
-        assert_eq!(st.baseline.authority_version, st.version);
+        assert_eq!(st.baseline.authority_version, st.image.version);
 
         let baseline = (
             st.baseline.content.clone(),
@@ -12376,7 +14140,7 @@ mod tests {
             };
             assert_eq!(conflict.baseline_version, content_hash("base"));
             assert_eq!(conflict.disk_version, content_hash(&disk));
-            assert_eq!(conflict.authority_version, st.version);
+            assert_eq!(conflict.authority_version, st.image.version);
             assert_eq!(conflict.disk_mtime_ns, stat.mtime_ns);
             assert_eq!(conflict.disk_version, content_hash(&disk));
             assert_eq!(st.baseline.content, "base");
@@ -12394,7 +14158,7 @@ mod tests {
                 panic!("collaboration must remain conflicted");
             };
             assert_eq!(conflict.id, first_id, "conflict id must stay stable");
-            assert_eq!(conflict.authority_version, st.version);
+            assert_eq!(conflict.authority_version, st.image.version);
         }
         assert!(
             ha.session().begin_flush().is_none(),
@@ -12423,7 +14187,7 @@ mod tests {
         assert_eq!(st.baseline.content, "local");
         assert_eq!(st.baseline.content_hash, content_hash("local"));
         assert_eq!(st.baseline.mtime_ns, st.flushed_mtime_ns);
-        assert_eq!(st.baseline.authority_version, st.version);
+        assert_eq!(st.baseline.authority_version, st.image.version);
     }
 
     /// A session that holds no file time judges a write that names only its
@@ -12480,7 +14244,7 @@ mod tests {
         assert_eq!(
             (
                 ha.session().authority_view().0,
-                ha.session().lock_state().version,
+                ha.session().lock_state().image.version,
                 drain(&mut rx).len(),
             ),
             ("base".to_string(), 0, 0),
@@ -12537,7 +14301,7 @@ mod tests {
             frames[0]["updates"][0]["changes"],
             json!([[4, "ONE", ""], 4, [6, "threE", ""]])
         );
-        assert_eq!(ha.session().lock_state().version, 1);
+        assert_eq!(ha.session().lock_state().image.version, 1);
 
         assert!(flush_session(ha.session(), &fx.workspace, &fx.self_writes).await);
         drain(&mut rx);
@@ -12552,7 +14316,7 @@ mod tests {
             frames[0]["updates"][0]["changes"],
             json!([4, [4, "two!", ""], 6, [0, "four", ""]])
         );
-        assert_eq!(ha.session().lock_state().version, 2);
+        assert_eq!(ha.session().lock_state().image.version, 2);
     }
 
     /// A write that names its base hash is judged by the text alone when it
@@ -12591,14 +14355,14 @@ mod tests {
             .await
             .unwrap();
         let st = session.lock_state();
-        let logged = st.log.back().expect("the write's update");
+        let logged = st.tail.entries.back().expect("the write's update");
         let replayed = changes::apply(base, changes::utf16_len(base), &logged.changes)
             .map(|applied| applied.text)
             .ok();
         assert_eq!(
             (
                 matches!(outcome, HttpReplaceOutcome::Applied { .. }),
-                st.version,
+                st.image.version,
                 logged.client_id.as_str(),
                 replayed,
                 st.text.as_str(),
@@ -13099,11 +14863,14 @@ mod tests {
         assert!(matches!(outcome, HttpReplaceOutcome::Applied { .. }));
         let st = ha.session().lock_state();
         assert_eq!(
-            (st.log_base, st.log.len()),
+            (st.tail.base, st.tail.entries.len()),
             (0, 1),
             "the update evicted itself from the log"
         );
-        assert_eq!(st.log[0].changes, one_span_of_lines(&old, &new, 0, 1));
+        assert_eq!(
+            st.tail.entries[0].changes,
+            one_span_of_lines(&old, &new, 0, 1)
+        );
     }
 
     /// `old -> new` as one replaced span over everything between their first
@@ -13451,7 +15218,7 @@ mod tests {
             assert_eq!(st.text, local);
             assert_eq!(conflict.baseline_version, content_hash(baseline));
             assert_eq!(conflict.disk_version, content_hash(disk));
-            assert_eq!(conflict.authority_version, st.version);
+            assert_eq!(conflict.authority_version, st.image.version);
             assert_eq!(conflict.disk_version, content_hash(disk));
         }
         // No silent winner, but a loud announcement: every attachment
@@ -13635,7 +15402,7 @@ mod tests {
         drain(&mut rx);
         force_overlap_conflict(&fx, &ha, local, disk).await;
         drain(&mut rx);
-        let version = ha.session().lock_state().version;
+        let version = ha.session().lock_state().image.version;
 
         // A reconnect with a usable version (socket blip across the
         // conflict entry) must still learn about the conflict: the
@@ -13752,6 +15519,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unchanged_resolutions_flush_named_peers_without_replacing_their_base() {
+        for overwrite in [false, true] {
+            let fx = fixture(&[("a.md", "alpha\n")]);
+            let (page, mut legacy) = attach(&fx, "a.md", "w1", None).await;
+            let mut replica = fx
+                .registry
+                .attach_request(
+                    &fx.workspace,
+                    "a.md",
+                    "w2",
+                    AttachRequest {
+                        client: Some("replica"),
+                        resume: None,
+                        base: None,
+                        snapshot: false,
+                        wire: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut named = replica.take_frames();
+            let local = "alpha local\n";
+            force_overlap_conflict(&fx, &page, local, "alpha disk\n").await;
+            drain(&mut legacy);
+            drain(&mut named);
+            let editors = Freezes::default();
+            let session = page.session();
+            let result = if overwrite {
+                session
+                    .overwrite_conflict(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &editors,
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await
+            } else {
+                fx.external_write("a.md", local);
+                session
+                    .reload_from_disk(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &editors,
+                        &ChosenOver::UNNAMED,
+                    )
+                    .await
+            };
+            assert_eq!(result, Resolution::Resolved);
+            let frames = drain(&mut named);
+            assert_eq!(frames.len(), 2, "overwrite={overwrite}: {frames:?}");
+            assert_eq!(frames[0]["type"], "conflict");
+            assert_eq!(frames[0]["active"], false);
+            assert_eq!(frames[1]["type"], "flush", "overwrite={overwrite}");
+            assert_eq!(frames[1]["dirty"], false);
+            let old = drain(&mut legacy);
+            assert_eq!(old.len(), if overwrite { 3 } else { 2 });
+            assert_eq!(old.last().unwrap()["type"], "snapshot");
+            assert_eq!(old.last().unwrap()["doc"], local);
+
+            replica.pull(0, Some("other"));
+            let pulled = drain(&mut named);
+            assert_eq!(pulled.len(), 1);
+            assert_eq!(pulled[0]["type"], "snapshot");
+            assert_eq!(pulled[0]["doc"], local);
+            assert!(pulled[0].get("reset").is_none());
+            assert!(pulled[0].get("landed").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn overwrite_conflict_flushes_authority_and_rebroadcasts() {
         let baseline = "alpha\nbeta\n";
         let local = "alpha local\nbeta\n";
@@ -13827,7 +15664,7 @@ mod tests {
                 panic!("reopened document must remain conflicted");
             };
             assert_eq!(conflict.baseline_version, state.baseline.content_hash);
-            assert_eq!(conflict.authority_version, state.version);
+            assert_eq!(conflict.authority_version, state.image.version);
         }
 
         restarted.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -13946,7 +15783,7 @@ mod tests {
             assert_eq!(st.text, "local");
             assert_eq!(st.baseline.content, "base");
             assert_eq!(conflict.baseline_version, content_hash("base"));
-            assert_eq!(conflict.authority_version, st.version);
+            assert_eq!(conflict.authority_version, st.image.version);
             assert_eq!(conflict.disk_mtime_ns, None);
         }
         let frames = drain(&mut rx);
@@ -14325,7 +16162,7 @@ mod tests {
         {
             let st = ha.session().lock_state();
             assert_eq!(st.text, "abc", "failed batch must not touch the authority");
-            assert_eq!(st.version, 0);
+            assert_eq!(st.image.version, 0);
         }
         assert_eq!(drain(&mut rxa).len(), 0, "failed batch fans nothing");
 
@@ -14372,11 +16209,12 @@ mod tests {
             let st = ha.session().lock_state();
             assert!(st.text == text, "the text is the one the push met");
             assert_eq!(st.len16, len16);
-            assert_eq!(st.version, 513);
-            assert_eq!(st.log.len(), DOC_LOG_MAX_UPDATES.min(513));
-            assert_eq!(st.log_base + st.log.len() as u64, 513);
+            assert_eq!(st.image.version, 513);
+            assert_eq!(st.tail.entries.len(), DOC_LOG_MAX_UPDATES.min(513));
+            assert_eq!(st.tail.base + st.tail.entries.len() as u64, 513);
             assert!(st
-                .log
+                .tail
+                .entries
                 .iter()
                 .all(|entry| entry.changes.sections == [Section::Retain(len16)]));
             assert!(st.session_state.is_dirty());
@@ -14470,10 +16308,10 @@ mod tests {
         .unwrap();
         {
             let st = ha.session().lock_state();
-            assert_eq!(st.version, 1);
-            assert_eq!(st.log_base, 1, "oversized entry evicted immediately");
-            assert!(st.log.is_empty());
-            assert_eq!(st.log_bytes, 0);
+            assert_eq!(st.image.version, 1);
+            assert_eq!(st.tail.base, 1, "oversized entry evicted immediately");
+            assert!(st.tail.entries.is_empty());
+            assert_eq!(st.tail.encoded_entries_len(), 0);
         }
 
         // A reconnect below the base cannot be served incrementally.
@@ -14495,8 +16333,11 @@ mod tests {
             .unwrap();
         }
         let st = ha.session().lock_state();
-        assert!(st.log.len() <= DOC_LOG_MAX_UPDATES);
-        assert_eq!(st.log_base + st.log.len() as u64, st.version);
+        assert!(st.tail.entries.len() <= DOC_LOG_MAX_UPDATES);
+        assert_eq!(
+            st.tail.base + st.tail.entries.len() as u64,
+            st.image.version
+        );
     }
 
     // ---- the session object's id ------------------------------------------
@@ -14517,7 +16358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_differs_between_two_objects_of_one_path() {
+    async fn only_an_unpersisted_session_loses_its_epoch_on_reap() {
         let fx = fixture(&[("a.md", "base")]);
 
         // A session, reaped clean, then the next attach's session.
@@ -14543,8 +16384,7 @@ mod tests {
         assert_eq!(snapshot["epoch"], second_epoch.as_str());
         assert_ne!(first_epoch, second_epoch, "two objects, one id");
 
-        // An object rebuilt from a recovery record, as after a restart: the
-        // record's version and text, and an id of its own.
+        // The first recorded update makes the second identity durable.
         second
             .push(
                 Ok(&fx.workspace),
@@ -14571,19 +16411,15 @@ mod tests {
         assert_eq!(snapshot["doc"], "basex", "the record's text");
         let recovered_epoch = recovered.session().epoch().to_string();
         assert_eq!(snapshot["epoch"], recovered_epoch.as_str());
-        assert_ne!(
-            recovered_epoch, second_epoch,
-            "a recovered object is another object"
-        );
+        assert_eq!(recovered_epoch, second_epoch);
         assert_ne!(recovered_epoch, first_epoch);
         let mut numbers = Vec::new();
-        for epoch in [&first_epoch, &second_epoch, &recovered_epoch] {
+        for epoch in [&first_epoch, &second_epoch] {
             assert_eq!(epoch.len(), 32, "128 bits as hex: {epoch}");
             numbers.push(u128::from_str_radix(epoch, 16).expect("hex"));
             assert_ne!(epoch.as_str(), ANOTHER_EPOCH);
         }
-        // Random bits, not a count: three in a row are nowhere near each
-        // other, which three steps of any counter would be.
+        // Independent random ids should be far apart.
         for pair in numbers.windows(2) {
             assert!(
                 pair[0].abs_diff(pair[1]) > 1 << 64,
@@ -14593,7 +16429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_differs_between_two_recoveries_of_one_record() {
+    async fn epoch_survives_two_recoveries_of_one_record() {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
@@ -14628,18 +16464,386 @@ mod tests {
             assert_eq!(snapshot["epoch"], epoch.as_str());
             epochs.push(epoch);
         }
-        assert_ne!(
-            epochs[0], epochs[1],
-            "two objects rebuilt from one record share an id"
-        );
-        let numbers: Vec<u128> = epochs
-            .iter()
-            .map(|epoch| u128::from_str_radix(epoch, 16).expect("hex"))
-            .collect();
-        assert!(
-            numbers[0].abs_diff(numbers[1]) > 1 << 64,
-            "two ids as close as a counter's: {numbers:x?}"
-        );
+        assert_eq!(epochs[0], epochs[1]);
+    }
+
+    #[tokio::test]
+    async fn numbered_updates_and_receipts_survive_clean_reap_and_restart() {
+        fn next(rx: &mut mpsc::UnboundedReceiver<OutItem>) -> Value {
+            let OutItem::Frame(frame) = rx.try_recv().unwrap() else {
+                panic!("unexpected terminal frame");
+            };
+            serde_json::from_str(&frame).unwrap()
+        }
+
+        for restart in [false, true] {
+            let fx = fixture(&[("a.md", "base")]);
+            let mut page = fx
+                .registry
+                .attach_wire(&fx.workspace, "a.md", "w1", None, Some("c1"), None, false)
+                .await
+                .unwrap();
+            let mut out = page.take_items();
+            let epoch = page.session().epoch();
+            assert_eq!(next(&mut out)["epoch"], epoch);
+            let updates = [
+                json!({"clientID": "c1", "seq": 7, "changes": [4, [0, "!"]]}),
+                json!({"clientID": "c1", "seq": 8, "changes": [5]}),
+            ];
+            let answer = |version: usize, entries: &[Value]| json!({"type": "updates", "epoch": epoch, "version": version, "updates": entries});
+            for (version, entry) in updates.iter().enumerate() {
+                page.push_wire_at(
+                    Instant::now(),
+                    Ok(&fx.workspace),
+                    version as u64,
+                    Some(&epoch),
+                    vec![serde_json::from_value(entry.clone()).unwrap()],
+                )
+                .await
+                .unwrap();
+                assert_eq!(next(&mut out), answer(version, std::slice::from_ref(entry)));
+                assert_eq!(next(&mut out)["type"], "push-ok");
+            }
+            let unwritten = fx.registry.flush_all(&fx.workspace, &fx.self_writes).await;
+            assert!(unwritten.is_empty(), "{unwritten:?}");
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "base!");
+            assert!(!sidecar_record(&fx, "a.md").try_exists().unwrap());
+            drop(page);
+
+            let registry = if restart {
+                let closed = fx
+                    .registry
+                    .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Exit)
+                    .await;
+                assert_eq!(closed, ClosedSessions::default());
+                let restarted = Arc::new(DocRegistry::new());
+                restarted.load_recoveries(&fx.workspace).await;
+                restarted
+            } else {
+                assert_eq!(DOC_DETACH_GRACE, Duration::from_secs(30));
+                backdate_detach(&fx.registry.get("a.md").unwrap());
+                fx.registry.reap_pass();
+                Arc::clone(&fx.registry)
+            };
+            assert!(fx.registry.get("a.md").is_none());
+            assert!(registry.get("a.md").is_none());
+
+            for (version, text, snapshot) in [
+                (0, "base", false),
+                (1, "base!", false),
+                (2, "base!", false),
+                (2, "base!", true),
+            ] {
+                let resume = Resume {
+                    version,
+                    epoch: Some(&epoch),
+                };
+                let mut resumed = registry
+                    .attach_wire(
+                        &fx.workspace,
+                        "a.md",
+                        "w2",
+                        Some(resume),
+                        Some("c1"),
+                        lineage::text_hash(text).as_deref(),
+                        snapshot,
+                    )
+                    .await
+                    .unwrap();
+                let frame = next(&mut resumed.take_items());
+                if snapshot {
+                    assert_eq!(frame["type"], "snapshot");
+                    assert_eq!(frame["epoch"], epoch);
+                    assert_eq!(frame["version"], 2);
+                    assert_eq!(frame["doc"], "base!");
+                    assert_eq!(frame["reset"], "gap");
+                    assert_eq!(frame["landed"], 8);
+                } else {
+                    let at = version as usize;
+                    assert_eq!(frame, answer(at, &updates[at..]), "restart={restart}");
+                }
+            }
+        }
+    }
+
+    mod cold_history {
+        use super::pair_load::{fail_stage, journal_of, put_pair, record_of};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        fn load(fx: &Fixture) -> Result<DocSession, AttachError> {
+            let index = &fx.registry.histories;
+            index.inventory(&fx.workspace).unwrap();
+            let _pin = index.try_pin("a.md").unwrap();
+            attach_load(&fx.workspace, "a.md", &Mutex::default(), index)
+        }
+
+        fn seed_clean(fx: &Fixture, bytes: &[u8]) -> Image {
+            let mut image = Image::new(1, Some(Checkpoint::new(Some(1), None, bytes)));
+            image.receipts.insert(
+                "old".to_string(),
+                lineage::Receipt {
+                    seq: 7,
+                    last_version: 1,
+                    last_seen: 1,
+                },
+            );
+            lineage::Key::new("a.md")
+                .unwrap()
+                .publish(fx.workspace.editor_sessions().unwrap(), None, Some(&image))
+                .into_result()
+                .unwrap();
+            image
+        }
+
+        #[test]
+        fn a_legacy_intent_is_settled_before_its_newer_head_is_rebased() {
+            for damaged in [false, true] {
+                let fx = fixture(&[("a.md", "target")]);
+                let mut record = record_of(
+                    "a.md",
+                    "target",
+                    "base",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Dirty,
+                );
+                record.intent = Some(journal::Intent::of(1, "target"));
+                let (journal, _) = journal_of(&record, &["target!"]);
+                recovery::store(&fx.workspace, &record).unwrap();
+                drop(
+                    recovery::create_document_journal(&fx.workspace, "a.md", &journal)
+                        .into_result()
+                        .unwrap(),
+                );
+                let store = fx.workspace.editor_sessions().unwrap();
+                if damaged {
+                    store
+                        .write_atomic_stream(
+                            "lineage/f/a.md/record",
+                            chan_workspace::AtomicWriteKind::Bytes,
+                            |sink| sink.write_chunk(b"broken"),
+                        )
+                        .unwrap();
+                }
+                let session = load(&fx).unwrap();
+                let epoch = session.epoch();
+                {
+                    let st = session.lock_state();
+                    assert_eq!((st.text.as_str(), st.image.version), ("target!", 0));
+                    assert_eq!(st.baseline.content, "target");
+                    assert_eq!(st.baseline.authority_version, 0);
+                    assert!(st.session_state.is_dirty());
+                    assert!(!st.intent_outstanding);
+                    assert!(st.image.receipts.is_empty());
+                    assert!(st.tail.entries.is_empty());
+                    let proof = st.image.checkpoint.as_ref().unwrap();
+                    assert!(proof.matches(b"target"));
+                    assert_eq!(proof.version, None);
+                }
+                let loaded = recovery::load(&fx.workspace, RecoveryKind::Document, "a.md").unwrap();
+                assert!(loaded.head.is_none());
+                let selected = loaded.record.unwrap();
+                assert_ne!(selected.journal, record.journal);
+                assert!(selected.intent.is_none());
+                assert_eq!(selected.authority.content, "target!");
+                assert_eq!(selected.authority.version, 0);
+                assert_eq!(
+                    store.list("lineage/bad").unwrap().records.len(),
+                    usize::from(damaged)
+                );
+                assert_eq!(load(&fx).unwrap().epoch(), epoch);
+            }
+        }
+
+        #[test]
+        fn receipt_damage_requires_an_owned_image_and_a_verified_copy() {
+            for owned in [false, true] {
+                let fx = fixture(&[("a.md", "base")]);
+                let record = record_of(
+                    "a.md",
+                    "local",
+                    "base",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Dirty,
+                );
+                let mut bytes = journal::start(pair_load::ID, 1).unwrap();
+                let sighting = journal::Sighting {
+                    seen_ms: Some(100),
+                    eviction: Some(lineage::Eviction {
+                        client: "absent".into(),
+                        post_version: 1,
+                    }),
+                };
+                bytes.extend(
+                    journal::accepted_batch(
+                        1,
+                        &[update("peer", json!([5, [0, "!"]]))],
+                        "local!",
+                        Some(1),
+                        sighting,
+                    )
+                    .unwrap(),
+                );
+                put_pair(&fx, &record, Some(&bytes));
+                let store = fx.workspace.editor_sessions().unwrap();
+                if !owned {
+                    store.remove("lineage/f/a.md/record").unwrap();
+                }
+                let session = load(&fx).unwrap();
+                let saved = store.list("unusable/documents").unwrap().records;
+                if owned {
+                    assert_eq!(saved.len(), 1);
+                    assert_eq!(std::fs::read(store.root().join(&saved[0])).unwrap(), bytes);
+                    assert_eq!(session.lock_state().text, "local");
+                    assert_eq!(session.lock_state().image.version, 1);
+                } else {
+                    assert!(saved.is_empty());
+                    assert_eq!(session.lock_state().text, "local!");
+                    assert_eq!(session.lock_state().image.version, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn an_unusable_pair_cannot_expose_its_previous_clean_fallback() {
+            let fx = fixture(&[("a.md", "disk")]);
+            let old = seed_clean(&fx, b"disk");
+            let store = fx.workspace.editor_sessions().unwrap();
+            store
+                .write_atomic_stream(
+                    "v1/documents/a.md.json",
+                    chan_workspace::AtomicWriteKind::Bytes,
+                    |sink| sink.write_chunk(b"broken"),
+                )
+                .unwrap();
+            let (fault, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+            assert!(load(&fx).is_err());
+            drop(fault);
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            assert!(sidecar_record(&fx, "a.md").is_file());
+            let key = lineage::Key::new("a.md").unwrap();
+            assert!(matches!(
+                key.read(store).unwrap(),
+                lineage::Metadata::Missing
+            ));
+            let session = load(&fx).unwrap();
+            let st = session.lock_state();
+            assert_ne!(st.image.id, old.id);
+            assert_eq!(st.image.version, 0);
+            assert!(st.image.receipts.is_empty());
+        }
+
+        #[test]
+        fn a_draft_retires_both_selectors_before_the_name_is_reused() {
+            let fx = fixture(&[]);
+            let old = seed_clean(&fx, b"base");
+            let record = record_of(
+                "a.md",
+                "local",
+                "base",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            recovery::store(&fx.workspace, &record).unwrap();
+            let store = fx.workspace.editor_sessions().unwrap();
+            let key = lineage::Key::new("a.md").unwrap();
+            let mut owned = Image::new(1, None);
+            owned.owner.clone_from(&record.journal);
+            key.publish(store, Some(&old), Some(&owned))
+                .into_result()
+                .unwrap();
+            let index = &fx.registry.histories;
+            index.inventory(&fx.workspace).unwrap();
+            let pin = index.try_pin("a.md").unwrap();
+            let (fault, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+            let held =
+                recovery::keep_as_draft_with_index(&fx.workspace, &record, "local", |_| {}, index);
+            drop(fault);
+            assert!(held.is_err());
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            assert!(sidecar_record(&fx, "a.md").is_file());
+            assert!(key
+                .read(store)
+                .unwrap()
+                .select(lineage::Selector::Clean)
+                .is_none());
+            assert_eq!(
+                key.read(store).unwrap().select(lineage::Selector::Pair {
+                    journal: record.journal.as_deref(),
+                    version: 1,
+                }),
+                Some(owned.clone())
+            );
+            let loaded = load_pair(
+                &fx.workspace,
+                "a.md",
+                Loader::Open(GoneFiles::Draft),
+                &Mutex::default(),
+                index,
+            );
+            assert!(matches!(loaded, Loaded::NoPair { .. }));
+            assert!(recovery::pair_absent(store, "a.md").unwrap());
+            assert!(matches!(
+                key.read(store).unwrap(),
+                lineage::Metadata::Missing
+            ));
+            let draft = fx.workspace.drafts_dir().join("recovered-a.md/draft.md");
+            assert_eq!(std::fs::read_to_string(draft).unwrap(), "local");
+            drop(pin);
+            fx.workspace.write_text("a.md", "base").unwrap();
+            let session = load(&fx).unwrap();
+            assert_ne!(session.epoch(), old.id);
+            assert_ne!(session.epoch(), owned.id);
+        }
+
+        #[test]
+        fn a_proved_absence_ends_an_unloaded_history_even_for_an_identical_replacement() {
+            let fx = fixture(&[]);
+            let old = seed_clean(&fx, b"same");
+            assert!(matches!(
+                load(&fx),
+                Err(AttachError::Workspace(ChanError::NotFound(_)))
+            ));
+            fx.workspace.write_text("a.md", "same").unwrap();
+            let session = load(&fx).unwrap();
+            let st = session.lock_state();
+            assert_ne!(st.image.id, old.id);
+            assert_eq!(st.image.version, 0);
+            assert!(st.image.receipts.is_empty());
+        }
+
+        #[test]
+        fn offline_raw_changes_are_counted_once_even_with_unchanged_time_and_lf_text() {
+            let fx = fixture(&[("a.md", "a\nb")]);
+            let old = seed_clean(&fx, b"a\nb");
+            let session = load(&fx).unwrap();
+            let mtime = session.lock_state().flushed_mtime_ns.unwrap();
+            assert_eq!(session.lock_state().image.version, 1);
+            fx.external_write_keeping_mtime("a.md", "a\rb", mtime);
+            let (fault, fired) = fail_stage(&fx, Stage::PublishEnd, "lineage/f/a.md/record");
+            assert!(load(&fx).is_err());
+            drop(fault);
+            assert!(fired.load(Ordering::SeqCst) > 0);
+            let key = lineage::Key::new("a.md").unwrap();
+            let store = fx.workspace.editor_sessions().unwrap();
+            assert_eq!(
+                key.read(store).unwrap().select(lineage::Selector::Clean),
+                Some(old.clone())
+            );
+            for _ in 0..2 {
+                let session = load(&fx).unwrap();
+                let st = session.lock_state();
+                assert_eq!(st.text, "a\nb");
+                assert_eq!(st.image.id, old.id);
+                assert_eq!(st.image.receipts, old.receipts);
+                assert_eq!(st.image.version, 2);
+                assert_eq!(st.tail.base, 2);
+                assert!(st.tail.entries.is_empty());
+                assert!(st.image.checkpoint.as_ref().unwrap().matches(b"a\rb"));
+                drop(st);
+                fx.advance_mtime("a.md");
+            }
+        }
     }
 
     #[tokio::test]
@@ -14658,7 +16862,7 @@ mod tests {
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let stored = std::fs::read_to_string(sidecar_record(&fx, "a.md")).unwrap();
         assert!(
-            !stored.contains(handle.session().epoch()),
+            !stored.contains(&handle.session().epoch()),
             "the record names the session object: {stored}"
         );
         assert!(!stored.contains("epoch"), "{stored}");
@@ -14737,7 +16941,7 @@ mod tests {
         collect(&mut rxa);
         // One oversized update evicts the whole log.
         let len = ha.session().lock_state().len16;
-        let version = ha.session().lock_state().version;
+        let version = ha.session().lock_state().image.version;
         let big = "x".repeat(DOC_LOG_MAX_BYTES + 1024);
         ha.push(
             Ok(&fx.workspace),
@@ -14750,7 +16954,7 @@ mod tests {
         collect(&mut rxa);
         {
             let st = ha.session().lock_state();
-            assert_eq!(st.log_base, st.version, "the log is evicted");
+            assert_eq!(st.tail.base, st.image.version, "the log is evicted");
         }
         ha.pull(0, None);
         collect(&mut rxa);
@@ -14865,7 +17069,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ha.session().lock_state().log_base, 1);
+        assert_eq!(ha.session().lock_state().tail.base, 1);
 
         let (_h, mut rx) = attach_naming(&fx, "a.md", "w2", Some(0), Some(&epoch)).await;
         let frames = drain(&mut rx);
@@ -14941,8 +17145,8 @@ mod tests {
         {
             let st = ha.session().lock_state();
             assert_eq!(st.text, "ab", "a refused push must not touch the authority");
-            assert_eq!(st.version, 0);
-            assert!(st.log.is_empty());
+            assert_eq!(st.image.version, 0);
+            assert!(st.tail.entries.is_empty());
             assert!(!st.session_state.is_dirty());
             assert!(!st.recovery_pending);
         }
@@ -15242,7 +17446,7 @@ mod tests {
             assert_eq!(st.text, local);
             assert_eq!(conflict.baseline_version, content_hash(&intermediate));
             assert_eq!(conflict.disk_version, content_hash(disk));
-            assert_eq!(conflict.authority_version, st.version);
+            assert_eq!(conflict.authority_version, st.image.version);
             assert_eq!(conflict.disk_version, content_hash(disk));
         }
         let frames = drain(&mut rxa);
@@ -15296,8 +17500,7 @@ mod tests {
         fx.registry.reap_pass();
         assert_eq!(fx.registry.lock_sessions().len(), 1);
 
-        // Aged past grace and clean: reaped, and the next attach
-        // starts a fresh session from disk.
+        // The clean history survives the session object.
         session.detached_at.store(
             now_unix_millis() - DOC_DETACH_GRACE.as_millis() as i64 - 1_000,
             Ordering::Relaxed,
@@ -15307,9 +17510,11 @@ mod tests {
         assert!(session.closed.load(Ordering::Relaxed));
         let (hc, mut rxc) = attach_naming(&fx, "a.md", "w3", Some(1), Some(&epoch)).await;
         let frames = drain(&mut rxc);
-        assert_eq!(frames[0]["type"], "snapshot");
-        assert_eq!(frames[0]["doc"], "typed");
-        assert_eq!(frames[0]["version"], 0, "fresh session, fresh log");
+        assert_eq!(types(&frames), ["updates", "conflict", "flush"]);
+        assert_eq!(frames[0]["updates"], json!([]));
+        assert_eq!(hc.session().epoch(), epoch);
+        assert_eq!(hc.session().authority_view().0, "typed");
+        assert_eq!(hc.session().lock_state().image.version, 1);
         assert!(!Arc::ptr_eq(hc.session(), &session));
     }
 
@@ -16199,7 +18404,7 @@ mod tests {
             .await
             .expect("the overwrite's write was held")
             .expect("gate");
-        let version = handle.session().lock_state().version;
+        let version = handle.session().lock_state().image.version;
         handle
             .push(
                 Ok(&fx.workspace),
@@ -16221,7 +18426,7 @@ mod tests {
                 SessionState::Conflicted(conflict) => Some(conflict.authority_version),
                 _ => None,
             };
-            (st.version, conflict_version)
+            (st.image.version, conflict_version)
         };
         // The failure the seam made left a directory at the path; the file
         // is put back as the other writer left it before the record loads.
@@ -16270,12 +18475,12 @@ mod tests {
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
-        let version_before = ha.session().lock_state().version;
+        let version_before = ha.session().lock_state().image.version;
 
         // The watcher event our own flush produced: token matches,
         // nothing happens.
         reconcile_session(ha.session(), &fx.workspace).await;
-        assert_eq!(ha.session().lock_state().version, version_before);
+        assert_eq!(ha.session().lock_state().image.version, version_before);
         assert_eq!(drain(&mut rxa).len(), 0);
     }
 
@@ -16304,7 +18509,7 @@ mod tests {
         assert_eq!(text, "hello world\nagent line\n");
         assert!(token.is_some(), "disk token adopted");
         let st = ha.session().lock_state();
-        assert_eq!(st.version, 1);
+        assert_eq!(st.image.version, 1);
         assert!(!st.session_state.is_dirty(), "authority equals disk: clean");
         drop(st);
         for rx in [&mut rxa, &mut rxb] {
@@ -16327,7 +18532,7 @@ mod tests {
         reconcile_session(ha.session(), &fx.workspace).await;
 
         let st = ha.session().lock_state();
-        assert_eq!(st.version, 0, "no synthetic update for equal content");
+        assert_eq!(st.image.version, 0, "no synthetic update for equal content");
         assert_eq!(st.flushed_mtime_ns, disk_token, "token adopted");
         drop(st);
         assert_eq!(drain(&mut rxa).len(), 0, "silent adoption");
@@ -16390,16 +18595,13 @@ mod tests {
         assert!(ha.session().is_removed());
     }
 
-    /// A file that comes back after its session turned removed, holding the
-    /// bytes of that session's last flush (Save here of the page's own text,
-    /// a checkout of the last commit), is the person's file, not an echo of
-    /// the session's own write: the session folds back to clean over it, so
-    /// it serves reads and takes writes again and a page that attaches hears
-    /// no `removed`, however long after.
+    /// The removal ends the history even if a checkout restores the exact
+    /// bytes and timestamp of the last flush.
     #[tokio::test]
-    async fn a_file_recreated_with_its_last_flushs_bytes_brings_a_removed_session_back() {
+    async fn a_created_event_retires_the_old_session_even_for_an_identical_file() {
         let fx = fixture(&[("a.md", "base\n")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        let epoch = ha.session().epoch();
         drain(&mut rxa);
         ha.push(
             Ok(&fx.workspace),
@@ -16413,6 +18615,9 @@ mod tests {
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let flushed = fx.workspace.read_text("a.md").unwrap();
         assert_eq!(flushed, "base\nmore\n");
+        let stamp = fx.workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+        assert!(fx.registry.histories.persisted("a.md"));
+        drain(&mut rxa);
 
         std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
         let event =
@@ -16423,28 +18628,105 @@ mod tests {
         backdate_pending_removal(ha.session());
         fx.registry.reconcile_pending(&fx.workspace).await;
         assert!(ha.session().is_removed(), "fixture: the removal is held");
+        assert_eq!(types(&drain(&mut rxa)), ["removed"]);
+        assert!(!fx.registry.histories.persisted("a.md"));
 
-        std::fs::write(fx.root.path().join("a.md"), &flushed).unwrap();
+        fx.external_write_keeping_mtime("a.md", &flushed, stamp);
         fx.registry
             .reconcile_event(&fx.workspace, event(WatchKind::Created))
             .await;
-        // Every later look at the file, the flusher's included.
+        assert!(!fx.registry.lock_sessions().contains_key("a.md"));
+        assert!(ha.terminated());
         fx.registry.reconcile_all(&fx.workspace).await;
         fx.registry.reconcile_pending(&fx.workspace).await;
+        let ended = drain(&mut rxa);
+        assert_eq!(types(&ended), ["error"]);
+        assert_eq!(ended[0]["reason"], "wrong-epoch");
+        assert!(ha.session().is_removed());
+        assert!(!ha.session().diverts_http_write());
 
-        let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
-        let heard_removed = drain(&mut rxb)
-            .iter()
-            .any(|frame| frame["type"] == "removed");
-        assert_eq!(
-            (
-                ha.session().is_removed(),
-                heard_removed,
-                ha.session().diverts_http_write()
-            ),
-            (false, false, true),
-            "(still removed, a new attach heard removed, diverts a classic write)"
-        );
+        let (hb, mut rxb) = attach_naming(&fx, "a.md", "w2", Some(1), Some(&epoch)).await;
+        let frames = drain(&mut rxb);
+        assert_eq!(types(&frames), ["snapshot"]);
+        assert_eq!(frames[0]["doc"], flushed);
+        assert_eq!(frames[0]["version"], 0);
+        assert_eq!(frames[0]["epoch"], hb.session().epoch());
+        assert_ne!(hb.session().epoch(), epoch);
+        assert!(!Arc::ptr_eq(ha.session(), hb.session()));
+        assert!(hb.session().diverts_http_write());
+        assert!(!fx.registry.histories.persisted("a.md"));
+    }
+
+    #[tokio::test]
+    async fn a_watch_rescan_closes_the_old_handle_before_an_empty_replacement_attaches() {
+        let fx = fixture(&[("a.md", "base")]);
+        let mut old = fx
+            .registry
+            .attach_wire(&fx.workspace, "a.md", "w1", None, Some("c1"), None, false)
+            .await
+            .unwrap();
+        let mut out = old.take_items();
+        let epoch = old.session().epoch();
+        old.push_wire_at(
+            Instant::now(),
+            Ok(&fx.workspace),
+            0,
+            Some(&epoch),
+            vec![WireUpdate {
+                client_id: "c1".into(),
+                changes: changes::replace_diff("base", "base!"),
+                seq: Some(json!(1)),
+            }],
+        )
+        .await
+        .unwrap();
+        backdate_dirty(old.session());
+        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+        assert_eq!(fx.workspace.read_text("a.md").unwrap(), "base!");
+        {
+            let st = old.session().lock_state();
+            assert_eq!(st.image.receipts["c1"].seq, 1);
+            assert_eq!(st.tail.entries.len(), 1);
+        }
+        fx.workspace.remove("a.md").unwrap();
+        fx.registry.reconcile_all(&fx.workspace).await;
+        backdate_pending_removal(old.session());
+        fx.registry.reconcile_pending(&fx.workspace).await;
+        assert!(old.session().is_removed());
+        assert!(!old.terminated());
+        while let Ok(item) = out.try_recv() {
+            assert!(matches!(item, OutItem::Frame(_)));
+        }
+
+        fx.workspace.write_text("a.md", "").unwrap();
+        fx.registry.reconcile_all(&fx.workspace).await;
+        assert!(!fx.registry.lock_sessions().contains_key("a.md"));
+        assert!(old.session().is_removed());
+        assert_eq!(old.session().authority_view().0, "base!");
+        let OutItem::ErrorClose {
+            frame,
+            code,
+            reason,
+        } = out.try_recv().unwrap()
+        else {
+            panic!("expected the terminal frame for the old session");
+        };
+        let error: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["reason"], "wrong-epoch");
+        assert_eq!((code, reason), (1008, "wrong-epoch"));
+        assert!(out.try_recv().is_err());
+
+        let (fresh, mut frames) = attach(&fx, "a.md", "w2", None).await;
+        let frames = drain(&mut frames);
+        assert_eq!(types(&frames), ["snapshot"]);
+        assert_eq!(frames[0]["doc"], "");
+        let st = fresh.session().lock_state();
+        assert_ne!(st.image.id, epoch);
+        assert_eq!(st.image.version, 0);
+        assert!(st.image.receipts.is_empty());
+        assert_eq!(st.image.eviction_floor, 0);
+        assert_eq!(st.tail, Tail::new(0, ""));
     }
 
     /// A flush whose caller is gone while its write runs (a request dropped,
@@ -16853,14 +19135,14 @@ mod tests {
         assert_eq!(frames[0]["updates"][0]["clientID"], "$http");
         let st = ha.session().lock_state();
         assert_eq!(st.text, "new body");
-        assert_eq!(st.version, 1);
+        assert_eq!(st.image.version, 1);
         assert!(st.session_state.is_dirty(), "PUT divert flushes explicitly");
         drop(st);
 
         // Equal content is a no-op.
         ha.session().apply_replace("$http", "new body").unwrap();
         assert_eq!(drain(&mut rxa).len(), 0);
-        assert_eq!(ha.session().lock_state().version, 1);
+        assert_eq!(ha.session().lock_state().image.version, 1);
 
         // The divert-side size gate holds here too.
         let too_big = "x".repeat(TEXT_WRITE_LIMIT as usize + 1);
@@ -16977,10 +19259,10 @@ mod tests {
         // silently and no synthetic update fans.
         std::fs::write(fx.root.path().join("a.md"), "one\r\ntwo\r\nthree\r\n").unwrap();
         let new_token = fx.workspace.stat("a.md").unwrap().mtime_ns;
-        let version_before = ha.session().lock_state().version;
+        let version_before = ha.session().lock_state().image.version;
         reconcile_session(ha.session(), &fx.workspace).await;
         let st = ha.session().lock_state();
-        assert_eq!(st.version, version_before);
+        assert_eq!(st.image.version, version_before);
         assert_eq!(st.flushed_mtime_ns, new_token);
         drop(st);
         assert_eq!(drain(&mut rxa).len(), 0);
@@ -17005,7 +19287,7 @@ mod tests {
         // dirty session is never reaped.
         let (version, len16) = {
             let st = ha.session().lock_state();
-            (st.version, st.len16)
+            (st.image.version, st.len16)
         };
         ha.push(
             Ok(&fx.workspace),
@@ -18131,7 +20413,7 @@ mod tests {
                 "a.md".into(),
                 RecoveryAuthority {
                     content: st.text.clone(),
-                    version: st.version,
+                    version: st.image.version,
                     write_budget: st.write_budget.budget(),
                     flushed_mtime_ns: st.flushed_mtime_ns,
                 },
@@ -19650,8 +21932,8 @@ mod tests {
         bytes
     }
 
-    /// Record, in order, the first publication of a draft in `fx`'s drafts
-    /// and its last sync, and every removal in its record store.
+    /// Track the draft proof and the selector switch against every
+    /// removal, including cleanup of the retired history.
     fn watch_draft_and_removals(
         fx: &Fixture,
     ) -> (
@@ -19683,8 +21965,12 @@ mod tests {
         let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
         let removed = Arc::clone(&events);
         let guard = stages::observe(move |at, rel, stage| {
-            if at == root.as_path() && stage == Stage::Unlink {
-                removed.lock().unwrap().push(format!("removed {rel}"));
+            if at == root.as_path() {
+                match stage {
+                    Stage::PublishEnd => removed.lock().unwrap().push(format!("staged {rel}")),
+                    Stage::Unlink => removed.lock().unwrap().push(format!("removed {rel}")),
+                    _ => {}
+                }
             }
             Ok(())
         });
@@ -19714,8 +22000,11 @@ mod tests {
             vec![
                 "published recovered-a.md".to_string(),
                 "synced".to_string(),
+                "staged lineage/f/a.md/record".to_string(),
                 "removed v1/documents/a.md.json".to_string(),
                 "removed v1/documents/a.md.journal".to_string(),
+                "removed lineage/f/a.md/tail".to_string(),
+                "removed lineage/f/a.md/record".to_string(),
             ]
         );
         assert!(!sidecar_record(&fx, "a.md").exists());
@@ -19765,8 +22054,11 @@ mod tests {
             vec![
                 "published recovered-a.md-2".to_string(),
                 "synced".to_string(),
+                "staged lineage/f/a.md/record".to_string(),
                 "removed v1/documents/a.md.json".to_string(),
                 "removed v1/documents/a.md.journal".to_string(),
+                "removed lineage/f/a.md/tail".to_string(),
+                "removed lineage/f/a.md/record".to_string(),
             ]
         );
     }
@@ -19835,14 +22127,14 @@ mod tests {
             let st = session.lock_state();
             (
                 st.snapshot_fence.expect("a snapshot-serving attach"),
-                st.version,
+                st.image.version,
                 st.flushed_mtime_ns,
             )
         };
         let arriving = |arrived: Instant| WritePreconditions {
             expected_mtime_ns: token,
             authority_version: Some(version),
-            authority_epoch: Some(session.epoch.clone()),
+            authority_epoch: Some(session.epoch()),
             arrived: Some(arrived),
             ..WritePreconditions::default()
         };
@@ -20131,6 +22423,59 @@ mod tests {
                 ),
                 "the first load's job published the merge's record"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_replacement_attach_holds_its_guards_through_retirement() {
+            const RECORD: &str = "lineage/f/a.md/record";
+            let fx = fixture(&[("a.md", "old")]);
+            let stat = fx.workspace.stat("a.md").unwrap();
+            // Leave the session unpinned so only the attach's pin can satisfy the check.
+            let mut session = DocSession::new("a.md", "old".into(), &stat, true);
+            session.histories = fx.registry.histories.clone();
+            let session = Arc::new(session);
+            let image = session.lock_state().image.clone();
+            let key = lineage::Key::new("a.md").unwrap();
+            let store = fx.workspace.editor_sessions().unwrap();
+            key.publish(store, None, Some(&image))
+                .into_result()
+                .unwrap();
+            fx.workspace.remove("a.md").unwrap();
+            DocSession::removed_locked(&mut session.lock_state());
+            fx.registry
+                .lock_sessions()
+                .insert("a.md".into(), Arc::clone(&session));
+            fx.workspace.write_text("a.md", "replacement").unwrap();
+
+            let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let first = spawn_attach(Arc::clone(&fx.registry), Arc::clone(&fx.workspace));
+            assert!(hold.entered(), "retirement reached the selector unlink");
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            let mut waiter = Box::pin(fx.registry.path_locks().lock("a.md"));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            assert!(fx.registry.histories.pinned("a.md"));
+            assert!(session.io_lock.try_lock().is_err());
+            assert!(session.record_slot.try_lock().is_err());
+
+            hold.release();
+            tokio::time::timeout(GATE_BOUND, async {
+                let _guard = waiter.await;
+                while fx.registry.histories.pinned("a.md") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("retirement released the path and pin");
+            assert!(matches!(
+                key.read(store).unwrap(),
+                lineage::Metadata::Missing
+            ));
+            let (fresh, _) = tokio::time::timeout(GATE_BOUND, attach(&fx, "a.md", "w2", None))
+                .await
+                .expect("a retry can evict the removed session");
+            assert_ne!(fresh.session().epoch(), image.id);
+            assert_eq!(fresh.session().authority_view().0, "replacement");
         }
 
         /// A load whose caller is cancelled after its job kept a gone file's
@@ -20570,6 +22915,16 @@ mod tests {
         /// Put `record` and, beside it, `journal` in `fx`'s record store, as
         /// their writers do.
         pub(super) fn put_pair(fx: &Fixture, record: &RecoveryRecord, journal: Option<&[u8]>) {
+            if let (Some(owner), RecoveryState::Dirty | RecoveryState::Conflicted { .. }) =
+                (&record.journal, &record.lifecycle)
+            {
+                let key = lineage::Key::new(&record.path).unwrap();
+                let mut image = Image::new(record.authority.version, None);
+                image.owner = Some(owner.clone());
+                key.publish(fx.workspace.editor_sessions().unwrap(), None, Some(&image))
+                    .into_result()
+                    .unwrap();
+            }
             let stored = recovery::store_reported(&fx.workspace, record);
             assert!(
                 matches!(stored, chan_workspace::sidecar_store::Outcome::Done(())),
@@ -20595,6 +22950,17 @@ mod tests {
             stage: Stage,
             rel: &'static str,
         ) -> (stages::Observing, Arc<AtomicUsize>) {
+            fail_stage_after(fx, stage, rel, 0)
+        }
+
+        /// A repair republishes the actual selector before switching it.
+        /// Skip that publication to inject the fault at the switch itself.
+        pub(super) fn fail_stage_after(
+            fx: &Fixture,
+            stage: Stage,
+            rel: &'static str,
+            skip: usize,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
             let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
             let fired = Arc::new(AtomicUsize::new(0));
             let seen = Arc::clone(&fired);
@@ -20602,7 +22968,7 @@ mod tests {
                 if at == root.as_path()
                     && named == rel
                     && reached == stage
-                    && seen.fetch_add(1, Ordering::SeqCst) == 0
+                    && seen.fetch_add(1, Ordering::SeqCst) == skip
                 {
                     return Err(std::io::Error::other("injected failure"));
                 }
@@ -20679,7 +23045,7 @@ mod tests {
                 let session = loaded(&fx, &registry, "a.md", open).await;
                 let (text, version) = {
                     let st = session.lock_state();
-                    (st.text.clone(), st.version)
+                    (st.text.clone(), st.image.version)
                 };
                 assert_eq!((text.as_str(), version), ("hello!!", 3), "open: {open}");
                 assert_eq!(
@@ -20707,7 +23073,7 @@ mod tests {
             let session = loaded(&fx, &registry, "a.md", false).await;
             let (served, version) = {
                 let st = session.lock_state();
-                (st.text == edited, st.version)
+                (st.text == edited, st.image.version)
             };
             assert_eq!((served, version), (true, 2), "(the batch's text, version)");
             assert_eq!(
@@ -20762,11 +23128,10 @@ mod tests {
             assert_eq!(fx.workspace.read_text("a.md").unwrap(), "one disk\n");
         }
 
-        /// A record the previous release wrote, which names no journal and
-        /// holds no intent, loads as before, at an attach and at an open: its
-        /// text, at its version, dirty over its baseline.
+        /// Without a journal owner, the previous release's text is
+        /// recovered dirty under a fresh history.
         #[tokio::test]
-        async fn a_record_the_previous_release_wrote_loads_as_before() {
+        async fn a_record_without_a_journal_owner_upgrades_on_open_and_attach() {
             for open in [false, true] {
                 let fx = fixture(&[("a.md", "hello")]);
                 let written = json!({
@@ -20790,8 +23155,12 @@ mod tests {
                 let session = loaded(&fx, &registry, "a.md", open).await;
                 let st = session.lock_state();
                 assert_eq!(
-                    (st.text.as_str(), st.version, st.session_state.is_dirty()),
-                    ("helloY", 1, true),
+                    (
+                        st.text.as_str(),
+                        st.image.version,
+                        st.session_state.is_dirty()
+                    ),
+                    ("helloY", 0, true),
                     "open: {open}"
                 );
             }
@@ -21035,7 +23404,7 @@ mod tests {
                 (
                     st.write_budget.budget(),
                     matches!(st.session_state, SessionState::Clean),
-                    st.version,
+                    st.image.version,
                 )
             };
             assert_eq!(
@@ -21194,7 +23563,7 @@ mod tests {
             );
             let session = loaded(&fx, &registry, "a.md", false).await;
             let st = session.lock_state();
-            assert_eq!((st.text.as_str(), st.version), (MERGED, 3));
+            assert_eq!((st.text.as_str(), st.image.version), (MERGED, 3));
         }
 
         /// Copy the tree at `from` into `to`, a plain recursive copy.
@@ -21232,7 +23601,7 @@ mod tests {
             let again = loaded(&copy, &Arc::new(DocRegistry::new()), path, false).await;
             let (text, version) = {
                 let st = again.lock_state();
-                (st.text.clone(), st.version)
+                (st.text.clone(), st.image.version)
             };
             assert_eq!(
                 (text.as_str(), version, merges.try_iter().count()),
@@ -21320,11 +23689,9 @@ mod tests {
             .to_vec()
         }
 
-        /// An open over a pair that settles clean, its file holding the
-        /// head's text, builds nothing, and removes the pair only once the
-        /// file, its folder and the workspace's root are synced, the record
-        /// before the journal. With another file renamed over the file's name
-        /// once the look has it open, the pair stays.
+        /// The open releases a clean pair after syncing its file and
+        /// directories. A rename over the open file keeps the pair and
+        /// its detached session until a fresh look can settle them.
         #[cfg(unix)]
         #[tokio::test]
         async fn an_open_removes_a_pair_that_settled_clean_only_once_its_file_is_synced() {
@@ -21349,11 +23716,8 @@ mod tests {
                 load_on_blocking(&registry, &fx.workspace).await;
                 drop(watching);
                 let events = events.lock().unwrap().clone();
-                assert!(
-                    registry.get("sub/a.md").is_none(),
-                    "renamed: {renamed}: the open builds nothing"
-                );
                 if !renamed {
+                    assert!(registry.get("sub/a.md").is_none());
                     assert_eq!(events, synced_then_removed());
                     assert_eq!(pair_at(&fx, "sub/a.md"), (false, false));
                     continue;
@@ -21363,6 +23727,9 @@ mod tests {
                     "the rename over the name ran"
                 );
                 assert_eq!(pair_at(&fx, "sub/a.md"), (true, true), "the pair stays");
+                let owner = registry.get("sub/a.md").expect("pending cleanup owner");
+                assert!(owner.record_slot.try_lock().unwrap().look_owed);
+                assert!(registry.histories.pinned("sub/a.md"));
                 assert!(
                     !events.iter().any(|event| event.starts_with("removed")),
                     "{events:?}"
@@ -21713,7 +24080,7 @@ mod tests {
                             .await
                             .ok()
                     };
-                    let expected = (!open).then(|| "hello!".to_string());
+                    let expected = (!open || swapped).then(|| "hello!".to_string());
                     assert_eq!(served, expected, "{label}: what the load serves");
                     assert_eq!(
                         swapped_in.lock().unwrap().is_some(),
@@ -21844,7 +24211,7 @@ mod tests {
                 let st = session.lock_state();
                 (
                     st.text.clone(),
-                    st.version,
+                    st.image.version,
                     st.session_state.is_dirty(),
                     slot.unrecorded(&st),
                 )
@@ -21931,13 +24298,14 @@ mod tests {
             let st = load.session.lock_state();
             Served {
                 text: st.text.clone(),
-                version: st.version,
+                version: st.image.version,
                 dirty: st.session_state.is_dirty(),
                 conflicted: matches!(st.session_state, SessionState::Conflicted(_)),
                 baseline: st.baseline.content.clone(),
                 merges: load.merges,
                 disk_updates: st
-                    .log
+                    .tail
+                    .entries
                     .iter()
                     .filter(|update| update.client_id == DISK_CLIENT)
                     .count(),
@@ -23186,7 +25554,7 @@ mod tests {
                     let st = session.lock_state();
                     (
                         st.text.clone(),
-                        st.version,
+                        st.image.version,
                         st.session_state.dirty_since().is_some(),
                         st.baseline.content.clone(),
                     )
@@ -24102,7 +26470,7 @@ mod tests {
             );
             session.apply_replace("$test", "written again").unwrap();
             session.persist_pending_recovery(&fx.workspace).await;
-            let version = session.lock_state().version;
+            let version = session.lock_state().image.version;
             let rebased = (
                 seen(&session),
                 pair_on_disk(&fx, "a.md").0.map(|(text, ..)| text),
@@ -24435,7 +26803,7 @@ mod tests {
                 for text in ["X", "Y", "Z"] {
                     let (base, end) = {
                         let st = handle.session().lock_state();
-                        (st.version, st.len16)
+                        (st.image.version, st.len16)
                     };
                     let pushed = handle
                         .push(
@@ -24496,12 +26864,8 @@ mod tests {
             (slot.current(&st), slot.unrecorded(&st))
         }
 
-        /// A record an older release wrote names no journal id, so no
-        /// journal can extend it: the session an attach loads from it is
-        /// recorded at the head, and a close counts its text as recorded,
-        /// but its pair is not current. The flusher's tick rebases it once,
-        /// the same text at the same version under a new id; the pair is
-        /// then current, and a further tick touches nothing in the store.
+        /// An older record with no owner becomes current before the
+        /// attach returns. Only journal cleanup is due on the next tick.
         #[tokio::test]
         async fn a_record_that_names_no_journal_is_rebased_once_under_a_new_id() {
             let fx = fixture(&[("a.md", "hello")]);
@@ -24528,7 +26892,7 @@ mod tests {
                     session.lock_state().recovery_pending
                 ),
                 (
-                    slot_line("recorded", "none", Some(1), false, false, true),
+                    slot_line("recorded", "none", Some(0), false, false, true),
                     false,
                     true
                 ),
@@ -24539,15 +26903,15 @@ mod tests {
             let (text, version, id) = record.expect("a record is at its name");
             assert_eq!(
                 (text.as_str(), version, id.is_some(), journal),
-                ("helloY", 1, true, false),
+                ("helloY", 0, true, false),
                 "the record names an id after the tick: (text, version, names an id, a journal)"
             );
             assert_eq!(
                 (current_at_load, judged(&session), seen(&session)),
                 (
-                    false,
+                    true,
                     (true, false),
-                    slot_line("recorded", "none", Some(1), false, false, false)
+                    slot_line("recorded", "none", Some(0), false, false, false)
                 ),
                 "(current at the load, (current, unrecorded) after the tick, the slot)"
             );
@@ -24918,10 +27282,10 @@ mod tests {
         }
 
         /// A dirty session whose file comes to hold its text is left clean
-        /// only through the invalidation of its pair: `Done` removes the
-        /// pair and commits; `NotDone` changes nothing and keeps the read as
-        /// a pending observation; `Unknown` commits all the same, its slot
-        /// unsettled.
+        /// only after a proved invalidation of its pair. Both `NotDone` and
+        /// `Unknown` leave the read pending and preserve the dirty head.
+        /// An uncertain switch also leaves the slot unsettled until the
+        /// committed generation is restored.
         #[tokio::test]
         async fn a_dirty_session_whose_file_holds_its_text_is_left_clean_through_its_invalidation()
         {
@@ -24951,7 +27315,7 @@ mod tests {
                         the_loaded_pair(),
                     ),
                     _ => (
-                        ("hello!".to_string(), "clean"),
+                        ("hello!".to_string(), "dirty, observing"),
                         slot_line("unsettled", "foreign", None, true, true, false),
                         (None, true),
                     ),
@@ -24998,45 +27362,253 @@ mod tests {
             );
         }
 
-        /// An invalidation whose outcome is not known commits the reload all
-        /// the same: the session serves the file's text, its slot is
-        /// unsettled and its record due, and the tick repairs the pair by
-        /// the empty record, published, then removed.
+        /// Both a disk fold and a lost rotation can switch a clean image
+        /// with no recovery pair. An absent pair cannot prove either switch.
         #[tokio::test]
-        async fn a_reload_whose_invalidation_is_not_known_commits_and_the_tick_repairs_it() {
+        async fn an_uncertain_clean_switch_fences_reap_push_and_registration_until_repair() {
+            const KEY: &str = "lineage/f/a.md/record";
+            for rotate in [false, true] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, _rx) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                let epoch = session.epoch();
+                let (failing, fired) = fail_stage(&fx, Stage::PublishEnd, KEY);
+                if rotate {
+                    let hash = journal::sha256_hex(b"wrong");
+                    let resume = Resume {
+                        version: 0,
+                        epoch: Some(&epoch),
+                    };
+                    let answer = bounded(fx.registry.attach_wire(
+                        &fx.workspace,
+                        "a.md",
+                        "other",
+                        Some(resume),
+                        Some("other"),
+                        Some(&hash),
+                        false,
+                    ))
+                    .await;
+                    assert!(answer.is_err());
+                } else {
+                    fx.external_write("a.md", "outside");
+                    reconcile(&session, &fx).await;
+                }
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 1, "rotation {rotate}");
+                assert!(!handle.terminated());
+                assert_eq!(session.epoch(), epoch);
+                assert_eq!(session.authority_view().0, "hello");
+                assert_eq!(session.lock_state().image.version, 0);
+                assert_eq!(pair_on_disk(&fx, "a.md"), (None, false));
+                {
+                    let slot = session.record_slot.try_lock().unwrap();
+                    assert!(matches!(slot.holds, Holds::Absent));
+                    assert!(slot.lineage_unsettled && !slot.reapable());
+                }
+                let (refusing, attempts) = fail_every(&fx, Stage::PublishStart, KEY);
+                let answer = bounded(fx.registry.attach_wire(
+                    &fx.workspace,
+                    "a.md",
+                    "second",
+                    None,
+                    Some("second"),
+                    None,
+                    false,
+                ))
+                .await;
+                assert!(answer.is_err());
+                let push = bounded(handle.push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([5, [0, "!"]]))],
+                ))
+                .await;
+                assert!(matches!(push, Err(PushError::NotRecorded)));
+                assert!(attempts.load(Ordering::SeqCst) >= 2);
+                drop(handle);
+                session.detached_at.store(1, Ordering::Relaxed);
+                fx.registry.reap_pass();
+                assert!(fx.registry.get("a.md").is_some());
+                drop(refusing);
+                bounded(session.persist_pending_recovery(&fx.workspace)).await;
+                assert!(session.record_slot.try_lock().unwrap().reapable());
+                let image = lineage::Key::new("a.md")
+                    .unwrap()
+                    .read(fx.workspace.editor_sessions().unwrap())
+                    .unwrap()
+                    .select(lineage::Selector::Clean)
+                    .unwrap();
+                assert_eq!(image.id, epoch);
+                assert_eq!(image.version, 0);
+                assert!(image.checkpoint.unwrap().matches(b"hello"));
+                assert_eq!(pair_on_disk(&fx, "a.md"), (None, false));
+                let next = bounded(fx.registry.attach_wire(
+                    &fx.workspace,
+                    "a.md",
+                    "second",
+                    None,
+                    Some("second"),
+                    None,
+                    false,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(next.session().epoch(), epoch);
+                let (writer, _rx) = attached(&fx, "a.md").await;
+                bounded(writer.push(
+                    Ok(&fx.workspace),
+                    0,
+                    Some(&epoch),
+                    vec![update("writer", json!([5, [0, "!"]]))],
+                ))
+                .await
+                .unwrap();
+                assert_eq!(session.authority_view().0, "hello!");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_move_cannot_retire_the_source_while_repair_or_rename_is_pending() {
+            const KEY: &str = "lineage/f/a.md/record";
             let fx = fixture(&[("a.md", "hello")]);
-            let (_handle, session) = over_a_pair(&fx, "a.md").await;
-            let (failing, fired) = fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS);
-            let resolution = reload(&session, &fx).await;
+            let (handle, _rx) = attached(&fx, "a.md").await;
+            let session = handle.session();
+            let epoch = session.epoch();
+            let (failing, fired) = fail_stage(&fx, Stage::PublishEnd, KEY);
+            let lost = bounded(fx.registry.attach_wire(
+                &fx.workspace,
+                "a.md",
+                "other",
+                Some(Resume {
+                    version: 0,
+                    epoch: Some(&epoch),
+                }),
+                Some("other"),
+                Some(&journal::sha256_hex(b"wrong")),
+                false,
+            ))
+            .await;
             drop(failing);
-            let after = (
-                resolution,
-                fired.load(Ordering::SeqCst),
-                state_of(&session),
-                seen(&session),
-                session.lock_state().recovery_pending,
-            );
-            let (watching, reached) = record_stages(&fx, RECORD);
-            session.persist_pending_recovery(&fx.workspace).await;
-            drop(watching);
-            let reached = reached.lock().unwrap().clone();
+            assert!(lost.is_err());
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            let (refusing, attempts) = fail_every(&fx, Stage::PublishStart, KEY);
+            let blocked = bounded(fx.registry.write_for_move(
+                "a.md",
+                &fx.workspace,
+                &fx.self_writes,
+            ))
+            .await;
+            drop(refusing);
+            assert!(matches!(blocked, MoveWrite::Unproven));
+            assert!(attempts.load(Ordering::SeqCst) > 0);
+            assert!(!session.is_removed());
+            assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+
+            let MoveWrite::Leaving(leaving) = bounded(fx.registry.write_for_move(
+                "a.md",
+                &fx.workspace,
+                &fx.self_writes,
+            ))
+            .await
+            else {
+                panic!("a repaired source can leave");
+            };
+            assert!(session.is_removed());
+            assert!(fx.workspace.paths().editor_sessions.join(KEY).is_file());
+            // A late collision leaves the original source in place.
+            leaving.settle(false);
+            assert!(!session.is_removed());
+            let restarted = Arc::new(DocRegistry::new());
+            let fresh = restarted
+                .attach(&fx.workspace, "a.md", "new", None)
+                .await
+                .unwrap();
+            assert_eq!(fresh.session().epoch(), epoch);
+            assert_eq!(fresh.session().authority_view().0, "hello");
+        }
+
+        /// Until the selector is proved, the reload has not discarded the
+        /// old text. Repair must restore it under a fresh journal id.
+        #[tokio::test]
+        async fn an_uncertain_reload_restores_the_committed_generation_before_admission() {
+            for unlinked in [false, true] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                let (failing, fired) = if unlinked {
+                    fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS)
+                } else {
+                    super::owed_removal::unlink_not_taken(&fx)
+                };
+                let resolution = reload(&session, &fx).await;
+                drop(failing);
+                assert_eq!(resolution, Resolution::Failed);
+                assert_eq!(fired.load(Ordering::SeqCst), 1);
+                assert_eq!(state_of(&session), ("hello!".to_string(), "dirty"));
+                assert_eq!(
+                    seen(&session),
+                    slot_line("unsettled", "foreign", None, true, true, false)
+                );
+                assert!(session.lock_state().recovery_pending);
+                assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+                assert!(recovery::marked(&fx.workspace, "a.md"));
+                let before = crashed_copy(&fx);
+                let (_, before_text) = bounded(served(&before, "a.md")).await;
+                assert_eq!(
+                    before_text,
+                    if unlinked {
+                        json!("hello")
+                    } else {
+                        json!("hello!")
+                    }
+                );
+                let (watching, reached) = record_stages(&fx, RECORD);
+                session.persist_pending_recovery(&fx.workspace).await;
+                drop(watching);
+                assert_eq!(
+                    *reached.lock().unwrap(),
+                    [
+                        Stage::PublishStart,
+                        Stage::PublishEnd,
+                        Stage::PublishStart,
+                        Stage::PublishEnd
+                    ]
+                );
+                assert_repaired_generation(&fx, &session);
+                let after = crashed_copy(&fx);
+                let (next, after_text) = bounded(served(&after, "a.md")).await;
+                assert_eq!(after_text, json!("hello!"));
+                assert_eq!(next.session().epoch(), session.epoch());
+            }
+        }
+
+        fn assert_repaired_generation(fx: &Fixture, session: &DocSession) {
             assert_eq!(
-                (after, reached, seen(&session), pair_on_disk(&fx, "a.md")),
-                (
-                    (
-                        Resolution::Resolved,
-                        1,
-                        ("hello".to_string(), "clean"),
-                        slot_line("unsettled", "foreign", None, true, true, false),
-                        true
-                    ),
-                    vec![Stage::PublishStart, Stage::PublishEnd, Stage::Unlink],
-                    slot_line("absent", "none", None, false, false, false),
-                    (None, false)
-                ),
-                "(after the reload (its answer, the hook, the session, the slot, the \
-                 record due), the tick's stages on the record, the slot, the pair)"
+                seen(session),
+                slot_line("recorded", "none", Some(2), false, false, false)
             );
+            assert!(!recovery::marked(&fx.workspace, "a.md"));
+            let (record, journal) = pair_on_disk(fx, "a.md");
+            let (text, version, owner) = record.expect("the repair restores the old head");
+            assert_eq!((text.as_str(), version, journal), ("hello!", 2, false));
+            let owner = owner.expect("new generation");
+            assert_ne!(owner, ID);
+            let store = fx.workspace.editor_sessions().unwrap();
+            let metadata = lineage::Key::new("a.md").unwrap().read(store).unwrap();
+            assert!(
+                matches!(&metadata, lineage::Metadata::Images(images)
+                if images.iter().all(|image| image.owner.is_some())),
+                "repair left an uncommitted clean fallback"
+            );
+            let image = metadata
+                .select(lineage::Selector::Pair {
+                    journal: Some(&owner),
+                    version,
+                })
+                .unwrap();
+            assert_eq!(image.id, session.epoch());
+            assert_eq!(image.receipts, session.lock_state().image.receipts);
         }
 
         /// A reload over a file that is gone removes the record before it
@@ -25068,6 +27640,69 @@ mod tests {
                 "(while the record's removal is held (reached, the session), the \
                  reload, the session, the pair)"
             );
+        }
+
+        #[tokio::test]
+        async fn a_reload_cannot_restore_a_retired_identity_over_a_replacement() {
+            for replacement in ["hello", "changed"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, _rx) = attached(&fx, "a.md").await;
+                let session = handle.session();
+                let old = session.epoch();
+                fx.workspace.remove("a.md").unwrap();
+                assert_eq!(reload(session, &fx).await, Resolution::Resolved);
+                assert!(session.is_removed());
+                assert!(!file_is_back(&fx.workspace, "a.md").await);
+                fx.external_write("a.md", replacement);
+                assert_eq!(reload(session, &fx).await, Resolution::Stale);
+                assert!(session.is_removed());
+                let (fresh, _) = attached(&fx, "a.md").await;
+                assert_ne!(fresh.session().epoch(), old);
+                assert_eq!(fresh.session().authority_view().0, replacement);
+                assert!(handle.terminated());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_committed_removal_retries_history_cleanup_without_rebasing_dirty_text() {
+            for rel in ["lineage/f/a.md/tail", "lineage/f/a.md/record"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, _rx) = attached(&fx, "a.md").await;
+                let session = handle.session();
+                bounded(handle.push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([5, [0, "!"]]))],
+                ))
+                .await
+                .unwrap();
+                let old = session.epoch();
+                let root = &fx.workspace.paths().editor_sessions;
+                assert!(root.join(rel).is_file());
+                fx.workspace.remove("a.md").unwrap();
+                let (failing, fired) = fail_stage(&fx, Stage::Unlink, rel);
+                let result = reload(session, &fx).await;
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 1);
+                assert_eq!(result, Resolution::Resolved, "{rel}");
+                assert!(session.is_removed());
+                assert_eq!(pair_on_disk(&fx, "a.md"), (None, false));
+                assert!(!session.record_slot.try_lock().unwrap().reapable());
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                assert!(session.record_slot.try_lock().unwrap().reapable());
+                assert!(!root.join("lineage/f/a.md/record").exists());
+                assert!(!root.join("lineage/f/a.md/tail").exists());
+                assert_eq!(pair_on_disk(&fx, "a.md"), (None, false));
+                fx.external_write("a.md", "hello!");
+                let restarted = Arc::new(DocRegistry::new());
+                let fresh = restarted
+                    .attach(&fx.workspace, "a.md", "new", None)
+                    .await
+                    .unwrap();
+                assert_ne!(fresh.session().epoch(), old);
+                assert_eq!(fresh.session().lock_state().image.version, 0);
+            }
         }
 
         /// A reload over a file that is gone whose record's removal is
@@ -25923,7 +28558,7 @@ mod tests {
                 let (once, fired) = fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS);
                 assert_eq!(
                     reload(&session, &fx).await,
-                    Resolution::Resolved,
+                    Resolution::Failed,
                     "fixture: the reload"
                 );
                 drop(once);
@@ -26105,7 +28740,7 @@ mod tests {
             session.test_force_conflict("theirs".to_string(), &stat);
             fx.external_write("a.md", "mine");
             observed_and_held(&session, &fx).await;
-            let base = session.lock_state().version;
+            let base = session.lock_state().image.version;
             let (while_held, pushed, after, side, within) =
                 beside_a_held_push(&fx, &session, handle, base).await;
             assert_eq!(
@@ -26168,9 +28803,9 @@ mod tests {
         }
 
         /// A conflict whose file comes to hold the session's text collapses
-        /// to clean only through the invalidation of its pair: `Done` removes
-        /// it and commits; `NotDone` changes nothing and keeps the read
-        /// pending; `Unknown` commits all the same, the slot unsettled.
+        /// to clean only after a proved invalidation of its pair. Both
+        /// failures keep the conflict and pending read. An uncertain
+        /// invalidation also requires repair before the next change.
         #[tokio::test]
         async fn a_conflicts_collapse_to_clean_takes_the_invalidation_first() {
             for (outcome, failing) in [
@@ -26199,7 +28834,7 @@ mod tests {
                         true,
                         the_loaded_pair(),
                     ),
-                    _ => (("hello!".to_string(), "clean"), false, (None, true)),
+                    _ => (("hello!".to_string(), "conflicted"), true, (None, true)),
                 };
                 assert_eq!(
                     (state_of(&session), pending, pair_on_disk(&fx, "a.md")),
@@ -26268,7 +28903,7 @@ mod tests {
             let (intent, text, baseline) = {
                 let st = session.lock_state();
                 (
-                    journal::Intent::of(st.version, &st.text),
+                    journal::Intent::of(st.image.version, &st.text),
                     st.text.clone(),
                     st.baseline.content.clone(),
                 )
@@ -26365,13 +29000,9 @@ mod tests {
             }
         }
 
-        /// A reload and a dirty session's adoption of its own text from its
-        /// file, whose invalidation's blocking job fails once its I/O has run
-        /// (the record's removal issued and `Done`): the change goes forward
-        /// as on an outcome not known. The session holds the file's text,
-        /// clean, its slot unsettled, and the tick repairs the pair.
+        /// A lost job cannot establish which selector survived.
         #[tokio::test]
-        async fn a_change_whose_invalidations_job_fails_goes_forward_and_the_tick_repairs_it() {
+        async fn a_lost_invalidation_job_leaves_the_prior_authority_for_repair() {
             for site in ["adoption", "reload"] {
                 let fx = fixture(&[("a.md", "hello")]);
                 let (_handle, session) = over_a_pair(&fx, "a.md").await;
@@ -26387,41 +29018,39 @@ mod tests {
                 };
                 let after = (resolution, state_of(&session), seen(&session));
                 bounded(session.persist_pending_recovery(&fx.workspace)).await;
-                let text = if site == "adoption" {
-                    "hello!"
-                } else {
-                    "hello"
-                };
                 assert_eq!(
-                    (after, seen(&session), pair_on_disk(&fx, "a.md")),
+                    after,
                     (
+                        (site == "reload").then_some(Resolution::Failed),
                         (
-                            (site == "reload").then_some(Resolution::Resolved),
-                            (text.to_string(), "clean"),
-                            slot_line("unsettled", "foreign", None, false, true, false)
+                            "hello!".to_string(),
+                            if site == "adoption" {
+                                "dirty, observing"
+                            } else {
+                                "dirty"
+                            }
                         ),
-                        slot_line("absent", "none", None, false, false, false),
-                        (None, false)
+                        slot_line("unsettled", "foreign", None, false, true, false)
                     ),
-                    "{site}: (after the change (the reload, the session, the slot), the \
-                     slot after the tick, the pair)"
+                    "{site}"
                 );
+                assert_repaired_generation(&fx, &session);
             }
         }
 
-        /// A removed session whose file is back and whose fold of it is not
-        /// taken (its invalidation `NotDone`) stays removed and keeps no
-        /// observation, but owes the fold: the flusher's next tick
-        /// reconciles it again, with no watcher event, and takes the file.
+        /// A stray pair fences the replacement. Once the pair is gone,
+        /// each tick retries retirement without waiting for another event.
         #[tokio::test]
-        async fn a_removed_sessions_fold_not_taken_is_taken_by_the_next_tick() {
+        async fn a_replacement_blocked_by_a_pair_retries_retirement_on_the_next_tick() {
             let fx = fixture(&[("a.md", "hello")]);
-            let (handle, _frames) = attached(&fx, "a.md").await;
+            let (handle, mut frames) = attached(&fx, "a.md").await;
             let session = Arc::clone(handle.session());
             std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
             observed_and_held(&session, &fx).await;
             reconcile(&session, &fx).await;
-            // An unsettled slot: the store may hold a record at the name.
+            assert!(session.is_removed());
+            drain(&mut frames);
+            // The slot knows no pair. Retirement must still check the store.
             let stray = record_of(
                 "a.md",
                 "hello",
@@ -26430,31 +29059,45 @@ mod tests {
                 RecoveryState::Dirty,
             );
             put_pair(&fx, &stray, None);
-            session.test_mark_record_pending();
             fx.external_write("a.md", "back");
             let (failing, fired) = fail_stage(&fx, Stage::Unlink, RECORD);
-            reconcile(&session, &fx).await;
+            bounded(fx.registry.reconcile_event(&fx.workspace, modified("a.md"))).await;
             drop(failing);
-            let not_taken = (
-                fired.load(Ordering::SeqCst),
-                state_of(&session),
-                session.lock_state().fold_owed,
-            );
-            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert_eq!(fired.load(Ordering::SeqCst), 0);
             assert_eq!(
-                (
-                    not_taken,
-                    state_of(&session),
-                    session.lock_state().fold_owed
-                ),
-                (
-                    (1, ("hello".to_string(), "removed"), true),
-                    ("back".to_string(), "clean"),
-                    false
-                ),
-                "(the fold not taken (the hook, the session, a fold owed), the session \
-                 after the tick, a fold owed)"
+                pair_on_disk(&fx, "a.md"),
+                (Some(("hello".to_string(), 1, Some(ID.to_string()))), false)
             );
+            assert_eq!(state_of(&session), ("hello".to_string(), "removed"));
+            assert!(session.lock_state().fold_owed);
+            assert!(Arc::ptr_eq(&fx.registry.get("a.md").unwrap(), &session));
+            assert!(!handle.terminated());
+
+            // Simulate resolution of the stray pair, leaving the selector.
+            recovery::remove_pair(&fx.workspace, "a.md")
+                .into_result()
+                .unwrap();
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "lineage/f/a.md/record");
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            assert_eq!(state_of(&session), ("hello".to_string(), "removed"));
+            assert!(session.lock_state().fold_owed);
+            assert!(drain(&mut frames).is_empty());
+
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert!(!fx.registry.lock_sessions().contains_key("a.md"));
+            assert_eq!(state_of(&session), ("hello".to_string(), "removed"));
+            let ended = drain(&mut frames);
+            assert_eq!(types(&ended), ["error"]);
+            assert_eq!(ended[0]["reason"], "wrong-epoch");
+            let store = fx.workspace.editor_sessions().unwrap();
+            assert!(store.list("lineage").unwrap().records.is_empty());
+            let (fresh, _) = attached(&fx, "a.md").await;
+            assert_ne!(fresh.session().epoch(), session.epoch());
+            assert_eq!(state_of(fresh.session()), ("back".to_string(), "clean"));
+            assert!(!fresh.session().lock_state().fold_owed);
+            assert_eq!(fresh.session().lock_state().image.version, 0);
         }
 
         /// A reload over a file that is there, whose record's removal is
@@ -27277,9 +29920,9 @@ mod tests {
         /// A dirty session whose file comes to hold the merge of the
         /// session's edit and the file's own ([`MERGED`]) is left clean over
         /// the file only through the invalidation of its pair, as an
-        /// adoption of its own text is: `Done` removes the pair and commits;
-        /// `NotDone` changes nothing and keeps the read as a pending
-        /// observation; `Unknown` commits all the same, its slot unsettled.
+        /// adoption of its own text is. The dirty head and pending read
+        /// survive both `NotDone` and `Unknown`. An uncertain invalidation
+        /// also leaves the slot unsettled until repair.
         #[tokio::test]
         async fn a_dirty_merge_equal_to_its_file_is_left_clean_through_its_invalidation() {
             for (outcome, failing) in [
@@ -27309,7 +29952,7 @@ mod tests {
                         the_loaded_pair(),
                     ),
                     _ => (
-                        (MERGED.to_string(), "clean"),
+                        (LOCAL.to_string(), "dirty, observing"),
                         slot_line("unsettled", "foreign", None, true, true, false),
                         (None, true),
                     ),
@@ -28223,7 +30866,15 @@ mod tests {
             session.persist_pending_recovery(&fx.workspace).await;
             drop(failing);
             let after_removal = (removal.load(Ordering::SeqCst), marked(&fx));
-            let (failed, lost) = close_for_good_failing(&fx, Stage::PublishEnd, RECORD).await;
+            let (failing, published) =
+                super::pair_load::fail_stage_after(&fx, Stage::PublishEnd, RECORD, 1);
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Close)
+                .await;
+            drop(failing);
+            let lost = closed.lost;
+            let attempts = published.load(Ordering::SeqCst);
             let empty = recovery::read(&fx.workspace, RecoveryKind::Document, "a.md");
             let empty = matches!(
                 empty,
@@ -28234,15 +30885,15 @@ mod tests {
             assert_eq!(
                 (
                     after_removal,
-                    (failed, lost, empty, marked(&fx)),
+                    (attempts, lost, empty, marked(&fx)),
                     served_by_a_later_session(&fx).await
                 ),
                 (
                     (1, true),
-                    (1, vec![], true, true),
+                    (2, vec![], true, true),
                     (Ok(json!("hello")), vec![], (None, false), false)
                 ),
-                "((the tick's failed removal, marked), (the close's failed publications, its \
+                "((the tick's failed removal, marked), (the close's publication attempts, its \
                  losses, the empty record at the name, marked), what a later session serves, \
                  the drafts, the pair, marked)"
             );
@@ -28746,30 +31397,37 @@ mod tests {
             }
         }
 
-        /// Over a file that is gone the owed removal needs no read: the tick
-        /// removes the pair, record then journal, with no sync.
+        /// The first absent look must keep the pair through the watcher's
+        /// corroboration interval.
         #[cfg(unix)]
         #[tokio::test]
-        async fn the_owed_removal_over_a_file_that_is_gone_needs_no_read() {
+        async fn an_owed_removal_waits_for_corroborated_absence_before_retiring() {
             let fx = fixture(&[(PATH, "hello!")]);
             let (_handle, session) = owed(&fx).await;
             let (watching, events) = watch_syncs_and_removals(&fx, false);
             std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
             bounded(session.persist_pending_recovery(&fx.workspace)).await;
             drop(watching);
-            assert_eq!(
-                (
-                    events.lock().unwrap().clone(),
-                    pair_on_disk(&fx, PATH),
-                    owes_a_look(&session)
-                ),
-                (
-                    synced_then_removed()[3..].to_vec(),
-                    (None, false),
-                    (false, false)
-                ),
-                "(the syncs and removals, the pair, the look owed)"
-            );
+            assert!(events.lock().unwrap().is_empty());
+            assert_eq!(pair_on_disk(&fx, PATH), left_pair());
+            assert_eq!(owes_a_look(&session), (true, true));
+            assert!(session
+                .lock_state()
+                .session_state
+                .removal_observation()
+                .is_some());
+            backdate_pending_removal(&session);
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert!(session.is_removed());
+            assert_eq!(pair_on_disk(&fx, PATH), (None, false));
+            assert_eq!(owes_a_look(&session), (false, false));
+            let key = lineage::Key::new(PATH).unwrap();
+            let store = fx.workspace.editor_sessions().unwrap();
+            assert!(matches!(
+                key.read(store).unwrap(),
+                lineage::Metadata::Missing
+            ));
+            assert!(!fx.registry.histories.persisted(PATH));
         }
 
         /// A failed reload cannot discard the only proven copy of the text.
@@ -29124,16 +31782,11 @@ mod tests {
             );
         }
 
-        /// A slot that owes a look and is unsettled, its look failing, takes
-        /// a push and a whole-text write all the same: over a state with
-        /// nothing unwritten no repair is required, and the step each then
-        /// takes, the record's publication of the session's next state,
-        /// settles the slot. Each is acknowledged and recorded, a load over a
-        /// copy of the store serves its text, the look is no longer owed and
-        /// the path is not marked.
+        /// An uncertain publication while a clean head waits for file
+        /// proof blocks both writers until the proof and repair succeed.
         #[cfg(unix)]
         #[tokio::test]
-        async fn an_unsettled_slot_owing_a_look_takes_a_push_and_a_whole_text_write() {
+        async fn an_unsettled_slot_owing_a_look_fences_both_writers_until_repair() {
             let mut after = Vec::new();
             for writer in ["push", "whole-text write"] {
                 let fx = fixture(&[(PATH, "hello!")]);
@@ -29178,37 +31831,57 @@ mod tests {
                      look owed, the slot unsettled, the path marked)"
                 );
                 let token = session.lock_state().flushed_mtime_ns;
-                let written = match writer {
-                    "push" => format!(
-                        "{:?}",
-                        bounded(handle.push(
-                            Ok(&fx.workspace),
-                            2,
-                            None,
-                            vec![update("c1", json!([end, [0, "Y"]]))],
-                        ))
-                        .await
-                        .map(|_| true)
-                    ),
-                    _ => format!(
-                        "{:?}",
-                        bounded(session.apply_http_replace(
-                            &fx.workspace,
-                            "$http",
-                            "hello!Y",
-                            WritePreconditions {
-                                expected_mtime_ns: token,
-                                authority_version: Some(2),
-                                authority_epoch: Some(session.epoch().to_string()),
-                                ..WritePreconditions::default()
-                            },
-                            &Freezes::default(),
-                            fx.registry.write_deadline_length(),
-                        ))
-                        .await
-                        .map(|outcome| matches!(outcome, HttpReplaceOutcome::Applied { .. }))
-                    ),
+                let write = || async {
+                    match writer {
+                        "push" => format!(
+                            "{:?}",
+                            bounded(handle.push(
+                                Ok(&fx.workspace),
+                                2,
+                                None,
+                                vec![update("c1", json!([end, [0, "Y"]]))],
+                            ))
+                            .await
+                            .map(|_| true)
+                        ),
+                        _ => format!(
+                            "{:?}",
+                            bounded(session.apply_http_replace(
+                                &fx.workspace,
+                                "$http",
+                                "hello!Y",
+                                WritePreconditions {
+                                    expected_mtime_ns: token,
+                                    authority_version: Some(2),
+                                    authority_epoch: Some(session.epoch().to_string()),
+                                    ..WritePreconditions::default()
+                                },
+                                &Freezes::default(),
+                                fx.registry.write_deadline_length(),
+                            ))
+                            .await
+                            .map(|outcome| matches!(outcome, HttpReplaceOutcome::Applied { .. }))
+                        ),
+                    }
                 };
+                assert_eq!(
+                    write().await,
+                    if writer == "push" {
+                        "Err(NotRecorded)"
+                    } else {
+                        "Err(Unrecorded)"
+                    }
+                );
+                assert!(recovery::marked(&fx.workspace, PATH));
+                assert_eq!(session.authority_view().0, "hello!");
+                let io = session.lock_io().await;
+                assert_eq!(
+                    bounded(session.settle_owed_removal(&fx.workspace, &io)).await,
+                    OwedRemoval::Removed
+                );
+                drop(io);
+                assert!(!session.record_slot.try_lock().unwrap().unsettled());
+                let written = write().await;
                 let copy = crashed_copy(&fx);
                 let (_copied, served) = bounded(served(&copy, PATH)).await;
                 after.push((
@@ -29285,7 +31958,10 @@ mod tests {
         fn with_a_published_intent(session: &DocSession) {
             let (intent, text) = {
                 let st = session.lock_state();
-                (journal::Intent::of(st.version, &st.text), st.text.clone())
+                (
+                    journal::Intent::of(st.image.version, &st.text),
+                    st.text.clone(),
+                )
             };
             session
                 .record_slot
@@ -29423,7 +32099,7 @@ mod tests {
         /// with the record still there, as an unlink that did not take: at
         /// the sync of the record's directory the record is put back as it
         /// was and the sync fails, once. The count of those failures.
-        fn unlink_not_taken(fx: &Fixture) -> (stages::Observing, Arc<AtomicUsize>) {
+        pub(super) fn unlink_not_taken(fx: &Fixture) -> (stages::Observing, Arc<AtomicUsize>) {
             let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
             let record = std::fs::read(root.join(RECORD)).unwrap();
             let fired = Arc::new(AtomicUsize::new(0));
@@ -29444,13 +32120,9 @@ mod tests {
             (observing, fired)
         }
 
-        /// A reload that lets unwritten text go arms the void mark for its
-        /// invalidation and leaves it armed where that is not known: here the
-        /// record's removal is not known with the record still in the store,
-        /// its unlink not taken. Closed and loaded again in this process
-        /// before any repair ran, the load keeps the discarded head as a
-        /// draft, removes the pair and clears the mark, for a reload over the
-        /// file and one over a file that is gone.
+        /// An uncertain unlink leaves the committed head in RAM. If the
+        /// pair remains after a forced shutdown, the next load keeps the
+        /// head as a draft before retiring its selector and clearing the mark.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_whose_removal_is_not_known_leaves_its_mark_for_the_next_load() {
             for gone in [false, true] {
@@ -29473,13 +32145,7 @@ mod tests {
                 assert_eq!(
                     (after, served.ok(), drafts, pair, marked_after),
                     (
-                        (
-                            Resolution::Resolved,
-                            1,
-                            if gone { "removed" } else { "clean" },
-                            true,
-                            true
-                        ),
+                        (Resolution::Failed, 1, "dirty", true, true),
                         (!gone).then(|| json!("hello")),
                         vec![("recovered-a.md".to_string(), "hello!".to_string())],
                         (None, false),
@@ -29524,7 +32190,7 @@ mod tests {
                     marked_after
                 ),
                 (
-                    (Resolution::Resolved, 1, true, true),
+                    (Resolution::Failed, 1, true, true),
                     (1, true),
                     Ok(json!("hello")),
                     Vec::new(),
@@ -32799,6 +35465,44 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lost_cannot_rotate_over_an_unresolved_publication() {
+            let name = "intent.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, session, _seam) = unknown_before_the_name(&fx, name).await;
+            let epoch = session.epoch();
+            let image = session.lock_state().image.clone();
+            let at = fx.root.path().join(name);
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, name, move |_| {
+                std::fs::write(&at, "another writer")
+            });
+            let hash = journal::sha256_hex(b"divergent");
+            let answer = bounded(fx.registry.attach_wire(
+                &fx.workspace,
+                name,
+                "other",
+                Some(Resume {
+                    epoch: Some(&epoch),
+                    version: 1,
+                }),
+                Some("other"),
+                Some(&hash),
+                true,
+            ))
+            .await;
+            assert!(matches!(answer, Err(AttachError::Task(_))));
+            assert_eq!(looks.load(Ordering::SeqCst), 1);
+            assert!(!handle.terminated());
+            assert_eq!(session.epoch(), epoch);
+            assert_eq!(session.lock_state().image.receipts, image.receipts);
+            assert_eq!(state_of(&session), ("helloX".to_string(), true));
+            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            assert_eq!(
+                intent_in_store(&fx, name),
+                Some(journal::Intent::of(1, "helloX"))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_without_a_stable_look_keeps_the_intent() {
             let name = "unstable.md";
             let fx = fixture(&[(name, "hello")]);
@@ -34159,8 +36863,8 @@ mod tests {
                 panic!("fixture: the session holds no conflict to be shown");
             };
             ChosenOver {
-                version: Some(st.version),
-                epoch: Some(session.epoch().to_string()),
+                version: Some(st.image.version),
+                epoch: Some(st.image.id.clone()),
                 disk_mtime_ns: Some(conflict.disk_mtime_ns),
                 disk_side: Some(conflict.disk_side()),
             }
@@ -34945,7 +37649,7 @@ mod tests {
                     SessionState::Conflicted(conflict) => Some(conflict.authority_version),
                     _ => None,
                 };
-                (st.version, conflict_version, st.flush_now)
+                (st.image.version, conflict_version, st.flush_now)
             };
             assert_eq!(
                 (
@@ -36946,8 +39650,8 @@ mod tests {
                 let st = session.lock_state();
                 (
                     st.text.clone(),
-                    st.version,
-                    st.log.len(),
+                    st.image.version,
+                    st.tail.entries.len(),
                     st.session_state.is_dirty(),
                 )
             };
@@ -37638,6 +40342,7 @@ mod tests {
                     ],
                     vec![
                         (Stage::PublishEnd, (0, 0)),
+                        (Stage::PublishEnd, (0, 0)),
                         (Stage::FileSync, (2, 1)),
                         (Stage::DirSync, (2, 1)),
                         (Stage::AppendSync, (4, 2)),
@@ -37818,7 +40523,7 @@ mod tests {
                 "fixture: a delta"
             );
             ha.session().apply_replace("$test", "helloXY!").unwrap();
-            let base = ha.session().lock_state().version;
+            let base = ha.session().lock_state().image.version;
             let (observing, noted) = reaches(&fx);
             let pushed = push_end(&ha, &fx, base, "Z").await;
             drop(observing);
@@ -38083,7 +40788,7 @@ mod tests {
             let batch = (0..513).map(|_| update("c1", json!([len16]))).collect();
             let (pushed, counts) = walked(&ha, &fx, batch).await;
             assert_eq!(
-                (pushed, counts, ha.session().lock_state().version),
+                (pushed, counts, ha.session().lock_state().image.version),
                 ("Ok(())".to_string(), changes::WalkCounts::default(), 513),
                 "(the push, what its fold walked, the version)"
             );
@@ -38561,7 +41266,8 @@ mod tests {
                         Stage::PublishStart | Stage::Create | Stage::AppendWrite
                     )
                 })
-                .count();
+                .map(|(_, rel)| rel.clone())
+                .collect::<Vec<_>>();
             assert_eq!(
                 (
                     entered,
@@ -38573,7 +41279,9 @@ mod tests {
                 (
                     true,
                     "Err(Resetting)".to_string(),
-                    1,
+                    [RECORD, "lineage/f/a.md/record", RECORD]
+                        .map(String::from)
+                        .to_vec(),
                     "helloX".to_string(),
                     Some(("helloX".to_string(), 1))
                 ),
@@ -39670,7 +42378,8 @@ mod tests {
             let fx = Arc::new(fixture(&[("a.md", "hello")]));
             let (handle, _rx) = refused_then_removal_not_done(&fx).await;
             let session = Arc::clone(handle.session());
-            let (failing, publication) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            let (failing, publication) =
+                super::pair_load::fail_stage_after(&fx, Stage::PublishStart, RECORD, 1);
             session.persist_pending_recovery(&fx.workspace).await;
             drop(failing);
             let after_tick = (
@@ -39695,7 +42404,7 @@ mod tests {
                     )
                 ),
                 (
-                    (1, Some("helloX".to_string()), true),
+                    (2, Some("helloX".to_string()), true),
                     Vec::<String>::new(),
                     (
                         Ok(json!("hello")),
@@ -39705,7 +42414,7 @@ mod tests {
                     ),
                     true
                 ),
-                "((the tick's failed publications, the record, marked), the close's losses, \
+                "((the tick's publication attempts, the record, marked), the close's losses, \
                  (what a later session serves, the drafts, the pair, marked), the draft told \
                  of: {notices:?})"
             );
@@ -39720,7 +42429,8 @@ mod tests {
             let fx = Arc::new(fixture(&[("a.md", "hello")]));
             let (handle, _rx) = refused_then_removal_not_done(&fx).await;
             let session = Arc::clone(handle.session());
-            let (failing, publication) = fail_stage(&fx, Stage::PublishEnd, RECORD);
+            let (failing, publication) =
+                super::pair_load::fail_stage_after(&fx, Stage::PublishEnd, RECORD, 1);
             session.persist_pending_recovery(&fx.workspace).await;
             drop(failing);
             let after_tick = (
@@ -39735,11 +42445,11 @@ mod tests {
             assert_eq!(
                 (after_tick, closed.lost, later_session(&fx).await),
                 (
-                    (1, Some(String::new()), true),
+                    (2, Some(String::new()), true),
                     Vec::<String>::new(),
                     (Ok(json!("hello")), vec![], (None, false), false, vec![])
                 ),
-                "((the tick's failed publications, the record, marked), the close's losses, \
+                "((the tick's publication attempts, the record, marked), the close's losses, \
                  (what a later session serves, the drafts, the pair, marked, the notices))"
             );
         }
@@ -39864,7 +42574,7 @@ mod tests {
                     .expect("the slot is let go"),
             );
             let st = session.lock_state();
-            (st.text.clone(), st.version)
+            (st.text.clone(), st.image.version)
         }
 
         /// A push whose frame was read 1100 ms ago and whose step takes
@@ -40816,6 +43526,7 @@ mod tests {
             /// Unsettled by a rebase that was not `Done`, over a pair that
             /// held the head.
             RebaseNotDoneOverTheHead,
+            RebaseUnknownOverTheHead,
             /// Absent.
             Absent,
             /// Behind the head.
@@ -40855,6 +43566,11 @@ mod tests {
                 Row::RebaseNotDoneOverTheHead => {
                     conflict();
                     session.persist_pending_recovery(&fx.workspace).await;
+                    Some(failing(fx, Stage::PublishStart, RECORD, true))
+                }
+                Row::RebaseUnknownOverTheHead => {
+                    conflict();
+                    session.persist_pending_recovery(&fx.workspace).await;
                     Some(failing(fx, Stage::PublishEnd, RECORD, true))
                 }
                 Row::Absent => {
@@ -40881,10 +43597,10 @@ mod tests {
                     drop(once);
                     assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
                     // A conflict at the same version: unwritten again.
-                    let version = session.lock_state().version;
+                    let version = session.lock_state().image.version;
                     conflict();
                     assert_eq!(
-                        session.lock_state().version,
+                        session.lock_state().image.version,
                         version,
                         "fixture: same version"
                     );
@@ -40899,16 +43615,15 @@ mod tests {
 
         /// Each row of what a session's unwritten text counts as is judged
         /// alike by a close, which keeps an unrecorded session and closes
-        /// a recorded one, and by a removal's hold, which names an
-        /// unrecorded one: recorded where the store holds the head, in the
-        /// form a rebase not `Done` left or the one before; unrecorded
-        /// where it holds nothing, an older head, or nothing known since an
-        /// invalidation.
+        /// a recorded one, and by a removal's hold. A failed rebase over
+        /// the current head can release it only if the prior selector is
+        /// known to stand. An uncertain switch keeps its repair owner.
         #[tokio::test]
         async fn a_close_and_a_removals_hold_judge_unwritten_text_alike() {
             for (row, unrecorded) in [
                 (Row::SettledAtHead, false),
                 (Row::RebaseNotDoneOverTheHead, false),
+                (Row::RebaseUnknownOverTheHead, true),
                 (Row::Absent, true),
                 (Row::BehindTheHead, true),
                 (Row::UnwrittenAgainAfterAnUnknownInvalidation, true),
