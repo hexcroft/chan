@@ -425,10 +425,13 @@ struct RecordSlot {
     /// Whether the pair a load settled clean on its file is owed its removal
     /// with no proof yet that the file holds the session's text on stable
     /// storage: the load's sync of the look it settled on failed, so the
-    /// pair is the only proven copy of that text. No record step plans its
-    /// removal ([`DocSession::record_plan`]); only
-    /// [`DocSession::remove_owed_pair`] removes it, handed an
-    /// [`owed_proof::FileProof`]. A publication or a removal that is `Done`
+    /// pair is the only proven copy of that text. [`DocSession::record_plan`]
+    /// leaves it alone. [`DocSession::remove_owed_pair`] requires proof of
+    /// absence or a synced read of the session text. A fold or reload that
+    /// adopts a file syncs its own read before invalidating the pair.
+    /// [`DocSession::mark_removed`] requires corroborated absence and
+    /// [`DocSession::reload_gone`] an absent look.
+    /// A publication or a removal that is `Done`
     /// in a record step, a flush's frame step that is `Done` and a push's
     /// commit end it: the store then holds the session's own state, or none.
     look_owed: bool,
@@ -4580,8 +4583,7 @@ impl DocSession {
     /// stand for it: the file is gone, or it holds the text of a session that
     /// is not removed. Then the record's removal, or, after a removal that was
     /// issued and not seen `Done`, the empty record published then removed
-    /// ([`empty_record`]), and the journal's cleanup. The only removal of
-    /// such a pair: [`Self::record_plan`] plans none.
+    /// ([`empty_record`]), and the journal's cleanup.
     async fn remove_owed_pair(
         self: &Arc<Self>,
         mut held: SlotHeld,
@@ -10570,17 +10572,18 @@ async fn reconcile_session_locked(
         Ok(Err(_)) => {
             let ws = Arc::clone(workspace);
             let probe_path = session.path.clone();
-            // `try_exists`, not `exists`: `exists` collapses every errno into
-            // false, so a stalled network mount answering ENOTCONN would read
-            // as "the user deleted this file" and mark the session removed.
-            // An unreachable root is unknown, and unknown holds.
-            let exists =
-                tokio::task::spawn_blocking(move || ws.try_exists(&probe_path).unwrap_or(true))
-                    .await
-                    .unwrap_or(true);
+            // A failed stat says nothing about absence. The look checks
+            // that the root is still available before reporting a missing name.
+            let absent = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                classed_hooks::run(&ws.root().join(&probe_path));
+                matches!(ws.look(&probe_path), Look::Absent(_))
+            })
+            .await
+            .unwrap_or(false);
             let corroborated = {
                 let mut st = session.lock_state();
-                if exists {
+                if !absent {
                     if st.session_state.removal_observation().is_some() {
                         st.session_state.clear_observation();
                     }
@@ -25126,13 +25129,16 @@ mod tests {
                 .await;
         }
 
-        /// A conflicted session built from a conflicted pair of `a.md`, whose
+        /// A conflicted session built from a conflicted pair of `path`, whose
         /// file holds `one disk`: the record's `one local` over the baseline
         /// `one` at version 1 and a journal of one batch that makes
         /// `one local!`, version 2.
-        async fn over_a_conflicted_pair(fx: &Fixture) -> (DocAttachHandle, Arc<DocSession>) {
+        async fn over_a_conflicted_pair(
+            fx: &Fixture,
+            path: &str,
+        ) -> (DocAttachHandle, Arc<DocSession>) {
             let record = record_of(
-                "a.md",
+                path,
                 "one local\n",
                 "one\n",
                 TEXT_WRITE_LIMIT,
@@ -25140,7 +25146,7 @@ mod tests {
             );
             let (journal, _) = journal_of(&record, &["one local!\n"]);
             put_pair(fx, &record, Some(&journal));
-            let handle = bounded(fx.registry.attach(&fx.workspace, "a.md", "w1", None))
+            let handle = bounded(fx.registry.attach(&fx.workspace, path, "w1", None))
                 .await
                 .expect("the pair attaches");
             let session = Arc::clone(handle.session());
@@ -25158,7 +25164,7 @@ mod tests {
 
         async fn a_reload_over_a_conflict_whose_path_holds(replace: impl FnOnce(&std::path::Path)) {
             let fx = fixture(&[("a.md", "one disk\n")]);
-            let (_handle, session) = over_a_conflicted_pair(&fx).await;
+            let (_handle, session) = over_a_conflicted_pair(&fx, "a.md").await;
             let before = (
                 state_of(&session),
                 conflict_side(&session),
@@ -25255,6 +25261,231 @@ mod tests {
                     before
                 ),
                 "(the reload, the hook ran, the session, (its slot, its pair))"
+            );
+        }
+
+        fn absence_pending(session: &DocSession) -> bool {
+            session
+                .lock_state()
+                .session_state
+                .removal_observation()
+                .is_some()
+        }
+
+        /// Age any absence `session` holds pending, as a removal or as a
+        /// conflict's new side, past `CORROBORATE_AFTER`.
+        fn age_pending_absence(session: &DocSession) {
+            let aged = Instant::now()
+                .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                .unwrap();
+            let mut st = session.lock_state();
+            if let Some(pending) = st.session_state.removal_observation_mut() {
+                *pending = aged;
+            }
+            if let Some(pending) = st.session_state.conflict_observation_mut() {
+                *pending = aged;
+            }
+        }
+
+        #[cfg(unix)]
+        pub(super) async fn reconcile_twice_aged(session: &Arc<DocSession>, fx: &Fixture) {
+            reconcile(session, fx).await;
+            age_pending_absence(session);
+            reconcile(session, fx).await;
+        }
+
+        #[cfg(unix)]
+        async fn a_clean_session_under_an_unreadable_folder_stays<G>(
+            unreadable: impl FnOnce(&Fixture) -> Option<G>,
+        ) {
+            let fx = fixture(&[("sub/clean.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "sub/clean.md").await;
+            let session = Arc::clone(handle.session());
+            drain(&mut frames);
+            let Some(_unreadable) = unreadable(&fx) else {
+                return;
+            };
+            reconcile_twice_aged(&session, &fx).await;
+            assert_eq!(
+                (
+                    session.is_removed(),
+                    session.authority_view().0,
+                    absence_pending(&session),
+                    drain(&mut frames)
+                ),
+                (false, "hello".to_string(), false, Vec::<Value>::new()),
+                "(removed, the text, an absence pending, what its pages heard)"
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reconcile_under_a_folder_that_is_now_a_file_keeps_a_clean_session() {
+            a_clean_session_under_an_unreadable_folder_stays(|fx| {
+                folder_replaced_by_a_file(fx, "sub");
+                Some(())
+            })
+            .await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reconcile_under_a_folder_it_cannot_search_keeps_a_clean_session() {
+            a_clean_session_under_an_unreadable_folder_stays(|fx| Unsearchable::new(fx, "sub"))
+                .await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reconcile_under_a_folder_that_is_now_a_file_keeps_a_dirty_sessions_text() {
+            let fx = fixture(&[("sub/a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+            let before = (seen(&session), pair_on_disk(&fx, "sub/a.md"));
+            folder_replaced_by_a_file(&fx, "sub");
+            reconcile_twice_aged(&session, &fx).await;
+            assert_eq!(
+                (
+                    state_of(&session),
+                    conflict_side(&session),
+                    (seen(&session), pair_on_disk(&fx, "sub/a.md"))
+                ),
+                (("hello!".to_string(), "dirty"), None, before),
+                "(the session, its conflict's side, (its slot, its pair))"
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reconcile_under_a_folder_that_is_now_a_file_keeps_a_conflicts_side() {
+            let fx = fixture(&[("sub/a.md", "one disk\n")]);
+            let (_handle, session) = over_a_conflicted_pair(&fx, "sub/a.md").await;
+            let before = (
+                state_of(&session),
+                conflict_side(&session),
+                pair_on_disk(&fx, "sub/a.md"),
+            );
+            assert_eq!(
+                before.1,
+                Some(content_hash("one disk\n")),
+                "fixture: the side the conflict retained"
+            );
+            folder_replaced_by_a_file(&fx, "sub");
+            reconcile_twice_aged(&session, &fx).await;
+            assert_eq!(
+                (
+                    state_of(&session),
+                    conflict_side(&session),
+                    pair_on_disk(&fx, "sub/a.md")
+                ),
+                before,
+                "(the session, its conflict's side, its pair)"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reconcile_after_the_folder_is_removed_removes_a_clean_session_after_the_wait() {
+            let fx = fixture(&[("sub/clean.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "sub/clean.md").await;
+            let session = Arc::clone(handle.session());
+            drain(&mut frames);
+            std::fs::remove_dir_all(fx.root.path().join("sub")).unwrap();
+            reconcile(&session, &fx).await;
+            let first = (session.is_removed(), absence_pending(&session));
+            age_pending_absence(&session);
+            reconcile(&session, &fx).await;
+            let told: Vec<Value> = drain(&mut frames)
+                .into_iter()
+                .filter(|frame| frame["type"] == "removed")
+                .collect();
+            assert_eq!(
+                (first, session.is_removed(), told.len()),
+                ((false, true), true, 1),
+                "((removed, an absence pending) after the first look, removed after the \
+                 wait, the `removed` frames its pages heard)"
+            );
+        }
+
+        /// A file that reappears after the failed stat, then changes during
+        /// the look, gives no stable answer on either pass.
+        #[tokio::test]
+        async fn a_reconcile_holds_if_the_file_changes_during_the_absence_check() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            drain(&mut frames);
+            let path = fx.workspace.root().join("a.md");
+            let changed = path.clone();
+            let (looks, _looking) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
+                std::fs::write(&changed, "changed")
+            });
+            for _ in 0..2 {
+                std::fs::remove_file(&path).unwrap();
+                assert!(fx.workspace.stat("a.md").is_err());
+                let returned = path.clone();
+                let _hook = classed_hooks::set(&path, move || {
+                    std::fs::write(returned, "back").unwrap();
+                });
+                reconcile(handle.session(), &fx).await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed");
+                age_pending_absence(handle.session());
+            }
+            assert_eq!(looks.load(Ordering::SeqCst), 2);
+            assert_eq!(state_of(handle.session()), ("hello".to_string(), "clean"));
+            assert!(drain(&mut frames).is_empty());
+        }
+
+        /// The open root handle can still see a missing name after the root
+        /// itself moves away. That cannot establish absence at the live path.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reconcile_holds_while_the_workspace_root_is_unavailable() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            drain(&mut frames);
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let aside = TempDir::new().unwrap();
+            let moved = aside.path().join("root");
+            std::fs::rename(fx.root.path(), &moved).unwrap();
+            assert!(matches!(
+                fx.workspace.look("a.md"),
+                Look::CannotBeRead {
+                    error: ChanError::WorkspaceRootMissing(_),
+                    ..
+                }
+            ));
+            reconcile_twice_aged(handle.session(), &fx).await;
+            std::fs::rename(moved, fx.root.path()).unwrap();
+            assert_eq!(state_of(handle.session()), ("hello".to_string(), "clean"));
+            assert!(drain(&mut frames).is_empty());
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_absence_seen_before_an_unreadable_path_is_waited_for_again() {
+            let fx = fixture(&[("sub/clean.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "sub/clean.md").await;
+            let session = Arc::clone(handle.session());
+            drain(&mut frames);
+            std::fs::remove_file(fx.root.path().join("sub/clean.md")).unwrap();
+            reconcile(&session, &fx).await;
+            let seen_absent = absence_pending(&session);
+            age_pending_absence(&session);
+            folder_replaced_by_a_file(&fx, "sub");
+            reconcile(&session, &fx).await;
+            let while_unreadable = (session.is_removed(), absence_pending(&session));
+            std::fs::remove_file(fx.root.path().join("sub")).unwrap();
+            std::fs::rename(fx.root.path().join("sub.aside"), fx.root.path().join("sub")).unwrap();
+            reconcile(&session, &fx).await;
+            assert_eq!(
+                (
+                    seen_absent,
+                    while_unreadable,
+                    (session.is_removed(), absence_pending(&session)),
+                    drain(&mut frames)
+                ),
+                (true, (false, false), (false, true), Vec::<Value>::new()),
+                "(an absence pending after the first look, (removed, an absence pending) \
+                 while the path cannot be read, the same once the name is absent again, \
+                 what its pages heard)"
             );
         }
 
@@ -28494,6 +28725,46 @@ mod tests {
             assert_eq!(state_of(&session), ("hello!".to_string(), "clean"));
             assert_eq!(owes_a_look(&session), (true, true));
             assert_eq!(pair_on_disk(&fx, PATH), left_pair());
+        }
+
+        /// The owed look is in backoff while watcher events reconcile the
+        /// file. Only the next tick can prove its content and remove the pair.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_pair_owed_a_look_stays_while_its_folder_is_a_file() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (_handle, session) = owed(&fx).await;
+            session.lock_state().owed_look.again_at =
+                Some(Instant::now() + Duration::from_secs(3600));
+            super::census::folder_replaced_by_a_file(&fx, "sub");
+            super::census::reconcile_twice_aged(&session, &fx).await;
+            let while_a_file = (
+                state_of(&session),
+                pair_on_disk(&fx, PATH),
+                owes_a_look(&session),
+            );
+            std::fs::remove_file(fx.root.path().join("sub")).unwrap();
+            std::fs::rename(fx.root.path().join("sub.aside"), fx.root.path().join("sub")).unwrap();
+            session.lock_state().owed_look.again_at = Some(Instant::now());
+            let (watching, events) = watch_syncs_and_removals(&fx, false);
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            drop(watching);
+            assert_eq!(
+                (
+                    while_a_file,
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session)
+                ),
+                (
+                    (("hello!".to_string(), "clean"), left_pair(), (true, true)),
+                    synced_then_removed(),
+                    (None, false),
+                    (false, false)
+                ),
+                "((the session, the pair, the look owed) while the folder is a file, the \
+                 tick's syncs and removals once it is back, the pair, the look owed)"
+            );
         }
 
         /// A close, a close for good and a stop at the process's exit each
