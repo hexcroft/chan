@@ -2172,14 +2172,37 @@ enum Reload {
 
 /// What a disk fold's pass over its session decided.
 enum Fold {
-    /// Adopt the disk text with this change set (none where the text
-    /// already is the disk's), planned at this key, with the slot held.
-    Adopt(Option<ChangeSetJson>, FoldKey, SlotHeld),
+    /// What the fold takes, decided again with the slot held.
+    Take(Taken),
     /// Take the slot and decide again.
     Slot,
     /// Plan the fold off every lock from the session at this key, its text
     /// and its dirty baseline, the slot let go.
     Plan(FoldKey, String, Option<String>),
+}
+
+/// What a disk fold decided with the record slot held takes, the slot's
+/// guard with it.
+enum Taken {
+    /// Adopt the disk text with this change set (none where the text
+    /// already is the disk's), planned at this key.
+    Adopt(Option<ChangeSetJson>, FoldKey, SlotHeld),
+    /// Take this merge, planned at this key, once the record of the state it
+    /// leaves, built at the decision, is `Done`.
+    Merge(MergedText, Box<RecoveryRecord>, FoldKey, SlotHeld),
+    /// The conflict, entered at the decision, to be recorded.
+    Entered(SlotHeld),
+}
+
+/// What the record step a change takes before it commits came to
+/// ([`DocSession::record_ahead`]).
+enum Ahead {
+    /// `Done`: the change commits under this guard.
+    Done(SlotHeld),
+    /// Not `Done`, for this reason: `NotDone`, or an outcome not known, with
+    /// the guard, or none where the step's job failed and took the guard with
+    /// it. The change takes nothing.
+    Missed(Option<SlotHeld>, String),
 }
 
 /// A disk fold computed off the state lock from the session at `key`.
@@ -2217,8 +2240,9 @@ impl MergedText {
 /// How `disk` folds into the authority: a clean session adopts it, and a
 /// dirty one, whose last durable text is `dirty_baseline`, takes the
 /// three-way merge within `merge` or, on overlapping edits or past that
-/// budget, the conflict. The update that turns the authority into what it
-/// takes is diffed within `diff`.
+/// budget, the conflict. A merge whose result is `disk` is an adoption: it
+/// leaves the session clean over the file. The update that turns the
+/// authority into what it takes is diffed within `diff`.
 fn plan_disk_fold(
     authority: &str,
     disk: &str,
@@ -2228,10 +2252,11 @@ fn plan_disk_fold(
 ) -> DiskFold {
     match dirty_baseline {
         Some(baseline) if disk != authority => {
-            match merge_text_snapshots(baseline, authority, disk, merge) {
-                Some(merged) => {
-                    DiskFold::Merged(MergedText::new(authority, normalize_lf(merged), diff))
+            match merge_text_snapshots(baseline, authority, disk, merge).map(normalize_lf) {
+                Some(merged) if merged == disk => {
+                    DiskFold::Adopt(Some(synthetic_changes(authority, disk, DISK_CLIENT, diff)))
                 }
+                Some(merged) => DiskFold::Merged(MergedText::new(authority, merged, diff)),
                 None => DiskFold::Conflict,
             }
         }
@@ -5097,10 +5122,54 @@ impl DocSession {
         self.apply_merge_outcome_locked(&mut st, disk_text, stat, disk_verbatim, merged);
     }
 
+    /// The record of the state `st` is left in by taking `merged` for the
+    /// disk text `disk_text` read at `stat` ([`Self::apply_merge_outcome_locked`]),
+    /// carrying `intent`, the intent the slot owes on record
+    /// ([`RecordSlot::intent_due`]), under a new journal id: the merged text
+    /// unwritten, at the next version where it changes the text, over the
+    /// disk text as its baseline at that version and the file's time, under
+    /// the write budget the file's size leaves, the file's time its token.
+    fn merged_record(
+        &self,
+        st: &DocState,
+        merged: &MergedText,
+        disk_text: &str,
+        stat: &FileStat,
+        intent: Option<&journal::Intent>,
+    ) -> RecoveryRecord {
+        let version = st
+            .version
+            .saturating_add(u64::from(merged.changes.is_some()));
+        let mut record = RecoveryRecord::new(
+            RecoveryKind::Document,
+            self.path.clone(),
+            RecoveryAuthority {
+                content: merged.text.clone(),
+                version,
+                write_budget: semantic_write_budget(Some(stat.size)),
+                flushed_mtime_ns: stat.mtime_ns,
+            },
+            RecoveryBaseline {
+                content: disk_text.to_string(),
+                content_hash: content_hash(disk_text),
+                mtime_ns: stat.mtime_ns,
+                authority_version: version,
+            },
+            RecoveryState::Dirty,
+        )
+        .with_journal(journal::new_id());
+        record.intent = intent.cloned();
+        record
+    }
+
     /// Take `merged` (None is the conflict) for the disk text `disk_text`.
     /// `disk_verbatim` is whether `disk_text` is still byte-for-byte what the
     /// file holds; the normalization that produced it happens at the read, so
     /// the answer has to be carried in rather than guessed from the argument.
+    /// It commits under the state lock what its caller decided: a reconcile's
+    /// fold decides it again under the record slot and commits a merge only
+    /// once the record of the state it leaves is `Done` ([`Self::merged_record`],
+    /// [`Self::record_ahead`]).
     fn apply_merge_outcome_locked(
         &self,
         st: &mut DocState,
@@ -5247,6 +5316,50 @@ impl DocSession {
         }
     }
 
+    /// The record step of a change that leaves unwritten text and moves its
+    /// text, its version or its baseline (a merge), taken under `held` before
+    /// the change commits: `record`, the record of the state the change
+    /// would leave, published, the change committing only where that is
+    /// `Done`. The record holds text the session does not hold yet, so the
+    /// step is issued as a push's is ([`SlotHeld::issue_push`]): from before
+    /// its first I/O the slot holds no version and the path's mark is armed,
+    /// until the change commits or the step is known `NotDone`, so a guard
+    /// dropped meanwhile (its caller cancelled while the job ran, a job that
+    /// failed) marks the path and no later session of the process serves
+    /// that text as its own. `NotDone` leaves the slot as it was; `Unknown`
+    /// leaves it unsettled and the session unrecorded, and the guard's drop
+    /// marks the path, until a publication of the record under the slot is
+    /// `Done` (the tick's rebase of the committed state, a push's repair, the
+    /// next merge's own record), which clears the mark. A step an earlier
+    /// holder left in flight is taken as unsettled first: the record replaces
+    /// whatever the store holds at its name. Answers `Done` with the guard,
+    /// or why the step is not `Done`.
+    async fn record_ahead(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        record: Box<RecoveryRecord>,
+    ) -> Ahead {
+        held.slot.take_unsettled_step();
+        #[cfg(test)]
+        self.wait_at_record_gate().await;
+        let before = held.issue_push(workspace);
+        match self.run_plan(held, workspace, Plan::Rebase(record)).await {
+            (Some(held), StepEnd::Done { .. }) => Ahead::Done(held),
+            (Some(mut held), StepEnd::NotDone(error)) => {
+                held.push_settled();
+                held.slot.recorded_version = before;
+                Ahead::Missed(Some(held), error)
+            }
+            (held, StepEnd::Unknown(error)) => Ahead::Missed(held, error),
+            // Every job that ran gives its guard back: none is a job that
+            // failed, whose outcome is not known whatever it answered.
+            (None, StepEnd::Done { .. } | StepEnd::NotDone(_)) => {
+                Ahead::Missed(None, "the record step's job failed".to_string())
+            }
+        }
+    }
+
     /// Fold clean external disk content into the session. Dirty
     /// divergence runs a deterministic three-way merge from the
     /// durable baseline.
@@ -5276,18 +5389,32 @@ impl DocSession {
     /// attempt diffs, the read is recorded as an observation instead, and a
     /// later reconcile merges it once it has held.
     ///
-    /// An adoption, which leaves the session clean over the disk text,
-    /// commits under the record slot: decided as above, then the slot is
-    /// taken and the fold decided again from the state found there (a push
-    /// may have committed while it waited, and a plan that no longer matches
-    /// lets the slot go and is made again), then, unless the slot is absent,
-    /// the invalidation the clean state rests on, then the commit
-    /// ([`Self::invalidate_held`]). An adoption of equal content rests that
-    /// invalidation on bytes chan may not have written, so the read's look, the look
-    /// that read them, is synced first ([`sync_read`]). An invalidation
-    /// `NotDone`, or a sync that fails, takes no change: the read is kept as
-    /// a pending observation ([`Self::observe_untaken`]) and the next
-    /// reconcile plans again.
+    /// Every fold commits under the record slot: decided as above, then the
+    /// slot is taken and the fold decided again from the state found there (a
+    /// push may have committed while it waited, and a plan that no longer
+    /// matches lets the slot go and is made again), then committed with the
+    /// step the state it leaves calls for, before the slot is let go:
+    ///
+    /// - An adoption, which leaves the session clean over the disk text (a
+    ///   dirty session's merge whose result is that text included), takes,
+    ///   unless the slot is absent, the invalidation the clean state rests on,
+    ///   then commits ([`Self::invalidate_held`]). Where the session held
+    ///   text the file now holds (an adoption of equal content, a dirty
+    ///   session's merge equal to the disk) that invalidation rests on bytes
+    ///   chan may not have written, so the read's look, the look that read
+    ///   them, is synced first ([`sync_read`]). An invalidation `NotDone`, or a
+    ///   sync that fails, takes no change: the read is kept as a pending
+    ///   observation ([`Self::observe_untaken`]) and the next reconcile plans
+    ///   again.
+    /// - A merge that leaves unwritten text takes the record step of the
+    ///   state it would leave first ([`Self::merged_record`],
+    ///   [`Self::record_ahead`]), and commits, and fans its update, only once
+    ///   that is `Done`, in the same hold of the state lock: until then no
+    ///   page hears of it and every reader is served the text before it. A
+    ///   step that is not `Done` commits nothing, and the read is kept for the
+    ///   next reconcile.
+    /// - The conflict is entered at the decision and recorded by a rebase
+    ///   ([`Self::rebase_held`]).
     async fn merge_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -5310,7 +5437,7 @@ impl DocSession {
         let mut prepared: Option<PreparedFold> = None;
         let mut attempts = 0;
         let mut held: Option<SlotHeld> = None;
-        let (changes, key, mut held) = loop {
+        let taken = loop {
             let next = {
                 let mut st = self.lock_state();
                 let key = FoldKey::of(&st);
@@ -5332,25 +5459,34 @@ impl DocSession {
                     _ => None,
                 };
                 match fold {
-                    Some(DiskFold::Adopt(changes)) => match held.take() {
-                        Some(held) => Fold::Adopt(changes, key, held),
+                    Some(fold) => match held.take() {
                         None => {
-                            prepared = Some(PreparedFold {
-                                key,
-                                fold: DiskFold::Adopt(changes),
-                            });
+                            prepared = Some(PreparedFold { key, fold });
                             Fold::Slot
                         }
+                        Some(held) => Fold::Take(match fold {
+                            DiskFold::Adopt(changes) => Taken::Adopt(changes, key, held),
+                            DiskFold::Merged(merged) => {
+                                let record = self.merged_record(
+                                    &st,
+                                    &merged,
+                                    &disk_text,
+                                    stat,
+                                    held.slot.intent_due(),
+                                );
+                                Taken::Merge(merged, Box::new(record), key, held)
+                            }
+                            DiskFold::Conflict => {
+                                Self::enter_conflict_locked(&mut st, hash, stat.mtime_ns);
+                                Taken::Entered(held)
+                            }
+                        }),
                     },
-                    Some(fold) => {
-                        self.commit_disk_fold(&mut st, disk_text, stat, disk_verbatim, fold);
-                        return io;
-                    }
                     None => Fold::Plan(key, st.text.clone(), dirty_baseline.map(str::to_owned)),
                 }
             };
             match next {
-                Fold::Adopt(changes, key, held) => break (changes, key, held),
+                Fold::Take(taken) => break taken,
                 Fold::Slot => held = Some(self.hold_slot().await),
                 Fold::Plan(key, authority, dirty_baseline) => {
                     held = None;
@@ -5362,10 +5498,63 @@ impl DocSession {
                 }
             }
         };
+        let (changes, key, mut held) = match taken {
+            Taken::Adopt(changes, key, held) => (changes, key, held),
+            Taken::Entered(held) => {
+                self.rebase_held(held, workspace).await;
+                return io;
+            }
+            Taken::Merge(merged, record, key, held) => {
+                let mut held = match self.record_ahead(held, workspace, record).await {
+                    Ahead::Done(held) => held,
+                    Ahead::Missed(held, error) => {
+                        tracing::debug!(
+                            path = %self.path,
+                            %error,
+                            "a disk merge's record step is not done; the merge is left for the next reconcile"
+                        );
+                        Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
+                        drop(held);
+                        return io;
+                    }
+                };
+                {
+                    let mut st = self.lock_state();
+                    // Every change of the text takes `io_lock` or the slot,
+                    // both held since the decision; a text that moved all the
+                    // same is not the one merged, and the store holds a state
+                    // the session does not.
+                    if FoldKey::of(&st) != key {
+                        held.slot.holds = Holds::Unsettled;
+                        held.slot.recorded_version = None;
+                        Self::observe_untaken(&mut st, hash, stat.mtime_ns);
+                        drop(st);
+                        drop(held);
+                        return io;
+                    }
+                    self.commit_disk_fold(
+                        &mut st,
+                        disk_text,
+                        stat,
+                        disk_verbatim,
+                        DiskFold::Merged(merged),
+                    );
+                    held.push_settled();
+                    st.recovery_pending = false;
+                }
+                self.finish_held(held, workspace).await;
+                return io;
+            }
+        };
         if !held.slot.found_absent() {
-            let synced = match changes {
-                None => sync_read(looked).await,
-                Some(_) => Ok(()),
+            // The invalidation rests on the file's bytes where the session
+            // held text the file now holds: an adoption of equal content, a
+            // dirty session's merge equal to the disk. A clean session's fold
+            // lets go of nothing the file lacks.
+            let synced = if changes.is_none() || key.dirty {
+                sync_read(looked).await
+            } else {
+                Ok(())
             };
             let ended = match synced {
                 Ok(()) => {
@@ -9219,12 +9408,14 @@ mod owed_proof {
 /// removed session, which let its text go with its file and stays
 /// removed over a file it cannot read, and in a conflicted one, which
 /// takes it in as its disk side once it holds.
+///
+/// Each change of the session's state takes its own record step under the
+/// record slot it commits under, so nothing is recorded after the
+/// reconcile: an observation or a token it keeps changes nothing a record
+/// says of the session's text, its lifecycle, its baseline or its budget.
 pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
     let io = session.lock_io().await;
-    let _io = reconcile_session_locked(session, workspace, false, io).await;
-    if let Err(error) = session.persist_record(workspace).await {
-        tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
-    }
+    drop(reconcile_session_locked(session, workspace, false, io).await);
 }
 
 /// `force_read` skips the matching-token flush-echo guard below. Only the
@@ -21270,7 +21461,7 @@ mod tests {
         }
 
         /// Attach `path` in `fx` under [`BOUND`].
-        async fn attached(
+        pub(super) async fn attached(
             fx: &Fixture,
             path: &str,
         ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
@@ -21331,9 +21522,8 @@ mod tests {
             (st.text.clone(), state)
         }
 
-        /// Reconcile `session` with its file once, as a watcher event does,
-        /// without the record step that follows a reconcile's.
-        async fn reconcile(session: &Arc<DocSession>, fx: &Fixture) {
+        /// Reconcile `session` with its file once, as a watcher event does.
+        pub(super) async fn reconcile(session: &Arc<DocSession>, fx: &Fixture) {
             bounded(async {
                 let io = session.lock_io().await;
                 drop(reconcile_session_locked(session, &fx.workspace, false, io).await);
@@ -21352,7 +21542,7 @@ mod tests {
         }
 
         /// [`reconcile`] in a task of its own.
-        fn reconcile_in_task(
+        pub(super) fn reconcile_in_task(
             session: &Arc<DocSession>,
             fx: &Fixture,
         ) -> tokio::task::JoinHandle<()> {
@@ -21377,7 +21567,7 @@ mod tests {
         }
 
         /// Await `task` for up to ten seconds.
-        async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
+        pub(super) async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
             tokio::time::timeout(Duration::from_secs(10), task)
                 .await
                 .expect("the task ends")
@@ -21386,14 +21576,14 @@ mod tests {
 
         /// Whether the path a test started reports, within [`BOUND`], that it
         /// is about to wait for the slot ([`DocSession::test_on_next_slot_wait`]).
-        async fn parked_within(parked: tokio::sync::oneshot::Receiver<()>) -> bool {
+        pub(super) async fn parked_within(parked: tokio::sync::oneshot::Receiver<()>) -> bool {
             matches!(tokio::time::timeout(BOUND, parked).await, Ok(Ok(())))
         }
 
         /// Hold `session`'s next push between its step's `Done` and its
         /// commit, where it holds the slot: the receiver that hears it is
         /// there and the sender that lets it go.
-        fn hold_next_push(
+        pub(super) fn hold_next_push(
             session: &DocSession,
         ) -> (
             tokio::sync::oneshot::Receiver<()>,
@@ -21410,7 +21600,7 @@ mod tests {
 
         /// Push `text` at the end of `handle`'s session at `base`, in a task
         /// that answers the handle and the push's answer as its Debug form.
-        fn push_in_task(
+        pub(super) fn push_in_task(
             handle: DocAttachHandle,
             fx: &Fixture,
             base: u64,
@@ -21438,7 +21628,7 @@ mod tests {
 
         /// Fail every reach of `stage` named `rel` in `fx`'s record store,
         /// counting them.
-        fn fail_every(
+        pub(super) fn fail_every(
             fx: &Fixture,
             stage: Stage,
             rel: &'static str,
@@ -21694,7 +21884,7 @@ mod tests {
         /// The observers of [`syncs_and_removals`], each unregistered when it
         /// drops.
         #[cfg(unix)]
-        type Watching = (
+        pub(super) type Watching = (
             chan_workspace::fs_ops::durability_hooks::ObserverGuard,
             stages::Observing,
         );
@@ -21703,7 +21893,10 @@ mod tests {
         /// the workspace's root, failing the file's where `fail` says so, and
         /// every removal in `fx`'s record store.
         #[cfg(unix)]
-        fn syncs_and_removals(fx: &Fixture, fail: bool) -> (Watching, Arc<Mutex<Vec<String>>>) {
+        pub(super) fn syncs_and_removals(
+            fx: &Fixture,
+            fail: bool,
+        ) -> (Watching, Arc<Mutex<Vec<String>>>) {
             use chan_workspace::fs_ops::durability_hooks::{self, Op};
             let root = fx.root.path();
             let file = durability_hooks::node(&root.join("sub/a.md")).unwrap();
@@ -22097,13 +22290,13 @@ mod tests {
 
         /// Reconcile `session` once to note what its file holds, backdate
         /// that observation, so that the next reconcile takes it as held.
-        async fn observed_and_held(session: &Arc<DocSession>, fx: &Fixture) {
+        pub(super) async fn observed_and_held(session: &Arc<DocSession>, fx: &Fixture) {
             reconcile(session, fx).await;
             backdate_observation(session);
         }
 
         /// The disk side `session`'s conflict holds, by its hash, or none.
-        fn side_of(session: &DocSession) -> Option<u64> {
+        pub(super) fn side_of(session: &DocSession) -> Option<u64> {
             match &session.lock_state().session_state {
                 SessionState::Conflicted(conflict) => Some(conflict.disk_version),
                 _ => None,
@@ -22377,7 +22570,7 @@ mod tests {
         /// Put in `session`'s slot an outstanding intent of its head, noted
         /// maybe published, as a flush whose writer answered `Unknown` leaves
         /// it, its state saying so, and answer the intent.
-        fn with_a_maybe_published_intent(session: &DocSession) -> journal::Intent {
+        pub(super) fn with_a_maybe_published_intent(session: &DocSession) -> journal::Intent {
             let (intent, text, baseline) = {
                 let st = session.lock_state();
                 (
@@ -22650,7 +22843,7 @@ mod tests {
 
         /// What the record of `a.md` in `fx` says: its lifecycle and, in a
         /// conflict, the disk side it holds.
-        fn record_says(fx: &Fixture) -> Option<(&'static str, Option<u64>)> {
+        pub(super) fn record_says(fx: &Fixture) -> Option<(&'static str, Option<u64>)> {
             match recovery::read(&fx.workspace, RecoveryKind::Document, "a.md") {
                 Ok(recovery::Stored::Record(record)) => Some(match record.lifecycle {
                     RecoveryState::Dirty => ("dirty", None),
@@ -22779,6 +22972,656 @@ mod tests {
                 ),
                 "(once dropped (the session, the slot, unrecorded, its record due, the \
                  pair), the slot after the tick, the record, the journal)"
+            );
+        }
+    }
+
+    mod census_merge {
+        use super::census::{
+            attached, bounded, ended, fail_every, hold_next_push, observed_and_held, parked_within,
+            push_in_task, reconcile, reconcile_in_task, side_of, state_of,
+        };
+        use super::pair_load::{fail_stage, journal_of, put_pair, record_of, StageHold, ID};
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        const RECORD: &str = "v1/documents/a.md.json";
+        const DOCUMENTS: &str = "v1/documents";
+
+        /// The file's text these tests start from.
+        const BASE: &str = "one\ntwo\nthree\nfour\nfive\n";
+        /// A session's edit of [`BASE`]'s first line.
+        const LOCAL: &str = "one local\ntwo\nthree\nfour\nfive\n";
+        /// An outside edit of [`BASE`]'s third line.
+        const DISK: &str = "one\ntwo\nthree disk\nfour\nfive\n";
+        /// What [`LOCAL`] and [`DISK`] merge into.
+        const MERGED: &str = "one local\ntwo\nthree disk\nfour\nfive\n";
+        /// An outside edit of [`BASE`]'s first line, which overlaps
+        /// [`LOCAL`]'s.
+        const THEIRS: &str = "one theirs\ntwo\nthree\nfour\nfive\n";
+        /// A text on its way to [`LOCAL`], a record's authority.
+        const PART: &str = "one loca\ntwo\nthree\nfour\nfive\n";
+
+        /// A session of `a.md` in `fx`, whose file holds [`BASE`], made dirty
+        /// by a push of [`LOCAL`]'s edit, recorded at version 1 ([`dirty_at`]).
+        async fn dirty(
+            fx: &Fixture,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            dirty_at(fx, "a.md").await
+        }
+
+        /// A session of `path` in `fx`, whose file holds [`BASE`], made dirty
+        /// by a push of [`LOCAL`]'s edit, recorded at version 1: the push's
+        /// handle, its frames and the session.
+        async fn dirty_at(
+            fx: &Fixture,
+            path: &str,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            let (handle, frames) = attached(fx, path).await;
+            let session = Arc::clone(handle.session());
+            let pushed = bounded(handle.push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([3, [0, " local"], 21]))],
+            ))
+            .await;
+            assert_eq!(
+                (
+                    format!("{:?}", pushed.map(|_| ())),
+                    state_of(&session),
+                    pair_on_disk(fx, path)
+                        .0
+                        .map(|(text, version, _)| (text, version))
+                ),
+                (
+                    "Ok(())".to_string(),
+                    (LOCAL.to_string(), "dirty"),
+                    Some((LOCAL.to_string(), 1))
+                ),
+                "fixture: (the push, the session, the record)"
+            );
+            (handle, frames, session)
+        }
+
+        /// A second page of `a.md` in `fx`, its first frames drained.
+        async fn peer(fx: &Fixture) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            let (handle, mut frames) = bounded(attach(fx, "a.md", "w2", None)).await;
+            drain(&mut frames);
+            (handle, frames)
+        }
+
+        /// The type of each frame queued to `frames`, taking them.
+        fn kinds(frames: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            drain(frames)
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
+        /// Whether `session`'s pair in the store is current for its state,
+        /// as its slot judges it ([`RecordSlot::current`]): the record says
+        /// the session's class, baseline and budget, replays to its version
+        /// and carries the intent the slot owes.
+        fn current(session: &DocSession) -> bool {
+            let slot = session
+                .record_slot
+                .try_lock()
+                .expect("no record step holds the slot");
+            slot.current(&session.lock_state())
+        }
+
+        /// The intent `a.md`'s record in `fx`'s store carries.
+        fn record_intent(fx: &Fixture) -> Option<journal::Intent> {
+            match recovery::read(&fx.workspace, RecoveryKind::Document, "a.md") {
+                Ok(recovery::Stored::Record(record)) => record.intent,
+                _ => None,
+            }
+        }
+
+        /// The text and version of `a.md`'s record in `fx`'s store.
+        fn recorded(fx: &Fixture) -> Option<(String, u64)> {
+            pair_on_disk(fx, "a.md")
+                .0
+                .map(|(text, version, _)| (text, version))
+        }
+
+        /// A disk merge into unwritten text is recorded before it commits:
+        /// while its record step is held, no frame is queued to a page and
+        /// readers are served the session's own text. Once the step is
+        /// `Done` the merge commits and fans its update, and the store holds
+        /// the merged text at the new version, the pair current at the head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_disk_merge_into_unwritten_text_is_recorded_before_its_fan_out() {
+            let fx = fixture(&[("a.md", BASE)]);
+            let (_handle, _frames, session) = dirty(&fx).await;
+            let (_peer, mut frames) = peer(&fx).await;
+            fx.external_write("a.md", DISK);
+            observed_and_held(&session, &fx).await;
+            let hold = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let merging = {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                tokio::spawn(async move { reconcile_session(&session, &workspace).await })
+            };
+            let entered = hold.entered();
+            let while_held = (
+                entered,
+                kinds(&mut frames),
+                session.http_read_view().content,
+                recorded(&fx),
+            );
+            hold.release();
+            ended(merging).await;
+            assert_eq!(
+                (
+                    while_held,
+                    kinds(&mut frames),
+                    state_of(&session),
+                    seen(&session),
+                    current(&session),
+                    recorded(&fx)
+                ),
+                (
+                    (
+                        true,
+                        Vec::<String>::new(),
+                        LOCAL.to_string(),
+                        Some((LOCAL.to_string(), 1))
+                    ),
+                    vec!["updates".to_string()],
+                    (MERGED.to_string(), "dirty"),
+                    slot_line("recorded", "none", Some(2), false, false, false),
+                    true,
+                    Some((MERGED.to_string(), 2))
+                ),
+                "(while the step is held (reached, the page's frames, what a reader is \
+                 served, the record), the page's frames after, the session, its slot, its \
+                 pair current, the record)"
+            );
+        }
+
+        /// A disk merge whose record step is not `Done` commits nothing: the
+        /// session keeps its text and the read as its pending observation,
+        /// and no page hears of it. `NotDone` leaves the record and the slot
+        /// as they were; `Unknown` leaves the slot unsettled, the merge's
+        /// record maybe in the store and the path marked, until the tick's
+        /// rebase of the session's own text is `Done`. The tick then
+        /// reconciles again and takes the merge.
+        #[tokio::test]
+        async fn a_disk_merge_whose_record_step_is_not_done_is_left_for_the_next_reconcile() {
+            for (outcome, stage) in [
+                ("not done", Stage::PublishStart),
+                ("unknown", Stage::PublishEnd),
+            ] {
+                let fx = fixture(&[("a.md", BASE)]);
+                let (_handle, _frames, session) = dirty(&fx).await;
+                let (_peer, mut frames) = peer(&fx).await;
+                fx.external_write("a.md", DISK);
+                observed_and_held(&session, &fx).await;
+                let (failing, fired) = fail_stage(&fx, stage, RECORD);
+                bounded(reconcile_session(&session, &fx.workspace)).await;
+                drop(failing);
+                let not_taken = (
+                    fired.load(Ordering::SeqCst),
+                    state_of(&session),
+                    kinds(&mut frames),
+                    seen(&session),
+                    recorded(&fx),
+                    recovery::marked(&fx.workspace, "a.md"),
+                );
+                bounded(session.persist_pending_recovery(&fx.workspace)).await;
+                let repaired = (recorded(&fx), recovery::marked(&fx.workspace, "a.md"));
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                let (slot, record, marked) = if outcome == "not done" {
+                    (
+                        slot_line("recorded", "none", Some(1), true, false, false),
+                        Some((LOCAL.to_string(), 1)),
+                        false,
+                    )
+                } else {
+                    (
+                        slot_line("unsettled", "none", None, true, false, false),
+                        Some((MERGED.to_string(), 2)),
+                        true,
+                    )
+                };
+                assert_eq!(
+                    (not_taken, repaired, state_of(&session), recorded(&fx)),
+                    (
+                        (
+                            1,
+                            (LOCAL.to_string(), "dirty, observing"),
+                            Vec::<String>::new(),
+                            slot,
+                            record,
+                            marked
+                        ),
+                        (Some((LOCAL.to_string(), 1)), false),
+                        (MERGED.to_string(), "dirty"),
+                        Some((MERGED.to_string(), 2))
+                    ),
+                    "{outcome}: (the merge not taken (the hook, the session, the page's frames, \
+                     its slot, the record, marked), after the tick's record step (the record, \
+                     marked), the session after the tick's reconcile, the record)"
+                );
+            }
+        }
+
+        /// A copy of the workspace and its store taken while a disk merge's
+        /// record step is held loads what the store held then, its text
+        /// whole: before the record's rename, the pair of the session's own
+        /// text, which the load merges with the file once; after it, the
+        /// merge's record, the merged text unwritten over the file's text as
+        /// its baseline, which the load takes as it is, with no second merge
+        /// and no conflict.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_copy_taken_while_a_merges_record_step_is_held_loads_the_merge_once() {
+            const PATH: &str = "merge-copy.md";
+            const AT: &str = "v1/documents/merge-copy.md.json";
+            for (stage, merges) in [(Stage::PublishStart, 1), (Stage::PublishEnd, 0)] {
+                let fx = fixture(&[(PATH, BASE)]);
+                let (_handle, _frames, session) = dirty_at(&fx, PATH).await;
+                fx.external_write(PATH, DISK);
+                observed_and_held(&session, &fx).await;
+                let hold = StageHold::new(&fx, stage, AT, AT);
+                let merging = reconcile_in_task(&session, &fx);
+                let entered = hold.entered();
+                let copy = crashed_copy(&fx);
+                hold.release();
+                ended(merging).await;
+                let watched = load_merges::watch(PATH);
+                let (copied, served) = served(&copy, PATH).await;
+                assert_eq!(
+                    (
+                        entered,
+                        served,
+                        state_of(copied.session()),
+                        watched.try_iter().count()
+                    ),
+                    (true, json!(MERGED), (MERGED.to_string(), "dirty"), merges),
+                    "held at {stage:?}: (reached, what the copy serves, its session, the \
+                     load's merges)"
+                );
+            }
+        }
+
+        /// A disk merge does not commit, and no page hears of it, while a
+        /// push holds the slot with its step in flight; once the push has
+        /// committed, the merge decides again from the push's text. So for
+        /// each of a merge's outcomes: a merge into unwritten text, a merge
+        /// equal to the file (no longer so once the push lands), and the
+        /// conflict.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_merge_waits_for_a_push_in_flight_and_decides_again_from_its_text() {
+            let merged = format!("{MERGED}X");
+            let pushed = format!("{LOCAL}X");
+            for (outcome, disk, after) in [
+                ("unwritten", DISK, ((merged.as_str(), "dirty"), None)),
+                (
+                    "equal to the file",
+                    MERGED,
+                    ((merged.as_str(), "dirty"), None),
+                ),
+                (
+                    "conflict",
+                    THEIRS,
+                    ((pushed.as_str(), "conflicted"), Some(content_hash(THEIRS))),
+                ),
+            ] {
+                let fx = fixture(&[("a.md", BASE)]);
+                let (handle, _frames, session) = dirty(&fx).await;
+                let (_peer, mut frames) = peer(&fx).await;
+                fx.external_write("a.md", disk);
+                observed_and_held(&session, &fx).await;
+                let (at_gate, release) = hold_next_push(&session);
+                let pushing = push_in_task(handle, &fx, 1, "X");
+                bounded(at_gate).await.expect("the push reaches its commit");
+                let parked = session.test_on_next_slot_wait();
+                let merging = reconcile_in_task(&session, &fx);
+                let while_held = (
+                    parked_within(parked).await,
+                    state_of(&session),
+                    kinds(&mut frames),
+                );
+                let _ = release.send(());
+                let (_handle, push) = ended(pushing).await;
+                ended(merging).await;
+                let (text, state) = state_of(&session);
+                assert_eq!(
+                    (
+                        while_held,
+                        push,
+                        ((text.as_str(), state), side_of(&session))
+                    ),
+                    (
+                        (
+                            true,
+                            (LOCAL.to_string(), "dirty, observing"),
+                            Vec::<String>::new()
+                        ),
+                        "Ok(())".to_string(),
+                        after
+                    ),
+                    "{outcome}: (while the push is held (parked on the slot, the session, the \
+                     page's frames), the push, the session after both and its side)"
+                );
+            }
+        }
+
+        /// A merge made while the slot holds an outstanding intent (here a
+        /// flush's, noted maybe published) publishes the record of the state
+        /// it leaves carrying that intent, so the pair is current for the
+        /// session once the merge commits.
+        #[tokio::test]
+        async fn a_merges_record_carries_the_intent_its_slot_holds() {
+            let fx = fixture(&[("a.md", BASE)]);
+            let (_handle, _frames, session) = dirty(&fx).await;
+            fx.external_write("a.md", DISK);
+            observed_and_held(&session, &fx).await;
+            let intent = super::census::with_a_maybe_published_intent(&session);
+            reconcile(&session, &fx).await;
+            assert_eq!(
+                (state_of(&session), record_intent(&fx), current(&session)),
+                ((MERGED.to_string(), "dirty"), Some(intent), true),
+                "(the session, the intent its record carries, its pair current)"
+            );
+        }
+
+        /// Latch a sticky cap of `cap` bytes over `session`, as a publication
+        /// of a text of that size that may have reached the file leaves one.
+        fn latch_sticky(session: &DocSession, cap: u64) {
+            let mut st = session.lock_state();
+            st.write_budget.open_cap(cap);
+            st.write_budget.stick_open_cap();
+        }
+
+        /// The session's write budget and the caps standing over it.
+        fn budget_and_caps(session: &DocSession) -> (u64, (Option<u64>, Option<u64>)) {
+            let st = session.lock_state();
+            (st.write_budget.budget(), st.write_budget.caps())
+        }
+
+        /// The record a merge publishes ahead of its commit carries the write
+        /// budget its file's size gives, never the budget the session held
+        /// nor a cap: a cap stays in memory, and the merge's commit writes
+        /// that budget. Over a file of 3 MiB that an outside edit cuts to
+        /// 2.5 MiB, with a cap of the local text's size standing, each of the
+        /// two larger values would still hold the merged text, so only the
+        /// pair's currency tells them from the file's budget.
+        #[tokio::test]
+        async fn a_merges_record_carries_its_files_budget_past_a_sticky_cap() {
+            let limit = TEXT_WRITE_LIMIT as usize;
+            let tail = format!("tail {}\n", "y".repeat(limit / 4));
+            let base = format!("head\n{}\n{tail}", "x".repeat(limit / 4 * 5));
+            let local = base.replacen("head\n", "h\n", 1);
+            let disk = base.replacen(&tail, "tail\n", 1);
+            let merged = disk.replacen("head\n", "h\n", 1);
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &base).unwrap();
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", &local).unwrap();
+            latch_sticky(&session, local.len() as u64);
+            let (held, _) = budget_and_caps(&session);
+            let under = session.lock_state().write_limit();
+            assert!(
+                held == base.len() as u64
+                    && under == local.len() as u64
+                    && under < held
+                    && merged.len() < disk.len()
+                    && disk.len() < local.len()
+                    && disk.len() > limit,
+                "fixture: the session's budget past its limit, both past the cut file, \
+                 which is past the 2 MiB limit"
+            );
+            std::fs::write(fx.root.path().join("a.md"), &disk).unwrap();
+            fx.advance_mtime("a.md");
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (text == merged, state),
+                (true, "dirty"),
+                "(the merge taken, the session's state)"
+            );
+            assert_eq!(
+                budget_and_caps(&session),
+                (disk.len() as u64, (None, None)),
+                "(its budget the file's size, no cap standing)"
+            );
+            assert!(current(&session), "its pair current");
+        }
+
+        /// A session an attach built from a dirty pair of `path`, whose file
+        /// holds [`BASE`]: the record's [`PART`] over [`BASE`] at version 1,
+        /// and a journal of one batch that makes [`LOCAL`], version 2. Its
+        /// slot is recorded at the head over a foreign journal.
+        async fn over_a_pair(fx: &Fixture, path: &str) -> (DocAttachHandle, Arc<DocSession>) {
+            let record = record_of(path, PART, BASE, TEXT_WRITE_LIMIT, RecoveryState::Dirty);
+            let (journal, _) = journal_of(&record, &[LOCAL]);
+            put_pair(fx, &record, Some(&journal));
+            let handle = bounded(fx.registry.attach(&fx.workspace, path, "w1", None))
+                .await
+                .expect("the pair attaches");
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                (state_of(&session), seen(&session)),
+                (
+                    (LOCAL.to_string(), "dirty"),
+                    slot_line("recorded", "foreign", Some(2), false, false, false)
+                ),
+                "fixture: the load's head and slot"
+            );
+            (handle, session)
+        }
+
+        /// The pair the load of [`over_a_pair`] found, still in the store.
+        fn the_loaded_pair() -> (Option<(String, u64, Option<String>)>, bool) {
+            (Some((PART.to_string(), 1, Some(ID.to_string()))), true)
+        }
+
+        /// A dirty session whose file comes to hold the merge of the
+        /// session's edit and the file's own ([`MERGED`]) is left clean over
+        /// the file only through the invalidation of its pair, as an
+        /// adoption of its own text is: `Done` removes the pair and commits;
+        /// `NotDone` changes nothing and keeps the read as a pending
+        /// observation; `Unknown` commits all the same, its slot unsettled.
+        #[tokio::test]
+        async fn a_dirty_merge_equal_to_its_file_is_left_clean_through_its_invalidation() {
+            for (outcome, failing) in [
+                ("done", None),
+                ("not done", Some((Stage::Unlink, RECORD))),
+                ("unknown", Some((Stage::UnlinkDirSync, DOCUMENTS))),
+            ] {
+                let fx = fixture(&[("a.md", BASE)]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                fx.external_write("a.md", MERGED);
+                observed_and_held(&session, &fx).await;
+                let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
+                reconcile(&session, &fx).await;
+                if let Some((failing, fired)) = failure {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                }
+                let expected = match outcome {
+                    "done" => (
+                        (MERGED.to_string(), "clean"),
+                        slot_line("absent", "none", None, false, false, false),
+                        (None, false),
+                    ),
+                    "not done" => (
+                        (LOCAL.to_string(), "dirty, observing"),
+                        slot_line("recorded", "foreign", Some(2), true, true, false),
+                        the_loaded_pair(),
+                    ),
+                    _ => (
+                        (MERGED.to_string(), "clean"),
+                        slot_line("unsettled", "foreign", None, true, true, false),
+                        (None, true),
+                    ),
+                };
+                assert_eq!(
+                    (
+                        state_of(&session),
+                        seen(&session),
+                        pair_on_disk(&fx, "a.md")
+                    ),
+                    expected,
+                    "{outcome}: (the session, its slot, the pair)"
+                );
+            }
+        }
+
+        /// A dirty session's merge equal to its file syncs the file it read,
+        /// its folder and the workspace's root before the record's removal is
+        /// issued; a sync that fails takes no change and removes nothing.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_dirty_merge_equal_to_its_file_syncs_the_file_it_read_before_the_pair_goes() {
+            for fail in [false, true] {
+                let fx = fixture(&[("sub/a.md", BASE)]);
+                let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+                fx.external_write("sub/a.md", MERGED);
+                observed_and_held(&session, &fx).await;
+                let (watching, events) = super::census::syncs_and_removals(&fx, fail);
+                reconcile(&session, &fx).await;
+                drop(watching);
+                let events = events.lock().unwrap().clone();
+                let expected = if fail {
+                    (
+                        vec!["sync file".to_string()],
+                        (LOCAL.to_string(), "dirty, observing"),
+                        true,
+                    )
+                } else {
+                    (
+                        [
+                            "sync file",
+                            "sync folder",
+                            "sync root",
+                            "removed v1/documents/sub/a.md.json",
+                            "removed v1/documents/sub/a.md.journal",
+                        ]
+                        .map(str::to_string)
+                        .to_vec(),
+                        (MERGED.to_string(), "clean"),
+                        false,
+                    )
+                };
+                assert_eq!(
+                    (
+                        events,
+                        state_of(&session),
+                        pair_on_disk(&fx, "sub/a.md").0.is_some()
+                    ),
+                    expected,
+                    "the file's sync failing: {fail}: (the syncs and removals, the session, \
+                     the record kept)"
+                );
+            }
+        }
+
+        /// The text of each draft of `fx`, by name.
+        fn drafts(fx: &Fixture) -> Vec<(String, String)> {
+            let Ok(names) = std::fs::read_dir(fx.workspace.drafts_dir()) else {
+                return Vec::new();
+            };
+            let mut drafts: Vec<(String, String)> = names
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter_map(|name| {
+                    let primary = fx.workspace.drafts_dir().join(&name).join("draft.md");
+                    std::fs::read_to_string(primary)
+                        .ok()
+                        .map(|text| (name, text))
+                })
+                .collect();
+            drafts.sort();
+            drafts
+        }
+
+        /// A disk merge whose task is aborted while its record step writes:
+        /// the step lands with nobody to take it, after the record's rename,
+        /// so the store holds the merged text and the session its own; the
+        /// slot is left in flight and the path marked. Once the session is
+        /// closed for good, every record publication of the close failing, a
+        /// new registry of the same process does not serve the merged text:
+        /// it is kept as a draft, the pair removed, the mark cleared, and the
+        /// file's text served.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_merge_aborted_while_its_record_step_writes_is_not_served_by_a_later_session() {
+            let fx = fixture(&[("a.md", BASE)]);
+            let (_handle, _frames, session) = dirty(&fx).await;
+            fx.external_write("a.md", DISK);
+            observed_and_held(&session, &fx).await;
+            let hold = StageHold::new(&fx, Stage::PublishEnd, RECORD, RECORD);
+            let merging = reconcile_in_task(&session, &fx);
+            let entered = hold.entered();
+            merging.abort();
+            let cancelled = merging.await.unwrap_err().is_cancelled();
+            hold.release();
+            drop(bounded(session.record_slot.lock()).await);
+            let left = (
+                state_of(&session),
+                seen(&session),
+                recorded(&fx),
+                recovery::marked(&fx.workspace, "a.md"),
+            );
+            let (failing, refused) = fail_every(&fx, Stage::PublishStart, RECORD);
+            let closed = bounded(fx.registry.close_all_at_shutdown(
+                Some(&fx.workspace),
+                &fx.self_writes,
+                StopKind::Close,
+            ))
+            .await;
+            drop(failing);
+            let later = Arc::new(DocRegistry::new());
+            let served_later = bounded(later.attach(&fx.workspace, "a.md", "w-later", None))
+                .await
+                .map(|mut handle| drain(&mut handle.take_frames()).remove(0)["doc"].clone())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                (
+                    (entered, cancelled, left),
+                    (refused.load(Ordering::SeqCst) > 0, closed.lost),
+                    (
+                        served_later,
+                        drafts(&fx),
+                        pair_on_disk(&fx, "a.md"),
+                        recovery::marked(&fx.workspace, "a.md")
+                    )
+                ),
+                (
+                    (
+                        true,
+                        true,
+                        (
+                            (LOCAL.to_string(), "dirty, observing"),
+                            slot_line("recorded", "none", None, false, false, false)
+                                + ", in flight",
+                            Some((MERGED.to_string(), 2)),
+                            true
+                        )
+                    ),
+                    (true, vec!["a.md".to_string()]),
+                    (
+                        Ok(json!(DISK)),
+                        vec![("recovered-a.md".to_string(), MERGED.to_string())],
+                        (None, false),
+                        false
+                    )
+                ),
+                "((the step held, the merge cancelled, (the session, the slot, the record, \
+                 marked) once the job let go), (the close's publications refused, its \
+                 losses), (what a later session serves, the drafts, the pair, marked))"
             );
         }
     }
