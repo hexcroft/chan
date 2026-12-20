@@ -1955,6 +1955,31 @@ describe("a board whose tab a close holds frozen", () => {
     }
   });
 
+  test("a hold asked while frozen puts nothing in the tab's buffer, and the stroke it found is published once the tab is let go", async () => {
+    const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      freeze.on = true;
+      flushSync();
+      const held = canvas.holdPendingEdits();
+      const frozen = { held, mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      vi.advanceTimersByTime(1000);
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ frozen, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        frozen: { held: false, mirrored: [], sent: [] },
+        mirrored: [["stroke"]],
+        sent: [["stroke"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("a change the library reports while frozen arms nothing a hold would mirror, and is published once the tab is let go", async () => {
     const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
     vi.useFakeTimers();

@@ -180,8 +180,8 @@ describe("the drain over a live session", () => {
     request(doc, "r-old");
     const waiting = vi.getTimerCount() - timers;
     host.request({ requestId: "r-new", documentId: doc, action: "quit", mode: "report_only", drainMs: 0, activeTransfer: "none" });
-    await microtasks();
     const released = vi.getTimerCount() - timers;
+    await microtasks();
     await vi.advanceTimersByTimeAsync(2_500);
 
     expect({ waiting, released, reported: host.reports().map((r) => r.requestId) }).toEqual({

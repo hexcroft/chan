@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { fakeHost, microtasks, PREFLIGHT_COMMANDS, type FakeHost } from "../__tests__/closePreflightHost";
 import { FakeLockManager } from "../__tests__/fakeLocks";
-import { closePages, openPage, recoveryKeys, settle, type Page } from "../__tests__/recoveryHarness";
+import { closePages, hide, openPage, recoveryKeys, settle, type Page } from "../__tests__/recoveryHarness";
 import type { FileTab } from "./tabs.svelte";
 
 type Controller = typeof import("./closePreflight.svelte");
@@ -192,6 +192,54 @@ describe("a tab's or a pane's close", () => {
     b.cp.finishLocalClose(close, "restored");
 
     expect([b.barrier.isLifetimeFrozen(life(b.p, "t1")), recoveryKeys().length]).toEqual([false, 1]);
+  });
+
+  test("a later check of the same close reads no editor behind the barrier its first check raised", async () => {
+    const b = await boot();
+    const close = await decided(b);
+    const first = b.cp.checkLocalClose(close, { needStored: false }).kind;
+    let holds = 0;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => ((holds += 1), false) });
+    const later = b.cp.checkLocalClose(close, { needStored: false }).kind;
+    stop();
+
+    expect({ first, later, holds, frozen: b.barrier.isLifetimeFrozen(life(b.p, "t1")) }).toEqual({
+      first: "ok",
+      later: "ok",
+      holds: 0,
+      frozen: true,
+    });
+  });
+
+  test("a later check fails on input a hold since the first could not read, without reading the editor again, and lowers the barrier", async () => {
+    const b = await boot();
+    const close = await decided(b);
+    b.cp.checkLocalClose(close, { needStored: false });
+    let unread = true;
+    let holds = 0;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => ((holds += 1), unread) });
+    // The page hides: its capture finds input the editor cannot read yet.
+    hide(b.p);
+    // Read through the raised barrier, the editor would drop that input and
+    // answer that none is left.
+    unread = false;
+    holds = 0;
+    const later = b.cp.checkLocalClose(close, { needStored: false }).kind;
+    stop();
+
+    expect({ later, holds, frozen: b.barrier.isLifetimeFrozen(life(b.p, "t1")) }).toEqual({ later: "input", holds: 0, frozen: false });
+  });
+
+  test("a drain a host request displaced in the same turn answers nothing: the close is no longer the page's", async () => {
+    const b = await boot();
+    const close = b.cp.beginLocalClose([life(b.p, "t1")], ["pane-test"])!;
+    const drained = b.cp.drainLocalClose(close);
+    host.request({ requestId: "q1", documentId: b.docId, action: "quit", mode: "report_only", drainMs: 0, activeTransfer: "none" });
+    const reading = await drained;
+    await microtasks();
+    await settle(b.p);
+
+    expect({ reading, reported: host.reports().map((r) => r.requestId) }).toEqual({ reading: null, reported: ["q1"] });
   });
 
   test("takes no slot while another close holds the page", async () => {

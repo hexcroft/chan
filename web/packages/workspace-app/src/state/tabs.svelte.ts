@@ -8131,47 +8131,64 @@ export function runningClassicSave(tabId: string): Promise<void> | null {
 }
 const saveAgainAfterCurrent = new Set<string>();
 
-/// The tab lifetimes whose classic writes a close holds, each with the
-/// close's op: a close of tabs or panes holds its own tabs; a close of the
-/// window, or one the host asks for, holds every open file tab. From the
-/// close's drain until it ends, none of them takes an autosave, a queued
-/// pass behind a running save or any other write of its text, so nothing
-/// the person did not decide reaches the file while the close decides; the
-/// one exception is a tab's close's own save attempt, which names the op. A
-/// save already running is left to finish.
-const classicSuspensions = new SvelteMap<string, string>();
+/// The tab lifetimes whose classic writes a close holds, each with the ops
+/// of the closes holding it: a close of tabs or panes holds its own tabs; a
+/// close of the window, or one the host asks for, holds every open file tab.
+/// From the close's drain until it ends, none of them takes an autosave, a
+/// queued pass behind a running save or any other write of its text, so
+/// nothing the person did not decide reaches the file while the close
+/// decides; the one exception is a tab's close's own save attempt, which
+/// names the op. A save already running is left to finish. Two closes can
+/// hold one tab at once (a report the host may still freeze, and the close
+/// that came after it), and each ends its own hold only. The sets are
+/// replaced, never changed in place, so a reader sees each change.
+const classicSuspensions = new SvelteMap<string, ReadonlySet<string>>();
 
 /// Whether a close holds the classic writes of the tab of `tabLifetimeId`:
 /// its autosave arms nothing and a due one writes nothing. Reactive, so an
-/// effect that skips such a tab runs again once the close ends.
+/// effect that skips such a tab runs again once no close holds it.
 export function classicWriteSuspended(tabLifetimeId: string): boolean {
   return classicSuspensions.has(tabLifetimeId);
 }
 
 /// Whether a write of `t` must wait for a close: one holds the tab's writes
-/// and the write is not that close's own (`byOp`).
+/// and the write is not that close's own (`byOp`). While two closes hold a
+/// tab, the own write of either waits for the other.
 function writeHeldByClose(t: FileTab, byOp?: string): boolean {
-  const op = untrack(() => classicSuspensions.get(t.tabLifetimeId));
-  return op !== undefined && op !== byOp;
+  const ops = untrack(() => classicSuspensions.get(t.tabLifetimeId));
+  if (ops === undefined) return false;
+  for (const op of ops) if (op !== byOp) return true;
+  return false;
 }
 
-/// Hold the classic writes of `lifetimes` for the close `opId`. A lifetime
-/// another close held is held for `opId` from now on.
+/// Hold the classic writes of `lifetimes` for the close `opId`, beside any
+/// other close already holding them.
 export function holdClassicWrites(opId: string, lifetimes: readonly string[]): void {
-  for (const lifetime of lifetimes) classicSuspensions.set(lifetime, opId);
+  for (const lifetime of lifetimes) {
+    const ops = untrack(() => classicSuspensions.get(lifetime));
+    if (ops?.has(opId)) continue;
+    classicSuspensions.set(lifetime, new Set([...(ops ?? []), opId]));
+  }
 }
 
-/// End the hold of the close `opId`. A tab it held that is still open and
-/// holds a change no session saves is autosaved again as if just typed. A
-/// close of the page that departed never ends its hold, so nothing is armed
-/// again on a page that is going.
+/// End the hold of the close `opId`, and of no other close. A tab no close
+/// holds any more that is still open and holds a change no session saves is
+/// autosaved again as if just typed. A close of the page that departed never
+/// ends its hold, so nothing is armed again on a page that is going.
 export function releaseClassicWrites(opId: string): void {
   const released = new Set<string>();
-  for (const [lifetime, op] of untrack(() => [...classicSuspensions])) {
-    if (op !== opId) continue;
+  for (const [lifetime, ops] of untrack(() => [...classicSuspensions])) {
+    if (!ops.has(opId)) continue;
+    const rest = new Set(ops);
+    rest.delete(opId);
+    if (rest.size > 0) {
+      classicSuspensions.set(lifetime, rest);
+      continue;
+    }
     classicSuspensions.delete(lifetime);
     released.add(lifetime);
   }
+  if (released.size === 0) return;
   for (const node of Object.values(layout.nodes)) {
     if (node.kind !== "leaf") continue;
     for (const t of allPaneTabs(node)) {

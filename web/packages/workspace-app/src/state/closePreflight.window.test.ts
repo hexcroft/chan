@@ -568,6 +568,30 @@ describe("the capture check at the answer", () => {
     }).toEqual({ prepares: 2, newQuestion: true, answers: [], frozen: false });
   });
 
+  test("an edit made while the question is up is stored before the question is asked again: Keep and Hide stay offered and no storage failure is claimed", async () => {
+    const b = await boot();
+    await asked(b);
+    const first = b.cp.closeView.question!.serial;
+    type(b.p, "typed while asked");
+    const pending = b.p.copies.copyStatus(life(b.p)).stored;
+    b.cp.answerWindowQuestion("keep");
+    await settled(b);
+
+    expect({
+      pending,
+      newQuestion: b.cp.closeView.question!.serial > first,
+      buttons: buttons(b),
+      sentence: b.cp.closeView.question?.sentence,
+      stored: b.p.copies.copyStatus(life(b.p)).stored,
+    }).toEqual({
+      pending: false,
+      newQuestion: true,
+      buttons: ["keep-editing", "keep", "hide", "discard"],
+      sentence: null,
+      stored: true,
+    });
+  });
+
   test("Close on a question with nothing at risk finalizes as a keep", async () => {
     const b = await boot([{}]);
     await asked(b);
@@ -1023,7 +1047,7 @@ describe.each([
 });
 
 describe("a close's freeze", () => {
-  test("holds the editors behind the barrier its answer raised, never lowered to read them", async () => {
+  test("is checked behind the barrier its answer raised, which is never lowered and through which no editor is read again", async () => {
     const b = await boot();
     await asked(b);
     const gate = holdAnswer("answer_window_close");
@@ -1041,7 +1065,7 @@ describe("a close's freeze", () => {
 
     expect({ raised: raisedBy !== null, seen, reply: [lastReply().status, lastReply().shortLeaseDisarmed], still: b.barrier.closeBarrierOp() === raisedBy }).toEqual({
       raised: true,
-      seen: [[true, raisedBy]],
+      seen: [],
       reply: ["frozen_ok", true],
       still: true,
     });

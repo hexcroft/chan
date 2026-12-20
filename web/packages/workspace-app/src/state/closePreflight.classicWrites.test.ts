@@ -10,10 +10,13 @@
 // the budget leaves its tab named with the sentence that it may still
 // complete. Where the page goes on, autosave is armed again for what is left
 // to save; a page that departed arms nothing. A host's report freezes
-// nothing, and its freeze holds the writes again until the host commits or
-// the page restores. A window handed to the host's own question holds
-// nothing of its own while the host asks, and nothing is armed once it
-// departed.
+// nothing, yet the writes stay held for it until the freeze that names it,
+// which holds them itself until the host commits or the page restores: no
+// write lands between what the report said and what the host then does. A
+// report lets the tabs go when the person cancelled, the host refused it, a
+// newer close took over, or no freeze named it in time, and one that names
+// nothing at risk holds nothing; each close ends its own hold only. A window handed to the host's own question holds nothing
+// of its own while the host asks, and nothing is armed once it departed.
 //
 // A fake desktop answers each invoke; the real tabs, recovery copies, close
 // state and controller run on one simulated page with fake timers, and the
@@ -33,6 +36,8 @@ type WriteAnswer = Awaited<ReturnType<ClientModule["api"]["write"]>>;
 const SAVED = "saved\n";
 const WRITTEN = { mtime: 200, mtime_ns: "200000000000" } as WriteAnswer;
 const SAVE_RUNNING = "A save is still running and may still complete.";
+/// How long a report that holds the page's writes waits for its freeze.
+const REPORT_LIFE_MS = 180_000;
 
 let manager: FakeLockManager;
 let host: FakeHost;
@@ -333,6 +338,34 @@ describe("the window's own close", () => {
 
     expect({ phase, writes: write.mock.calls.length, held: held(b) }).toEqual({ phase: "departed", writes: 0, held: true });
   });
+
+  test("a window close a host request displaces in the same turn asks the desktop nothing and takes no hold over the host's", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const displaced = {
+      prepares: host.sent("prepare_window_close").length,
+      reports: host.reports().map((r) => r.requestId),
+      question: b.cp.closeView.question,
+      held: held(b),
+    };
+    // The host's close ends at a newer request the person answers Keep
+    // editing; nothing of the displaced window close is left holding the tab.
+    request(b, "req-2", "interactive");
+    await settled(b);
+    b.cp.answerHostQuestion("keep-editing");
+    await settled(b);
+    const ended = held(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ displaced, ended, writes: write.mock.calls.length }).toEqual({
+      displaced: { prepares: 0, reports: ["req-1"], question: null, held: true },
+      ended: false,
+      writes: 1,
+    });
+  });
 });
 
 describe("a close the host asks about", () => {
@@ -477,5 +510,263 @@ describe("a close the host asks about", () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect({ answered, writes: write.mock.calls.length }).toEqual({ answered: { reply: "stale", held: false }, writes: 1 });
+  });
+});
+
+describe("a report the host may still freeze", () => {
+  /// An interactive close the person answered Close without these edits:
+  /// the `done` report the page sent.
+  async function discardReported(b: Booted): Promise<Record<string, unknown>> {
+    request(b, "req-1", "interactive");
+    await settled(b);
+    b.cp.answerHostQuestion("discard");
+    await settled(b);
+    return host.reports().at(-1)!;
+  }
+
+  function resume(b: Booted, action: string): void {
+    host.finalize({ operationId: "op-h", requestId: "fin-r", documentId: b.docId, action });
+  }
+
+  test("a Discard whose freeze comes 801 ms after its report starts no write meanwhile, and the freeze still holds", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    const report = await discardReported(b);
+    const reported = held(b);
+    await vi.advanceTimersByTimeAsync(801);
+    const waited = { writes: write.mock.calls.length, held: held(b) };
+    freeze(b, report);
+    await settled(b);
+
+    expect({
+      report: [report.phase, report.decision],
+      reported,
+      waited,
+      frozen: [host.replies().at(-1)?.status, held(b)],
+      writes: write.mock.calls.length,
+    }).toEqual({
+      report: ["done", "discard"],
+      reported: true,
+      waited: { writes: 0, held: true },
+      frozen: ["frozen_ok", true],
+      writes: 0,
+    });
+  });
+
+  test("a second report-only request while the first close is frozen leaves the tab held: 801 ms later no write has started", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    freeze(b, await discardReported(b));
+    await settled(b);
+    const frozen = host.replies().at(-1)?.status;
+    request(b, "req-2", "report_only");
+    await settled(b);
+    const second = { reported: host.reports().at(-1)?.requestId, held: held(b) };
+    await vi.advanceTimersByTimeAsync(801);
+
+    expect({ frozen, second, later: { held: held(b), writes: write.mock.calls.length } }).toEqual({
+      frozen: "frozen_ok",
+      second: { reported: "req-2", held: true },
+      later: { held: true, writes: 0 },
+    });
+  });
+
+  test("a later report the host refuses ends its own hold only: the frozen close still holds the tab", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    freeze(b, await discardReported(b));
+    await settled(b);
+    host.answer("close_preflight_report", () => {
+      throw new Error("no pending close-preflight request");
+    });
+    request(b, "req-2", "report_only");
+    await settled(b);
+    const refused = { sent: host.reports().at(-1)?.requestId, held: held(b) };
+    await vi.advanceTimersByTimeAsync(1_000);
+    const later = { held: held(b), writes: write.mock.calls.length };
+    resume(b, "resume_and_restore");
+    await settled(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ refused, later, restored: { held: held(b), writes: write.mock.calls.length } }).toEqual({
+      refused: { sent: "req-2", held: true },
+      later: { held: true, writes: 0 },
+      restored: { held: false, writes: 1 },
+    });
+  });
+
+  test("the frozen close's restore ends its own hold only: a later report still holds the tab until it is retired", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    freeze(b, await discardReported(b));
+    await settled(b);
+    request(b, "req-2", "report_only");
+    await settled(b);
+    resume(b, "resume_and_restore");
+    await settled(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const restored = { held: held(b), writes: write.mock.calls.length };
+    await vi.advanceTimersByTimeAsync(REPORT_LIFE_MS);
+    await settled(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ restored, retired: { held: held(b), writes: write.mock.calls.length } }).toEqual({
+      restored: { held: true, writes: 0 },
+      retired: { held: false, writes: 1 },
+    });
+  });
+
+  test("a matching resume after its freeze lets the tab go, and autosave is armed again", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    freeze(b, await discardReported(b));
+    await settled(b);
+    const frozen = held(b);
+    resume(b, "resume");
+    await settled(b);
+    const resumed = held(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ frozen, resumed, writes: write.mock.calls.length }).toEqual({ frozen: true, resumed: false, writes: 1 });
+  });
+
+  test("a done report the host refuses lets the tab go: an autosave after it writes", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    host.answer("close_preflight_report", () => {
+      throw new Error("no pending close-preflight request");
+    });
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const refused = { sent: host.reports().map((r) => r.phase), held: held(b) };
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ refused, writes: write.mock.calls.length }).toEqual({ refused: { sent: ["done"], held: false }, writes: 1 });
+  });
+
+  test("a newer request retires the older report with its hold: once the newer one is cancelled nothing holds the tab", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const first = held(b);
+    request(b, "req-2", "interactive");
+    await settled(b);
+    b.cp.answerHostQuestion("keep-editing");
+    await settled(b);
+    const cancelled = held(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ first, cancelled, writes: write.mock.calls.length }).toEqual({ first: true, cancelled: false, writes: 1 });
+  });
+
+  test.each([
+    ["a tab's close", (b: Booted) => b.cp.finishLocalClose(b.cp.beginLocalClose([tab(b).tabLifetimeId], [b.pane])!, "restored")],
+    [
+      "the window's own close the person cancels",
+      async (b: Booted) => {
+        b.cp.beginWindowClose({ source: "red-dot" });
+        await settled(b);
+        b.cp.answerWindowQuestion("keep-editing");
+      },
+    ],
+  ])("%s started after a report retires it with its hold: once that close ends nothing holds the tab", async (_name, close) => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    const reported = held(b);
+    await close(b);
+    await settled(b);
+    const ended = held(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ reported, ended, writes: write.mock.calls.length, late: host.replies().at(-1)?.status }).toEqual({
+      reported: true,
+      ended: false,
+      writes: 1,
+      late: "stale",
+    });
+  });
+
+  test("a report that names nothing at risk keeps no hold: an edit after it is autosaved as usual", async () => {
+    const b = await boot(SAVED);
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const reported = { count: host.reports().at(-1)?.unconfirmedCount, held: held(b) };
+    b.p.tabs.setTabContentByPerson(tab(b), "typed after the report");
+    b.p.flush();
+    b.p.tabs.scheduleAutosave(b.pane, "t1");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ reported, writes: write.mock.calls.length, saved: tab(b).saved }).toEqual({
+      reported: { count: 0, held: false },
+      writes: 1,
+      saved: "typed after the report",
+    });
+  });
+
+  test("a report that names nothing at risk waits for its freeze without an end: one naming it long after still holds", async () => {
+    const b = await boot(SAVED);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    await vi.advanceTimersByTimeAsync(3 * REPORT_LIFE_MS);
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true, expectedProtectedTabLifetimeIds: [] });
+    await settled(b);
+
+    expect({ reply: host.replies().at(-1)?.status, held: held(b) }).toEqual({ reply: "frozen_ok", held: true });
+  });
+
+  test("a report no freeze named within its life is retired: the tab is let go then, not before, and a late freeze naming it is stale", async () => {
+    const b = await boot("unsaved one");
+    const write = vi.spyOn(b.api, "write").mockResolvedValue(WRITTEN);
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    await vi.advanceTimersByTimeAsync(REPORT_LIFE_MS - 1);
+    const before = { held: held(b), writes: write.mock.calls.length };
+    await vi.advanceTimersByTimeAsync(1);
+    await settled(b);
+    const retired = held(b);
+    await vi.advanceTimersByTimeAsync(1_000);
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ before, retired, writes: write.mock.calls.length, late: host.replies().at(-1)?.status, held: held(b) }).toEqual({
+      before: { held: true, writes: 0 },
+      retired: false,
+      writes: 1,
+      late: "stale",
+      held: false,
+    });
+  });
+
+  test("a report's life is read from the clock: a freeze naming it after that is stale though its timer has not run, and the tab is let go", async () => {
+    const b = await boot("unsaved one");
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    vi.setSystemTime(Date.now() + REPORT_LIFE_MS);
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ late: host.replies().at(-1)?.status, held: held(b) }).toEqual({ late: "stale", held: false });
+  });
+
+  test("a freeze naming a report just inside its life still holds", async () => {
+    const b = await boot("unsaved one");
+    request(b, "req-1", "report_only");
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    vi.setSystemTime(Date.now() + REPORT_LIFE_MS - 1);
+    freeze(b, report, { intent: "keep_on_device", disarmShortLease: true });
+    await settled(b);
+
+    expect({ reply: host.replies().at(-1)?.status, held: held(b) }).toEqual({ reply: "frozen_ok", held: true });
   });
 });

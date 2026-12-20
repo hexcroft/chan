@@ -72,6 +72,7 @@ import {
   COPY_FAILURE_SENTENCES,
   copyStatus,
   documentEditRevision,
+  inputUncaptured,
   noteInputHold,
   prepareDiscard,
   registerCloseBarrier,
@@ -134,6 +135,12 @@ export const NO_PROOF_MS = 6_000;
 /// within this window of the first freeze that disarmed a page, or not at
 /// all.
 export const COMMIT_WINDOW_MS = 15_000;
+/// How long a report that holds the page's classic writes waits for a freeze
+/// naming it. The host sends a page nothing when it drops a report it never
+/// froze (a quit the person cancelled in the host's own dialog), so the page
+/// ends the wait itself, after as long as a frozen page waits on a host gone
+/// silent.
+export const REPORT_LIFE_MS = 180_000;
 
 // ---------------------------------------------------------------------------
 // What the page shows.
@@ -238,9 +245,10 @@ interface LocalOp extends OpBase {
   readonly owner: "local";
   readonly gestureAt: number;
   readonly window: WindowCloseRequest | null;
-  /// The decision id a freeze names while this close is in the desktop's
-  /// hands; null once retired.
-  gate: string | null;
+  /// The gate receipt while this close is in the desktop's hands: the
+  /// decision id a freeze names, and when the wait for that freeze ends
+  /// (epoch ms). Null once retired.
+  gate: { readonly decisionId: string; readonly until: number } | null;
   /// The operation the desktop's freeze bound this close to.
   bound: string | null;
   finalProof: boolean;
@@ -249,13 +257,26 @@ interface LocalOp extends OpBase {
 
 type Op = HostOp | LocalOp;
 
-/// A report the host may name in a freeze.
+/// A report the host may name in a freeze. One that named tabs at risk
+/// keeps, until a freeze matches it or it is retired, the hold on the page's
+/// classic writes that its operation took at its drain, so no write lands
+/// between what the report said and the freeze that acts on it. One that
+/// named nothing at risk keeps no hold: no freeze naming it can discard
+/// anything (a tab at risk by then is new to the host, which is told so and
+/// asks again), so a write meanwhile saves nothing a person gave up.
 interface Receipt {
   readonly requestId: string;
   readonly action: ClosePreflightAction;
   readonly mode: ClosePreflightMode;
   readonly consent: Consent;
   readonly decision: ClosePreflightDecision | null;
+  /// The operation whose hold on the classic writes the receipt keeps, or
+  /// null when it keeps none.
+  readonly holder: string | null;
+  /// When a receipt that keeps a hold is retired if no freeze matched it
+  /// (epoch ms); one that keeps none waits without an end.
+  readonly until: number;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 /// The page frozen for one host operation, from the freeze that matched a
@@ -354,6 +375,12 @@ function occupancyMoved(consent: Consent): boolean {
   return withoutOutage(now) !== withoutOutage(consent.occupancy);
 }
 
+/// Whether two sorted lists name the same tab lifetimes at the same edit
+/// counts: none opened, closed, reopened under its id, or edited.
+function sameRevisions(a: ReadonlyArray<readonly [string, number]>, b: ReadonlyArray<readonly [string, number]>): boolean {
+  return a.length === b.length && a.every(([lifetime, revision], i) => b[i]![0] === lifetime && b[i]![1] === revision);
+}
+
 /// Whether the page moved since `consent` in a way a person's answer to it
 /// does not cover: a tab opened, closed or edited in scope, a new edit at
 /// risk, and for a close of the whole page any person's edit, and with
@@ -370,10 +397,7 @@ export function consentMoved(
   if (opts.page && reading.documentEditRevision !== consent.documentEditRevision) return true;
   const before = consent.localRevisions.filter(([l]) => !departed.has(l));
   const now = reading.localRevisions.filter(([l]) => !departed.has(l));
-  if (before.length !== now.length) return true;
-  for (let i = 0; i < now.length; i += 1) {
-    if (before[i]![0] !== now[i]![0] || before[i]![1] !== now[i]![1]) return true;
-  }
+  if (!sameRevisions(before, now)) return true;
   const consented = new Set(consent.atRisk);
   if (reading.atRisk.some((l) => !departed.has(l) && !consented.has(l))) return true;
   return opts.occupancy && departed.size === 0 && occupancyMoved(consent);
@@ -395,13 +419,35 @@ function capture(tabs: readonly FileTab[]): boolean {
     noteInputHold(tab.id, pending);
     if (pending) read = false;
   }
+  return flushPending() && read;
+}
+
+/// Runs Svelte's pending updates. False when that threw.
+function flushPending(): boolean {
   try {
     flushSync();
   } catch (err) {
     console.error("[chan] close: flushing pending updates failed", err);
     return false;
   }
-  return read;
+  return true;
+}
+
+/// The capture of `op`'s capture check. A check made while `op` already
+/// holds the barrier reads no editor again: the editors' filter is up, and a
+/// read through it drops input an editor had not read yet while the editor
+/// answers that nothing is left. Such a check fails on input an earlier hold
+/// left unread and otherwise goes on behind the barrier as it stands.
+function captureForCheck(op: Op): boolean {
+  const tabs = scopeTabs(op.scope);
+  if (closeBarrierOp() !== op.id) return capture(tabs);
+  if (tabs.some((t) => inputUncaptured(t.tabLifetimeId))) return false;
+  return flushPending();
+}
+
+/// Raise the barrier over `op`'s scope, unless `op` already holds it.
+function raiseBarrierFor(op: Op): void {
+  if (closeBarrierOp() !== op.id) raiseCloseBarrier(op.id, barrierScope(op.scope));
 }
 
 /// The drain's capture: the input read, then each tab's copy stored now.
@@ -506,12 +552,16 @@ type CheckResult =
 /// The capture check of a close the person answered, in one turn: the input
 /// read and checked before any barrier, the barrier raised over the scope,
 /// the page compared with the consent, and with `needStored` every target's
-/// copy proved now. Every failure past the barrier lowers it again.
+/// copy proved now. Every failure past the barrier lowers it again, also the
+/// barrier an earlier check of this close left up.
 function checkLocal(op: LocalOp, consent: Consent, needStored: boolean, departed?: ReadonlySet<string>): CheckResult {
   checking = true;
   try {
-    if (!capture(scopeTabs(op.scope))) return { kind: "input" };
-    raiseCloseBarrier(op.id, barrierScope(op.scope));
+    if (!captureForCheck(op)) {
+      lowerCloseBarrier(op.id);
+      return { kind: "input" };
+    }
+    raiseBarrierFor(op);
     const reading = readClose(readingScope(op.scope));
     const page = op.scope.kind === "page";
     if (consentMoved(consent, reading, { page, occupancy: page, departed })) {
@@ -565,27 +615,60 @@ function reportFor(
   };
 }
 
+/// Take `receipt` out of the live ones and end its timer. False when it was
+/// no longer live.
+function takeReceipt(receipt: Receipt): boolean {
+  if (receipts.get(receipt.requestId) !== receipt) return false;
+  receipts.delete(receipt.requestId);
+  if (receipt.timer !== null) clearTimeout(receipt.timer);
+  receipt.timer = null;
+  return true;
+}
+
+/// Retire `receipt` while it is live: a freeze naming it is stale from now
+/// on, so nothing can act on what it reported, and the hold it kept on the
+/// page's classic writes ends.
+function retireReceipt(receipt: Receipt): void {
+  if (takeReceipt(receipt) && receipt.holder !== null) releaseClassicWrites(receipt.holder);
+}
+
 function retireReceipts(): void {
-  receipts.clear();
+  for (const receipt of [...receipts.values()]) retireReceipt(receipt);
 }
 
 /// The `done` report: its receipt (none for `cancel`) installed and the slot
 /// released before the invoke, since the host can wake its waiter before
-/// the invoke resolves. A refused report clears only its own receipt. A
-/// report freezes nothing, so the page goes on writing as before until a
-/// freeze matches the receipt.
+/// the invoke resolves. A report freezes nothing: the editors go on taking
+/// input. A `cancel` ends the close, and its hold on the classic writes with
+/// it, as does a report that names nothing at risk. A report that names tabs
+/// at risk leaves that hold to its receipt, until a freeze matches the
+/// receipt (and holds the writes itself) or the receipt is retired: by a
+/// report the host refused, by a newer close, or `REPORT_LIFE_MS` after the
+/// report with no freeze.
 function reportDone(op: HostOp, consent: Consent, decision: ClosePreflightDecision | null): void {
-  const receipt: Receipt | null =
-    decision === "cancel"
-      ? null
-      : { requestId: op.request.requestId, action: op.request.action, mode: op.request.mode, consent, decision };
-  if (receipt !== null) receipts.set(receipt.requestId, receipt);
+  let receipt: Receipt | null = null;
+  if (decision !== "cancel") {
+    const holds = consent.reading.unconfirmedCount > 0;
+    const made: Receipt = {
+      requestId: op.request.requestId,
+      action: op.request.action,
+      mode: op.request.mode,
+      consent,
+      decision,
+      holder: holds ? op.id : null,
+      until: holds ? Date.now() + REPORT_LIFE_MS : Number.POSITIVE_INFINITY,
+      timer: null,
+    };
+    if (holds) made.timer = setTimeout(() => retireReceipt(made), REPORT_LIFE_MS);
+    receipts.set(made.requestId, made);
+    receipt = made;
+  }
   if (slot === op) slot = null;
-  releasePageWrites(op);
+  if (receipt === null || receipt.holder === null) releasePageWrites(op);
   op.phase = "reported";
   clearQuestion(op);
   reportClosePreflight(reportFor(op.request, consent.reading, "done", decision)).catch((err) => {
-    if (receipt !== null && receipts.get(receipt.requestId) === receipt) receipts.delete(receipt.requestId);
+    if (receipt !== null) retireReceipt(receipt);
     console.warn("[chan] close preflight: the host refused the report", err);
   });
 }
@@ -910,15 +993,25 @@ function matchFreeze(reportRequestId: string | undefined): Matched | null {
   const receipt = receipts.get(reportRequestId);
   if (receipt !== undefined) return { kind: "receipt", receipt };
   const op = slot;
-  if (op !== null && op.owner === "local" && op.gate === reportRequestId && op.bound === null && op.phase === "admitting") {
+  if (op !== null && op.owner === "local" && op.gate?.decisionId === reportRequestId && op.bound === null && op.phase === "admitting") {
     return { kind: "gate", op };
   }
   return null;
 }
 
+/// End every wait for a freeze that ran out, judged by the clock before a
+/// freeze is matched: a wait whose timer has not fired yet is no less over.
+function retireOverdue(): void {
+  const now = Date.now();
+  const op = slot;
+  if (op !== null && op.owner === "local" && op.gate !== null && now >= op.gate.until) retireGate(op);
+  for (const receipt of [...receipts.values()]) if (now >= receipt.until) retireReceipt(receipt);
+}
+
 /// A freeze: matched strictly by the report it names (or a window's gate),
 /// then the capture check in one turn, and the answer by precedence.
 function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_verify" }>): void {
+  retireOverdue();
   const matched = matchFreeze(step.reportRequestId);
   const holder = closeBarrierOp();
   const ownBarrier = matched?.kind === "gate" ? matched.op.id : frozen?.op.owner === "host" ? frozen.op.id : null;
@@ -930,7 +1023,7 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
   let consent: Consent;
   let action: ClosePreflightAction | null;
   if (matched.kind === "receipt") {
-    receipts.delete(matched.receipt.requestId);
+    takeReceipt(matched.receipt);
     // A freeze matched to a newer report replaces a page left frozen by an
     // older operation whose end was lost, with no answer to the older one.
     if (frozen !== null && frozen.op.owner === "host") restore(frozen, null);
@@ -960,8 +1053,10 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
     if (slot !== null && slot.owner === "host") supersede(slot);
     slot = op;
     // From the freeze the host commits or restores; until then no classic
-    // write lands under it.
+    // write lands under it. The matched report's own hold ends under this
+    // one, so no tab is let go in between.
     holdPageWrites(op);
+    if (matched.receipt.holder !== null) releaseClassicWrites(matched.receipt.holder);
   } else {
     op = matched.op;
     consent = op.consent!;
@@ -1014,8 +1109,8 @@ function checkFreeze(
 ): FreezeVerdict {
   checking = true;
   try {
-    if (!capture(scopeTabs(op.scope))) return { kind: "stale" };
-    raiseCloseBarrier(op.id, barrierScope(op.scope));
+    if (!captureForCheck(op)) return { kind: "stale" };
+    raiseBarrierFor(op);
     const reading = readClose(readingScope(op.scope));
     const open = new Set(reading.localRevisions.map(([l]) => l));
     const live = new Map(reading.localRevisions);
@@ -1024,7 +1119,8 @@ function checkFreeze(
       step.expectedDocumentEditRevision !== consent.documentEditRevision ||
       consent.localRevisions.some(([l, r]) => live.has(l) && live.get(l) !== r) ||
       step.targets.some((t) => live.has(t.tabLifetimeId) && live.get(t.tabLifetimeId) !== t.localEditRevision) ||
-      step.expectedProtectedTabLifetimeIds.some((l) => !open.has(l));
+      step.expectedProtectedTabLifetimeIds.some((l) => !open.has(l)) ||
+      (op.owner === "local" && gateMoved(consent, reading));
     if (moved) return { kind: "stale" };
     const expected = new Set(step.expectedProtectedTabLifetimeIds);
     const fresh = reading.atRisk.filter((l) => !expected.has(l));
@@ -1042,6 +1138,16 @@ function checkFreeze(
   } finally {
     checking = false;
   }
+}
+
+/// Whether the page is no longer the window the person's answer was about,
+/// for a freeze naming a window's gate: the answer covered its tabs as they
+/// were (none opened, closed or reopened under its id since) and the
+/// window's occupancy (its panes, their tabs, each terminal's shell, an
+/// outage, a cover). The desktop closes the whole window, so the answer
+/// does not cover a tab or a shell that was not there when it was given.
+function gateMoved(consent: Consent, reading: CloseReading): boolean {
+  return !sameRevisions(consent.localRevisions, reading.localRevisions) || occupancyMoved(consent);
 }
 
 /// A freeze that cannot hold: the barrier lowered with nothing fenced, the
@@ -1249,14 +1355,23 @@ function hasOtherContent(): boolean {
 /// answer for the page as it reads now, and is taken as it is. With
 /// `mustAsk` the question is always shown: the close is prepared a second
 /// time, after an answer the person gave or a page that moved, and nothing
-/// taken without asking stands in for the person's answer.
+/// taken without asking stands in for the person's answer; the editors are
+/// captured again before the page is read for it.
 async function prepareAndAsk(
   op: LocalOp,
   sentence: string | null,
   prepared: Prepared | null = null,
   mustAsk = false,
 ): Promise<void> {
+  // A close a newer one displaced since its last await takes no hold and
+  // asks the desktop nothing: the page's writes are its successor's to hold.
+  if (!isCurrent(op)) return;
   holdPageWrites(op);
+  // The first prepare follows its drain's capture in the same turn. A second
+  // one has had no capture since its question was shown: an edit made
+  // meanwhile is read and stored first, so a copy that only waits for its
+  // timer is not read as one that failed.
+  if (mustAsk) captureAndStore(scopeTabs(op.scope));
   const request = op.window!;
   const reading = readClose({ kind: "page" });
   const occupancy = nativeCloseOccupancy();
@@ -1392,25 +1507,19 @@ async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent
   }
   const decision = consent.decision!;
   op.phase = "admitting";
-  op.gate = decision.id;
+  op.gate = { decisionId: decision.id, until: Date.now() + NO_PROOF_MS };
   clearQuestion(op);
   closeView.phase = "busy";
+  // The targets as the check left them: proving a copy can store it again,
+  // which moves the copy fields the question read.
   const finalize = {
     documentId: documentId ?? "",
     intent,
     expectedDocumentEditRevision: consent.documentEditRevision,
     expectedProtectedTabLifetimeIds: [...consent.atRisk],
-    targets: consent.reading.tabs.map(targetOf),
+    targets: check.reading.tabs.map(targetOf),
   };
-  op.timers.push(
-    setTimeout(() => {
-      // No freeze named the gate in time: a late one is stale, so the
-      // desktop restores and cannot commit.
-      if (!isCurrent(op) || op.bound !== null) return;
-      op.gate = null;
-      endLocal(op, null);
-    }, NO_PROOF_MS),
-  );
+  op.timers.push(setTimeout(() => retireGate(op), NO_PROOF_MS));
   let outcome: Outcome;
   try {
     if (kind === "close") {
@@ -1437,6 +1546,15 @@ async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent
     outcome = { error: errorText(err) };
   }
   settleAdmission(op, outcome, kind);
+}
+
+/// No freeze named `op`'s gate in time: the gate is retired, so a late freeze
+/// naming it is stale and the desktop restores and cannot commit, and the
+/// page restores. Nothing once a freeze bound the close.
+function retireGate(op: LocalOp): void {
+  if (!isCurrent(op) || op.bound !== null) return;
+  op.gate = null;
+  endLocal(op, null);
 }
 
 type Outcome = NativeCloseAnswer | "departing" | "kept_open" | "hidden_live" | "cancelled" | { error: string };
@@ -1711,10 +1829,16 @@ export interface LocalClose {
 }
 
 /// Take the slot for a close of `lifetimes` in `panes`, or null while another
-/// close holds the page.
-export function beginLocalClose(lifetimes: readonly string[], panes: readonly string[]): LocalClose | null {
+/// close holds the page. `receivedAt` is when the page took the request for
+/// the close (epoch ms), where that was before this call: the drain's budget
+/// runs from it.
+export function beginLocalClose(
+  lifetimes: readonly string[],
+  panes: readonly string[],
+  receivedAt: number = Date.now(),
+): LocalClose | null {
   if (slot !== null || frozen !== null) return null;
-  const op = newLocalOp({ kind: "lifetimes", lifetimes: [...lifetimes], panes: [...panes] }, null);
+  const op = newLocalOp({ kind: "lifetimes", lifetimes: [...lifetimes], panes: [...panes] }, null, receivedAt);
   slot = op;
   retireReceipts();
   return { opId: op.id };
@@ -1725,12 +1849,13 @@ function localOf(close: LocalClose): LocalOp | null {
   return op !== null && op.owner === "local" && op.id === close.opId ? op : null;
 }
 
-/// The drain of a local close, within `LOCAL_DRAIN_MS` of its start: the
-/// reading of its targets afterwards, or null once it is no longer current.
+/// The drain of a local close, within `LOCAL_DRAIN_MS` of its start (or of
+/// the earlier time `beginLocalClose` was given): the reading of its targets
+/// afterwards, or null once it is no longer current.
 export async function drainLocalClose(close: LocalClose): Promise<CloseReading | null> {
   const op = localOf(close);
   if (op === null) return null;
-  if (!(await drain(op, op.gestureAt + LOCAL_DRAIN_MS))) return null;
+  if (!(await drain(op, op.gestureAt + LOCAL_DRAIN_MS)) || !isCurrent(op)) return null;
   return readClose(readingScope(op.scope));
 }
 
@@ -1898,6 +2023,7 @@ export function resetClosePreflightForTests(): void {
   }
   slot = null;
   frozen = null;
+  for (const receipt of receipts.values()) if (receipt.timer !== null) clearTimeout(receipt.timer);
   receipts.clear();
   handoff = null;
   discardingFor = null;

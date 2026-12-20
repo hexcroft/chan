@@ -1026,7 +1026,12 @@
   /// counted: the capture failed, and a close treats the tab as holding input
   /// it could not read, since the tab's counts do not show that its buffer
   /// changed.
+  ///
+  /// A hold asked while a close holds the tab frozen puts nothing in the
+  /// buffer and counts nothing: the close has captured the buffer, and what
+  /// the board holds waits for its publish once the tab is let go.
   export function holdPendingEdits(): boolean {
+    if (frozen()) return countDue;
     if (mirrorHeld()) countDue = true;
     if (countDue) {
       try {
