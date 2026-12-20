@@ -1213,9 +1213,14 @@ impl StepEnd {
 /// came to ([`DocSession::settle_owed_removal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwedRemoval {
-    /// None is owed now: the slot owes no look, the session holds unwritten
-    /// text, whose record step is a rebase, or an intent is outstanding.
+    /// None is owed now: the slot owes no look, or the session holds
+    /// unwritten text, whose record step is a rebase.
     NotOwed,
+    /// The look is owed and was not taken, nor the pair removed: the slot
+    /// holds an outstanding intent, so a file that differs from the session's
+    /// text may hold chan's own bytes. Asked again once the intent is
+    /// settled; never a proof that the pair is gone.
+    HeldBack,
     /// The pair is gone: its removal is `Done`.
     Removed,
     /// The pair is not known gone, and the look is still owed: no look was
@@ -4235,6 +4240,10 @@ impl DocSession {
         };
         if look_owed {
             if let Ok(io) = Arc::clone(&self.io_lock).try_lock_owned() {
+                // A pair kept, or held back by an outstanding intent, leaves
+                // the record due, and a later tick asks again: after a look
+                // that failed only once its wait has passed, after an intent
+                // with no wait.
                 let settled = self.settle_owed_removal(workspace, &io).await;
                 drop(io);
                 tracing::debug!(path = self.path, ?settled, "a pair owed a look was settled");
@@ -4267,7 +4276,8 @@ impl DocSession {
     /// A session that holds unwritten text owes no removal: its record step
     /// is a rebase, which ends what is owed. Nor is one taken while the state
     /// says the slot holds an outstanding intent: a file that differs may then
-    /// hold chan's own bytes, and nothing is looked at or observed.
+    /// hold chan's own bytes, nothing is looked at or observed, and the answer
+    /// is [`OwedRemoval::HeldBack`].
     async fn settle_owed_removal(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -4279,8 +4289,11 @@ impl DocSession {
         );
         {
             let st = self.lock_state();
-            if !st.look_owed || st.intent_outstanding || st.session_state.is_dirty() {
+            if !st.look_owed || st.session_state.is_dirty() {
                 return OwedRemoval::NotOwed;
+            }
+            if st.intent_outstanding {
+                return OwedRemoval::HeldBack;
             }
         }
         let (ws, path) = (Arc::clone(workspace), self.path.clone());
@@ -4344,8 +4357,9 @@ impl DocSession {
 
     /// Remove this session's pair, whose slot owes a look, under `held`, on
     /// `proof`: decided again from the slot and the state found there. The
-    /// slot must still owe the look and hold no outstanding intent, the
-    /// session must be open and hold nothing unwritten, and the proof must
+    /// slot must still owe the look and hold no outstanding intent (one it
+    /// holds answers [`OwedRemoval::HeldBack`]), the session must be open and
+    /// hold nothing unwritten, and the proof must
     /// stand for it: the file is gone, or it holds the text of a session that
     /// is not removed. Then the record's removal, or, after a removal that was
     /// issued and not seen `Done`, the empty record published then removed
@@ -4360,10 +4374,12 @@ impl DocSession {
         if !held.slot.look_owed {
             return OwedRemoval::NotOwed;
         }
+        if held.slot.intent.is_some() {
+            return OwedRemoval::HeldBack;
+        }
         let stands = {
             let st = self.lock_state();
             !self.closed.load(Ordering::SeqCst)
-                && held.slot.intent.is_none()
                 && !st.session_state.is_dirty()
                 && match proof.holds() {
                     None => true,
@@ -8221,10 +8237,14 @@ impl DocRegistry {
             // A pair the load left unproven is settled before the mark, by a
             // look of the move's own under the io lock it holds: once marked,
             // the session's removed state says nothing of the file. A pair
-            // not proven gone keeps the session from leaving.
+            // not proven gone, kept or held back by an outstanding intent,
+            // keeps the session from leaving.
             let removed = matches!(session.lock_state().session_state, SessionState::Removed);
-            let unproven =
-                !removed && session.settle_owed_removal(workspace, &io).await == OwedRemoval::Kept;
+            let unproven = !removed
+                && match session.settle_owed_removal(workspace, &io).await {
+                    OwedRemoval::NotOwed | OwedRemoval::Removed => false,
+                    OwedRemoval::Kept | OwedRemoval::HeldBack => true,
+                };
             let mut st = session.lock_state();
             if session.closed.load(Ordering::SeqCst)
                 || matches!(st.session_state, SessionState::Removed)
@@ -8482,12 +8502,17 @@ async fn flush_and_record(
     }
     // A pair the load left unproven goes only behind this pass's own look,
     // under the io lock it holds: no tick follows a close.
-    let settled = session.settle_owed_removal(workspace, &io).await;
-    if settled == OwedRemoval::Kept {
-        tracing::warn!(
+    match session.settle_owed_removal(workspace, &io).await {
+        OwedRemoval::NotOwed | OwedRemoval::Removed => {}
+        OwedRemoval::Kept => tracing::warn!(
             path = %session.path,
             "a pair whose file is not proven to hold its text stays for the next load"
-        );
+        ),
+        OwedRemoval::HeldBack => tracing::warn!(
+            path = %session.path,
+            "a pair owed a look stays behind an outstanding intent, for a later pass or the \
+             next load"
+        ),
     }
     io
 }
@@ -24287,39 +24312,110 @@ mod tests {
             );
         }
 
-        /// While the state says an intent is outstanding, the owed removal is
-        /// not taken: nothing is looked at, nothing observed, nothing removed.
-        /// No path of the server builds that state over a slot that owes a
-        /// look (an intent `Done` ends the look owed); the test builds it by
-        /// hand.
+        /// Put in `session`'s slot an outstanding intent of its text, noted
+        /// published, its state saying so. Over a slot that owes a look its
+        /// settlement plans no step, so the intent stays outstanding.
+        #[cfg(unix)]
+        fn with_a_published_intent(session: &DocSession) {
+            let (intent, text) = {
+                let st = session.lock_state();
+                (journal::Intent::of(st.version, &st.text), st.text.clone())
+            };
+            session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent = Some(Box::new(SlotIntent {
+                intent,
+                bytes: Arc::from(text.as_str()),
+                overwrite: false,
+                over: Over::Baseline(text),
+                note: IntentNote::Published,
+            }));
+            session.lock_state().intent_outstanding = true;
+        }
+
+        /// While an intent is outstanding, the owed removal is held back:
+        /// nothing is looked at, nothing observed, nothing removed, and the
+        /// answer says so, never that nothing is owed. The tick leaves the
+        /// record due with no wait, and a move is refused as over a file not
+        /// yet proven. No path of the server builds that state over a slot
+        /// that owes a look (an intent `Done` ends the look owed); the test
+        /// builds it by hand.
         #[cfg(unix)]
         #[tokio::test]
         async fn an_owed_removal_is_not_taken_while_an_intent_is_outstanding() {
-            let fx = fixture(&[(PATH, "hello!")]);
-            let (_handle, session) = owed(&fx).await;
-            session.lock_state().intent_outstanding = true;
-            let (looks, _looking) = at_every_look(&fx, PATH, |_| Ok(()));
-            let (watching, events) = watch_syncs_and_removals(&fx, false);
-            let io = bounded(session.lock_io()).await;
-            let settled = bounded(session.settle_owed_removal(&fx.workspace, &io)).await;
-            drop(io);
-            drop(watching);
-            assert_eq!(
-                (
-                    settled,
+            let mut after = Vec::new();
+            for arm in ["settle", "tick", "move"] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (_handle, session) = owed(&fx).await;
+                with_a_published_intent(&session);
+                let (looks, _looking) = at_every_look(&fx, PATH, |_| Ok(()));
+                let (watching, events) = watch_syncs_and_removals(&fx, false);
+                let answer = match arm {
+                    "settle" => {
+                        let io = bounded(session.lock_io()).await;
+                        let settled =
+                            bounded(session.settle_owed_removal(&fx.workspace, &io)).await;
+                        drop(io);
+                        format!("{settled:?}")
+                    }
+                    "tick" => {
+                        bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                        let st = session.lock_state();
+                        format!(
+                            "due {}, waits {}",
+                            st.recovery_pending,
+                            st.owed_look.again_at.is_some()
+                        )
+                    }
+                    _ => {
+                        let moved = bounded(fx.registry.write_for_move(
+                            PATH,
+                            &fx.workspace,
+                            &fx.self_writes,
+                        ))
+                        .await;
+                        match moved {
+                            MoveWrite::Nothing => "nothing",
+                            MoveWrite::Unwritten => "unwritten",
+                            MoveWrite::Unproven => "unproven",
+                            MoveWrite::Leaving(_) => "leaving",
+                        }
+                        .to_string()
+                    }
+                };
+                drop(watching);
+                after.push((
+                    arm,
+                    answer,
                     looks.load(Ordering::SeqCst),
                     events.lock().unwrap().clone(),
                     state_of(&session),
-                    pair_on_disk(&fx, PATH)
-                ),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session),
+                ));
+            }
+            let held_back = |arm, answer: &str| {
                 (
-                    OwedRemoval::NotOwed,
+                    arm,
+                    answer.to_string(),
                     0,
                     Vec::<String>::new(),
                     ("hello!".to_string(), "clean"),
-                    left_pair()
-                ),
-                "(the answer, the looks, the syncs and removals, the session, the pair)"
+                    left_pair(),
+                    (true, true),
+                )
+            };
+            assert_eq!(
+                after,
+                vec![
+                    held_back("settle", "HeldBack"),
+                    held_back("tick", "due true, waits false"),
+                    held_back("move", "unproven"),
+                ],
+                "(the arm, its answer, the looks, the syncs and removals, the session, the pair, \
+                 the look owed)"
             );
         }
 
