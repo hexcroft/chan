@@ -35693,6 +35693,9 @@ mod tests {
         ///   intent's capture does not prove, so the intent is superseded at
         ///   once, with no writer call and the conflict held, and a new
         ///   request writes its own intent and publishes;
+        /// - a side the session cannot read as text, still there: the
+        ///   conflict's own side, which an intent captured over nothing does
+        ///   not prove, so it goes as the side with other line ends does;
         /// - the gone side, still gone: the pass creates the file, which ends
         ///   the conflict.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -35707,13 +35710,14 @@ mod tests {
                     "the side with other line ends",
                     "settled-other-line-ends.md",
                 ),
+                ("the side that cannot be read", "settled-unreadable-side.md"),
                 ("the gone side", "settled-gone-side.md"),
             ] {
                 let fx = Arc::new(fixture(&[(name, BASE)]));
-                let (_handle, _frames, session) = if row == "the gone side" {
-                    gone(&fx, name).await
-                } else {
-                    conflicted(&fx, name).await
+                let (_handle, _frames, session) = match row {
+                    "the gone side" => gone(&fx, name).await,
+                    "the side that cannot be read" => unreadable(&fx, name).await,
+                    _ => conflicted(&fx, name).await,
                 };
                 let seam = WriterSeam::new(&fx, name, At::Publish, false);
                 let first = bounded(overwriting(&session, &fx)).await.unwrap();
@@ -35740,7 +35744,7 @@ mod tests {
                 aged(&session);
                 reconcile_session(&session, &fx.workspace).await;
                 let again = match row {
-                    "the side with other line ends" => {
+                    "the side with other line ends" | "the side that cannot be read" => {
                         Some(bounded(overwriting(&session, &fx)).await.unwrap())
                     }
                     _ => None,
@@ -35781,6 +35785,17 @@ mod tests {
                         None,
                         false,
                         HEAD.to_string(),
+                    ),
+                    (
+                        "the side that cannot be read",
+                        Resolution::Failed,
+                        (0, "conflicted", None, false),
+                        Some(Resolution::Resolved),
+                        1,
+                        "clean",
+                        None,
+                        false,
+                        MINE.to_string(),
                     ),
                     (
                         "the gone side",
