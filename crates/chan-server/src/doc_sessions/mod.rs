@@ -32930,6 +32930,30 @@ mod tests {
                 );
             }
         }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_the_baseline_recovers_the_head_until_record_removal() {
+            let name = "reload-baseline-copy.md";
+            let fx = Arc::new(fixture(&[(name, "hello")]));
+            let (_handle, session, seam) = unknown_before_the_name(&fx, name).await;
+            let before =
+                copy_before_reload_removes_record(&fx, &session, ChosenOver::UNNAMED, "hello")
+                    .await;
+            assert_eq!(
+                (seam.fired(), seam.publishes()),
+                (1, 1),
+                "only the failed publication"
+            );
+            let merges = load_merges::watch(name);
+            let (loaded, text) = bounded(served(&before, name)).await;
+            assert_eq!(text, "helloX");
+            assert_eq!(
+                census::state_of(loaded.session()),
+                ("helloX".to_string(), "dirty")
+            );
+            assert_eq!(loaded.session().lock_state().baseline.content, "hello");
+            assert_eq!(merges.try_iter().count(), 0);
+        }
     }
 
     /// The limit of a publication that shrinks the file: a flush whose head
@@ -36773,6 +36797,31 @@ mod tests {
                 "(the overwrite's answer, the copy at its load (the session, note, (caps, \
                  budget)), a push past the cap, after the first pass: the session, note, (caps, \
                  budget))"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_the_retained_side_recovers_the_conflict_until_record_removal() {
+            let name = "reload-conflict-copy.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let (_handle, _frames, session) = conflicted(&fx, name).await;
+            let chosen = shown(&session);
+            let seam = WriterSeam::new(&fx, name, At::Publish, false);
+            assert_eq!(
+                bounded(overwriting(&session, &fx)).await.unwrap(),
+                Resolution::Failed
+            );
+            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            let before = copy_before_reload_removes_record(&fx, &session, chosen, DISK).await;
+            assert_eq!(
+                (seam.fired(), seam.publishes()),
+                (1, 1),
+                "only the failed publication"
+            );
+            assert_eq!(
+                bounded(loaded(&before, name)).await,
+                (HEAD.to_string(), Some(content_hash(DISK)), 0),
+                "(unwritten text, the conflict's disk side, merges)"
             );
         }
     }
@@ -40975,5 +41024,67 @@ mod tests {
                 drop(handle);
             }
         }
+    }
+
+    /// Copy the pair at the record's unlink, then leave its journal in
+    /// place to model a crash just after that unlink. The later copy must
+    /// load the file clean and discard the lone journal. The earlier copy
+    /// still holds the state the reload discards.
+    #[cfg(unix)]
+    async fn copy_before_reload_removes_record(
+        fx: &Arc<Fixture>,
+        session: &Arc<DocSession>,
+        chosen: ChosenOver,
+        disk: &str,
+    ) -> Fixture {
+        use chan_workspace::sidecar_store::stages::Stage;
+        use flush_intent::{bounded, store_name};
+        use pair_load::{fail_stage, StageHold};
+        use record_slot::pair_on_disk;
+
+        let path = &session.path;
+        let record = store_name(path, "json");
+        let journal = store_name(path, "journal");
+        let hold = StageHold::new(fx, Stage::Unlink, record, record);
+        let reload = {
+            let (session, fx) = (Arc::clone(session), Arc::clone(fx));
+            tokio::spawn(async move {
+                session
+                    .reload_from_disk(
+                        &fx.workspace,
+                        &fx.self_writes,
+                        fx.registry.freezes(),
+                        &chosen,
+                    )
+                    .await
+            })
+        };
+        assert!(hold.entered(), "the reload reached the record's removal");
+        let before = crashed_copy(fx);
+        let (failing, failed) = fail_stage(fx, Stage::Unlink, journal);
+        hold.release();
+        assert_eq!(bounded(reload).await.unwrap(), Resolution::Resolved);
+        drop(failing);
+        let after = crashed_copy(fx);
+        let (record, journal) = pair_on_disk(&before, path);
+        assert_eq!(
+            (record.is_some(), journal),
+            (true, true),
+            "the journal must outlive the record"
+        );
+        assert_eq!(
+            failed.load(Ordering::SeqCst),
+            1,
+            "the journal unlink failed"
+        );
+        assert_eq!(pair_on_disk(&after, path), (None, true));
+        let (loaded, text) = bounded(served(&after, path)).await;
+        assert_eq!(text, disk);
+        assert_eq!(
+            census::state_of(loaded.session()),
+            (disk.to_string(), "clean")
+        );
+        assert_eq!(pair_on_disk(&after, path), (None, false));
+        before
     }
 }
