@@ -697,10 +697,9 @@ impl RecordSlot {
         let Some(intent) = record.intent.clone() else {
             return self;
         };
-        // The limit a publication of these bytes sets for the next write,
-        // `semantic_write_budget(Some(intent.len))`, is the sticky cap a
-        // maybe-published intent latches; none is latched here, and the
-        // session's budget is the record's.
+        // The limit a publication of these bytes leaves for the next write
+        // is latched as the session's sticky cap when the slot is handed to
+        // it ([`DocSession::set_record_slot`]), which holds the state.
         let overwrite = matches!(record.lifecycle, RecoveryState::Conflicted { .. });
         let over = if overwrite {
             Over::Nothing
@@ -2539,8 +2538,15 @@ mod write_budget {
         /// stands already.
         pub(super) fn stick_open_cap(&mut self) {
             if let Some(cap) = self.open_cap.take() {
-                self.sticky_cap = Some(self.sticky_cap.map_or(cap, |sticky| sticky.min(cap)));
+                self.stick(cap);
             }
+        }
+
+        /// A publication whose limit is `cap` may have reached the file, and
+        /// no open cap stands for it: `cap` is latched as the sticky cap, the
+        /// smaller of the two where one stands already.
+        pub(super) fn stick(&mut self, cap: u64) {
+            self.sticky_cap = Some(self.sticky_cap.map_or(cap, |sticky| sticky.min(cap)));
         }
 
         /// The open and the sticky cap, as they stand.
@@ -4586,7 +4592,11 @@ impl DocSession {
     /// builds what it knows of the pair before anyone else holds it. The
     /// state's mirror of an outstanding intent follows it, so the flusher's
     /// pass settles a session built over a slot that holds one, and so does
-    /// its mirror of a look owed, so the tick looks before it removes.
+    /// its mirror of a look owed, so the tick looks before it removes. An
+    /// intent it holds maybe published (a load's over its target) may have
+    /// left the file its bytes' length: the limit that leaves for the next
+    /// write stands over the budget as the sticky cap, where it is less,
+    /// before anyone else holds the session.
     fn set_record_slot(&mut self, mut slot: RecordSlot) {
         let st = self
             .state
@@ -4594,6 +4604,16 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner());
         st.intent_outstanding = slot.intent.is_some();
         st.look_owed = slot.look_owed;
+        if let Some(held) = slot
+            .intent
+            .as_deref()
+            .filter(|held| held.note == IntentNote::MaybePublished)
+        {
+            let limit = semantic_write_budget(Some(held.intent.len));
+            if limit < st.write_budget.budget() {
+                st.write_budget.stick(limit);
+            }
+        }
         st.slot_fault.clone_from(&slot.fault);
         if let Some(fault) = slot.fault_to_tell() {
             tell_fault(&self.path, &fault);
@@ -21456,6 +21476,169 @@ mod tests {
                 "(the case, the load's syncs and removals, the slot holds an intent, the look \
                  owed (slot, mirror))"
             );
+        }
+
+        /// The length of the capped cases' file: past the 2 MiB a new file
+        /// may hold, so its budget is its own length.
+        const BIG: usize = TEXT_WRITE_LIMIT as usize + 64 * 1024;
+
+        /// Shorter than [`BIG`] and past 2 MiB: a publication of that many
+        /// bytes leaves its own length as the limit of the next write.
+        const SMALL: usize = TEXT_WRITE_LIMIT as usize + 16 * 1024;
+
+        /// A copy of a workspace and its store taken while a flush is held
+        /// once its file is published, the file having held [`BIG`] bytes
+        /// and the flush's capture being a push of `changes` at version 0.
+        async fn big_published_copy(name: &str, changes: Value) -> Fixture {
+            let fx = fixture(&[]);
+            fx.registry.test_set_push_deadline(Duration::from_secs(60));
+            std::fs::write(fx.root.path().join(name), "a".repeat(BIG)).unwrap();
+            let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+            let pushed =
+                bounded(handle.push(Ok(&fx.workspace), 0, None, vec![update("c1", changes)])).await;
+            assert!(pushed.is_ok(), "fixture: the push: {pushed:?}");
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing(&session, &fx);
+            assert!(held.entered(), "fixture: the write is published and held");
+            let copy = crashed_copy(&fx);
+            assert!(held.release_and_end(), "fixture: the write's job ended");
+            assert!(
+                bounded(flush).await.unwrap(),
+                "fixture: the flush wrote the file"
+            );
+            copy
+        }
+
+        /// A kill once a flush's file is published over a file of [`BIG`]
+        /// bytes: where the intent's bytes are fewer ([`SMALL`]), the
+        /// session the load builds over that target holds the limit those
+        /// bytes leave as its sticky cap over the record's budget from its
+        /// first instant, at an attach and at an open: a push and a
+        /// whole-text write that make the text [`BIG`] bytes long are each
+        /// `doc-too-large` under it, a classic write is told it, and a
+        /// flusher pass, which settles nothing, leaves it standing. Where
+        /// they are not fewer (the last byte rewritten) no cap stands, and
+        /// the same push and write are taken. Either way the pair's
+        /// outstanding intent after them is the one the load found: every
+        /// record they write carries it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_over_its_intents_target_caps_every_write_at_the_limit_its_bytes_leave() {
+            let (big, small) = (BIG as u64, SMALL as u64);
+            let too_large = |bytes: u64, limit: u64| format!("doc-too-large: {bytes} over {limit}");
+            for (case, published, to_big) in [
+                (
+                    "fewer",
+                    json!([SMALL, [BIG - SMALL]]),
+                    json!([SMALL, [0, "b".repeat(BIG - SMALL)]]),
+                ),
+                (
+                    "not-fewer",
+                    json!([BIG - 1, [1, "z"]]),
+                    json!([BIG - 1, [1, "y"]]),
+                ),
+            ] {
+                let name = format!("capped-load-{case}.md");
+                let copy = big_published_copy(&name, published).await;
+                for open in [false, true] {
+                    let label = format!("{case}, open: {open}");
+                    let copy = crashed_copy(&copy);
+                    copy.registry
+                        .test_set_push_deadline(Duration::from_secs(60));
+                    let Some(loaded) = load(&copy, &name, open).await else {
+                        panic!("{label}: the load built no session");
+                    };
+                    let session = &loaded.session;
+                    let limits = || {
+                        let st = session.lock_state();
+                        (
+                            st.write_budget.caps(),
+                            st.write_limit(),
+                            st.write_budget.budget(),
+                        )
+                    };
+                    let at_load = (
+                        held(session).0.map(|held| held.note),
+                        limits(),
+                        session.http_write_view().write_budget,
+                    );
+                    let loaded_intent = held(session).0.map(|held| held.intent);
+                    let (handle, _frames) = attach(&copy, &name, "w2", None).await;
+                    let pushed = match bounded(handle.push(
+                        Ok(&copy.workspace),
+                        1,
+                        None,
+                        vec![update("c1", to_big.clone())],
+                    ))
+                    .await
+                    {
+                        Ok(_) => "acknowledged".to_string(),
+                        Err(PushError::Apply(ApplyError::DocTooLarge { bytes, limit })) => {
+                            too_large(bytes, limit)
+                        }
+                        Err(refused) => format!("{refused:?}"),
+                    };
+                    let kept_by_the_push =
+                        loaded_intent.is_some() && outstanding(&copy, &name) == loaded_intent;
+                    let whole = match bounded(session.apply_http_replace(
+                        &copy.workspace,
+                        "$http",
+                        &"b".repeat(BIG),
+                        current_preconditions(session),
+                        &Freezes::default(),
+                        Duration::from_secs(60),
+                    ))
+                    .await
+                    {
+                        Ok(_) => "applied".to_string(),
+                        Err(HttpWriteError::Apply(ApplyError::DocTooLarge { bytes, limit })) => {
+                            too_large(bytes, limit)
+                        }
+                        Err(refused) => format!("{refused:?}"),
+                    };
+                    let kept = (
+                        kept_by_the_push,
+                        loaded_intent.is_some() && outstanding(&copy, &name) == loaded_intent,
+                    );
+                    pass(&copy).await;
+                    let expected = if case == "fewer" {
+                        (
+                            (
+                                Some(IntentNote::MaybePublished),
+                                ((None, Some(small)), small, big),
+                                small,
+                            ),
+                            too_large(big, small),
+                            too_large(big, small),
+                            ((None, Some(small)), small, big),
+                            (true, true),
+                        )
+                    } else {
+                        (
+                            (
+                                Some(IntentNote::MaybePublished),
+                                ((None, None), big, big),
+                                big,
+                            ),
+                            "acknowledged".to_string(),
+                            "applied".to_string(),
+                            ((None, None), big, big),
+                            (true, true),
+                        )
+                    };
+                    assert_eq!(
+                        (at_load, pushed, whole, limits(), kept),
+                        expected,
+                        "{label}: ((at the load: the slot's note, (caps, limit, budget), the \
+                         limit a classic write is told), a push to {BIG} bytes, a whole-text \
+                         write of {BIG} bytes, (caps, limit, budget) after a flusher pass, the \
+                         pair's outstanding intent still the one the load found (after the \
+                         push, after the whole-text write))"
+                    );
+                }
+            }
         }
     }
 
