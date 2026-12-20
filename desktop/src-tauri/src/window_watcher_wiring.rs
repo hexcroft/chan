@@ -2571,7 +2571,7 @@ async fn run_devserver_window_feed(
         let saw_frame = AtomicBool::new(false);
         tokio::select! {
             _ = cancel.changed() => return,
-            result = stream_window_feed(&id, &app, &conn, &feed, &state, &saw_frame) => {
+            result = stream_window_feed(&id, &app, &conn, conn_gen, &stop, &feed, &state, &saw_frame) => {
                 let round = feed_round(saw_frame.load(Ordering::Relaxed), result.as_ref().err());
                 // Persistent feed failure while the connection record still
                 // exists: a green machine icon would lie (the 5s workspace poll heals
@@ -3011,10 +3011,17 @@ fn pending_hide_posts_for_feed_snapshot(
 /// and each reply that ends a wait of 1 s or more, to the launcher. `saw_frame` is set on the first window set so the caller can
 /// tell a healthy round from a never-connected one; the first set also clears
 /// any `Unreachable` state (recovery) and announces it.
-async fn stream_window_feed(
+///
+/// A frame writes state keyed by `id` or by its library only while the stream
+/// still belongs to the connection `conn_gen` ([`write_for_generation`]), so
+/// a frame that outlived it touches none of a replacement's.
+#[allow(clippy::too_many_arguments)]
+async fn stream_window_feed<R: tauri::Runtime>(
     id: &str,
-    app: &AppHandle,
+    app: &AppHandle<R>,
     conn: &DevserverConn,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
     feed: &DevserverWindowFeed,
     state: &Arc<AppState>,
     saw_frame: &std::sync::atomic::AtomicBool,
@@ -3046,9 +3053,13 @@ async fn stream_window_feed(
         |text| {
             // Any inbound data frame means the feed is live. Mark it, and on the FIRST
             // such frame clear any Unreachable state so the launcher's red icon clears
-            // the instant the feed reconnects, not at the next drop.
+            // the instant the feed reconnects, not at the next drop. The flag is
+            // keyed by id, so a frame that outlived this connection clears none
+            // of a replacement's.
             if !saw_frame.swap(true, Ordering::Relaxed)
-                && state.devserver_feed.set_unreachable(id, false)
+                && write_for_generation(state, id, conn_gen, stop, || {
+                    state.devserver_feed.set_unreachable(id, false)
+                }) == Some(true)
             {
                 let _ = crate::launcher_panel::emit_event(
                     app,
@@ -3068,41 +3079,54 @@ async fn stream_window_feed(
                 // the feed.
                 let first_snapshot = !saw_snapshot;
                 saw_snapshot = true;
-                let pending_attempts = pending_delete_attempts_for_feed_snapshot(
-                    &state.pending_window_deletes,
-                    id,
-                    &windows,
-                    first_snapshot,
-                );
-                for attempt in pending_attempts {
-                    crate::spawn_pending_window_delete_attempt(
-                        app.clone(),
-                        Arc::clone(state),
-                        conn.clone(),
-                        attempt,
+                // The close and hide intents and the transfer cache are keyed
+                // by id and library: a frame that outlived this connection
+                // settles, posts and refreshes none of them, and its rows go
+                // nowhere.
+                let current = write_for_generation(state, id, conn_gen, stop, || {
+                    let pending_attempts = pending_delete_attempts_for_feed_snapshot(
+                        &state.pending_window_deletes,
+                        id,
+                        &windows,
+                        first_snapshot,
                     );
-                }
-                let pending_hides = pending_hide_posts_for_feed_snapshot(
-                    &state.pending_window_hides,
-                    id,
-                    &windows,
-                    first_snapshot,
-                );
-                for hide in pending_hides {
-                    crate::spawn_pending_window_hide_post(Arc::clone(state), conn.clone(), hide);
-                }
-                // Refresh this library's active-transfer cache so the desktop
-                // close guard can see a remote window's in-flight transfer (the
-                // desktop sees no remote `/ws`; the feed bit is its only signal).
-                // The library_id is constant per devserver; an empty snapshot
-                // carries none, but then there are no windows to guard either.
-                if let Some(library_id) = windows.first().map(|r| r.library_id.clone()) {
-                    let active: Vec<String> = windows
-                        .iter()
-                        .filter(|r| r.active_transfer)
-                        .map(native_label)
-                        .collect();
-                    state.refresh_devserver_active_transfers(&library_id, &active);
+                    for attempt in pending_attempts {
+                        crate::spawn_pending_window_delete_attempt(
+                            app.clone(),
+                            Arc::clone(state),
+                            conn.clone(),
+                            attempt,
+                        );
+                    }
+                    let pending_hides = pending_hide_posts_for_feed_snapshot(
+                        &state.pending_window_hides,
+                        id,
+                        &windows,
+                        first_snapshot,
+                    );
+                    for hide in pending_hides {
+                        crate::spawn_pending_window_hide_post(
+                            Arc::clone(state),
+                            conn.clone(),
+                            hide,
+                        );
+                    }
+                    // Refresh this library's active-transfer cache so the desktop
+                    // close guard can see a remote window's in-flight transfer (the
+                    // desktop sees no remote `/ws`; the feed bit is its only signal).
+                    // The library_id is constant per devserver; an empty snapshot
+                    // carries none, but then there are no windows to guard either.
+                    if let Some(library_id) = windows.first().map(|r| r.library_id.clone()) {
+                        let active: Vec<String> = windows
+                            .iter()
+                            .filter(|r| r.active_transfer)
+                            .map(native_label)
+                            .collect();
+                        state.refresh_devserver_active_transfers(&library_id, &active);
+                    }
+                });
+                if current.is_none() {
+                    return;
                 }
                 feed.write_frame(windows, set.tmux_connections);
                 // Re-push the launcher feed: a devserver window change
@@ -6900,6 +6924,128 @@ mod tests {
         drop(stop_a);
         watch.abort();
         devserver.abort();
+    }
+
+    /// A first window frame that arrives on a connection after it was retired
+    /// and a reconnect published a replacement clears none of the
+    /// replacement's unreachable mark and refreshes none of its transfer
+    /// cache, though the retired feed has not yet seen its stop; the same
+    /// frame on the live connection does both.
+    #[tokio::test]
+    async fn a_window_frame_that_outlives_its_connection_leaves_the_replacements_state() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut record = rec();
+        record.active_transfer = true;
+        let label = native_label(&record);
+        for replaced in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let devserver = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let _ = accepted_tx.send(());
+                while let Some(frame) = frame_rx.recv().await {
+                    ws.send(Message::Text(frame.into())).await.unwrap();
+                    // The feed reads frames in order, so its pong to a ping
+                    // sent after the frame says it has handled the frame.
+                    ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+                    loop {
+                        match ws.next().await {
+                            Some(Ok(Message::Pong(_))) => break,
+                            Some(Ok(_)) => continue,
+                            other => panic!("the window feed went away: {other:?}"),
+                        }
+                    }
+                    let _ = read_tx.send(());
+                }
+            });
+
+            let dir = tempfile::tempdir().expect("config dir");
+            let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(AppState::with_store(store));
+            let id = "dev-frame";
+            let conn = |name: &str| DevserverConn {
+                host: "127.0.0.1".into(),
+                port,
+                token: "tok".into(),
+                name: name.into(),
+                gateway: None,
+                devserver_version: None,
+            };
+            let gen_a = state
+                .devservers
+                .set_returning_gen(id.to_string(), conn("box-a"));
+            let (stop_a, watch_a) = watch::channel(DevserverWatcherStop::Running);
+            // The devserver reads down, as dead rounds left it.
+            state.devserver_feed.set_unreachable(id, true);
+            let app = tauri::test::mock_app();
+            let stream = tokio::spawn({
+                let state = Arc::clone(&state);
+                let app = app.handle().clone();
+                let conn_a = conn("box-a");
+                async move {
+                    let feed = DevserverWindowFeed {
+                        snapshot: Arc::default(),
+                        live: Arc::default(),
+                        change: Arc::default(),
+                    };
+                    let saw_frame = std::sync::atomic::AtomicBool::new(false);
+                    stream_window_feed(
+                        id, &app, &conn_a, gen_a, &watch_a, &feed, &state, &saw_frame,
+                    )
+                    .await
+                }
+            });
+            accepted_rx.await.expect("A's feed connected");
+
+            if replaced {
+                // A retires and a reconnect publishes B, still reading down;
+                // A's stop has not reached its feed.
+                let gen_b = state
+                    .close_preflight
+                    .connection_admission
+                    .with_admission_locked(|| {
+                        state.devservers.remove(id);
+                        state
+                            .devservers
+                            .set_returning_gen(id.to_string(), conn("box-b"))
+                    });
+                assert_ne!(gen_a, gen_b);
+            }
+            frame_tx
+                .send(serde_json::json!({ "windows": [record] }).to_string())
+                .unwrap();
+            read_rx.recv().await.expect("A's feed read its first frame");
+
+            let cleared = !state.devserver_feed.is_unreachable(id);
+            let refreshed = state.devserver_window_has_active_transfer(&label);
+            if replaced {
+                assert!(
+                    !cleared,
+                    "a first frame from the retired connection cleared the replacement's unreachable mark"
+                );
+                assert!(
+                    !refreshed,
+                    "a frame from the retired connection refreshed the replacement's transfer cache"
+                );
+            } else {
+                assert!(
+                    cleared && refreshed,
+                    "fixture: a first frame on the live connection wrote nothing \
+                     (cleared={cleared}, refreshed={refreshed})"
+                );
+            }
+            drop(stop_a);
+            stream.abort();
+            devserver.abort();
+        }
     }
 
     /// A mock feed endpoint that takes `answers.len()` connections in turn:

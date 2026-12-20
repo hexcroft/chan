@@ -3860,7 +3860,7 @@ mod tests {
             )),
             "every completed stream ends its round before the stop check and backoff"
         );
-        let frames = source_section(wiring, "async fn stream_window_feed(", "\n}\n");
+        let frames = source_section(wiring, "async fn stream_window_feed<", "\n}\n");
         assert_eq!(
             frames
                 .matches("feed.write_frame(windows, set.tmux_connections);")

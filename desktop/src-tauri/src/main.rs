@@ -1355,18 +1355,38 @@ fn to_launcher_workspace(
 /// launcher-driven mutation. The poll loop remains the fallback for missed
 /// changes, but the acting launcher should not wait up to five seconds to leave
 /// a stale on/off state.
+///
+/// The refresh belongs to the connection registered as `conn_gen`, the one
+/// `conn` was read with: a fetch that outlives it writes nothing, so a retired
+/// connection's rows never land in a replacement's feed.
 async fn refresh_devserver_workspace_cache(
     state: &Arc<AppState>,
     id: &str,
     conn: &devserver::DevserverConn,
+    conn_gen: u64,
 ) -> Result<(), String> {
     let rows = devserver::fetch_workspaces(conn).await?;
-    let library_id = state.devserver_feed.library_id_of(id);
-    let mapped = rows
-        .into_iter()
-        .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-        .collect();
-    state.devserver_feed.set_workspaces(id.to_string(), mapped);
+    // Retirement drops the generation under the admission lock, so the check
+    // and the write share it.
+    let written = state
+        .close_preflight
+        .connection_admission
+        .with_admission_locked(|| {
+            if !state.devservers.is_generation(id, conn_gen) {
+                return false;
+            }
+            let library_id = state.devserver_feed.library_id_of(id);
+            let mapped = rows
+                .into_iter()
+                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                .collect();
+            state.devserver_feed.set_workspaces(id.to_string(), mapped);
+            true
+        });
+    if !written {
+        tracing::debug!(devserver = %id, "a workspace refresh outlived its connection; nothing written");
+        return Ok(());
+    }
     if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
@@ -4064,13 +4084,13 @@ pub(crate) async fn forget_devserver_workspace_impl(
     prefix: String,
     force: bool,
 ) -> Result<chan_server::SetWorkspaceOnOutcome, String> {
-    let conn = state
+    let (conn, conn_gen) = state
         .devservers
-        .get(&id)
+        .get_with_gen(&id)
         .ok_or_else(|| format!("devserver {id} is not connected"))?;
     match devserver::forget_workspace(&conn, &devserver_route_prefix(&prefix), force).await {
         Ok(()) => {
-            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn).await {
+            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn, conn_gen).await {
                 tracing::warn!(devserver = %id, error = %e, "refreshing devserver workspaces after forget failed");
             }
             Ok(chan_server::SetWorkspaceOnOutcome::Done { workspace: None })
@@ -4102,13 +4122,13 @@ pub(crate) async fn set_devserver_workspace_on_impl(
     on: bool,
     force: bool,
 ) -> Result<chan_server::SetWorkspaceOnOutcome, String> {
-    let conn = state
+    let (conn, conn_gen) = state
         .devservers
-        .get(&id)
+        .get_with_gen(&id)
         .ok_or_else(|| format!("devserver {id} is not connected"))?;
     match devserver::set_workspace_on(&conn, &devserver_route_prefix(&prefix), on, force).await {
         Ok(row) => {
-            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn).await {
+            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn, conn_gen).await {
                 tracing::warn!(devserver = %id, error = %e, "refreshing devserver workspaces after toggle failed");
             }
             // Only an on carries its row up: the off route answers 204, and a
@@ -4261,10 +4281,13 @@ async fn serve_remote_workspace_from_handoff(
 ) -> Result<String, String> {
     let id = resolve_devserver_target(state, target)?;
     let connecting = state.devserver_connecting.lock().unwrap().contains(&id);
-    let conn =
-        remote_workspace::refuse_unless_connected(state.devservers.get(&id), target, connecting)?;
+    let (conn, conn_gen) = remote_workspace::refuse_unless_connected(
+        state.devservers.get_with_gen(&id),
+        target,
+        connecting,
+    )?;
     let prefix = devserver::add_workspace(&conn, workspace_path).await?;
-    if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn).await {
+    if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn, conn_gen).await {
         tracing::warn!(devserver = %id, error = %e, "refreshing devserver workspaces after a remote serve failed");
     }
     Ok(prefix)
@@ -4286,8 +4309,11 @@ async fn close_remote_workspace_from_handoff(
 ) -> Result<(chan_server::SetWorkspaceOnOutcome, bool), String> {
     let id = resolve_devserver_target(state, target)?;
     let connecting = state.devserver_connecting.lock().unwrap().contains(&id);
-    let conn =
-        remote_workspace::refuse_unless_connected(state.devservers.get(&id), target, connecting)?;
+    let (conn, conn_gen) = remote_workspace::refuse_unless_connected(
+        state.devservers.get_with_gen(&id),
+        target,
+        connecting,
+    )?;
     let rows = devserver::fetch_workspaces(&conn).await?;
     let row = remote_workspace::resolve_remote_workspace(&rows, workspace_path, target)?;
     let was_served = row.on;
@@ -4302,7 +4328,7 @@ async fn close_remote_workspace_from_handoff(
     };
     match result {
         Ok(()) => {
-            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn).await {
+            if let Err(e) = refresh_devserver_workspace_cache(state, &id, &conn, conn_gen).await {
                 tracing::warn!(devserver = %id, error = %e, "refreshing devserver workspaces after a remote close failed");
             }
             Ok((
@@ -6715,6 +6741,19 @@ pub(crate) async fn run_reload_preflight<D: preflight_driver::PreflightPageHost>
     }
 }
 
+/// The tokio instant a wait must reach to end no earlier than `deadline` on
+/// the std clock. The remainder is read from `std_now` before `tokio_now` is
+/// read, so time passing between the two reads moves the end later, never
+/// earlier.
+fn tokio_instant_at_or_after(
+    deadline: std::time::Instant,
+    std_now: impl FnOnce() -> std::time::Instant,
+    tokio_now: impl FnOnce() -> tokio::time::Instant,
+) -> tokio::time::Instant {
+    let remaining = deadline.saturating_duration_since(std_now());
+    tokio_now() + remaining
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_and_dispatch_reload_on_main<D: preflight_driver::PreflightPageHost>(
     host: D,
@@ -6856,19 +6895,24 @@ fn commit_and_dispatch_reload_on_main<D: preflight_driver::PreflightPageHost>(
             }
             Ok(ReloadCommitStep::WatcherQueued { mut ack_rx }) => {
                 // The wait runs on tokio's clock, so it ends under a paused
-                // test clock too; unpaused, it reads the same instant the
-                // watcher checks against.
-                let wait_until = tokio::time::Instant::now()
-                    + handoff_deadline.saturating_duration_since(std::time::Instant::now());
+                // test clock too. Unpaused, it ends no earlier than the
+                // handoff deadline the watcher checks against.
+                let wait_until = tokio_instant_at_or_after(
+                    handoff_deadline,
+                    std::time::Instant::now,
+                    tokio::time::Instant::now,
+                );
                 let dispatched = match tokio::time::timeout_at(wait_until, &mut ack_rx).await {
                     Ok(outcome) => matches!(
                         outcome,
                         Ok(window_watcher::ReloadDispatchOutcome::Navigated)
                     ),
                     // A watcher checks the deadline, navigates and
-                    // acknowledges under the retarget lock, so once this side
-                    // holds it past the deadline the dispatch has either been
-                    // acknowledged or can no longer happen.
+                    // acknowledges under the retarget lock. The wait ended at
+                    // or past the deadline, so once this side holds that lock
+                    // the dispatch has either been acknowledged or can no
+                    // longer happen; under a paused test clock, only tokio
+                    // time has passed it.
                     Err(_) => reload_state.retarget_tickets.with_lock(|_| {
                         matches!(
                             ack_rx.try_recv(),
@@ -34454,6 +34498,35 @@ mod tests {
             assert!(!state.close_preflight.claims.has_non_quit_claim());
         }
 
+        /// A wait on tokio's clock for a std deadline ends no earlier than
+        /// that deadline, however much time passes between reading the two
+        /// clocks.
+        #[test]
+        fn a_tokio_wait_for_a_std_deadline_never_ends_before_it() {
+            let base = std::time::Instant::now();
+            let deadline = base + std::time::Duration::from_millis(100);
+            // Both clocks read one timeline, which moves 5 ms on every read.
+            let reads = std::cell::Cell::new(0u64);
+            let read = || {
+                let n = reads.get();
+                reads.set(n + 1);
+                base + std::time::Duration::from_millis(5 * n)
+            };
+            let end =
+                tokio_instant_at_or_after(
+                    deadline,
+                    read,
+                    || tokio::time::Instant::from_std(read()),
+                );
+            let deadline = tokio::time::Instant::from_std(deadline);
+            assert_eq!(reads.get(), 2, "fixture: each clock was read once");
+            assert!(
+                end >= deadline,
+                "the wait ends {:?} before the deadline it was derived from",
+                deadline - end
+            );
+        }
+
         /// A watcher that holds the retarget lock as a preflight's wait for
         /// its queued Reload runs out, and acknowledges the navigation before
         /// it lets go, has navigated the page: the preflight reads the
@@ -36453,6 +36526,126 @@ mod tests {
                 ended
                     .unwrap_or_else(|_| panic!("{answer} {outlived:?}: A's poll did not end"))
                     .expect("A's poll task joins");
+                server.abort();
+            }
+        }
+
+        /// How a launcher mutation's connection stood when its workspace
+        /// refresh's fetch returned.
+        #[derive(Clone, Copy, Debug)]
+        enum RefreshOutlived {
+            /// Still the published one.
+            Live,
+            /// Retired, dropping its generation, and replaced by a reconnect.
+            Retired,
+            /// Replaced by a newer generation.
+            Replaced,
+        }
+
+        /// A launcher mutation's workspace refresh writes its rows only while
+        /// the connection it fetched over is the published one: a fetch that
+        /// returns after a replacement was published leaves the replacement's
+        /// feed alone.
+        #[tokio::test]
+        async fn a_workspace_refresh_that_outlives_its_connection_writes_nothing_into_the_replacement(
+        ) {
+            for outlived in [
+                RefreshOutlived::Live,
+                RefreshOutlived::Retired,
+                RefreshOutlived::Replaced,
+            ] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let release_srv = Arc::clone(&release);
+                let router = axum::Router::new().route(
+                    "/api/devserver/workspaces",
+                    axum::routing::get(move || {
+                        let arrived_tx = arrived_tx.clone();
+                        let release = Arc::clone(&release_srv);
+                        async move {
+                            let _ = arrived_tx.send(());
+                            release.notified().await;
+                            axum::Json(serde_json::json!([{
+                                "prefix": "/ws-stale",
+                                "path": "/stale",
+                                "label": "stale",
+                                "on": true,
+                                "token": "tok",
+                            }]))
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock devserver");
+                let port = listener.local_addr().expect("local addr").port();
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                });
+
+                let id = "ds-refresh-outlived";
+                let conn_a = mock_devserver_conn(port, "box-a");
+                let gen_a = state
+                    .devservers
+                    .set_returning_gen(id.to_string(), conn_a.clone());
+                let refresh = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    async move { refresh_devserver_workspace_cache(&state, id, &conn_a, gen_a).await }
+                });
+                arrived.recv().await.expect("A's refresh is fetching");
+
+                let published = match outlived {
+                    RefreshOutlived::Live => gen_a,
+                    RefreshOutlived::Retired => {
+                        assert!(retire_devserver_generation(&state, id, None).is_some());
+                        state
+                            .devservers
+                            .set_returning_gen(id.to_string(), mock_devserver_conn(port, "box-b"))
+                    }
+                    RefreshOutlived::Replaced => state
+                        .close_preflight
+                        .connection_admission
+                        .with_admission_locked(|| {
+                            state.devservers.remove(id);
+                            state.devservers.set_returning_gen(
+                                id.to_string(),
+                                mock_devserver_conn(port, "box-b"),
+                            )
+                        }),
+                };
+                state
+                    .devserver_feed
+                    .set_workspaces(id.to_string(), Vec::new());
+
+                release.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(10), refresh)
+                    .await
+                    .unwrap_or_else(|_| panic!("{outlived:?}: A's refresh did not end"))
+                    .expect("A's refresh task joins")
+                    .unwrap_or_else(|e| panic!("{outlived:?}: A's refresh failed: {e}"));
+
+                assert!(state.devservers.is_generation(id, published));
+                let rows = state
+                    .devserver_feed
+                    .workspaces
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(Vec::len);
+                match outlived {
+                    RefreshOutlived::Live => assert_eq!(
+                        rows,
+                        Some(1),
+                        "fixture: a refresh on the live connection wrote no rows"
+                    ),
+                    RefreshOutlived::Retired | RefreshOutlived::Replaced => assert_eq!(
+                        rows,
+                        Some(0),
+                        "{outlived:?}: A's late refresh landed its rows in the replacement's feed"
+                    ),
+                }
                 server.abort();
             }
         }

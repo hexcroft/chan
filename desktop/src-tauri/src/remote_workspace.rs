@@ -96,15 +96,15 @@ pub(crate) fn resolve_remote_workspace<'a>(
     }
 }
 
-/// A connected devserver's live connection, or the refusal for a row that is
-/// registered but not connected: every remote operation rides the connection
-/// the desktop holds, and dialing on the CLI's behalf would guess at sign-in
-/// and trust prompts the launcher owns.
+/// A connected devserver's live connection with its generation, or the
+/// refusal for a row that is registered but not connected: every remote
+/// operation rides the connection the desktop holds, and dialing on the CLI's
+/// behalf would guess at sign-in and trust prompts the launcher owns.
 pub(crate) fn refuse_unless_connected(
-    conn: Option<DevserverConn>,
+    conn: Option<(DevserverConn, u64)>,
     target: &str,
     connecting: bool,
-) -> Result<DevserverConn, String> {
+) -> Result<(DevserverConn, u64), String> {
     match conn {
         Some(conn) => Ok(conn),
         None if connecting => Err(format!(
