@@ -17185,6 +17185,35 @@ mod text_safety_tests {
         );
     }
 
+    /// A move whose old path's folder is replaced by a regular file while
+    /// the move is held at its rename does not tell the old path's session
+    /// its file is removed: the look at the old path fails, and a path the
+    /// workspace cannot look at is taken to hold its file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_whose_folder_becomes_a_file_does_not_tell_its_session_removed() {
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
+        let (moving, held) = held_move(&state, "d/a.md", "b.md").await;
+        std::fs::remove_dir_all(root.path().join("d")).unwrap();
+        std::fs::write(root.path().join("d"), "a file where the folder was").unwrap();
+
+        let (moved, _) = release_move(moving, held).await;
+
+        let old = page.session();
+        assert_eq!(
+            (
+                moved.is_success(),
+                old.is_removed(),
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+            ),
+            (false, false, false),
+            "(the move succeeded, the old path's session removed, its page heard `removed`)"
+        );
+    }
+
     /// The same for a drawing: a canvas's push after the move's write is
     /// refused, `moving` before the rename and `removed` after it while the
     /// watcher corroborates the file's absence. The moved file holds the

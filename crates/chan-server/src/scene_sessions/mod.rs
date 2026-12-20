@@ -6833,6 +6833,82 @@ mod tests {
         );
     }
 
+    /// A drawing whose folder is replaced by a regular file is not known to
+    /// be gone: the look at its path fails, and a failed look is no answer.
+    /// A clean drawing's reconcile, past the corroboration wait, keeps its
+    /// session, and a conflicted drawing's reload fails rather than taking
+    /// the file as removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_drawing_whose_folder_becomes_a_file_is_not_taken_as_gone() {
+        let mut baseline = elem("x", 1, 1, "a1");
+        baseline["x"] = json!(10);
+        let seed = body(json!([baseline]));
+        let fx = fixture(&[("d/a.excalidraw", &seed), ("d/b.excalidraw", &seed)]);
+        let (clean, mut clean_frames) = attach(&fx, "d/a.excalidraw", "w1").await;
+        let (conflicted, mut conflicted_frames) = attach(&fx, "d/b.excalidraw", "w1").await;
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        conflicted.push(vec![local], None, None).unwrap();
+        let mut disk = elem("x", 2, 3, "a1");
+        disk["x"] = json!(30);
+        let disk = body(json!([disk]));
+        fx.external_write("d/b.excalidraw", &disk);
+        let stat = fx.workspace.stat("d/b.excalidraw").unwrap();
+        conflicted.session().merge_disk(disk, &stat);
+        let state = |session: &Arc<SceneSession>| {
+            let st = session.lock_state();
+            match st.session_state {
+                SessionState::Clean => "clean",
+                SessionState::Dirty { .. } => "dirty",
+                SessionState::Observing { .. } => "observing",
+                SessionState::Conflicted(_) => "conflicted",
+                SessionState::Removed => "removed",
+            }
+        };
+        assert_eq!(
+            (state(clean.session()), state(conflicted.session())),
+            ("clean", "conflicted"),
+            "fixture: (the clean drawing, the conflicted drawing) before"
+        );
+        drain(&mut clean_frames);
+        drain(&mut conflicted_frames);
+
+        std::fs::remove_dir_all(fx.root.path().join("d")).unwrap();
+        std::fs::write(fx.root.path().join("d"), "a file where the folder was").unwrap();
+        reconcile_session(clean.session(), &fx.workspace).await;
+        if clean
+            .session()
+            .lock_state()
+            .session_state
+            .removal_observation()
+            .is_some()
+        {
+            backdate_pending_removal(clean.session());
+        }
+        reconcile_session(clean.session(), &fx.workspace).await;
+        let reload = conflicted
+            .session()
+            .reload_conflict(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+            .await;
+
+        let heard_removed = |frames: &mut mpsc::UnboundedReceiver<String>| {
+            drain(frames).iter().any(|frame| frame["type"] == "removed")
+        };
+        assert_eq!(
+            (
+                state(clean.session()),
+                heard_removed(&mut clean_frames),
+                reload,
+                state(conflicted.session()),
+                heard_removed(&mut conflicted_frames),
+            ),
+            ("clean", false, Resolution::Failed, "conflicted", false),
+            "(the clean drawing, its page heard `removed`, the reload, the conflicted drawing, \
+             its page heard `removed`) after the folder became a file"
+        );
+    }
+
     use crate::doc_sessions::held_cell;
 
     fn modified(path: &str) -> WatchEvent {

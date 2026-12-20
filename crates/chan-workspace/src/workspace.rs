@@ -2198,10 +2198,10 @@ impl Workspace {
         self.fs.revalidate()
     }
 
-    /// [`exists`](Self::exists) that reports an unreachable mount instead of
-    /// answering "absent". Callers that tear down state on absence must use
-    /// this: a transport error (a stalled or dead network mount) is
-    /// [`ChanError::RootUnavailable`], never `Ok(false)`.
+    /// Like [`exists`](Self::exists), with `Ok(false)` reserved for a missing
+    /// name or an entry that is not a regular file. Other lookup failures
+    /// are errors, including [`ChanError::RootUnavailable`] for recognized
+    /// Unix transport errors. Use this when absence would discard state.
     pub fn try_exists(&self, rel: &str) -> Result<bool> {
         self.fs.try_exists(rel)
     }

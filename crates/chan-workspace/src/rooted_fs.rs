@@ -1787,16 +1787,10 @@ impl RootedFs {
         self.try_exists(rel).unwrap_or(false)
     }
 
-    /// [`exists`](Self::exists), but an unreachable mount is an error rather
-    /// than a `false`.
-    ///
-    /// The bool form has to answer something when the filesystem itself is
-    /// broken, and "absent" is the only choice it has -- which is a lie a
-    /// caller must not act on destructively. Anything that would TEAR DOWN
-    /// state on absence (the document reconciler's removal path) asks here
-    /// instead, so a stalled network mount cannot be mistaken for the user
-    /// deleting their file. Callers that only decorate a listing keep using
-    /// the lenient bool.
+    /// `Ok(false)` means the name is missing or its entry is not a regular
+    /// file, including a symlink. Keep other lookup errors distinct so a
+    /// caller does not discard session state on a failed lookup. Recognized
+    /// Unix transport errors become [`ChanError::RootUnavailable`].
     pub(crate) fn try_exists(&self, rel: &str) -> Result<bool> {
         let (dir, rel_path) = self.resolve_io(rel)?;
         match dir.symlink_metadata(&rel_path) {
@@ -1806,7 +1800,7 @@ impl RootedFs {
                 path: self.root_path.join(&rel_path),
                 reason: error.to_string(),
             }),
-            Err(_) => Ok(false),
+            Err(error) => Err(map_cap_err(error, &rel_path)),
         }
     }
 
@@ -5395,6 +5389,80 @@ mod root_availability_tests {
         let fs = fs_at(dir.path());
         assert!(fs.try_exists("there.md").expect("present"));
         assert!(!fs.try_exists("gone.md").expect("absent is a value"));
+    }
+
+    /// A name under a parent that is a regular file cannot be looked at:
+    /// the look fails with "not a directory", which is an error, not an
+    /// absence.
+    #[cfg(unix)]
+    #[test]
+    fn try_exists_answers_an_error_under_a_parent_that_is_not_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sub"), "a file").expect("seed");
+        let fs = fs_at(dir.path());
+
+        let looked = fs.try_exists("sub/a.md");
+
+        assert!(matches!(looked, Err(ChanError::Io(_))), "{looked:?}");
+    }
+
+    /// A name under a directory the process may not search cannot be looked
+    /// at: the look fails with a permission error, which is an error, not
+    /// an absence.
+    #[cfg(unix)]
+    #[test]
+    fn try_exists_answers_an_error_under_a_parent_it_cannot_search() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Gives the directory its permissions back, also when an assertion
+        /// fails, so the temporary tree can be removed.
+        struct Searchable(std::path::PathBuf);
+        impl Drop for Searchable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("create sub");
+        std::fs::write(sub.join("a.md"), "x").expect("seed");
+        let fs = fs_at(dir.path());
+        let _searchable = Searchable(sub.clone());
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000))
+            .expect("take the directory's permissions");
+        if std::fs::symlink_metadata(sub.join("a.md")).is_ok() {
+            eprintln!("SKIPPED: this process looks through a 0o000 directory");
+            return;
+        }
+
+        let looked = fs.try_exists("sub/a.md");
+
+        assert!(matches!(looked, Err(ChanError::Io(_))), "{looked:?}");
+    }
+
+    /// The look answers `false` for a name that is not there and for one
+    /// that is not a regular file, and `true` for a regular file.
+    #[test]
+    fn try_exists_answers_false_for_absence_and_for_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file.md"), "x").expect("seed");
+        std::fs::create_dir(dir.path().join("folder.md")).expect("folder");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("file.md", dir.path().join("link.md")).expect("link");
+            std::os::unix::fs::symlink("nowhere.md", dir.path().join("dangling.md"))
+                .expect("dangling link");
+        }
+        let fs = fs_at(dir.path());
+        assert!(matches!(fs.try_exists("file.md"), Ok(true)));
+        assert!(matches!(fs.try_exists("gone.md"), Ok(false)));
+        assert!(matches!(fs.try_exists("folder.md"), Ok(false)));
+        #[cfg(unix)]
+        {
+            assert!(matches!(fs.try_exists("link.md"), Ok(false)));
+            assert!(matches!(fs.try_exists("dangling.md"), Ok(false)));
+        }
     }
 
     #[test]
