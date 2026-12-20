@@ -129,7 +129,7 @@ pub use rooted_fs::loaded_text_sha256;
 #[doc(hidden)]
 pub use rooted_fs::look_hooks;
 pub use rooted_fs::StagedWrite;
-pub use rooted_fs::{Look, LookedFile};
+pub use rooted_fs::{ColdTextRead, LargeTextReader, Look, LookedFile};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
@@ -152,3 +152,196 @@ pub use workspace_search::{
     WorkspaceSearchTruncation, WorkspaceSearchWarning, WorkspaceSelector, WorkspaceSelectorKind,
     WorkspaceTraversalDirection, WorkspaceTraversalProfile,
 };
+
+#[cfg(test)]
+mod cold_text_tests {
+    use super::*;
+    use rooted_fs::RootedFs;
+    use std::fs;
+
+    fn fixture() -> (tempfile::TempDir, RootedFs) {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        (root, fs)
+    }
+
+    #[test]
+    fn cold_text_buffers_through_the_limit_and_preserves_raw_bytes() {
+        let (root, fs) = fixture();
+        let mut bytes = vec![b'a'; TEXT_WRITE_LIMIT as usize];
+        bytes[..5].copy_from_slice(b"a\r\nb\r");
+        bytes[fs_ops::TEXT_SNIFF_BYTES] = 0;
+        fs::write(root.path().join("app.service"), &bytes).unwrap();
+        let ColdTextRead::Buffered { content, stat } = fs.read_cold_text("app.service").unwrap()
+        else {
+            panic!("file at the limit was not buffered");
+        };
+        assert_eq!(stat.size, TEXT_WRITE_LIMIT);
+        assert_eq!(content.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn cold_text_distinguishes_binary_from_invalid_utf8_beyond_the_sniff() {
+        let (root, fs) = fixture();
+        let file = root.path().join("blob");
+        fs::write(&file, b"abc\0").unwrap();
+        assert!(matches!(
+            fs.read_cold_text("blob"),
+            Err(ChanError::NotEditableText(_))
+        ));
+        let mut bytes = vec![b'a'; fs_ops::TEXT_SNIFF_BYTES];
+        bytes.push(0xc3);
+        fs::write(&file, bytes).unwrap();
+        assert!(matches!(fs.read_cold_text("blob"), Err(ChanError::Io(_))));
+
+        fs::File::create(file)
+            .unwrap()
+            .set_len(TEXT_WRITE_LIMIT + 1)
+            .unwrap();
+        let ColdTextRead::Large(reader) = fs.read_cold_text("blob").unwrap() else {
+            panic!("large file was buffered");
+        };
+        assert!(matches!(
+            reader.stream(|_| panic!("binary emitted text metadata")),
+            Err(ChanError::NotEditableText(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_text_sniffs_and_reads_the_original_handle_after_replacement() {
+        let (root, fs) = fixture();
+        let file = root.path().join("app.service");
+        fs::write(&file, "original").unwrap();
+        let fresh = root.path().join("replacement");
+        fs::write(&fresh, b"\0").unwrap();
+        let target = file.clone();
+        let _hook = look_hooks::before_chunked_read_first_change_time(&file, move || {
+            fs::rename(fresh, target)
+        });
+        let ColdTextRead::Buffered { content, stat } = fs.read_cold_text("app.service").unwrap()
+        else {
+            panic!("small file was not buffered");
+        };
+        assert_eq!(fs::read(file).unwrap(), b"\0");
+        assert_eq!(content, "original");
+        assert_eq!(stat.size, 8);
+    }
+
+    #[test]
+    fn cold_text_rejects_short_reads_overruns_and_change_time_errors() {
+        let (root, fs) = fixture();
+        let file = root.path().join("note.md");
+        for (start, end, expected) in [(3, 1, "cut short"), (0, 1, "exceeded")] {
+            let writer = fs::File::create(&file).unwrap();
+            writer.set_len(start).unwrap();
+            let _hook = look_hooks::before_chunked_read_first_change_time(&file, move || {
+                writer.set_len(end)
+            });
+            assert!(fs
+                .read_cold_text("note.md")
+                .unwrap_err()
+                .to_string()
+                .contains(expected));
+        }
+        let _hook = look_hooks::before_chunked_read_second_change_time(&file, || {
+            Err(std::io::Error::other("change time unavailable"))
+        });
+        assert!(fs
+            .read_cold_text("note.md")
+            .unwrap_err()
+            .to_string()
+            .contains("change time unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_large_text_keeps_the_open_handle_and_joins_split_characters() {
+        let (root, fs) = fixture();
+        let file = root.path().join("app.service");
+        let mut bytes = vec![b'x'; TEXT_WRITE_LIMIT as usize + 1];
+        for split in [fs_ops::TEXT_SNIFF_BYTES, TEXT_READ_CHUNK_SIZE] {
+            bytes[split - 1..=split].copy_from_slice("\u{e9}".as_bytes());
+        }
+        fs::write(&file, &bytes).unwrap();
+        let ColdTextRead::Large(mut reader) = fs.read_cold_text("app.service").unwrap() else {
+            panic!("large file was buffered");
+        };
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, b"\0").unwrap();
+        let first = reader.text_stat().unwrap().clone();
+        let mut streamed = String::new();
+        let mut meta = None;
+        let mut done = false;
+        reader
+            .stream(|event| {
+                assert!(!done);
+                match event {
+                    TextReadEvent::Meta(stat) => assert!(meta.replace(stat.clone()).is_none()),
+                    TextReadEvent::Chunk(text) => {
+                        assert_eq!(meta.as_ref(), Some(&first));
+                        streamed.push_str(text);
+                    }
+                    TextReadEvent::Done => done = true,
+                }
+                true
+            })
+            .unwrap();
+        assert!(done);
+        assert_eq!(first.size, bytes.len() as u64);
+        assert_eq!(streamed.as_bytes(), bytes);
+    }
+
+    #[test]
+    fn cold_large_text_does_not_finish_a_truncated_stream() {
+        let (root, fs) = fixture();
+        let file = fs::File::create(root.path().join("note.md")).unwrap();
+        file.set_len(TEXT_WRITE_LIMIT + 1).unwrap();
+        let ColdTextRead::Large(reader) = fs.read_cold_text("note.md").unwrap() else {
+            panic!("large file was buffered");
+        };
+        let mut meta = false;
+        let result = reader.stream(|event| {
+            match event {
+                TextReadEvent::Meta(_) => {
+                    meta = true;
+                    file.set_len(1).unwrap();
+                }
+                TextReadEvent::Chunk(_) => {}
+                TextReadEvent::Done => panic!("truncated stream finished"),
+            }
+            true
+        });
+        assert!(meta && result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_hint_checks_target_and_parent_without_a_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, fs) = fixture();
+        let dir = root.path().join("docs");
+        let file = dir.join("note.md");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, "hello").unwrap();
+        // A create followed by unlink changes the directory's mtime even
+        // though no entry survives. The actual preflight is a control.
+        let folder = fs::File::open(&dir).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        folder.set_modified(old).unwrap();
+        let modified = || folder.metadata().unwrap().modified().unwrap();
+        fs.writable_hint("docs/note.md").unwrap();
+        assert!(fs.writable_hint("docs/missing/child.md").is_err());
+        assert!(!dir.join("missing").exists());
+        assert_eq!(modified(), old);
+        fs.ensure_writable("docs/note.md").unwrap();
+        assert_ne!(modified(), old);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(fs.writable_hint("docs/note.md").is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let hint = fs.writable_hint("docs/note.md");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(hint.is_err());
+    }
+}

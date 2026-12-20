@@ -977,6 +977,14 @@ pub struct SidecarListing {
     pub unreadable: Vec<String>,
 }
 
+/// Keep the parent until its last child is visited. Opening the children
+/// eagerly would need one descriptor per sibling in a wide store.
+struct PendingDir {
+    parent: Arc<Dir>,
+    name: String,
+    rel: String,
+}
+
 impl SidecarStore {
     /// Open the store at `dir`, creating the directory when it is absent,
     /// and prove its root's place before anything under it is claimed
@@ -1256,8 +1264,9 @@ impl SidecarStore {
             Ok(path) => path,
             Err(error) => return Outcome::NotDone(error),
         };
-        let walked = split_leaf(&path).and_then(|(dirs, _)| Ok((self.walk_making(&dirs)?.0, dirs)));
-        let (folder, dirs) = match walked {
+        let walked =
+            split_leaf(&path).and_then(|(dirs, leaf)| Ok((self.walk_making(&dirs)?.0, dirs, leaf)));
+        let (folder, dirs, leaf) = match walked {
             Ok(walked) => walked,
             Err(error) => return Outcome::NotDone(error),
         };
@@ -1267,7 +1276,26 @@ impl SidecarStore {
                 format!("writing sidecar record {rel}"),
             ));
         }
-        let stat = match self.fs.write_atomic_stream_into(&folder, rel, kind, feed) {
+        if kind == AtomicWriteKind::Text && !fs_ops::is_editable_text(rel) {
+            use io::Read as _;
+            let mut sample = Vec::with_capacity(fs_ops::TEXT_SNIFF_BYTES);
+            let text = open_regular(&folder, leaf, rel).is_ok_and(|file| {
+                file.is_some_and(|file| {
+                    file.take(fs_ops::TEXT_SNIFF_BYTES as u64)
+                        .read_to_end(&mut sample)
+                        .is_ok()
+                        && fs_ops::looks_like_text(&sample)
+                })
+            });
+            if !text {
+                return Outcome::NotDone(ChanError::NotEditableText(rel.to_string()));
+            }
+        }
+        let named = || self.still_named(&dirs, &folder);
+        let stat = match self
+            .fs
+            .write_atomic_stream_into(&folder, named, rel, kind, feed)
+        {
             Ok(stat) => stat,
             Err(fs_ops::WriteFailure {
                 error,
@@ -1288,6 +1316,76 @@ impl SidecarStore {
             return Outcome::Unknown(moved_away(rel));
         }
         Outcome::Done(stat)
+    }
+
+    /// Replace a disposable cache beside an already published record. The
+    /// caller must be able to recover without it after a crash. No directory
+    /// is created and neither the file nor its directory is synced.
+    ///
+    /// `Done` means the rename succeeded and the directory is still at its
+    /// name. `NotDone` leaves the previous cache untouched. On `Unknown` the
+    /// caller must recheck the file before accounting for its size.
+    pub fn replace_cache(&self, rel: &str, bytes: &[u8]) -> Outcome<()> {
+        use io::Write as _;
+
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let (dirs, leaf) = match split_leaf(&path) {
+            Ok(split) => split,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let limit = self.fs.transfer_max_bytes();
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > limit {
+            return Outcome::NotDone(ChanError::WriteTooLarge {
+                kind: "bytes",
+                size,
+                limit,
+            });
+        }
+        let folder = match self.walk_existing(&dirs) {
+            Ok(Reach::Whole { dir, .. }) => dir,
+            Ok(Reach::Short { .. }) => {
+                return Outcome::NotDone(ChanError::NotFound(format!(
+                    "missing directory for sidecar cache {rel}"
+                )))
+            }
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let failed =
+            |error| ChanError::io_with_context(error, format!("writing sidecar cache {rel}"));
+        let stage = || -> Result<_> {
+            let target = self.fs.writable_in(&folder, &path)?;
+            let destination = if target.stat.is_some() {
+                fs_ops::AtomicWriteDestination::Replace
+            } else {
+                fs_ops::AtomicWriteDestination::Create
+            };
+            reach!(self.root(), rel, CacheStart).map_err(failed)?;
+            let mut tmp = fs_ops::AtomicWriteTemp::new(&*folder, destination).map_err(failed)?;
+            tmp.as_file_mut().write_all(bytes).map_err(failed)?;
+            reach!(self.root(), rel, CacheRename).map_err(failed)?;
+            if !self.still_named(&dirs, &folder) {
+                return Err(moved_away(rel));
+            }
+            self.fs.writable_in(&folder, &path)?;
+            Ok(tmp)
+        };
+        let tmp = match stage() {
+            Ok(tmp) => tmp,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        if let Err(error) =
+            fs_ops::publish_cache(tmp, leaf).and_then(|()| reach!(self.root(), rel, CacheEnd))
+        {
+            return Outcome::Unknown(failed(error));
+        }
+        if !self.still_named(&dirs, &folder) {
+            return Outcome::Unknown(moved_away(rel));
+        }
+        Outcome::Done(())
     }
 
     /// Open one regular file for synchronous reads of at most
@@ -1396,13 +1494,24 @@ impl SidecarStore {
     /// the rest, and the caller knows the listing may be short.
     pub fn list(&self, dir: &str) -> Result<SidecarListing> {
         let mut listing = SidecarListing::default();
-        match self.fs.classify_workspace_path(dir)? {
-            WorkspacePath::Directory(_) => self.list_into(dir, &mut listing)?,
-            WorkspacePath::Missing => {}
-            WorkspacePath::Regular(_) | WorkspacePath::Special(_) => {
-                return Err(ChanError::Io(format!(
-                    "sidecar record directory {dir} is not a directory"
-                )));
+        let path = fs_ops::validate_rel(dir)?;
+        let dirs: Vec<_> = path.iter().collect();
+        let Reach::Whole { dir, rel } = self.walk_existing(&dirs)? else {
+            return Ok(listing);
+        };
+        let mut pending = Vec::new();
+        self.list_into(&dir, &rel, &mut listing, &mut pending)?;
+        while let Some(PendingDir { parent, name, rel }) = pending.pop() {
+            let result = match step(&parent, OsStr::new(&name)) {
+                Ok(Step::Dir(child, _)) => {
+                    self.list_into(&Arc::new(child), &rel, &mut listing, &mut pending)
+                }
+                Ok(Step::Absent | Step::NotDir(_)) => continue,
+                Err(error) => Err(ChanError::from(error)),
+            };
+            if let Err(error) = result {
+                tracing::warn!(dir = rel, %error, "skipping a sidecar record directory");
+                listing.unreadable.push(format!("{rel}/"));
             }
         }
         Ok(listing)
@@ -1451,8 +1560,15 @@ impl SidecarStore {
 
     /// The records under `dir`, which must list; what is under it and
     /// cannot be read is named as unreadable.
-    fn list_into(&self, dir: &str, listing: &mut SidecarListing) -> Result<()> {
+    fn list_into(
+        &self,
+        folder: &Arc<Dir>,
+        dir: &str,
+        listing: &mut SidecarListing,
+        pending: &mut Vec<PendingDir>,
+    ) -> Result<()> {
         let listed = self.fs.list_counted_keeping_reserved(
+            folder,
             dir,
             ListPolicy {
                 hide_internal_top_level: false,
@@ -1469,18 +1585,18 @@ impl SidecarStore {
         }
         for entry in listed.entries {
             let rel = format!("{dir}/{}", entry.name);
-            match self.fs.classify_workspace_path(&rel) {
-                // A temporary the atomic writer made, by its exact shape.
-                Ok(WorkspacePath::Regular(_)) if fs_ops::is_made_temp_name(&entry.name) => {}
-                Ok(WorkspacePath::Regular(_)) => listing.records.push(rel),
-                Ok(WorkspacePath::Directory(_)) => {
-                    if let Err(error) = self.list_into(&rel, listing) {
-                        tracing::warn!(dir = rel, %error, "skipping a sidecar record directory");
-                        listing.unreadable.push(format!("{rel}/"));
-                    }
-                }
-                // Gone since the listing, or not a record.
-                Ok(WorkspacePath::Missing | WorkspacePath::Special(_)) => {}
+            if entry.is_dir {
+                pending.push(PendingDir {
+                    parent: Arc::clone(folder),
+                    name: entry.name,
+                    rel,
+                });
+                continue;
+            }
+            match file_identity::file_at(folder, OsStr::new(&entry.name)) {
+                Ok(Some(_)) if !fs_ops::is_made_temp_name(&entry.name) => listing.records.push(rel),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::warn!(entry = rel, %error, "skipping a sidecar record entry");
                     listing.unreadable.push(rel);
@@ -2135,6 +2251,12 @@ pub mod stages {
         /// the record, before the look that its directory is still at its
         /// name. A failure here is a failure after the rename.
         PublishEnd,
+        /// Before the exclusive create of a cache temporary.
+        CacheStart,
+        /// The temporary holds all bytes. The final checks and rename follow.
+        CacheRename,
+        /// The replacing rename succeeded, before the directory recheck.
+        CacheEnd,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;
@@ -2376,6 +2498,12 @@ mod tests {
             assert!(
                 matches!(created, Outcome::NotDone(ChanError::SpecialFile { .. })),
                 "{name}: {created:?}"
+            );
+            let (writer, cache_rel) = (Arc::clone(&store), rel.clone());
+            let cached = bounded(move || writer.replace_cache(&cache_rel, b"mine"));
+            assert!(
+                matches!(cached, Outcome::NotDone(ChanError::SpecialFile { .. })),
+                "{name}: {cached:?}"
             );
             let remover = Arc::clone(&store);
             let removed = bounded(move || remover.remove_reported(&rel));
@@ -3788,6 +3916,205 @@ mod tests {
 
     fn publish(store: &SidecarStore, rel: &str, bytes: &'static [u8]) -> Outcome<FileStat> {
         store.publish_record(rel, AtomicWriteKind::Bytes, |sink| sink.write_chunk(bytes))
+    }
+
+    const TAIL: &str = "lineage/f/n.md/tail";
+
+    #[test]
+    fn cache_replacement_renames_a_temporary_beside_the_old_file_without_syncing() {
+        let (dir, store) = store();
+        done(publish(&store, "lineage/f/n.md/record", b"record"));
+        done(store.replace_cache(TAIL, b"old"));
+        let folder = store.root().join("lineage/f/n.md");
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(folder.join("tail"), &alias).unwrap();
+
+        #[cfg(unix)]
+        let (operations, _observing) = {
+            use crate::fs_ops::durability_hooks;
+            let thread = std::thread::current().id();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&ops);
+            let guard = durability_hooks::observe(move |op| {
+                if std::thread::current().id() == thread {
+                    log.lock().unwrap().push(op.clone());
+                }
+                Ok(())
+            });
+            (ops, guard)
+        };
+        let held = folder.clone();
+        let (seen, _watching) = watch(&store, move |_, stage| {
+            if stage == Stage::CacheRename {
+                assert_eq!(std::fs::read(held.join("tail"))?, b"old");
+                let temps: Vec<_> = std::fs::read_dir(&held)?
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| fs_ops::is_made_temp_name(name))
+                    .collect();
+                assert_eq!(temps.len(), 1);
+                assert_eq!(std::fs::read(held.join(&temps[0]))?, b"new");
+            }
+            Ok(())
+        });
+        done(store.replace_cache(TAIL, b"new"));
+        assert_eq!(
+            seen.take(),
+            [
+                at(TAIL, Stage::CacheStart),
+                at(TAIL, Stage::CacheRename),
+                at(TAIL, Stage::CacheEnd),
+            ]
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            *operations.lock().unwrap(),
+            [fs_ops::durability_hooks::Op::Publish {
+                dir: fs_ops::durability_hooks::node(&folder).unwrap(),
+                leaf: "tail".into(),
+            }]
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(std::fs::read(alias).unwrap(), b"old");
+        assert_eq!(std::fs::read(folder.join("tail")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cache_failure_keeps_the_old_file_before_rename_and_is_unknown_afterwards() {
+        let (_dir, store) = store();
+        write(&store, TAIL, b"old");
+        for stage in [Stage::CacheStart, Stage::CacheRename, Stage::CacheEnd] {
+            let (seen, _watching) = watch(&store, fail_at(TAIL, stage));
+            let result = store.replace_cache(TAIL, b"new");
+            assert!(seen.take().contains(&at(TAIL, stage)));
+            let expected = if stage == Stage::CacheEnd {
+                assert!(matches!(result, Outcome::Unknown(_)), "{result:?}");
+                b"new"
+            } else {
+                assert!(matches!(result, Outcome::NotDone(_)), "{result:?}");
+                b"old"
+            };
+            assert_eq!(std::fs::read(store.root().join(TAIL)).unwrap(), expected);
+            assert_eq!(
+                std::fs::read_dir(store.root().join("lineage/f/n.md"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    /// Encoding a valid document inserts a component per parent. The
+    /// resulting path exceeds a single Unix pathname and Windows MAX_PATH.
+    #[test]
+    fn deep_lineage_records_and_caches_survive_reopen_and_inventory() {
+        let (dir, store) = store();
+        let parent = format!("{}\u{96ea}", "x".repeat(187));
+        let name = format!("{}.md", "y".repeat(238));
+        assert!(format!("{parent}/").repeat(20).len() + name.len() < 4096);
+        let folder = format!("lineage/{}f/{name}", format!("d/{parent}/").repeat(20));
+        let record = format!("{folder}/record");
+        let tail = format!("{folder}/tail");
+        assert!(folder.len() > 4096);
+        assert!(store.list("lineage").unwrap().records.is_empty());
+        assert_eq!(store.read_strict(&record, 8).unwrap(), StrictRead::Absent);
+        assert!(matches!(
+            store.replace_cache(&tail, b"new"),
+            Outcome::NotDone(_)
+        ));
+        assert!(!store.root().join("lineage").exists());
+
+        done(publish(&store, &record, b"first"));
+        done(store.replace_cache(&tail, b"old"));
+        done(publish(&store, &record, b"second"));
+        done(store.replace_cache(&tail, b"new"));
+        let oversized = vec![0; (1 << 20) + 1];
+        let refused = store.publish_record(&record, AtomicWriteKind::Bytes, |sink| {
+            sink.write_chunk(&oversized)
+        });
+        assert!(matches!(
+            refused,
+            Outcome::NotDone(ChanError::WriteTooLarge { .. })
+        ));
+        assert!(matches!(
+            store.replace_cache(&tail, &oversized),
+            Outcome::NotDone(ChanError::WriteTooLarge { .. })
+        ));
+        let too_long = format!("{folder}/d/{}/record", "x".repeat(256));
+        assert!(matches!(
+            publish(&store, &too_long, b"x"),
+            Outcome::NotDone(_)
+        ));
+        assert!(matches!(
+            store.replace_cache(&too_long, b"x"),
+            Outcome::NotDone(_)
+        ));
+        drop(store);
+
+        let root = dir.path().join("records");
+        let read = SidecarStore::open_existing(root.clone()).unwrap().unwrap();
+        for at in ["lineage", &folder] {
+            let listed = read.list(at).unwrap();
+            assert!(listed.unreadable.is_empty(), "{:?}", listed.unreadable);
+            assert_eq!(sorted(listed.records), [record.clone(), tail.clone()]);
+        }
+        assert_eq!(
+            read.read_strict(&record, 6).unwrap(),
+            StrictRead::Bytes(b"second".to_vec())
+        );
+        assert_eq!(
+            read.read_strict(&tail, 3).unwrap(),
+            StrictRead::Bytes(b"new".to_vec())
+        );
+        drop(read);
+        let store = SidecarStore::open(root, dir.path(), 1 << 20).unwrap();
+        done(store.remove_reported(&tail));
+        done(store.remove_reported(&record));
+        assert!(store.list("lineage").unwrap().records.is_empty());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_link_inside_the_store_is_never_a_path_to_another_history() {
+        let (_dir, store) = store();
+        let record = "lineage/d/real/f/a.md/record";
+        done(publish(&store, record, b"old"));
+        let parent = store.root().join("lineage/d");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", parent.join("alias")).unwrap();
+        #[cfg(windows)]
+        {
+            // A directory junction needs no symlink privilege.
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(&parent)
+                .args(["/D", "/C", "mklink", "/J", "alias", "real"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "creating the junction failed: {status}");
+        }
+        assert!(store.list("lineage/d/alias/f").is_err());
+        let alias = "lineage/d/alias/f/a.md/record";
+        assert!(store.read_strict(alias, 8).is_err());
+        assert!(matches!(
+            publish(&store, alias, b"new"),
+            Outcome::NotDone(_)
+        ));
+        for path in [
+            alias,
+            "lineage/d/alias/f/a.md/tail",
+            "../escape",
+            "lineage/d/real/f/a.md",
+        ] {
+            assert!(
+                matches!(store.replace_cache(path, b"new"), Outcome::NotDone(_)),
+                "{path}"
+            );
+        }
+        let listed = store.list("lineage").unwrap();
+        assert_eq!(listed.records, [record]);
+        assert_eq!(
+            store.read_strict(record, 8).unwrap(),
+            StrictRead::Bytes(b"old".to_vec())
+        );
     }
 
     /// The first publication of a record three new directories down makes

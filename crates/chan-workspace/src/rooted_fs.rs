@@ -472,6 +472,19 @@ impl RootedFs {
                     .map_err(|error| map_cap_err(error, rel_path))?;
             }
         }
+        let target_dir = self.writable_folder(rel_path)?;
+        let probe =
+            fs_ops::AtomicWriteTemp::new(&*target_dir, fs_ops::AtomicWriteDestination::Replace)
+                .map_err(|error| map_cap_err(error, rel_path))?;
+        probe
+            .close()
+            .map_err(|error| map_cap_err(error, rel_path))?;
+        Ok(())
+    }
+
+    /// A reader can inspect permissions without creating the destination
+    /// directory or putting a temporary in it for the watcher to observe.
+    fn writable_folder(&self, rel_path: &std::path::Path) -> Result<Arc<cap_std::fs::Dir>> {
         let parent = rel_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
@@ -494,12 +507,12 @@ impl RootedFs {
                     .display()
             )));
         }
-        let probe =
-            fs_ops::AtomicWriteTemp::new(&*target_dir, fs_ops::AtomicWriteDestination::Replace)
-                .map_err(|error| map_cap_err(error, rel_path))?;
-        probe
-            .close()
-            .map_err(|error| map_cap_err(error, rel_path))?;
+        Ok(target_dir)
+    }
+
+    pub(crate) fn writable_hint(&self, rel: &str) -> Result<()> {
+        self.writable_target(rel)?;
+        self.writable_folder(&self.rel(rel)?)?;
         Ok(())
     }
 
@@ -805,10 +818,12 @@ impl RootedFs {
     /// still names `folder` once the body is synced. A path that names
     /// another folder by then, or none, publishes nothing and is
     /// [`ChanError::WriteConflict`], [`fs_ops::Published::No`]
-    /// ([`fs_ops::stream_and_publish_into`]).
+    /// ([`fs_ops::stream_and_publish_into`]). The caller owns the no-follow
+    /// walk, including the final check and any text sniff at the leaf.
     pub(crate) fn write_atomic_stream_into<F>(
         &self,
         folder: &cap_std::fs::Dir,
+        still_named: impl Fn() -> bool,
         rel: &str,
         kind: AtomicWriteKind,
         feed: F,
@@ -817,7 +832,7 @@ impl RootedFs {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         self.write_reported_in(
-            Some(folder),
+            Some((folder, &still_named)),
             rel,
             kind,
             fs_ops::Publication::Replace,
@@ -826,11 +841,49 @@ impl RootedFs {
         )
     }
 
+    /// Check a sidecar target from the folder the store has already opened.
+    /// The exclusive create of the actual temporary tests write permission.
+    pub(crate) fn writable_in(
+        &self,
+        folder: &cap_std::fs::Dir,
+        path: &std::path::Path,
+    ) -> Result<WritableFile> {
+        self.ensure_root_available()?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?;
+        let stat = match folder.symlink_metadata(leaf) {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                {
+                    use cap_std::fs::MetadataExt as _;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(ChanError::SpecialFile {
+                            kind: "reparse point".into(),
+                            path: path.to_path_buf(),
+                        });
+                    }
+                }
+                Some(writable_target_stat(&metadata, path)?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(map_cap_err(error, path)),
+        };
+        if folder.dir_metadata()?.permissions().readonly() {
+            return Err(ChanError::Io(format!(
+                "destination directory is read-only: {}",
+                path.parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .display()
+            )));
+        }
+        Ok(WritableFile { stat })
+    }
+
     /// The write of both: into `folder` where the caller holds one, else
     /// into the folder the path names when the write opens it.
     fn write_reported_in<F>(
         &self,
-        folder: Option<&cap_std::fs::Dir>,
+        folder: Option<(&cap_std::fs::Dir, &dyn Fn() -> bool)>,
         rel: &str,
         kind: AtomicWriteKind,
         publication: fs_ops::Publication,
@@ -841,47 +894,59 @@ impl RootedFs {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         use fs_ops::WriteFailure;
-        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
+        if folder.is_none() && kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
             return Err(WriteFailure::none(ChanError::NotEditableText(
                 rel.to_string(),
             )));
         }
-        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
+        let path = self.rel(rel).map_err(WriteFailure::none)?;
+        let writable = match folder {
+            Some((folder, _)) => self.writable_in(folder, &path),
+            None => self.ensure_writable(rel),
+        }
+        .map_err(WriteFailure::none)?;
         let destination = if writable.stat.is_some() {
             fs_ops::AtomicWriteDestination::Replace
         } else {
             fs_ops::AtomicWriteDestination::Create
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
-        let (dir, rel_path) = self.resolve_io(rel).map_err(WriteFailure::none)?;
-        let point = self.root_look();
-        let written = match folder {
-            None => fs_ops::stream_and_publish_as(
-                &dir,
-                &rel_path,
-                destination,
-                kind,
-                policy.limit,
-                policy.validate_utf8,
-                publication,
-                durability,
-                &point,
-                feed,
-            ),
-            Some(folder) => fs_ops::stream_and_publish_into(
-                &dir,
-                folder,
-                &rel_path,
-                destination,
-                kind,
-                policy.limit,
-                policy.validate_utf8,
-                publication,
-                durability,
-                &point,
-                feed,
-            ),
+        let root = self.dir();
+        let (dir, target, point) = match folder {
+            None => (&*root, path.as_path(), self.root_look()),
+            Some((folder, still_named)) => {
+                // A sidecar path can exceed the OS path limit. Only the
+                // leaf goes to the writer, with the full walk at commit.
+                let leaf = path
+                    .file_name()
+                    .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
+                let root = &root;
+                let path = &path;
+                let point = fs_ops::PublishPoint {
+                    step: Box::new(|| {}),
+                    root_named: Box::new(move |_| {
+                        if !self.root_path_names(root)? || !still_named() {
+                            return Ok(false);
+                        }
+                        self.writable_in(folder, path)?;
+                        Ok(true)
+                    }),
+                };
+                (folder, std::path::Path::new(leaf), point)
+            }
         };
+        let written = fs_ops::stream_and_publish_as(
+            dir,
+            target,
+            destination,
+            kind,
+            policy.limit,
+            policy.validate_utf8,
+            publication,
+            durability,
+            &point,
+            feed,
+        );
         written.map_err(|failure| WriteFailure {
             error: self.write_failed(rel, &policy, failure.error),
             published: failure.published,
@@ -891,7 +956,14 @@ impl RootedFs {
         // Do not report that unreachable commit as success.
         self.ensure_root_available()
             .map_err(WriteFailure::unknown)?;
-        self.stat(rel).map_err(WriteFailure::unknown)
+        match folder {
+            None => self.stat(rel),
+            Some(_) => dir
+                .symlink_metadata(target)
+                .map(|metadata| file_stat_from_cap(&metadata))
+                .map_err(|error| map_cap_err(error, &path)),
+        }
+        .map_err(WriteFailure::unknown)
     }
 
     /// Create the file `rel` from caller-fed chunks, only where nothing has
@@ -1385,6 +1457,161 @@ impl RootedFs {
         Ok(())
     }
 
+    /// Decide whether to buffer from the handle's stat alone. A caller can
+    /// release its path lock before even the sniff of a larger file.
+    pub(crate) fn read_cold_text(&self, rel: &str) -> Result<ColdTextRead> {
+        self.ensure_root_available()?;
+        let (dir, path) = self.resolve_io(rel)?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?;
+        let folder = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => Arc::new(dir.open_dir(parent).map_err(|e| map_cap_err(e, &path))?),
+            None => dir,
+        };
+        let named = folder
+            .symlink_metadata(leaf)
+            .map_err(|e| map_cap_err(e, &path))?;
+        regular_file(&named, rel, &path)?;
+        let file = open_to_look(&folder, leaf).map_err(|e| map_cap_err(e, &path))?;
+        let meta = file.metadata()?;
+        regular_file(&meta, rel, &path)?;
+        let changed = self.chunked_read_change_time(&file, &meta, rel, LookStat::First)?;
+        let mut reader = LargeTextReader {
+            file,
+            stat: file_stat_from_cap(&meta),
+            changed,
+            rel: rel.to_owned(),
+            pending: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            hook_path: self.root_path.join(rel),
+        };
+        if reader.stat.size > crate::TEXT_WRITE_LIMIT {
+            return Ok(ColdTextRead::Large(reader));
+        }
+        reader.fill(reader.stat.size as usize)?;
+        reader.finish()?;
+        reader.text_stat()?;
+        let content = String::from_utf8(reader.pending)
+            .map_err(|_| ChanError::Io(format!("invalid UTF-8 in editable text file: {rel}")))?;
+        Ok(ColdTextRead::Buffered {
+            content,
+            stat: reader.stat,
+        })
+    }
+}
+
+/// A disk text read split at [`crate::TEXT_WRITE_LIMIT`] to bound the
+/// amount a caller must read while serializing access to the path.
+#[derive(Debug)]
+pub enum ColdTextRead {
+    /// The whole, verified UTF-8 file, preserving line endings.
+    Buffered { content: String, stat: FileStat },
+    /// The same handle that supplied the size, still at byte zero.
+    Large(LargeTextReader),
+}
+
+/// A large file opened by [`crate::Workspace::read_cold_text`]. Its
+/// editable-text gate runs on this handle when the caller resumes.
+#[derive(Debug)]
+pub struct LargeTextReader {
+    file: cap_std::fs::File,
+    stat: FileStat,
+    changed: Option<(i64, i64)>,
+    rel: String,
+    pending: Vec<u8>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    hook_path: std::path::PathBuf,
+}
+
+impl LargeTextReader {
+    /// Check the text gate before reporting an oversized file. Keep any
+    /// bytes needed for the sniff so [`Self::stream`] can deliver them.
+    pub fn text_stat(&mut self) -> Result<&FileStat> {
+        if !fs_ops::is_editable_text(&self.rel) {
+            let len = self.stat.size.min(fs_ops::TEXT_SNIFF_BYTES as u64) as usize;
+            if self.pending.len() < len {
+                self.fill(len)?;
+            }
+            if !fs_ops::looks_like_text(&self.pending[..len]) {
+                return Err(ChanError::NotEditableText(self.rel.clone()));
+            }
+        }
+        Ok(&self.stat)
+    }
+
+    /// Emit the opened file's metadata, UTF-8 chunks and, only after the
+    /// exact byte count and final stat agree, `Done`. Returning false stops
+    /// the read without error or further events.
+    pub fn stream(mut self, mut on_event: impl FnMut(TextReadEvent<'_>) -> bool) -> Result<()> {
+        const _: () = assert!(crate::TEXT_READ_CHUNK_SIZE > fs_ops::TEXT_SNIFF_BYTES);
+        if !on_event(TextReadEvent::Meta(self.text_stat()?)) {
+            return Ok(());
+        }
+        let mut remaining = self.stat.size - self.pending.len() as u64;
+        while remaining > 0 {
+            let len = remaining.min((crate::TEXT_READ_CHUNK_SIZE - self.pending.len()) as u64);
+            self.fill(self.pending.len() + len as usize)?;
+            remaining -= len;
+            if !emit_valid_utf8_chunks(&self.rel, &mut self.pending, &mut on_event)? {
+                return Ok(());
+            }
+        }
+        self.finish()?;
+        if !self.pending.is_empty() {
+            return Err(ChanError::Io(format!(
+                "invalid UTF-8 in editable text file: {}",
+                self.rel
+            )));
+        }
+        let _ = on_event(TextReadEvent::Done);
+        Ok(())
+    }
+
+    /// Retain any sniffed prefix or unfinished UTF-8 character.
+    fn fill(&mut self, len: usize) -> Result<()> {
+        use std::io::Read;
+        let additional = len - self.pending.len();
+        self.pending.reserve_exact(additional);
+        self.file
+            .by_ref()
+            .take(additional as u64)
+            .read_to_end(&mut self.pending)?;
+        if self.pending.len() != len {
+            return Err(ChanError::Io(format!(
+                "{} was cut short while it was read",
+                self.rel
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check EOF explicitly even for a zero-size stat. A file replaced
+    /// while open can lose its last link and change time without a write.
+    fn finish(&mut self) -> Result<()> {
+        use std::io::Read;
+        if self.file.read(&mut [0])? != 0 {
+            return Err(ChanError::Io(format!(
+                "{} exceeded its stated size",
+                self.rel
+            )));
+        }
+        let end = self.file.metadata()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_chunked_read_change_time(&self.hook_path, LookStat::Second)?;
+        let changed = change_time_queried(&self.file, &end)? != self.changed;
+        if end.len() != self.stat.size
+            || mtime_ns_cap(&end) != self.stat.mtime_ns
+            || (changed && still_linked(&self.file, &end))
+        {
+            return Err(ChanError::Io(format!(
+                "{} was written while it was read",
+                self.rel
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl RootedFs {
     /// Look at the file `rel` names ([`Look`]): absent, no look, cannot be
     /// read, or present and read whole through one handle between two
     /// stats that agree. It never follows a final symlink and never blocks
@@ -1858,31 +2085,40 @@ impl RootedFs {
     /// because they could not be read: an entry error, or a type that could
     /// not be read. A name the policy skips is not counted.
     pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
-        self.list_entries(rel, policy, true)
+        self.list_entries(None, rel, policy, true)
     }
 
     /// [`list_counted`](Self::list_counted) that skips no name of the atomic
     /// writer's reserved namespace, for a tree whose own names may begin with
     /// its prefix and whose owner tells the writer's temporaries apart by
     /// their exact shape ([`fs_ops::is_made_temp_name`]): the editor-session
-    /// store's.
+    /// store's. List the handle its no-follow walk opened, even when the
+    /// store-relative path is too long to open in a single call.
     pub(crate) fn list_counted_keeping_reserved(
         &self,
+        folder: &cap_std::fs::Dir,
         rel: &str,
         policy: ListPolicy,
     ) -> Result<Listed> {
-        self.list_entries(rel, policy, false)
+        self.list_entries(Some(folder), rel, policy, false)
     }
 
     /// The listing of both, skipping every name of the reserved namespace
     /// where `hide_reserved` says so.
-    fn list_entries(&self, rel: &str, policy: ListPolicy, hide_reserved: bool) -> Result<Listed> {
+    fn list_entries(
+        &self,
+        folder: Option<&cap_std::fs::Dir>,
+        rel: &str,
+        policy: ListPolicy,
+        hide_reserved: bool,
+    ) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
         let rel_path = if at_root { None } else { Some(self.rel(rel)?) };
-        let read = match &rel_path {
-            None => self.dir().read_dir("."),
-            Some(rel_path) => self.dir().read_dir(rel_path),
+        let read = match (folder, &rel_path) {
+            (Some(folder), _) => folder.entries(),
+            (None, None) => self.dir().read_dir("."),
+            (None, Some(rel_path)) => self.dir().read_dir(rel_path),
         }
         .map_err(ChanError::from)?;
         #[cfg(any(test, feature = "test-hooks"))]

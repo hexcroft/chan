@@ -2327,6 +2327,14 @@ impl Workspace {
         self.fs.ensure_writable(rel)
     }
 
+    /// Whether the target and its existing parent look writable, without
+    /// creating a directory or temporary. A future exclusive create can
+    /// still fail, for example under an ACL. Use [`Self::ensure_writable`]
+    /// to preflight a write.
+    pub fn writable_hint(&self, rel: &str) -> bool {
+        self.fs.writable_hint(rel).is_ok()
+    }
+
     /// The file a write at `rel` would replace, judged as
     /// [`ensure_writable`](Self::ensure_writable) judges its target, by a
     /// look that makes no folder: for a caller that judges a write before it
@@ -2550,6 +2558,15 @@ impl Workspace {
     /// for optimistic-concurrency editor saves.
     pub fn read_text_with_stat(&self, rel: &str) -> Result<(String, FileStat)> {
         self.fs.read_text_with_stat(rel)
+    }
+
+    /// Open a disk document once. Through [`TEXT_WRITE_LIMIT`] this returns
+    /// the exact UTF-8 bytes and their open-handle stat after checking EOF,
+    /// size, modification time and change time as in the chunked read.
+    /// For larger files the caller can release any path lock before
+    /// checking the text gate or streaming from the same handle.
+    pub fn read_cold_text(&self, rel: &str) -> Result<crate::ColdTextRead> {
+        self.fs.read_cold_text(rel)
     }
 
     /// Read at most `max_bytes` of UTF-8 text from the start of a file,
