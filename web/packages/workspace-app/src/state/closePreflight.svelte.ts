@@ -1853,6 +1853,15 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
     // Take over the writes before releasing any overlapping close, so its
     // release cannot rearm autosave.
     holdPageWrites(op);
+    retireReceipts();
+    if (frozen !== null) {
+      if (frozen.leaseTimer !== null) clearTimeout(frozen.leaseTimer);
+      if (frozen.backstopTimer !== null) clearTimeout(frozen.backstopTimer);
+      frozen.leaseTimer = null;
+      frozen.backstopTimer = null;
+      // A late renewal or discard must not act on the cancelled lease.
+      frozen.leaseUntil = null;
+    }
     if (slot !== null && slot.owner === "local") {
       // A tab or pane close can hold a narrower barrier. Retire it before
       // taking the page so its next check and cleanup find no operation.

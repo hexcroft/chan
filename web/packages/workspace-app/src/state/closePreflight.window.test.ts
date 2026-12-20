@@ -1768,6 +1768,76 @@ describe("handoffs to the host's own question", () => {
     expectDeparture(b, dirty ? ["t1", "t2"] : ["t1"]);
   });
 
+  test("Detach retires a completed host receipt and its timer without rearming autosave", async () => {
+    const b = await boot();
+    const detach = await pendingDetach(b);
+    const report = await hostReported(b, "quit-1", "quit");
+    expect(report.phase).toBe("done");
+    expect(b.p.tabs.classicWriteSuspended(life(b.p))).toBe(true);
+    const timers = vi.getTimerCount();
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    const armed = scheduled.mock.calls.length;
+    scheduled.mockRestore();
+
+    const holder = b.barrier.closeBarrierOp()!;
+    expect({
+      cancelled: timers - vi.getTimerCount(),
+      armed,
+      held: b.p.tabs.classicWriteSuspended(life(b.p)),
+      otherHold: b.p.tabs.classicWriteSuspended(life(b.p), holder),
+    }).toEqual({ cancelled: 1, armed: 0, held: true, otherHold: false });
+    hostFreeze(b, report, "agg-late");
+    await settled(b);
+    expect(lastReply().status).toBe("stale");
+    expectDeparture(b);
+  });
+
+  test.each([
+    ["short lease", false],
+    ["backstop", true],
+  ] as const)("Detach cancels the host discard's %s and keeps the page frozen", async (_timer, committed) => {
+    const b = await boot();
+    const detach = await pendingDetach(b);
+    const report = await hostReported(b, "detach-1");
+    hostFreeze(b, report, "agg-1", { intent: "discard", disarmShortLease: false });
+    await settled(b);
+    expect(lastReply()).toMatchObject({ status: "frozen_ok", shortLeaseDisarmed: false });
+    const commit = {
+      disarmShortLease: true,
+      deadHostBackstopMs: 180000,
+      expectedDocumentEditRevision: report.documentEditRevision,
+      targets: lastReply().verifiedTargets,
+    };
+    if (committed) {
+      step(b, "commit_discard", "agg-1", commit);
+      await settled(b);
+      expect(lastReply().status).toBe("discarded_ok");
+    }
+    const timers = vi.getTimerCount();
+    detach.resolve({ outcome: "detached" });
+    await settled(b);
+    expect(timers - vi.getTimerCount()).toBe(1);
+    expectDeparture(b);
+
+    // Only a duplicate of an already committed discard can still succeed.
+    const replies = host.replies().length;
+    step(b, "renew_lease", "agg-1", { leaseMs: 6000 });
+    step(b, "commit_discard", "agg-1", commit);
+    step(b, "resume_and_restore", "agg-1");
+    await settled(b);
+    const refused = { status: "error", reasons: ["not-frozen"] };
+    expect(host.replies().slice(replies)).toMatchObject([
+      refused,
+      committed ? { status: "discarded_ok", verifiedTargets: commit.targets } : refused,
+    ]);
+    expect(recoveryKeys()).toHaveLength(committed ? 0 : 1);
+    expect(b.p.copies.isWriteFenced(life(b.p))).toBe(committed);
+    expect(b.p.tabs.classicWriteSuspended(life(b.p))).toBe(true);
+    expectDeparture(b);
+  });
+
   test("Detach offers recovery for a tab first edited during the handoff and frozen by the host", async () => {
     const b = await boot([{}]);
     const detach = await pendingDetach(b);
