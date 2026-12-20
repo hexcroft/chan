@@ -36010,6 +36010,51 @@ mod tests {
             );
         }
 
+        /// The pending overwrite captured version 2. Even if another edit
+        /// advances the conflict to 3, the second request republishes 2.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_landed_overwrite_is_judged_by_its_version_after_a_push() {
+            let mut answers = Vec::new();
+            for version in [3, 2] {
+                let name = "advanced.md";
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (handle, mut frames, session) = conflicted(&fx, name).await;
+                let seam = AfterRename::new(&fx, name);
+                let first = bounded(overwriting(&session, &fx)).await.unwrap();
+                assert_eq!(first, Resolution::Failed);
+                assert_eq!(seam.seen(), (1, true));
+                assert_eq!(
+                    push(&handle, &fx, 2, json!([17, [0, "!"]])).await,
+                    "acknowledged"
+                );
+                let mut chosen = shown(&session);
+                assert_eq!(chosen.version, Some(3));
+                assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+                assert_eq!(
+                    intent_in_store(&fx, name),
+                    Some(journal::Intent::of(2, HEAD))
+                );
+                chosen.version = Some(version);
+                drain(&mut frames);
+                let (_fault, failed) =
+                    failing_every(&fx, &[Stage::PublishStart], store_name(name, "json"));
+                let answer = bounded(choosing(&session, &fx, chosen)).await.unwrap();
+                assert!(failed.load(Ordering::SeqCst) > 0);
+                assert_eq!(note(&session), Some(IntentNote::Published));
+                assert_eq!(seam.seen().0, 2);
+                let snapshots = drain(&mut frames)
+                    .iter()
+                    .filter(|frame| frame["type"] == "snapshot")
+                    .count();
+                answers.push((version, answer, snapshots));
+            }
+            assert_eq!(
+                answers,
+                [(3, Resolution::Stale, 0), (2, Resolution::Resolved, 1)],
+                "(version named, answer, snapshots)"
+            );
+        }
+
         /// A second request over an overwrite answered `Unknown` after its
         /// rename settles that intent first, in the request: its look finds
         /// the intent's bytes and publishes them again, which lands and ends
