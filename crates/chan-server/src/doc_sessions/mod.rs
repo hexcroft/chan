@@ -2241,23 +2241,31 @@ impl MergedText {
 /// dirty one, whose last durable text is `dirty_baseline`, takes the
 /// three-way merge within `merge` or, on overlapping edits or past that
 /// budget, the conflict. A merge whose result is `disk` is an adoption: it
-/// leaves the session clean over the file. The update that turns the
-/// authority into what it takes is diffed within `diff`.
+/// leaves the session clean over the file. Every text the fold would have
+/// the session hold, `disk` and a merge's result, is one `takes` admits, or
+/// the fold is the conflict. The update that turns the authority into what
+/// it takes is diffed within `diff`.
 fn plan_disk_fold(
     authority: &str,
     disk: &str,
     dirty_baseline: Option<&str>,
+    takes: impl Fn(&str) -> bool,
     merge: DiffBudget,
     diff: DiffBudget,
 ) -> DiskFold {
+    if !takes(disk) {
+        return DiskFold::Conflict;
+    }
     match dirty_baseline {
         Some(baseline) if disk != authority => {
             match merge_text_snapshots(baseline, authority, disk, merge).map(normalize_lf) {
                 Some(merged) if merged == disk => {
                     DiskFold::Adopt(Some(synthetic_changes(authority, disk, DISK_CLIENT, diff)))
                 }
-                Some(merged) => DiskFold::Merged(MergedText::new(authority, merged, diff)),
-                None => DiskFold::Conflict,
+                Some(merged) if takes(&merged) => {
+                    DiskFold::Merged(MergedText::new(authority, merged, diff))
+                }
+                _ => DiskFold::Conflict,
             }
         }
         _ => DiskFold::Adopt(
@@ -5001,23 +5009,28 @@ impl DocSession {
     }
 
     /// Plan a disk fold on a blocking thread from the session as `key`,
-    /// `authority` and `dirty_baseline` saw it, its job owning the caller's
-    /// `io_lock` guard `io` while it runs and answering it back. None when
-    /// the blocking task failed.
+    /// `authority` and `dirty_baseline` saw it, admitting what it would
+    /// have the session hold under `budget`, the write budget the fold
+    /// leaves ([`admitted_within`]), its job owning the caller's `io_lock`
+    /// guard `io` while it runs and answering it back. None when the
+    /// blocking task failed.
     async fn fold_off_lock(
         &self,
         key: FoldKey,
         authority: String,
         dirty_baseline: Option<String>,
         disk: String,
+        budget: u64,
         io: IoGuard,
     ) -> (Option<PreparedFold>, IoGuard) {
+        let path = self.path.clone();
         let (fold, io) = self
             .off_lock_held(io, move || {
                 plan_disk_fold(
                     &authority,
                     &disk,
                     dirty_baseline.as_deref(),
+                    |text| admitted_within(&path, budget, text),
                     DiffBudget::OffLock,
                     DiffBudget::OffLock,
                 )
@@ -5415,6 +5428,13 @@ impl DocSession {
     ///   next reconcile.
     /// - The conflict is entered at the decision and recorded by a rebase
     ///   ([`Self::rebase_held`]).
+    ///
+    /// Every text a fold would have the session hold, the disk text and a
+    /// merge's result, is admitted under the write budget the fold leaves,
+    /// the file's size past the 2 MiB limit ([`admitted_within`]): within it,
+    /// and its record over itself fits. A fold that would hold one that is
+    /// not enters the conflict over the file's text, its own hash and time,
+    /// as over any divergent text, and a removed session stays removed.
     async fn merge_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -5434,6 +5454,7 @@ impl DocSession {
             return io;
         };
         let stat = &stat;
+        let budget = semantic_write_budget(Some(stat.size));
         let mut prepared: Option<PreparedFold> = None;
         let mut attempts = 0;
         let mut held: Option<SlotHeld> = None;
@@ -5453,12 +5474,25 @@ impl DocSession {
                         &st.text,
                         &disk_text,
                         dirty_baseline,
+                        |text| admitted_within(&self.path, budget, text),
                         DiffBudget::OffLock,
                         DiffBudget::UnderLock,
                     )),
                     _ => None,
                 };
                 match fold {
+                    // A removed session let its text go with its file: a
+                    // text it does not admit is not taken, and a conflict
+                    // over it would bring the text it let go back.
+                    Some(DiskFold::Conflict)
+                        if matches!(st.session_state, SessionState::Removed) =>
+                    {
+                        tracing::debug!(
+                            path = %self.path,
+                            "a removed session's file holds a text it does not admit; it stays removed"
+                        );
+                        return io;
+                    }
                     Some(fold) => match held.take() {
                         None => {
                             prepared = Some(PreparedFold { key, fold });
@@ -5491,7 +5525,14 @@ impl DocSession {
                 Fold::Plan(key, authority, dirty_baseline) => {
                     held = None;
                     let (next, back) = self
-                        .fold_off_lock(key, authority, dirty_baseline, disk_text.clone(), io)
+                        .fold_off_lock(
+                            key,
+                            authority,
+                            dirty_baseline,
+                            disk_text.clone(),
+                            budget,
+                            io,
+                        )
                         .await;
                     (prepared, io) = (next, back);
                     attempts += 1;
@@ -5798,6 +5839,12 @@ impl DocSession {
     /// other copy of what the file may hold. An invalidation `NotDone`, or a
     /// sync that fails, refuses the reload with nothing changed; `Unknown`
     /// commits all the same.
+    ///
+    /// A file whose text the session does not admit under the write budget
+    /// the file's size leaves ([`admitted_within`]) refuses the reload with
+    /// nothing changed, as a file it cannot read does, once the reload's
+    /// other refusals (frozen editors, a close, a stale choice) are checked:
+    /// a frozen reload is told so, and may be sent again.
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -5869,6 +5916,33 @@ impl DocSession {
         };
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
+        if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
+            return (refused, io);
+        }
+        // The disk text is what the session would hold, under the write
+        // budget the file's size leaves: one it does not admit is not taken.
+        // Past about 4 MiB of budget its count serializes the whole text, so
+        // it runs on the blocking pool.
+        let (path, budget) = (
+            self.path.clone(),
+            semantic_write_budget(Some(disk_stat.size)),
+        );
+        let counted = tokio::task::spawn_blocking(move || {
+            let admitted = admitted_within(&path, budget, &disk_text);
+            (disk_text, admitted)
+        })
+        .await;
+        let disk_text = match counted {
+            Ok((disk_text, true)) => disk_text,
+            Ok((_, false)) => {
+                tracing::warn!(
+                    path = %self.path,
+                    "a reload's disk text is not admitted; the reload is refused"
+                );
+                return (Resolution::Failed, io);
+            }
+            Err(_) => return (Resolution::Failed, io),
+        };
         // The update is diffed off the state lock and committed while the
         // authority is still the text it was diffed against; otherwise it is
         // diffed again, and after `OFF_LOCK_ATTEMPTS` lost races under the
@@ -7052,6 +7126,16 @@ fn admitted(path: &str, write_budget: u64, text: &str) -> bool {
         RecoveryState::Dirty,
     );
     recovery::admits(&frame, text)
+}
+
+/// Whether a session of `path` may take `text` in from its file under
+/// `write_budget`, the write budget the change that takes it leaves (the
+/// file's size, past the 2 MiB limit): the text is within that budget, and
+/// admitted under it ([`admitted`]), as every text within a budget of up to
+/// about 4 MiB is ([`recovery::admits_any_within`]).
+fn admitted_within(path: &str, write_budget: u64, text: &str) -> bool {
+    text.len() as u64 <= write_budget
+        && (recovery::admits_any_within(write_budget) || admitted(path, write_budget, text))
 }
 
 /// `record` with its journal's replayed `head` as its authority: the head's
@@ -23350,6 +23434,56 @@ mod tests {
             (st.write_budget.budget(), st.write_budget.caps())
         }
 
+        /// A merge is admitted under, and leaves the session, the write
+        /// budget its file's size gives, neither the budget the session held
+        /// nor the smaller limit a sticky cap set over it: the file it read is
+        /// the one its next flush meets. Over a file of 2.5 MiB whose outside
+        /// edit makes it 3 MiB, with a cap of the local text's size standing,
+        /// the merge is taken, its budget is the file's with no cap left, and
+        /// its record carries that budget, so the pair is current once it
+        /// commits.
+        #[tokio::test]
+        async fn a_merge_takes_the_write_budget_its_file_leaves() {
+            let limit = TEXT_WRITE_LIMIT as usize;
+            let base = format!("head\n{}\ntail\n", "x".repeat(limit / 4 * 5));
+            let local = base.replacen("head\n", "h\n", 1);
+            let disk = base.replacen("tail\n", &format!("tail {}\n", "y".repeat(limit / 4)), 1);
+            let merged = disk.replacen("head\n", "h\n", 1);
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &base).unwrap();
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", &local).unwrap();
+            latch_sticky(&session, local.len() as u64);
+            let (held, (_, sticky)) = budget_and_caps(&session);
+            let under = session.lock_state().write_limit();
+            assert!(
+                held == base.len() as u64
+                    && sticky == Some(local.len() as u64)
+                    && under == local.len() as u64
+                    && merged.len() > base.len()
+                    && merged.len() < disk.len(),
+                "fixture: the session holds the file's size and a smaller sticky cap, \
+                 and the merge is past both and within the grown file"
+            );
+            std::fs::write(fx.root.path().join("a.md"), &disk).unwrap();
+            fx.advance_mtime("a.md");
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (text == merged, state),
+                (true, "dirty"),
+                "(the merge taken, the session's state)"
+            );
+            assert_eq!(
+                budget_and_caps(&session),
+                (disk.len() as u64, (None, None)),
+                "(its budget the file's size, no cap standing)"
+            );
+            assert!(current(&session), "its pair current");
+        }
+
         /// The record a merge publishes ahead of its commit carries the write
         /// budget its file's size gives, never the budget the session held
         /// nor a cap: a cap stays in memory, and the merge's commit writes
@@ -23399,6 +23533,86 @@ mod tests {
                 "(its budget the file's size, no cap standing)"
             );
             assert!(current(&session), "its pair current");
+        }
+
+        /// A reload is admitted under the write budget its file's size gives,
+        /// not under the smaller limit a sticky cap set over the session: the
+        /// text it takes is the file's own. Over a file of 2.5 MiB that
+        /// another program makes 3 MiB, with a cap of 2.5 MiB standing, the
+        /// reload takes the file, and leaves its budget with no cap.
+        #[tokio::test]
+        async fn a_reload_is_admitted_under_its_files_budget_past_a_sticky_cap() {
+            let limit = TEXT_WRITE_LIMIT as usize;
+            let file = "x".repeat(limit / 4 * 5);
+            let disk = format!("{file}{}", "y".repeat(limit / 4));
+            let fx = fixture(&[]);
+            let (_handle, session) = clean_over(&fx, &file, &disk).await;
+            latch_sticky(&session, file.len() as u64);
+            let under = session.lock_state().write_limit();
+            assert!(
+                under == file.len() as u64 && (disk.len() as u64) > under,
+                "fixture: the file's text past the limit the sticky cap leaves"
+            );
+            let resolution = bounded(session.reload_from_disk(
+                &fx.workspace,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (resolution, text == disk, state),
+                (Resolution::Resolved, true, "clean"),
+                "(the reload, the file's text taken, the session's state)"
+            );
+            assert_eq!(
+                budget_and_caps(&session),
+                (disk.len() as u64, (None, None)),
+                "(its budget the file's size, no cap standing)"
+            );
+        }
+
+        /// A merge whose text is within the write budget its file leaves but
+        /// whose record over itself would not fit is not taken: the session
+        /// enters the conflict over the file's text. Each side holds 2.5 MiB
+        /// of control characters, six bytes each in a record, in the line the
+        /// other leaves alone, so each side's record fits and the merge's,
+        /// holding both, does not.
+        #[tokio::test]
+        async fn a_merge_whose_record_would_not_fit_enters_the_conflict() {
+            let side = 2560 * 1024;
+            let base = format!(
+                "{}\n{}\n{}",
+                "p".repeat(side),
+                "a".repeat(64 * 1024),
+                "q".repeat(side)
+            );
+            let local = base.replacen(&"p".repeat(side), &"\u{1}".repeat(side), 1);
+            let disk = base.replacen(&"q".repeat(side), &"\u{1}".repeat(side), 1);
+            let merged = local.replacen(&"q".repeat(side), &"\u{1}".repeat(side), 1);
+            let budget = disk.len() as u64;
+            assert!(
+                merged.len() as u64 <= budget
+                    && !admitted("a.md", budget, &merged)
+                    && admitted("a.md", budget, &local)
+                    && admitted("a.md", budget, &disk),
+                "fixture: the merge within the budget and not admitted, each side admitted"
+            );
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &base).unwrap();
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", &local).unwrap();
+            std::fs::write(fx.root.path().join("a.md"), &disk).unwrap();
+            fx.advance_mtime("a.md");
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (text == local, state, side_of(&session)),
+                (true, "conflicted", Some(content_hash(&disk))),
+                "(the session's own text kept, its state, its side)"
+            );
         }
 
         /// A session an attach built from a dirty pair of `path`, whose file
@@ -23622,6 +23836,176 @@ mod tests {
                 "((the step held, the merge cancelled, (the session, the slot, the record, \
                  marked) once the job let go), (the close's publications refused, its \
                  losses), (what a later session serves, the drafts, the pair, marked))"
+            );
+        }
+
+        /// A live merge whose text is over the write budget it would leave,
+        /// the file's size, is not taken: the session enters the conflict
+        /// over the file's text, its own text kept within its budget.
+        #[tokio::test]
+        async fn a_live_merge_over_the_budget_it_would_leave_enters_the_conflict() {
+            let limit = TEXT_WRITE_LIMIT as usize;
+            let base = format!("head\n{}\ntail\n", "x".repeat(limit - 51));
+            let local = base.replacen("head\n", "head 0123456789012345678901234567890\n", 1);
+            let disk = base.replacen("tail\n", "tail 0123456789012345678901234567890\n", 1);
+            assert!(
+                local.len() <= limit
+                    && disk.len() <= limit
+                    && local.len() + disk.len() - base.len() > limit,
+                "fixture: each side within the budget, both together over it"
+            );
+            let fx = fixture(&[("a.md", base.as_str())]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", &local).unwrap();
+            fx.external_write("a.md", &disk);
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            let within = {
+                let st = session.lock_state();
+                st.text.len() as u64 <= st.write_budget.budget()
+            };
+            assert_eq!(
+                (text == local, state, side_of(&session), within),
+                (true, "conflicted", Some(content_hash(&disk)), true),
+                "(the session's own text kept, its state, its side, within its budget)"
+            );
+        }
+
+        /// A text of control characters shorter than the file's 4.5 MiB of
+        /// `a`, under a budget past which a text is counted, whose record a
+        /// session could not write: each holds six bytes in a record.
+        fn not_admitted() -> (String, String) {
+            let file = "a".repeat(4608 * 1024);
+            let control = "\u{1}".repeat(4352 * 1024);
+            assert!(
+                !admitted("a.md", control.len() as u64, &control)
+                    && !recovery::admits_any_within(control.len() as u64),
+                "fixture: the control text is not admitted under its own size"
+            );
+            (file, control)
+        }
+
+        /// A clean session over `file` in `fx`, attached, and its file then
+        /// written with `text` by another program.
+        async fn clean_over(
+            fx: &Fixture,
+            file: &str,
+            text: &str,
+        ) -> (DocAttachHandle, Arc<DocSession>) {
+            std::fs::write(fx.root.path().join("a.md"), file).unwrap();
+            let (handle, _frames) = attached(fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            std::fs::write(fx.root.path().join("a.md"), text).unwrap();
+            fx.advance_mtime("a.md");
+            (handle, session)
+        }
+
+        /// A clean session whose file comes to hold a text it does not admit
+        /// does not adopt it: it enters the conflict over the file's own
+        /// hash and time, as over any divergent text, and records it.
+        #[tokio::test]
+        async fn a_clean_session_enters_the_conflict_over_a_disk_text_it_does_not_admit() {
+            let (file, control) = not_admitted();
+            let fx = fixture(&[]);
+            let (_handle, session) = clean_over(&fx, &file, &control).await;
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            let held = match &session.lock_state().session_state {
+                SessionState::Conflicted(conflict) => {
+                    Some((conflict.disk_version, conflict.disk_mtime_ns))
+                }
+                _ => None,
+            };
+            assert_eq!(
+                (text == file, state, held, super::census::record_says(&fx)),
+                (
+                    true,
+                    "conflicted",
+                    Some((
+                        content_hash(&control),
+                        fx.workspace.stat("a.md").unwrap().mtime_ns
+                    )),
+                    Some(("conflicted", Some(content_hash(&control))))
+                ),
+                "(the session's own text kept, its state, the side it holds (hash, time), \
+                 what its record says)"
+            );
+        }
+
+        /// A reload whose file holds a text the session does not admit is
+        /// refused, and the session is as it was.
+        #[tokio::test]
+        async fn a_reload_refuses_a_disk_text_it_does_not_admit() {
+            let (file, control) = not_admitted();
+            let fx = fixture(&[]);
+            let (_handle, session) = clean_over(&fx, &file, &control).await;
+            let resolution = bounded(session.reload_from_disk(
+                &fx.workspace,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (resolution, text == file, state),
+                (Resolution::Failed, true, "clean"),
+                "(the reload, the session's own text kept, its state)"
+            );
+        }
+
+        /// A reload over a text the session does not admit, asked while the
+        /// editors are frozen, answers that they are, as any reload then
+        /// does, so its page may send it again once they thaw; the session is
+        /// as it was.
+        #[tokio::test]
+        async fn a_frozen_reload_over_a_disk_text_it_does_not_admit_answers_frozen() {
+            let (file, control) = not_admitted();
+            let fx = fixture(&[]);
+            let (_handle, session) = clean_over(&fx, &file, &control).await;
+            let resolution = {
+                let _frozen = fx.registry.freeze();
+                bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    fx.registry.freezes(),
+                    &ChosenOver::UNNAMED,
+                ))
+                .await
+            };
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (resolution, text == file, state),
+                (Resolution::Frozen, true, "clean"),
+                "(the reload, the session's own text kept, its state)"
+            );
+        }
+
+        /// A removed session whose file is back holding a text it does not
+        /// admit stays removed: it takes no such text, and a conflict would
+        /// bring back the text it let go.
+        #[tokio::test]
+        async fn a_removed_session_whose_file_is_back_with_a_text_it_does_not_admit_stays_removed()
+        {
+            let (_, control) = not_admitted();
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            assert_eq!(
+                state_of(&session),
+                ("hello".to_string(), "removed"),
+                "fixture: removed"
+            );
+            std::fs::write(fx.root.path().join("a.md"), &control).unwrap();
+            reconcile(&session, &fx).await;
+            let (text, state) = state_of(&session);
+            assert_eq!(
+                (text == "hello", state, recorded(&fx)),
+                (true, "removed", None),
+                "(the session's text kept, its state, the record)"
             );
         }
     }
