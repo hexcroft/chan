@@ -33,15 +33,12 @@ const syncWrap = (push: PushFrame): string => JSON.stringify({
   base_sha256: "ab".repeat(32), flush: true, push,
 });
 
-/// Request bounds with a text budget that does not bind: what these cases
-/// measure is the request.
+/// Request bounds with a text budget that does not bind: what these cases measure is the request.
 const SOCKET: PushBounds = { maxEditableBytes: 64 * MiB, target: 8 * MiB, ceiling: 16 * MiB - 1, wrap: socketWrap };
 const SYNC: PushBounds = { maxEditableBytes: 64 * MiB, target: 64 * MiB, ceiling: 64 * MiB, wrap: syncWrap };
 const UNBOUNDED: PushBounds = { maxEditableBytes: Infinity, target: Infinity, ceiling: Infinity, wrap: socketWrap };
 
-/// Text whose escaped JSON is about `json` bytes and many times its UTF-8
-/// size: a control character escapes to six bytes. The tail is one, two,
-/// three and four UTF-8 bytes per character, which the JSON keeps as is.
+/// Text whose escaped JSON is about `json` bytes and many times its UTF-8 size: a control character escapes to six bytes. The tail is one, two, three and four UTF-8 bytes per character, which the JSON keeps as is.
 function bulk(json: number): string {
   return "\u0001".repeat(Math.floor((json - 9) / 6)) + "\u00e9\u20ac\u{1F600}";
 }
@@ -89,8 +86,7 @@ function echoed(r: Replica, count: number): Replica {
 
 describe("request size", () => {
   it("fills a socket push to exactly 8 MiB and splits one byte past it", () => {
-    // S and the first update carry characters of every UTF-8 width; the
-    // second is padded to bring the request to exactly 8 MiB.
+    // S and the first update carry characters of every UTF-8 width; the second is padded to bring the request to exactly 8 MiB.
     const first = appended(attached(loaded("\u00e9\u20ac\u{1F600}")), [bulk(4 * MiB)]);
     const len = first.state.doc.length;
     const fill = bulk(3 * MiB);
@@ -200,8 +196,7 @@ describe("whole updates and the sent bound", () => {
 });
 
 describe("the text budget", () => {
-  // S is 699050 three-byte characters and one ASCII one: one byte under
-  // the budget, in a third as many UTF-16 units.
+  // S is 699050 three-byte characters and one ASCII one: one byte under the budget, in a third as many UTF-16 units.
   const S = "\u20ac".repeat(699050) + "a";
 
   it("measures each text a push passes through in UTF-8 bytes, deletions included", () => {

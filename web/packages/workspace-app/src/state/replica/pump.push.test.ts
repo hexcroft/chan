@@ -189,6 +189,39 @@ describe("push-stale", () => {
     expect(text(t)).toBe("RQPab");
   });
 
+  it("sends again only after the push retry backoff when a stale names a head at or below one a stale already named, however they alternate", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(pushStale(1));
+    expect(s.pushes()).toHaveLength(2);
+    let sent = 2;
+    for (const [stale, delay] of [[0, 250], [1, 500], [0, 1000]]) {
+      s.deliver(pushStale(stale));
+      t.clock.advance(delay - 1);
+      expect([stale, s.pushes().length]).toEqual([stale, sent]);
+      t.clock.advance(1);
+      sent += 1;
+      expect([stale, s.pushes().length]).toEqual([stale, sent]);
+    }
+    expect([s.closed, t.host.r.base?.version, s.lastPush().version]).toEqual([false, 1, 1]);
+  });
+
+  it("sends again at once on the first stale of a new lineage, whatever head a stale named in the one before", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(peer(1, { from: 0, insert: "x" }, 1), pushStale(2));
+    expect(s.pushes().map((p) => p.version)).toEqual([1, 2]);
+    s.drop();
+    t.clock.advance(1000);
+    const next = t.net.socket;
+    next.deliver(hello(), snapshot("xa", 1, "lineage", 0, {}, L2));
+    expect(next.pushes().map((p) => [p.epoch, p.version])).toEqual([[L2, 1]]);
+    next.deliver(peer(2, { from: 0, insert: "z" }, 1, L2), pushStale(2, L2));
+    expect(next.pushes().map((p) => [p.epoch, p.version])).toEqual([[L2, 1], [L2, 2]]);
+  });
+
   it("sends again over the head the frames already reached", () => {
     const t = rig();
     const s = live(t);
@@ -573,8 +606,7 @@ describe("terminal frames", () => {
 });
 
 describe("the size rules", () => {
-  /// S `a` under a 4-byte budget, with one unsent update past the budget
-  /// and a later one that brings T back under it.
+  /// S `a` under a 4-byte budget, with one unsent update past the budget and a later one that brings T back under it.
   function overThenBack(): Rig {
     const t = rig();
     t.host.maxEditableBytes = 4;

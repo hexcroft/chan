@@ -664,8 +664,7 @@ describe("errors, detaches and stops", () => {
 
     const attach = ok(beginAttach(requested.replica));
     expect(attach.query.snapshot).toBe(1);
-    // Unpoisoned, an unsent queue over an unchanged S is pushed again
-    // rather than asked about.
+    // Unpoisoned, an unsent queue over an unchanged S is pushed again rather than asked about.
     const reset = ok(applyReset(attach.replica, snap("abc", 1, L1, "gap", 0)));
     expect(reset.outcome).toBe("push");
     expect([reset.replica.pendingReset, reset.replica.question]).toEqual([false, null]);

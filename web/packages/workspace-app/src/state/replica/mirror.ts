@@ -46,10 +46,7 @@ export interface MirrorSinks {
   text(text: string): void;
   /// The caret owner's main selection, `from` and `to`, in T's coordinates.
   caret(from: number, to: number): void;
-  /// `revision()` moved. Called once the hub is whole again: after a step's
-  /// views and text are updated, and once at the end of a view's update,
-  /// never between its transactions. That last call runs inside
-  /// CodeMirror's update of the view, which takes no dispatch until it ends.
+  /// `revision()` moved. Called once the hub is whole again: after a step's views and text are updated, and once at the end of a view's update, never between its transactions. That last call runs inside CodeMirror's update of the view, which takes no dispatch until it ends.
   changed?(): void;
 }
 
@@ -57,9 +54,7 @@ export interface MirrorOptions {
   /// False delivers every change at once, composing or not. Only a harness
   /// that shows what the hold prevents turns it off.
   hold?: boolean;
-  /// An id no replica has numbered under, for the allocator that takes over
-  /// once the current one has given out its last number. Without it an edit
-  /// at that limit is held unnumbered, in T, until something rekeys.
+  /// An id no replica has numbered under, for the allocator that takes over once the current one has given out its last number. Without it an edit at that limit is held unnumbered, in T, until something rekeys.
   freshClientId?: () => string;
 }
 
@@ -77,10 +72,7 @@ export interface Mirror {
   extension(): Extension;
   /// Whether any view composes, holds unread input or lags.
   busy(): boolean;
-  /// Grows by one at each change of the replica or of T: an engine step
-  /// taken (even one that leaves T as it is), a view's update that carried
-  /// its own edits, a person's write and an install. `changed` follows
-  /// each.
+  /// Grows by one at each change of the replica or of T: an engine step taken (even one that leaves T as it is), a view's update that carried its own edits, a person's write and an install. `changed` follows each.
   revision(): number;
   /// Takes an engine step: its replica, and its view change narrowed hunk
   /// by hunk around every live preedit.
@@ -219,10 +211,7 @@ class Hub implements Mirror {
 
   applyStep(step: Step<string>): void {
     if (this.#retired) return;
-    // A whole-text diff would fold two hunks and a preedit kept between
-    // them into one replacement, and a hunk replaced whole would delete and
-    // re-insert a preedit inside it. The view change is over T, held input
-    // included, not over the numbered text alone.
+    // A whole-text diff would fold two hunks and a preedit kept between them into one replacement, and a hunk replaced whole would delete and re-insert a preedit inside it. The view change is over T, held input included, not over the numbered text alone.
     const change = step.viewChange === null ? null : narrowPerHunk(step.viewChange, replicaDoc(this.#replica), this.#preedits());
     this.#replica = step.replica;
     if (change !== null) {
@@ -357,11 +346,7 @@ class Hub implements Mirror {
     this.#bump();
   }
 
-  /// Takes a local change of T, which a view or the person has already
-  /// made, into the replica. At the last number the engine changes nothing
-  /// and asks for a fresh allocator; with none to be had, the change is
-  /// held unnumbered as the engine holds one behind a queue, since the
-  /// views already show it and T must too.
+  /// Takes a local change of T, which a view or the person has already made, into the replica. At the last number the engine changes nothing and asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too.
   #applyLocal(change: ChangeSet): void {
     let r = this.#replica;
     let step = applyLocalTransaction(r, change);

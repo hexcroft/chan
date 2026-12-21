@@ -17,8 +17,7 @@ import {
   type Rig,
 } from "../../__tests__/replicaPump";
 
-/// A started pump with one edit queued whose current socket answers its
-/// attach with `attach-failed`.
+/// A started pump with one edit queued whose current socket answers its attach with `attach-failed`.
 function refusedOverSocket(): Rig {
   const t = rig();
   t.pump.start();

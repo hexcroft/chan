@@ -1,9 +1,6 @@
 // @vitest-environment jsdom
 //
-// The hub at the last number: an edit moves numbering to a fresh allocator
-// when the hub has one to give, and is held unnumbered in T when it has not,
-// so no view's edit ever misses T. With input held, T is the numbered text
-// plus that input, and every change the hub measures is over T.
+// The hub at the last number: an edit moves numbering to a fresh allocator when the hub has one to give, and is held unnumbered in T when it has not, so no view's edit ever misses T. With input held, T is the numbered text plus that input, and every change the hub measures is over T.
 
 import { ChangeSet, EditorState, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -59,8 +56,7 @@ function loaded(text: string): Replica {
   }, "c1");
 }
 
-/// `r` with `next - 1` numbers given out under its allocator, every one
-/// landed: a page that has numbered that many edits before.
+/// `r` with `next - 1` numbers given out under its allocator, every one landed: a page that has numbered that many edits before.
 function numbered(r: Replica, next: number): Replica {
   const held = new Map(r.held);
   held.set(r.clientId, { minted: next - 1, sentUpTo: next - 1, landedUpTo: next - 1, landedEpoch: L1, inherited: false });
@@ -72,8 +68,7 @@ function attached(r: Replica): Replica {
   return applyResume(hello, { type: "updates", version: 1, epoch: L1, updates: [] }).replica;
 }
 
-/// A hub over `text` whose allocator has given out its last number and has
-/// nothing queued.
+/// A hub over `text` whose allocator has given out its last number and has nothing queued.
 function atLimit(text: string, options: MirrorOptions = {}): Mirror {
   return createMirror(attached(numbered(loaded(text), MAX_SEQ)), BUDGET, { text() {}, caret() {} }, options);
 }
@@ -189,8 +184,7 @@ describe("a person's write at the last number with no view open", () => {
 });
 
 describe("with input held behind a queued edit", () => {
-  /// T `ZZYabc\ndef`: `Y` numbered at the last number and `ZZ` held behind
-  /// it, the numbered text `Yabc\ndef`.
+  /// T `ZZYabc\ndef`: `Y` numbered at the last number and `ZZ` held behind it, the numbered text `Yabc\ndef`.
   function holding(): { hub: Mirror; views: EditorView[] } {
     const hub = createMirror(attached(numbered(loaded("abc\ndef"), MAX_SEQ - 1)), BUDGET, { text() {}, caret() {} });
     const pair = [open(hub), open(hub)];

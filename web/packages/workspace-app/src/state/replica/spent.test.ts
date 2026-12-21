@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 //
-// Spent records over a fake store: a write proves only by reading back what
-// it wrote, a bound never goes down, and every refusal, an unreadable record
-// among them, answers false with the store left as it was.
+// Spent records over a fake store: a write proves only by reading back what it wrote, a bound never goes down, and every refusal, an unreadable record among them, answers false with the store left as it was.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { SPENT_PREFIX } from "../recoveryCodec";
@@ -16,8 +14,7 @@ class FakeStorage implements Storage {
   readonly writes: Array<[string, string]> = [];
   failGet: unknown = null;
   failSet: unknown = null;
-  /// What a write stores in place of its value, for a store that answers
-  /// a write it did not keep.
+  /// What a write stores in place of its value, for a store that answers a write it did not keep.
   mangle: ((value: string) => string | null) | null = null;
 
   get length(): number {

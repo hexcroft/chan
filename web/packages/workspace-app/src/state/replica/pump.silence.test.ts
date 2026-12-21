@@ -16,6 +16,7 @@ import {
   type,
   type Rig,
 } from "../../__tests__/replicaPump";
+import { SILENCE_MS } from "./pump";
 
 /// From a start with one edit typed at 0, the first socket and both silent redials go quiet in turn: at 12,000 ms the sync route has taken over.
 function quietUntilFallback(): Rig {
@@ -118,6 +119,35 @@ describe("the silence clock", () => {
     const s = live(t);
     t.clock.advance(60_000);
     expect([s.closed, t.net.sockets.length]).toEqual([false, 1]);
+  });
+
+  it("never retires the socket a retry dials as the clock comes due: the clock starts again for it", async () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    // Each socket's attach is refused as it dials and the file check answers unknown at once, so the retries double from 1,000 ms.
+    const refuse = async (): Promise<void> => {
+      const n = t.host.probes.length;
+      t.net.socket.deliver(hello(), errorFrame("attach-failed"));
+      t.host.probes[n].resolve("unknown");
+      await settle();
+    };
+    for (const delay of [1000, 2000, 4000]) {
+      await refuse();
+      t.clock.advance(delay);
+    }
+    // The refusal at 7,000 ms restarts the clock, which goes off with no socket out at 11,000 ms and is due again at 15,000 ms, as the 8,000 ms retry comes due.
+    await refuse();
+    expect([t.clock.now(), t.net.sockets.length]).toEqual([7000, 4]);
+    t.clock.advance(7999);
+    expect(t.net.sockets).toHaveLength(4);
+    t.clock.advance(1);
+    const retry = t.net.socket;
+    expect([t.net.sockets.length, retry.closed]).toEqual([5, false]);
+    t.clock.advance(SILENCE_MS - 1);
+    expect([t.net.sockets.length, retry.closed]).toEqual([5, false]);
+    t.clock.advance(1);
+    expect([t.net.sockets.length, retry.closed]).toEqual([6, true]);
   });
 
   it("keeps a socket through a push backoff the server answered", () => {

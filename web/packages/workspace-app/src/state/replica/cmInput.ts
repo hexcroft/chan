@@ -245,11 +245,7 @@ function unreadRecords(view: EditorView, observer: Fields, input: Fields): boole
   if (typeof take !== "function") return false;
   const records: unknown = take.call(observer);
   if (!Array.isArray(records) || records.length === 0) return false;
-  // A close can check before the observer callback. readMutation marks
-  // affected tiles dirty but leaves the queue intact. Let CodeMirror retire
-  // a purely decorative batch now, without scheduling a frame that would
-  // itself count as deferred input. Leave every actual edit, and every
-  // record it fails to read, in the queue.
+  // A close can check before the observer callback. readMutation marks affected tiles dirty but leaves the queue intact. Let CodeMirror retire a purely decorative batch now, without scheduling a frame that would itself count as deferred input. Leave every actual edit, and every record it fails to read, in the queue.
   const { readMutation, processRecords } = observer;
   if (typeof readMutation === "function" && typeof processRecords === "function" &&
     decorative(records, (record) => readMutation.call(observer, record))) {
@@ -273,8 +269,7 @@ function unreadRecords(view: EditorView, observer: Fields, input: Fields): boole
   return true;
 }
 
-/// Whether CodeMirror reads every record as one with no content range. A
-/// record it throws on proves nothing, so the batch counts as input.
+/// Whether CodeMirror reads every record as one with no content range. A record it throws on proves nothing, so the batch counts as input.
 function decorative(records: unknown[], read: (record: unknown) => unknown): boolean {
   try {
     return records.every((record) => read(record) === null);

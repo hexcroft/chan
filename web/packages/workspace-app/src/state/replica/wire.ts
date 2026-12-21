@@ -74,8 +74,7 @@ export interface PushStaleFrame {
   epoch?: string;
 }
 
-/// A named push the server refused to record at its head, with its reason
-/// as a sanitized string.
+/// A named push the server refused to record at its head, with its reason as a sanitized string.
 export interface PushFailedFrame {
   type: "push-failed";
   version: number;
@@ -83,9 +82,7 @@ export interface PushFailedFrame {
   message: string;
 }
 
-/// Disk state, which confirms nothing queued. `mtime_ns` and `size` name
-/// the saved file when the server knows them; `error` carries a failed
-/// write.
+/// Disk state, which confirms nothing queued. `mtime_ns` and `size` name the saved file when the server knows them; `error` carries a failed write.
 export interface FlushFrame {
   type: "flush";
   dirty: boolean;
@@ -107,8 +104,7 @@ export interface ClosedFrame {
   reason?: string;
 }
 
-/// The 200 body of `POST /api/doc/sync`: the frames a socket would have
-/// carried, in order.
+/// The 200 body of `POST /api/doc/sync`: the frames a socket would have carried, in order.
 export interface SyncResponse {
   frames: unknown[];
 }
@@ -175,8 +171,7 @@ export interface ReplicaCopy {
   question: QuestionCopy | null;
 }
 
-/// The highest number the wire carries. The replica never mints it: a
-/// next number past it would not be representable.
+/// The highest number the wire carries. The replica never mints it: a next number past it would not be representable.
 export const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 
 function isRecord(x: unknown): x is Record<string, unknown> {

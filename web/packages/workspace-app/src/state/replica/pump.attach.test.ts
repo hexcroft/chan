@@ -15,8 +15,7 @@ import {
 } from "../../__tests__/replicaPump";
 import { sha256Hex } from "./sha256";
 
-/// Starts with one edit queued and lets the first socket fail before its
-/// hello, so the sync route takes the attach.
+/// Starts with one edit queued and lets the first socket fail before its hello, so the sync route takes the attach.
 function overSync(): Rig {
   const t = rig();
   t.pump.start();

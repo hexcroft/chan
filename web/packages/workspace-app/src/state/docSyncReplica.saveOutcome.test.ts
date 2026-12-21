@@ -79,7 +79,7 @@ describe("an explicit Save's outcome", () => {
     const typed = seen();
     land();
     await turns();
-    syncAnswers({ status: 200, body: { frames: [hello(), resume(2, L1), flushFrame(false), flushFrame(false)] } });
+    syncAnswers({ status: 200, body: { frames: [hello(), resume(2, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)] } });
     await saveTab(readTab(TAB)!);
 
     expect({ unknown, typed, saved: seen() }).toEqual({

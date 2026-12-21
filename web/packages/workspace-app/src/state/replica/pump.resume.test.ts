@@ -1,10 +1,4 @@
-// A push whose answers were lost with its socket is settled by what the
-// reconnect's resume says the server holds: its echo there settles it with
-// nothing sent again, a resume at the head an echo already reached sends
-// nothing, and a resume without it sends the same numbers once. A frame
-// whose own echo, after a peer's entry that fits, is not the queue's head
-// commits nothing of the frame, the peer's entry included, and the pump
-// attaches again at once for a snapshot.
+// A push whose answers were lost with its socket is settled by what the reconnect's resume says the server holds: its echo there settles it with nothing sent again, a resume at the head an echo already reached sends nothing, and a resume without it sends the same numbers once. A frame whose own echo, after a peer's entry that fits, is not the queue's head commits nothing of the frame, the peer's entry included, and the pump attaches again at once for a snapshot.
 
 import { ChangeSet } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
@@ -26,8 +20,7 @@ import {
 } from "../../__tests__/replicaPump";
 import type { PushFrame, UpdateJson } from "./wire";
 
-/// A live pump over `a` with `b` typed and pushed at version 1, its socket
-/// then lost with no answer heard, and the socket the backoff dials next.
+/// A live pump over `a` with `b` typed and pushed at version 1, its socket then lost with no answer heard, and the socket the backoff dials next.
 function lostWithItsSocket(heard: (s: FakeSocket, p: PushFrame) => void = () => {}): { t: Rig; p: PushFrame; s: FakeSocket } {
   const t = rig();
   const first = live(t);

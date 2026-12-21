@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  answer,
   diskState,
   echo,
   edit,
@@ -20,6 +21,7 @@ import {
   seqs,
   sentPushes,
   settle,
+  snapshot,
   text,
   type,
   type Rig,
@@ -27,14 +29,28 @@ import {
 } from "../../__tests__/replicaPump";
 import { sha256Hex } from "./sha256";
 
-/// One edit queued and a first socket that failed before its hello: the
-/// sync route holds the attach.
+/// One edit queued and a first socket that failed before its hello: the sync route holds the attach.
 function overSync(): Rig {
   const t = rig();
   t.pump.start();
   type(t, "b");
   t.net.socket.drop();
   expect(t.net.syncs).toHaveLength(1);
+  return t;
+}
+
+/// A first socket that failed before its hello, an exchange answered whole, and `b` carried by the next exchange, which the server refuses as too large: the socket's retry comes due at 1,000 ms.
+async function refusedCarry(): Promise<Rig> {
+  const t = rig();
+  t.pump.start();
+  t.net.socket.drop();
+  reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+  await settle();
+  type(t, "b");
+  expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+  t.net.sync.resolve({ status: 413, body: null });
+  await settle();
+  expect(t.pump.reading().exchangeRefused).toBe(413);
   return t;
 }
 
@@ -213,6 +229,52 @@ describe("statuses", () => {
     reply(t.net.sync, [hello(), resume(1)]);
     await settle();
     expect(t.pump.reading().exchangeRefused).toBeNull();
+  });
+
+  it("lifts a refused carry once its work lands over a socket, and carries the next edit over the sync route at once", async () => {
+    const t = await refusedCarry();
+    t.clock.advance(1000);
+    land(answer(t));
+    expect([seqs(t), t.pump.reading().status, t.pump.reading().exchangeRefused]).toEqual([[], "saved", null]);
+    t.net.socket.drop();
+    t.clock.advance(1000);
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(2), ...diskState()]);
+    await settle();
+    type(t, "c");
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([2]);
+  });
+
+  it("lifts a refused carry once the refused run lands, though a later edit is still queued", async () => {
+    const t = await refusedCarry();
+    t.clock.advance(1000);
+    const s = answer(t);
+    type(t, "c");
+    land(s);
+    expect([seqs(t), s.lastPush().updates.map((u) => u.seq), t.pump.reading().exchangeRefused]).toEqual([[2], [2], null]);
+  });
+
+  it("lifts a refused carry once a reset's receipt settles its work, and carries the edit queued behind it at once", async () => {
+    const t = await refusedCarry();
+    type(t, "c");
+    t.clock.advance(1000);
+    t.net.socket.drop();
+    expect(t.net.sync.body.push).toBeUndefined();
+    reply(t.net.sync, [hello(), snapshot("ab", 2, "gap", 1)]);
+    await settle();
+    expect([seqs(t), t.pump.reading().exchangeRefused]).toEqual([[2], null]);
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([2]);
+  });
+
+  it("lifts a refused carry on a Save answered whole, though the Save carried none of the refused work", async () => {
+    const t = await refusedCarry();
+    t.clock.advance(1000);
+    expect(answer(t).pushes()).toHaveLength(1);
+    const saved = t.pump.save();
+    expect(t.net.sync.body.push).toBeUndefined();
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), flushFrame(false)]);
+    await settle();
+    expect([await saved, seqs(t), t.pump.reading().exchangeRefused]).toEqual(["unsettled", [1], null]);
   });
 
   const LOST: [string, (t: Rig) => void][] = [
@@ -417,6 +479,25 @@ describe("progress without a socket", () => {
     await settle();
     expect(t.net.syncs).toHaveLength(n + 1);
     expect(t.net.sync.body.push).toMatchObject({ version: 3, updates: [{ seq: 1 }] });
+  });
+
+  it("carries again only after the push retry backoff when answers are stale at or below a head a stale already named, however they alternate", async () => {
+    const { t, carrying } = await provenOverSync();
+    reply(carrying, [hello(), resume(2), ...diskState(), pushStale(2)]);
+    await settle();
+    expect(t.net.syncs).toHaveLength(3);
+    for (const [stale, delay] of [[1, 250], [2, 500]]) {
+      const n = t.net.syncs.length;
+      reply(t.net.sync, [hello(), resume(2), ...diskState(), pushStale(stale)]);
+      await settle();
+      t.clock.advance(delay - 1);
+      await settle();
+      expect([stale, t.net.syncs.length]).toEqual([stale, n]);
+      t.clock.advance(1);
+      await settle();
+      expect([stale, t.net.syncs.length]).toEqual([stale, n + 1]);
+    }
+    expect([t.host.r.base?.version, t.net.sync.body.push?.version]).toEqual([2, 2]);
   });
 
   it("asks for a snapshot by an exchange at once when a reset is owed with nothing queued", async () => {

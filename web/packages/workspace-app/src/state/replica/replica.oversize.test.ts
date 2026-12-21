@@ -47,8 +47,7 @@ const SYNC: PushBounds = {
 /// A paste the budget cannot hold over any text.
 const PASTE = "p".repeat(CAP);
 
-/// T is S with the queue and then any held input applied; a replica with
-/// no S holds no queue; the allocator's next number is one past its last.
+/// T is S with the queue and then any held input applied; a replica with no S holds no queue; the allocator's next number is one past its last.
 function holds(r: Replica): Replica {
   const queue = queueOf(r);
   expect(r.nextSeq).toBe(r.held.get(r.clientId)!.minted + 1);
@@ -76,8 +75,7 @@ function loaded(content: string, id = "c1"): Replica {
   }, id));
 }
 
-/// `r` with `next - 1` numbers given out under its allocator, every one
-/// landed in L1.
+/// `r` with `next - 1` numbers given out under its allocator, every one landed in L1.
 function numbered(r: Replica, next: number): Replica {
   const held = new Map(r.held);
   held.set(r.clientId, { minted: next - 1, sentUpTo: next - 1, landedUpTo: next - 1, landedEpoch: L1, inherited: false });
@@ -130,8 +128,7 @@ function answer(r: Replica, f: SnapshotFrame): Step<ResetOutcome> {
 }
 
 describe("an unsent run over the budget", () => {
-  /// S `a\nb`; c1/1 types `x`; c1/2 pastes past the budget; c1/3 undoes
-  /// the paste: T `a\nbx`.
+  /// S `a\nb`; c1/1 types `x`; c1/2 pastes past the budget; c1/3 undoes the paste: T `a\nbx`.
   function pasteUndone(): Replica {
     let r = edit(attached(loaded("a\nb")), { from: 3, insert: "x" });
     r = edit(r, { from: 4, insert: PASTE });
@@ -270,9 +267,7 @@ describe("a sent or inherited update over the budget", () => {
   const HALF = "p".repeat(1.5 * MiB);
   const PEER = "q".repeat(MiB);
 
-  /// S `a`; c1/1 pastes 1.5 MiB and c1/2 undoes it, both pushed while they
-  /// fit; a peer then appends 1 MiB to S, which puts c1/1's text, rebased,
-  /// over the budget: T `a` + 1 MiB.
+  /// S `a`; c1/1 pastes 1.5 MiB and c1/2 undoes it, both pushed while they fit; a peer then appends 1 MiB to S, which puts c1/1's text, rebased, over the budget: T `a` + 1 MiB.
   function rebasedOver(): Replica {
     let r = edit(attached(loaded("a")), { from: 1, insert: HALF });
     r = edit(r, { from: 1, to: 1 + HALF.length });
@@ -281,8 +276,7 @@ describe("a sent or inherited update over the budget", () => {
     return ok(receiveUpdates(r, frame(1, L1, [{ clientID: "p", changes: [1, [0, PEER]] }]))).replica;
   }
 
-  /// The same paste sent alone; after the peer, c1/2 replaces it with `!`,
-  /// unsent: T `a` + 1 MiB + `!`.
+  /// The same paste sent alone; after the peer, c1/2 replaces it with `!`, unsent: T `a` + 1 MiB + `!`.
   function undoneAfter(): Replica {
     let r = edit(attached(loaded("a")), { from: 1, insert: HALF });
     r = ok(buildPushBatch(r, SOCKET)).replica;

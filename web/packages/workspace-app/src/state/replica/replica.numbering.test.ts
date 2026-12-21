@@ -36,10 +36,7 @@ function spelled(t: Text): void {
   expect(t.lines).toBe(t.toString().split("\n").length);
 }
 
-/// The replica's invariants with numbering: T is S with the queue and then
-/// any held input applied, a replica with no S holds no queue and no input,
-/// the allocator's next number is one past its last and never past
-/// `MAX_SEQ`, and no queued number reaches it.
+/// The replica's invariants with numbering: T is S with the queue and then any held input applied, a replica with no S holds no queue and no input, the allocator's next number is one past its last and never past `MAX_SEQ`, and no queued number reaches it.
 function holds(r: Replica): Replica {
   spelled(r.state.doc);
   if (r.synced !== null) spelled(r.synced);
@@ -76,8 +73,7 @@ function loaded(content: string, id = "c1"): Replica {
   }, id));
 }
 
-/// `r` with `next - 1` numbers given out under its allocator, every one
-/// landed in L1: a page that has numbered that many edits before.
+/// `r` with `next - 1` numbers given out under its allocator, every one landed in L1: a page that has numbered that many edits before.
 function numbered(r: Replica, next: number): Replica {
   const held = new Map(r.held);
   held.set(r.clientId, { minted: next - 1, sentUpTo: next - 1, landedUpTo: next - 1, landedEpoch: L1, inherited: false });
@@ -132,8 +128,7 @@ function seqs(r: Replica): [string, number][] {
   return queueOf(r).map((u) => [u.client, u.seq]);
 }
 
-/// S `a\nb\nc\nd` with T editing line 1 numbered `next`; `MERGE_N` edits
-/// line 3, so the two merge cleanly.
+/// S `a\nb\nc\nd` with T editing line 1 numbered `next`; `MERGE_N` edits line 3, so the two merge cleanly.
 function beforeMerge(next: number): Replica {
   return edit(attached(numbered(loaded("a\nb\nc\nd"), next)), { from: 0, to: 1, insert: "A" });
 }
@@ -308,8 +303,7 @@ describe("rekey", () => {
 });
 
 describe("held input", () => {
-  /// S `abc`, c1/MAX-1 inserting X at 0 pushed, then Y typed at the end and
-  /// held: T `XabcY`.
+  /// S `abc`, c1/MAX-1 inserting X at 0 pushed, then Y typed at the end and held: T `XabcY`.
   function holding(): Replica {
     let r = edit(attached(numbered(loaded("abc"), MAX_SEQ - 1)), { from: 0, insert: "X" });
     r = push(r);
@@ -400,8 +394,7 @@ describe("held input", () => {
   });
 
   it("is folded into T when a built update's touch asks, and adopts when theirs is T", () => {
-    // A clean merge at MAX - 1 queues c1/MAX-1 built over N `a\nb\nC\nd`,
-    // replacing line 1; `!` typed after it is held.
+    // A clean merge at MAX - 1 queues c1/MAX-1 built over N `a\nb\nC\nd`, replacing line 1; `!` typed after it is held.
     let r = answer(beforeMerge(MAX_SEQ - 2), MERGE_N).replica;
     expect(queueOf(r)[0]).toMatchObject({ seq: MAX_SEQ - 1, built: true });
     r = local(r, { from: 7, insert: "!" }).replica;
@@ -423,8 +416,7 @@ describe("held input", () => {
     expect(adopted.replica.heldInput).toBeNull();
     expect(queueOf(adopted.replica)).toEqual([]);
 
-    // A peer apart from the built update steps first and moves T, held
-    // input included; the touch then brings theirs to that T.
+    // A peer apart from the built update steps first and moves T, held input included; the touch then brings theirs to that T.
     const apart = peer(7, { from: 5, insert: "z" });
     const after = peer(8, [{ from: 0, to: 1, insert: "A" }, { from: 8, insert: "!" }]);
     const stepped = ok(receiveUpdates(r, frame(2, L1, [apart, after])));
@@ -436,8 +428,7 @@ describe("held input", () => {
 });
 
 describe("reset rows with held input", () => {
-  /// S `a\nb\nc\nd\ne` at (L1, 1); c1/MAX-1 inserting X at 0 sent; `!`
-  /// held at the end: T `Xa\nb\nc\nd\ne!`, changed on lines 1 and 5.
+  /// S `a\nb\nc\nd\ne` at (L1, 1); c1/MAX-1 inserting X at 0 sent; `!` held at the end: T `Xa\nb\nc\nd\ne!`, changed on lines 1 and 5.
   function holding(): Replica {
     let r = edit(attached(numbered(loaded("a\nb\nc\nd\ne"), MAX_SEQ - 1)), { from: 0, insert: "X" });
     r = push(r);
@@ -500,8 +491,7 @@ describe("reset rows with held input", () => {
   });
 
   it("row 12 asks with input held even when numbers are left", () => {
-    // The run's echo settles c1/MAX-1 and a rekey leaves the held input
-    // with c2 numbering from 1.
+    // The run's echo settles c1/MAX-1 and a rekey leaves the held input with c2 numbering from 1.
     let r = holding();
     r = ok(receiveUpdates(r, frame(1, L1, [echo(queueOf(r)[0])]))).replica;
     r = ok(rekey(r, "c2")).replica;

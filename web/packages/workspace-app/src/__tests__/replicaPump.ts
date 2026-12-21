@@ -1,7 +1,4 @@
-// Doubles for the replica pump's tests: a clock that moves only when told,
-// a socket and a sync route that record what the pump sends and deliver
-// what a test answers, and a host over a real engine replica. Frame
-// builders spell what a server sends.
+// Doubles for the replica pump's tests: a clock that moves only when told, a socket and a sync route that record what the pump sends and deliver what a test answers, and a host over a real engine replica. Frame builders spell what a server sends.
 
 import { expect } from "vitest";
 import { ChangeSet, type ChangeSpec } from "@codemirror/state";
@@ -239,8 +236,7 @@ export function rig(r: Replica = load("a")): Rig {
   return { host, net, clock, pump: createPump(host, net, clock) };
 }
 
-/// A local edit as the mirror makes one: the engine numbers it, then the
-/// pump hears of the revision.
+/// A local edit as the mirror makes one: the engine numbers it, then the pump hears of the revision.
 export function edit(t: Rig, spec: ChangeSpec): void {
   t.host.apply(applyLocalTransaction(t.host.r, ChangeSet.of(spec, replicaDoc(t.host.r).length)));
   t.pump.kick();
@@ -326,8 +322,7 @@ export function saveTyping(t: Rig, typed: string): Promise<SaveResult> {
   return t.pump.save();
 }
 
-/// Answers the socket's attach with a hello and an empty resume at the
-/// replica's position: the socket is live.
+/// Answers the socket's attach with a hello and an empty resume at the replica's position: the socket is live.
 export function answer(t: Rig, s: FakeSocket = t.net.socket): FakeSocket {
   const r = t.host.r;
   const at = r.question !== null ? r.question.theirs : r.base!;
@@ -341,8 +336,7 @@ export function live(t: Rig): FakeSocket {
   return answer(t);
 }
 
-/// Commits the socket's last push as the server does: the echo, then
-/// `push-ok` at the new head.
+/// Commits the socket's last push as the server does: the echo, then `push-ok` at the new head.
 export function land(s: FakeSocket): PushFrame {
   const p = s.lastPush();
   s.deliver(echo(p), pushOk(p.version + p.updates.length, p.epoch));
@@ -363,8 +357,7 @@ export function sentPushes(t: Rig): number {
   return t.net.sockets.reduce((n, s) => n + s.pushes().length, 0);
 }
 
-/// A stop holds through every later edit, timer and wake: nothing is
-/// dialed, posted or pushed again, both transports are shut, and T stays.
+/// A stop holds through every later edit, timer and wake: nothing is dialed, posted or pushed again, both transports are shut, and T stays.
 export function holdsStop(t: Rig, why: StopReason, expected: string): void {
   expect(t.host.r.stopped).toBe(why);
   expect(text(t)).toBe(expected);

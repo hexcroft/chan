@@ -860,7 +860,7 @@ describe("the save line of a pumped tab", () => {
   test("a Save that finds other edits reached the server meanwhile says it saved, as a note and not as a failure", async () => {
     const target = await pumpedTab();
     // The final flush the Save asked for finds the document dirty, with no error.
-    vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(false), flushFrame(true)] } });
+    vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(true)] } });
     await saveTab(readTab(TAB)!);
     await settle();
 
@@ -876,7 +876,7 @@ describe("the save line of a pumped tab", () => {
     const saving = saveTab(readTab(TAB)!);
     await settle();
     const during = { status: replicaReading(TAB)?.status, line: saveLine(target) };
-    finish({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(false), flushFrame(false)] } });
+    finish({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)] } });
     await saving;
     await settle();
 

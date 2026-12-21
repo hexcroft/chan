@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 //
-// The hub's revision and its `changed` sink: one bump for each change of the
-// replica or of T, each followed by one call, made only once every view and
-// the text sink already show the change.
+// The hub's revision and its `changed` sink: one bump for each change of the replica or of T, each followed by one call, made only once every view and the text sink already show the change.
 
 import { ChangeSet, EditorState, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  answer,
   echo,
   errorFrame,
   flushFrame,
@@ -151,6 +152,37 @@ describe("a Save's final flush", () => {
     expect([t.host.r.attachedClient, t.host.r.base?.version, seqs(t)]).toEqual([null, 2, []]);
     t.net.socket.drop();
     expect(t.net.sync.body.push).toBeUndefined();
+  });
+
+  it("needs the resume's conflict state before its flush state: without it a carrying Save is unknown and proves nothing, keeping the echo it read", async () => {
+    const { t, saved, push } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), flushFrame(false), echo(push), pushOk(2), flushFrame(false)], saved)).toBe("unknown");
+    expect([t.host.r.attachedClient, seqs(t)]).toEqual([null, []]);
+  });
+
+  it("takes no restated flush error for the resume's ordinary flush state: a carrying Save is unknown and proves nothing", async () => {
+    const { t, saved, push } = savingPrefix();
+    const frames = [hello(), resume(1), { type: "conflict", active: false }, flushFrame(true, "EIO"), echo(push), pushOk(2), flushFrame(false)];
+    expect(await answered(t, frames, saved)).toBe("unknown");
+    expect([t.host.r.attachedClient, seqs(t)]).toEqual([null, []]);
+  });
+
+  it("refuses a push-failed ahead of the resume's own state before it latches or holds anything", async () => {
+    const { t, saved } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), pushFailed(1, "quota")], saved)).toBe("unknown");
+    expect([t.pump.reading().recordFailure, t.host.r.attachedClient]).toEqual([null, null]);
+    // The push goes again on the next socket at once: no retry deadline holds it.
+    expect(answer(t).pushes().map((p) => p.updates.map((u) => u.seq))).toEqual([[1]]);
+  });
+
+  it("refuses a push-stale ahead of the resume's own state before it paces anything", async () => {
+    const { t, saved } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), pushStale(1)], saved)).toBe("unknown");
+    const s = answer(t);
+    expect(s.pushes()).toHaveLength(1);
+    // The first stale at this head sends again at once: the one ahead of the state named no head.
+    s.deliver(pushStale(1));
+    expect(s.pushes()).toHaveLength(2);
   });
 
   it("missing, leaves no attachment proven: the next exchange attaches only", async () => {

@@ -1,8 +1,4 @@
-/// Spent records: the highest number under a client id that may never be
-/// pushed again, kept in local storage beside the recovery copies (outside
-/// their prefix, so no scan of copies classifies or prunes one). A replica
-/// retires or distrusts a run only once its record is proved, so a copy
-/// restored after a crash cannot replay the run under the same numbers.
+/// Spent records: the highest number under a client id that may never be pushed again, kept in local storage beside the recovery copies (outside their prefix, so no scan of copies classifies or prunes one). A replica retires or distrusts a run only once its record is proved, so a copy restored after a crash cannot replay the run under the same numbers.
 
 import { SPENT_PREFIX } from "../recoveryCodec";
 
@@ -15,16 +11,13 @@ export interface SpentRecord {
   writtenAt: number;
 }
 
-/// What storage holds for an id. `unreadable` is a read that threw or a
-/// value that is not this id's record; it covers nothing and may not be
-/// overwritten, since what it bounded is unknown.
+/// What storage holds for an id. `unreadable` is a read that threw or a value that is not this id's record; it covers nothing and may not be overwritten, since what it bounded is unknown.
 export type SpentRead =
   | { state: "absent" }
   | { state: "unreadable" }
   | { state: "spent"; record: SpentRecord };
 
-/// The store a record lives in: `localStorage` unless the caller names one.
-/// Reaching `localStorage` can itself throw where the page may not use it.
+/// The store a record lives in: `localStorage` unless the caller names one. Reaching `localStorage` can itself throw where the page may not use it.
 function storeOf(storage: Storage | undefined): Storage | null {
   if (storage !== undefined) return storage;
   try {
@@ -72,11 +65,7 @@ export function readSpent(id: string, storage?: Storage): SpentRead {
   return record === null ? { state: "unreadable" } : { state: "spent", record };
 }
 
-/// Whether storage now proves every number under `id` through `upTo`
-/// spent. A stored bound at or above `upTo` already proves it and is kept;
-/// a lower one is raised, and the write counts only once it reads back
-/// byte for byte. Any refusal, quota included, or an existing record that
-/// cannot be read answers false, and the caller keeps its run as it is.
+/// Whether storage now proves every number under `id` through `upTo` spent. A stored bound at or above `upTo` already proves it and is kept; a lower one is raised, and the write counts only once it reads back byte for byte. Any refusal, quota included, or an existing record that cannot be read answers false, and the caller keeps its run as it is.
 export function proveSpent(id: string, upTo: number, storage?: Storage): boolean {
   if (!isBound(upTo)) return false;
   const store = storeOf(storage);

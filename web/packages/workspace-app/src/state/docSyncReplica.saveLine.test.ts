@@ -67,7 +67,7 @@ describe("a Save whose final flush is dirty with no error", () => {
     await saveTab(readTab(TAB)!);
     const held = readTab(TAB)!.saveError;
     goLive();
-    const sync = vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(false), flushFrame(true)] } });
+    const sync = vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(true)] } });
     sync.mockClear();
 
     await saveTab(readTab(TAB)!);
