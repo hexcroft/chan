@@ -12352,6 +12352,57 @@ mod doc_divert_tests {
         assert!(!root.path().join("huge.md").exists());
     }
 
+    /// The create route's body limit, 16 MiB, written out here so the tests
+    /// pin the value and not whatever the constant holds.
+    const CREATE_LIMIT: usize = 16 * 1024 * 1024;
+
+    /// Post a create of `path` holding `x`, padded with JSON whitespace to
+    /// exactly `len` bytes, so nothing but its length can refuse it.
+    async fn post_padded_create(
+        router: &axum::Router,
+        path: &str,
+        len: usize,
+    ) -> axum::response::Response {
+        let head = format!(r#"{{"path":"{path}","is_dir":false,"content":"x""#);
+        let body = format!("{head}{}}}", " ".repeat(len - head.len() - 1));
+        assert_eq!(body.len(), len, "fixture: the body's length");
+        router
+            .clone()
+            .oneshot(
+                Request::post("/api/fs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_takes_a_body_exactly_at_its_limit() {
+        let (_cfg, root, state) = divert_app();
+        let router = crate::router(state);
+        let response = post_padded_create(&router, "limit.md", CREATE_LIMIT).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("limit.md")).unwrap(),
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_body_one_byte_past_its_limit() {
+        let (_cfg, root, state) = divert_app();
+        let router = crate::router(state);
+        let response = post_padded_create(&router, "limit.md", CREATE_LIMIT + 1).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({"error": "the request body is too large"})
+        );
+        assert!(!root.path().join("limit.md").exists());
+    }
+
     #[tokio::test]
     async fn tagged_transfer_refuses_to_move_the_same_named_user_file() {
         let (_cfg, _root, state, id) = tagged_post_fixture();

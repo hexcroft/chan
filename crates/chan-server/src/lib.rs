@@ -4250,6 +4250,55 @@ mod terminal_router_tests {
         );
         assert!(!fx.root.join("huge.md").exists());
     }
+
+    /// The create route's body limit, 16 MiB, written out here so the tests
+    /// pin the value and not whatever the constant holds.
+    const CREATE_LIMIT: usize = 16 * 1024 * 1024;
+
+    /// A create of `path` holding `x`, padded with JSON whitespace to
+    /// exactly `len` bytes, so nothing but its length can refuse it.
+    fn padded_create(path: &str, len: usize) -> String {
+        let head = format!(r#"{{"path":"{path}","is_dir":false,"content":"x""#);
+        let body = format!("{head}{}}}", " ".repeat(len - head.len() - 1));
+        assert_eq!(body.len(), len, "fixture: the body's length");
+        body
+    }
+
+    #[tokio::test]
+    async fn terminal_create_takes_a_body_exactly_at_its_limit() {
+        use tower::ServiceExt;
+
+        let fx = crate::routes::standalone_fs::test_fixture::files_fixture();
+        let response = terminal_router(fx.state.clone())
+            .oneshot(create_request(padded_create("limit.md", CREATE_LIMIT)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("limit.md")).unwrap(),
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_create_refuses_a_body_one_byte_past_its_limit() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let fx = crate::routes::standalone_fs::test_fixture::files_fixture();
+        let response = terminal_router(fx.state.clone())
+            .oneshot(create_request(padded_create("limit.md", CREATE_LIMIT + 1)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = to_bytes(response.into_body(), 1 << 16).await.expect("body");
+        let refusal: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            refusal,
+            serde_json::json!({"error": "the request body is too large"})
+        );
+        assert!(!fx.root.join("limit.md").exists());
+    }
 }
 
 #[cfg(test)]
