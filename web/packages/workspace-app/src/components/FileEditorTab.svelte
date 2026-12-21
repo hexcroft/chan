@@ -84,6 +84,7 @@
     closeTab,
     chooseFirstAttachForTab,
     exportReplicaCopy,
+    offerReplicaCopy,
     tabLabel,
     type ReplicaExport,
     DOC_OVERWRITE_READ_ONLY,
@@ -199,7 +200,7 @@
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import { registerFocusProbe, replicaFlagOn, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { notify } from "../state/notify.svelte";
-  import { downloadReplicaText } from "../state/docSyncReplica.svelte";
+  import { downloadReplicaText, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
   import type { StopReason } from "../state/replica/replica";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
@@ -745,6 +746,8 @@
   /// ranks first, then what holds its edits back from the server, then what
   /// only delays the disk write. A flush error and a conflict offer nothing:
   /// the server holds the edits either way, and a Save reports them again.
+  ///
+  /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
     const r = replicaReading;
     if (r === null) return null;
@@ -759,11 +762,14 @@
     if (r.sizeBlocked !== null) {
       return { text: `This browser could not store what it needs to send this change. ${STILL_IN_TAB}`, download: true };
     }
-    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
-    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
     if (r.exchangeRefused !== null) {
       return { text: `The server refused this tab's edits (HTTP ${r.exchangeRefused}). ${STILL_IN_TAB}`, copy: true, download: true };
     }
+    if (r.numberingHeld) {
+      return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
+    }
+    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
+    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
     return null;
   });
 
@@ -774,11 +780,12 @@
     return dot > path.lastIndexOf("/") + 1 ? `${path.slice(0, dot)} copy${path.slice(dot)}` : `${path} copy`;
   }
 
-  const COPY_REFUSALS: Record<Extract<ReplicaExport, { kind: "refused" }>["why"], string> = {
+  const COPY_REFUSALS: Record<Exclude<Extract<ReplicaExport, { kind: "refused" }>["why"], "own-file">, string> = {
     "no-replica": "this tab no longer holds live text",
     busy: "another copy of this tab is still being saved",
     held: "a close holds this tab's writes",
     input: "the editor is still taking input",
+    changed: "this tab changed since the copy was offered",
   };
 
   function copyOutcome(path: string, result: ReplicaExport): string {
@@ -796,21 +803,26 @@
       case "failed":
         return `The copy to ${path} failed: ${result.reason}.`;
       case "refused":
-        return `The copy was not saved: ${COPY_REFUSALS[result.why]}. Nothing was sent.`;
+        return result.why === "own-file"
+          ? `The copy was not saved: ${path} is this tab's own file. Nothing was written.`
+          : `The copy was not saved: ${COPY_REFUSALS[result.why]}. Nothing was sent.`;
     }
   }
 
   /// Save a copy writes the tab's text to another file by one exclusive
   /// create and says what came of it. The tab's own path takes no write, the
   /// tab keeps its text, queue and recovery copy, and nothing is retried.
+  ///
+  /// The offer is taken before the name is asked, and the copy is made only where it still stands once the name is given (`exportReplicaCopy`): a name may take long to come, and the tab's text, its load or the reason for the copy can change meanwhile.
   async function saveReplicaCopy(): Promise<void> {
-    const answer = (await uiPrompt("Save a copy as", copyPathFor(tab.path)))?.trim() ?? "";
-    if (answer === "") return;
-    if (answer === tab.path) {
-      notify(`The copy was not saved: ${answer} is this tab's own file. Nothing was written.`);
+    const offer = offerReplicaCopy(tab.id);
+    if ("kind" in offer) {
+      notify(copyOutcome(tab.path, offer));
       return;
     }
-    notify(copyOutcome(answer, await exportReplicaCopy(tab.id, answer)));
+    const answer = (await uiPrompt("Save a copy as", copyPathFor(offer.path)))?.trim() ?? "";
+    if (answer === "") return;
+    notify(copyOutcome(answer, await exportReplicaCopy(offer.tabId, answer, offer)));
   }
 
   /// Download saves the text this tab holds, never the server's copy, which
@@ -820,10 +832,7 @@
     if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
   }
 
-  /// A pumped tab's line reads its pump's reading: none while saved;
-  /// otherwise the reason a held Save left, or, with no transport to the
-  /// server usable, that there is none. A stop and a missing file read
-  /// offline by themselves, and their banners say why.
+  /// The line a pumped tab's reading gives, where no Save's outcome stands ahead of it (`saveOutcome`): none while saved; otherwise the reason a held Save left, or, with no transport to the server usable, that there is none. A stop and a missing file read offline by themselves, and their banners say why.
   function replicaNotSaved(r: PumpReading): string | null {
     if (r.status === "saved") return null;
     if (tab.saveError) return tab.saveError;
@@ -843,7 +852,13 @@
           : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
 
-  const saveLine = $derived(notSaved === null ? null : formatSaveErrorLine(notSaved));
+  /// What the last explicit Save of a pumped tab answered, from the moment it answers until something supersedes it (`replicaSaveOutcome`). Its line stands ahead of the one its reading gives, also while the reading says saved: a Save whose answer was lost on a settled tab is said at once, and never later, at a keystroke it says nothing of.
+  const saveOutcome = $derived(replicaReading === null ? null : replicaSaveOutcome(tab));
+
+  const saveLine = $derived(saveOutcome?.line ?? (notSaved === null ? null : formatSaveErrorLine(notSaved)));
+
+  /// A Save that found other edits reached the server meanwhile saved the tab's own, unproved on disk: its line is a note, not a failure.
+  const saveLineIsNote = $derived(saveOutcome?.line != null && saveOutcome.result === "unproved-concurrent-activity");
 
   /// 0-indexed source line under the caret. Workspaces the outline's
   /// active-heading marker (Google-Docs-style "you are here" bar
@@ -2152,10 +2167,16 @@
     <div class="editor-toolbar">
       <span class="error">{tab.error}</span>
     </div>
-  {:else if notSaved}
-    <div class="editor-toolbar">
-      <span class="error">{saveLine}</span>
-    </div>
+  {:else if saveLine}
+    {#if saveLineIsNote}
+      <div class="editor-toolbar note-toolbar" role="status">
+        <span class="note">{saveLine}</span>
+      </div>
+    {:else}
+      <div class="editor-toolbar">
+        <span class="error">{saveLine}</span>
+      </div>
+    {/if}
   {/if}
   <!-- The text of a tab whose file went, read-only, to read, select and
        copy: the tab may hold its only copy. Every missing state shows it the
@@ -2849,6 +2870,9 @@
   .missing-toolbar {
     color: var(--text-primary);
     font-weight: 600;
+  }
+  .note-toolbar {
+    color: var(--text-secondary);
   }
   .loading-toolbar {
     color: var(--muted);

@@ -45,6 +45,7 @@ import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { setNotifyHandler } from "../state/notify.svelte";
 import type { Mirror } from "../state/replica/mirror";
 import { queueOf } from "../state/replica/replica";
+import { MAX_SEQ } from "../state/replica/wire";
 import { fileOps, promptState, resolvePrompt } from "../state/store.svelte";
 import { pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
 import { workspace } from "../state/workspace.svelte";
@@ -55,6 +56,7 @@ import {
   DOC_SAVE_SENTENCES,
   forceReloadFromDisk,
   formatSaveErrorLine,
+  reloadTabFromDisk,
   saveTab,
   setTabContentByPerson,
   type DocTabState,
@@ -96,6 +98,10 @@ const SIZE = "This text is larger than the server keeps live. Shorten it, or sav
 const MOVED = `This file moved on the server. ${STILL}`;
 const MISSING = `This file is no longer on the server. ${STILL}`;
 const REFUSED = `The server refused this tab's edits (HTTP 422). ${STILL}`;
+const NUMBERING = `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL}`;
+const UNKNOWN_LINE = "Not saved: the server's answer was lost, so the outcome is unknown";
+const UNPROVED_LINE = "Saved. Other edits reached the server meanwhile, so the write to disk is not confirmed.";
+const COPY_CHANGED = "The copy was not saved: this tab changed since the copy was offered. Nothing was sent.";
 
 const mounted: Array<Record<string, unknown>> = [];
 let notes: string[] = [];
@@ -189,6 +195,11 @@ function shown(target: HTMLElement): string[] {
 
 function saveLine(target: HTMLElement): string | null {
   return target.querySelector(".editor-toolbar .error")?.textContent?.trim() ?? null;
+}
+
+/// The save line shown as a note, not as a failure.
+function noteLine(target: HTMLElement): string | null {
+  return target.querySelector(".editor-toolbar .note")?.textContent?.trim() ?? null;
 }
 
 async function click(target: HTMLElement, label: string): Promise<void> {
@@ -307,6 +318,37 @@ describe("the banner of a pumped tab, by its reading", () => {
       line: "Not saved: the server refused the request",
     });
   });
+
+  test("input held at the numbering limit says so and offers Save a copy and Download", async () => {
+    const target = await pumpedTab();
+    const h = hub();
+    const r = h.replica();
+    // The allocator has the last number left to give, and the run before it has not settled.
+    const at = MAX_SEQ - 2;
+    h.applyStep({
+      replica: { ...r, nextSeq: MAX_SEQ - 1, held: new Map([[r.clientId, { ...r.held.get(r.clientId)!, minted: at, sentUpTo: at, landedUpTo: at, landedEpoch: L1 }]]) },
+      outcome: "primed",
+      viewChange: null,
+    });
+    await edit("one\n");
+    await edit("two\n");
+
+    expect({ held: h.replica().heldInput !== null, text: h.text(), banners: banners(target) }).toEqual({
+      held: true,
+      text: "two\n",
+      banners: [{ text: NUMBERING, role: "alert", buttons: ["Save a copy", "Download"] }],
+    });
+  });
+
+  test("a document the server refuses as too large to keep live shows the size banner with Save a copy and Download", async () => {
+    const target = await pumpedTab({ live: false });
+    await deliver(hello(), errorFrame("doc-too-large"));
+
+    expect({ block: replicaReading(TAB)?.sizeBlocked, banners: banners(target) }).toEqual({
+      block: "over-budget",
+      banners: [{ text: SIZE, role: "alert", buttons: ["Save a copy", "Download"] }],
+    });
+  });
 });
 
 describe("one banner at a time, by rank", () => {
@@ -361,20 +403,21 @@ describe("one banner at a time, by rank", () => {
     expect({ before, after: shown(target) }).toEqual({ before: [FLUSH], after: [SIZE] });
   });
 
-  test("a conflict outranks a refused sync request", async () => {
+  test("a refused sync request outranks a flush error and a conflict, so its Save a copy and Download stay offered", async () => {
     const target = await pumpedTab({ live: false });
     await edit("hello!\n");
     vi.spyOn(api, "docSync").mockResolvedValue({ status: 422, body: {} });
     await saveTab(readTab(TAB)!);
     await settle();
-    const refused = shown(target);
+    const refused = banners(target);
     await vi.advanceTimersByTimeAsync(5_000);
     lastDocSocket().deliver(hello(), resume(1, L1));
+    await deliver(flushFrame(true, "EIO"));
+    const flush = banners(target);
     await deliver({ type: "conflict", active: true });
-    const conflict = shown(target);
-    await deliver({ type: "conflict", active: false });
 
-    expect({ refused, conflict, after: shown(target) }).toEqual({ refused: [REFUSED], conflict: [CONFLICT], after: [REFUSED] });
+    const offered = { text: REFUSED, role: "alert", buttons: ["Save a copy", "Download"] };
+    expect({ refused, flush, conflict: banners(target) }).toEqual({ refused: [offered], flush: [offered], conflict: [offered] });
   });
 });
 
@@ -616,6 +659,74 @@ describe("Save a copy", () => {
       creates: [COPY],
     });
   });
+  test("a refusal that clears while the name is asked creates nothing, and says the tab changed", async () => {
+    const target = await pumpedTab();
+    await recordFailed();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    await click(target, "Save a copy");
+    // The pump sends the edit again after its backoff, and it lands.
+    await vi.advanceTimersByTimeAsync(300);
+    land();
+    await settle();
+    const failure = replicaReading(TAB)?.recordFailure;
+    await answerPrompt(COPY);
+
+    expect({ failure, creates: create.mock.calls, note: notes.at(-1) }).toEqual({ failure: null, creates: [], note: COPY_CHANGED });
+  });
+
+  test("an edit while the name is asked creates nothing, and the tab keeps its text and its offer", async () => {
+    const target = await pumpedTab();
+    await recordFailed();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    await click(target, "Save a copy");
+    await edit("hello again\n");
+    await answerPrompt(COPY);
+
+    expect({ creates: create.mock.calls, note: notes.at(-1), text: hub().text(), banners: banners(target) }).toEqual({
+      creates: [],
+      note: COPY_CHANGED,
+      text: "hello again\n",
+      banners: [{ text: RECORD, role: "alert", buttons: ["Save a copy", "Download"] }],
+    });
+  });
+
+  test("a load begun while the name is asked creates nothing", async () => {
+    const target = await pumpedTab();
+    await recordFailed();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    await click(target, "Save a copy");
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(500, "disk busy"));
+    await reloadTabFromDisk(TAB);
+    await settle();
+    const kept = { text: hub().text(), banners: shown(target) };
+    await answerPrompt(COPY);
+
+    expect({ kept, creates: create.mock.calls, note: notes.at(-1) }).toEqual({
+      kept: { text: "hello!\n", banners: [RECORD] },
+      creates: [],
+      note: COPY_CHANGED,
+    });
+  });
+
+  test.each(["./notes/a.md", "/notes/a.md", "notes//a.md", "notes/./a.md"])(
+    "a name that resolves to the tab's own file (%s) creates nothing",
+    async (name) => {
+      const target = await pumpedTab();
+      await recordFailed();
+      const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+      await click(target, "Save a copy");
+      await answerPrompt(name);
+
+      expect({ creates: create.mock.calls, note: notes.at(-1) }).toEqual({
+        creates: [],
+        note: `The copy was not saved: ${name} is this tab's own file. Nothing was written.`,
+      });
+    },
+  );
 });
 
 describe("Download", () => {
@@ -698,6 +809,49 @@ describe("the save line of a pumped tab", () => {
     expect({ sending, offline: { status: replicaReading(TAB)?.status, line: saveLine(target) } }).toEqual({
       sending: { status: "unsaved", line: null },
       offline: { status: "offline", line: "Not saved: there is no connection to the server" },
+    });
+  });
+  test("a Save whose answer is lost on a settled tab says so at once, and its line ends at the next keystroke", async () => {
+    const target = await pumpedTab();
+    vi.spyOn(api, "docSync").mockResolvedValue({ status: 503, body: null });
+    await saveTab(readTab(TAB)!);
+    await settle();
+    const answered = { status: replicaReading(TAB)?.status, line: saveLine(target) };
+    goLive();
+    await edit("hello!\n");
+
+    expect({ answered, typed: { status: replicaReading(TAB)?.status, line: saveLine(target) } }).toEqual({
+      answered: { status: "saved", line: UNKNOWN_LINE },
+      typed: { status: "unsaved", line: null },
+    });
+  });
+
+  test("a Save that finds other edits reached the server meanwhile says it saved, as a note and not as a failure", async () => {
+    const target = await pumpedTab();
+    // The final flush the Save asked for finds the document dirty, with no error.
+    vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(false), flushFrame(true)] } });
+    await saveTab(readTab(TAB)!);
+    await settle();
+
+    expect({ error: saveLine(target), note: noteLine(target), role: target.querySelector(".editor-toolbar")?.getAttribute("role") })
+      .toEqual({ error: null, note: UNPROVED_LINE, role: "status" });
+  });
+
+  test("never says there is no connection while a Save's own exchange is out", async () => {
+    const target = await pumpedTab();
+    let finish: (reply: { status: number; body: unknown }) => void = () => {};
+    vi.spyOn(api, "docSync").mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    const during = { status: replicaReading(TAB)?.status, line: saveLine(target) };
+    finish({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(false), flushFrame(false)] } });
+    await saving;
+    await settle();
+
+    expect({ during, after: { status: replicaReading(TAB)?.status, line: saveLine(target) } }).toEqual({
+      during: { status: "unsaved", line: null },
+      after: { status: "saved", line: null },
     });
   });
 });

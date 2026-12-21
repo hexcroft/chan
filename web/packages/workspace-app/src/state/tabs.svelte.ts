@@ -11842,33 +11842,97 @@ const replicaExports = new SvelteMap<string, Promise<void>>();
 /// written the file; `failed` carries the reason. `refused` sent nothing:
 /// no pump holds the tab, a copy of it is already out, a close holds its
 /// writes, or its editor holds input it could not read.
+///
+/// `own-file`: the name resolves to the tab's own file. `changed`: nothing in the tab's reading offers a copy, or, for a copy offered before its name was asked (`ReplicaCopyOffer`), the tab's life, path, load, pump or text, or the ground that offered it, is not what it was at the offer.
 export type ReplicaExport =
   | { kind: "created"; current: boolean }
   | { kind: "exists" }
   | { kind: "too-large" }
   | { kind: "uncertain" }
   | { kind: "failed"; reason: string }
-  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" };
+  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "own-file" | "changed" };
 
-/// Writes the text a pumped tab holds now, T, to `otherPath` by one
-/// exclusive create, for a tab whose own path takes no write: the original
-/// path, the replica's queue, its failure and its recovery copy are left as
-/// they are. Never retried, and never a write over the files route: the
-/// caller says what came of it.
-export async function exportReplicaCopy(tabId: string, otherPath: string): Promise<ReplicaExport> {
+type ReplicaCopyRefusal = Extract<ReplicaExport, { kind: "refused" }>;
+
+/// What in a pumped tab's reading offers a copy of its text to another file, most pressing first: a stop, a file gone from the server, an edit the server could not record, a text larger than the server keeps live, a sync request the server refused, or input held at the numbering limit. Empty where nothing holds the tab's edits back from its file. The tab's banner offers Save a copy for exactly these.
+export function replicaCopyGrounds(r: NonNullable<ReturnType<typeof replicaReadingOf>>): string[] {
+  const grounds: string[] = [];
+  if (r.stop !== null) grounds.push(`stop:${r.stop}`);
+  if (r.missing) grounds.push("missing");
+  if (r.recordFailure !== null) grounds.push("record-failure");
+  if (r.sizeBlocked === "over-budget") grounds.push("size");
+  if (r.exchangeRefused !== null) grounds.push("refused");
+  if (r.numberingHeld) grounds.push("numbering");
+  return grounds;
+}
+
+/// A copy of a pumped tab's text as offered, before its name is asked: the tab's life, path, load, hub and pump, the text it held then (its input read), and the ground that offered the copy. The copy goes out only where all of them still stand once the name is given (`exportReplicaCopy`).
+export interface ReplicaCopyOffer {
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly loads: number | undefined;
+  readonly hub: NonNullable<ReturnType<typeof hubFor>>;
+  readonly pump: NonNullable<ReturnType<typeof pumpFor>>;
+  readonly text: string;
+  readonly ground: string;
+}
+
+/// Takes the offer of a copy of `tabId`'s text, before its name is asked: refused where no pump holds the tab, a close holds its writes, its editor holds input it could not read, or nothing in its reading offers a copy (`changed`).
+export function offerReplicaCopy(tabId: string): ReplicaCopyOffer | ReplicaCopyRefusal {
   const tab = liveFileTabById(tabId);
   const hub = hubFor(tabId);
   const pump = pumpFor(tabId);
   if (tab === null || hub === undefined || pump === undefined || replicaReadingOf(tab) === null) {
     return { kind: "refused", why: "no-replica" };
   }
+  if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
+  hub.drainInput();
+  if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
+  const reading = replicaReadingOf(tab);
+  const ground = reading === null ? undefined : replicaCopyGrounds(reading)[0];
+  if (ground === undefined) return { kind: "refused", why: "changed" };
+  return {
+    tabId, lifetime: tab.tabLifetimeId, path: tab.path, loads: tabLoadVersions.get(tabId), hub, pump, text: hub.text(), ground,
+  };
+}
+
+/// A path as the workspace resolves it: a leading `/`, empty names and `.` names fall away, so `./notes/a.md`, `/notes/a.md` and `notes//a.md` all name `notes/a.md`. A `..` name stays, and the server refuses it.
+function workspaceRelPath(path: string): string {
+  return path.split("/").filter((name) => name !== "" && name !== ".").join("/");
+}
+
+/// Whether `offer` still stands for `tab` as it is now, its input read: the same life, path, load, hub, pump and text, and the ground that offered the copy still among its reading's.
+function offerStands(offer: ReplicaCopyOffer, tab: FileTab, hub: ReplicaCopyOffer["hub"], pump: ReplicaCopyOffer["pump"], text: string): boolean {
+  const reading = replicaReadingOf(tab);
+  return offer.tabId === tab.id && offer.lifetime === tab.tabLifetimeId && offer.path === tab.path &&
+    offer.loads === tabLoadVersions.get(tab.id) && offer.hub === hub && offer.pump === pump && offer.text === text &&
+    reading !== null && replicaCopyGrounds(reading).includes(offer.ground);
+}
+
+/// Writes the text a pumped tab holds now, T, to `otherPath` by one
+/// exclusive create, for a tab whose own path takes no write: the original
+/// path, the replica's queue, its failure and its recovery copy are left as
+/// they are. Never retried, and never a write over the files route: the
+/// caller says what came of it.
+///
+/// A name that resolves to the tab's own file, as the workspace resolves paths, takes nothing. With `offer`, the copy the person was offered before the name was asked, the offer must still stand once the input is read and the write admitted, or nothing is created and the tab keeps its text and its offer.
+export async function exportReplicaCopy(tabId: string, otherPath: string, offer?: ReplicaCopyOffer): Promise<ReplicaExport> {
+  const tab = liveFileTabById(tabId);
+  const hub = hubFor(tabId);
+  const pump = pumpFor(tabId);
+  if (tab === null || hub === undefined || pump === undefined || replicaReadingOf(tab) === null) {
+    return { kind: "refused", why: "no-replica" };
+  }
+  if (workspaceRelPath(otherPath) === workspaceRelPath(tab.path)) return { kind: "refused", why: "own-file" };
   const lifetime = tab.tabLifetimeId;
   if (untrack(() => replicaExports.has(lifetime))) return { kind: "refused", why: "busy" };
   notePersonWrite(lifetime);
   if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
   hub.drainInput();
-  if (hub.busy() || tabInputPending(tab.id)) return { kind: "refused", why: "input" };
+  if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
   const text = hub.text();
+  if (offer !== undefined && !offerStands(offer, tab, hub, pump, text)) return { kind: "refused", why: "changed" };
   const revision = hub.revision();
   const loads = tabLoadVersions.get(tab.id);
   let settle = (): void => {};
