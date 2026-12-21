@@ -414,7 +414,7 @@ class Pump implements ReplicaPump {
   /// The server refused the document as too large; an answered attach lifts it.
   #serverTooLarge = false;
   #exchangeRefused: number | null = null;
-  /// The run a refused request carried, through its push's last number. An answered exchange that carries no push says nothing of that body, so it lifts no such refusal; the refusal ends once none of that work is queued, or when a Save is answered whole.
+  /// The run a refused request carried, through its push's last number. An exchange that carries no push says nothing of that body, so its answer lifts no such refusal and its own refusal replaces none; the refusal ends once none of that work is queued, or when a Save is answered whole.
   #refusedPush: { readonly client: string; readonly upTo: number } | null = null;
 
   /// A Save not yet dispatched; later calls join it.
@@ -1006,6 +1006,9 @@ class Pump implements ReplicaPump {
   }
 
   #pushAnswer(conn: Conn, f: PushOkFrame | PushStaleFrame | PushFailedFrame): boolean {
+    const ex = this.#http?.conn === conn ? this.#http : null;
+    // The push's reply comes after the resume's own disk state: one ahead of it answers nothing the exchange can stand on, whatever position it names, so it ends the exchange before it changes anything, and the next attach settles the push.
+    if (ex !== null && ex.resumed && !ex.stateRead) return this.#invalid(conn);
     const step = noteServerFrame(this.#host.replica(), f);
     // A reply at a position no page can name stops the load whether or not a push is in flight.
     if (step.outcome === "stopped") {
@@ -1014,9 +1017,7 @@ class Pump implements ReplicaPump {
       return true;
     }
     const slot = this.#slot;
-    const ex = this.#http?.conn === conn ? this.#http : null;
-    // The push's reply comes after the resume's own disk state: one ahead of it answers nothing the exchange can stand on, so it ends the exchange before it changes anything, and the next attach settles the push.
-    if (slot === null || slot.gen !== conn.gen || (ex !== null && ex.resumed && !ex.stateRead)) return this.#invalid(conn);
+    if (slot === null || slot.gen !== conn.gen) return this.#invalid(conn);
     this.#host.apply(step);
     if (step.outcome === "resync") return this.#resync(conn);
     const r = this.#host.replica();
@@ -1253,10 +1254,8 @@ class Pump implements ReplicaPump {
     if (this.#fenced()) return;
     const { status, body } = res;
     if (status === 200 && isSyncResponse(body)) {
-      if (ex.pushed || this.#refusedPush === null) {
-        this.#exchangeRefused = null;
-        this.#refusedPush = null;
-      }
+      // An answer lifts the refusal of a request that carried no push. A refused push stays refused through any answer short of a whole Save, a carrying Save's included: one cut short proves nothing of that body.
+      if (this.#refusedPush === null) this.#exchangeRefused = null;
       for (const frame of body.frames) {
         if (this.#http !== ex) return;
         // Only the reply's last frame can be its final flush.
@@ -1277,8 +1276,11 @@ class Pump implements ReplicaPump {
     }
     if (REFUSED_STATUSES.includes(status)) {
       const slot = this.#slot?.gen === ex.conn.gen ? this.#slot : null;
-      this.#exchangeRefused = status;
-      this.#refusedPush = slot === null ? null : { client: slot.client, upTo: slot.upTo };
+      // A request that carried no push says nothing of the run a refused push carried: that refusal stands as it was.
+      if (slot !== null || this.#refusedPush === null) {
+        this.#exchangeRefused = status;
+        this.#refusedPush = slot === null ? null : { client: slot.client, upTo: slot.upTo };
+      }
       this.#endExchange(ex, "refused", "backoff");
       return;
     }

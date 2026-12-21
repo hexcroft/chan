@@ -4,7 +4,7 @@
 //
 // A yes is carried out only as the reload its question described: a live pump that stops while the question is open, the first one or the one asked again after a refused resolution, installs nothing, and the tab keeps its text and its stored copy.
 //
-// A yes to either question over a live pumped tab is carried out only over what the tab showed as it was asked, input its editor still held at the yes counting as an edit: an edit of the person's or another writer's change since sends nothing, and the tab keeps its text. An edit typed while the request is out keeps the tab's text, and the status line says the tab was edited.
+// A yes to either question over a live pumped tab is carried out only over what the tab showed as it was asked, input its editor still held at the yes counting as an edit: an edit of the person's or another writer's change since, or input the editor still holds once its drain ran, sends nothing, and the tab keeps its text. An edit typed while the request is out keeps the tab's text, and the status line says the tab was edited.
 
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -259,6 +259,20 @@ async function liveAsked(): Promise<{ done: Promise<void>; resolves(): unknown[]
 
 const CHANGED = `Reload from disk of ${PATH} was not applied: the tab changed while the question was open. The tab keeps its text.`;
 
+/// Answers yes to the open question while a mounted editor body holds input its drain cannot take in, as a composition does: its send is asked and takes nothing. True where that send was asked.
+async function yesOverUnreadInput(done: Promise<void>): Promise<boolean> {
+  const send = vi.fn();
+  const off = registerPendingEditFlush(TAB, { send, hold: () => true, pending: () => true });
+  try {
+    resolveConfirm(true);
+    await done;
+    await settle();
+  } finally {
+    off();
+  }
+  return send.mock.calls.length > 0;
+}
+
 describe("Reload from disk of a live pumped tab", () => {
   test("a yes given after the person edited the tab while the question was open sends nothing and keeps the edit", async () => {
     const asked = await liveAsked();
@@ -387,6 +401,13 @@ describe("Reload from disk of a live pumped tab", () => {
     expect({ text: hubText(), said: notes.at(-1), resolves: asked.resolves() }).toEqual({ text: "held input\n", said: CHANGED, resolves: [] });
   });
 
+  test("a yes given while its editor still holds input the drain cannot take in sends nothing and keeps the text", async () => {
+    const asked = await liveAsked();
+
+    expect({ drained: await yesOverUnreadInput(asked.done), text: hubText(), said: notes.at(-1), resolves: asked.resolves() })
+      .toEqual({ drained: true, text: UNSENT, said: CHANGED, resolves: [] });
+  });
+
   test("an edit typed while its request is out keeps the tab's text, and the status line says the tab was edited", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
@@ -471,6 +492,13 @@ describe("Reload from disk of a live pumped tab asked again after a refused reso
     await settle();
 
     expect({ said: notes.includes(CHANGED), resolves: asked.resolves() }).toEqual({ said: false, resolves: BOTH_AT_VERSION_1 });
+  });
+
+  test("a yes given while its editor still holds input the drain cannot take in sends nothing more and keeps the text", async () => {
+    const asked = await askedAgain();
+
+    expect({ drained: await yesOverUnreadInput(asked.done), text: hubText(), said: notes.at(-1), resolves: asked.resolves().length })
+      .toEqual({ drained: true, text: UNSENT, said: CHANGED, resolves: 1 });
   });
 
   test("input its editor held as the question opened is taken in before it, and a yes over it names that server text", async () => {

@@ -185,6 +185,22 @@ describe("a Save's final flush", () => {
     expect(s.pushes()).toHaveLength(2);
   });
 
+  const UNSAFE = Number.MAX_SAFE_INTEGER + 1;
+  const UNSAFE_REPLIES = [["push-ok", pushOk(UNSAFE)], ["push-stale", pushStale(UNSAFE)], ["push-failed", pushFailed(UNSAFE)]] as const;
+  for (const [kind, unsafe] of UNSAFE_REPLIES) {
+    it(`refuses a ${kind} at a position no page can name ahead of the resume's own state as any reply ahead of it: a carrying Save is unknown and keeps the echo it read, with no stop`, async () => {
+      const { t, saved, push } = savingPrefix();
+      expect(await answered(t, [hello(), resume(1), echo(push), unsafe, ...STATE, flushFrame(false)], saved)).toBe("unknown");
+      expect([t.pump.reading().stop, t.host.r.attachedClient, t.host.r.base?.version, seqs(t)]).toEqual([null, null, 2, []]);
+    });
+
+    it(`stops as version-overflow on a ${kind} at a position no page can name after the resume's own state`, async () => {
+      const { t, saved, push } = savingPrefix();
+      expect(await answered(t, [hello(), resume(1), ...STATE, echo(push), unsafe, flushFrame(false)], saved)).toBe("stopped");
+      expect([t.pump.reading().stop, t.host.r.stopped]).toEqual(["version-overflow", "version-overflow"]);
+    });
+  }
+
   it("missing, leaves no attachment proven: the next exchange attaches only", async () => {
     const { t, saved, push } = savingPrefix();
     expect(await answered(t, [hello(), resume(1), ...STATE, echo(push), pushOk(2)], saved)).toBe("unknown");

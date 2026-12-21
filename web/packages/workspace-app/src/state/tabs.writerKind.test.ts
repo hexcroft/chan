@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// One writer per load: a tab whose load bound a pump is written by that pump alone, and a tab whose load did not is written by its classic save alone. A classic write goes out only while it is still the classic write of the load it was built over (checked once its base is hashed, just before the request), and its answer never lands on a tab a pump writes. A load does not make a pump the writer of classic unsaved text unless the person chose to replace it, and nothing the watcher says reloads a pumped load. Every Save of a pumped tab reaches its pump, never a classic save of an earlier load. A pumped tab closed with work the server had not settled comes back from Reopen closed tab with its classic writes held.
+// One writer per load: a tab whose load bound a pump is written by that pump alone, and a tab whose load did not is written by its classic save alone. A classic write goes out only while it is still the classic write of the load it was built over (checked once its base is hashed, just before the request), which a read that failed and installed nothing leaves it, and its answer never lands on a tab a pump writes. A load does not make a pump the writer of classic unsaved text unless the person chose to replace it, and nothing the watcher says reloads a pumped load. Every Save of a pumped tab reaches its pump, never a classic save of an earlier load. A pumped tab closed with work the server had not settled comes back from Reopen closed tab with its classic writes held.
 
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -225,6 +225,21 @@ describe("a classic write whose base is hashed", () => {
     expect(out.puts()).toBe(0);
   });
 
+  test("after a read of the tab failed and left its buffer as it was goes out over that buffer", async () => {
+    const out = await classicSaveHashing();
+    localStorage.removeItem("chan.replica.sync");
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(503, "read unavailable"));
+    await reloadTabFromDisk(TAB);
+    const t = readTab(TAB)!;
+    const left = { text: t.content, loading: t.loading, saved: t.saved };
+    out.release();
+    await out.saving;
+    await settle();
+
+    expect({ left, puts: out.puts(), saved: readTab(TAB)!.saved, pump: pumpFor(TAB) !== undefined })
+      .toEqual({ left: { text: "mine\n", loading: false, saved: "base\n" }, puts: 1, saved: "mine\n", pump: false });
+  });
+
   test("once a close froze the tab sends nothing", async () => {
     const out = await classicSaveHashing();
     raiseCloseBarrier("test-fence", { kind: "page" });
@@ -293,6 +308,35 @@ describe("a classic write admitted once its base is hashed", () => {
     await settle();
 
     expect({ puts: puts(), saved: readTab(TAB)!.saved, line: readTab(TAB)!.saveError }).toEqual({ puts: 1, saved: "base\n", line: null });
+  });
+
+  test("refused by the gateway sends no retry once a classic load the person chose installed the very text and tokens it was built over", async () => {
+    await classicTab("base\n");
+    await edit("mine\n");
+    const again = deferred<string>();
+    const readToken = vi.fn().mockResolvedValueOnce("t1").mockReturnValueOnce(again.promise);
+    setGatewayCsrfTokenReader(readToken);
+    await settle();
+    const sent: string[] = [];
+    setFetchImpl(async (_url, init) => {
+      if (init?.method === "PUT") {
+        sent.push(new Headers(init.headers).get("x-chan-csrf") ?? "");
+        if (sent.length === 1) return new Response("csrf", { status: 403 });
+      }
+      return new Response(JSON.stringify({ mtime: 3, mtime_ns: "3000" }), { status: 200 });
+    });
+    holdDigests().release();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    expect(readToken).toHaveBeenCalledTimes(2);
+    localStorage.removeItem("chan.replica.sync");
+    await reloadChosen("base\n");
+    expect(pumpFor(TAB)).toBeUndefined();
+    again.resolve("t2");
+    await saving;
+    await settle();
+
+    expect({ sent, text: readTab(TAB)!.content }).toEqual({ sent: ["t1"], text: "base\n" });
   });
 
   test("refused by the gateway is sent again with the token read again (control)", async () => {

@@ -4,7 +4,7 @@
 //
 // The copy is made only from an offer taken before its name was asked, and only while that offer stands: an edit the person made while the name was asked refuses it, also one an undo took back.
 //
-// The offer and the close's hold are asked again as the create is handed to fetch, after a cold desktop token is read and before the retry of a refused one, so neither delay sends it after a close or an edit. A copy made is current where the person made no edit while it was out and the tab still holds its text, whatever retries stepped the hub meanwhile.
+// The offer, the close's hold and the editor's unread input are asked again as the create is handed to fetch, after a cold desktop token is read and before the retry of a refused one, so neither delay sends it after a close, an edit or input the text does not hold yet. A copy made is current where the person made no edit while it was out and the tab still holds its text, whatever retries stepped the hub meanwhile.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -21,7 +21,7 @@ import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { riskReasons } from "./closeState.svelte";
 import { queueOf } from "./replica/replica";
 import { hubFor, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, exportReplicaCopy, offerReplicaCopy, type ReplicaCopyOffer, setTabContentByPerson } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, exportReplicaCopy, offerReplicaCopy, registerPendingEditFlush, type ReplicaCopyOffer, setTabContentByPerson } from "./tabs.svelte";
 
 const TAB = "pumped-tab";
 const COPY = "notes/a copy.md";
@@ -183,6 +183,11 @@ function createsSent(refuseFirst = false): string[] {
   return sent;
 }
 
+/// Registers a mounted editor body that holds input its drain cannot take in, as a composition does; the returned function removes it.
+function inputUnread(): () => void {
+  return registerPendingEditFlush(TAB, { send() {}, hold: () => true, pending: () => true });
+}
+
 describe("a copy whose create waits on the desktop's token", () => {
   test("sends nothing once a close holds the tab", async () => {
     const offer = await offered();
@@ -214,6 +219,23 @@ describe("a copy whose create waits on the desktop's token", () => {
     expect({ text: hubFor(TAB)!.text(), result: await creating, sent }).toEqual({ text: "hello!\n", result: { kind: "refused", why: "changed" }, sent: [] });
   });
 
+  test("sends nothing once its editor holds input the text does not hold yet", async () => {
+    const offer = await offered();
+    const token = deferred<string>();
+    setGatewayCsrfTokenReader(() => token.promise);
+    const sent = createsSent();
+    const creating = exportReplicaCopy(TAB, COPY, offer);
+    await turns();
+    const before = [...sent];
+    const off = inputUnread();
+    try {
+      token.resolve("t1");
+      expect({ before, result: await creating, sent }).toEqual({ before: [], result: { kind: "refused", why: "input" }, sent: [] });
+    } finally {
+      off();
+    }
+  });
+
   test("refused by the gateway sends no retry once the person edited the tab while the token was read again", async () => {
     const offer = await offered();
     const again = deferred<string>();
@@ -228,6 +250,24 @@ describe("a copy whose create waits on the desktop's token", () => {
     again.resolve("t2");
 
     expect({ before, result: await creating, sent }).toEqual({ before: ["hello!\n"], result: { kind: "refused", why: "changed" }, sent: ["hello!\n"] });
+  });
+
+  test("refused by the gateway sends no retry once its editor holds input the text does not hold yet", async () => {
+    const offer = await offered();
+    const again = deferred<string>();
+    setGatewayCsrfTokenReader(vi.fn().mockResolvedValueOnce("t1").mockReturnValueOnce(again.promise));
+    await turns();
+    const sent = createsSent(true);
+    const creating = exportReplicaCopy(TAB, COPY, offer);
+    await turns();
+    const before = [...sent];
+    const off = inputUnread();
+    try {
+      again.resolve("t2");
+      expect({ before, result: await creating, sent }).toEqual({ before: ["hello!\n"], result: { kind: "refused", why: "input" }, sent: ["hello!\n"] });
+    } finally {
+      off();
+    }
   });
 
   test("goes out once the token is read where nothing changed (control)", async () => {

@@ -8,6 +8,7 @@ import {
   hello,
   holdsStop,
   L1,
+  L2,
   land,
   live,
   peer,
@@ -51,6 +52,18 @@ async function refusedCarry(): Promise<Rig> {
   t.net.sync.resolve({ status: 413, body: null });
   await settle();
   expect(t.pump.reading().exchangeRefused).toBe(413);
+  return t;
+}
+
+/// A live socket and `b` carried by a Save the server refuses as too large, then the socket dialed after it failing before its hello: the sync route takes the next attach, which carries nothing.
+async function refusedSave(): Promise<Rig> {
+  const t = rig();
+  live(t);
+  const saved = saveTyping(t, "b");
+  t.net.sync.resolve({ status: 413, body: null });
+  expect(await saved).toBe("refused");
+  t.net.socket.drop();
+  expect(t.net.sync.body.push).toBeUndefined();
   return t;
 }
 
@@ -275,6 +288,44 @@ describe("statuses", () => {
     reply(t.net.sync, [hello(), resume(1), ...diskState(), flushFrame(false)]);
     await settle();
     expect([await saved, seqs(t), t.pump.reading().exchangeRefused]).toEqual(["unsettled", [1], null]);
+  });
+
+  it("keeps a refused push refused through an attach-only exchange refused after it: the next answered attach neither lifts it nor sends the run again", async () => {
+    const t = await refusedSave();
+    t.net.sync.resolve({ status: 400, body: null });
+    await settle();
+    t.clock.advance(2000);
+    t.net.socket.drop();
+    expect(t.net.sync.body.push).toBeUndefined();
+    const n = t.net.syncs.length;
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    expect([t.net.syncs.length, t.pump.reading().exchangeRefused, seqs(t)]).toEqual([n, 413, [1]]);
+  });
+
+  it("keeps a refused push refused through a carrying Save whose reply stops before the push's answer: the Save is unknown and the run stays queued, sent by no later exchange", async () => {
+    const t = await refusedSave();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    expect(t.pump.reading().exchangeRefused).toBe(413);
+    const saved = t.pump.save();
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    expect(await saved).toBe("unknown");
+    expect([t.pump.reading().exchangeRefused, seqs(t)]).toEqual([413, [1]]);
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    expect(t.net.syncs.filter((c) => c.body.push !== undefined)).toHaveLength(2);
+  });
+
+  it("lifts a refused push once a reset at equal text that lost its record retires the run, and carries the next edit at once", async () => {
+    const t = await refusedSave();
+    reply(t.net.sync, [hello(), snapshot("ab", 0, "lost", "unknown", {}, L2)]);
+    await settle();
+    expect([text(t), seqs(t), t.pump.reading().exchangeRefused]).toEqual(["ab", [], null]);
+    type(t, "c");
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([2]);
   });
 
   const LOST: [string, (t: Rig) => void][] = [
