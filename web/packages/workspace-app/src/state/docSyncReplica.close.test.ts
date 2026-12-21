@@ -120,6 +120,18 @@ describe("a pumped tab moved to another window", () => {
     expect({ open: readTab(TAB) !== undefined, note: notes.at(-1) }).toEqual({ open: true, note: STAYS });
   });
 
+  // Input that reaches the editor while the pump settles is read by the
+  // hold at the end of the wait, which the one before it did not see.
+  test("stays when its editor holds input at the end of the wait that it did not hold at the start, its edits all confirmed", async () => {
+    await pumped();
+    let holds = 0;
+    cleanups.push(registerPendingEditFlush(TAB, { send() {}, hold: () => ++holds > 1, pending: () => false }));
+
+    await settleWithin(closeFileTabAfterMove("pane-test", TAB));
+
+    expect({ open: readTab(TAB) !== undefined, note: notes.at(-1) }).toEqual({ open: true, note: STAYS });
+  });
+
   test("stays after a push the server could not record", async () => {
     await pumped("hello!\n");
     lastDocSocket().deliver(pushFailed(1, "quota"));
