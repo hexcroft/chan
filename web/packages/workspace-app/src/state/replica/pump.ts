@@ -180,6 +180,8 @@ export interface PumpReading {
   readonly conflict: boolean;
   readonly stop: StopReason | null;
   readonly missing: boolean;
+  /// The server refused an attach and nothing has settled the file since: neither an attach it took nor a file check that found the file there or proved it gone. The text may be the file's only copy, so the reading is not saved meanwhile.
+  readonly unchecked: boolean;
   /// Also `over-budget` while the server refuses the document as too large.
   readonly sizeBlocked: SizeBlock | null;
   /// The status of a refused sync request (400, 401, 403, 413, 415, 422).
@@ -371,8 +373,8 @@ function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null
 
 function sameReading(a: PumpReading, b: PumpReading): boolean {
   return a.status === b.status && a.recordFailure === b.recordFailure && a.flushError === b.flushError &&
-    a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.sizeBlocked === b.sizeBlocked &&
-    a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld;
+    a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
+    a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld;
 }
 
 class Pump implements ReplicaPump {
@@ -385,6 +387,8 @@ class Pump implements ReplicaPump {
   /// Stopped or missing: nothing is dialed or sent again.
   #halted = false;
   #missing = false;
+  /// Set by a refused attach and outstanding until an attach the server takes, a file check that finds the file there, or a proved 404 (which turns it into missing). Every other ending of the check (unknown, a failed request, the deadline) and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leaves it set: the attach is still refused, and the file may be gone.
+  #unchecked = false;
   #frozen = false;
   /// A 401 or 403 from the sync route: nothing is sent until a wake.
   #denied = false;
@@ -926,6 +930,8 @@ class Pump implements ReplicaPump {
     this.#resyncs = 0;
     this.#attachDelay = ATTACH_RETRY_MIN_MS;
     this.#serverTooLarge = false;
+    // The server took the attach, so the file a refusal left unchecked is there.
+    this.#unchecked = false;
     if (conn.via === "ws") {
       this.#silentRedials = 0;
       this.#wsDelay = WS_RETRY_MIN_MS;
@@ -1077,8 +1083,9 @@ class Pump implements ReplicaPump {
     return false;
   }
 
-  /// A refused attach proves nothing about the file: only the file route's own 404, for this load, proves it is gone. The probe counts as outstanding work until it answers.
+  /// A refused attach proves nothing about the file: only the file route's own 404, for this load, proves it is gone. The file stays unchecked, as outstanding work, until an attach is answered or the probe finds the file there or gone.
   #attachFailed(): void {
+    this.#unchecked = true;
     this.#host.apply(noteError(this.#host.replica(), "attach-failed"));
     const ex = this.#http;
     const save = ex?.save ?? null;
@@ -1111,6 +1118,8 @@ class Pump implements ReplicaPump {
       probe.save?.resolve("missing");
       return;
     }
+    // A file that is there settles the check, while the attach's own retry goes on; any other answer leaves the file unchecked.
+    if (found === "present") this.#unchecked = false;
     probe.save?.resolve("unknown");
     if (!this.#canSend()) return;
     this.#arm("attach-retry", this.#attachDelay, this.#generation, () => this.#dial());
@@ -1331,6 +1340,8 @@ class Pump implements ReplicaPump {
   }
 
   #enterMissing(): void {
+    // Missing is the answer an unchecked file waited for, and a risk of its own.
+    this.#unchecked = false;
     this.#missing = true;
     this.#halt();
   }
@@ -1441,10 +1452,10 @@ class Pump implements ReplicaPump {
     return this.#ws?.conn.phase === "live" || this.#http !== null;
   }
 
-  /// A file probe out leaves the text unchecked, so it counts with the rest.
+  /// An unchecked file, its probe out or not, counts with the rest.
   #outstanding(r: Replica): boolean {
     return hasWork(r) || r.question !== null || r.pendingReset || r.poisoned || r.distrusted.size > 0 ||
-      r.stopped !== null || this.#halted || this.#missing || this.#probe !== null || this.#saveOpen();
+      r.stopped !== null || this.#halted || this.#missing || this.#unchecked || this.#saveOpen();
   }
 
   #read(): PumpReading {
@@ -1461,6 +1472,7 @@ class Pump implements ReplicaPump {
       conflict: this.#conflict,
       stop: r.stopped,
       missing: this.#missing,
+      unchecked: this.#unchecked,
       sizeBlocked,
       exchangeRefused: this.#exchangeRefused,
       numberingHeld: r.heldInput !== null,

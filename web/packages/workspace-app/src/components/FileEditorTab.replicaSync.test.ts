@@ -97,6 +97,7 @@ const CONFLICT = "The file on disk changed outside the live document. Writing it
 const SIZE = "This text is larger than the server keeps live. Shorten it, or save a copy.";
 const MOVED = `This file moved on the server. ${STILL}`;
 const MISSING = `This file is no longer on the server. ${STILL}`;
+const UNCHECKED = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL}`;
 const REFUSED = `The server refused this tab's edits (HTTP 422). ${STILL}`;
 const NUMBERING = `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL}`;
 const UNKNOWN_LINE = "Not saved: the server's answer was lost, so the outcome is unknown";
@@ -258,6 +259,18 @@ describe("the banner of a pumped tab, by its reading", () => {
 
     expect({ banners: banners(target), line: saveLine(target) }).toEqual({
       banners: [{ text: MISSING, role: "alert", buttons: ["Save a copy", "Download", "Close"] }],
+      line: null,
+    });
+  });
+
+  test("a file the server refused to attach and whose check settled nothing says so, offers Download and names no lost connection", async () => {
+    vi.spyOn(api, "probeFile").mockResolvedValue("unknown");
+    const target = await pumpedTab({ live: false });
+    await deliver(hello(), errorFrame("attach-failed"));
+
+    expect({ unchecked: replicaReading(TAB)?.unchecked, banners: banners(target), line: saveLine(target) }).toEqual({
+      unchecked: true,
+      banners: [{ text: UNCHECKED, role: "alert", buttons: ["Download"] }],
       line: null,
     });
   });

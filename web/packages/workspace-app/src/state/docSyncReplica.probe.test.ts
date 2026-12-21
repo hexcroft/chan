@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The file probe a pumped tab's pump runs after a refused attach, through the real tab and sync modules. Only the files route's own 404 for the load's file, at the path the load read and with the tab still that load's, marks the file missing: not while a move of this page's is taking the path away, nor after the tab followed a rename away and back. The probe goes out with the pump's abort signal, and while it is out the tab's text is unchecked, so a close and a move to another window see it at risk.
+// The file probe a pumped tab's pump runs after a refused attach, through the real tab and sync modules. Only the files route's own 404 for the load's file, at the path the load read and with the tab still that load's, marks the file missing: not while a move of this page's is taking the path away, nor after the tab followed a rename away and back. The probe goes out with the pump's abort signal. From the refusal until an attach is answered or the probe finds the file there or gone, the tab's text is unchecked, whatever ended the probe meanwhile, so a close and a move to another window see it at risk.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -8,17 +8,18 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { errorFrame, hello } from "../__tests__/replicaPump";
-import { answer, blank, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { deferred } from "../__tests__/closePreflightHost";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { riskReasons } from "./closeState.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { needsCopy } from "./recoveryCopies.svelte";
-import { replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, closeFileTabAfterMove, ownMoveIsOut, rekeyTabsForRename } from "./tabs.svelte";
+import { pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
+import { clearRecentlyClosedTabsForTest, closeFileTabAfterMove, closeTab, ownMoveIsOut, rekeyTabsForRename } from "./tabs.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -36,6 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  if (confirmState.open) resolveConfirm(false);
   lowerCloseBarrier(OP);
   resetTabDocsForTests();
   setSocketFactory(null);
@@ -53,6 +55,19 @@ async function refused(): Promise<void> {
   lastDocSocket().deliver(hello(), errorFrame("attach-failed"));
   await turns();
 }
+
+/// What the tab's close, its recovery copy and its pump say of its text: saved, settled, at risk and in need of a copy.
+function state(): { saved: boolean; settled: boolean; risky: boolean; copy: boolean } {
+  const tab = readTab(TAB)!;
+  return {
+    saved: replicaReading(TAB)?.status === "saved",
+    settled: pumpFor(TAB)?.settledNow() === true,
+    risky: riskReasons(tab).length > 0,
+    copy: needsCopy(tab),
+  };
+}
+const AT_RISK = { saved: false, settled: false, risky: true, copy: true };
+const SETTLED = { saved: true, settled: true, risky: false, copy: false };
 
 describe("a refused attach's file probe", () => {
   test("marks the file missing on the files route's 404 for the load's own file", async () => {
@@ -121,5 +136,73 @@ describe("while the probe is out", () => {
     await vi.advanceTimersByTimeAsync(3_000);
 
     expect(readTab(TAB) !== undefined).toBe(true);
+  });
+
+  test("a close's barrier ends it and the file stays unchecked through the thaw, until an attach is answered", async () => {
+    vi.spyOn(api, "probeFile").mockReturnValue(new Promise(() => {}));
+    await refused();
+
+    raiseCloseBarrier(OP, { kind: "page" });
+    await turns();
+    const frozen = state();
+    lowerCloseBarrier(OP);
+    await turns();
+    const thawed = { ...state(), unchecked: replicaReading(TAB)?.unchecked };
+    const sockets = docSockets.length;
+    goLive();
+    await turns();
+
+    expect({ frozen, thawed, sockets, answered: state(), unchecked: replicaReading(TAB)?.unchecked })
+      .toEqual({ frozen: AT_RISK, thawed: { ...AT_RISK, unchecked: true }, sockets: 2, answered: SETTLED, unchecked: false });
+  });
+});
+
+describe("once the probe has answered", () => {
+  const SETTLES_NOTHING: [string, () => Promise<"present" | "absent" | "unknown">][] = [
+    ["unknown", () => Promise.resolve("unknown")],
+    ["with a failed request", () => Promise.reject(new Error("network down"))],
+  ];
+  for (const [name, found] of SETTLES_NOTHING) {
+    test(`${name}, the file stays unchecked through the attach's backoff, and a move to another window keeps the tab with its notice`, async () => {
+      vi.spyOn(api, "probeFile").mockImplementation(found);
+      const notes: string[] = [];
+      setNotifyHandler((msg) => notes.push(msg));
+      await refused();
+      const answered = state();
+      await vi.advanceTimersByTimeAsync(500);
+      const inBackoff = { ...state(), unchecked: replicaReading(TAB)?.unchecked };
+
+      await closeFileTabAfterMove("pane-test", TAB);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect({ answered, inBackoff, open: readTab(TAB) !== undefined, notes })
+        .toEqual({ answered: AT_RISK, inBackoff: { ...AT_RISK, unchecked: true }, open: true, notes: ["a.md was not saved and stays in this window."] });
+    });
+  }
+
+  test("unknown, a close of the tab asks before it lets the text go", async () => {
+    vi.spyOn(api, "probeFile").mockResolvedValue("unknown");
+    await refused();
+
+    void closeTab("pane-test", TAB);
+    await vi.advanceTimersByTimeAsync(2_500);
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await turns();
+
+    expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: true, open: true });
+  });
+
+  test("that the file is there, the check is settled and nothing keeps the tab from a move", async () => {
+    vi.spyOn(api, "probeFile").mockResolvedValue("present");
+    const notes: string[] = [];
+    setNotifyHandler((msg) => notes.push(msg));
+    await refused();
+    const answered = state();
+
+    await closeFileTabAfterMove("pane-test", TAB);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect({ answered, open: readTab(TAB) !== undefined, notes }).toEqual({ answered: SETTLED, open: false, notes: [] });
   });
 });

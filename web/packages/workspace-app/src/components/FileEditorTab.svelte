@@ -753,6 +753,9 @@
     if (r === null) return null;
     if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
     if (r.missing) return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, copy: true, download: true, close: true };
+    if (r.unchecked) {
+      return { text: `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`, download: true };
+    }
     if (r.recordFailure !== null) {
       return { text: `The server could not record your edits: ${r.recordFailure}. Retrying.`, copy: true, download: true };
     }
@@ -832,11 +835,11 @@
     if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
   }
 
-  /// The line a pumped tab's reading gives, where no Save's outcome stands ahead of it (`saveOutcome`): none while saved; otherwise the reason a held Save left, or, with no transport to the server usable, that there is none. A stop and a missing file read offline by themselves, and their banners say why.
+  /// The line a pumped tab's reading gives, where no Save's outcome stands ahead of it (`saveOutcome`): none while saved; otherwise the reason a held Save left, or, with no transport to the server usable, that there is none. A stop, a missing file and an unchecked one read offline by themselves, and their banners say why.
   function replicaNotSaved(r: PumpReading): string | null {
     if (r.status === "saved") return null;
     if (tab.saveError) return tab.saveError;
-    return r.status === "offline" && r.stop === null && !r.missing ? "there is no connection to the server" : null;
+    return r.status === "offline" && r.stop === null && !r.missing && !r.unchecked ? "there is no connection to the server" : null;
   }
 
   /// Why the buffer was not saved, while the file lacks it: the tab differs

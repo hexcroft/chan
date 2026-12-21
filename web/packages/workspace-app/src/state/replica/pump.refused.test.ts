@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { PROBE_TIMEOUT_MS } from "./pump";
 import {
+  answer,
   errorFrame,
   flushFrame,
   hello,
@@ -170,6 +172,19 @@ describe("a refused attach", () => {
     expect(await unsure).toBe("unknown");
   });
 
+  it("turns an unchecked file into a missing one on a proved 404", async () => {
+    const t = rig();
+    t.pump.start();
+    refuse(t);
+    await probed(t, "unknown");
+    expect(t.pump.settledNow()).toBe(false);
+    t.clock.advance(1000);
+    refuse(t);
+    await probed(t, "absent");
+    expect(t.pump.reading()).toMatchObject({ missing: true, unchecked: false, status: "offline" });
+    expect(t.pump.settledNow()).toBe(false);
+  });
+
   it("enters missing on a removed frame without a probe", () => {
     const t = rig();
     t.pump.start();
@@ -180,4 +195,90 @@ describe("a refused attach", () => {
     expect(t.host.stores).toBe(1);
     expect(t.net.socket.closed).toBe(true);
   });
+});
+
+describe("a file a refused attach left unchecked", () => {
+  /// What the pump says of the file: settled, saved and unchecked.
+  function state(t: Rig): { settled: boolean; saved: boolean; unchecked: boolean } {
+    const reading = t.pump.reading();
+    return { settled: t.pump.settledNow(), saved: reading.status === "saved", unchecked: reading.unchecked };
+  }
+  const HELD = { settled: false, saved: false, unchecked: true };
+  const CLEAR = { settled: true, saved: true, unchecked: false };
+
+  /// A started pump with nothing queued whose socket's attach the server refused.
+  function refusedClean(): Rig {
+    const t = rig();
+    t.pump.start();
+    refuse(t);
+    return t;
+  }
+
+  const SETTLES_NOTHING: [string, (t: Rig) => Promise<void>][] = [
+    ["answers unknown", (t) => probed(t, "unknown")],
+    ["fails", (t) => probed(t, new Error("network down"))],
+    ["runs past its deadline", async (t) => {
+      t.clock.advance(PROBE_TIMEOUT_MS);
+      await settle();
+    }],
+  ];
+  for (const [name, ending] of SETTLES_NOTHING) {
+    it(`stays unchecked through the attach's backoff when its check ${name}, until an attach is answered`, async () => {
+      const t = refusedClean();
+      await ending(t);
+      expect(state(t)).toEqual(HELD);
+      t.clock.advance(999);
+      expect([t.net.sockets.length, state(t)]).toEqual([1, HELD]);
+      t.clock.advance(1);
+      expect([t.net.sockets.length, state(t)]).toEqual([2, HELD]);
+      answer(t);
+      expect(state(t)).toEqual(CLEAR);
+    });
+  }
+
+  it("stays unchecked when the attach after an unknown check is refused again, until a check finds the file there", async () => {
+    const t = refusedClean();
+    await probed(t, "unknown");
+    expect(state(t)).toEqual(HELD);
+    t.clock.advance(1000);
+    refuse(t);
+    expect(state(t)).toEqual(HELD);
+    await probed(t, "present");
+    expect(state(t)).toEqual(CLEAR);
+    attachesAgainIn(t, 2000);
+  });
+
+  it("tells its readers when a check settles the file, though nothing else in its reading moves", async () => {
+    const t = refusedOverSocket();
+    const before = t.pump.reading();
+    const changes = t.host.changes;
+    await probed(t, "present");
+    const after = t.pump.reading();
+    expect({ ...after, unchecked: before.unchecked }).toEqual(before);
+    expect([before.unchecked, after.unchecked, t.host.changes - changes]).toEqual([true, false, 1]);
+  });
+
+  const ENDINGS: [string, (t: Rig) => void][] = [
+    ["a newer attempt", (t) => t.pump.wake({ gapMs: 4000, suspended: false })],
+    ["a freeze and its thaw", (t) => {
+      t.pump.freeze();
+      expect(state(t)).toEqual(HELD);
+      t.pump.thaw();
+    }],
+  ];
+  for (const [name, end] of ENDINGS) {
+    for (const answered of [false, true]) {
+      it(`stays unchecked through ${name}, its check ${answered ? "answered unknown" : "still out"}, until the next attach is answered`, async () => {
+        const t = refusedClean();
+        if (answered) await probed(t, "unknown");
+        end(t);
+        expect([t.net.sockets.length, state(t)]).toEqual([2, HELD]);
+        expect(t.host.probes[0].signal?.aborted).toBe(true);
+        await probed(t, "present");
+        expect(state(t)).toEqual(HELD);
+        answer(t);
+        expect(state(t)).toEqual(CLEAR);
+      });
+    }
+  }
 });

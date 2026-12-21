@@ -403,9 +403,7 @@ export function pumpBindingOf(tab: FileTab): PumpBinding | null {
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : b.binding;
 }
 
-/// Whether nothing the pump of `tabId` holds is left to settle: no queue,
-/// held input, open question, reset, stop, missing file or Save in flight.
-/// Null for a tab no pump holds. Tracked as `replicaReading` is.
+/// Whether nothing the pump of `tabId` holds is left to settle: no queue, held input, open question, reset, stop, missing or unchecked file, or Save in flight. Null for a tab no pump holds. Tracked as `replicaReading` is.
 export function replicaSettled(tabId: string): boolean | null {
   entryOf(tabId).followReading();
   const b = boundOf(tabId);
