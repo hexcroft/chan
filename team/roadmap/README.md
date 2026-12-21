@@ -129,7 +129,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [edits live in an editor mount][replica] | part built | build |
 | [one recovery copy per file][recoverycopy] | part built | build |
 | [a late classic save doubles][latesave] | not started | build |
-| [closes do not ask the page][closeask] | not started | build |
+| [closes do not ask the page][closeask] | built | landed |
 | [writers around a live session][pathgate] | not started | build |
 | [drawings on the envelope][drawepoch] | parked | after documents |
 | [a late board push over Source text][drawlate] | not started | design |
