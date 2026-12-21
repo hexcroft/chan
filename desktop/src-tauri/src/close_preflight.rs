@@ -4737,6 +4737,16 @@ pub(crate) mod webview2_windows {
 // Aggregate state bundle for AppState
 // ---------------------------------------------------------------------------
 
+/// Tracks a `SettledInert` surface that keeps device recovery copies after its
+/// close barrier ends, so watcher teardown closes it gracefully instead of
+/// destroying the webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptInertSurface {
+    native_incarnation: u64,
+    started_gen: u64,
+    graceful_close_requested: bool,
+}
+
 /// Cohesive bundle of close-preflight, shutdown, admission, destroy-barrier,
 /// and WebView2 flush state mounted on `AppState`.
 #[derive(Default)]
@@ -4750,6 +4760,7 @@ pub(crate) struct ClosePreflightState {
     pub(crate) shutdown_admission_sealed: AtomicBool,
     pub(crate) upgrade_state: Mutex<UpgradeState>,
     unprevented_closes: Mutex<HashSet<String>>,
+    kept_inert_surfaces: Mutex<HashMap<String, KeptInertSurface>>,
     #[cfg(test)]
     workspace_snapshot_observations: Mutex<Vec<(ShutdownPhase, bool)>>,
 }
@@ -4768,7 +4779,9 @@ impl ClosePreflightState {
 
     /// The barrier is armed before the discard wakes a watcher, and lasts
     /// beyond consumption of the one-shot CloseRequested bypass. Only the
-    /// barrier owner may force a stalled graceful close to finish.
+    /// barrier owner may force a stalled graceful close to finish. A kept
+    /// inert surface that already requested graceful close also stays pending
+    /// until the window is destroyed or replaced.
     pub(crate) fn graceful_close_pending(&self, label: &str) -> bool {
         if self.has_unprevented_close(label) {
             return true;
@@ -4777,9 +4790,107 @@ impl ClosePreflightState {
             .registry
             .snapshot_window(label)
             .map(|doc| (doc.native_incarnation, doc.started_gen));
-        lock_or_recover(&self.destroy_barriers.barriers)
+        if lock_or_recover(&self.destroy_barriers.barriers)
             .values()
             .any(|barrier| barrier.is_pending_matching(label, identity))
+        {
+            return true;
+        }
+        identity.is_some_and(|(native_incarnation, started_gen)| {
+            lock_or_recover(&self.kept_inert_surfaces)
+                .get(label)
+                .is_some_and(|surface| {
+                    surface.native_incarnation == native_incarnation
+                        && surface.started_gen == started_gen
+                        && surface.graceful_close_requested
+                })
+        })
+    }
+
+    /// Record a `SettledInert` surface that keeps device recovery copies so
+    /// later watcher teardown closes it gracefully instead of destroying it.
+    pub(crate) fn record_kept_inert_surface(
+        &self,
+        label: &str,
+        native_incarnation: u64,
+        started_gen: u64,
+    ) {
+        let matches_inert = self.registry.snapshot_window(label).is_some_and(|snap| {
+            snap.native_incarnation == native_incarnation
+                && snap.started_gen == started_gen
+                && matches!(snap.support, DocumentSupport::SettledInert)
+        });
+        if !matches_inert {
+            return;
+        }
+        let mut surfaces = lock_or_recover(&self.kept_inert_surfaces);
+        if surfaces.get(label).is_some_and(|entry| {
+            entry.native_incarnation == native_incarnation && entry.started_gen == started_gen
+        }) {
+            return;
+        }
+        surfaces.insert(
+            label.to_string(),
+            KeptInertSurface {
+                native_incarnation,
+                started_gen,
+                graceful_close_requested: false,
+            },
+        );
+    }
+
+    /// Claim the single graceful-close request for a tracked kept-inert
+    /// surface, pruning stale entries that no longer match the live
+    /// `SettledInert` document.
+    pub(crate) fn claim_kept_inert_graceful_close(&self, label: &str) -> Option<(u64, u64)> {
+        let snap = self.registry.snapshot_window(label);
+        let mut surfaces = lock_or_recover(&self.kept_inert_surfaces);
+        let entry = *surfaces.get(label)?;
+        let matches_inert = snap.is_some_and(|s| {
+            s.native_incarnation == entry.native_incarnation
+                && s.started_gen == entry.started_gen
+                && matches!(s.support, DocumentSupport::SettledInert)
+        });
+        if !matches_inert {
+            surfaces.remove(label);
+            return None;
+        }
+        if entry.graceful_close_requested {
+            return None;
+        }
+        if let Some(slot) = surfaces.get_mut(label) {
+            slot.graceful_close_requested = true;
+        }
+        Some((entry.native_incarnation, entry.started_gen))
+    }
+
+    /// Clear any kept-inert entry for `label`, scoped to `incarnation` when
+    /// provided so stale lifecycle events cannot remove a newer surface.
+    pub(crate) fn clear_kept_inert_surface(&self, label: &str, incarnation: Option<u64>) {
+        let mut surfaces = lock_or_recover(&self.kept_inert_surfaces);
+        let should_remove = surfaces
+            .get(label)
+            .is_some_and(|entry| incarnation.is_none_or(|inc| entry.native_incarnation == inc));
+        if should_remove {
+            surfaces.remove(label);
+        }
+    }
+
+    /// Clear the in-flight graceful-close flag for a matching kept-inert
+    /// surface when both graceful close and fallback destroy fail so a later
+    /// pass can retry.
+    pub(crate) fn reset_kept_inert_graceful_close(
+        &self,
+        label: &str,
+        native_incarnation: u64,
+        started_gen: u64,
+    ) {
+        let mut surfaces = lock_or_recover(&self.kept_inert_surfaces);
+        if let Some(entry) = surfaces.get_mut(label) {
+            if entry.native_incarnation == native_incarnation && entry.started_gen == started_gen {
+                entry.graceful_close_requested = false;
+            }
+        }
     }
 
     /// Whether `label` holds an unprevented-close bypass marker.
@@ -4812,12 +4923,18 @@ impl ClosePreflightState {
 
     /// Reserve a new window incarnation before constructing `WebviewWindowBuilder`.
     pub(crate) fn reserve_window(&self, label: &str) -> u64 {
-        self.registry.reserve_incarnation(label)
+        let incarnation = self.registry.reserve_incarnation(label);
+        lock_or_recover(&self.kept_inert_surfaces).remove(label);
+        incarnation
     }
 
     /// Release a reserved incarnation when `WebviewWindowBuilder::build()` fails.
     pub(crate) fn release_window(&self, label: &str, incarnation: u64) -> bool {
-        self.registry.release_incarnation(label, incarnation)
+        let released = self.registry.release_incarnation(label, incarnation);
+        if released {
+            self.clear_kept_inert_surface(label, Some(incarnation));
+        }
+        released
     }
 
     /// Record the shutdown phase and admission-seal state observed at the start
@@ -4845,6 +4962,7 @@ impl ClosePreflightState {
     /// active window claims.
     pub(crate) fn on_page_load_started(&self, label: &str, incarnation: u64) -> Option<u64> {
         let new_started_gen = self.registry.on_page_load_started(label, incarnation)?;
+        self.clear_kept_inert_surface(label, Some(incarnation));
         self.claims
             .invalidate_for_navigation(label, incarnation, new_started_gen);
         Some(new_started_gen)
@@ -4872,6 +4990,7 @@ impl ClosePreflightState {
     pub(crate) fn on_window_destroyed(&self, label: &str, incarnation: Option<u64>) -> bool {
         let removed = self.registry.on_window_destroyed(label, incarnation);
         if removed {
+            self.clear_kept_inert_surface(label, incarnation);
             self.claims.invalidate_for_destroy(label, incarnation);
             self.destroy_barriers.mark_destroyed(label);
         }

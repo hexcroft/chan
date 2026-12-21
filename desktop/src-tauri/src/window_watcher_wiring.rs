@@ -1918,12 +1918,44 @@ impl NativeSurface for TauriNativeSurface {
 
 /// A graceful close owns the window until its destruction barrier settles.
 /// The watcher can wake both before and after CloseRequested is consumed.
+/// Kept-inert surfaces also close gracefully so their recovery copies flush
+/// before teardown.
 fn destroy_watched_window<R: Runtime>(window: &WebviewWindow<R>) -> bool {
     let state = window.state::<Arc<AppState>>();
-    if state.close_preflight.graceful_close_pending(window.label()) {
+    destroy_watched_window_with(
+        &state.close_preflight,
+        window.label(),
+        || window.close(),
+        || window.destroy().is_ok(),
+    )
+}
+
+pub(crate) fn destroy_watched_window_with<E>(
+    close_preflight: &crate::close_preflight::ClosePreflightState,
+    label: &str,
+    close_graceful: impl FnOnce() -> Result<(), E>,
+    destroy: impl FnOnce() -> bool,
+) -> bool {
+    if close_preflight.graceful_close_pending(label) {
         return false;
     }
-    window.destroy().is_ok()
+    if let Some((native_incarnation, started_gen)) =
+        close_preflight.claim_kept_inert_graceful_close(label)
+    {
+        close_preflight.mark_unprevented_close(label);
+        if close_graceful().is_ok() {
+            return true;
+        }
+        close_preflight.take_unprevented_close(label);
+        let destroyed = destroy();
+        if destroyed {
+            close_preflight.clear_kept_inert_surface(label, Some(native_incarnation));
+        } else {
+            close_preflight.reset_kept_inert_graceful_close(label, native_incarnation, started_gen);
+        }
+        return destroyed;
+    }
+    destroy()
 }
 
 /// Whether watcher admission is sealed by whole-app shutdown or an active
@@ -3618,6 +3650,218 @@ mod tests {
             view.wake();
             assert!(rx.try_recv().unwrap(), "unowned window must still close");
         }
+    }
+
+    #[test]
+    fn watcher_tears_down_kept_inert_surface_gracefully_and_destroys_replacement() {
+        let prepare_kept_inert =
+            |close: &crate::close_preflight::ClosePreflightState, label: &str, doc_id: &str| {
+                let inc = close.reserve_window(label);
+                let started_gen = close
+                    .on_page_load_started(label, inc)
+                    .expect("page load started");
+                close
+                    .registry
+                    .register_page(
+                        label,
+                        doc_id.to_string(),
+                        crate::close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                    )
+                    .expect("register page");
+                close
+                    .registry
+                    .settle_inert(&crate::close_preflight::PreparedTarget {
+                        label: label.to_string(),
+                        native_incarnation: inc,
+                        started_gen,
+                        operation_id: format!("op-{doc_id}"),
+                        document_id: doc_id.to_string(),
+                        intent: crate::close_preflight::FinalizeIntent::KeepOnDevice,
+                        short_lease_disarmed: true,
+                        status: crate::close_preflight::FinalizeStatus::FrozenOk,
+                        verified_targets: Vec::new(),
+                        needs_abort_restore: false,
+                    });
+                close.record_kept_inert_surface(label, inc, started_gen);
+                inc
+            };
+
+        // 1. A kept-inert surface marks unprevented_close before graceful close,
+        // keeps graceful_close_pending true after the bypass marker is consumed,
+        // and clears once destroyed with the matching incarnation.
+        let close = crate::close_preflight::ClosePreflightState::default();
+        let label = "lib-test::w-1";
+        let inc = prepare_kept_inert(&close, label, "doc-1");
+        let mut close_calls = 0usize;
+        let mut destroy_calls = 0usize;
+        let mut unprevented_before_close = false;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                close_calls += 1;
+                unprevented_before_close = close.has_unprevented_close(label);
+                Ok(())
+            },
+            || {
+                destroy_calls += 1;
+                true
+            },
+        ));
+        assert!(unprevented_before_close);
+        assert_eq!(close_calls, 1);
+        assert_eq!(destroy_calls, 0);
+        assert!(close.take_unprevented_close(label));
+        assert!(close.graceful_close_pending(label));
+        assert!(!destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                close_calls += 1;
+                Ok(())
+            },
+            || {
+                destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(close_calls, 1);
+        assert_eq!(destroy_calls, 0);
+        assert!(close.on_window_destroyed(label, Some(inc)));
+        assert!(!close.graceful_close_pending(label));
+        assert!(close.claim_kept_inert_graceful_close(label).is_none());
+
+        // 2. When graceful close fails, unprevented_close clears before fallback
+        // destroy; failed destroy resets pending so the next pass retries
+        // graceful close, and successful destroy clears the kept-inert entry.
+        let _ = prepare_kept_inert(&close, label, "doc-err");
+        let mut err_close_calls = 0usize;
+        let mut err_destroy_calls = 0usize;
+        let mut unprevented_before_destroy = true;
+        assert!(!destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                err_close_calls += 1;
+                Err(())
+            },
+            || {
+                err_destroy_calls += 1;
+                unprevented_before_destroy = close.has_unprevented_close(label);
+                false
+            },
+        ));
+        assert_eq!(err_close_calls, 1);
+        assert_eq!(err_destroy_calls, 1);
+        assert!(!unprevented_before_destroy);
+        assert!(!close.has_unprevented_close(label));
+        assert!(!close.graceful_close_pending(label));
+
+        unprevented_before_destroy = true;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                err_close_calls += 1;
+                Err(())
+            },
+            || {
+                err_destroy_calls += 1;
+                unprevented_before_destroy = close.has_unprevented_close(label);
+                true
+            },
+        ));
+        assert_eq!(err_close_calls, 2);
+        assert_eq!(err_destroy_calls, 2);
+        assert!(!unprevented_before_destroy);
+        assert!(!close.graceful_close_pending(label));
+        assert!(close.claim_kept_inert_graceful_close(label).is_none());
+
+        // 3. Fresh navigation on the same label clears kept-inert state and
+        // routes watcher teardown directly to destroy.
+        let nav_inc = prepare_kept_inert(&close, label, "doc-nav");
+        assert!(close.on_page_load_started(label, nav_inc).is_some());
+        let mut nav_close_calls = 0usize;
+        let mut nav_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                nav_close_calls += 1;
+                Ok(())
+            },
+            || {
+                nav_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(nav_close_calls, 0);
+        assert_eq!(nav_destroy_calls, 1);
+
+        // 4. A replacement native incarnation clears kept-inert state and routes
+        // straight to destroy, and a stale destroy for the old incarnation never
+        // clears the newer incarnation's kept-inert entry.
+        let old_inc = prepare_kept_inert(&close, label, "doc-old");
+        let replacement_inc = close.reserve_window(label);
+        assert_ne!(replacement_inc, old_inc);
+        let mut repl_close_calls = 0usize;
+        let mut repl_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                repl_close_calls += 1;
+                Ok(())
+            },
+            || {
+                repl_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(repl_close_calls, 0);
+        assert_eq!(repl_destroy_calls, 1);
+
+        let new_inc = prepare_kept_inert(&close, label, "doc-new");
+        assert_ne!(new_inc, old_inc);
+        assert!(!close.on_window_destroyed(label, Some(old_inc)));
+        let mut stale_close_calls = 0usize;
+        let mut stale_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                stale_close_calls += 1;
+                Ok(())
+            },
+            || {
+                stale_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(stale_close_calls, 1);
+        assert_eq!(stale_destroy_calls, 0);
+        assert!(close.on_window_destroyed(label, Some(new_inc)));
+
+        // 5. The real MockRuntime destroy_watched_window path marks
+        // unprevented_close on a kept-inert surface and keeps yielding after
+        // the one-shot bypass marker is consumed.
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let mock_label = native_label(&record);
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let mock_close = &state.close_preflight;
+        let _ = prepare_kept_inert(mock_close, &mock_label, "doc-mock");
+        let window = app.get_webview_window(&mock_label).unwrap();
+        assert!(destroy_watched_window(&window));
+        assert!(mock_close.has_unprevented_close(&mock_label));
+        assert!(mock_close.take_unprevented_close(&mock_label));
+        assert!(mock_close.graceful_close_pending(&mock_label));
+        assert!(!destroy_watched_window(&window));
     }
 
     /// A local window is navigated by a Reload and by nothing else: a pass

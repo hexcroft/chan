@@ -1862,6 +1862,22 @@ fn wire_devserver_watcher(
     rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
     seed: ConnectFeedSeed,
 ) -> Result<u64, String> {
+    wire_devserver_watcher_with(Some(app), state, id, fence, conn, rows, seed, |conn_gen| {
+        window_watcher_wiring::activate_devserver_window_watcher(prepared, conn_gen)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_devserver_watcher_with(
+    app: Option<&tauri::AppHandle>,
+    state: &Arc<AppState>,
+    id: &str,
+    fence: close_preflight::ConnectFence,
+    conn: devserver::DevserverConn,
+    rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
+    seed: ConnectFeedSeed,
+    activate: impl FnOnce(u64) -> window_watcher_wiring::ActivatedDevserverWatcher,
+) -> Result<u64, String> {
     let conn_gen = publish_fenced_devserver_connection_and_watcher(
         state,
         id,
@@ -1869,8 +1885,7 @@ fn wire_devserver_watcher(
         &conn,
         seed,
         |conn_gen| {
-            let activated =
-                window_watcher_wiring::activate_devserver_window_watcher(prepared, conn_gen);
+            let activated = activate(conn_gen);
             let cancel = activated.cancel_tx;
             let snapshot = activated.snapshot;
             let view = activated.view;
@@ -1888,21 +1903,23 @@ fn wire_devserver_watcher(
                     .collect();
                 state.devserver_feed.set_workspaces(id.to_string(), mapped);
             }
-            spawn_devserver_workspace_poll(
-                app.clone(),
-                Arc::clone(state),
-                id.to_string(),
-                conn.clone(),
-                conn_gen,
-                cancel.subscribe(),
-            );
-            window_watcher_wiring::spawn_devserver_color_watch(
-                Arc::clone(state),
-                id.to_string(),
-                conn.clone(),
-                conn_gen,
-                cancel.subscribe(),
-            );
+            if let Some(app) = app {
+                spawn_devserver_workspace_poll(
+                    app.clone(),
+                    Arc::clone(state),
+                    id.to_string(),
+                    conn.clone(),
+                    conn_gen,
+                    cancel.subscribe(),
+                );
+                window_watcher_wiring::spawn_devserver_color_watch(
+                    Arc::clone(state),
+                    id.to_string(),
+                    conn.clone(),
+                    conn_gen,
+                    cancel.subscribe(),
+                );
+            }
             let library_id = state.devserver_feed.library_id_of(id);
             let view_for_revoke = Arc::clone(&view);
             state
@@ -28713,6 +28730,132 @@ mod tests {
                 .graceful_close_pending("lib-gate::w-1"));
         }
 
+        #[test]
+        fn check_tmux_end_allowed_without_embedded_refuses_same_connection_id_in_other_library() {
+            let sample_tmux_conn = |library_id: &str, connection: &str, control_window: &str| {
+                chan_server::TmuxConnectionRecord {
+                    connection: connection.into(),
+                    library_id: library_id.into(),
+                    origin: chan_server::TmuxOrigin {
+                        program: "tmux".into(),
+                        command: None,
+                        local: true,
+                    },
+                    version: "3.4".into(),
+                    session: None,
+                    windows: Vec::new(),
+                    window_cap: 8,
+                    errors: Vec::new(),
+                    control_window: control_window.into(),
+                }
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            assert!(state.embedded().is_none());
+
+            state
+                .devservers
+                .set("ds-a".into(), mock_devserver_conn(9970, "A"));
+            state
+                .devservers
+                .set("ds-b".into(), mock_devserver_conn(9971, "B"));
+
+            let snap_a = window_watcher_wiring::DevserverWindowSnapshot {
+                windows: vec![sample_remote_record(
+                    "lib-a",
+                    "w-ctrl-a",
+                    Some(chan_server::TmuxWindowMark {
+                        connection: "$0".into(),
+                        control: true,
+                        user_label: false,
+                    }),
+                )],
+                tmux_connections: vec![sample_tmux_conn("lib-a", "$0", "w-ctrl-a")],
+                tmux_inventory_known: true,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-a".into(), Arc::new(Mutex::new(snap_a)));
+
+            // Subcase (a): another library holds the same connection id via tmux_connections.
+            let snap_b_conn = window_watcher_wiring::DevserverWindowSnapshot {
+                windows: Vec::new(),
+                tmux_connections: vec![sample_tmux_conn("lib-b", "$0", "w-ctrl-b")],
+                tmux_inventory_known: true,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-b".into(), Arc::new(Mutex::new(snap_b_conn)));
+            let refused_conn = check_tmux_end_allowed(&state, "lib-a", "$0");
+            assert!(
+                matches!(refused_conn, Err(ref msg) if msg.contains("other tmux connections are active")),
+                "same connection id in another library must refuse End: {refused_conn:?}"
+            );
+
+            // Clearing ds-b to an empty hydrated snapshot allows End on ("lib-a", "$0").
+            let snap_b_empty = window_watcher_wiring::DevserverWindowSnapshot {
+                windows: Vec::new(),
+                tmux_connections: Vec::new(),
+                tmux_inventory_known: true,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-b".into(), Arc::new(Mutex::new(snap_b_empty)));
+            assert_eq!(check_tmux_end_allowed(&state, "lib-a", "$0"), Ok(()));
+
+            // Subcase (b): empty tmux_connections, only a control-window row for "$0" in "lib-b".
+            let snap_b_ctrl_other_lib = window_watcher_wiring::DevserverWindowSnapshot {
+                windows: vec![sample_remote_record(
+                    "lib-b",
+                    "w-ctrl-b",
+                    Some(chan_server::TmuxWindowMark {
+                        connection: "$0".into(),
+                        control: true,
+                        user_label: false,
+                    }),
+                )],
+                tmux_connections: Vec::new(),
+                tmux_inventory_known: true,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-b".into(), Arc::new(Mutex::new(snap_b_ctrl_other_lib)));
+            let refused_ctrl_other_lib = check_tmux_end_allowed(&state, "lib-a", "$0");
+            assert!(
+                matches!(refused_ctrl_other_lib, Err(ref msg) if msg.contains("other tmux connections are active")),
+                "same connection id control window in another library must refuse End: {refused_ctrl_other_lib:?}"
+            );
+
+            // Subcase (c): empty tmux_connections, only a control-window row for "$1" in "lib-a".
+            let snap_b_ctrl_other_conn = window_watcher_wiring::DevserverWindowSnapshot {
+                windows: vec![sample_remote_record(
+                    "lib-a",
+                    "w-ctrl-a1",
+                    Some(chan_server::TmuxWindowMark {
+                        connection: "$1".into(),
+                        control: true,
+                        user_label: false,
+                    }),
+                )],
+                tmux_connections: Vec::new(),
+                tmux_inventory_known: true,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-b".into(), Arc::new(Mutex::new(snap_b_ctrl_other_conn)));
+            let refused_ctrl_other_conn = check_tmux_end_allowed(&state, "lib-a", "$0");
+            assert!(
+                matches!(refused_ctrl_other_conn, Err(ref msg) if msg.contains("other tmux connections are active")),
+                "different connection control window in same library must refuse End: {refused_ctrl_other_conn:?}"
+            );
+        }
+
         #[tokio::test(start_paused = true)]
         async fn tmux_teardown_keep_on_device_arms_barrier_before_rpc_and_closes_gracefully() {
             use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
@@ -34357,11 +34500,8 @@ mod tests {
                         assert_eq!(after.started_gen, before.started_gen);
                         assert_eq!(
                             after.support,
-                            close_preflight::DocumentSupport::Registered {
-                                document_id: "doc-orig".to_string(),
-                                protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
-                            },
-                            "mode={mode} kept={kept}: adopted surface must remain Registered, not SettledInert"
+                            close_preflight::DocumentSupport::SettledInert,
+                            "mode={mode} kept={kept}: committed close leaves surviving adopted document SettledInert"
                         );
                         assert!(
                             !old_view.is_buried(label),
@@ -34396,7 +34536,413 @@ mod tests {
                             reserved_labels(&state).is_empty(),
                             "mode={mode} kept={kept}: reservation must be cleared"
                         );
+
+                        let mut close_calls = 0usize;
+                        let mut destroy_calls = 0usize;
+                        let closed = window_watcher_wiring::destroy_watched_window_with(
+                            &state.close_preflight,
+                            label,
+                            || {
+                                close_calls += 1;
+                                Ok::<(), ()>(())
+                            },
+                            || {
+                                destroy_calls += 1;
+                                true
+                            },
+                        );
+                        assert!(
+                            closed,
+                            "mode={mode} kept={kept}: successor watcher teardown must proceed"
+                        );
+                        if kept {
+                            assert_eq!(
+                                close_calls, 1,
+                                "mode={mode}: kept inert surface must take graceful close on successor teardown"
+                            );
+                            assert_eq!(
+                                destroy_calls, 0,
+                                "mode={mode}: kept inert surface must not take abrupt destroy"
+                            );
+                            assert!(
+                                state.close_preflight.has_unprevented_close(label),
+                                "mode={mode}: graceful close must arm one-shot unprevented close bypass"
+                            );
+                            assert!(
+                                state.close_preflight.take_unprevented_close(label),
+                                "mode={mode}: CloseRequested consumes the one-shot bypass"
+                            );
+                            let second = window_watcher_wiring::destroy_watched_window_with(
+                                &state.close_preflight,
+                                label,
+                                || {
+                                    close_calls += 1;
+                                    Ok::<(), ()>(())
+                                },
+                                || {
+                                    destroy_calls += 1;
+                                    true
+                                },
+                            );
+                            assert!(
+                                !second,
+                                "mode={mode}: second watcher teardown must yield while kept graceful close is in flight"
+                            );
+                            assert_eq!(close_calls, 1);
+                            assert_eq!(destroy_calls, 0);
+                        } else {
+                            assert_eq!(
+                                close_calls, 0,
+                                "mode={mode}: non-kept inert surface must not take graceful close"
+                            );
+                            assert_eq!(
+                                destroy_calls, 1,
+                                "mode={mode}: non-kept inert surface must take normal destroy"
+                            );
+                            assert!(
+                                !state.close_preflight.has_unprevented_close(label),
+                                "mode={mode}: normal destroy must not set unprevented-close bypass"
+                            );
+                        }
                     }
+                }
+
+                // Navigating to a fresh document or replacing the native window
+                // while a kept remote close is in flight must leave the
+                // replacement Registered and on normal destroy teardown.
+                for replacement_kind in ["navigated", "replaced"] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let ds_id = "ds-adopt-repl";
+                    let lib_id = "lib-adopt-repl";
+                    let label = "lib-adopt-repl::w-1";
+                    let state = remote_window_state(dir.path(), ds_id, lib_id);
+                    let _gen1 = state
+                        .devservers
+                        .set_returning_gen(ds_id.into(), mock_devserver_conn(9982, "A"));
+                    let old_view = Arc::new(window_watcher::WatcherViewState::default());
+                    old_view.set_devserver_id(ds_id.into());
+                    state
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .insert(ds_id.into(), old_view);
+
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    driver.add_registered_window(label, "Original", "doc-orig");
+                    let before = state
+                        .close_preflight
+                        .registry
+                        .snapshot_window(label)
+                        .expect("initial registered snapshot");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 9);
+
+                    let state_hook = Arc::clone(&state);
+                    let driver_hook = driver.clone();
+                    let expected_doc_id = if replacement_kind == "navigated" {
+                        "doc-nav"
+                    } else {
+                        "doc-replaced"
+                    };
+                    driver.set_remote_close_hook(move |_, _, _| {
+                        if replacement_kind == "navigated" {
+                            let started = state_hook
+                                .close_preflight
+                                .on_page_load_started(label, before.native_incarnation);
+                            assert!(
+                                started.is_some(),
+                                "navigated subcase must advance started_gen on live incarnation"
+                            );
+                            state_hook
+                                .close_preflight
+                                .registry
+                                .register_page(
+                                    label,
+                                    "doc-nav".to_string(),
+                                    close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                                )
+                                .expect("register navigated document");
+                        } else {
+                            driver_hook.replace_window(label, "Replaced", Some("doc-replaced"));
+                        }
+                        RemoteClose::Committed
+                    });
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 9, Some(keep_proof("doc-orig", 9))),
+                    )
+                    .await;
+
+                    assert_eq!(
+                        answer,
+                        Ok(Answer::Closed),
+                        "replacement={replacement_kind}: committed remote close must still report Closed"
+                    );
+                    assert!(
+                        driver.has_window(label),
+                        "replacement={replacement_kind}: replacement window must survive"
+                    );
+                    let after = state
+                        .close_preflight
+                        .registry
+                        .snapshot_window(label)
+                        .expect("replacement window remains tracked");
+                    assert_eq!(
+                        after.support,
+                        close_preflight::DocumentSupport::Registered {
+                            document_id: expected_doc_id.to_string(),
+                            protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                        },
+                        "replacement={replacement_kind}: replacement document must stay Registered"
+                    );
+                    let mut close_calls = 0usize;
+                    let mut destroy_calls = 0usize;
+                    let closed = window_watcher_wiring::destroy_watched_window_with(
+                        &state.close_preflight,
+                        label,
+                        || {
+                            close_calls += 1;
+                            Ok::<(), ()>(())
+                        },
+                        || {
+                            destroy_calls += 1;
+                            true
+                        },
+                    );
+                    assert!(
+                        closed,
+                        "replacement={replacement_kind}: watcher teardown must succeed"
+                    );
+                    assert_eq!(
+                        close_calls, 0,
+                        "replacement={replacement_kind}: replacement must not take kept graceful close"
+                    );
+                    assert_eq!(
+                        destroy_calls, 1,
+                        "replacement={replacement_kind}: replacement must take normal destroy"
+                    );
+                    assert!(
+                        !state.close_preflight.has_unprevented_close(label),
+                        "replacement={replacement_kind}: normal destroy must not set unprevented-close bypass"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn remote_close_replaced_allows_later_host_close_and_quit_without_reasking_page()
+            {
+                async fn make_replaced_adopted_remote(
+                    dir: &Path,
+                    kept: bool,
+                ) -> (Arc<AppState>, ScriptedDesktopDriver, &'static str) {
+                    let old_ds = "ds-old";
+                    let new_ds = "ds-new";
+                    let lib_id = "lib-adopt-inert";
+                    let label = "lib-adopt-inert::w-1";
+                    let state = remote_window_state(dir, old_ds, lib_id);
+                    let _gen1 = state
+                        .devservers
+                        .set_returning_gen(old_ds.into(), mock_devserver_conn(9986, "A"));
+                    let old_view = Arc::new(window_watcher::WatcherViewState::default());
+                    old_view.set_devserver_id(old_ds.into());
+                    state
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .insert(old_ds.into(), old_view);
+
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    driver.add_registered_window(label, "Adopted", "doc-orig");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 9);
+
+                    let state_hook = Arc::clone(&state);
+                    driver.set_remote_close_hook(move |_, _, _| {
+                        let _gen2 = state_hook
+                            .devservers
+                            .set_returning_gen(new_ds.into(), mock_devserver_conn(9987, "B"));
+                        state_hook.devserver_feed.register_windows(
+                            new_ds.into(),
+                            Arc::new(Mutex::new(
+                                window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                                    sample_remote_record(lib_id, "w-1", None),
+                                ]),
+                            )),
+                        );
+                        let new_view = Arc::new(window_watcher::WatcherViewState::default());
+                        new_view.set_devserver_id(new_ds.into());
+                        state_hook
+                            .devserver_watcher_views
+                            .lock()
+                            .unwrap()
+                            .insert(new_ds.into(), new_view);
+                        RemoteClose::Committed
+                    });
+
+                    let proof = if kept {
+                        keep_proof("doc-orig", 9)
+                    } else {
+                        clean_proof("doc-orig", 9)
+                    };
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 9, Some(proof)),
+                    )
+                    .await;
+                    assert_eq!(
+                        answer,
+                        Ok(Answer::Closed),
+                        "kept={kept}: committed old remote close must report Closed"
+                    );
+                    assert!(driver.has_window(label));
+                    assert_eq!(
+                        state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(label)
+                            .expect("adopted surface tracked")
+                            .support,
+                        close_preflight::DocumentSupport::SettledInert,
+                        "kept={kept}: surviving adopted document must be SettledInert"
+                    );
+
+                    // A departed page rejects any subsequent interactive prompt
+                    // or freeze; SettledInert must prevent the host from asking.
+                    driver.set_preflight_handler(|drv, lbl, detail| {
+                        let doc_id = detail
+                            .document_id
+                            .clone()
+                            .unwrap_or_else(|| "doc-orig".to_string());
+                        let reg = &drv.state().close_preflight.registry;
+                        reg.handle_ack(lbl, &detail.request_id, &doc_id)?;
+                        let decision = (detail.mode
+                            == close_preflight::ClosePreflightMode::Interactive)
+                            .then_some("cancel");
+                        reg.handle_report(
+                            lbl,
+                            dirty_report(&detail.request_id, &doc_id, "Adopted", decision),
+                        )
+                    });
+                    driver.set_finalize_handler(|drv, lbl, detail| {
+                        if detail.action == FinalizeAction::FreezeAndVerify {
+                            return drv.state().close_preflight.registry.handle_finalized(
+                                lbl,
+                                reply(detail, FinalizeStatus::Stale, false),
+                            );
+                        }
+                        Ok(())
+                    });
+
+                    (state, driver, label)
+                }
+
+                // Subcase (a): interactive single-window host close proceeds
+                // without re-asking the departed page for both kept = false and true.
+                for kept in [false, true] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let (state, driver, label) =
+                        make_replaced_adopted_remote(dir.path(), kept).await;
+                    let before_preflight = driver.dispatched_preflight().len();
+                    let before_finalize = driver.dispatched_finalize().len();
+                    driver.push_single_prompt_choice(
+                        native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits,
+                    );
+                    let step = run_single_window_preflight(
+                        &driver,
+                        &state,
+                        label,
+                        close_preflight::ClosePreflightAction::Close,
+                        close_preflight::ClosePreflightMode::Interactive,
+                        close_preflight::NORMAL_DRAIN_MS,
+                        close_preflight::ActiveTransferKind::None,
+                        "Close without these edits",
+                        uuid::Uuid::new_v4(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    let step_desc = match &step {
+                        Ok(SinglePreflightStep::Ready(_)) => "Ready".to_string(),
+                        Ok(SinglePreflightStep::Reclassify) => "Reclassify".to_string(),
+                        Err(err) => format!("Err({err})"),
+                    };
+                    assert!(
+                        matches!(step, Ok(SinglePreflightStep::Ready(_))),
+                        "kept={kept}: interactive host close on SettledInert adopted surface must return Ready, got {step_desc}"
+                    );
+                    assert_eq!(
+                        driver.dispatched_preflight().len(),
+                        before_preflight,
+                        "kept={kept}: host close must dispatch 0 new preflight events"
+                    );
+                    assert_eq!(
+                        driver.dispatched_finalize().len(),
+                        before_finalize,
+                        "kept={kept}: host close must dispatch 0 new finalize events"
+                    );
+                }
+
+                // Subcase (b): app shutdown preflight on kept adopted surface
+                // proceeds into draining/exiting without re-asking or thawing.
+                {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let (state, driver, _label) =
+                        make_replaced_adopted_remote(dir.path(), true).await;
+                    let before_preflight = driver.dispatched_preflight().len();
+                    let before_finalize = driver.dispatched_finalize().len();
+                    driver.push_multi_prompt_choice(
+                        native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits,
+                    );
+                    let op_id = uuid::Uuid::new_v4();
+                    state
+                        .close_preflight
+                        .shutdown
+                        .lock()
+                        .unwrap()
+                        .try_begin_quit_preflight(
+                            &state.close_preflight.claims,
+                            op_id,
+                            close_preflight::ShutdownTargetAction::Exit(0),
+                        )
+                        .expect("begin quit");
+                    let mac_claim = close_preflight::MacTerminateClaim::with_reply_hook(
+                        Arc::clone(&state.close_preflight.shutdown),
+                        op_id,
+                        |_| {},
+                    );
+                    run_app_shutdown_preflight(
+                        driver.clone(),
+                        Arc::clone(&state),
+                        op_id,
+                        close_preflight::ShutdownTargetAction::Exit(0),
+                        mac_claim,
+                        None,
+                        None,
+                    )
+                    .await;
+                    assert!(
+                        state.close_preflight.is_draining_or_exiting(),
+                        "quit preflight must proceed over SettledInert adopted surface"
+                    );
+                    assert_eq!(
+                        driver.dispatched_preflight().len(),
+                        before_preflight,
+                        "quit preflight must dispatch 0 new preflight events"
+                    );
+                    assert_eq!(
+                        driver.dispatched_finalize().len(),
+                        before_finalize,
+                        "quit preflight must dispatch 0 new finalize events"
+                    );
+                    assert!(
+                        driver.restored_labels().is_empty(),
+                        "quit preflight must not thaw SettledInert adopted surface"
+                    );
                 }
             }
 
@@ -36826,6 +37372,124 @@ mod tests {
             );
 
             embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn wire_devserver_watcher_stamps_strictly_increasing_watcher_generations() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            assert!(state.embedded().is_none());
+
+            let old_id = "ds-old";
+            let new_id = "ds-new";
+            let lib_id = "lib-gen";
+
+            let old_fence = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(old_id, None, &state.devserver_connecting)
+                .expect("old connect admitted")
+                .expect("old fence");
+            let old_view = Arc::new(window_watcher::WatcherViewState::default());
+            old_view.set_devserver_id(old_id.into());
+            let old_view_wire = Arc::clone(&old_view);
+            wire_devserver_watcher_with(
+                None,
+                &state,
+                old_id,
+                old_fence,
+                mock_devserver_conn(9975, "old"),
+                None,
+                ConnectFeedSeed {
+                    library_id: Some(lib_id.to_string()),
+                    ..Default::default()
+                },
+                move |_| {
+                    let (cancel_tx, _cancel_rx) =
+                        tokio::sync::watch::channel(DevserverWatcherStop::Running);
+                    window_watcher_wiring::ActivatedDevserverWatcher {
+                        cancel_tx,
+                        snapshot: Arc::new(Mutex::new(
+                            window_watcher_wiring::DevserverWindowSnapshot::default(),
+                        )),
+                        view: old_view_wire,
+                        loop_task: tauri::async_runtime::spawn(async {}),
+                    }
+                },
+            )
+            .expect("wire old devserver watcher");
+
+            let new_fence = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(new_id, None, &state.devserver_connecting)
+                .expect("new connect admitted")
+                .expect("new fence");
+            let new_view = Arc::new(window_watcher::WatcherViewState::default());
+            new_view.set_devserver_id(new_id.into());
+            let new_view_wire = Arc::clone(&new_view);
+            wire_devserver_watcher_with(
+                None,
+                &state,
+                new_id,
+                new_fence,
+                mock_devserver_conn(9976, "new"),
+                None,
+                ConnectFeedSeed {
+                    library_id: Some(lib_id.to_string()),
+                    ..Default::default()
+                },
+                move |_| {
+                    let (cancel_tx, _cancel_rx) =
+                        tokio::sync::watch::channel(DevserverWatcherStop::Running);
+                    window_watcher_wiring::ActivatedDevserverWatcher {
+                        cancel_tx,
+                        snapshot: Arc::new(Mutex::new(
+                            window_watcher_wiring::DevserverWindowSnapshot::default(),
+                        )),
+                        view: new_view_wire,
+                        loop_task: tauri::async_runtime::spawn(async {}),
+                    }
+                },
+            )
+            .expect("wire new devserver watcher");
+
+            let g1 = old_view.watcher_gen().expect("old view stamped");
+            let g2 = new_view.watcher_gen().expect("new view stamped");
+            assert!(
+                g1 > 0 && g2 > g1,
+                "watcher generations must be positive and strictly increasing: g1={g1} g2={g2}"
+            );
+
+            // Reserve a window incarnation before retiring the newer watcher
+            // with KeepWindows, then retire the older watcher out of order so
+            // generation ordering preserves the newer successor's authority.
+            let inc = state.close_preflight.reserve_window("lib-gen::w-1");
+            let new_task =
+                stop_devserver_watcher(&state, new_id, DevserverWatcherStop::RetireKeepWindows)
+                    .expect("new watcher task handle");
+            let old_task =
+                stop_devserver_watcher(&state, old_id, DevserverWatcherStop::CloseWindows)
+                    .expect("old watcher task handle");
+            new_task.await.expect("join new watcher task");
+            old_task.await.expect("join old watcher task");
+
+            assert!(
+                new_view.accepts_build(false),
+                "delayed older retirement must preserve newer successor's KeepWindows build permission"
+            );
+            assert!(
+                new_view.owns_incarnation(inc),
+                "delayed older retirement must preserve newer successor's incarnation ownership"
+            );
+            assert!(
+                !old_view.accepts_build(false),
+                "delayed older retirement must leave older watcher unable to build"
+            );
+            assert!(
+                !old_view.owns_incarnation(inc),
+                "delayed older retirement must self-revoke older watcher's incarnation ownership"
+            );
         }
 
         fn dirty_tab_token(id: &str) -> close_preflight::ClosePreflightTabToken {

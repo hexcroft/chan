@@ -1280,93 +1280,123 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             op_id,
             expected_target,
             expected_claimed,
-        } => match host.remote_close(state, &bound).await {
-            RemoteClose::Committed => {
-                let prepared_for_settle = frozen.as_ref().map(|f| f.check.prepared.clone());
-                let host_settle = host.clone();
-                let state_settle = Arc::clone(state);
-                let label_settle = label.to_owned();
-                let kept_barrier = kept
-                    .as_ref()
-                    .map(close_preflight::DestroyBarrierRegistration::barrier_arc);
-                let settlement = host
-                    .on_main(move || {
-                        settle_committed_remote_close_on_main(
-                            &host_settle,
-                            &state_settle,
-                            &label_settle,
-                            &bound,
-                            &expected_doc,
-                            &expected_native_window,
-                            op_id,
-                            expected_target,
-                            &expected_claimed,
-                            prepared_for_settle.as_ref(),
-                            kept_barrier.as_deref(),
-                            last_shown,
-                        )
-                    })
-                    .await;
-                match settlement {
-                    Ok(RemoteSettlement::SettledOriginal { should_quit }) => {
-                        committed(frozen, state);
-                        (true, kept, should_quit)
-                    }
-                    Ok(RemoteSettlement::OriginalAlreadyGone { should_quit }) => {
-                        committed(frozen, state);
-                        drop(reservation.take());
-                        drop(kept);
-                        drop(window_claim.take());
-                        if should_quit {
-                            if let Some(hold) = closing.take() {
-                                hold.release_for_quit();
-                            }
-                            host.quit_after_close();
+        } => {
+            let expected_identity = expected_doc.identity;
+            let frozen_identity = frozen.as_ref().map(|f| {
+                (
+                    f.check.prepared.native_incarnation,
+                    f.check.prepared.started_gen,
+                )
+            });
+            match host.remote_close(state, &bound).await {
+                RemoteClose::Committed => {
+                    let prepared_for_settle = frozen.as_ref().map(|f| f.check.prepared.clone());
+                    let host_settle = host.clone();
+                    let state_settle = Arc::clone(state);
+                    let label_settle = label.to_owned();
+                    let kept_barrier = kept
+                        .as_ref()
+                        .map(close_preflight::DestroyBarrierRegistration::barrier_arc);
+                    let settlement = host
+                        .on_main(move || {
+                            settle_committed_remote_close_on_main(
+                                &host_settle,
+                                &state_settle,
+                                &label_settle,
+                                &bound,
+                                &expected_doc,
+                                &expected_native_window,
+                                op_id,
+                                expected_target,
+                                &expected_claimed,
+                                prepared_for_settle.as_ref(),
+                                kept_barrier.as_deref(),
+                                last_shown,
+                            )
+                        })
+                        .await;
+                    match settlement {
+                        Ok(RemoteSettlement::SettledOriginal { should_quit }) => {
+                            committed(frozen, state);
+                            (true, kept, should_quit)
                         }
-                        return Ok(Answer::Closed);
-                    }
-                    Ok(RemoteSettlement::Replaced) => {
-                        disarm_frozen(frozen);
-                        drop(reservation.take());
-                        drop(kept);
-                        drop(window_claim.take());
-                        return Ok(Answer::Closed);
-                    }
-                    Err(error) => {
-                        committed(frozen, state);
-                        tracing::warn!(
-                            window = %label,
-                            %error,
-                            "scheduling post-remote-close settlement failed"
-                        );
-                        drop(reservation.take());
-                        drop(kept);
-                        drop(window_claim.take());
-                        return Ok(Answer::Closed);
+                        Ok(RemoteSettlement::OriginalAlreadyGone { should_quit }) => {
+                            committed(frozen, state);
+                            drop(reservation.take());
+                            drop(kept);
+                            drop(window_claim.take());
+                            if should_quit {
+                                if let Some(hold) = closing.take() {
+                                    hold.release_for_quit();
+                                }
+                                host.quit_after_close();
+                            }
+                            return Ok(Answer::Closed);
+                        }
+                        Ok(RemoteSettlement::Replaced) => {
+                            committed(frozen, state);
+                            record_kept_inert_surface_if_needed(
+                                state,
+                                label,
+                                kept.as_ref(),
+                                frozen_identity,
+                                expected_identity,
+                            );
+                            drop(reservation.take());
+                            drop(kept);
+                            drop(window_claim.take());
+                            return Ok(Answer::Closed);
+                        }
+                        Err(error) => {
+                            committed(frozen, state);
+                            record_kept_inert_surface_if_needed(
+                                state,
+                                label,
+                                kept.as_ref(),
+                                frozen_identity,
+                                expected_identity,
+                            );
+                            tracing::warn!(
+                                window = %label,
+                                %error,
+                                "scheduling post-remote-close settlement failed"
+                            );
+                            drop(reservation.take());
+                            drop(kept);
+                            drop(window_claim.take());
+                            return Ok(Answer::Closed);
+                        }
                     }
                 }
-            }
-            RemoteClose::NotApplied => {
-                if let Some(frozen) = frozen {
-                    frozen.restore().await;
+                RemoteClose::NotApplied => {
+                    if let Some(frozen) = frozen {
+                        frozen.restore().await;
+                    }
+                    return Ok(Answer::Stale);
                 }
-                return Ok(Answer::Stale);
-            }
-            RemoteClose::Unsent(error) => {
-                if let Some(frozen) = frozen {
-                    frozen.restore().await;
+                RemoteClose::Unsent(error) => {
+                    if let Some(frozen) = frozen {
+                        frozen.restore().await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                RemoteClose::Ambiguous(error) => {
+                    // The owner may already have closed the window, so the page
+                    // keeps its freeze and no destroy or quit follows: the inert
+                    // page keeps its own copy and download recovery.
+                    committed(frozen, state);
+                    record_kept_inert_surface_if_needed(
+                        state,
+                        label,
+                        kept.as_ref(),
+                        frozen_identity,
+                        expected_identity,
+                    );
+                    tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
+                    return Ok(Answer::Indeterminate);
+                }
             }
-            RemoteClose::Ambiguous(error) => {
-                // The owner may already have closed the window, so the page
-                // keeps its freeze and no destroy or quit follows: the inert
-                // page keeps its own copy and download recovery.
-                committed(frozen, state);
-                tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
-                return Ok(Answer::Indeterminate);
-            }
-        },
+        }
     };
 
     if let Some(reservation) = reservation.as_mut() {
@@ -1577,9 +1607,20 @@ fn committed<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>, state: &AppSta
     }
 }
 
-fn disarm_frozen<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>) {
-    if let Some(frozen) = frozen {
-        frozen.disarm();
+fn record_kept_inert_surface_if_needed(
+    state: &AppState,
+    label: &str,
+    kept: Option<&KeptCopies>,
+    frozen_identity: Option<(u64, u64)>,
+    expected_identity: Option<(u64, u64)>,
+) {
+    if kept.is_none() {
+        return;
+    }
+    if let Some((native_incarnation, started_gen)) = frozen_identity.or(expected_identity) {
+        state
+            .close_preflight
+            .record_kept_inert_surface(label, native_incarnation, started_gen);
     }
 }
 
@@ -1673,13 +1714,6 @@ impl<D: PreflightPageHost> FrozenPage<D> {
             .close_preflight
             .registry
             .settle_inert(&self.check.prepared);
-    }
-
-    /// Disarm abort restore without stamping `SettledInert`, used when a
-    /// committed remote close finds the surface was replaced or adopted in
-    /// place by a successor connection.
-    pub(crate) fn disarm(mut self) {
-        self.guard.disarm();
     }
 }
 
