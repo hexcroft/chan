@@ -28,11 +28,13 @@ type Editor = {
   findAdapter: FindAdapter;
   drainInput(): boolean;
   inputPending(): boolean;
+  focus(): boolean;
   focusAt(pos: number): void;
   focusEnd(): void;
   resetCaret(from: number, to: number): void;
   scrollToLine(line: number): void;
   toggleCodeBlocksInEditor(): boolean;
+  removeTrailingWhitespaceInEditor(): boolean;
 };
 type Props = {
   value: string;
@@ -173,6 +175,34 @@ describe.each(EDITORS)("%s", (_name, component) => {
     expect({ doc: view.state.doc.toString(), pending: editor.inputPending(), drained: editor.drainInput() }).toEqual({
       doc: expected + block, pending: frozen, drained: frozen,
     });
+  });
+
+  test.each([
+    ["frozen", true, "abc \ndef"],
+    ["unfrozen", false, "abc\ndefX"],
+  ] as const)("removeTrailingWhitespaceInEditor drains unread DOM input while %s", async (_mode, frozen, expected) => {
+    const { editor, view } = await open(component, { value: "abc \ndef", readonly: frozen, frozen: () => frozen });
+    expect(editor.inputPending()).toBe(false);
+    view.contentDOM.querySelectorAll(".cm-line")[1]!.append(document.createTextNode("X"));
+
+    expect(editor.removeTrailingWhitespaceInEditor()).toBe(true);
+    expect({ doc: view.state.doc.toString(), pending: editor.inputPending(), drained: editor.drainInput() }).toEqual({
+      doc: expected, pending: frozen, drained: frozen,
+    });
+  });
+
+  test.each([
+    ["frozen", true, "abc"],
+    ["unfrozen", false, "abcX"],
+  ] as const)("focus drains unread DOM input while %s", async (_mode, frozen, expected) => {
+    const { editor, view } = await open(component, { readonly: frozen, frozen: () => frozen });
+    expect(editor.inputPending()).toBe(false);
+    view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+
+    expect(editor.focus()).toBe(true);
+    expect({
+      doc: view.state.doc.toString(), focused: view.hasFocus, pending: editor.inputPending(), drained: editor.drainInput(),
+    }).toEqual({ doc: expected, focused: true, pending: frozen, drained: frozen });
   });
 
   describe.each(["widget SVG", "line attribute"] as const)("frozen %s update", (change) => {

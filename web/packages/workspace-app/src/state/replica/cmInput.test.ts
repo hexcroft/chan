@@ -288,6 +288,37 @@ describe("cmInputPending", () => {
     expect(cmInputPending(view, newInputWatch(), 0)).toBe(false);
   });
 
+  test.each([
+    ["for every record", () => true],
+    ["after a record it reads as decoration", (call: number) => call > 1],
+  ] as const)("a batch CodeMirror fails to read %s is pending and kept for the next frame", async (_name, fails) => {
+    const view = mount("abc");
+    const observer = observerOf(view);
+    const flushSoon = vi.spyOn(observer as unknown as Methods, "flushSoon");
+    const process = vi.spyOn(observer as unknown as { processRecords(): unknown }, "processRecords");
+    view.contentDOM.querySelector(".cm-line")!.setAttribute("data-loading", "1");
+    typeIntoDom(view, "X");
+    let calls = 0;
+    observer.readMutation = () => {
+      calls += 1;
+      if (fails(calls)) throw new Error("unreadable record");
+      return null;
+    };
+    try {
+      expect(cmInputPending(view, newInputWatch(), 0)).toBe(true);
+      expect({
+        processed: process.mock.calls.length,
+        queued: (observer as unknown as Methods).pendingRecords().length,
+        flushes: flushSoon.mock.calls.length,
+      }).toEqual({ processed: 0, queued: 2, flushes: 1 });
+    } finally {
+      delete observer.readMutation;
+    }
+
+    await nextFrame();
+    expect(view.state.doc.toString()).toBe("abcX");
+  });
+
   test("unread records after a composition end with a flush queued are pending without a frame flush", () => {
     const view = mount("abc");
     const input = inputOf(view);
