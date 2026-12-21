@@ -19,6 +19,7 @@ import {
   type ResetOutcome,
   type Step,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { lineChange } from "./lines";
 import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
 
@@ -138,7 +139,7 @@ describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts
     expect(res.replica.question?.theirs.text.toString()).toBe(apply(n, entry));
     expect(res.replica.held).toBe(r.held);
     expect(res.replica.attachedClient).toBe("c1");
-    expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toBeNull();
   });
 
   /// A copy of the replica restored under c2, attaching as c1.
@@ -170,7 +171,7 @@ describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts
       expect(res.replica.base).toEqual({ epoch: L1, version: 4 });
       expect(queueOf(res.replica)).toEqual([]);
       expect([res.replica.attachedClient, res.replica.attachingClient]).toEqual(["c1", null]);
-      expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toBeNull();
     }
     expect(ok(applyResume(resumed.replica, frame(4, L1, []))).outcome).toBe("ignored");
   });
@@ -184,7 +185,7 @@ describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts
     expect(res.replica.synced?.toString()).toBe(apply(n, entry));
     const queue = queueOf(res.replica);
     expect(queue.map((u) => [u.client, u.seq, u.built])).toEqual([["c1", 2, true]]);
-    const sent = ok(buildPushBatch(res.replica));
+    const sent = ok(buildPushBatch(res.replica, OPEN_BOUNDS));
     expect(sent.batch).toMatchObject({ version: 4, epoch: L1, updates: [{ clientID: "c1", seq: 2, changes: queue[0].changes.toJSON() }] });
     const landed = ok(receiveUpdates(sent.replica, frame(4, L1, sent.batch!.updates)));
     expect(landed.outcome).toBe("applied");
@@ -286,7 +287,7 @@ describe("a touch", () => {
   });
 
   it("takes a push-stale on theirs' epoch while asking as pacing", () => {
-    const sent = ok(buildPushBatch(merged()));
+    const sent = ok(buildPushBatch(merged(), OPEN_BOUNDS));
     expect(sent.batch).not.toBeNull();
     const asked = ok(receiveUpdates(sent.replica, frame(3, L1, [peer(n, { from: 1, insert: "q" })]))).replica;
     expect(asked.question?.why).toBe("combine");

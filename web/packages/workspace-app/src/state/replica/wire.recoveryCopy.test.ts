@@ -14,6 +14,7 @@ import {
   serializeForRecovery,
   type Replica,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { readReplicaCopy, type ReplicaCopy, type UpdateJson, type UpdatesFrame } from "./wire";
 
 const L1 = "1".repeat(32);
@@ -74,7 +75,7 @@ function twoRuns(): ReplicaCopy {
 function landed(): ReplicaCopy {
   let r = attached(loaded("abc", { epoch: L1, version: 1 }));
   r = edit(r, { from: 3, insert: "d" });
-  r = buildPushBatch(r).replica;
+  r = buildPushBatch(r, OPEN_BOUNDS).replica;
   r = receiveUpdates(r, frame(1, L1, [{ clientID: "c1", changes: [3, [0, "d"]], seq: 1 }])).replica;
   return stored(edit(r, { from: 4, insert: "e" }));
 }

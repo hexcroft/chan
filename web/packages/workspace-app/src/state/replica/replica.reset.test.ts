@@ -19,6 +19,7 @@ import {
   type ResetOutcome,
   type Step,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { lineChange } from "./lines";
 import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } from "./wire";
 
@@ -91,7 +92,7 @@ function typeText(r: Replica, text: string): Replica {
 }
 
 function push(r: Replica): Replica {
-  const sent = ok(buildPushBatch(r));
+  const sent = ok(buildPushBatch(r, OPEN_BOUNDS));
   expect(sent.batch).not.toBeNull();
   return sent.replica;
 }
@@ -269,7 +270,7 @@ describe("reset table", () => {
       expect(queueOf(res.replica).map((u) => u.seq)).toEqual([2, 3]);
       expect(res.replica.held.get("c1")).toMatchObject({ landedUpTo: 1, landedEpoch: L1 });
       expect(replicaText(res.replica)).toBe("a1\nb3\nc2");
-      expect(ok(buildPushBatch(res.replica)).batch?.updates.map((u) => u.seq)).toEqual([2, 3]);
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch?.updates.map((u) => u.seq)).toEqual([2, 3]);
     });
 
     it("asks instead when poisoned, from the untrimmed S", () => {
@@ -298,7 +299,7 @@ describe("reset table", () => {
       it("proceeds on landed: 0", () => {
         const res = answer(preAttach(), "a", 3, L1, "first", 0);
         expect(res.outcome).toBe("push");
-        expect(ok(buildPushBatch(res.replica)).batch).toEqual({
+        expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toEqual({
           type: "push", version: 3, epoch: L1, updates: [{ clientID: "c1", changes: [1, [0, "X"]], seq: 1 }],
         });
       });
@@ -347,7 +348,7 @@ describe("reset table", () => {
     expect(res.outcome).toBe("push");
     expect(res.viewChange).toBeNull();
     expect(res.replica.base).toEqual({ epoch: L2, version: 5 });
-    expect(ok(buildPushBatch(res.replica)).batch).toEqual({
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toEqual({
       type: "push", version: 5, epoch: L2, updates: [{ clientID: "c1", changes: [1, [0, "X"]], seq: 1 }],
     });
   });
@@ -417,7 +418,7 @@ describe("reset table", () => {
       const res = answer(r, "b\nc\na\nd\nE\nf\ng\nh", 3, L1, "gap", 0);
       expect(res.outcome).toBe("merged");
       expect(replicaText(res.replica)).toBe("b\nc\na\nd\nE\nf\ng\nH");
-      expect(ok(buildPushBatch(res.replica)).batch?.updates.map((u) => [u.clientID, u.seq])).toEqual([["c1", 2]]);
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch?.updates.map((u) => [u.clientID, u.seq])).toEqual([["c1", 2]]);
     });
 
     // A clean merge here would hold the moved `a` twice, or once where all
@@ -438,7 +439,7 @@ describe("reset table", () => {
       expect(res.replica.question?.theirs.text.toString()).toBe(n);
       expect(replicaText(res.replica)).toBe(t);
       expect(queueOf(res.replica)).toEqual([]);
-      expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toBeNull();
     });
   });
 });
@@ -487,7 +488,7 @@ describe("inherited ids fence a lost page's late request", () => {
     // A meets L2, keeps mine and sends A/2, which is delayed.
     let lostPage = answer(a, "b", 3, L2, "lineage", 0).replica;
     lostPage = ok(resolveQuestion(lostPage, "mine")).replica;
-    const delayed = ok(buildPushBatch(lostPage)).batch!.updates[0];
+    const delayed = ok(buildPushBatch(lostPage, OPEN_BOUNDS)).batch!.updates[0];
     expect(delayed.seq).toBe(2);
 
     let b = holds(restoreFromRecovery(copy, "B"));

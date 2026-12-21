@@ -18,6 +18,7 @@ import {
   type ResetOutcome,
   type Step,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { lineChange } from "./lines";
 import { sha256Hex } from "./sha256";
 import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
@@ -101,7 +102,7 @@ function asking(): Replica {
 describe("entering a question", () => {
   it("keeps T over a plain state, retires the queue's numbers and keeps the watermarks", () => {
     let r = typeText(live("a\nb"), "a\nB").replica;
-    r = ok(buildPushBatch(r)).replica;
+    r = ok(buildPushBatch(r, OPEN_BOUNDS)).replica;
     r = typeText(r, "a\nB\nc").replica;
     const res = answer(r, "x\nb", 4, L2, "lineage", 0);
     expect(res.outcome).toBe("asked");
@@ -280,7 +281,7 @@ describe("Keep mine", () => {
     const res = ok(resolveQuestion(q.replica, "mine"));
     expect(res).toMatchObject({ outcome: "push", viewChange: null, notChosen: "a2\nb\nc\nd\nE" });
     pushesT(res, "a2\nb\nc\nd\nE", "A\nb\nC\nd\ne");
-    expect(ok(buildPushBatch(res.replica)).batch).toEqual({
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toEqual({
       type: "push", version: 3, epoch: L1,
       updates: [{ clientID: "c1", seq: 2, changes: lineChange("a2\nb\nc\nd\nE", "A\nb\nC\nd\ne").toJSON() }],
     });
@@ -297,7 +298,7 @@ describe("Keep mine", () => {
 
   it("pushes T once when its edit already landed, never doubling it", () => {
     let r = typeText(live("a\nb\nc"), "aX\nb\nc").replica;
-    r = ok(buildPushBatch(r)).replica;
+    r = ok(buildPushBatch(r, OPEN_BOUNDS)).replica;
     const q = answer(r, "aX\nb\nC", 3, L1, "gap", "unknown");
     expect(q.replica.question?.why).toBe("unknown-outcome");
     const res = ok(resolveQuestion(q.replica, "mine"));
@@ -314,7 +315,7 @@ describe("Keep mine", () => {
     const res = ok(resolveQuestion(q.replica, "mine"));
     pushesT(res, "P\naX\n", "\naX");
     const again = ok(applyResume(attaching(res.replica), frame(4, L1, [])));
-    expect(ok(buildPushBatch(again.replica)).batch?.updates).toEqual([
+    expect(ok(buildPushBatch(again.replica, OPEN_BOUNDS)).batch?.updates).toEqual([
       { clientID: "c2", seq: 1, changes: lineChange("P\naX\n", "\naX").toJSON() },
     ]);
   });
@@ -341,7 +342,7 @@ describe("Keep mine", () => {
     const res = ok(resolveQuestion(r, "mine"));
     expect(res.outcome).toBe("push");
     expect(replicaText(res.replica)).toBe("aX\nb\nc");
-    expect(ok(buildPushBatch(res.replica)).batch).toMatchObject({ version: 3, epoch: L1, updates: [{ clientID: "c2", seq: 1 }] });
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toMatchObject({ version: 3, epoch: L1, updates: [{ clientID: "c2", seq: 1 }] });
   });
 });
 

@@ -16,6 +16,7 @@ import {
   serializeForRecovery,
   type Replica,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { sha256Hex } from "./sha256";
 import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
 
@@ -103,14 +104,14 @@ describe("recovery copies", () => {
     expect(replicaText(back)).toBe("Qae");
     expect(back.base).toEqual({ epoch: L1, version: 2 });
     expect(queueOf(back).map((u) => [u.client, u.seq, u.changes.toJSON()])).toEqual([["c1", 1, [2]], ["c1", 2, [[0, "Q"], 2]]]);
-    const sent = ok(buildPushBatch(attached(back)));
+    const sent = ok(buildPushBatch(attached(back), OPEN_BOUNDS));
     expect(sent.batch?.updates.map((u) => u.seq)).toEqual([1, 2]);
   });
 
   it("take a fresh allocator and inherit every held id, counting its queue as sent", () => {
     let r = attached(loaded("abc", { epoch: L1, version: 1 }));
     r = edit(r, { from: 3, insert: "d" });
-    r = ok(buildPushBatch(r)).replica;
+    r = ok(buildPushBatch(r, OPEN_BOUNDS)).replica;
     r = ok(receiveUpdates(r, frame(1, L1, [{ clientID: "c1", changes: queueOf(r)[0].changes.toJSON(), seq: 1 }]))).replica;
     r = edit(r, { from: 4, insert: "e" });
     const back = restore(r, "c2");
@@ -220,7 +221,7 @@ describe("recovery copies", () => {
     expect(ok(applyResume(attaching(back), frame(0, L1, []))).outcome).toBe("resync");
     const res = answer(back, "a", 3, L1, "first", 0);
     expect(res.outcome).toBe("push");
-    expect(ok(buildPushBatch(res.replica)).batch).toMatchObject({ version: 3, epoch: L1, updates: [{ clientID: "c1", seq: 1 }] });
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toMatchObject({ version: 3, epoch: L1, updates: [{ clientID: "c1", seq: 1 }] });
   });
 
   it("bring back a pending reset and poison, which force a snapshot that asks", () => {

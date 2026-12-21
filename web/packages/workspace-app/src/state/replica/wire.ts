@@ -62,6 +62,55 @@ export interface PushStaleFrame {
   epoch?: string;
 }
 
+/// A named push the server refused to record at its head, with its reason
+/// as a sanitized string.
+export interface PushFailedFrame {
+  type: "push-failed";
+  version: number;
+  epoch?: string;
+  message: string;
+}
+
+/// The document moved to another path. Only `type` is read: a later server
+/// may name more, and the replica stops the same way whatever it names.
+export interface MovedFrame {
+  type: "moved";
+}
+
+/// Disk state, which confirms nothing queued. `mtime_ns` and `size` name
+/// the saved file when the server knows them; `error` carries a failed
+/// write.
+export interface FlushFrame {
+  type: "flush";
+  dirty: boolean;
+  mtime_ns?: string | null;
+  size?: number;
+  error?: string;
+}
+
+export interface ConflictFrame {
+  type: "conflict";
+  active: boolean;
+  disk_mtime_ns?: string | null;
+  disk_side?: string;
+}
+
+export interface RemovedFrame {
+  type: "removed";
+}
+
+/// The session ended without confirming any edit.
+export interface ClosedFrame {
+  type: "closed";
+  reason?: string;
+}
+
+/// The 200 body of `POST /api/doc/sync`: the frames a socket would have
+/// carried, in order.
+export interface SyncResponse {
+  frames: unknown[];
+}
+
 /// A named push: every update carries the attach's client and a `seq`.
 export interface PushFrame {
   type: "push";
@@ -124,7 +173,9 @@ export interface ReplicaCopy {
   question: QuestionCopy | null;
 }
 
-const MAX_SEQ = Number.MAX_SAFE_INTEGER;
+/// The highest number the wire carries. The replica never mints it: a
+/// next number past it would not be representable.
+export const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 
 function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
@@ -168,6 +219,41 @@ export function isErrorFrame(x: unknown): x is ErrorFrame {
 export function isPushReplyFrame(x: unknown): x is PushOkFrame | PushStaleFrame {
   return isRecord(x) && (x.type === "push-ok" || x.type === "push-stale") && isVersion(x.version) &&
     (x.epoch === undefined || typeof x.epoch === "string");
+}
+
+export function isPushFailedFrame(x: unknown): x is PushFailedFrame {
+  return isRecord(x) && x.type === "push-failed" && isVersion(x.version) &&
+    (x.epoch === undefined || typeof x.epoch === "string") && typeof x.message === "string";
+}
+
+export function isMovedFrame(x: unknown): x is MovedFrame {
+  return isRecord(x) && x.type === "moved";
+}
+
+function isOptionalNullableString(x: unknown): boolean {
+  return x === undefined || x === null || typeof x === "string";
+}
+
+export function isFlushFrame(x: unknown): x is FlushFrame {
+  return isRecord(x) && x.type === "flush" && typeof x.dirty === "boolean" && isOptionalNullableString(x.mtime_ns) &&
+    (x.size === undefined || isVersion(x.size)) && (x.error === undefined || typeof x.error === "string");
+}
+
+export function isConflictFrame(x: unknown): x is ConflictFrame {
+  return isRecord(x) && x.type === "conflict" && typeof x.active === "boolean" &&
+    isOptionalNullableString(x.disk_mtime_ns) && (x.disk_side === undefined || typeof x.disk_side === "string");
+}
+
+export function isRemovedFrame(x: unknown): x is RemovedFrame {
+  return isRecord(x) && x.type === "removed";
+}
+
+export function isClosedFrame(x: unknown): x is ClosedFrame {
+  return isRecord(x) && x.type === "closed" && (x.reason === undefined || typeof x.reason === "string");
+}
+
+export function isSyncResponse(x: unknown): x is SyncResponse {
+  return isRecord(x) && Array.isArray(x.frames);
 }
 
 /// A snapshot that answers a named attach, with every field the reset table

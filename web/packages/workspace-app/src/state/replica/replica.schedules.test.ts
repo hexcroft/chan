@@ -34,6 +34,7 @@ import {
   type Replica,
   type ReplicaLoad,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import type { PushOkFrame, PushStaleFrame, ReplicaCopy, SnapshotFrame, UpdatesFrame } from "./wire";
 
 // Node's hash, typed here: the package declares no types for Node's modules.
@@ -518,6 +519,17 @@ describe("doc schedules fixture", () => {
     for (const s of fixture.schedules) checkAttachments(s);
   });
 
+  test("faults exactly three hellos: two without caps and one with lineage alone", () => {
+    const hellos = fixture.schedules.flatMap((s) => s.steps
+      .filter((step) => kindOf(step) === "fault" && (step.frame as Obj).type === "hello")
+      .map((step) => [s.name, JSON.stringify(step.frame)]));
+    expect(hellos.sort()).toStrictEqual([
+      ["reset-row1-crlf-snapshot", '{"type":"hello"}'],
+      ["stop-hello-without-caps-then-older-snapshot", '{"type":"hello"}'],
+      ["stop-sync-route-404", '{"type":"hello","caps":["lineage"]}'],
+    ]);
+  });
+
   test("a raw attach's hash is malformed only where the server would refuse it", () => {
     // The server reads hex in either case, so an uppercase hash is well formed.
     const raw = (hash: string): Schedule => ({
@@ -661,7 +673,7 @@ function runSchedule(s: Schedule): void {
         break;
       }
       case "send": {
-        const out = buildPushBatch(page(p, at));
+        const out = buildPushBatch(page(p, at), OPEN_BOUNDS);
         expect(out.batch, `${at}: the push`).toStrictEqual(b.sub(step.send as Obj));
         commit(p, out, at);
         break;
@@ -730,7 +742,7 @@ function checkPage(e: Obj, r: Replica, last: { outcome: string | null; viewChang
   if ("needsReattach" in e) expect(needsReattach(r), m("needsReattach")).toBe(e.needsReattach);
   if ("outcome" in e) expect(last.outcome, m("outcome")).toBe(e.outcome);
   if ("viewChange" in e) expect(last.viewChange, m("viewChange")).toStrictEqual(e.viewChange);
-  if ("push" in e) expect(buildPushBatch(r).batch, m("push")).toBeNull();
+  if ("push" in e) expect(buildPushBatch(r, OPEN_BOUNDS).batch, m("push")).toBeNull();
   if ("held" in e) {
     const want = e.held as Obj;
     expect([...r.held.keys()].sort(), m("held ids")).toStrictEqual(Object.keys(want).sort());

@@ -24,6 +24,7 @@ import {
   type Replica,
   type Step,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import type { UpdateJson } from "./wire";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -363,7 +364,7 @@ function pushed(preedit = "nih", text = "ab"): { v: Composing; updates: UpdateJs
   const ime = seam(composing);
   ime.composing = true;
   edit(composing, { from: 1, insert: preedit }, "input.type.compose");
-  const sent = buildPushBatch(hub.replica());
+  const sent = buildPushBatch(hub.replica(), OPEN_BOUNDS);
   expect(sent.batch?.updates).toHaveLength(1);
   hub.applyStep(sent);
   return { v: { hub, composing, ime }, updates: sent.batch!.updates };
@@ -376,7 +377,7 @@ function composedElsewhere(hub: Mirror, at: number, text: string): Composing {
   const ime = seam(composing);
   ime.composing = true;
   edit(composing, { from: at, insert: text }, "input.type.compose");
-  const sent = buildPushBatch(hub.replica());
+  const sent = buildPushBatch(hub.replica(), OPEN_BOUNDS);
   expect(sent.batch?.updates).toHaveLength(1);
   hub.applyStep(sent);
   echo(hub, sent.batch!.updates);
