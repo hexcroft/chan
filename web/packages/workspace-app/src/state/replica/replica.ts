@@ -756,6 +756,8 @@ export function receiveUpdates(r: Replica, frame: UpdatesFrame): Step<ReceiveOut
   if (!isUpdatesFrame(frame)) return finish(r, r, null, "resync");
   if (!isVersion(frame.version)) return overflow(r);
   if (frame.epoch !== target.epoch || frame.version > target.version) return finish(r, r, null, "resync");
+  // Every entry is checked in the wire's shape, the taken ones too: a frame whose changes no writer made is not the server's log, and skipped whole it would read as handled.
+  if (!frame.updates.every((e) => isWireChanges(e.changes))) return mismatch(r);
   const taken = target.version - frame.version;
   if (frame.updates.length <= taken) return finish(r, r, null, "ignored");
   return step(r, frame.updates.slice(taken), target, false);

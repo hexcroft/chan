@@ -270,8 +270,10 @@ interface Exchange {
   save: SaveRun | null;
   /// The attach was answered by a resume, whose own flush state comes before anything else.
   resumed: boolean;
-  /// That flush state, or the push's reply after it, has been read.
+  /// The answer's disk state has been read: the resume's own flush state, or a snapshot, which carries its own.
   stateRead: boolean;
+  /// That state is the last thing read: a flush error next is the one the server restates after every answer, never the forced final flush.
+  restating: boolean;
   /// A reply to the embedded push, or a reset answer, which skips it.
   pushAnswered: boolean;
   pushFailed: boolean;
@@ -411,8 +413,10 @@ class Pump implements ReplicaPump {
   #wsRetryAt: number | null = null;
   /// The socket retry came due during an exchange: the socket dials when it ends.
   #wsDue = false;
-  /// No automatic push goes on either transport before this time, after a `push-failed`.
+  /// No automatic push goes on either transport before this time, after a `push-failed` or a repeated `push-stale`.
   #pushRetryAt: number | null = null;
+  /// The head the last `push-stale` named.
+  #staleAt: number | null = null;
   /// The sync route is the transport that last answered: its last exchange answered whole, and no socket has answered since.
   #syncLed = false;
 
@@ -423,6 +427,8 @@ class Pump implements ReplicaPump {
   /// The server refused the document as too large; an answered attach lifts it.
   #serverTooLarge = false;
   #exchangeRefused: number | null = null;
+  /// The refused request carried a push: an answered exchange that carries none says nothing of that body, so it lifts no such refusal.
+  #refusedPush = false;
 
   /// A Save not yet dispatched; later calls join it.
   #saveWaiting: SaveRun | null = null;
@@ -512,6 +518,9 @@ class Pump implements ReplicaPump {
       this.#frozen = true;
       // Nothing issued before the freeze acts after it: the socket, any exchange (a Save's answers unknown) and any probe end here with every timer, and work already issued settles on the attach after a thaw.
       this.#invalidate();
+      // Nor does an attachment a finished exchange proved: the thaw attaches afresh before it selects any push.
+      this.#syncLed = false;
+      if (this.#host.replica().attachedClient !== null) this.#host.apply(noteDetached(this.#host.replica()));
       this.#disarmAll();
     });
   }
@@ -763,7 +772,7 @@ class Pump implements ReplicaPump {
     };
   }
 
-  /// Whether a record failure's retry deadline still holds automatic pushes back, on either transport. Its timer kicks the pump when it runs out, and is armed again here after a freeze cleared it.
+  /// Whether the push retry deadline still holds every push back, on either transport, an explicit Save's included. Its timer kicks the pump when it runs out, and is armed again here after a freeze cleared it.
   #pushHeld(): boolean {
     const at = this.#pushRetryAt;
     if (at === null) return false;
@@ -944,6 +953,10 @@ class Pump implements ReplicaPump {
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
       this.#markPushAnswered(conn, false);
+      if (ex !== null) {
+        ex.stateRead = true;
+        ex.restating = true;
+      }
     }
   }
 
@@ -995,12 +1008,17 @@ class Pump implements ReplicaPump {
     }
   }
 
-  /// An exchange's flush frames in the order its request asked for them: a resume's own flush state comes first, then the push's reply, and only a flush after both can be the forced final one.
+  /// An exchange's flush frames in the order its request asked for them: a resume's own flush state comes first, then any flush error the server restates, then the push's reply, and only a flush after all of them can be the forced final one.
   #flushIn(ex: Exchange, f: FlushFrame): void {
-    if (ex.pushed && !ex.pushAnswered) return;
     if (ex.resumed && !ex.stateRead) {
       ex.stateRead = true;
+      ex.restating = true;
       return;
+    }
+    if (ex.pushed && !ex.pushAnswered) return;
+    if (ex.restating) {
+      ex.restating = false;
+      if (f.error !== undefined) return;
     }
     ex.final = f;
   }
@@ -1037,6 +1055,12 @@ class Pump implements ReplicaPump {
         this.#drop(conn, "backoff");
         return false;
       }
+      // A server's stale follows a catch-up, so each names a newer head; one that names the head the last stale named never takes the push, and the resend waits for the push retry backoff, on either transport.
+      if (this.#staleAt === f.version) {
+        this.#pushRetryAt = this.#clock.now() + this.#pushDelay;
+        this.#pushDelay = Math.min(this.#pushDelay * 2, PUSH_RETRY_MAX_MS);
+      }
+      this.#staleAt = f.version;
       return true;
     }
     this.#markPushAnswered(conn, true);
@@ -1050,9 +1074,10 @@ class Pump implements ReplicaPump {
   #markPushAnswered(conn: Conn, failed: boolean): void {
     const ex = this.#http;
     if (ex === null || ex.conn !== conn) return;
+    // The push's reply comes after the resume's own flush state: one ahead of it answers nothing the exchange can stand on.
+    if (ex.resumed && !ex.stateRead) return;
     ex.pushAnswered = true;
-    // The push's reply comes after the attach's own flush state.
-    ex.stateRead = true;
+    ex.restating = false;
     if (failed) ex.pushFailed = true;
   }
 
@@ -1086,6 +1111,8 @@ class Pump implements ReplicaPump {
   /// A refused attach proves nothing about the file: only the file route's own 404, for this load, proves it is gone. The file stays unchecked, as outstanding work, until an attach is answered or the probe finds the file there or gone.
   #attachFailed(): void {
     this.#unchecked = true;
+    // The route that refused leads nothing: the next attach, on either transport, waits for the attach's own backoff.
+    this.#syncLed = false;
     this.#host.apply(noteError(this.#host.replica(), "attach-failed"));
     const ex = this.#http;
     const save = ex?.save ?? null;
@@ -1184,7 +1211,7 @@ class Pump implements ReplicaPump {
 
   // The sync route.
 
-  /// One finite attach over `POST /api/doc/sync`. It carries a push only from a proven attachment at head (a live socket's, or the one a whole exchange left), planned as the socket plans one, and selects and marks the prefix before `beginAttach` clears that attachment. A push in flight leaves its outcome open, so the exchange attaches only and settles it by echo or receipt; a record failure's deadline holds back every carry but an explicit Save's. A carry that cannot go answers false and starts nothing. A socket retry armed before it stays armed.
+  /// One finite attach over `POST /api/doc/sync`. It carries a push only from a proven attachment at head (a live socket's, or the one a whole exchange left), planned as the socket plans one, and selects and marks the prefix before `beginAttach` clears that attachment. A push in flight leaves its outcome open, so the exchange attaches only and settles it by echo or receipt; the push retry deadline holds back every push, an explicit Save's too, which then asks for its flush alone; and a refused request's push goes again only with an explicit Save, as on the socket. A carry that cannot go answers false and starts nothing. A socket retry armed before it stays armed.
   #exchange(kind: "fallback" | "carry" | "save", save: SaveRun | null): boolean {
     if (!this.#canSend()) {
       save?.resolve(this.#haltVerdict() ?? "unavailable");
@@ -1193,7 +1220,7 @@ class Pump implements ReplicaPump {
     const fields = this.#net.syncFields();
     const flush = kind === "save";
     let push: PushFrame | null = null;
-    if (this.#slot === null && (kind === "save" || !this.#pushHeld())) {
+    if (this.#slot === null && !this.#pushHeld() && (kind === "save" || this.#exchangeRefused === null)) {
       const built = this.#build("http", () => this.#syncBounds(fields, flush));
       if (built !== null) {
         this.#host.apply(built);
@@ -1218,6 +1245,7 @@ class Pump implements ReplicaPump {
       save,
       resumed: false,
       stateRead: false,
+      restating: false,
       pushAnswered: false,
       pushFailed: false,
       final: null,
@@ -1244,7 +1272,7 @@ class Pump implements ReplicaPump {
     if (this.#fenced()) return;
     const { status, body } = res;
     if (status === 200 && isSyncResponse(body)) {
-      this.#exchangeRefused = null;
+      if (ex.pushed || !this.#refusedPush) this.#exchangeRefused = null;
       for (const frame of body.frames) {
         if (this.#http !== ex) return;
         // Only the reply's last frame can be its final flush.
@@ -1260,11 +1288,13 @@ class Pump implements ReplicaPump {
     }
     if (REFUSED_STATUSES.includes(status)) {
       this.#exchangeRefused = status;
+      this.#refusedPush = ex.pushed;
       this.#endExchange(ex, "refused", "backoff");
       return;
     }
     if (DENIED_STATUSES.includes(status)) {
       this.#exchangeRefused = status;
+      this.#refusedPush = false;
       this.#denied = true;
       this.#endExchange(ex, "refused", "none");
       return;
@@ -1272,9 +1302,9 @@ class Pump implements ReplicaPump {
     this.#endExchange(ex, "unknown", "backoff");
   }
 
-  /// The reply answered all its request asked, in order: the attach, the push it carried (or a reset that skipped it) and, unless a failed push suppressed it, the forced final flush.
+  /// The reply answered all its request asked, in order: the attach with its disk state, the push it carried (or a reset that skipped it) and, unless a failed push suppressed it, the forced final flush.
   #whole(ex: Exchange): boolean {
-    return ex.conn.phase === "live" && (!ex.pushed || ex.pushAnswered) && (!ex.flush || ex.pushFailed || ex.final !== null);
+    return ex.conn.phase === "live" && ex.stateRead && (!ex.pushed || ex.pushAnswered) && (!ex.flush || ex.pushFailed || ex.final !== null);
   }
 
   /// An exchange is a finite attachment. A complete reply that answered all its request asked leaves its attachment proven, so the next exchange can carry the prefix even when no socket ever opens, and leaves the sync route the transport that last answered. Anything less detaches: a push it left unanswered is settled by the next attach.

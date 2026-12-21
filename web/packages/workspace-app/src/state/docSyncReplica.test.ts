@@ -26,7 +26,7 @@ vi.mock("./recoveryCopies.svelte", async (importOriginal) => {
 });
 
 import "./docSyncReplica.svelte";
-import { flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
+import { diskState, flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
 import {
   answer,
   blank,
@@ -458,12 +458,12 @@ describe("an explicit Save answers from the pump's own exchange", () => {
   test("a clean final flush answers saved and ends the line an earlier held Save left", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
-    // Each reply answers the attach with its own flush state, then the flush the Save forced.
-    syncAnswers([hello(), resume(1, L1), flushFrame(false), flushFrame(true, "EIO")]);
+    // Each reply answers the attach with its own disk state, then the flush error the server restates, then the flush the Save forced.
+    syncAnswers([hello(), resume(1, L1), ...diskState(), flushFrame(true, "EIO"), flushFrame(true, "EIO")]);
     await saveTab(readTab(TAB)!);
     const held = { line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) };
     goLive();
-    syncAnswers([hello(), resume(1, L1), flushFrame(true, "EIO"), flushFrame(false)]);
+    syncAnswers([hello(), resume(1, L1), ...diskState(), flushFrame(true, "EIO"), flushFrame(false)]);
 
     await saveTab(readTab(TAB)!);
 
@@ -475,17 +475,19 @@ describe("an explicit Save answers from the pump's own exchange", () => {
 
   test("a push the server could not record holds the Save with the server's message", async () => {
     resetLayout([blank(TAB)]);
-    await pumped();
-    await edit("hello!\n");
-    const s = lastDocSocket();
-    s.deliver(pushFailed(1, "quota"));
-    const push = s.lastPush();
-    syncAnswers([hello(), resume(1, L1), pushFailed(push.version, "quota")]);
+    const hub = await pumped();
+    // The person's edit reaches the pump at the Save's own drain, so the Save's exchange carries it.
+    const drain = hub.drainInput.bind(hub);
+    vi.spyOn(hub, "drainInput").mockImplementationOnce(() => {
+      setTabContentByPerson(readTab(TAB)!, "hello!\n");
+      drain();
+    });
+    const sync = syncAnswers([hello(), resume(1, L1), ...diskState(), pushFailed(1, "quota")]);
 
     await saveTab(readTab(TAB)!);
 
-    expect({ line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) })
-      .toEqual({ line: "the server could not record the edits (quota)", dirty: true });
+    expect({ carried: sync.mock.calls.map((c) => (c[0] as { push?: unknown }).push !== undefined), line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) })
+      .toEqual({ carried: [true], line: "the server could not record the edits (quota)", dirty: true });
   });
 });
 

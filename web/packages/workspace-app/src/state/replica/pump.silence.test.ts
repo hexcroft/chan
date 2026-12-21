@@ -6,6 +6,7 @@ import {
   flushFrame,
   hello,
   L1,
+  land,
   live,
   peerEntry,
   pushFailed,
@@ -246,6 +247,28 @@ describe("frames that do not restart the silence clock", () => {
     expect(s2.closed).toBe(true);
     expect(t.net.sockets).toHaveLength(3);
   });
+
+  const OVERLAPPING: [string, unknown][] = [
+    ["an entry without changes", { clientID: "p" }],
+    ["an entry with fractional lengths", { clientID: "p", changes: [0.5, 1.5] }],
+  ];
+  for (const [name, entry] of OVERLAPPING) {
+    it(`keeps the clock running for the socket dialed at once after a frame wholly at or below the head with ${name}`, () => {
+      const t = rig();
+      const s1 = live(t);
+      type(t, "b");
+      land(s1);
+      type(t, "c");
+      t.clock.advance(3999);
+      s1.deliver({ type: "updates", version: 1, epoch: L1, updates: [entry] });
+      expect(s1.closed).toBe(true);
+      const s2 = t.net.socket;
+      expect(s2.query.snapshot).toBe(1);
+      t.clock.advance(1);
+      expect(s2.closed).toBe(true);
+      expect(t.net.sockets).toHaveLength(3);
+    });
+  }
 
   it("counts a flush frame that passed its guard", () => {
     const t = rig();

@@ -22,6 +22,7 @@ import {
   type PumpNet,
   type PumpSocket,
   type ReplicaPump,
+  type SaveResult,
   type SyncBody,
   type SyncFields,
   type SyncReply,
@@ -307,6 +308,22 @@ export function flushFrame(dirty: boolean, error?: string): unknown {
 
 export function errorFrame(reason: string, message = "refused"): unknown {
   return { type: "error", reason, message };
+}
+
+/// The disk state the server follows every resume with, before anything else of the exchange: the conflict state and a flush frame.
+export function diskState(dirty = false): unknown[] {
+  return [{ type: "conflict", active: false }, flushFrame(dirty)];
+}
+
+/// Starts a Save while the view hands over `typed` as its pending input at the Save's first drain, so the Save, not an automatic push, carries it.
+export function saveTyping(t: Rig, typed: string): Promise<SaveResult> {
+  let drained = false;
+  t.host.onDrain = () => {
+    if (drained) return;
+    drained = true;
+    type(t, typed);
+  };
+  return t.pump.save();
 }
 
 /// Answers the socket's attach with a hello and an empty resume at the

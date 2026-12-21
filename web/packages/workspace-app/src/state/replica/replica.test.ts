@@ -410,6 +410,25 @@ describe("receiving", () => {
       }
     });
 
+    it("refuses a live frame at or below the head, wholly or partly taken, as it refuses one past it, and one with no changes", () => {
+      let r = attached(loaded("a"));
+      r = ok(receiveUpdates(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), peer(2, { from: 2, insert: "r" })]))).replica;
+      expect(r.base).toEqual({ epoch: L1, version: 3 });
+      const missing = { clientID: "p" } as unknown as UpdateJson;
+      for (const entry of [...BAD.map((changes) => ({ clientID: "p", changes })), missing]) {
+        for (const [name, f] of [
+          ["wholly taken", frame(2, L1, [entry])],
+          ["taken under a valid entry", frame(1, L1, [peer(1, { from: 1, insert: "q" }), entry])],
+          ["taken ahead of a new entry", frame(2, L1, [entry, peer(3, { from: 3, insert: "s" })])],
+        ] as const) {
+          const res = ok(receiveUpdates(r, f));
+          expect([name, JSON.stringify(entry), res.outcome]).toEqual([name, JSON.stringify(entry), "mismatch"]);
+          expect([res.replica.pendingReset, res.replica.poisoned, res.replica.base?.version]).toEqual([true, true, 3]);
+          expect(replicaText(res.replica)).toBe("aqr");
+        }
+      }
+    });
+
     it("while asking, leaves theirs as it was and forces a snapshot with the outcome unknown", () => {
       const q = asking();
       for (const changes of BAD) {
@@ -426,7 +445,8 @@ describe("receiving", () => {
     r = ok(receiveUpdates(r, frame(1, L1, [peer(3, { from: 3, insert: "d" }), peer(4, { from: 4, insert: "e" })]))).replica;
     expect(r.base?.version).toBe(3);
     r = push(edit(r, { from: 0, insert: "X" }));
-    const taken = { clientID: "p", changes: "not read again" };
+    // In the wire's shape, but not stepped again: applied to S now it would not fit.
+    const taken = peer(4, { from: 4, insert: "e" });
     const bad = ok(receiveUpdates(r, frame(2, L1, [taken, peer(5, { from: 5, insert: "f" }), { ...echo(queueOf(r)[0]), seq: 9 }])));
     expect(bad.outcome).toBe("mismatch");
     expect(bad.replica.base?.version).toBe(3);

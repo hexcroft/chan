@@ -189,6 +189,22 @@ describe("attach", () => {
     holdsStop(t, "crlf", "ab");
   });
 
+  it("drops an attach answer the engine ignores, a resume while a reset is owed, and attaches again in backoff", () => {
+    const t = rig();
+    const s1 = live(t);
+    s1.deliver(errorFrame("malformed-frame"));
+    expect(t.host.r.pendingReset).toBe(true);
+    t.clock.advance(1000);
+    const s2 = t.net.socket;
+    expect(s2.query.snapshot).toBe(1);
+    s2.deliver(hello(), resume(1));
+    expect([s2.closed, t.net.sockets.length, t.pump.reading().status]).toEqual([true, 2, "offline"]);
+    t.clock.advance(1999);
+    expect(t.net.sockets).toHaveLength(2);
+    t.clock.advance(1);
+    expect(t.net.socket.query.snapshot).toBe(1);
+  });
+
   it("drops an error that comes before the hello without acting on its reason", () => {
     const t = rig();
     t.pump.start();

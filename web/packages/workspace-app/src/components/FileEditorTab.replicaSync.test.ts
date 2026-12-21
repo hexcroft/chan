@@ -33,7 +33,7 @@ vi.mock("../state/recoveryCopies.svelte", async (importOriginal) => {
 });
 
 import FileEditorTab from "./FileEditorTab.svelte";
-import { errorFrame, flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
+import { diskState, errorFrame, flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
 import { answer, blank, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -791,9 +791,9 @@ describe("the save line of a pumped tab", () => {
   test("reads the reading alone: a load's disk conflict shows neither the legacy banner nor its line", async () => {
     const target = await pumpedTab({ extra: { disk_conflicted: true } });
     const before = { flag: readTab(TAB)!.diskConflicted, banners: shown(target), line: saveLine(target) };
-    // The resume's own flush, then the final flush the Save asked for.
+    // The resume's own disk state, the flush error the server restates, then the final flush the Save asked for.
     vi.spyOn(api, "docSync").mockResolvedValue({
-      status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(true, "EIO")] },
+      status: 200, body: { frames: [hello(), resume(1, L1), ...diskState(), flushFrame(true, "EIO"), flushFrame(true, "EIO")] },
     });
     await saveTab(readTab(TAB)!);
     await settle();

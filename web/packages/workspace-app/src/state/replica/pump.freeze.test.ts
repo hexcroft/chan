@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import {
   answer,
+  diskState,
   edit,
   errorFrame,
   flushFrame,
@@ -121,6 +122,28 @@ describe("a freeze", () => {
     expect(s2.pushes()).toHaveLength(0);
     t.clock.advance(1);
     expect(s2.lastPush().updates.map((u) => u.seq)).toEqual([1]);
+  });
+
+  it("drops an attachment a finished exchange proved: the first transport after the thaw attaches afresh before any push", async () => {
+    const t = rig();
+    t.pump.start();
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    type(t, "b");
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), pushFailed(1)]);
+    await settle();
+    expect([t.host.r.attachedClient, t.pump.reading().status]).toEqual(["c1", "unsaved"]);
+    t.pump.freeze();
+    expect([t.host.r.attachedClient, t.pump.reading().status]).toEqual([null, "offline"]);
+    // The record failure's deadline runs out while frozen.
+    t.clock.advance(250);
+    t.pump.thaw();
+    expect([t.net.sockets.length, t.net.syncs.length]).toEqual([2, 2]);
+    t.net.socket.drop();
+    expect(t.net.syncs).toHaveLength(3);
+    expect(t.net.sync.body.push).toBeUndefined();
   });
 
   it("sends nothing while frozen, whatever is typed, kicked, woken or saved", async () => {

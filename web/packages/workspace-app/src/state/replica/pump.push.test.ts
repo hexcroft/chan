@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   answer,
+  diskState,
   echo,
   edit,
   errorFrame,
@@ -19,6 +20,7 @@ import {
   reply,
   resume,
   rig,
+  saveTyping,
   seqs,
   settle,
   snapshot,
@@ -38,6 +40,7 @@ import {
   type Replica,
 } from "./replica";
 import type { PushFrame } from "./wire";
+import { SILENCE_MS } from "./pump";
 
 function sentUpTo(t: Rig, id = "c1"): number | undefined {
   return t.host.r.held.get(id)?.sentUpTo;
@@ -145,6 +148,47 @@ describe("push-stale", () => {
     expect(t.host.r.nextSeq).toBe(2);
   });
 
+  it("sends again only after the push retry backoff when a stale names the head the last stale named, doubling, and from 250 ms again after a push-ok", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(pushStale(1));
+    expect(s.pushes()).toHaveLength(2);
+    let sent = 2;
+    for (const delay of [250, 500, 1000]) {
+      s.deliver(pushStale(1));
+      type(t, "c");
+      t.clock.advance(delay - 1);
+      expect(s.pushes()).toHaveLength(sent);
+      t.clock.advance(1);
+      sent += 1;
+      expect(s.pushes()).toHaveLength(sent);
+    }
+    expect(s.closed).toBe(false);
+    land(s);
+    type(t, "d");
+    const head = s.lastPush().version;
+    s.deliver(pushStale(head));
+    expect(s.pushes()).toHaveLength(sent + 2);
+    s.deliver(pushStale(head));
+    t.clock.advance(249);
+    expect(s.pushes()).toHaveLength(sent + 2);
+    t.clock.advance(1);
+    expect(s.pushes()).toHaveLength(sent + 3);
+    expect(s.lastPush()).toMatchObject({ version: head });
+  });
+
+  it("sends again at once after each stale that follows a catch-up", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(peer(1, { from: 0, insert: "P" }, 1), pushStale(2));
+    s.deliver(peer(2, { from: 0, insert: "Q" }, 2), pushStale(3));
+    s.deliver(peer(3, { from: 0, insert: "R" }, 3), pushStale(4));
+    expect(s.pushes().map((p) => p.version)).toEqual([1, 2, 3, 4]);
+    expect(text(t)).toBe("RQPab");
+  });
+
   it("sends again over the head the frames already reached", () => {
     const t = rig();
     const s = live(t);
@@ -216,13 +260,11 @@ describe("the record failure's retry deadline", () => {
   it("holds a socket's push after a push-failed over the sync route, through the change of transport", async () => {
     const t = rig();
     const s1 = live(t);
-    type(t, "b");
-    s1.deliver(pushFailed(1));
-    // An explicit Save goes at once and carries the prefix; its push fails too, at a 500 ms deadline.
-    const saved = t.pump.save();
+    // An explicit Save carries the edit the view hands over; its push fails, at a 250 ms deadline.
+    const saved = saveTyping(t, "b");
     const push = t.net.sync.body.push!;
     expect(push.updates.map((u) => u.seq)).toEqual([1]);
-    reply(t.net.sync, [hello(), resume(1), { type: "conflict", active: false }, flushFrame(false), pushFailed(1, "quota")]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), pushFailed(1, "quota")]);
     await settle();
     expect(await saved).toBe("record-failed");
     const s2 = t.net.socket;
@@ -230,10 +272,48 @@ describe("the record failure's retry deadline", () => {
     answer(t, s2);
     type(t, "c");
     expect(s2.pushes()).toHaveLength(0);
-    t.clock.advance(499);
+    t.clock.advance(249);
     expect(s2.pushes()).toHaveLength(0);
     t.clock.advance(1);
     expect(s2.lastPush().updates.map((u) => u.seq)).toEqual([1, 2]);
+  });
+
+  it("holds an explicit Save's push too: a Save inside the deadline asks for its flush alone, and the push goes when the deadline runs out", async () => {
+    const t = rig();
+    const s1 = live(t);
+    type(t, "b");
+    s1.deliver(pushFailed(1));
+    const saved = t.pump.save();
+    expect(t.net.sync.body).toMatchObject({ flush: true, version: 1 });
+    expect(t.net.sync.body.push).toBeUndefined();
+    expect(sentUpTo(t)).toBe(1);
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), flushFrame(false)]);
+    await settle();
+    expect(await saved).toBe("unsettled");
+    const s2 = answer(t);
+    expect(s2.pushes()).toHaveLength(0);
+    t.clock.advance(249);
+    expect([s2.pushes().length, t.net.syncs.length]).toEqual([0, 1]);
+    t.clock.advance(1);
+    expect(s2.lastPush().updates.map((u) => u.seq)).toEqual([1]);
+  });
+
+  it("holds a fallback exchange's push too, from an attachment a whole exchange proved", async () => {
+    const t = rig();
+    t.pump.start();
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    type(t, "b");
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), pushFailed(1)]);
+    await settle();
+    expect(t.host.r.attachedClient).toBe("c1");
+    // A wake dials at once, inside the deadline; the socket fails before its hello, and the sync route takes the attach.
+    t.pump.wake({ gapMs: SILENCE_MS, suspended: false });
+    t.net.socket.drop();
+    expect(t.net.syncs).toHaveLength(3);
+    expect(t.net.sync.body.push).toBeUndefined();
   });
 
   it("clears the record failure on the failed work's exact echo, before any push-ok, keeping a flush error and a conflict", () => {
@@ -256,17 +336,24 @@ describe("the record failure's retry deadline", () => {
     const t = rig();
     const s = live(t);
     type(t, "b");
+    const pushed = s.lastPush();
     s.deliver(pushFailed(1));
     t.clock.advance(250);
     s.deliver(pushFailed(1));
     t.clock.advance(500);
-    s.deliver(echo(s.lastPush()), pushOk(2));
+    expect(s.pushes()).toHaveLength(3);
+    // Confirmed by its echo in the next attach's resume, with no push-ok on any socket.
+    s.drop();
+    t.clock.advance(1000);
+    const s2 = t.net.socket;
+    s2.deliver(hello(), resume(1, L1, pushed.updates));
+    expect([seqs(t), t.pump.reading().recordFailure]).toEqual([[], null]);
     type(t, "c");
-    s.deliver(pushFailed(2));
+    s2.deliver(pushFailed(2));
     t.clock.advance(249);
-    expect(s.pushes()).toHaveLength(4);
+    expect(s2.pushes()).toHaveLength(1);
     t.clock.advance(1);
-    expect(s.pushes()).toHaveLength(5);
+    expect(s2.pushes()).toHaveLength(2);
   });
 });
 

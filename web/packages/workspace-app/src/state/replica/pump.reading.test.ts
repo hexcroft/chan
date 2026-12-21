@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   answer,
+  diskState,
   echo,
   errorFrame,
   flushFrame,
@@ -16,6 +17,7 @@ import {
   reply,
   resume,
   rig,
+  seqs,
   settle,
   snapshot,
   type,
@@ -54,7 +56,7 @@ describe("status", () => {
     type(t, "b");
     t.net.socket.drop();
     expect(status(t)).toBe("offline");
-    reply(t.net.sync, [hello(), resume(1)]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
     await settle();
     expect(status(t)).toBe("unsaved");
     t.clock.advance(4000);
@@ -72,11 +74,11 @@ describe("status", () => {
     t.pump.start();
     type(t, "b");
     t.net.socket.drop();
-    reply(t.net.sync, [hello(), resume(1)]);
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
     await settle();
     const carried = t.net.sync;
     t.clock.advance(1000);
-    reply(carried, [hello(), resume(1)]);
+    reply(carried, [hello(), resume(1), ...diskState()]);
     await settle();
     // The socket's retry came due during the exchange: it dials as the exchange ends.
     const s = t.net.socket;
@@ -166,7 +168,7 @@ describe("status", () => {
 });
 
 describe("latches", () => {
-  it("holds a record failure until its work is confirmed, through peers, clean flushes and disconnects", () => {
+  it("holds a record failure until its work is confirmed, through peers, clean flushes, disconnects and a reset that asks", () => {
     const t = rig();
     const s = live(t);
     type(t, "b");
@@ -178,7 +180,15 @@ describe("latches", () => {
     t.clock.advance(1000);
     answer(t);
     expect(t.pump.reading().recordFailure).toBe("quota");
-    land(t.net.socket);
+    // The next attach is answered by a reset that asks: the question holds the work, and nothing is queued.
+    t.net.socket.drop();
+    t.clock.advance(1000);
+    t.net.socket.deliver(hello(), snapshot("z", 4, "lineage", 0, {}, L2));
+    expect([t.host.r.question?.why, seqs(t)]).toEqual(["lineage", []]);
+    expect(t.pump.reading()).toMatchObject({ recordFailure: "quota", status: "unsaved" });
+    // A peer brings theirs to T: the server's text holds the work, and the question is withdrawn.
+    t.net.socket.deliver(peer(1, { from: 0, to: 1, insert: "Pab" }, 4, L2));
+    expect(t.host.r.question).toBeNull();
     expect(t.pump.reading()).toMatchObject({ recordFailure: null, status: "saved" });
   });
 
