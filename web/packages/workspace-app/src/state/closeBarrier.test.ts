@@ -1,8 +1,6 @@
-// The close barrier: one close holds it at a time, by its op id, over the
-// whole page or over named lifetimes and panes; only that op lowers it, and
-// only that op's own steps pass the refusal while it is up.
+// The close barrier: one close holds it at a time, by its op id, over the whole page or over named lifetimes and panes; only that op lowers it, and only that op's own steps pass the refusal while it is up. Its hooks hear of every raise and every lower that moved it, in the call that moved it.
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
   closeBarrierOp,
@@ -10,6 +8,7 @@ import {
   isLifetimeFrozen,
   isPageFrozen,
   lowerCloseBarrier,
+  onCloseBarrierMoved,
   raiseCloseBarrier,
 } from "./closeBarrier.svelte";
 
@@ -139,5 +138,39 @@ describe("a targets barrier", () => {
       own: closeBarrierRefuses({ lifetimes: ["tab-a"], panes: ["pane-a"], pageWide: true }, "op-1"),
       other: closeBarrierRefuses({ lifetimes: ["tab-a"] }, "op-2"),
     }).toEqual({ outside: false, empty: false, own: false, other: true });
+  });
+});
+
+describe("the barrier's hooks", () => {
+  test("run in the call that raises or lowers it, with the barrier already moved, and not at a lower by another op", () => {
+    const seen: Array<string | null> = [];
+    const stop = onCloseBarrierMoved(() => seen.push(closeBarrierOp()));
+    try {
+      raiseCloseBarrier("op-1", { kind: "page" });
+      const atRaise = [...seen];
+      lowerCloseBarrier("op-2");
+      lowerCloseBarrier("op-1");
+      lowerCloseBarrier("op-1");
+
+      expect({ atRaise, all: seen }).toEqual({ atRaise: ["op-1"], all: ["op-1", null] });
+    } finally {
+      stop();
+    }
+  });
+
+  test("a hook that throws leaves the barrier moved and the other hooks run", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    let heard = 0;
+    const stops = [onCloseBarrierMoved(() => {
+      throw new Error("hook");
+    }), onCloseBarrierMoved(() => (heard += 1))];
+    try {
+      raiseCloseBarrier("op-1", { kind: "page" });
+
+      expect({ op: closeBarrierOp(), heard, logged: error.mock.calls.length }).toEqual({ op: "op-1", heard: 1, logged: 1 });
+    } finally {
+      for (const stop of stops) stop();
+      error.mockRestore();
+    }
   });
 });

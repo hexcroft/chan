@@ -1,22 +1,14 @@
-/// The pumps of pumped hubs: what each one runs on (the hub, the document
-/// socket and sync route, the close barrier, recovery copies and spent
-/// records, a real clock) and what the tab module asks of them as a live
-/// session kind: saves, the classic write gate, close and reload hooks.
+/// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, the classic write gate, close and reload hooks.
 ///
-/// A pump exists only for a load that installed with replica sync on
-/// (`replicaSyncOn` in the hub registry). Every member below answers for
-/// such a tab alone and defers on every other, so with the flag off nothing
-/// here runs: no pump, no socket, no listener and no timer.
+/// A pump exists only for a load that installed with replica sync on (`replicaSyncOn` in the hub registry). Every member below answers for such a tab alone and defers on every other, so with the flag off nothing here runs: no pump, no socket, no listener and no timer.
 ///
-/// A pump is its tab's one writer: no member hands a save to the classic
-/// path, and none writes the tab's text whole. What a pump decides reaches
-/// the tab's own fields only as projections for their older readers (the
-/// saved text, the save line), never back into the engine.
+/// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as projections for their older readers (the saved text, the save line), never back into the engine. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
 // The document sessions register their live session kind first. Both defer
 // on tabs the other holds, so the order says nothing of who answers.
 import "./docSync.svelte";
 import { untrack } from "svelte";
+import { SvelteMap } from "svelte/reactivity";
 import { api, sessionWindowId } from "../api/client";
 import { clientHolder } from "../api/clientSession";
 import { saveBytesToDownloads } from "../api/desktop";
@@ -26,7 +18,7 @@ import { onMobileTransportReplaced } from "../api/mobileRecovery";
 import { hostRunsTransfer, hostSavesPageBytes } from "../api/nativeVocabulary";
 import { createSocket, withTokenQuery } from "../api/transport";
 import { installResumeWakeListeners } from "../wakeGap";
-import { closeBarrierOp, isLifetimeFrozen } from "./closeBarrier.svelte";
+import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
 import { newUuid } from "./ids";
 import { storeCopyNowForTab } from "./recoveryCopies.svelte";
@@ -55,7 +47,14 @@ import {
   replicaSettled,
   type PumpBinding,
 } from "./tabDocs.svelte";
-import { liveFileTabById, registerLiveSessionKind, type FileTab } from "./tabs.svelte";
+import {
+  formatSaveErrorLine,
+  leavesByOwnMove,
+  liveFileTabById,
+  registerLiveSessionKind,
+  renamesFollowed,
+  type FileTab,
+} from "./tabs.svelte";
 
 const clock: PumpClock = {
   now: () => Date.now(),
@@ -102,7 +101,22 @@ function netFor(binding: PumpBinding): PumpNet {
   };
 }
 
-function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; changed(): void }): PumpHost {
+/// The load a pump serves: its binding, the renames its tab had followed when the pump was made, and the registry's word on whether the binding stands (the pump is still its tab's hub's, under the same load, and the tab is of the same life at the same path).
+interface Served {
+  readonly binding: PumpBinding;
+  readonly renames: number;
+  readonly bound: () => boolean;
+}
+
+const served = new WeakMap<ReplicaPump, Served>();
+
+/// Whether `pump` still serves the load it was made for: its binding stands and the tab has followed no rename since. A tab renamed away and back stands at its path again, but its pump may have retired while it was away, and its file is the one the second rename moved there.
+function stillServes(pump: ReplicaPump): boolean {
+  const s = served.get(pump);
+  return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.renames);
+}
+
+function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }): PumpHost {
   return {
     replica: () => hub.replica(),
     apply: (step) => hub.applyStep(step),
@@ -110,11 +124,18 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
     // The pump's turns run from sockets, timers and calls; none of them
     // follows the layout or the barrier it reads here.
     alive: () => untrack(() => hooks.alive()),
-    frozen: () => untrack(() => isLifetimeFrozen(binding.tabLifetimeId)),
+    // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
+    frozen: () => held(binding),
     freshClientId: newUuid,
     proveSpent: (id, upTo) => proveSpent(id, upTo),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
-    probeFile: () => api.probeFile(binding.path),
+    // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at its path, with no rename followed since (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
+    probeFile: async (signal: AbortSignal) => {
+      const found = await api.probeFile(binding.path, signal);
+      if (found !== "absent") return found;
+      const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === renames && !leavesByOwnMove(binding.path));
+      return holds ? "absent" : "unknown";
+    },
     changed: hooks.changed,
     get maxEditableBytes() {
       return hub.budget;
@@ -122,15 +143,41 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
   };
 }
 
-// ---- wakes and the close barrier ------------------------------------------
+// ---- holds: the close barrier and the resolutions out ---------------------
+
+/// The resolutions out at each path (`resolving`), counted: two can be out at once, and the first to be dealt with leaves the other's hold on.
+const resolutionsOut = new Map<string, number>();
+/// The pumps frozen here, until a thaw or a retirement here.
+const frozenPumps = new WeakSet<ReplicaPump>();
+
+/// Whether something holds the pump of `binding`: the barrier of a close over its tab's life, or a resolution out at its path.
+function held(binding: PumpBinding): boolean {
+  return untrack(() => isLifetimeFrozen(binding.tabLifetimeId)) || resolutionsOut.has(binding.path);
+}
+
+/// Every bound pump follows its holds. The first hold freezes it in the call that took it, so nothing it had issued (a socket, an exchange, a probe, a timer) can apply anything after the close captured the tab or the resolution went out. When the last hold ends it thaws, attaching again under a new generation for the server's word; a pump whose binding no longer stands (a close that removed the tab, a rename that took it off the path) retires instead, since nothing it holds is to be sent from there, and the registry reads it stopped.
+function followHolds(): void {
+  for (const { binding, pump } of boundPumps()) {
+    const hold = held(binding);
+    if (hold === frozenPumps.has(pump)) continue;
+    if (hold) {
+      frozenPumps.add(pump);
+      pump.freeze();
+      continue;
+    }
+    frozenPumps.delete(pump);
+    if (untrack(() => served.get(pump)?.bound() === true)) pump.thaw();
+    else pump.retire();
+  }
+}
+
+// ---- wakes ----------------------------------------------------------------
 
 let watching = false;
 /// When the page last went hidden, while it has not been woken since.
 let hiddenAt: number | null = null;
 
-/// Every bound pump is woken on a resume, a persisted pageshow or a return
-/// online, and dials again once the barrier of a close comes down. Set up
-/// with the first pump, so a page that never has one listens to nothing.
+/// Every bound pump is woken on a resume, a persisted pageshow or a return online, and follows its holds at every raise and lower of a close's barrier. Set up with the first pump, so a page that never has one listens to nothing.
 function watchOnce(): void {
   if (watching) return;
   watching = true;
@@ -149,16 +196,7 @@ function watchOnce(): void {
   onMobileTransportReplaced(() => {
     for (const { pump } of boundPumps()) pump.wake({ gapMs: 0, suspended: true });
   });
-  // A frozen pump fences what it had issued and sends nothing; once the
-  // barrier is down it attaches again for the server's word.
-  $effect.root(() => {
-    $effect(() => {
-      if (closeBarrierOp() !== null) return;
-      untrack(() => {
-        for (const { pump } of boundPumps()) pump.kick();
-      });
-    });
-  });
+  onCloseBarrierMoved(followHolds);
 }
 
 /// The pump of `tabId` gives up its transports and attaches again. A
@@ -178,9 +216,15 @@ const STOP_WORDS: Record<StopReason, string> = {
   "version-overflow": "the server cannot record more edits for this file",
 };
 
+type HeldResult = Exclude<SaveResult, "saved" | "unproved-concurrent-activity">;
+
+function isHeld(result: SaveResult): result is HeldResult {
+  return result !== "saved" && result !== "unproved-concurrent-activity";
+}
+
 /// Why a Save of a pumped tab wrote nothing, for the save line
 /// (`formatSaveErrorLine` words it).
-function heldReason(result: Exclude<SaveResult, "saved" | "unproved-concurrent-activity">, reading: PumpReading | null): string {
+function heldReason(result: HeldResult, reading: PumpReading | null): string {
   switch (result) {
     case "unsettled":
       return "edits are still waiting for the server";
@@ -203,9 +247,67 @@ function heldReason(result: Exclude<SaveResult, "saved" | "unproved-concurrent-a
   }
 }
 
-/// The save line each tab life's last held Save left, so that it ends when
-/// the reading turns saved and a line another writer set stays.
-const heldLines = new Map<string, string>();
+/// The save line of a Save whose final flush found the document dirty with no error: the tab's edits are settled, and something newer reached the document meanwhile, so whether they are on disk is not proved. Not a failure.
+const UNPROVED_SAVE_LINE = "Saved. Other edits reached the server meanwhile, so the write to disk is not confirmed.";
+
+/// What the last explicit Save of a pumped tab answered, for its save line.
+export interface ReplicaSaveOutcome {
+  readonly result: SaveResult;
+  /// In the tab's save-line wording; null for a Save that saved.
+  readonly line: string | null;
+}
+
+/// Held results that name work or a failure the pump's reading also tracks: each ends once the reading turns saved, where what it named is over. Every other result is of the Save's own exchange alone (an answer lost or refused, no transport) or of a stop, and stands beside a saved reading.
+const ENDS_WHEN_SAVED: ReadonlySet<SaveResult> = new Set(["unsettled", "blocked", "record-failed", "flush-error"]);
+
+interface Outcome {
+  readonly tabId: string;
+  readonly pump: ReplicaPump;
+  /// T when the Save answered: any change of it ends the outcome.
+  readonly text: string;
+  /// The reason the tab's own save line holds for its older readers, or null.
+  readonly held: string | null;
+  readonly shown: ReplicaSaveOutcome;
+}
+
+/// The last explicit Save's outcome, by tab life, until something supersedes it: the next Save's start, a change of T, the pump giving up the load, or, for work the reading tracks, the reading turning saved.
+const outcomes = new SvelteMap<string, Outcome>();
+
+/// Drops the outcomes of tab lives the layout no longer holds, with the pump and the text each one keeps.
+function forgetClosedOutcomes(): void {
+  for (const [lifetime, o] of outcomes) {
+    if (liveFileTabById(o.tabId)?.tabLifetimeId !== lifetime) outcomes.delete(lifetime);
+  }
+}
+
+function outcomeStands(tab: FileTab, o: Outcome, reading: PumpReading | null): boolean {
+  if (reading === null || (ENDS_WHEN_SAVED.has(o.shown.result) && reading.status === "saved")) return false;
+  return stillServes(o.pump) && untrack(() => hubFor(tab.id)?.text()) === o.text;
+}
+
+/// The outcome of `tab`'s last explicit Save, from the moment it answers, whatever the reading says, until it is superseded; null where none stands or no pump holds the tab. Reactive: it follows the tab's pump, its text and its reading.
+export function replicaSaveOutcome(tab: FileTab): ReplicaSaveOutcome | null {
+  const reading = replicaReadingOf(tab);
+  const o = outcomes.get(tab.tabLifetimeId);
+  return o !== undefined && outcomeStands(tab, o, reading) ? o.shown : null;
+}
+
+function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult): void {
+  endOutcome(t);
+  forgetClosedOutcomes();
+  const held = isHeld(result) ? heldReason(result, untrack(() => replicaReadingOf(t))) : null;
+  const line = held !== null ? formatSaveErrorLine(held) : result === "unproved-concurrent-activity" ? UNPROVED_SAVE_LINE : null;
+  outcomes.set(t.tabLifetimeId, { tabId: t.id, pump, text: untrack(() => hubFor(t.id)?.text() ?? ""), held, shown: { result, line } });
+  if (held !== null) t.saveError = held;
+}
+
+/// Ends `t`'s outcome, with the line it left on the tab; a line another writer set since stays.
+function endOutcome(t: FileTab): void {
+  const o = outcomes.get(t.tabLifetimeId);
+  if (o === undefined) return;
+  outcomes.delete(t.tabLifetimeId);
+  if (o.held !== null && t.saveError === o.held) t.saveError = null;
+}
 
 /// The tab of `t`'s life the layout holds now, or null once it closed.
 function liveTabOfLife(t: FileTab): FileTab | null {
@@ -213,34 +315,28 @@ function liveTabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-function holdLine(t: FileTab, line: string): void {
-  t.saveError = line;
-  heldLines.set(t.tabLifetimeId, line);
-}
-
-function endHeldLine(t: FileTab): void {
-  const line = heldLines.get(t.tabLifetimeId);
-  if (line === undefined) return;
-  heldLines.delete(t.tabLifetimeId);
-  if (t.saveError === line) t.saveError = null;
-}
-
-/// The tab's own fields follow a reading that turned saved: its saved text
-/// is its text, for every reader that still compares the two, and the line a
-/// held Save left ends. Nothing is written back into the engine.
+/// The tab's own fields follow its pump's reading, outside every view's update: a Save's outcome that no longer stands ends with its line, and a reading that turned saved projects the tab's text onto its saved text, for every reader that still compares the two. Nothing is written back into the engine.
 function project(tabId: string): void {
   untrack(() => {
+    forgetClosedOutcomes();
     const live = liveFileTabById(tabId);
-    if (live === null || replicaReadingOf(live)?.status !== "saved") return;
-    if (live.saved !== live.content) live.saved = live.content;
-    endHeldLine(live);
+    if (live === null) return;
+    const reading = replicaReadingOf(live);
+    const o = outcomes.get(live.tabLifetimeId);
+    if (o !== undefined && !outcomeStands(live, o, reading)) endOutcome(live);
+    if (reading?.status === "saved" && live.saved !== live.content) live.saved = live.content;
   });
 }
 
 configureReplicaSync({
   create(binding, hub, hooks) {
     watchOnce();
-    return createPump(hostFor(binding, hub, hooks), netFor(binding), clock);
+    const renames = untrack(() => renamesFollowed(binding.tabId));
+    const pump = createPump(hostFor(binding, hub, renames, hooks), netFor(binding), clock);
+    served.set(pump, { binding, renames, bound: hooks.alive });
+    // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
+    if (held(binding)) queueMicrotask(followHolds);
+    return pump;
   },
   storeNow: (tabId) => untrack(() => storeCopyNowForTab(tabId).stored),
   readingMoved: project,
@@ -258,17 +354,17 @@ registerLiveSessionKind({
   // flush. Only a settled, error-free flush answers saved; every other result
   // keeps the save with its reason on the save line, and nothing is written
   // another way.
+  //
+  // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers as a save, and its outcome says it is not proved on disk.
   async save(t: FileTab) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
+    endOutcome(liveTabOfLife(t) ?? t);
     const result = await pump.save();
     const live = liveTabOfLife(t);
-    if (result === "saved" || result === "unproved-concurrent-activity") {
-      if (live !== null) endHeldLine(live);
-      return "saved";
-    }
-    if (live !== null) holdLine(live, heldReason(result, untrack(() => replicaReadingOf(live))));
-    return "held";
+    if (live === null || !stillServes(pump)) return "held";
+    recordOutcome(live, pump, result);
+    return isHeld(result) ? "held" : "saved";
   },
   // A pump lets go only when its hub does: never at a view's leaving or a
   // session's release. A rename takes the tab off the pump's path; the pump
@@ -276,14 +372,12 @@ registerLiveSessionKind({
   release(tabId: string, _immediate: boolean, leavingPath?: boolean) {
     if (leavingPath === true) queueMicrotask(() => pumpFor(tabId)?.kick());
   },
-  // A resolution's request for `path` is out: the pumps there send nothing
-  // until it is dealt with, and then attach again for the server's word.
+  // A resolution's request for `path` is out: the pumps there send nothing until it, and every other one out there, is dealt with, and then attach again for the server's word.
   resolving(path: string, out: boolean) {
-    for (const { binding, pump } of boundPumps()) {
-      if (binding.path !== path) continue;
-      if (out) pump.freeze();
-      else pump.thaw();
-    }
+    const n = (resolutionsOut.get(path) ?? 0) + (out ? 1 : -1);
+    if (n > 0) resolutionsOut.set(path, n);
+    else resolutionsOut.delete(path);
+    followHolds();
   },
   // True in every state of a pumped hub, whatever its transport: this one
   // answer keeps the classic debounce, autosave, a close's save, the release

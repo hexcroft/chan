@@ -1,12 +1,6 @@
 // @vitest-environment jsdom
 //
-// A pumped tab's Save where its pump cannot settle by the usual path, read
-// through the tab module. A final flush that is dirty with no error, which
-// says only that something else wrote too, answers saved and ends the line
-// an earlier held Save left. A stop (a server without both capabilities on
-// either transport, the sync route's 404, a move, a version overflow) keeps
-// the tab's text, stores its copy, holds the tab unsaved for the close, sends
-// nothing more, and holds each Save with the stop's words, writing nothing.
+// A pumped tab's Save where its pump cannot settle by the usual path, read through the tab module. A final flush that is dirty with no error, which says only that something else wrote too, answers saved, ends the line an earlier held Save left, and leaves its own outcome, which says so. A stop (a server without both capabilities on either transport, the sync route's 404, a move, a version overflow) keeps the tab's text, stores its copy, holds the tab unsaved for the close, sends nothing more, and holds each Save with the stop's words, writing nothing.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -23,7 +17,7 @@ vi.mock("./recoveryCopies.svelte", async (importOriginal) => {
   };
 });
 
-import "./docSyncReplica.svelte";
+import { replicaSaveOutcome } from "./docSyncReplica.svelte";
 import { errorFrame, flushFrame, hello, resume } from "../__tests__/replicaPump";
 import { blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
@@ -64,7 +58,7 @@ function hubText(): string {
 }
 
 describe("a Save whose final flush is dirty with no error", () => {
-  test("answers saved, ends the line an earlier held Save left, and writes nothing", async () => {
+  test("answers saved, ends the line an earlier held Save left, writes nothing, and leaves an outcome of its own", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     goLive();
@@ -85,6 +79,7 @@ describe("a Save whose final flush is dirty with no error", () => {
       status: replicaReading(TAB)?.status,
       flushes: sync.mock.calls.map((c) => (c[0] as { flush?: boolean }).flush),
       writes: write.mock.calls.length,
+      outcome: replicaSaveOutcome(readTab(TAB)!),
     }).toEqual({
       held: "the server's answer was lost, so the outcome is unknown",
       line: null,
@@ -92,6 +87,10 @@ describe("a Save whose final flush is dirty with no error", () => {
       status: "saved",
       flushes: [true],
       writes: 0,
+      outcome: {
+        result: "unproved-concurrent-activity",
+        line: "Saved. Other edits reached the server meanwhile, so the write to disk is not confirmed.",
+      },
     });
   });
 });

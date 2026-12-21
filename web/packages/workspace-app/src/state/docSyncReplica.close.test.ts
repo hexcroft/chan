@@ -20,7 +20,7 @@ import { beginLocalClose, drainLocalClose, finishLocalClose, resetClosePreflight
 import { riskReasons } from "./closeState.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { needsCopy } from "./recoveryCopies.svelte";
-import { resetTabDocsForTests } from "./tabDocs.svelte";
+import { pumpFor, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeFileTabAfterMove,
@@ -165,6 +165,33 @@ describe("a close's drain", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect({ waiting, ended }).toEqual({ waiting: true, ended: true });
+    finishLocalClose(close, "restored");
+  });
+
+  // The pump of a tab with no editor mounted hears of its edits from the hub alone. Here the edit's own kick is lost, so only the drain's kick can send it within the drain.
+  test("kicks the pump of a target with no editor mounted, which sends the edit it holds", async () => {
+    await pumped();
+    const pump = pumpFor(TAB)!;
+    const kick = pump.kick.bind(pump);
+    let draining = false;
+    vi.spyOn(pump, "kick").mockImplementation(() => {
+      if (draining) kick();
+    });
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await turns();
+    const before = lastDocSocket().pushes().length;
+    const close = beginLocalClose([readTab(TAB)!.tabLifetimeId], ["pane-test"], Date.now())!;
+
+    draining = true;
+    let ended = false;
+    void drainLocalClose(close).then(() => (ended = true));
+    const sent = lastDocSocket().pushes().length;
+
+    expect({ before, sent }).toEqual({ before: 0, sent: 1 });
+    land();
+    await turns();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toBe(true);
     finishLocalClose(close, "restored");
   });
 });

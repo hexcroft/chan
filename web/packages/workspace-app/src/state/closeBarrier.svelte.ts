@@ -12,6 +12,8 @@
 // that operation lowers it, when the page is restored or, for a tab or a
 // pane, once its tabs are gone; and only that operation's own steps pass the
 // refusal while it is up.
+//
+// What must stop with the editors hears of each raise and lower in the same call (`onCloseBarrierMoved`): a document's transport fenced only at a later effect could still apply a frame between the capture check and the close's next step.
 
 /// What a raised barrier covers: the whole page, or the editors of the named
 /// tab lifetimes and the named panes.
@@ -25,6 +27,27 @@ type Raised = { opId: string; scope: BarrierScope };
 // changed in place, so the editors' read-only state follows each raise and
 // lower.
 let raised: Raised | null = $state.raw(null);
+
+const movedHooks = new Set<() => void>();
+
+/// `hook` runs at every raise and every lower that changed the barrier, once the new barrier is in place and before the call returns. Returns the call that removes it.
+export function onCloseBarrierMoved(hook: () => void): () => void {
+  movedHooks.add(hook);
+  return () => {
+    movedHooks.delete(hook);
+  };
+}
+
+/// One hook that throws leaves the barrier as it is and the other hooks run: the close that moved it goes on with its own steps.
+function barrierMoved(): void {
+  for (const hook of [...movedHooks]) {
+    try {
+      hook();
+    } catch (err) {
+      console.error("[chan] close barrier: a hook failed", err);
+    }
+  }
+}
 
 /// Raised by the op that owns the close at its capture check, once the
 /// capture held. A raise by the op that holds the barrier replaces its scope;
@@ -41,13 +64,16 @@ export function raiseCloseBarrier(opId: string, scope: BarrierScope): void {
         ? { kind: "page" }
         : { kind: "targets", lifetimes: new Set(scope.lifetimes), panes: new Set(scope.panes) },
   };
+  barrierMoved();
 }
 
 /// Lowered at the page's restore, or at the successful removal of a tab's or
 /// a pane's targets. Does nothing unless `opId` holds the barrier, so a late
 /// step of an op that no longer holds it cannot lower another op's.
 export function lowerCloseBarrier(opId: string): void {
-  if (raised?.opId === opId) raised = null;
+  if (raised?.opId !== opId) return;
+  raised = null;
+  barrierMoved();
 }
 
 /// The op holding the barrier, or null.

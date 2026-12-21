@@ -10,7 +10,6 @@
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./caretIndex");
@@ -317,19 +316,22 @@ describe("an edit reaches the pump", () => {
     expect({ inside, after: s.pushes().length }).toEqual({ inside: 0, after: 1 });
   });
 
-  test("an edit while a close's barrier is up goes out once the barrier is down", async () => {
+  test("an edit while a close's barrier is up goes out once the barrier is down, over a fresh attach", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
+    const first = lastDocSocket();
     raiseCloseBarrier("op-test", { kind: "page" });
-    flushSync();
+    const closedAtRaise = first.closed;
     await edit("hello!\n");
     const frozen = docSockets.flatMap((s) => s.pushes()).length;
 
     lowerCloseBarrier("op-test");
-    flushSync();
+    const dialedAtLower = docSockets.length;
+    goLive();
     await turns();
 
-    expect({ frozen, after: lastDocSocket().pushes().length, sockets: docSockets.length }).toEqual({ frozen: 0, after: 1, sockets: 1 });
+    expect({ closedAtRaise, frozen, dialedAtLower, pushes: docSockets.map((s) => s.pushes().length) })
+      .toEqual({ closedAtRaise: true, frozen: 0, dialedAtLower: 2, pushes: [0, 1] });
   });
 });
 

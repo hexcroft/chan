@@ -13002,7 +13002,7 @@ function checkFileIsThere(tabId: string, path: string): void {
 /// The renames each file tab has followed (`rekeyTabsForRename`), by id.
 const renameCounts = new Map<string, number>();
 
-function renamesFollowed(tabId: string): number {
+export function renamesFollowed(tabId: string): number {
   return renameCounts.get(tabId) ?? 0;
 }
 
