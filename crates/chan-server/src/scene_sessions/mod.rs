@@ -170,6 +170,16 @@ pub struct SceneSession {
 struct AttachSink {
     outbox: mpsc::UnboundedSender<String>,
     window_id: String,
+    fence: ReplaceFence,
+}
+
+/// Every HTTP replace marks all current attachments together, so a pending
+/// or challenged attachment always refers to the session's latest replace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceFence {
+    Clear,
+    Pending,
+    Challenged,
 }
 
 struct CursorPos {
@@ -192,6 +202,9 @@ struct SceneState {
     /// changed anything) since session creation. Informational on the
     /// wire; there is no rebase protocol.
     version: u64,
+    /// Even a replace that leaves the version alone can discard an unseen
+    /// addition. Its receipt must be distinct from the previous one.
+    replace_id: u64,
     attaches: HashMap<u64, AttachSink>,
     cursors: HashMap<u64, CursorPos>,
     /// Explicit lifecycle state. Disk observations preserve the
@@ -250,6 +263,7 @@ pub struct SceneAttachHandle {
     registry: Arc<SceneRegistry>,
     session: Arc<SceneSession>,
     attach_id: u64,
+    replace_retry: bool,
     frames: Option<mpsc::UnboundedReceiver<String>>,
 }
 
@@ -382,6 +396,8 @@ pub enum PushError {
     Scene(#[from] SceneError),
     #[error("session closed")]
     Closed,
+    #[error("the drawing was replaced; reconnect to send edits")]
+    Replaced,
     /// A storage reset is under way (see the document registry's).
     #[error("the workspace is being reset; the edit was not applied and is sent again later")]
     Resetting,
@@ -483,6 +499,15 @@ fn conflict_frame(conflict: &SessionConflict) -> String {
 }
 
 impl SceneState {
+    fn fence_attaches(&mut self) {
+        if let Some(next) = self.replace_id.checked_add(1) {
+            self.replace_id = next;
+        }
+        for sink in self.attaches.values_mut() {
+            sink.fence = ReplaceFence::Pending;
+        }
+    }
+
     fn fan(&self, json: &str) {
         for sink in self.attaches.values() {
             // A send only fails when the pump died; its handle drop
@@ -556,6 +581,7 @@ impl SceneSession {
                 scene,
                 write_budget: semantic_write_budget(Some(stat.size)),
                 version: 0,
+                replace_id: 0,
                 attaches: HashMap::new(),
                 cursors: HashMap::new(),
                 session_state: SessionState::Clean,
@@ -855,6 +881,7 @@ impl SceneSession {
                 scene,
                 write_budget,
                 version,
+                replace_id: 0,
                 attaches: HashMap::new(),
                 cursors: HashMap::new(),
                 session_state,
@@ -1181,7 +1208,7 @@ impl SceneSession {
     }
 
     #[cfg(test)]
-    fn test_fail_after_preflight(&self) {
+    pub(crate) fn test_fail_after_preflight(&self) {
         self.fail_after_preflight.store(true, Ordering::Relaxed);
     }
 
@@ -1313,6 +1340,8 @@ impl SceneSession {
             }
         }
         self.apply_parsed_locked(&mut st, incoming)?;
+        // The replacement is already authoritative even if its flush fails.
+        st.fence_attaches();
         Ok(HttpReplaceOutcome::Applied {
             version: st.version,
         })
@@ -1325,8 +1354,13 @@ impl SceneSession {
 
     /// Pin this session's replacement clock ties in route tests.
     #[cfg(test)]
-    pub fn set_replace_nonce_for_test(&self, nonce: u64) {
+    pub(crate) fn set_replace_nonce_for_test(&self, nonce: u64) {
         self.lock_state().replace_nonce = Some(nonce);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_replace_id_for_test(&self, id: u64) {
+        self.lock_state().replace_id = id;
     }
 
     fn apply_parsed_locked(&self, st: &mut SceneState, incoming: Scene) -> Result<(), SceneError> {
@@ -1953,8 +1987,47 @@ impl SceneAttachHandle {
         self.frames.take().expect("scene attach frames taken twice")
     }
 
-    /// Merge one push. Accepted values fan to the OTHER attachments
-    /// and the sender gets `push-ok`, both enqueued under the same
+    pub(crate) fn enable_replace_retry(&mut self) {
+        self.replace_retry = true;
+    }
+
+    /// A second replace can overtake a receipt and requires its own
+    /// round trip. Each socket answers only its own challenge.
+    pub(crate) fn replace_seen(&self, replace: u64) {
+        let mut st = self.session.lock_state();
+        if !self.replace_retry || st.replace_id != replace {
+            return;
+        }
+        if let Some(sink) = st.attaches.get_mut(&self.attach_id) {
+            if sink.fence == ReplaceFence::Challenged {
+                sink.fence = ReplaceFence::Clear;
+            }
+        }
+    }
+
+    /// A released board cannot answer a challenge. A live peer gets it in
+    /// order after any updates, and can offer the same push again.
+    fn challenge_replace(&self, st: &mut SceneState) -> Result<bool, PushError> {
+        let sink = st
+            .attaches
+            .get_mut(&self.attach_id)
+            .ok_or(PushError::Closed)?;
+        if sink.fence == ReplaceFence::Clear {
+            return Ok(false);
+        }
+        // At saturation the counter can no longer distinguish receipts.
+        if !self.replace_retry || st.replace_id == u64::MAX {
+            return Err(PushError::Replaced);
+        }
+        sink.fence = ReplaceFence::Challenged;
+        let _ = sink.outbox.send(serialize(&ServerFrame::RetryPush {
+            replace: st.replace_id.to_string(),
+        }));
+        Ok(true)
+    }
+
+    /// Merge one push unless challenged. Accepted values fan to the
+    /// other attachments and the sender gets `push-ok`, both enqueued under the same
     /// lock. A fully discarded push still acks (the sender's elements
     /// lost the merge everywhere, nothing to fan), and the ack says
     /// that the push changed nothing. An Err means the
@@ -1984,6 +2057,9 @@ impl SceneAttachHandle {
         // file lacks, which a flush would write as the file again.
         if matches!(st.session_state, SessionState::Removed) {
             return Err(PushError::Removed);
+        }
+        if self.challenge_replace(&mut st)? {
+            return Ok(());
         }
         let write_budget = st.write_budget;
         let applied = st
@@ -2409,6 +2485,7 @@ impl SceneRegistry {
             AttachSink {
                 outbox: tx,
                 window_id: window_id.to_string(),
+                fence: ReplaceFence::Clear,
             },
         );
         drop(st);
@@ -2418,6 +2495,7 @@ impl SceneRegistry {
             registry: Arc::clone(self),
             session,
             attach_id,
+            replace_retry: false,
             frames: Some(rx),
         })
     }
@@ -4781,6 +4859,38 @@ mod tests {
             !st.session_state.is_dirty(),
             "discarded push leaves no dirt"
         );
+    }
+
+    #[tokio::test]
+    async fn replace_fence_defers_to_lifecycle_and_requires_an_attachment() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (mut handle, mut rx) = attach(&fx, "b.excalidraw", "w").await;
+        handle.enable_replace_retry();
+        let session = handle.session();
+        drain(&mut rx);
+        session.lock_state().fence_attaches();
+        let offer = || handle.push(vec![elem("x", 1, 2, "a1")], None, None);
+        session.closed.store(true, Ordering::Relaxed);
+        assert!(matches!(offer(), Err(PushError::Closed)));
+        session.closed.store(false, Ordering::Relaxed);
+        {
+            let _freeze = fx.registry.freeze();
+            assert!(matches!(offer(), Err(PushError::Resetting)));
+        }
+        session.lock_state().move_mark = Some(SessionState::Clean);
+        assert!(matches!(offer(), Err(PushError::Moving)));
+        session.lock_state().move_mark = None;
+        session.lock_state().session_state = SessionState::Removed;
+        assert!(matches!(offer(), Err(PushError::Removed)));
+        session.lock_state().session_state = SessionState::Clean;
+        assert!(drain(&mut rx).is_empty());
+        offer().unwrap();
+        assert_eq!(types(&drain(&mut rx)), ["retry-push"]);
+        let mut st = session.lock_state();
+        assert!(!st.recovery_pending && !st.session_state.is_dirty());
+        st.attaches.remove(&handle.attach_id());
+        drop(st);
+        assert!(matches!(offer(), Err(PushError::Closed)));
     }
 
     #[tokio::test]

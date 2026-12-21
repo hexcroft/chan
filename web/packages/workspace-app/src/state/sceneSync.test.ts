@@ -396,7 +396,7 @@ describe("eligibility", () => {
 
   test("the ws path pins the query parameter names", () => {
     expect(sceneWsPath("boards/b.excalidraw", "win-1")).toBe(
-      "/api/scene/ws?path=boards%2Fb.excalidraw&w=win-1",
+      "/api/scene/ws?path=boards%2Fb.excalidraw&w=win-1&replace_retry=1",
     );
   });
 });
@@ -492,6 +492,185 @@ describe("push pump", () => {
     const { session, sock } = attached(tab);
     session.pushScene([elem("a")]);
     expect(sock.frames("push")).toHaveLength(0);
+  });
+});
+
+describe("retry-push on a live board", () => {
+  const retry = { type: "retry-push", replace: "9007199254740993" };
+  const receipt = '{"type":"replace-seen","replace":"9007199254740993"}';
+  const files = { image: { dataURL: "data:image/png;base64,YQ==" } };
+  const pick = { gridSize: 20 };
+
+  test("answers each replace with the original wire bytes, keeping files and claims until push-ok", () => {
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    expect(new URL(sock.url).searchParams.get("replace_retry")).toBe("1");
+    const stroke = elem("stroke", 2);
+    tab.content = bufferOf("stroke");
+    session.pushScene([stroke], pick, files);
+    const first = sock.sent[0];
+    expect(JSON.parse(first)).toEqual({ type: "push", elements: [stroke], appState: pick, files });
+
+    // The canvas can change its element while the push is on the wire.
+    // Even another replace challenges the very same bytes.
+    stroke.version = 3;
+    sock.frame({ type: "update", version: 4, elements: [elem("peer")] });
+    sock.frame(retry);
+    sock.frame({ type: "retry-push", replace: "9007199254740994" });
+    expect(sock.sent).toEqual([first, receipt, first, '{"type":"replace-seen","replace":"9007199254740994"}', first]);
+    expect(session.closeReading()).toMatchObject({ pushInFlight: true, unresolved: true, appStateClaim: true });
+    expect({ version: tab.authorityVersion, saved: tab.saved }).toEqual({ version: 4, saved: SCENE_BUFFER });
+
+    sock.frame({ type: "push-ok", version: 5 });
+    expect(session.closeReading()).toMatchObject({ pushInFlight: false, unresolved: false, appStateClaim: false });
+    expect({ version: tab.authorityVersion, saved: tab.saved }).toEqual({ version: 5, saved: tab.content });
+  });
+
+  test("retries before the queued successor, which can itself be challenged", () => {
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    tab.content = bufferOf("first", "next");
+    session.pushScene([elem("first", 2)]);
+    session.pushScene([elem("next", 2)], pick, files);
+    const first = sock.sent[0];
+    sock.frame(retry);
+    expect(sock.sent).toEqual([first, receipt, first]);
+    expect(session.closeReading()).toMatchObject({ pushInFlight: true, queued: true });
+    sock.frame({ type: "push-ok", version: 1 });
+    const next = sock.sent[3];
+    expect(JSON.parse(next)).toEqual({ type: "push", elements: [elem("next", 2)], appState: pick, files });
+    sock.frame({ type: "retry-push", replace: "9007199254740995" });
+    expect(sock.sent.slice(3)).toEqual([next, '{"type":"replace-seen","replace":"9007199254740995"}', next]);
+    expect({ version: tab.authorityVersion, saved: tab.saved }).toEqual({ version: 1, saved: SCENE_BUFFER });
+    sock.frame({ type: "push-ok", version: 2 });
+    expect(tab.saved).toBe(tab.content);
+    expect(session.closeReading().atRisk).toBe(false);
+  });
+
+  test("ignores a challenge with no outstanding push", () => {
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    sock.frame(retry);
+    expect(sock.sent).toEqual([]);
+    expect(sock.closedByClient).toBe(false);
+    expect(session.closeReading().atRisk).toBe(false);
+  });
+
+  test("an old server that never challenges sees only the ordinary push", () => {
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    sock.frame({ type: "update", version: 1, elements: [elem("peer")] });
+    session.pushScene([elem("stroke")]);
+    sock.frame({ type: "push-ok", version: 2 });
+    expect(sock.frames()).toEqual([{ type: "push", elements: [elem("stroke")] }]);
+    expect(session.closeReading().atRisk).toBe(false);
+  });
+
+  test.each(["read mode", "degraded"] as const)("retries a push already taken in %s", (mode) => {
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    session.pushScene([elem("stroke")], pick);
+    if (mode === "read mode") {
+      tab.readMode = true;
+      session.tabTurnedReadOnly();
+    } else session.degrade();
+    const first = sock.sent[0];
+    sock.frame(retry);
+    expect(sock.sent).toEqual([first, receipt, first]);
+    expect(sock.closedByClient).toBe(false);
+  });
+
+  test("a replaced socket cannot retry the new socket's push", () => {
+    vi.useFakeTimers();
+    const tab = sceneTab();
+    const { session, sock } = attached(tab);
+    const stale = sock.onmessage!;
+    sock.drop();
+    vi.advanceTimersByTime(600);
+    const next = lastSocket();
+    expect(next).not.toBe(sock);
+    next.open();
+    next.frame(snap());
+    session.pushScene([elem("new")]);
+    const first = next.sent[0];
+    stale({ data: JSON.stringify(retry) });
+    expect(sock.sent).toEqual([]);
+    expect(next.sent).toEqual([first]);
+    expect(next.closedByClient).toBe(false);
+    next.frame(retry);
+    expect(next.sent).toEqual([first, receipt, first]);
+  });
+
+  test.each(["not open", "removedHeld", "missing wire"] as const)("returns the refused push and redials when %s", (why) => {
+    vi.useFakeTimers();
+    const tab = sceneTab();
+    const { session, sock, binding } = attached(tab);
+    session.pushScene([elem("stroke")], pick, files);
+    session.pushScene([elem("next")]);
+    const first = sock.sent[0];
+    // Isolate defensive guards. A normal removal already settled the push,
+    // and the pump normally records bytes for every push it takes.
+    if (why === "not open") sock.readyState = WebSocket.CLOSING;
+    if (why === "removedHeld") session["removedHeld"] = true;
+    if (why === "missing wire") delete session["unacked"]!.wire;
+    sock.frame(retry);
+    expect(sock.sent).toEqual([first]);
+    expect(sock.closedByClient).toBe(true);
+    expect(session.closeReading()).toMatchObject({ pushInFlight: false, queued: false, unresolved: false, appStateClaim: true });
+    expect(binding.pending).toEqual([elem("stroke"), elem("next")]);
+    expect(binding.pendingFiles).toEqual(files);
+    vi.advanceTimersByTime(600);
+    expect(lastSocket()).not.toBe(sock);
+  });
+
+  test("tookDisk retires a refused push without giving its claims to a later board", () => {
+    vi.useFakeTimers();
+    const tab = sceneTab();
+    const { session, sock, binding } = attached(tab);
+    session.pushScene([elem("discard")], pick, files);
+    const first = sock.sent[0];
+    session.unbindCanvas(binding);
+    session.tookDisk();
+    sock.frame(retry);
+    expect(sock.sent).toEqual([first]);
+    expect(sock.closedByClient).toBe(true);
+    expect(session.closeReading()).toMatchObject({
+      pushInFlight: false, unresolved: false, appStateClaim: false, unboundClaims: false,
+    });
+    vi.advanceTimersByTime(600);
+    const next = lastSocket();
+    expect(next).not.toBe(sock);
+    next.open();
+    next.frame(snap([elem("disk")]));
+    session.bindCanvas(binding);
+    expect(next.sent).toEqual([]);
+    expect(binding.snapshots.at(-1)?.elements).toEqual([elem("disk")]);
+  });
+
+  test.each([
+    ["receipt", "throws"], ["resend", "throws"],
+    ["receipt", "closes"], ["resend", "closes"],
+  ] as const)("a %s that %s retires the socket with the push unresolved", (failed, how) => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock, binding } = attached(tab);
+    session.pushScene([elem("stroke")], pick, files);
+    const first = sock.sent[0];
+    const send = vi.spyOn(sock, "send");
+    if (failed === "resend") send.mockImplementationOnce((text) => { sock.sent.push(text); });
+    send.mockImplementationOnce(() => {
+      if (how === "throws") throw new Error("socket send failed");
+      sock.readyState = WebSocket.CLOSING;
+    });
+    sock.frame(retry);
+    expect(sock.sent).toEqual(failed === "receipt" ? [first] : [first, receipt]);
+    expect(sock.closedByClient).toBe(true);
+    expect(session.closeReading()).toMatchObject({ pushInFlight: false, unresolved: true, appStateClaim: true });
+    expect(tab.unresolvedLivePush).toBe(true);
+    expect(binding.pending).toEqual([elem("stroke")]);
+    expect(binding.pendingFiles).toEqual(files);
+    vi.advanceTimersByTime(600);
+    expect(lastSocket()).not.toBe(sock);
   });
 });
 
@@ -2493,6 +2672,23 @@ describe("a drawing's pushes while a resolution of its path is out", () => {
   }
 
   afterEach(() => setNotifyHandler(() => {}));
+
+  test("retry-push during a resolution hands the stroke back instead of resending it", async () => {
+    const f = conflictedBoard();
+    draw(f, "stroke", bufferOf("e1", "stroke"));
+    const chosen = await resolutionChosen(f.tab, "reload");
+    const sent = [...f.sock.sent];
+    f.sock.frame({ type: "retry-push", replace: "32" });
+    const returned = f.binding.pending.map((el) => el.id);
+    const reading = f.session.closeReading();
+    chosen.refuse(REFUSED());
+    await chosen.done;
+
+    expect(f.sock.sent).toEqual(sent);
+    expect(f.sock.closedByClient).toBe(true);
+    expect(reading).toMatchObject({ pushInFlight: false, unresolved: false });
+    expect(returned).toEqual(["stroke"]);
+  });
 
   test("a stroke drawn while Reload from disk's request is out is not sent, and goes once the answer is dealt with", async () => {
     const said: string[] = [];
@@ -5061,6 +5257,77 @@ describe("a drawing released at once with its push on the wire", () => {
     sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
 
     expect(state(tab!, sock)).toEqual(expected);
+  });
+
+  test("retry-push releases a mirrored stroke unsaved, to be written with the release tokens", async () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock } = attached(tab);
+    session.pushScene([elem("stroke", 2)]);
+    tab.content = bufferOf("stroke");
+    session.bufferMirrored();
+    tab.mode = "source";
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    expect(isDocSavePaused(tab)).toBe(true);
+    const sent = [...sock.sent];
+    sock.frame({ type: "retry-push", replace: "17" });
+
+    expect(sock.sent).toEqual(sent);
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 0, mtimeNs: MTIME });
+    expect(isDirty(tab)).toBe(true);
+    expect(isLocalUnflushed(tab.id)).toBe(false);
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: WRITTEN });
+    await saveTab(tab);
+    expect(write).toHaveBeenCalledTimes(1);
+    const [path, content, mtimeNs, , version] = write.mock.calls[0];
+    expect({ path, content, mtimeNs, version }).toEqual({ path: tab.path, content: bufferOf("stroke"), mtimeNs: MTIME, version: 0 });
+  });
+
+  test("retry-push after release with an unchanged buffer withholds the save", async () => {
+    const { tab, sock } = releasedWithPush();
+    expect(tab.content).toBe(tab.saved);
+    const sent = [...sock.sent];
+    sock.frame({ type: "retry-push", replace: "18" });
+
+    expect(sock.sent).toEqual(sent);
+    expect(state(tab, sock)).toEqual({
+      closed: true, held: true, line: UNRESOLVED_LIVE_PUSH_REASON, version: 0, mtimeNs: MTIME,
+    });
+    expect(isDirty(tab)).toBe(true);
+    expect(isDocSavePaused(tab)).toBe(true);
+    expect(isLocalUnflushed(tab.id)).toBe(false);
+    const write = vi.spyOn(api, "write");
+    await saveTab(tab);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  test("retry-push cannot end an expired wait, even with unsaved Source text", () => {
+    vi.useFakeTimers();
+    const { tab, sock } = releasedWithPush();
+    tab.mode = "source";
+    tab.content = bufferOf("typed");
+    const sent = [...sock.sent];
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+    expect(sock.onmessage).toBeNull();
+    sock.frame({ type: "retry-push", replace: "19" });
+    expect(sock.sent).toEqual(sent);
+    expect(state(tab, sock)).toEqual({
+      closed: true, held: true, line: UNRESOLVED_LIVE_PUSH_REASON, version: 0, mtimeNs: MTIME,
+    });
+  });
+
+  test("retry-push after release leaves an earlier acknowledged stroke protected until flush", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { session, sock } = attached(tab);
+    session.pushScene([elem("first", 2)]);
+    tab.content = bufferOf("first");
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    session.pushScene([elem("second", 2)]);
+    tab.content = bufferOf("first", "second");
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    sock.frame({ type: "retry-push", replace: "20" });
+
+    expect(state(tab, sock)).toEqual({ closed: true, held: false, line: null, version: 1, mtimeNs: MTIME });
+    expect(isLocalUnflushed(tab.id)).toBe(true);
   });
 
   test("a refusal of the push answers it: the wait ends, and the tab names nothing of it", () => {
