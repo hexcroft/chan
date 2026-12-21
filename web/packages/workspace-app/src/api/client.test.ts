@@ -1535,6 +1535,7 @@ describe("the calls that are closed to a draft", () => {
   const OPEN = [
     "read",
     "readStream",
+    "probeFile",
     "write",
     "downloadUrl",
     "uploadAttachment",

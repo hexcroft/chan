@@ -1093,6 +1093,40 @@ const calls = {
   },
   read: (path: string) => req<FileResponse>("GET", fsRoute(path)),
   readStream: readFileStream,
+  /// Whether `path` is there now, read from a read's status alone: 404 is
+  /// gone, 2xx is there, and any other status or a failed request says
+  /// neither. The body is cancelled unread.
+  probeFile: async (path: string, signal?: AbortSignal): Promise<"present" | "absent" | "unknown"> => {
+    try {
+      const res = await chanFetch(apiPath(fsRoute(path)), { method: "GET", headers: directAuthHeaders(), signal });
+      void res.body?.cancel().catch(() => {});
+      if (res.status === 404) return "absent";
+      return res.ok ? "present" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  },
+  /// One exchange with the document sync route. Every status comes back
+  /// with its body (`undefined` when that is not JSON), so the caller reads
+  /// a refusal, or an older server's 404, itself; only a failed request or
+  /// the caller's abort rejects. No retry and no deadline of its own: the
+  /// caller owns both.
+  docSync: async (body: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown }> => {
+    const res = await chanFetch(apiPath("/api/doc/sync"), {
+      method: "POST",
+      headers: { ...directAuthHeaders(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    const text = await res.text();
+    let parsed: unknown;
+    try {
+      parsed = text === "" ? undefined : JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    return { status: res.status, body: parsed };
+  },
   /// An overwrite writes the session's text over the disk, a change the
   /// document's session announces; a reload only reads the disk.
   ///
@@ -1954,6 +1988,7 @@ const calls = {
 const DRAFT_AWARE_CALLS: ReadonlySet<string> = new Set([
   "read",
   "readStream",
+  "probeFile",
   "write",
   "downloadUrl",
   "uploadAttachment",
