@@ -408,7 +408,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
     const after = readTab(TAB)!;
     expect({ doc: tabDocFor(TAB), held: held(hub), content: after.content, saved: after.saved, token: after.savedMtimeNs,
       banner: after.externalChange }).toEqual({ doc: hub, held: before, content: "one two", ...base, banner: true });
-    expect(notes).toEqual(["Reload of notes/a.md was not applied: the tab was edited while it read. The tab keeps its text."]);
+    expect(notes).toEqual(["Reload of notes/a.md was not applied: the tab's editor held input in progress. The tab keeps its text."]);
   });
 
   /// Each case: what the read finds that may not have a hub, and how.

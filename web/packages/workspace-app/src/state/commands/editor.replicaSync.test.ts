@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 //
-// The Download command on a pumped tab saves the text the tab holds, which
-// the server may lack, through the cross-shell transfer helper, never the
-// server's copy. A tab no pump holds downloads the server's copy as before.
+// The Download command on a pumped tab saves the text the tab holds, which the server may lack, through the cross-shell transfer helper, never the server's copy. A tab no pump holds downloads the server's copy as before.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 

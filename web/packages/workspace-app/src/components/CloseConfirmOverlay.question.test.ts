@@ -552,8 +552,14 @@ describe("a save still running as the question shows", () => {
     vi.useFakeTimers();
     onTestFinished(() => void vi.useRealTimers());
     const b = await boot([saving]);
-    const { api } = (await import("../api/client")) as typeof import("../api/client");
-    vi.spyOn(api, "write").mockImplementation(() => new Promise<never>(() => {}));
+    // The save's request is handed to fetch and never answered.
+    vi.stubGlobal("crypto", { subtle: { digest: vi.fn(async () => new ArrayBuffer(32)) }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+    const transport = await import("../api/transport");
+    transport.setFetchImpl((_url, init) => init?.method === "PUT" ? new Promise<never>(() => {}) : Promise.resolve(new Response("{}", { status: 200 })));
+    onTestFinished(() => {
+      transport.setFetchImpl(null);
+      vi.unstubAllGlobals();
+    });
     void b.p.tabs.saveTab(b.p.harness.readTab("t1")!);
     await ask(b);
     const early = { tabs: tabNames(b), saving: text(b, ".card .save-running") };

@@ -1,7 +1,4 @@
-// Doubles for the tests of pumped hubs through the real tab, registry and
-// sync modules: a document socket installed through the transport's socket
-// factory, a stubbed read for the tab's load, and helpers that make a pumped
-// tab's socket live and land its pushes as the server does.
+// Doubles for the tests of pumped hubs through the real tab, registry and sync modules: a document socket installed through the transport's socket factory, a stubbed read for the tab's load, and helpers that make a pumped tab's socket live and land its pushes as the server does.
 
 import { vi } from "vitest";
 import { api } from "../api/client";
@@ -16,8 +13,7 @@ export { L1 };
 export const CAP = 2097152;
 export const PATH = "notes/a.md";
 
-/// A browser socket as the transport's factory hands one out: what the page
-/// sends is recorded, and the test delivers what the server says.
+/// A browser socket as the transport's factory hands one out: what the page sends is recorded, and the test delivers what the server says.
 export class DocSocket {
   readonly sent: unknown[] = [];
   closed = false;
@@ -99,8 +95,7 @@ export function goLive(s = lastDocSocket(), version = 1): DocSocket {
   return s;
 }
 
-/// Commits the socket's last push as the server does: its echo, then
-/// `push-ok` at the new head.
+/// Commits the socket's last push as the server does: its echo, then `push-ok` at the new head.
 export function land(s = lastDocSocket()): PushFrame {
   const p = s.lastPush();
   s.deliver(echo(p), pushOk(p.version + p.updates.length, p.epoch));

@@ -96,8 +96,7 @@ export type RiskReason =
   | "replica-held-input"
   /// A choice between this tab's text and the server's is open.
   | "replica-question"
-  /// A reset, a poisoned state or a distrusted run waits for the server's
-  /// snapshot.
+  /// A reset, a poisoned state or a distrusted run waits for the server's snapshot.
   | "replica-reset"
   /// The pump stopped for good, or its tab left the path it was bound to.
   | "replica-stopped"
@@ -121,9 +120,7 @@ export type RiskReason =
 /// on a durable socket is the only proof that narrows them; the tab's
 /// unsaved mark is never narrowed. A drawing has no such proof.
 ///
-/// A tab a pump holds is read from its pump and its only-copy terms alone
-/// (`pumpedTabRisks`): its saved text and marks are projections the pump
-/// writes for older readers, and a fresh load's base is no risk.
+/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks are projections the pump writes for older readers, and a fresh load's base is no risk.
 function reasonsBesideInput(tab: FileTab): RiskReason[] {
   const pumped = pumpedTabRisks(tab);
   if (pumped !== null) return pumped;

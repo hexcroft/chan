@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// The close of a pumped tab that moved to another window, at its two steps
-// around the wait: it kicks the pump, so an edit the pump holds goes out
-// within the wait even where nothing else drives the pump, and once the wait
-// ends it reads the tab again and keeps it where a load replaced the one it
-// waited on, whatever the new load holds.
+// The close of a pumped tab that moved to another window, at its two steps around the wait: it kicks the pump, so an edit the pump holds goes out within the wait even where nothing else drives the pump, and once the wait ends it reads the tab again and keeps it where a load replaced the one it waited on, whatever the new load holds.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 

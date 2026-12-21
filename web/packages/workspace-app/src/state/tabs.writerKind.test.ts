@@ -1,15 +1,6 @@
 // @vitest-environment jsdom
 //
-// One writer per load: a tab whose load bound a pump is written by that pump
-// alone, and a tab whose load did not is written by its classic save alone.
-// A classic write goes out only while it is still the classic write of the
-// load it was built over (checked once its base is hashed, just before the
-// request), and its answer never lands on a tab a pump writes. A load does
-// not make a pump the writer of classic unsaved text unless the person chose
-// to replace it, and nothing the watcher says reloads a pumped load. Every
-// Save of a pumped tab reaches its pump, never a classic save of an earlier
-// load. A pumped tab closed with work the server had not settled comes back
-// from Reopen closed tab with its classic writes held.
+// One writer per load: a tab whose load bound a pump is written by that pump alone, and a tab whose load did not is written by its classic save alone. A classic write goes out only while it is still the classic write of the load it was built over (checked once its base is hashed, just before the request), and its answer never lands on a tab a pump writes. A load does not make a pump the writer of classic unsaved text unless the person chose to replace it, and nothing the watcher says reloads a pumped load. Every Save of a pumped tab reaches its pump, never a classic save of an earlier load. A pumped tab closed with work the server had not settled comes back from Reopen closed tab with its classic writes held.
 
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -96,8 +87,7 @@ async function edit(text: string): Promise<void> {
   await settle();
 }
 
-/// A tab loaded with replica sync off: a classic hub, saved by its own
-/// write. Replica sync is on again after, so the next load is pumped.
+/// A tab loaded with replica sync off: a classic hub, saved by its own write. Replica sync is on again after, so the next load is pumped.
 async function classicTab(text: string): Promise<void> {
   localStorage.removeItem("chan.replica.sync");
   resetLayout([blank(TAB)]);
@@ -115,8 +105,7 @@ async function pumpedTab(text = "hello\n"): Promise<void> {
   expect(pumpFor(TAB)).toBeDefined();
 }
 
-/// Holds every SHA-256 digest until `release`, so a classic write that names
-/// its base by hash waits there before its request is sent.
+/// Holds every SHA-256 digest until `release`, so a classic write that names its base by hash waits there before its request is sent.
 function holdDigests(): { release(): void; asked(): number } {
   const gate = deferred<ArrayBuffer>();
   const digest = vi.fn(() => gate.promise);
@@ -135,8 +124,7 @@ function countPuts(): () => number {
   return () => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length;
 }
 
-/// A classic tab holding text past its base, whose save is waiting on the
-/// hash of that base.
+/// A classic tab holding text past its base, whose save is waiting on the hash of that base.
 async function classicSaveHashing(): Promise<{ release(): void; puts(): number; saving: Promise<void> }> {
   await classicTab("base\n");
   await edit("mine\n");
@@ -191,6 +179,26 @@ describe("a classic write whose base is hashed", () => {
     await settle();
 
     expect({ puts: out.puts(), content: readTab(TAB)!.content, token: readTab(TAB)!.savedMtimeNs }).toEqual({ puts: 0, content: "other\n", token: "4000" });
+  });
+
+  test.each(["chan.replica.sync", "chan.replica"])("after a classic load the person chose installed the very text and tokens it was built over sends nothing (%s off)", async (flag) => {
+    localStorage.removeItem(flag);
+    resetLayout([blank(TAB)]);
+    await load(TAB, "base\n");
+    await edit("mine\n");
+    const digests = holdDigests();
+    const puts = countPuts();
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    expect(digests.asked()).toBe(1);
+    await reloadChosen("base\n");
+    digests.release();
+    await saving;
+    await settle();
+
+    const t = readTab(TAB)!;
+    expect({ puts: puts(), content: t.content, saved: t.saved, token: t.savedMtimeNs, pump: pumpFor(TAB) !== undefined })
+      .toEqual({ puts: 0, content: "base\n", saved: "base\n", token: "2000", pump: false });
   });
 
   test("after the tab followed a rename sends nothing to the path it left", async () => {
@@ -323,6 +331,25 @@ describe("a classic write refused as the write conflict", () => {
     await settle();
 
     expect({ open: conflictDialog.open, missing: readTab(TAB)!.fileMissing, line: readTab(TAB)!.saveError }).toEqual({ open: false, missing: null, line: null });
+  });
+
+  test("whose file check is out when a classic load the person chose installs the very text and tokens it was sent over opens no dialog", async () => {
+    await classicTab("base\n");
+    await edit("mine\n");
+    const checking = deferred<Awaited<ReturnType<typeof api.read>>>();
+    const readFile = vi.spyOn(api, "read").mockReturnValue(checking.promise);
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: null }));
+    const saving = saveTab(readTab(TAB)!);
+    await settle();
+    expect({ checked: readFile.mock.calls.length, open: conflictDialog.open }).toEqual({ checked: 1, open: false });
+    localStorage.removeItem("chan.replica.sync");
+    await reloadChosen("base\n");
+    checking.resolve(answer(PATH, "base\n"));
+    await saving;
+    await settle();
+
+    expect({ open: conflictDialog.open, content: readTab(TAB)!.content, pump: pumpFor(TAB) !== undefined, line: readTab(TAB)!.saveError })
+      .toEqual({ open: false, content: "base\n", pump: false, line: null });
   });
 
   test("whose file check finds the file opens the dialog where nothing changed (control)", async () => {

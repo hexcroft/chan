@@ -144,12 +144,7 @@ function saveDraftFirst(tab: FileTab): boolean | Promise<boolean> {
   return isDirty(tab) ? saveTabEdits(tab) : true;
 }
 
-/// Download the tab's file, a draft's too, as the server holds it once a
-/// draft is saved (`saveDraftFirst`): the desktop's Downloads folder with the
-/// transfer bubble's progress, the browser's own download elsewhere. A
-/// standalone window's draft is a file of the machine and downloads as one.
-/// A workspace's is asked for by its draft identity. A pumped tab's server
-/// copy can lack edits the tab holds, so it downloads the tab's own text.
+/// Download the tab's file, a draft's too, as the server holds it once a draft is saved (`saveDraftFirst`): the desktop's Downloads folder with the transfer bubble's progress, the browser's own download elsewhere. A standalone window's draft is a file of the machine and downloads as one. A workspace's is asked for by its draft identity. A pumped tab's server copy can lack edits the tab holds, so it downloads the tab's own text.
 export async function downloadFile(tab: FileTab): Promise<void> {
   if (replicaReading(tab.id) !== null) {
     const failure = await downloadReplicaText(tab.id);

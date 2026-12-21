@@ -1,22 +1,13 @@
 // @vitest-environment jsdom
 //
-// The body of a tab whose text a pump holds: the one banner its reading
-// shows, by rank, with the ways out that keep the tab's text (Reload of a
-// stopped load, Save a copy to another file, Download of the tab's own text,
-// Close of a tab whose file is gone), and a save line read from the reading
-// alone. A classic tab and a hub with replica sync off show the legacy
-// banners and line as before. The pump runs over a fake document socket
-// behind the transport's factory; the files route and the download helper
-// are spies.
+// The body of a tab whose text a pump holds: the one banner its reading shows, by rank, with the ways out that keep the tab's text (Reload of a stopped load, Save a copy to another file, Download of the tab's own text, Close of a tab whose file is gone), and a save line read from the reading alone. A classic tab and a hub with replica sync off show the legacy banners and line as before. The pump runs over a fake document socket behind the transport's factory; the files route and the download helper are spies.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../state/caretIndex");
 vi.mock("../api/download", () => ({ downloadBytes: vi.fn(), downloadBlob: vi.fn() }));
-// Each store of a tab's recovery copy by its lifetime, with whether a
-// question was open when it ran; `stored` overrides what every store answers,
-// the pump's by tab id included (null: as it is).
+// Each store of a tab's recovery copy by its lifetime, with whether a question was open when it ran; `stored` overrides what every store answers, the pump's by tab id included (null: as it is).
 const stores = vi.hoisted(() => ({ calls: [] as Array<{ lifetime: string; asking: boolean }>, stored: null as boolean | null }));
 vi.mock("../state/recoveryCopies.svelte", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../state/recoveryCopies.svelte")>();
@@ -140,8 +131,7 @@ async function settle(): Promise<void> {
   await turns();
 }
 
-/// Loads `text` into a pumped tab and mounts its body; `live` answers the
-/// socket's attach at the load's base.
+/// Loads `text` into a pumped tab and mounts its body; `live` answers the socket's attach at the load's base.
 async function pumpedTab(opts: { text?: string; live?: boolean; extra?: Partial<FileResponse> } = {}): Promise<HTMLElement> {
   resetLayout([blank(TAB)]);
   await load(TAB, opts.text ?? "hello\n", opts.extra);
@@ -173,8 +163,7 @@ async function deliver(...frames: unknown[]): Promise<void> {
   await settle();
 }
 
-/// The server could not record the tab's edit: the tab holds text the
-/// server lacks.
+/// The server could not record the tab's edit: the tab holds text the server lacks.
 async function recordFailed(): Promise<void> {
   await edit("hello!\n");
   await deliver(pushFailed(1, "quota"));
@@ -309,8 +298,7 @@ describe("the banner of a pumped tab, by its reading", () => {
 
   test("a change this browser could not store to send offers Download alone", async () => {
     const target = await pumpedTab({ live: false, extra: { max_editable_bytes: 10 } });
-    // An unsent run over the budget and back: replacing it needs the text
-    // stored first, which this browser refuses.
+    // An unsent run over the budget and back: replacing it needs the text stored first, which this browser refuses.
     await edit("x".repeat(12));
     await edit("b\n");
     stores.stored = false;
@@ -476,8 +464,7 @@ describe("Reload of a stopped pump", () => {
     return out.sort();
   }
 
-  /// A stopped tab whose last edit the server could not record: the stop
-  /// keeps the text, and the failure stays at risk beside it.
+  /// A stopped tab whose last edit the server could not record: the stop keeps the text, and the failure stays at risk beside it.
   async function stoppedOverEdits(): Promise<HTMLElement> {
     const target = await pumpedTab();
     await recordFailed();
@@ -563,8 +550,7 @@ describe("Reload of a stopped pump", () => {
     });
   });
 
-  // A guard: a classic tab's Reload from disk stores nothing and asks as it
-  // always has.
+  // A guard: a classic tab's Reload from disk stores nothing and asks as it always has.
   test("a classic tab's question is unchanged", async () => {
     localStorage.clear();
     resetLayout([blank(TAB)]);
@@ -891,13 +877,11 @@ describe("the legacy banners of a pumped tab", () => {
   test("the changed-on-disk banner and the legacy session's banners never show", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
-    // A reload over edits the server has not confirmed installs nothing and
-    // marks the file changed.
+    // A reload over edits the server has not confirmed installs nothing and marks the file changed.
     await load(TAB, "disk text\n");
     await settle();
     const changed = { flag: readTab(TAB)!.externalChange, banners: shown(target) };
-    // Each legacy state on its own: a first-attach choice hides the others'
-    // banners by itself, and an attached state hides the changed-on-disk one.
+    // Each legacy state on its own: a first-attach choice hides the others' banners by itself, and an attached state hides the changed-on-disk one.
     readTab(TAB)!.doc = { state: "degraded", answerTimedOut: true, peers: 0 } satisfies DocTabState;
     await settle();
     const timedOut = shown(target);

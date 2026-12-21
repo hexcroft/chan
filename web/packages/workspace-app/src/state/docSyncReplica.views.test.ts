@@ -1,13 +1,6 @@
 // @vitest-environment jsdom
 //
-// A pumped hub keeps one writer while the editors over it come and go. With
-// a push out, a remount, a switch between Source and Wysiwyg, a move that
-// puts a copy of the tab in the layout and a Hybrid Nav step each leave the
-// hub, its pump, its socket and its queue as they were. A peer's edit on the
-// same line then reaches the server before the push, which the server calls
-// stale: the push goes again under its own number and settles once, and
-// every editor and the tab show the server's text. Where the editor stays,
-// its undo takes back the person's edit and leaves the peer's.
+// A pumped hub keeps one writer while the editors over it come and go. With a push out, a remount, a switch between Source and Wysiwyg, a move that puts a copy of the tab in the layout and a Hybrid Nav step each leave the hub, its pump, its socket and its queue as they were. A peer's edit on the same line then reaches the server before the push, which the server calls stale: the push goes again under its own number and settles once, and every editor and the tab show the server's text. Where the editor stays, its undo takes back the person's edit and leaves the peer's.
 
 import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
@@ -40,8 +33,7 @@ installEditorDom();
 
 const TAB = "pumped-tab";
 const PANE = "pane-test";
-/// The file's text at version 1, the person's edit inside its line, and the
-/// peer's at the line's start.
+/// The file's text at version 1, the person's edit inside its line, and the peer's at the line's start.
 const TEXT = "hello\n";
 const TYPED = "helloX\n";
 const MERGED = "PhelloX\n";
@@ -78,8 +70,7 @@ function hubOf(): Mirror {
   return doc;
 }
 
-/// An editor over the hub as the tab's body mounts one: seeded once from the
-/// hub's text, which the hub's extension then keeps.
+/// An editor over the hub as the tab's body mounts one: seeded once from the hub's text, which the hub's extension then keeps.
 async function mountEditor(component: EditorComponent): Promise<EditorView> {
   const hub = hubOf();
   const target = document.createElement("div");
@@ -99,8 +90,7 @@ function unmountEditors(): void {
   flushSync();
 }
 
-/// A live pumped tab with one editor of `component`, the person's edit
-/// typed into it and pushed, its answer not yet come.
+/// A live pumped tab with one editor of `component`, the person's edit typed into it and pushed, its answer not yet come.
 async function pushOut(component: EditorComponent, mode: "source" | "wysiwyg") {
   resetLayout([blank(TAB, undefined, { mode })]);
   await load(TAB, TEXT);
@@ -114,8 +104,7 @@ async function pushOut(component: EditorComponent, mode: "source" | "wysiwyg") {
   return { view, hub, pump: pumpFor(TAB), client: hub.replica().clientId, socket: s };
 }
 
-/// The peer's edit, committed at version 1 before the push, which the
-/// server then calls stale at version 2; the push goes again and lands.
+/// The peer's edit, committed at version 1 before the push, which the server then calls stale at version 2; the push goes again and lands.
 async function peerThenLand(): Promise<void> {
   const s = lastDocSocket();
   s.deliver(peer(TEXT.length, { from: 0, insert: "P" }, 1), pushStale(2));
@@ -124,10 +113,7 @@ async function peerThenLand(): Promise<void> {
   await turns();
 }
 
-/// What must hold once the push landed: one hub, one pump, one socket and
-/// one client from the first load, the push sent under seq 1 only, first at
-/// version 1 and again at 2, nothing queued or asked, and the server's text
-/// in every editor and the tab.
+/// What must hold once the push landed: one hub, one pump, one socket and one client from the first load, the push sent under seq 1 only, first at version 1 and again at 2, nothing queued or asked, and the server's text in every editor and the tab.
 function settledOnce(before: { hub: Mirror; pump: unknown; client: string }) {
   const hub = hubOf();
   const s = lastDocSocket();

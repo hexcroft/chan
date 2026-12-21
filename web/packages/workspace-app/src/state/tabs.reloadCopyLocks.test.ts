@@ -1,15 +1,10 @@
 // @vitest-environment jsdom
 //
-// Reload from disk of a stopped pumped tab in a page with Web Locks, where
-// the tab's own copy is written under its lifetime's protected key: once the
-// file's text is installed and that lifetime lets its copy go, a stored copy
-// still holds the replaced text.
+// Reload from disk of a stopped pumped tab in a page with Web Locks, where the tab's own copy is written under its lifetime's protected key: once the file's text is installed and that lifetime lets its copy go, a stored copy still holds the replaced text.
 
 import { vi } from "vitest";
 
-// The page's lock manager is one window of a FakeLockManager, installed
-// before the registry loads, so copies are written under a held, protected
-// key as in a browser with Web Locks.
+// The page's lock manager is one window of a FakeLockManager, installed before the registry loads, so copies are written under a held, protected key as in a browser with Web Locks.
 await vi.hoisted(async () => {
   const { FakeLockManager } = await import("../__tests__/fakeLocks");
   const manager = new FakeLockManager();
@@ -74,8 +69,7 @@ async function settle(): Promise<void> {
   await turns();
 }
 
-/// Every stored recovery copy: its text, and whether its key is a protected
-/// one (no generation), sorted by text.
+/// Every stored recovery copy: its text, and whether its key is a protected one (no generation), sorted by text.
 function stored(): Array<{ text: string; protectedKey: boolean }> {
   const out: Array<{ text: string; protectedKey: boolean }> = [];
   for (let i = 0; i < localStorage.length; i += 1) {

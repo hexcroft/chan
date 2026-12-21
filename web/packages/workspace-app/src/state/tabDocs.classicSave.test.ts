@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// Controls: with both `chan.replica` and `chan.replica.sync` on, a load whose
-// text no hub may hold (a draft, a file over the editable cap, CRLF text, a
-// drawing, a standalone window's file) takes no hub, dials no document
-// socket, and its Save writes the tab's text over the files route, as with
-// both flags off. These hold with or without replica sync in the app.
+// Controls: with both `chan.replica` and `chan.replica.sync` on, a load whose text no hub may hold (a draft, a file over the editable cap, CRLF text, a drawing, a standalone window's file) takes no hub, dials no document socket, and its Save writes the tab's text over the files route, as with both flags off. These hold with or without replica sync in the app.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -16,8 +12,7 @@ vi.mock("./windowCaps", async (importOriginal) => ({
 }));
 vi.mock("./caretIndex");
 
-// The close controller loads the live session modules, as the store does at
-// the app's start, so each load meets every session kind the app registers.
+// The close controller loads the live session modules, as the store does at the app's start, so each load meets every session kind the app registers.
 import "./closePreflight.svelte";
 import { draftPath } from "../__tests__/drafts";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
@@ -31,8 +26,7 @@ const CAP = 2097152;
 const TAB = "classic-tab";
 const SCENE = '{ "type": "excalidraw", "elements": [] }';
 
-/// The URL of every socket the page dialed and every request it sent past
-/// the stubbed read and write.
+/// The URL of every socket the page dialed and every request it sent past the stubbed read and write.
 let dialed: string[] = [];
 let fetched: string[] = [];
 

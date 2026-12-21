@@ -4292,6 +4292,8 @@ async function loadTabContent(
       return "edited";
     };
     const editedWhileReading = (): "edited" => notApplied("the tab was edited while it read");
+    // A view that composes or holds input it could not read refuses the install with no edit made: the input in progress is what keeps the tab's text.
+    const editorBusy = (): "edited" => notApplied("the tab's editor held input in progress");
     if (began !== undefined && t.content !== began && t.content !== t.saved) return editedWhileReading();
     if (!reopen && !replacesOnlyCopy && t.fileMissing !== null && holdsOnlyCopyText(t) && r.content !== t.content) {
       fileBackUnderText(t, path);
@@ -4299,10 +4301,10 @@ async function loadTabContent(
     }
     // A load that began over input in progress was never the tab's to take,
     // however that input has ended since.
-    if (typing) return editedWhileReading();
+    if (typing) return editorBusy();
     if (reopen) {
       // A re-open moves the tab only together with an install.
-      if (hubFor(t.id)?.busy()) return editedWhileReading();
+      if (hubFor(t.id)?.busy()) return editorBusy();
       t.path = path;
       t.fileKind = reopen.fileKind;
       t.mode = reopen.mode;
@@ -4325,7 +4327,7 @@ async function loadTabContent(
       // The tab keeps its text and its own copy: a copy kept for text that was not replaced would be a second, stale one.
       if (retained !== null) removeCopyKey(retained.key);
       // Said by what held the install (`installTabDoc`): input in progress, the pump's edits the server has not settled, or classic unsaved text a pumped load would drop.
-      if (hubFor(t.id)?.busy()) return editedWhileReading();
+      if (hubFor(t.id)?.busy()) return editorBusy();
       return notApplied(replicaReadingOf(t) !== null ? "the server has not settled this tab's edits" : "the tab holds unsaved text");
     }
     startsPump = doc === "created" || doc === "reseeded";
@@ -8485,7 +8487,7 @@ function writesOut(lifetime: string): Promise<void>[] {
 }
 
 /// Whether a save of the life `lifetime` that is out may still write the tab's text once the person says yes to its close: a copy or a Save as new draft that is out, or a classic save whose request went out. A classic save that has not sent its request sends none once the close's drain is over: the close's hold refuses it (`closeRefusesSend`), and a yes closes the tab.
-function saveMayComplete(lifetime: string): boolean {
+export function saveMayComplete(lifetime: string): boolean {
   return classicRequestsSent.has(lifetime) || newDraftSaves.has(lifetime) || replicaExports.has(lifetime);
 }
 
@@ -9027,28 +9029,20 @@ function localEditsOf(tabId: string): number {
   return localEdits.get(tabId) ?? 0;
 }
 
+/// The count of the person's edits of `t` a resolution's answer is judged by (`editedSince`): a pumped tab's editor counts them for the tab's lifetime alone (`bumpLocalEdit`), so its count is that one; any other tab's is the tab's own (`noteLocalEdit`).
+function personEditsOf(t: FileTab): number {
+  return replicaReadingOf(t) === null ? localEditsOf(t.id) : localEditRevision(t.tabLifetimeId);
+}
+
 /// Test seam: the person's edits counted for `tabId`.
 export function localEditsForTests(tabId: string): number {
   return localEditsOf(tabId);
 }
 
-/// Whether the person edited `t` since a request was made over `over`, when
-/// it had `editsAt` edits: text the `answer` must not replace. A tab a live
-/// session holds is judged by the person's edits alone (`noteLocalEdit`):
-/// that session brings the request's own change, as a Reload's update
-/// reaches the socket before its answer, and another writer's change after
-/// it, and lays what the person entered before choosing under or over them,
-/// and none of that is the person's edit since. Such a tab takes the answer
-/// with what the session held for the text given up going with it
-/// (`tookDisk`), and the snapshot the session then takes brings another
-/// writer's change after the answer, newer than it, to the tab; a drawing's
-/// session that heard such a change keeps its scene instead
-/// (`keptPastReload`). A tab no session holds changes only by the person's
-/// hand, so its text decides: changed from `over` to other text than the
-/// answer's.
+/// Whether the person edited `t` since a request was made over `over`, when it had `editsAt` edits: text the `answer` must not replace. A tab a live session holds is judged by the person's edits alone (`personEditsOf`): that session brings the request's own change, as a Reload's update reaches the socket before its answer, and another writer's change after it, and lays what the person entered before choosing under or over them, and none of that is the person's edit since. Such a tab takes the answer with what the session held for the text given up going with it (`tookDisk`), and the snapshot the session then takes brings another writer's change after the answer, newer than it, to the tab; a drawing's session that heard such a change keeps its scene instead (`keptPastReload`). A tab no session holds changes only by the person's hand, so its text decides: changed from `over` to other text than the answer's.
 function editedSince(t: FileTab, over: string, answer: FileResponse, editsAt: number): boolean {
   flushTabEdits([t]);
-  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return localEditsOf(t.id) !== editsAt;
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return personEditsOf(t) !== editsAt;
   return t.content !== over && t.content !== answer.content;
 }
 
@@ -9097,14 +9091,14 @@ export async function reloadConflictedTab(byOp?: string): Promise<void> {
   if (diskConflicted) {
     const choice = beginDiskChoice(found.tab, byOp);
     let over = found.tab.content;
-    let editsAt = localEditsOf(tabId);
+    let editsAt = personEditsOf(found.tab);
     try {
       await sendResolution(choice, "reload", chosenInDialog(asked), (live, response) => {
         adoptDiskResolution(live, response, over, editsAt);
       }, () => {
         flushTabEdits([found.tab]);
         over = (tabOfLife(found.tab) ?? found.tab).content;
-        editsAt = localEditsOf(tabId);
+        editsAt = personEditsOf(found.tab);
       });
     } catch (e) {
       const live = choice.current();
@@ -9418,16 +9412,7 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 // tab holds at most one live session KIND, so consumers iterate in
 // registration order and the first non-classic answer wins.
 
-/// Save-funnel delegate: "saved" consumed the save (every local edit is
-/// confirmed and the authority flushed to disk); "degraded" and
-/// "classic" fall through to the PUT path below. "unresolved" keeps
-/// the buffer without starting a competing PUT. "refused" writes nothing
-/// either: the buffer is not the tab's to write, in any state of its
-/// session, and a session that is still the tab's has written on the save
-/// line why the file was not saved. "held" writes nothing: the session
-/// keeps the save and could not complete it, and has marked the tab
-/// unsaved with the reason on its save line (`withholdLiveSave`).
-/// "unproved" consumed the save as "saved" does, except that newer edits reached the authority before its flush answered, so the file is not proved to hold the tab's text.
+/// Save-funnel delegate: "saved" consumed the save (every local edit is confirmed and the authority flushed to disk); "degraded" and "classic" fall through to the PUT path below. "unresolved" keeps the buffer without starting a competing PUT. "refused" writes nothing either: the buffer is not the tab's to write, in any state of its session, and a session that is still the tab's has written on the save line why the file was not saved. "held" writes nothing: the session keeps the save and could not complete it, and has marked the tab unsaved with the reason on its save line (`withholdLiveSave`). "unproved" consumed the save as "saved" does, except that newer edits reached the authority before its flush answered, so the file is not proved to hold the tab's text.
 ///
 /// A document session answers "saved", "refused", "held" or "classic",
 /// and "classic" only once it has stopped for good or was released: it is
@@ -10460,10 +10445,11 @@ function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
     (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
 }
 
-/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load and the base the write was built over, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed.
+/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken. Any load since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries.
 function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?: string): boolean {
   const now = tabOfLife(live);
   if (now === null || now.path !== path || closeRefusesSend(now, byOp)) return false;
+  if (tabLoadVersions.get(now.id) !== sent.loads) return false;
   return holdsWhatWasSentOver(now, sent);
 }
 
@@ -11918,13 +11904,21 @@ export async function exportReplicaCopy(tabId: string, otherPath: string, offer:
   if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
   const text = hub.text();
   if (!offerStands(offer, tab, hub, pump, text)) return { kind: "refused", why: "changed" };
-  const revision = hub.revision();
   const loads = tabLoadVersions.get(tab.id);
+  // The create goes out only while no close holds the tab and the offer still stands as the request is handed to fetch: a cold desktop token's read or a refused token's retry takes turns, in which the person can edit the tab or a close can take it.
+  const admitted = (): boolean => {
+    const now = tabOfLife(tab);
+    return now !== null && !closeRefusesWrite(now) && hubFor(now.id) === hub && pumpFor(now.id) === pump && offerStands(offer, now, hub, pump, hub.text());
+  };
   let settle = (): void => {};
   replicaExports.set(lifetime, new Promise<void>((resolve) => (settle = resolve)));
   try {
-    await api.create(otherPath, false, text);
+    await admittedWrite(admitted, () => api.create(otherPath, false, text));
   } catch (e) {
+    if (e instanceof WriteNotAdmittedError) {
+      const now = tabOfLife(tab);
+      return { kind: "refused", why: now !== null && closeRefusesWrite(now) ? "held" : "changed" };
+    }
     if (e instanceof UncertainOutcomeError) return { kind: "uncertain" };
     if (e instanceof ApiError && e.status === 409) return { kind: "exists" };
     if (e instanceof ApiError && e.status === 413) return { kind: "too-large" };
@@ -11933,10 +11927,11 @@ export async function exportReplicaCopy(tabId: string, otherPath: string, offer:
     replicaExports.delete(lifetime);
     settle();
   }
+  // The tab still holds the copy's text where the person made no edit and the text is the same: a retry of the push whose failure offered the copy steps the hub's revision and changes neither.
   const live = tabOfLife(tab);
   const current = live !== null && hubFor(live.id) === hub && pumpFor(live.id) === pump &&
-    tabLoadVersions.get(live.id) === loads && hub.revision() === revision && !hub.busy() &&
-    !isWriteFenced(lifetime);
+    tabLoadVersions.get(live.id) === loads && localEditRevision(lifetime) === offer.revision && hub.text() === text &&
+    !hub.busy() && !isWriteFenced(lifetime);
   return { kind: "created", current };
 }
 
@@ -13583,14 +13578,7 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     const asked = choice.current();
     if (!asked) return;
     if (!reloadRouteStands(asked, throughSession)) return;
-    // A pumped tab is judged on either route by the person's edits and the server text it shows, so a yes given before an edit or another writer's change reached it replaces neither.
-    const pumped = serverAtQuestion !== undefined;
-    const moved = localEditRevision(asked.tabLifetimeId) !== editsAtQuestion ||
-      (pumped && !samePosition(pumpedPosition(asked), serverAtQuestion));
-    if ((pumped || !sessionReloads(asked)) && moved) {
-      notify(`Reload from disk of ${asked.path} was not applied: the tab changed while the question was open. The tab keeps its text.`);
-      return;
-    }
+    if (!reloadConsentStands(asked, editsAtQuestion, serverAtQuestion)) return;
     t = asked;
     keepsReplaced = !throughSession && copyKept === true;
   }
@@ -13602,6 +13590,22 @@ function reloadRouteStands(asked: FileTab, throughSession: boolean): boolean {
   if (sessionReloads(asked) === throughSession) return true;
   notify(`Reload from disk of ${asked.path} was not applied: the tab's live session changed while the question was open. The tab keeps its text.`);
   return false;
+}
+
+/// Whether a yes to a Reload from disk question over `asked` is still the person's choice over what the tab showed as it was asked: the count of the person's edits then (`editsAtQuestion`) and, for a pumped tab, the server text it showed (`serverAtQuestion`, `pumpedPosition`), each read once the editor's pending input was taken in. A tab that reloads by a load is judged by the person's edits, and a pumped tab on either route by those and the server text it shows, so a yes given before an edit or another writer's change reached it replaces neither; otherwise the status line says so, nothing is sent or installed and the tab keeps its text. The editor's input is taken in again here, before the comparison, so input it still held at the yes counts as an edit since the question.
+///
+/// A tab its live session reloads with no pump holding it is judged by that session's server instead (`stale_resolution`), and its editor's input is taken in under the resolution's hold, where it is given up and never sent (`sendResolution`), so nothing is taken in here.
+function reloadConsentStands(asked: FileTab, editsAtQuestion: number, serverAtQuestion: { epoch: string; version: number } | null | undefined): boolean {
+  const pumped = serverAtQuestion !== undefined;
+  if (!pumped && sessionReloads(asked)) return true;
+  flushTabEdits([asked]);
+  const moved = localEditRevision(asked.tabLifetimeId) !== editsAtQuestion ||
+    (pumped && !samePosition(pumpedPosition(asked), serverAtQuestion));
+  if (moved) {
+    notify(`Reload from disk of ${asked.path} was not applied: the tab changed while the question was open. The tab keeps its text.`);
+    return false;
+  }
+  return true;
 }
 
 /// Whether a Reload from disk of `t` goes through the resolve route: a live
@@ -13668,7 +13672,7 @@ async function takeDiskText(t: FileTab, byOp?: string, keepsReplaced = false): P
   if (sessionReloads(t)) {
     const path = t.path;
     let over = t.content;
-    let editsAt = localEditsOf(t.id);
+    let editsAt = personEditsOf(t);
     const chosen = chosenOnTab(t);
     if (chosen === null) {
       notify(notShownSentence("Reload from disk", path));
@@ -13681,7 +13685,7 @@ async function takeDiskText(t: FileTab, byOp?: string, keepsReplaced = false): P
       }, () => {
         flushTabEdits([t]);
         over = (tabOfLife(t) ?? t).content;
-        editsAt = localEditsOf(t.id);
+        editsAt = personEditsOf(t);
       });
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is
@@ -13719,12 +13723,18 @@ async function takeDiskText(t: FileTab, byOp?: string, keepsReplaced = false): P
 /// not, the server refuses again and the page asks again.
 ///
 /// The question describes the resolve route, so a yes given once the tab's live session stopped or lost its file installs nothing (`reloadRouteStands`).
+///
+/// A yes for a pumped tab is judged as the first question's is (`reloadConsentStands`): where the person made an edit while this question was open, or another writer's change reached the tab meanwhile, nothing is sent and the tab keeps its text.
 async function askReloadAgain(choice: DiskChoice): Promise<void> {
   const { path } = choice;
   const read = await readToAskAgain(path);
   // Opening another confirmation would cancel the person's newer question.
   if (confirmState.open) return;
-  if (!read || !takeConflictRead(choice, read)) return;
+  const shown = read === null ? null : takeConflictRead(choice, read);
+  if (shown === null) return;
+  flushTabEdits([shown]);
+  const editsAtQuestion = localEditRevision(shown.tabLifetimeId);
+  const serverAtQuestion = pumpedPosition(shown);
   const ok = await uiConfirm({
     title: "Reload from disk?",
     message: `${path} changed after Reload from disk was chosen, and nothing was reloaded. ${DOC_DISK_CONFLICT_BODY}`,
@@ -13733,6 +13743,7 @@ async function askReloadAgain(choice: DiskChoice): Promise<void> {
   });
   const asked = choice.current();
   if (!ok || !asked || !reloadRouteStands(asked, true)) return;
+  if (!reloadConsentStands(asked, editsAtQuestion, serverAtQuestion)) return;
   await takeDiskText(asked, choice.byOp);
 }
 

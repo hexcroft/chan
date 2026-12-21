@@ -725,11 +725,7 @@
       ? `loading ${formatSize(tab.loadProgress.loadedBytes)} / ${formatSize(tab.loadProgress.totalBytes)}`
       : "loading...",
   );
-  /// The reading of the pump that holds this tab's text, or null where none
-  /// does (a classic tab, a hub with replica sync off, a pump bound to an
-  /// earlier life of this id). A pumped tab's banner and save line read it
-  /// alone: the load's legacy fields and the legacy session's banners say
-  /// nothing of what its pump holds.
+  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, a hub with replica sync off, a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the load's legacy fields and the legacy session's banners say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
 
@@ -743,10 +739,7 @@
 
   type ReplicaBanner = { text: string; reload?: true; copy?: true; download?: true; close?: true };
 
-  /// The one banner a pumped tab shows. What ends live editing for this load
-  /// ranks first, then what holds its edits back from the server, then what
-  /// only delays the disk write. A flush error and a conflict offer nothing:
-  /// the server holds the edits either way, and a Save reports them again.
+  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then what holds its edits back from the server, then what only delays the disk write. A flush error and a conflict offer nothing: the server holds the edits either way, and a Save reports them again.
   ///
   /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given: also beside a banner that ranks above that ground's own.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
@@ -778,8 +771,7 @@
     return null;
   });
 
-  /// The name a copy is offered under: the file's name with " copy" before
-  /// its extension, in the same folder.
+  /// The name a copy is offered under: the file's name with " copy" before its extension, in the same folder.
   function copyPathFor(path: string): string {
     const dot = path.lastIndexOf(".");
     return dot > path.lastIndexOf("/") + 1 ? `${path.slice(0, dot)} copy${path.slice(dot)}` : `${path} copy`;
@@ -814,9 +806,7 @@
     }
   }
 
-  /// Save a copy writes the tab's text to another file by one exclusive
-  /// create and says what came of it. The tab's own path takes no write, the
-  /// tab keeps its text, queue and recovery copy, and nothing is retried.
+  /// Save a copy writes the tab's text to another file by one exclusive create and says what came of it. The tab's own path takes no write, the tab keeps its text, queue and recovery copy, and nothing is retried.
   ///
   /// The offer is taken before the name is asked, and the copy is made only where it still stands once the name is given (`exportReplicaCopy`): a name may take long to come, and the tab's text, its load or the reason for the copy can change meanwhile.
   async function saveReplicaCopy(): Promise<void> {
@@ -830,8 +820,7 @@
     notify(copyOutcome(answer, await exportReplicaCopy(offer.tabId, answer, offer)));
   }
 
-  /// Download saves the text this tab holds, never the server's copy, which
-  /// can lack edits the pump has not settled.
+  /// Download saves the text this tab holds, never the server's copy, which can lack edits the pump has not settled.
   async function downloadReplica(): Promise<void> {
     const failure = await downloadReplicaText(tab.id);
     if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
@@ -1761,9 +1750,7 @@
     <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
   {#if replicaBanner}
-    <!-- A pumped tab's one banner, in place of the legacy session's: why
-         its edits stop, wait or stay off the disk, with the ways out that
-         keep its text. Reuses the recovery-banner palette + layout. -->
+    <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text. Reuses the recovery-banner palette + layout. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">{replicaBanner.text}</span>
       {#if replicaBanner.reload}

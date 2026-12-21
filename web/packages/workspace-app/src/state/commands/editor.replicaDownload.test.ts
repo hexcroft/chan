@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// Download of a pumped tab on each shell, through the cross-shell transfer
-// helper: the desktop saves the tab's own text to its Downloads folder and
-// says why where that fails, the Android app, which cannot save bytes the
-// page made, says so and saves nothing, and a pump that stopped still
-// downloads the tab's text. None of them reads the server's copy.
+// Download of a pumped tab on each shell, through the cross-shell transfer helper: the desktop saves the tab's own text to its Downloads folder and says why where that fails, the Android app, which cannot save bytes the page made, says so and saves nothing, and a pump that stopped still downloads the tab's text. None of them reads the server's copy.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 

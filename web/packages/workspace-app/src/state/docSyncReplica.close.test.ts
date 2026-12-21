@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// A pumped tab's close. A move to another window closes it only once its
-// pump has settled within the local drain's deadline, with no disk flush and
-// no write over the files route, and keeps it here for anything still at
-// risk. A close's drain waits on the pump, and the close's reading names what
-// the pump has not settled, from the pump alone.
+// A pumped tab's close. A move to another window closes it only once its pump has settled within the local drain's deadline, with no disk flush and no write over the files route, and keeps it here for anything still at risk. A close's drain waits on the pump, and the close's reading names what the pump has not settled, from the pump alone.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -61,8 +57,7 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-/// A pumped tab of "hello\n" whose socket is live, with `edited` typed if
-/// given: its push is out and unanswered.
+/// A pumped tab of "hello\n" whose socket is live, with `edited` typed if given: its push is out and unanswered.
 async function pumped(edited?: string): Promise<void> {
   resetLayout([blank(TAB)]);
   await load(TAB, "hello\n");
@@ -120,8 +115,7 @@ describe("a pumped tab moved to another window", () => {
     expect({ open: readTab(TAB) !== undefined, note: notes.at(-1) }).toEqual({ open: true, note: STAYS });
   });
 
-  // Input that reaches the editor while the pump settles is read by the
-  // hold at the end of the wait, which the one before it did not see.
+  // Input that reaches the editor while the pump settles is read by the hold at the end of the wait, which the one before it did not see.
   test("stays when its editor holds input at the end of the wait that it did not hold at the start, its edits all confirmed", async () => {
     await pumped();
     let holds = 0;

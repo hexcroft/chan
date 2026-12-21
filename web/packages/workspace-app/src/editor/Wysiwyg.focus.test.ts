@@ -5,11 +5,7 @@
 // the tab was hidden (images among them) are evaluated again. Both editors are
 // mounted and their exported focus() is called.
 //
-// Each editor also takes focus a frame after it mounts, places a caret, or
-// has its caret reset, asking its host first, and has the view read the DOM
-// input it still holds before it focuses. A frame still pending when the
-// editor is destroyed must not run: it would ask a host that is gone. The
-// frames are queued here and run by hand.
+// Each editor also takes focus a frame after it mounts, places a caret, or has its caret reset, asking its host first, and has the view read the DOM input it still holds before it focuses. A frame still pending when the editor is destroyed must not run: it would ask a host that is gone. The frames are queued here and run by hand.
 
 import { EditorView } from "@codemirror/view";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
@@ -63,10 +59,7 @@ describe("focus()", () => {
 
 type CaretReset = { resetCaret(from: number, to: number): void };
 
-/// One editor mounted with autoFocus over a non-empty document, so its mount
-/// and its caret placement each ask for a focus frame, and its caret reset
-/// once more; held by a close while `frozen`. `destroy` unmounts it ahead of
-/// the file's teardown.
+/// One editor mounted with autoFocus over a non-empty document, so its mount and its caret placement each ask for a focus frame, and its caret reset once more; held by a close while `frozen`. `destroy` unmounts it ahead of the file's teardown.
 type Mounted = { editor: Record<string, unknown>; view: EditorView; destroy: () => void };
 
 const editors: Array<[string, (mayTakeFocus: () => boolean, frozen?: boolean) => Promise<Mounted>]> = [

@@ -204,8 +204,7 @@
   /// focus, so the destroy cancels them.
   const focusFrames = new Set<number>();
 
-  /// Take focus in the next frame if the host allows it when the frame runs,
-  /// once the view has read the input it holds, as `focus` does.
+  /// Take focus in the next frame if the host allows it when the frame runs, once the view has read the input it holds, as `focus` does.
   function focusNextFrame(): void {
     // A frame that runs before its handle is returned (a test's synchronous
     // frame) leaves nothing pending, and has no handle of its own to drop.
@@ -551,8 +550,7 @@
   /// a tab switch.
   export function focus(): boolean {
     if (!view) return false;
-    // `view.focus()` discards the DOM input CodeMirror has not read yet, so
-    // the view reads it first.
+    // `view.focus()` discards the DOM input CodeMirror has not read yet, so the view reads it first.
     drainInput();
     view.focus();
     view.requestMeasure();

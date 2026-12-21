@@ -455,12 +455,15 @@ export async function request<T>(
 /// as a watch frame: at the answer deadline it throws `UncertainOutcomeError`
 /// rather than a plain timeout, since the server keeps working past the
 /// page's abort and the change may have been made.
+///
+/// `admit`, where given, is asked each time the request is about to be handed to fetch, and a refusal rejects with `WriteNotAdmittedError` (`chanFetch`).
 export async function requestMutation<T>(
   method: string,
   path: string,
   body?: unknown,
+  admit?: () => boolean,
 ): Promise<T> {
-  return requestTo<T>(apiPath(path), method, path, body, undefined, REQUEST_TIMEOUT_MS, true);
+  return requestTo<T>(apiPath(path), method, path, body, undefined, REQUEST_TIMEOUT_MS, true, admit);
 }
 
 /// Like `request`, but resolves `path` at the ROOT origin (`rootPath`, ignoring
@@ -485,6 +488,7 @@ async function requestTo<T>(
   signal?: AbortSignal,
   timeoutMs: number = REQUEST_TIMEOUT_MS,
   uncertainAtDeadline = false,
+  admit?: () => boolean,
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
@@ -509,7 +513,7 @@ async function requestTo<T>(
   // before the deadline stays that refusal when its body crosses it.
   let answered: Response | null = null;
   try {
-    const res = await chanFetch(url, init);
+    const res = await chanFetch(url, init, admit);
     answered = res;
     if (!res.ok) {
       throw await readApiError(res);

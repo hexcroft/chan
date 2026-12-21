@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 //
-// The file probe: a GET of the file route whose status alone answers. 404 is
-// gone, 2xx is there, and every other status or a failed request is not
-// known either way; the probe never rejects and leaves the body unread.
+// The file probe: a GET of the file route whose status alone answers. 404 is gone, 2xx is there, and every other status or a failed request is not known either way; the probe never rejects and leaves the body unread.
 
 import { afterEach, describe, expect, test } from "vitest";
 import { api } from "./client";

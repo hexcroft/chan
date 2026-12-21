@@ -1,14 +1,10 @@
 // @vitest-environment jsdom
 //
-// Reload from disk of a pumped tab whose pump stopped over text the server
-// lacks: the question says the text stays available as a recovery copy, and
-// once the file's text is installed a stored copy still holds it, read from
-// the real recovery registry over jsdom's storage. A copy that cannot be
-// stored at the install, or a yes given after the person edited the tab,
-// installs nothing and the tab keeps its text. A load that would make a
-// pump the writer of classic unsaved text stores that text and keeps it.
+// Reload from disk of a pumped tab whose pump stopped over text the server lacks: the question says the text stays available as a recovery copy, and once the file's text is installed a stored copy still holds it, read from the real recovery registry over jsdom's storage. A copy that cannot be stored at the install, or a yes given after the person edited the tab, installs nothing and the tab keeps its text. A load that would make a pump the writer of classic unsaved text stores that text and keeps it.
 //
 // A yes is carried out only as the reload its question described: a live pump that stops while the question is open, the first one or the one asked again after a refused resolution, installs nothing, and the tab keeps its text and its stored copy.
+//
+// A yes to either question over a live pumped tab is carried out only over what the tab showed as it was asked, input its editor still held at the yes counting as an edit: an edit of the person's or another writer's change since sends nothing, and the tab keeps its text. An edit typed while the request is out keeps the tab's text, and the status line says the tab was edited.
 
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -27,7 +23,7 @@ import { setNotifyHandler } from "./notify.svelte";
 import { classifyStored, RECOVERY_PREFIX } from "./recoveryCodec";
 import { installRecoveryCopies, isOwnCopyId } from "./recoveryCopies.svelte";
 import { hubFor, pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, conflictDialog, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, reloadConflictedTab, setTabContentByPerson } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, conflictDialog, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, registerPendingEditFlush, reloadConflictedTab, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -95,8 +91,7 @@ async function edit(text: string): Promise<void> {
   await settle();
 }
 
-/// A pumped tab whose last edit the server could not record, stopped by a
-/// move: its text is in no file.
+/// A pumped tab whose last edit the server could not record, stopped by a move: its text is in no file.
 async function stoppedOverUnsentText(): Promise<void> {
   resetLayout([blank(TAB)]);
   await load(TAB, "hello\n");
@@ -110,8 +105,7 @@ async function stoppedOverUnsentText(): Promise<void> {
   expect(replicaReading(TAB)?.stop).toBe("moved");
 }
 
-/// Starts Reload from disk over a read of the file's text and waits for its
-/// question; `done` ends with the Reload.
+/// Starts Reload from disk over a read of the file's text and waits for its question; `done` ends with the Reload.
 async function askReload(): Promise<{ done: Promise<void>; reads(): number }> {
   const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, DISK));
   read.mockClear();
@@ -187,7 +181,7 @@ describe("Reload from disk of a stopped pumped tab", () => {
       before: [UNSENT],
       text: UNSENT,
       stored: [UNSENT],
-      said: `Reload of ${PATH} was not applied: the tab was edited while it read. The tab keeps its text.`,
+      said: `Reload of ${PATH} was not applied: the tab's editor held input in progress. The tab keeps its text.`,
     });
   });
 
@@ -368,6 +362,139 @@ describe("Reload from disk of a live pumped tab", () => {
       resolves: 1,
       stored: [UNSENT],
     });
+  });
+
+  test("a yes given while its editor still held input sends nothing and keeps that input", async () => {
+    const asked = await liveAsked();
+    let held = true;
+    const off = registerPendingEditFlush(TAB, {
+      send() {
+        if (!held) return;
+        held = false;
+        setTabContentByPerson(readTab(TAB)!, "held input\n");
+      },
+      hold: () => held,
+      pending: () => held,
+    });
+    try {
+      resolveConfirm(true);
+      await asked.done;
+      await settle();
+    } finally {
+      off();
+    }
+
+    expect({ text: hubText(), said: notes.at(-1), resolves: asked.resolves() }).toEqual({ text: "held input\n", said: CHANGED, resolves: [] });
+  });
+
+  test("an edit typed while its request is out keeps the tab's text, and the status line says the tab was edited", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    goLive();
+    await settle();
+    await edit(UNSENT);
+    let answerResolve: (r: ReturnType<typeof answer>) => void = () => {};
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((done) => (answerResolve = done)));
+    const reloading = await askReload();
+    resolveConfirm(true);
+    await settle();
+    expect(resolve).toHaveBeenCalledTimes(1);
+    await edit("typed while it is out\n");
+    answerResolve(answer(PATH, DISK));
+    await reloading.done;
+    await settle();
+
+    expect({ text: hubText(), said: notes.at(-1) }).toEqual({
+      text: "typed while it is out\n",
+      said: `Reload of ${PATH} was not applied: the tab was edited while it read. The tab keeps its text.`,
+    });
+  });
+});
+
+/// A live pumped tab holding an edit the server has not taken, whose Reload from disk the resolve route refused as stale: the question is asked again over a read of the file, and the pump is live again under it. `atFirstRequest` runs as the first request reaches the server.
+async function askedAgain(atFirstRequest: () => void = () => {}): Promise<{ done: Promise<void>; resolves(): unknown[][] }> {
+  resetLayout([blank(TAB)]);
+  await load(TAB, "hello\n");
+  goLive();
+  await settle();
+  await edit(UNSENT);
+  const resolve = vi.spyOn(api, "resolveSessionConflict")
+    .mockImplementationOnce(async () => {
+      atFirstRequest();
+      throw new ApiError(409, "stale", { code: "stale_resolution" });
+    })
+    .mockResolvedValue(answer(PATH, DISK));
+  vi.spyOn(api, "read").mockResolvedValue(answer(PATH, DISK));
+  const reloading = await askReload();
+  resolveConfirm(true);
+  await settle();
+  expect(confirmState.open && confirmState.message.startsWith(`${PATH} changed after Reload from disk was chosen`)).toBe(true);
+  goLive();
+  await settle();
+  return { done: reloading.done, resolves: () => resolve.mock.calls.map((c) => [c[0], c[1], c[2]]) };
+}
+
+const BOTH_AT_VERSION_1 = [[PATH, "reload", { version: 1, epoch: L1 }], [PATH, "reload", { version: 1, epoch: L1 }]];
+
+describe("Reload from disk of a live pumped tab asked again after a refused resolution", () => {
+  test("a yes given after the person edited the tab while the question was open sends nothing more and keeps the edit", async () => {
+    const asked = await askedAgain();
+    await edit("typed while asked again\n");
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ text: hubText(), said: notes.at(-1), resolves: asked.resolves().length }).toEqual({ text: "typed while asked again\n", said: CHANGED, resolves: 1 });
+  });
+
+  test("a yes given after another writer's edit reached the tab while the question was open sends nothing more", async () => {
+    const asked = await askedAgain();
+    lastDocSocket().deliver(peer(6, { from: 0, insert: "> " }, 1));
+    await settle();
+    const shown = hubText();
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ peerShown: shown.startsWith("> "), text: hubText(), said: notes.at(-1), resolves: asked.resolves().length }).toEqual({
+      peerShown: true,
+      text: shown,
+      said: CHANGED,
+      resolves: 1,
+    });
+  });
+
+  test("a yes over what the question was asked over names that server text (control)", async () => {
+    const asked = await askedAgain();
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ said: notes.includes(CHANGED), resolves: asked.resolves() }).toEqual({ said: false, resolves: BOTH_AT_VERSION_1 });
+  });
+
+  test("input its editor held as the question opened is taken in before it, and a yes over it names that server text", async () => {
+    let held = false;
+    const off = registerPendingEditFlush(TAB, {
+      send() {
+        if (!held) return;
+        held = false;
+        setTabContentByPerson(readTab(TAB)!, "held input\n");
+      },
+      hold: () => held,
+      pending: () => held,
+    });
+    try {
+      const asked = await askedAgain(() => (held = true));
+      const shown = hubText();
+      resolveConfirm(true);
+      await asked.done;
+      await settle();
+
+      expect({ shown, said: notes.includes(CHANGED), resolves: asked.resolves() }).toEqual({ shown: "held input\n", said: false, resolves: BOTH_AT_VERSION_1 });
+    } finally {
+      off();
+    }
   });
 });
 

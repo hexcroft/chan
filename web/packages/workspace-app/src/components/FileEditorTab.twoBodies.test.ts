@@ -1,11 +1,6 @@
 // @vitest-environment jsdom
 //
-// Two bodies of one pumped tab mounted at once, as while a move's old body is
-// still up beside the new one, each with its own editor over the tab's one
-// hub. Input that only the body registered first holds, or that a view of the
-// hub holds where no body's own check looks (a composition), counts for the
-// whole tab: the hold and the pending check read every body, and a move's
-// close and a local close keep the tab while any of it is unread.
+// Two bodies of one pumped tab mounted at once, as while a move's old body is still up beside the new one, each with its own editor over the tab's one hub. Input that only the body registered first holds, or that a view of the hub holds where no body's own check looks (a composition), counts for the whole tab: the hold and the pending check read every body, and a move's close and a local close keep the tab while any of it is unread.
 
 import { EditorView } from "@codemirror/view";
 import { flushSync, mount, unmount } from "svelte";

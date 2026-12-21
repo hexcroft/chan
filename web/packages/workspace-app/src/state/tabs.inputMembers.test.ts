@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// Every mounted body of a tab registers its own member: its send, its hold
-// and its pending check. A tab id can hold two members at once (a move's old
-// body still up beside the new one), and each holds input of its own, so the
-// hold, the pending check and the send run every member, and removing one
-// leaves the others registered.
+// Every mounted body of a tab registers its own member: its send, its hold and its pending check. A tab id can hold two members at once (a move's old body still up beside the new one), and each holds input of its own, so the hold, the pending check and the send run every member, and removing one leaves the others registered.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 

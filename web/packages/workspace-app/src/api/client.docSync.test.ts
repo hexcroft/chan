@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// The document sync exchange: one POST of the caller's JSON to the sync
-// route, with the bearer, holder and gateway CSRF headers every mutation
-// carries, answering every status with its body for the caller to read.
-// Only a failed request or the caller's abort rejects, and nothing retries
-// or times out on the caller's behalf.
+// The document sync exchange: one POST of the caller's JSON to the sync route, with the bearer, holder and gateway CSRF headers every mutation carries, answering every status with its body for the caller to read. Only a failed request or the caller's abort rejects, and nothing retries or times out on the caller's behalf.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "./client";
@@ -21,8 +17,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-/// A fetch that settles only when the caller's signal aborts, as the
-/// browser's does.
+/// A fetch that settles only when the caller's signal aborts, as the browser's does.
 function hangingFetch(): void {
   setFetchImpl((_input, init) => new Promise<Response>((_resolve, reject) => {
     const signal = init?.signal;

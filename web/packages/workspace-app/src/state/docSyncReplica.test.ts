@@ -1,12 +1,6 @@
 // @vitest-environment jsdom
 //
-// Pumped hubs through the tab module: which loads bind a pump and when a
-// tab changes kind, what a reload does with the pump before it, when an edit
-// reaches the pump, the classic writes a pumped tab never takes, what its
-// Save answers on the save line, how its unsaved state follows the pump's
-// reading, and what a rename, a close barrier and a resolution do to it. The
-// document socket is a fake behind the transport's factory and the sync
-// route a stub of `api.docSync`.
+// Pumped hubs through the tab module: which loads bind a pump and when a tab changes kind, what a reload does with the pump before it, when an edit reaches the pump, the classic writes a pumped tab never takes, what its Save answers on the save line, how its unsaved state follows the pump's reading, and what a rename, a close barrier and a resolution do to it. The document socket is a fake behind the transport's factory and the sync route a stub of `api.docSync`.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -425,8 +419,7 @@ describe("a pumped tab takes no whole-text write", () => {
       .toEqual({ missing: { path: PATH, fragment: null }, line: null });
   });
 
-  // No caller sends a pumped hub here today; the registry refuses it all the
-  // same, since a reseed would take its base from the tab's fields.
+  // No caller sends a pumped hub here today; the registry refuses it all the same, since a reseed would take its base from the tab's fields.
   test("a file install that is not a load leaves a pumped hub, its pump and the tab's fields as they are", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();

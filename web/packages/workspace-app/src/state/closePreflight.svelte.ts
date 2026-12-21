@@ -25,7 +25,7 @@
 // fence in `recoveryCopies`, the barrier in `closeBarrier`, the wire in
 // `api/desktop`. This module holds the protocol between them.
 
-import { flushSync } from "svelte";
+import { flushSync, untrack } from "svelte";
 
 import {
   CLOSE_PREFLIGHT_EVENT,
@@ -66,8 +66,7 @@ import { nativeCloseOccupancy } from "./closeConfirm.svelte";
 import { readClose, type CloseReading, type CloseScope } from "./closeState.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
 import { docSessionFor } from "./docSync.svelte";
-// Loaded with the close controller, which the store loads at startup, so the
-// pumps' live session kind is registered before any tab loads.
+// Loaded with the close controller, which the store loads at startup, so the pumps' live session kind is registered before any tab loads.
 import "./docSyncReplica.svelte";
 import { newUuid } from "./ids";
 import {
@@ -104,6 +103,7 @@ import {
   releaseClassicWrites,
   resetPageHoldsForTests,
   runningClassicSave,
+  saveMayComplete,
   sendTabEdits,
   tabInputAtRisk,
   type FileTab,
@@ -474,8 +474,7 @@ function captureAndStore(tabs: readonly FileTab[]): boolean {
 
 type Settles = { settledNow(): "settled" | "down" | null; whenSettled(deadline: number, signal?: AbortSignal): Promise<unknown> };
 
-/// A pump as the drain waits on it: settled, or a wait that ends on its
-/// settling, its transport down, the drain's abort or the deadline.
+/// A pump as the drain waits on it: settled, or a wait that ends on its settling, its transport down, the drain's abort or the deadline.
 function pumpSettles(pump: ReplicaPump): Settles {
   return {
     settledNow: () => (pump.settledNow() ? "settled" : null),
@@ -555,8 +554,7 @@ async function drain(op: Op, deadline: number): Promise<boolean> {
       console.error("[chan] close: sending a tab's pending edits failed", err);
     }
   }
-  // Every target's pump sends what the capture read, mounted or not; a pump
-  // with nothing to send does nothing.
+  // Every target's pump sends what the capture read, mounted or not; a pump with nothing to send does nothing.
   for (const tab of tabs) pumpFor(tab.id)?.kick();
   const waits = pendingSessions(tabs);
   // A close of tabs or panes waits on its own tabs' saves (`tabs.svelte.ts`).
@@ -872,13 +870,9 @@ function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null)
   });
 }
 
-/// The sentence a question adds while a save of a tab it names at risk is
-/// still out as it is shown and can still write the tab's text by a request
-/// of its own: that save was not waited out. A save still with the tab's
-/// live session is not one: the session writes for it, and the reading
-/// already answers for the session.
+/// The sentence a question adds while a save of a tab it names at risk is still out as it is shown and may still write the tab's text once the person answers (`saveMayComplete`), as a tab's own close asks: that save was not waited out. A classic save that has not handed its request to fetch is not one, since the close's hold refuses that request once the drain is over, and nor is a save still with the tab's live session: the session writes for it, and the reading already answers for the session.
 function saveSentence(reading: CloseReading): string | null {
-  return reading.tabs.some((t) => t.needsCopy && runningClassicSave(t.tabId) !== null) ? SAVE_RUNNING_SENTENCE : null;
+  return reading.tabs.some((t) => t.needsCopy && untrack(() => saveMayComplete(t.tabLifetimeId))) ? SAVE_RUNNING_SENTENCE : null;
 }
 
 /// The person's answer to the host's question. Cancel resolves at once. Any

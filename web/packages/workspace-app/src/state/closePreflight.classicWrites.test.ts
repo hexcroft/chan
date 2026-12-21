@@ -22,7 +22,7 @@
 // state and controller run on one simulated page with fake timers, and the
 // file API's write is stood in for, so a test counts each classic write.
 //
-// A save whose base is still hashing when the close begins is sent while the drain waits on it, and once the drain's budget has passed it sends nothing, under the question or the report's hold. Those tests hold the hash and count the requests the real write sends.
+// A save whose base is still hashing when the close begins is sent while the drain waits on it, and once the drain's budget has passed it sends nothing, under the question or the report's hold, and the window's or the host's question says no save is running. Those tests hold the hash, or the request once it is handed to fetch, and count the requests the real write sends.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -139,6 +139,21 @@ async function hashingSave(b: Booted): Promise<{ release(): void; puts(): number
   await settled(b);
   expect(digest).toHaveBeenCalledTimes(1);
   return { release: () => gate.resolve(new ArrayBuffer(32)), puts: () => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length, saving };
+}
+
+/// A save of `t1` whose request is handed to fetch and held there until `finish`, every later request answered as an accepted write; `puts` counts the writes sent.
+async function sentSave(b: Booted): Promise<{ finish(): void; puts(): number; saving: Promise<void> }> {
+  vi.stubGlobal("crypto", { subtle: { digest: vi.fn(async () => new ArrayBuffer(32)) }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+  const transport = await import("../api/transport");
+  const held = deferred<Response>();
+  const puts = (): number => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length;
+  const fetch = vi.fn((_url: string, init?: RequestInit) =>
+    init?.method === "PUT" && puts() === 1 ? held.promise : Promise.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 })));
+  transport.setFetchImpl(fetch);
+  const saving = b.p.tabs.saveTab(tab(b));
+  await settled(b);
+  expect(puts()).toBe(1);
+  return { finish: () => held.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 })), puts, saving };
 }
 
 function request(b: Booted, requestId: string, mode: string): void {
@@ -264,9 +279,7 @@ describe("the window's own close", () => {
 
   test("a save still running past the drain's budget leaves its tab named with the save sentence, and the pass queued behind it writes nothing", async () => {
     const b = await boot("typed\n");
-    const first = deferred<WriteAnswer>();
-    const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => first.promise).mockResolvedValue(WRITTEN);
-    const saving = b.p.tabs.saveTab(tab(b));
+    const first = await sentSave(b);
     expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
     b.p.tabs.setTabContent(tab(b), "typed more\n");
     const queued = b.p.tabs.saveTab(tab(b));
@@ -275,16 +288,16 @@ describe("the window's own close", () => {
     await vi.advanceTimersByTimeAsync(1);
     await settled(b);
     const question = { named: named(b), saveSentence: b.cp.closeView.question?.saveSentence };
-    first.resolve(WRITTEN);
-    await saving;
+    first.finish();
+    await first.saving;
     await queued;
     await settled(b);
-    const whileAsked = write.mock.calls.length;
+    const whileAsked = first.puts();
     b.cp.answerWindowQuestion("keep-editing");
     await settled(b);
     await vi.advanceTimersByTimeAsync(1_000);
 
-    expect({ early, question, whileAsked, after: write.mock.calls.length, saved: tab(b).saved }).toEqual({
+    expect({ early, question, whileAsked, after: first.puts(), saved: tab(b).saved }).toEqual({
       early: null,
       question: { named: ["t1"], saveSentence: SAVE_RUNNING },
       whileAsked: 1,
@@ -306,7 +319,7 @@ describe("the window's own close", () => {
     expect({ early, named: named(b), puts: save.puts(), saved: tab(b).saved }).toEqual({ early: null, named: [], puts: 1, saved: "typed\n" });
   });
 
-  test("a save whose base is hashed only past the drain's budget sends nothing while its question is up", async () => {
+  test("a save whose base is hashed only past the drain's budget sends nothing while its question is up, which says no save is running", async () => {
     const b = await boot("typed\n");
     const save = await hashingSave(b);
     expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
@@ -317,7 +330,7 @@ describe("the window's own close", () => {
     await save.saving;
     await settled(b);
 
-    expect({ question, puts: save.puts(), saved: tab(b).saved }).toEqual({ question: { named: ["t1"], saveSentence: SAVE_RUNNING }, puts: 0, saved: SAVED });
+    expect({ question, puts: save.puts(), saved: tab(b).saved }).toEqual({ question: { named: ["t1"], saveSentence: null }, puts: 0, saved: SAVED });
   });
 
   test("a tab opened while its question is up is held from the question that names it", async () => {
@@ -607,6 +620,34 @@ describe("a close the host asks about", () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect({ ended, writes: write.mock.calls.length }).toEqual({ ended: { question: null, held: false }, writes: 1 });
+  });
+
+  test("a save whose base is hashed only past its drain sends nothing while the host's question is up, which says no save is running", async () => {
+    const b = await boot("typed\n");
+    const save = await hashingSave(b);
+    request(b, "req-1", "interactive");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settled(b);
+    const question = { named: named(b), saveSentence: b.cp.closeView.question?.saveSentence };
+    save.release();
+    await save.saving;
+    await settled(b);
+
+    expect({ question, puts: save.puts(), saved: tab(b).saved }).toEqual({ question: { named: ["t1"], saveSentence: null }, puts: 0, saved: SAVED });
+  });
+
+  test("a save whose request is out past its drain leaves the host's question with the save sentence (control)", async () => {
+    const b = await boot("typed\n");
+    const first = await sentSave(b);
+    request(b, "req-1", "interactive");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settled(b);
+    const question = { named: named(b), saveSentence: b.cp.closeView.question?.saveSentence };
+    first.finish();
+    await first.saving;
+    await settled(b);
+
+    expect(question).toEqual({ named: ["t1"], saveSentence: SAVE_RUNNING });
   });
 
   test("an autosave due while the host's question is up writes nothing, and Keep editing arms it again", async () => {

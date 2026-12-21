@@ -374,8 +374,8 @@ function req<T>(
 /// A mutation the server stores and announces as a watch frame: past the
 /// answer deadline it rejects with `UncertainOutcomeError`, which its caller
 /// reports as possibly made. A POST that only reads goes through `req`.
-function mutate<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return requestMutation<T>(method, path, body);
+function mutate<T>(method: string, path: string, body?: unknown, admit?: () => boolean): Promise<T> {
+  return requestMutation<T>(method, path, body, admit);
 }
 
 type IndexStatusWire = IndexerStatus & {
@@ -487,10 +487,10 @@ export class UploadAbortError extends Error {
 
 export { WriteNotAdmittedError } from "./transport";
 
-/// The admission `admittedWrite` hands to the `api.write` call it wraps. `api.write` takes it in its first synchronous step, so it never reaches another call. It goes from there to the transport as an argument (`chanFetch`): the global only carries it past `api.write`'s parameters, which its callers and their tests name exactly.
+/// The admission `admittedWrite` hands to the `api.write` or `api.create` call it wraps. That call takes it in its first synchronous step, so it never reaches another call. It goes from there to the transport as an argument (`chanFetch`): the global only carries it past the call's parameters, which its callers and their tests name exactly.
 let pendingWriteAdmission: (() => boolean) | null = null;
 
-/// Runs `send`, whose `api.write` call goes out only if `admit()` still holds each time the request is about to be handed to fetch: once its base is hashed, after a cold desktop token is read, and before the retry of a 403 (`chanFetch`). Otherwise that call rejects with `WriteNotAdmittedError` and that send goes out no more. Each of these takes a turn or more, in which the writer the caller checked can lose the tab: a load that changes its kind, or a close that freezes it.
+/// Runs `send`, whose `api.write` or `api.create` call goes out only if `admit()` still holds each time the request is about to be handed to fetch: once a write's base is hashed, after a cold desktop token is read, and before the retry of a 403 (`chanFetch`). Otherwise that call rejects with `WriteNotAdmittedError` and that send goes out no more. Each of these takes a turn or more, in which the writer the caller checked can lose the tab: a load that changes its kind, or a close that freezes it.
 export function admittedWrite<T>(admit: () => boolean, send: () => Promise<T>): Promise<T> {
   const prior = pendingWriteAdmission;
   pendingWriteAdmission = admit;
@@ -1229,12 +1229,16 @@ const calls = {
     if (!res.ok) await responseTextError(res);
     return (await res.json()) as FileWriteResponse;
   },
-  create: (path: string, isDir: boolean, content?: string) =>
-    mutate<void>("POST", `/api/fs${filesMutationSuffix(false)}`, {
+  /// A call made inside `admittedWrite` is sent only while its admission holds as the request is handed to fetch, and rejects with `WriteNotAdmittedError` otherwise.
+  create: (path: string, isDir: boolean, content?: string) => {
+    const admit = pendingWriteAdmission;
+    pendingWriteAdmission = null;
+    return mutate<void>("POST", `/api/fs${filesMutationSuffix(false)}`, {
       path,
       is_dir: isDir,
       content,
-    }),
+    }, admit ?? undefined);
+  },
   uploadFile: (
     file: File,
     dir: string,

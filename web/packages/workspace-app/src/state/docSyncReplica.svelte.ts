@@ -4,8 +4,7 @@
 ///
 /// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as projections for their older readers (the saved text, the save line), never back into the engine. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
-// The document sessions register their live session kind first. Both defer
-// on tabs the other holds, so the order says nothing of who answers.
+// The document sessions register their live session kind first. Both defer on tabs the other holds, so the order says nothing of who answers.
 import "./docSync.svelte";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
@@ -62,10 +61,7 @@ const clock: PumpClock = {
   clearTimeout: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
 };
 
-/// The document socket's URL for one attach: the attach's own fields beside
-/// the workspace-relative path and the window, with the bearer as `?t=`, since
-/// a browser socket sets no header. The holder rides on every socket
-/// (`createSocket`).
+/// The document socket's URL for one attach: the attach's own fields beside the workspace-relative path and the window, with the bearer as `?t=`, since a browser socket sets no header. The holder rides on every socket (`createSocket`).
 function attachUrl(path: string, query: AttachQuery): string {
   const params = new URLSearchParams({ path, w: sessionWindowId(), client: query.client });
   if (query.epoch !== undefined) params.set("epoch", query.epoch);
@@ -77,8 +73,7 @@ function attachUrl(path: string, query: AttachQuery): string {
   return `${proto}//${window.location.host}${withTokenQuery(`/api/doc/ws?${params.toString()}`)}`;
 }
 
-/// The pump's view of a browser socket. A frame that is not text is none the
-/// server sends, and is dropped here.
+/// The pump's view of a browser socket. A frame that is not text is none the server sends, and is dropped here.
 function pumpSocket(ws: WebSocket): PumpSocket {
   const socket: PumpSocket = {
     send: (text) => ws.send(text),
@@ -121,8 +116,7 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     replica: () => hub.replica(),
     apply: (step) => hub.applyStep(step),
     drainInput: () => hub.drainInput(),
-    // The pump's turns run from sockets, timers and calls; none of them
-    // follows the layout or the barrier it reads here.
+    // The pump's turns run from sockets, timers and calls; none of them follows the layout or the barrier it reads here.
     alive: () => untrack(() => hooks.alive()),
     // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
     frozen: () => held(binding),
@@ -187,8 +181,7 @@ function watchOnce(): void {
     });
   }
   installResumeWakeListeners(() => {
-    // A wake with no hidden spell before it is a wall-clock jump or a
-    // return online, after which a socket may be dead with no close heard.
+    // A wake with no hidden spell before it is a wall-clock jump or a return online, after which a socket may be dead with no close heard.
     const gapMs = hiddenAt === null ? SILENCE_MS : Date.now() - hiddenAt;
     hiddenAt = null;
     for (const { pump } of boundPumps()) pump.wake({ gapMs, suspended: false });
@@ -199,10 +192,7 @@ function watchOnce(): void {
   onCloseBarrierMoved(followHolds);
 }
 
-/// The pump of `tabId` gives up its transports and attaches again. A
-/// resolution's answer arrives while its request holds the pumps at its path
-/// (`resolving`), so this only fences what they had issued, and the release
-/// of that hold dials once for the server's word since the answer.
+/// The pump of `tabId` gives up its transports and attaches again. A resolution's answer arrives while its request holds the pumps at its path (`resolving`), so this only fences what they had issued, and the release of that hold dials once for the server's word since the answer.
 function reattach(tabId: string): void {
   pumpFor(tabId)?.wake({ gapMs: SILENCE_MS, suspended: true });
 }
@@ -222,8 +212,7 @@ function isHeld(result: SaveResult): result is HeldResult {
   return result !== "saved" && result !== "unproved-concurrent-activity";
 }
 
-/// Why a Save of a pumped tab wrote nothing, for the save line
-/// (`formatSaveErrorLine` words it).
+/// Why a Save of a pumped tab wrote nothing, for the save line (`formatSaveErrorLine` words it).
 function heldReason(result: HeldResult, reading: PumpReading | null): string {
   switch (result) {
     case "unsettled":
@@ -350,10 +339,7 @@ function pumpOfLife(t: FileTab): ReplicaPump | undefined {
 }
 
 registerLiveSessionKind({
-  // Explicit Save drains input and asks the pump for its own exchange with a
-  // flush. Only a settled, error-free flush answers saved; every other result
-  // keeps the save with its reason on the save line, and nothing is written
-  // another way.
+  // Explicit Save drains input and asks the pump for its own exchange with a flush. Only a settled, error-free flush answers saved; every other result keeps the save with its reason on the save line, and nothing is written another way.
   //
   // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
   async save(t: FileTab) {
@@ -366,9 +352,7 @@ registerLiveSessionKind({
     recordOutcome(live, pump, result);
     return isHeld(result) ? "held" : result === "unproved-concurrent-activity" ? "unproved" : "saved";
   },
-  // A pump lets go only when its hub does: never at a view's leaving or a
-  // session's release. A rename takes the tab off the pump's path; the pump
-  // finds that at its next turn and stops, so its readers hear of it now.
+  // A pump lets go only when its hub does: never at a view's leaving or a session's release. A rename takes the tab off the pump's path; the pump finds that at its next turn and stops, so its readers hear of it now.
   release(tabId: string, _immediate: boolean, leavingPath?: boolean) {
     if (leavingPath === true) queueMicrotask(() => pumpFor(tabId)?.kick());
   },
@@ -379,9 +363,7 @@ registerLiveSessionKind({
     else resolutionsOut.delete(path);
     followHolds();
   },
-  // True in every state of a pumped hub, whatever its transport: this one
-  // answer keeps the classic debounce, autosave, a close's save, the release
-  // rearm, sibling mirroring and Save here from writing the text whole.
+  // True in every state of a pumped hub, whatever its transport: this one answer keeps the classic debounce, autosave, a close's save, the release rearm, sibling mirroring and Save here from writing the text whole.
   savePaused(tabId: string) {
     return replicaReading(tabId) !== null;
   },
@@ -393,8 +375,7 @@ registerLiveSessionKind({
     return replicaSettled(tabId) === false;
   },
   fallbackSaved() {},
-  // The resolution's answer is the server's: the pump attaches again and the
-  // engine takes what the server holds, never the answer's text over T.
+  // The resolution's answer is the server's: the pump attaches again and the engine takes what the server holds, never the answer's text over T.
   tookDisk(tabId: string) {
     reattach(tabId);
   },
@@ -412,10 +393,7 @@ registerLiveSessionKind({
 
 // ---- the local text -------------------------------------------------------
 
-/// Saves the text a pumped tab holds now, T, as a file: the desktop's
-/// Downloads or a browser download, by the cross-shell transfer helper. The
-/// server's copy can lack edits a pumped tab holds, so a download of one
-/// never reads it. Resolves with why it failed, or null.
+/// Saves the text a pumped tab holds now, T, as a file: the desktop's Downloads or a browser download, by the cross-shell transfer helper. The server's copy can lack edits a pumped tab holds, so a download of one never reads it. Resolves with why it failed, or null.
 export async function downloadReplicaText(tabId: string): Promise<string | null> {
   const tab = liveFileTabById(tabId);
   const hub = hubFor(tabId);
