@@ -33,3 +33,14 @@ A document's id and version belong to the file and outlive the session object, t
 4. Opening a file and reading it write nothing; a clean lineage blocks neither a reset nor a forget.
 5. Each bound evicts oldest first, logs its count, and never evicts a lineage that holds a journal.
 6. Each rule has a test shown red with the rule removed.
+
+
+## Built
+
+- Merged on `main` at `4de0ca869` (`crates/chan-workspace/src/{fs_ops,lib,rooted_fs,sidecar_store,workspace}.rs`, `crates/chan-server/src/{doc_sessions/{mod,lineage,journal,recovery,schedules,crash_model,crash_model/lineage_cuts}.rs,routes/{doc,files,scene,storage}.rs}`, `crates/chan/tests/doc_durable_ack.rs`, `design.md`, `crates/chan-workspace/design.md`, `crates/chan-server/design.md`).
+- Persists each document's 128-bit lineage id, version, file checkpoint (version, mtime, size, and SHA-256), bounded receipts (at least 7 days after last sighting, up to 1,024 per document), and bounded non-synced tail file under the workspace sidecar's `lineage/` tree, outside `v1/`, so clean lineages never block reset or forget and cold file reads write nothing.
+- Rebuilds sessions as caches over the file, `v1/` recovery record, journal replay, lineage record, and tail; advances the version under `$disk` when the file changed while unloaded; rotates the lineage id with `lost` when a client names a version above head; labels snapshots with `first`, `gap`, `lineage`, or `lost`; exposes persisted lineage metadata on cold `GET /api/fs`; enforces per-workspace tail (128 MiB) and lineage count (10,000) evictions oldest-first without evicting journaled lineages; sweeps removed lineages on open and before conflicting moves or transfers without nesting session I/O locks; and carries named WebSocket attach, `base_sha256`, `seq` receipt settlement, and unloaded whole-text diversion.
+- `hello` continues to advertise `caps: ["durable-ack"]` until `POST /api/doc/sync` and the remaining settlement writer rules land in [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md), at which point `POST /api/doc/sync` and `caps: ["durable-ack", "lineage"]` activate atomically together alongside the shared schedule fixture update.
+- Verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc --locked --no-deps --workspace`, `cargo build --no-default-features`, `x86_64-pc-windows-gnu` test clippy, full Linux `chan-workspace` and `chan-server` suites under the socket sentinel (including the 68 shared cross-language schedules and real-process `SIGKILL` boundary cuts), native Windows 11 MSVC and NTFS execution (775 passing tests including 109/109 `CHAN_WORKSPACE_WINDOWS_TESTS`, 37/37 `CHAN_SERVER_WINDOWS_TESTS`, and 9/9 real `TerminateProcess` lineage tests with zero warnings), red-before-fix and single-concern mutation proofs, and independent cross-model reviews.
+
+Next: landed.
