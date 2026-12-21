@@ -676,6 +676,45 @@ impl RootedFs {
         self.settle_commit(&rel, committed)
     }
 
+    /// The body `staged` holds, as text, read from its start through the
+    /// temporary's own handle and never by the path: at most `limit` bytes,
+    /// more being [`ChanError::WriteTooLarge`], and bytes that are not UTF-8
+    /// [`ChanError::NonUtf8EditableText`], as a body bound for an editable
+    /// text file that is not UTF-8 is refused. The staged write is left as
+    /// it was, for a later publication.
+    pub(crate) fn read_staged_text(&self, staged: &StagedWrite, limit: u64) -> Result<String> {
+        let bytes = staged.stream.read_body(limit)?;
+        String::from_utf8(bytes).map_err(|_| non_utf8_editable_text(&staged.rel))
+    }
+
+    /// Publish `text` over the file `judgment` judged, from the temporary
+    /// `staged` made: the checks of
+    /// [`write_text_if_unchanged_reported`](Self::write_text_if_unchanged_reported)
+    /// on its text (an editable-text name, the text budget of a write over
+    /// the judged file's length) come first, then the temporary is emptied
+    /// and holds `text`, takes the judged file's mode and attributes, is
+    /// synced, and replaces the file only in the folder it was made in while
+    /// the root and that folder are still named and the path names the
+    /// judged file, unwritten, at the publication; the folder and each
+    /// directory above it up to the root are synced after. Success answers
+    /// the file's stat. A failure carries its error and whether the name may
+    /// hold the text: [`fs_ops::Published::No`] for every failure before the
+    /// publication call (the checks; the temporary's write and sync; a root
+    /// or folder no longer named and a target that is not the judged file,
+    /// each [`ChanError::WriteConflict`] where the root still answers and
+    /// the root's loss where it is lost), and [`fs_ops::Published::Unknown`]
+    /// for a failed publication call and everything after it. The temporary
+    /// is removed on every failure.
+    pub(crate) fn publish_staged_text_judged(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        self.judged_text_gates(&staged.rel, &judgment, text)?;
+        self.publish_text_judged(staged, judgment, text)
+    }
+
     /// The answer of a staged write's commit, `committed` being whether its
     /// root and folder were still named and it published: a commit that
     /// published nothing answers the root's loss first, where the root is
@@ -700,6 +739,91 @@ impl RootedFs {
         Err(failed.unwrap_or_else(|| ChanError::WriteConflict {
             current_mtime_ns: self.stat(rel).ok().and_then(|stat| stat.mtime_ns),
         }))
+    }
+
+    /// [`settle_commit`](Self::settle_commit) for a publication that
+    /// reports whether it published: once it published, the root's check
+    /// and the file's stat are failures after the publication call
+    /// ([`fs_ops::Published::Unknown`]); one that published nothing answers
+    /// the root's loss where the root is lost and the write conflict
+    /// otherwise, [`fs_ops::Published::No`]; a failure keeps its status and
+    /// answers the root's loss first.
+    fn settle_reported(
+        &self,
+        rel: &str,
+        published: std::result::Result<bool, fs_ops::WriteFailure>,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        use fs_ops::WriteFailure;
+        match published {
+            Ok(true) => {
+                self.ensure_root_available()
+                    .map_err(WriteFailure::unknown)?;
+                self.stat(rel).map_err(WriteFailure::unknown)
+            }
+            Ok(false) => {
+                self.ensure_root_available().map_err(WriteFailure::none)?;
+                Err(WriteFailure::none(ChanError::WriteConflict {
+                    current_mtime_ns: self.stat(rel).ok().and_then(|stat| stat.mtime_ns),
+                }))
+            }
+            Err(failure) => Err(WriteFailure {
+                error: self.ensure_root_available().err().unwrap_or(failure.error),
+                published: failure.published,
+            }),
+        }
+    }
+
+    /// The checks a conditional text write makes of its text, for `text`
+    /// published at `rel` over the file `judgment` judged: an editable-text
+    /// name, and the text budget of a write over a file of the judged
+    /// file's length. A refusal published nothing.
+    fn judged_text_gates(
+        &self,
+        rel: &str,
+        judgment: &FileJudgment,
+        text: &str,
+    ) -> std::result::Result<(), fs_ops::WriteFailure> {
+        use fs_ops::WriteFailure;
+        if !self.editable_text_gate(rel) {
+            return Err(WriteFailure::none(ChanError::NotEditableText(
+                rel.to_string(),
+            )));
+        }
+        let limit = semantic_write_budget(Some(judgment.size()));
+        let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if size > limit {
+            return Err(WriteFailure::none(ChanError::WriteTooLarge {
+                kind: AtomicWriteKind::Text.label(),
+                size,
+                limit,
+            }));
+        }
+        Ok(())
+    }
+
+    /// The end of a judged text publication: `text` replaces what `staged`
+    /// holds and is published over the file `judgment` judged, in the
+    /// folder the temporary was made in
+    /// ([`fs_ops::StagedStream::commit_text_judged_in`]), with the folder
+    /// and every directory above it up to the root synced after
+    /// ([`fs_ops::Durability::ToTop`]), and settled as
+    /// [`settle_reported`](Self::settle_reported) says.
+    fn publish_text_judged(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        let StagedWrite { rel, stream } = staged;
+        let (dir, _) = self.resolve_io(&rel).map_err(fs_ops::WriteFailure::none)?;
+        let published = stream.commit_text_judged_in(
+            &dir,
+            judgment,
+            text.as_bytes(),
+            fs_ops::Durability::ToTop(self.climb_top()),
+            &self.publish_point(&rel),
+        );
+        self.settle_reported(&rel, published)
     }
 
     /// Judge the regular file at `rel` for a replace that publishes later
@@ -731,6 +855,134 @@ impl RootedFs {
                 Unjudged::Io(error) => map_cap_err(error, &rel_path),
             }
         })
+    }
+
+    /// Whether `rel` still names the file `judgment` judged, unwritten, and
+    /// if so that file's stat and the SHA-256 of its bytes ([`JudgedLook`]).
+    /// It writes nothing and judges nothing anew.
+    ///
+    /// The root is checked first, and the path is resolved as
+    /// [`judge_file`](Self::judge_file) resolves it: the folder through the
+    /// root handle, the leaf in it without following a link. The name, looked
+    /// at without following a link, must hold the judged file, unwritten
+    /// (the same file, length and modification time). The judgment's own
+    /// handle may not read (on Linux, Android and Windows it is opened for
+    /// its metadata alone), so the file is opened by its folder and leaf,
+    /// without following a link and without blocking, and that handle must
+    /// be the judged file. Through it come a stat, every byte up to the
+    /// look's bound ([`crate::workspace::RECOVERY_RECORD_LIMIT`]), and a stat
+    /// again that agrees in length and modification time; then a last look
+    /// at the name must find the very identity the first found, its change
+    /// time included, so a file written in place meanwhile, its time put
+    /// back or not, is not read as live.
+    ///
+    /// Anything else at the name, at any of those looks (another file, the
+    /// judged file with another length or modification time, no entry, a
+    /// symlink, a directory, a special file, a folder on the way gone or no
+    /// longer a folder), is [`JudgedLook::Moved`], and so is a file changed
+    /// while it was read; a moved answer checks the root again, so a lost
+    /// root is its error and never a moved file. An I/O failure that
+    /// prevents an answer is the error: a folder on the way that cannot be
+    /// opened, an open that fails while the name still holds the file, a
+    /// look at the name, a stat or a read that fails, a file over the bound,
+    /// or a read that gives fewer bytes than its stat announced. A write in
+    /// place that keeps the length and lands within the same tick of the
+    /// file system's clock as the file's last change moves neither time,
+    /// and is not seen.
+    pub(crate) fn judged_look(&self, rel: &str, judgment: &FileJudgment) -> Result<JudgedLook> {
+        use crate::file_identity::{file_at, node_of};
+        use std::io::Read;
+
+        self.ensure_root_available()?;
+        let (dir, rel_path) = self.resolve_io(rel)?;
+        let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return self.judged_moved();
+            }
+            Err(error) => return Err(map_cap_err(error, &rel_path)),
+        };
+        // The regular file the name holds now, `None` for no entry or
+        // another kind of entry.
+        let named = || match file_at(&folder, leaf) {
+            Ok(id) => Ok(id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(map_cap_err(error, &rel_path)),
+        };
+        let Some(before) = named()?.filter(|id| judgment.still_holds(id)) else {
+            return self.judged_moved();
+        };
+        let mut file = match open_to_look(&folder, leaf) {
+            Ok(file) => file,
+            // An open refused because the name no longer holds the file (a
+            // symlink or nothing there now) is the file's move; only one
+            // the file itself refuses is a failure to answer.
+            Err(error) => {
+                return match named()? {
+                    Some(now) if now == before => Err(map_cap_err(error, &rel_path)),
+                    _ => self.judged_moved(),
+                }
+            }
+        };
+        if node_of(&file).map_err(|error| map_cap_err(error, &rel_path))? != before.node() {
+            return self.judged_moved();
+        }
+        let first = self
+            .look_stat(&file, rel, LookStat::First)
+            .map_err(|error| map_cap_err(error, &rel_path))?;
+        let stat = file_stat_from_cap(&first);
+        let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
+        if stat.size > bound {
+            return Err(ChanError::Io(format!(
+                "{rel} holds {} bytes, over the {bound} a judged look reads",
+                stat.size
+            )));
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
+        file.by_ref()
+            .take(bound + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| map_cap_err(error, &rel_path))?;
+        let second = self
+            .look_stat(&file, rel, LookStat::Second)
+            .map_err(|error| map_cap_err(error, &rel_path))?;
+        let after = named()?;
+        if second.len() != first.len()
+            || mtime_ns_cap(&second) != mtime_ns_cap(&first)
+            || after != Some(before)
+        {
+            return self.judged_moved();
+        }
+        if bytes.len() as u64 != stat.size {
+            return Err(ChanError::Io(format!(
+                "{rel} gave {} bytes where its stat announced {}",
+                bytes.len(),
+                stat.size
+            )));
+        }
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&bytes).into()
+        };
+        Ok(JudgedLook::Live { stat, sha256 })
+    }
+
+    /// A judged look's answer for a name that no longer holds the judged
+    /// file unwritten: moved while the root still answers, and the root's
+    /// own error otherwise.
+    fn judged_moved(&self) -> Result<JudgedLook> {
+        self.ensure_root_available()?;
+        Ok(JudgedLook::Moved)
     }
 
     /// Replace the file at `rel` from caller-fed chunks, judged: the file is
@@ -1903,6 +2155,25 @@ impl RootedFs {
             content,
             fs_ops::Durability::ToTop(self.climb_top()),
         )
+    }
+
+    /// [`publish_staged_text_judged`](Self::publish_staged_text_judged)
+    /// with no staged write: after the same checks of `text`, a temporary is
+    /// staged beside the target as
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) stages a text body
+    /// (its gates and preflight, a refusal of which published nothing), and
+    /// the publication ends as there, with the same answers.
+    pub(crate) fn write_text_judged_reported(
+        &self,
+        rel: &str,
+        judgment: FileJudgment,
+        text: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        self.judged_text_gates(rel, &judgment, text)?;
+        let staged = self
+            .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
+            .map_err(fs_ops::WriteFailure::none)?;
+        self.publish_text_judged(staged, judgment, text)
     }
 
     /// The conditional text write of
@@ -3304,6 +3575,25 @@ pub enum Look {
     Present(LookedFile),
 }
 
+/// What a look at a judged file found
+/// ([`crate::Workspace::judged_look`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JudgedLook {
+    /// The path no longer names the judged file unwritten: another file
+    /// has the name, the judged file has another length or modification
+    /// time, nothing or something that is not a regular file is there, or
+    /// the file changed while it was read.
+    Moved,
+    /// The path names the judged file, unwritten, read whole through one
+    /// handle while it stayed so.
+    Live {
+        /// The stat of the handle the bytes were read through.
+        stat: FileStat,
+        /// The SHA-256 of the file's raw bytes, as read.
+        sha256: [u8; 32],
+    },
+}
+
 /// A regular file a look read whole through one handle, between two stats of
 /// that handle that agree in length, modification time and change time. It
 /// keeps that handle and the handle of the file's folder, for
@@ -3957,7 +4247,9 @@ pub mod judged_publish_hooks {
 }
 
 /// A test's step just before one of a look's two stats of its handle
-/// ([`crate::Workspace::look`]), or the change time query that follows
+/// ([`crate::Workspace::look`], and the judged look,
+/// [`crate::Workspace::judged_look`], which makes no change time query),
+/// or the change time query that follows
 /// either, or one of the chunked read's two change time queries: it acts as
 /// another program there (writes the file between the stats), or answers an
 /// error that becomes that stat's or that query's failure.
@@ -7409,6 +7701,502 @@ mod create_and_judged_tests {
                 }
             }
         });
+    }
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
+    }
+
+    fn live(look: Result<JudgedLook>) -> (FileStat, [u8; 32]) {
+        match look {
+            Ok(JudgedLook::Live { stat, sha256 }) => (stat, sha256),
+            other => panic!("not live: {other:?}"),
+        }
+    }
+
+    /// Put another file at `target`: the judged file's bytes, length and
+    /// modification time, written beside it and renamed over it.
+    fn put_twin(target: &Path) {
+        let time = std::fs::metadata(target)
+            .and_then(|meta| meta.modified())
+            .expect("judged file's time");
+        let twin = target.with_file_name("twin.txt");
+        std::fs::write(&twin, BEFORE).expect("write twin");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&twin)
+            .and_then(|file| file.set_modified(time))
+            .expect("set the twin's time");
+        std::fs::rename(&twin, target).expect("rename twin in");
+    }
+
+    /// Write `target` in place at its length with `text`, and put its
+    /// modification time back, once the file system's clock has moved past
+    /// every time it stamped on `target`, so the write moves its change time.
+    fn rewrite_in_place(target: &Path, text: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let time = std::fs::metadata(target)?.modified()?;
+        crate::workspace::wait_until_writes_are_stamped_after(target);
+        let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+        file.write_all(text)?;
+        file.set_modified(time)
+    }
+
+    /// Publish `text` at `rel` over the file `judgment` judged: from a
+    /// staged write whose body is another text when `from_stage`, as an
+    /// upload stages its bytes, and with no staged write otherwise.
+    fn publish_judged_text(
+        rooted: &RootedFs,
+        rel: &str,
+        judgment: FileJudgment,
+        text: &str,
+        from_stage: bool,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        if !from_stage {
+            return rooted.write_text_judged_reported(rel, judgment, text);
+        }
+        let staged = rooted
+            .stage_atomic_stream(
+                rel,
+                AtomicWriteKind::Bytes,
+                write_chunk("the staged body, longer than any text published over it\r\n"),
+            )
+            .expect("stage");
+        rooted.publish_staged_text_judged(staged, judgment, text)
+    }
+
+    /// A staged body of exactly the limit reads as its text; one byte over
+    /// the limit is the text budget's refusal, naming the body's length;
+    /// and the staged write, read twice, still publishes what it staged.
+    #[test]
+    fn a_staged_body_reads_as_text_within_its_limit_and_still_publishes() {
+        let (root, rooted, target) = judged_fixture();
+        let judgment = rooted.judge_file("j.txt").unwrap();
+        let staged = rooted
+            .stage_atomic_stream("j.txt", AtomicWriteKind::Bytes, write_chunk("staged!"))
+            .unwrap();
+
+        let exact = rooted.read_staged_text(&staged, 7);
+        let over = rooted.read_staged_text(&staged, 6);
+
+        assert_eq!(exact.as_deref().ok(), Some("staged!"), "{exact:?}");
+        assert!(
+            matches!(
+                over,
+                Err(ChanError::WriteTooLarge {
+                    kind: "text",
+                    size: 7,
+                    limit: 6
+                })
+            ),
+            "{over:?}"
+        );
+        rooted.commit_staged_judged(staged, judgment).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "staged!");
+        assert_eq!(temporaries(root.path()), Vec::<String>::new());
+    }
+
+    /// A staged body that is not UTF-8 is refused as non-UTF-8 bytes for an
+    /// editable text file, within any limit.
+    #[test]
+    fn a_staged_body_that_is_not_utf8_is_not_read_as_text() {
+        let (root, rooted) = fixture();
+        let staged = rooted
+            .stage_atomic_stream("blob.bin", AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"text, then \xff")
+            })
+            .unwrap();
+
+        let read = rooted.read_staged_text(&staged, 1024);
+
+        assert!(
+            matches!(read, Err(ChanError::NonUtf8EditableText(_))),
+            "{read:?}"
+        );
+        drop(staged);
+        assert_eq!(temporaries(root.path()), Vec::<String>::new());
+    }
+
+    /// The judged file at its name, unwritten, is live, with its stat and
+    /// the digest of its bytes. Written in place at its length with its
+    /// modification time put back, it is still the judged file by every
+    /// mark a judgment compares (`still_holds`: the file, its length, its
+    /// modification time, and not its change time, which the write moved),
+    /// so it is live with the digest of its new bytes.
+    #[test]
+    fn a_judged_look_at_the_judged_file_unwritten_is_live() {
+        let (_root, rooted, target) = judged_fixture();
+        let judgment = rooted.judge_file("j.txt").unwrap();
+
+        let unchanged = live(rooted.judged_look("j.txt", &judgment));
+        assert_eq!(
+            unchanged,
+            (rooted.stat("j.txt").unwrap(), digest(BEFORE.as_bytes()))
+        );
+
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&target).unwrap();
+            (meta.ctime(), meta.ctime_nsec())
+        };
+        rewrite_in_place(&target, b"BEFORE!").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&target).unwrap();
+            assert_ne!((meta.ctime(), meta.ctime_nsec()), changed);
+        }
+
+        let rewritten = live(rooted.judged_look("j.txt", &judgment));
+        assert_eq!(
+            rewritten,
+            (rooted.stat("j.txt").unwrap(), digest(b"BEFORE!"))
+        );
+        assert_eq!(rewritten.0.mtime_ns, unchanged.0.mtime_ns);
+    }
+
+    /// Anything but the judged file unwritten at the name is a moved look.
+    /// Another file renamed in is another file, also with the judged file's
+    /// bytes, length and time (a twin) or another text of its length and
+    /// time; the judged file written longer with its time put back has
+    /// another length, and written at its length with another time has
+    /// another modification time, both of which `still_holds` compares; a
+    /// removed name, a symlink and a directory hold no regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_judged_look_is_moved_once_the_name_holds_anything_but_the_judged_file_unwritten() {
+        let moved = |case: &str, act: &dyn Fn(&Path)| {
+            let (_root, rooted, target) = judged_fixture();
+            let judgment = rooted.judge_file("j.txt").unwrap();
+            act(&target);
+
+            let look = rooted.judged_look("j.txt", &judgment);
+
+            assert!(matches!(look, Ok(JudgedLook::Moved)), "{case}: {look:?}");
+        };
+        moved("twin", &put_twin);
+        for rival in Rival::ALL {
+            moved(&format!("{rival:?}"), &|target| rival.act(target));
+        }
+    }
+
+    /// The judged file written in place while it is read, once its bytes
+    /// are read and before the second stat of its handle, at its length and
+    /// with its modification time put back: the handle's two stats agree,
+    /// but the last look at the name finds another change time than the
+    /// first, so the bytes read are not known to be the file's and the look
+    /// is moved. A look after the write, with nothing writing, is live with
+    /// the new bytes.
+    #[test]
+    fn a_judged_look_whose_file_is_written_while_it_is_read_is_moved() {
+        let (_root, rooted, target) = judged_fixture();
+        let judgment = rooted.judge_file("j.txt").unwrap();
+        let written = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&rooted.root().join("j.txt"), {
+            let (target, written) = (target.clone(), Arc::clone(&written));
+            move || {
+                rewrite_in_place(&target, b"BEFORE!")?;
+                written.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let look = rooted.judged_look("j.txt", &judgment);
+
+        assert!(fired(&written));
+        assert!(matches!(look, Ok(JudgedLook::Moved)), "{look:?}");
+        assert_eq!(
+            live(rooted.judged_look("j.txt", &judgment)).1,
+            digest(b"BEFORE!")
+        );
+    }
+
+    /// A judged text publication, from a staged write that held another
+    /// body and with none, leaves the file holding exactly the text with
+    /// the judged file's mode, no temporary in the folder, and answers the
+    /// file's stat.
+    #[test]
+    fn a_judged_text_publication_lands_the_text_with_the_judged_files_mode() {
+        for from_stage in [true, false] {
+            let case = format!("from a stage {from_stage}");
+            let (root, rooted, target) = judged_fixture();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let judgment = rooted.judge_file("j.txt").unwrap();
+
+            let stat = publish_judged_text(&rooted, "j.txt", judgment, "merged\n", from_stage)
+                .unwrap_or_else(|failure| panic!("{case}: {failure:?}"));
+
+            assert_eq!(
+                (
+                    std::fs::read_to_string(&target).unwrap(),
+                    stat,
+                    temporaries(root.path())
+                ),
+                (
+                    "merged\n".to_string(),
+                    rooted.stat("j.txt").unwrap(),
+                    Vec::<String>::new()
+                ),
+                "{case}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o640, "{case}");
+            }
+        }
+    }
+
+    /// The judged file swapped at the publish point for a twin, another
+    /// file with its bytes, length and time: the publication is the write
+    /// conflict naming the twin's time, nothing of the text can be at the
+    /// name, the twin is kept untouched and the temporary is gone.
+    #[test]
+    fn a_judged_text_publication_over_a_swapped_file_publishes_nothing() {
+        for from_stage in [true, false] {
+            let case = format!("from a stage {from_stage}");
+            let (root, rooted, target) = judged_fixture();
+            let judgment = rooted.judge_file("j.txt").unwrap();
+            let twin = Arc::new(std::sync::Mutex::new(None));
+            let (_guard, hook) = at_publish(&rooted, "j.txt", {
+                let (target, twin) = (target.clone(), Arc::clone(&twin));
+                move || {
+                    put_twin(&target);
+                    *twin.lock().unwrap() = Some(std::fs::metadata(&target).unwrap());
+                }
+            });
+
+            let failed =
+                publish_judged_text(&rooted, "j.txt", judgment, "mine", from_stage).unwrap_err();
+
+            assert!(fired(&hook), "{case}");
+            assert!(
+                matches!(
+                    failed.error,
+                    ChanError::WriteConflict {
+                        current_mtime_ns: Some(_)
+                    }
+                ),
+                "{case}: {:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, fs_ops::Published::No, "{case}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), BEFORE, "{case}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let twin = twin.lock().unwrap().clone().expect("the twin's metadata");
+                let now = std::fs::metadata(&target).unwrap();
+                assert_eq!(
+                    (now.ino(), now.ctime(), now.ctime_nsec()),
+                    (twin.ino(), twin.ctime(), twin.ctime_nsec()),
+                    "{case}: the twin is untouched"
+                );
+            }
+            assert_eq!(temporaries(root.path()), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    /// The folder the temporary was made in renamed aside at the publish
+    /// point, and another folder made at its name: nothing is published in
+    /// either folder, the write conflict says nothing of the text can be at
+    /// the name, and the temporary is removed where it was made.
+    #[test]
+    fn a_judged_text_publication_whose_folder_was_replaced_publishes_nothing() {
+        for from_stage in [true, false] {
+            let case = format!("from a stage {from_stage}");
+            let (root, rooted) = fixture();
+            let (sub, aside) = (root.path().join("sub"), root.path().join("aside"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("j.txt"), BEFORE).unwrap();
+            let judgment = rooted.judge_file("sub/j.txt").unwrap();
+            let (_guard, hook) = at_publish(&rooted, "sub/j.txt", {
+                let (sub, aside) = (sub.clone(), aside.clone());
+                move || {
+                    std::fs::rename(&sub, &aside).expect("move the folder aside");
+                    std::fs::create_dir(&sub).expect("make another folder");
+                }
+            });
+
+            let failed = publish_judged_text(&rooted, "sub/j.txt", judgment, "mine", from_stage)
+                .unwrap_err();
+
+            assert!(fired(&hook), "{case}");
+            assert!(
+                matches!(
+                    failed.error,
+                    ChanError::WriteConflict {
+                        current_mtime_ns: None
+                    }
+                ),
+                "{case}: {:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, fs_ops::Published::No, "{case}");
+            let in_new_folder = std::fs::read_dir(&sub).unwrap().count();
+            assert_eq!(
+                (
+                    std::fs::read_to_string(aside.join("j.txt")).unwrap(),
+                    temporaries(&aside),
+                    in_new_folder
+                ),
+                (BEFORE.to_string(), Vec::<String>::new(), 0),
+                "{case}"
+            );
+        }
+    }
+
+    /// The checks a conditional text write makes of its text come first: a
+    /// text over the budget of a write over the judged file, and a name
+    /// that is not editable text, are refused with nothing published, the
+    /// file kept and the temporary removed.
+    #[test]
+    fn a_judged_text_publication_refused_by_its_checks_publishes_nothing() {
+        for from_stage in [true, false] {
+            let case = format!("from a stage {from_stage}");
+            let (root, rooted, target) = judged_fixture();
+            let judgment = rooted.judge_file("j.txt").unwrap();
+            let too_long = "x".repeat(crate::TEXT_WRITE_LIMIT as usize + 1);
+
+            let failed =
+                publish_judged_text(&rooted, "j.txt", judgment, &too_long, from_stage).unwrap_err();
+
+            assert!(
+                matches!(
+                    failed.error,
+                    ChanError::WriteTooLarge {
+                        kind: "text",
+                        limit: crate::TEXT_WRITE_LIMIT,
+                        ..
+                    }
+                ),
+                "{case}: {:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, fs_ops::Published::No, "{case}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), BEFORE, "{case}");
+
+            let blob = root.path().join("blob.bin");
+            std::fs::write(&blob, b"\x00\x01\x02\xff").unwrap();
+            let judgment = rooted.judge_file("blob.bin").unwrap();
+
+            let failed =
+                publish_judged_text(&rooted, "blob.bin", judgment, "text", from_stage).unwrap_err();
+
+            assert!(
+                matches!(failed.error, ChanError::NotEditableText(_)),
+                "{case}: {:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, fs_ops::Published::No, "{case}");
+            assert_eq!(
+                (std::fs::read(&blob).unwrap(), temporaries(root.path())),
+                (b"\x00\x01\x02\xff".to_vec(), Vec::<String>::new()),
+                "{case}"
+            );
+        }
+    }
+
+    /// The publication call made to fail at the durability seam, which
+    /// answers for that call: the name may hold the text as far as the
+    /// write can tell, the file is as it was and the temporary is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_judged_text_publication_whose_rename_fails_may_have_published() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+
+        let (root, rooted, target) = judged_fixture();
+        let judgment = rooted.judge_file("j.txt").unwrap();
+        let staged = rooted
+            .stage_atomic_stream("j.txt", AtomicWriteKind::Bytes, write_chunk("staged"))
+            .unwrap();
+        let (on, folder) = (
+            std::thread::current().id(),
+            durability_hooks::node(root.path()).unwrap(),
+        );
+        let _failing = durability_hooks::observe(move |op| match op {
+            Op::Publish { dir, .. } if *dir == folder && std::thread::current().id() == on => {
+                Err(std::io::Error::other("injected rename failure"))
+            }
+            _ => Ok(()),
+        });
+
+        let failed = rooted
+            .publish_staged_text_judged(staged, judgment, "mine")
+            .unwrap_err();
+
+        assert!(
+            failed.error.to_string().contains("injected rename failure"),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(&target).unwrap(),
+                temporaries(root.path())
+            ),
+            (fs_ops::Published::Unknown, BEFORE.to_string(), Vec::new())
+        );
+    }
+
+    /// A judged text publication syncs, after its publication call, the
+    /// file's folder and then every directory above it up to and with the
+    /// root, nearest first, as the reported conditional write does.
+    #[cfg(unix)]
+    #[test]
+    fn a_judged_text_publication_syncs_every_folder_up_to_the_root() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        use std::sync::Mutex;
+
+        for from_stage in [true, false] {
+            let (root, rooted) = fixture();
+            let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(b.join("j.txt"), BEFORE).unwrap();
+            let judgment = rooted.judge_file("a/b/j.txt").unwrap();
+            let on = std::thread::current().id();
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let observing = durability_hooks::observe({
+                let ops = Arc::clone(&ops);
+                move |op| {
+                    if std::thread::current().id() == on {
+                        ops.lock().unwrap().push(op.clone());
+                    }
+                    Ok(())
+                }
+            });
+
+            publish_judged_text(&rooted, "a/b/j.txt", judgment, "mine", from_stage).unwrap();
+
+            drop(observing);
+            let ops = ops.lock().unwrap().clone();
+            let at = ops
+                .iter()
+                .position(|op| matches!(op, Op::Publish { .. }))
+                .unwrap_or_else(|| panic!("no publication call among {ops:?}"));
+            let node = |path: &Path| durability_hooks::node(path).unwrap();
+            assert_eq!(
+                ops[at..].to_vec(),
+                vec![
+                    Op::Publish {
+                        dir: node(&b),
+                        leaf: "j.txt".into()
+                    },
+                    Op::SyncDir(node(&b)),
+                    Op::SyncDir(node(&a)),
+                    Op::SyncDir(node(root.path())),
+                ],
+                "from a stage {from_stage}"
+            );
+        }
     }
 }
 

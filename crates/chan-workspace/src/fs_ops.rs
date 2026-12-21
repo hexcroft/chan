@@ -61,7 +61,7 @@ pub enum AtomicWriteKind {
 }
 
 impl AtomicWriteKind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Bytes => "bytes",
@@ -2675,19 +2675,104 @@ impl StagedStream {
         self.commit_as(dir, Ending::Judged(judgment), point)
     }
 
+    /// [`commit_judged_in`](Self::commit_judged_in) of `text` in place of
+    /// the staged body, answering beside a failure whether the name may hold
+    /// anything of it: the temporary is emptied and `text` written from its
+    /// start, it takes the judged file's mode and attributes, is synced, and
+    /// replaces the target only in the folder it was made in while that
+    /// folder is the one the path names and the target is the judged file,
+    /// unwritten. Every failure before the publication call, a target that
+    /// is not the judged file included ([`ChanError::WriteConflict`]), is
+    /// [`Published::No`]; the call and what follows it answer as
+    /// [`publish_in_named_folder`] says, `durability` saying what is synced
+    /// after the file's folder. A root or a folder no longer named answers
+    /// `Ok(false)` with nothing published.
+    pub(crate) fn commit_text_judged_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        judgment: FileJudgment,
+        text: &[u8],
+        durability: Durability,
+        point: &PublishPoint<'_>,
+    ) -> std::result::Result<bool, WriteFailure> {
+        self.commit_reported(dir, Ending::Judged(judgment), Some(text), durability, point)
+    }
+
+    /// The staged body from its start, at most `limit` bytes, read through
+    /// the temporary's own handle by reads that name their offset, so the
+    /// staged write is left as it was for its publication. A body over
+    /// `limit`, found by reading one byte past it and no more, is
+    /// [`ChanError::WriteTooLarge`] for text, as a text write over its
+    /// budget answers, naming the body's length.
+    pub(crate) fn read_body(&self, limit: u64) -> Result<Vec<u8>> {
+        const CHUNK: usize = 64 * 1024;
+        let file = self.tmp.as_file();
+        let bound = limit.saturating_add(1);
+        let mut bytes = Vec::new();
+        let mut chunk = vec![0u8; CHUNK];
+        loop {
+            let offset = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let room = bound.saturating_sub(offset);
+            if room == 0 {
+                break;
+            }
+            let want = usize::try_from(room).map_or(CHUNK, |room| room.min(CHUNK));
+            match read_at(file, &mut chunk[..want], offset) {
+                Ok(0) => break,
+                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(ChanError::io_with_context(error, "read tmp")),
+            }
+        }
+        let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if read > limit {
+            let size = file.metadata().map_or(read, |meta| meta.len().max(read));
+            return Err(ChanError::WriteTooLarge {
+                kind: AtomicWriteKind::Text.label(),
+                size,
+                limit,
+            });
+        }
+        Ok(bytes)
+    }
+
     fn commit_as(
         self,
         dir: &cap_std::fs::Dir,
         ending: Ending,
         point: &PublishPoint<'_>,
     ) -> Result<bool> {
+        self.commit_reported(dir, ending, None, Durability::Folder, point)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`commit_as`](Self::commit_as), answering beside a failure whether
+    /// the name may hold anything of the write: every failure before the
+    /// publication call is [`Published::No`], and the call and what follows
+    /// it answer as [`publish_in_named_folder`] says, `durability` saying
+    /// what is synced after the file's folder. With a `body`, the temporary
+    /// is emptied and `body` written from its start before its mode and
+    /// attributes are set and it is synced, so the name takes `body` in
+    /// place of what was staged.
+    fn commit_reported(
+        self,
+        dir: &cap_std::fs::Dir,
+        ending: Ending,
+        body: Option<&[u8]>,
+        durability: Durability,
+        point: &PublishPoint<'_>,
+    ) -> std::result::Result<bool, WriteFailure> {
         // This early look keeps the metadata from being read in a folder
         // the path does not name; the look that decides is the one after
         // the fsync, in `publish_in_named_folder`.
-        let Some(named) = self.named_folder_in(dir)? else {
+        let Some(named) = self.named_folder_in(dir).map_err(WriteFailure::none)? else {
             return Ok(false);
         };
-        let Self { tmp, rel, leaf } = self;
+        let Self { mut tmp, rel, leaf } = self;
+        if let Some(body) = body {
+            replace_content(tmp.as_file_mut(), body)
+                .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "write tmp")))?;
+        }
         let preserved = if ending.replaces() {
             capture_metadata_in(&named, Path::new(&leaf), ending.judgment())
         } else {
@@ -2696,19 +2781,12 @@ impl StagedStream {
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
             .sync_all()
-            .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
-        let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publish_in_named_folder(
-            tmp,
-            dir,
-            &parent,
-            &rel,
-            &leaf,
-            ending,
-            Durability::Folder,
-            point,
-        )
-        .map_err(|failure| failure.error)
+            .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
+        let parent = tmp
+            .parent()
+            .try_clone()
+            .map_err(|e| WriteFailure::none(map_cap_err(e, &rel)))?;
+        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, durability, point)
     }
 }
 
@@ -2725,6 +2803,39 @@ impl StagedStream {
     fn named_folder_in(&self, dir: &cap_std::fs::Dir) -> Result<Option<cap_std::fs::Dir>> {
         named_folder(dir, &self.rel, self.tmp.parent())
     }
+}
+
+/// Read into `buf` from `file` at `offset`, by a read that names its offset
+/// and so does not depend on the file's cursor. On Unix it moves no cursor;
+/// on Windows it moves the cursor, which a staged write's publication never
+/// uses and a replacing body sets before it writes ([`replace_content`]).
+fn read_at(file: &cap_std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::FileExt as _;
+        file.read_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::FileExt as _;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this platform has no read at an offset",
+        ))
+    }
+}
+
+/// Make `file` hold exactly `body`: emptied, then written from its start.
+fn replace_content(file: &mut cap_std::fs::File, body: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(body)
 }
 
 /// Whether `a` and `b` are handles of one directory: one device and inode,
