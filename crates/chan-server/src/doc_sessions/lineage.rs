@@ -3,14 +3,14 @@
 //! Only a clean file can select an image with no owner. The text never
 //! comes from the cache.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use chan_workspace::sidecar_store::{CopyAside, Outcome, StrictRead};
 use chan_workspace::{AtomicWriteKind, ChanError, SidecarStore};
 use serde::{Deserialize, Serialize};
 
-use super::changes::{changeset_cost, ChangeSetJson, UpdateJson};
+use super::changes::{changeset_cost, utf16_len, ChangeSetJson, Section, UpdateJson};
 use super::journal::{self, sha256_hex};
 use super::{mint_epoch, DOC_LOG_MAX_BYTES, DOC_LOG_MAX_UPDATES};
 
@@ -70,7 +70,8 @@ impl Checkpoint {
     }
 
     fn valid(&self, head: u64) -> bool {
-        self.version.is_none_or(|v| v <= head)
+        self.size <= MAX_VERSION
+            && self.version.is_none_or(|v| v <= head)
             && self.mtime_ns.as_ref().is_none_or(|s| {
                 s.parse::<i64>()
                     .is_ok_and(|n| n >= 0 && n.to_string() == *s)
@@ -122,7 +123,9 @@ impl Image {
     }
 
     fn valid(&self) -> bool {
+        let mut versions = BTreeSet::new();
         self.version <= MAX_VERSION
+            && self.last_attach <= MAX_VERSION
             && hex(&self.id, 32)
             && self
                 .owner
@@ -147,6 +150,8 @@ impl Image {
                 valid_client(client)
                     && (1..=MAX_VERSION).contains(&r.seq)
                     && (1..=self.version).contains(&r.last_version)
+                    && versions.insert(r.last_version)
+                    && r.last_seen <= MAX_VERSION
             })
     }
 
@@ -216,6 +221,7 @@ impl Image {
             if !valid_client(client)
                 || first == 0
                 || last > MAX_VERSION
+                || seen_ms > MAX_VERSION
                 || last.checked_sub(first) != Some(head - self.version - 1)
                 || previous.is_some_and(|r| first <= r.seq)
             {
@@ -309,6 +315,28 @@ impl LoggedUpdate {
         };
         entry.measure();
         entry
+    }
+
+    /// A cached update has no source text to apply it to. Its input and
+    /// output still have to join its neighbors in UTF-16 coordinates.
+    fn spans(&self) -> Option<(u64, u64)> {
+        let (mut old, mut new) = (0_u64, 0_u64);
+        for section in &self.changes.sections {
+            match section {
+                Section::Retain(n) => {
+                    old = old.checked_add(*n)?;
+                    new = new.checked_add(*n)?;
+                }
+                Section::Edit { del, lines } => {
+                    old = old.checked_add(*del)?;
+                    new = new.checked_add(lines.len().saturating_sub(1) as u64)?;
+                    for line in lines {
+                        new = new.checked_add(utf16_len(line))?;
+                    }
+                }
+            }
+        }
+        (old <= MAX_VERSION && new <= MAX_VERSION).then_some((old, new))
     }
 
     fn measure(&mut self) {
@@ -429,7 +457,7 @@ impl Tail {
         Some(bytes)
     }
 
-    fn decode(bytes: &[u8], image: &Image, head_hash: Option<&str>) -> Option<Self> {
+    fn decode(bytes: &[u8], image: &Image, head_hash: Option<&str>, head_len: u64) -> Option<Self> {
         if bytes.len() > DOC_LOG_MAX_BYTES || sha256_hex(bytes) != *image.tail_sha256.as_ref()? {
             return None;
         }
@@ -453,18 +481,22 @@ impl Tail {
             cost: 0,
             bytes: 0,
         };
+        let mut end = None;
         for mut entry in cache.entries {
-            if entry
-                .seq
-                .is_some_and(|n| !(1..=MAX_VERSION).contains(&n) || !valid_client(&entry.client_id))
+            let (old, new) = entry.spans()?;
+            if end.is_some_and(|len| len != old)
+                || entry.seq.is_some_and(|n| {
+                    !(1..=MAX_VERSION).contains(&n) || !valid_client(&entry.client_id)
+                })
                 || entry.hash.as_ref().is_some_and(|h| !hex(h, 64))
             {
                 return None;
             }
+            end = Some(new);
             entry.measure();
             tail.push(Arc::new(entry));
         }
-        (tail.base == cache.base).then_some(tail)
+        (tail.base == cache.base && end == Some(head_len)).then_some(tail)
     }
 }
 
@@ -533,10 +565,10 @@ impl Key {
         };
         #[derive(Deserialize)]
         struct Header {
-            format: serde_json::Value,
+            format: u64,
         }
         if let Ok(header) = serde_json::from_slice::<Header>(&bytes) {
-            if header.format != 1 {
+            if header.format > 1 {
                 return Err(invalid("unsupported record format"));
             }
         }
@@ -566,7 +598,9 @@ impl Key {
             if let Ok(StrictRead::Bytes(bytes)) =
                 store.read_strict(&self.tail, DOC_LOG_MAX_BYTES as u64)
             {
-                if let Some(tail) = Tail::decode(&bytes, image, empty.base_hash.as_deref()) {
+                if let Some(tail) =
+                    Tail::decode(&bytes, image, empty.base_hash.as_deref(), utf16_len(text))
+                {
                     return tail;
                 }
             }
@@ -642,7 +676,8 @@ impl Tail {
                 }
                 Some((client.as_str(), *first, last))
             } else {
-                if batch.sequences.iter().any(Option::is_some)
+                if batch.sighting.seen_ms.is_some()
+                    || batch.sequences.iter().any(Option::is_some)
                     || batch
                         .updates
                         .iter()
@@ -671,7 +706,6 @@ impl Tail {
 
 #[cfg(test)]
 mod tests {
-    use super::super::changes::{utf16_len, Section};
     use super::*;
     use chan_workspace::Library;
 
@@ -774,13 +808,17 @@ mod tests {
         assert_eq!(tail.encoded_len(), bytes.len());
         image.tail_sha256 = Some(sha256_hex(&bytes));
         assert_eq!(
-            Tail::decode(&bytes, &image, text_hash("a").as_deref()),
+            Tail::decode(&bytes, &image, text_hash("a").as_deref(), 1),
             Some(tail.clone())
         );
-        assert!(Tail::decode(&bytes, &image, text_hash("b").as_deref()).is_none());
-        assert!(
-            Tail::decode(&bytes[..bytes.len() - 1], &image, text_hash("a").as_deref()).is_none()
-        );
+        assert!(Tail::decode(&bytes, &image, text_hash("b").as_deref(), 1).is_none());
+        assert!(Tail::decode(
+            &bytes[..bytes.len() - 1],
+            &image,
+            text_hash("a").as_deref(),
+            1
+        )
+        .is_none());
         let update = UpdateJson {
             client_id: "client".into(),
             changes: ChangeSetJson {
@@ -794,6 +832,55 @@ mod tests {
         assert_eq!(tail.base, 514);
         assert_eq!(tail.hash(514), text_hash("new").as_deref());
         assert!(tail.encode(&image.id).is_none());
+    }
+
+    #[test]
+    fn image_requires_safe_sizes_times_and_distinct_receipt_versions() {
+        let mut image = clean(2);
+        image.receipts.insert(
+            "a".into(),
+            Receipt {
+                seq: 1,
+                last_version: 2,
+                last_seen: MAX_VERSION,
+            },
+        );
+        image.last_attach = MAX_VERSION;
+        image.checkpoint.as_mut().unwrap().size = MAX_VERSION;
+        assert!(image.valid());
+        let mut invalid = image.clone();
+        invalid.checkpoint.as_mut().unwrap().size += 1;
+        assert!(!invalid.valid());
+        let mut invalid = image.clone();
+        invalid.last_attach += 1;
+        assert!(!invalid.valid());
+        let mut invalid = image.clone();
+        invalid.receipts.get_mut("a").unwrap().last_seen += 1;
+        assert!(!invalid.valid());
+        image
+            .receipts
+            .insert("b".into(), image.receipts["a"].clone());
+        assert!(!image.valid());
+    }
+
+    #[test]
+    fn replay_requires_a_safe_sighting_only_on_numbered_updates() {
+        let replay = |seq, seen_ms| {
+            let batch = journal::Batch {
+                updates: vec![retain("a", 1)],
+                sequences: vec![seq],
+                hash: text_hash("a"),
+                sighting: journal::Sighting {
+                    seen_ms,
+                    eviction: None,
+                },
+            };
+            Tail::new(0, "a").replay(&mut clean(0), vec![batch])
+        };
+        replay(None, None).unwrap();
+        replay(Some(1), Some(MAX_VERSION)).unwrap();
+        assert!(replay(None, Some(0)).is_err());
+        assert!(replay(Some(1), Some(MAX_VERSION + 1)).is_err());
     }
 
     #[test]
@@ -936,14 +1023,15 @@ impl History {
         selector: Selector<'_>,
         text: &str,
     ) -> Result<Option<Self>, ChanError> {
+        let key = Key::new(path)?;
         let Some(store) = recovery::existing_store(workspace)? else {
             return Ok(None);
         };
-        let key = Key::new(path)?;
         let metadata = key.read(&store)?;
         if matches!(metadata, Metadata::Damaged) {
             let writer = workspace.editor_sessions()?;
             key.quarantine(writer)?;
+            index.preserved(path);
             if matches!(selector, Selector::Clean) && recovery::pair_absent(writer, path)? {
                 match writer.remove_reported(&key.tail).into_result() {
                     Ok(()) => index.forgotten(path),
@@ -1035,10 +1123,7 @@ impl History {
         path: &str,
         invalidate: impl FnOnce() -> Outcome<()>,
     ) -> Outcome<()> {
-        Self::retire_with(workspace, index, path, invalidate, |error| {
-            index.retirement_owed(path);
-            Outcome::Unknown(error)
-        })
+        Self::retire_with(workspace, index, path, invalidate, Outcome::Unknown)
     }
 
     /// Once invalidation commits, no remaining image can name a clean
@@ -1051,20 +1136,36 @@ impl History {
         invalidate: impl FnOnce() -> Outcome<()>,
         cleanup_failed: impl FnOnce(ChanError) -> Outcome<()>,
     ) -> Outcome<()> {
-        let store = match recovery::existing_store(workspace) {
-            Ok(Some(store)) => store,
-            Ok(None) => return invalidate(),
-            Err(e) => return Outcome::NotDone(e),
-        };
         let key = match Key::new(path) {
             Ok(key) => key,
             Err(e) => return Outcome::NotDone(e),
         };
-        let selected = match Self::selected(workspace, &store, path, &key, false) {
+        let store = match recovery::existing_store(workspace) {
+            Ok(Some(_)) => match workspace.editor_sessions() {
+                Ok(store) => store,
+                Err(e) => return Outcome::NotDone(e),
+            },
+            Ok(None) => return invalidate(),
+            Err(e) => return Outcome::NotDone(e),
+        };
+        let selected = match Self::selected(workspace, store, path, &key, false) {
             Ok(image) => image.filter(|image| image.owner.is_some()),
             Err(e) => return Outcome::NotDone(e),
         };
-        let staged = key.publish(&store, selected.as_ref(), None);
+        let remove = || {
+            let tail = store.remove_reported(&key.tail);
+            if !matches!(tail, Outcome::Done(())) {
+                return tail;
+            }
+            index.cache_removed(path);
+            store.remove_reported(&key.record)
+        };
+        // A selected pair needs its image until invalidation. Without
+        // one, retire the stale clean fallback before releasing the pair.
+        let staged = match &selected {
+            Some(image) => key.publish(store, Some(image), None),
+            None => remove(),
+        };
         if !matches!(staged, Outcome::Done(())) {
             return staged;
         }
@@ -1072,13 +1173,14 @@ impl History {
         if !matches!(switched, Outcome::Done(())) {
             return switched;
         }
-        for rel in [&key.tail, &key.record] {
-            if let Err(e) = store.remove_reported(rel).into_result() {
+        if selected.is_some() {
+            if let Err(e) = remove().into_result() {
+                index.retirement_owed(path);
                 return cleanup_failed(e);
             }
         }
         index.protect(path, false);
-        if recovery::pair_absent(&store, path).unwrap_or(false) {
+        if recovery::pair_absent(store, path).unwrap_or(false) {
             index.forgotten(path);
         }
         Outcome::Done(())
@@ -1376,10 +1478,17 @@ pub(super) mod index {
         let Some(store) = recovery::existing_store(workspace)? else {
             return Ok(());
         };
-        let records = store.list(&format!("{RECOVERY_RECORDS}/documents"))?;
+        let dir = format!("{RECOVERY_RECORDS}/documents");
+        let records = store.list(&dir)?;
         let mut complete = records.unreadable.is_empty();
-        for path in recovery::held_paths(&records.records, &[]) {
-            rows.entry(path).or_default().stored = true;
+        for rel in records.records {
+            if let Some(path) =
+                recovery::recorded_path(&dir, &rel).or_else(|| recovery::journaled_path(&dir, &rel))
+            {
+                rows.entry(path).or_default().stored = true;
+            } else {
+                complete = false;
+            }
         }
         let listing = store.list("lineage")?;
         complete &= listing.unreadable.is_empty();
@@ -1533,6 +1642,49 @@ pub(super) mod index {
         /// The committed publication still needs repair before another load.
         pub(crate) fn unsettled(&self, path: &str) -> bool {
             self.lock().rows.get(path).is_some_and(|row| row.debt)
+        }
+
+        pub(crate) fn damaged(&self, path: &str) -> bool {
+            self.lock().rows.get(path).is_some_and(|row| row.damaged)
+        }
+
+        pub(super) fn preserved(&self, path: &str) {
+            self.lock().edit(path, |row| row.damaged = false);
+        }
+
+        pub(super) fn cache_removed(&self, path: &str) {
+            self.lock().edit(path, |row| row.tail_bytes = 0);
+        }
+
+        /// Check the current selector and cache under the claim, before
+        /// a cold source can be moved or deleted.
+        pub(crate) fn check_retirable(
+            &self,
+            store: &SidecarStore,
+            path: &str,
+        ) -> Result<(), ChanError> {
+            if self.damaged(path) || self.retiring(path) {
+                return Err(invalid("history is busy or unresolved"));
+            }
+            self.inspect(store, path, &Key::new(path)?)?;
+            Ok(())
+        }
+
+        fn inspect(
+            &self,
+            store: &SidecarStore,
+            path: &str,
+            key: &Key,
+        ) -> Result<Option<u64>, ChanError> {
+            if matches!(key.read(store)?, Metadata::Damaged) {
+                self.lock().edit(path, |row| {
+                    // Recovery must be able to reach quarantine on load.
+                    row.damaged = true;
+                    row.retiring = false;
+                });
+                return Err(invalid("damaged history requires preservation"));
+            }
+            cache_length(store, key)
         }
 
         /// A cold load must finish this retirement before choosing an id.
@@ -1745,22 +1897,19 @@ pub(super) mod index {
             if !recovery::pair_absent(store, path)? {
                 return Ok(false);
             }
+            let size = self.index.inspect(store, path, &key)?;
             if matches!(pressure, Pressure::Gone | Pressure::Retirement) {
                 self.index.retirement_owed(path);
             }
-            if matches!(key.read(store)?, Metadata::Damaged) {
-                return Err(invalid("damaged history requires preservation"));
-            }
-            let size = cache_length(store, &key)?;
             if pressure == Pressure::Bytes && size == Some(0) {
-                self.index.lock().edit(path, |row| row.tail_bytes = 0);
+                self.index.cache_removed(path);
                 return Ok(false);
             }
             // An absent cache can still be charged after an uncertain
             // unlink. Prove the removal by syncing its directory again.
             let bytes = size.unwrap_or_else(|| self.index.lock().rows[path].tail_bytes);
             store.remove_reported(&key.tail).into_result()?;
-            self.index.lock().edit(path, |row| row.tail_bytes = 0);
+            self.index.cache_removed(path);
             if pressure != Pressure::Bytes {
                 let removed = store.remove_reported(&key.record);
                 if matches!(removed, Outcome::Unknown(_)) {
@@ -1894,6 +2043,101 @@ pub(super) mod index {
                 text_hash("file"),
             )));
             History { image, tail }
+        }
+
+        #[test]
+        fn cache_requires_checked_contiguous_utf16_spans_through_the_head() {
+            use super::super::MAX_VERSION;
+
+            let (_config, _root, ws, _index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            let key = Key::new("a.md").unwrap();
+            let text = "\u{1f334}\nx";
+            let load = |sections: Vec<Section>, retained: u64| {
+                let mut tail = Tail::new(0, "start");
+                for (n, sections) in [sections, vec![Section::Retain(retained)]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let update = UpdateJson {
+                        client_id: "a".into(),
+                        changes: ChangeSetJson { sections },
+                    };
+                    let hash = if n == 1 { text_hash(text) } else { None };
+                    tail.push(Arc::new(LoggedUpdate::new(update, None, hash)));
+                }
+                let mut image =
+                    Image::new(2, Some(Checkpoint::new(Some(2), None, text.as_bytes())));
+                let bytes = tail.encode(&image.id).unwrap();
+                image.tail_sha256 = Some(sha256_hex(&bytes));
+                assert!(image.valid());
+                key.publish(store, None, Some(&image))
+                    .into_result()
+                    .unwrap();
+                store
+                    .replace_cache(&key.tail, &bytes)
+                    .into_result()
+                    .unwrap();
+                key.load_tail(store, &image, text)
+            };
+            let edit = |del| Section::Edit {
+                del,
+                lines: vec!["\u{1f334}".into(), "x".into()],
+            };
+            assert_eq!(load(vec![edit(5)], 4).base, 0);
+            let gap = Tail::new(2, text);
+            assert_eq!(load(vec![Section::Retain(3)], 4), gap);
+            assert_eq!(load(vec![Section::Retain(3)], 3), gap);
+            assert_eq!(load(vec![edit(MAX_VERSION + 1)], 4), gap);
+            assert_eq!(
+                load(
+                    vec![
+                        edit(u64::MAX),
+                        Section::Edit {
+                            del: 1,
+                            lines: vec![]
+                        }
+                    ],
+                    4
+                ),
+                gap
+            );
+        }
+
+        #[test]
+        fn history_refuses_invalid_paths_before_probing_an_absent_store() {
+            let (_config, _root, ws, index) = fixture();
+            assert!(matches!(
+                History::read(&ws, &index, "../a", Selector::Clean, ""),
+                Err(ChanError::PathEscape)
+            ));
+            assert!(matches!(
+                History::retire_pair(&ws, &index, "../a", || Outcome::Done(())),
+                Outcome::NotDone(ChanError::PathEscape)
+            ));
+            assert!(!ws.paths().editor_sessions.try_exists().unwrap());
+        }
+
+        #[test]
+        fn malformed_format_is_preservable_but_a_newer_integer_format_refuses() {
+            let (_config, _root, ws, _index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            let key = Key::new("a.md").unwrap();
+            for format in ["2", "null", r#""oops""#, "0", "-1", "1.5"] {
+                let bytes = format!(r#"{{"format":{format}}}"#);
+                store
+                    .publish_record(&key.record, AtomicWriteKind::Bytes, |sink| {
+                        sink.write_chunk(bytes.as_bytes())
+                    })
+                    .into_result()
+                    .unwrap();
+                let read = key.read(store);
+                if format == "2" {
+                    assert!(read.is_err());
+                } else {
+                    assert!(matches!(read, Ok(Metadata::Damaged)), "{format}: {read:?}");
+                }
+            }
         }
 
         #[test]
@@ -2103,6 +2347,56 @@ pub(super) mod index {
             assert_eq!(totals(&index), (3, 5));
             assert!(index.reserve(store, "new.md", 1).unwrap().keep_tail());
             assert!(!index.persisted("new.md"));
+        }
+
+        #[test]
+        fn inventory_refuses_unknown_files_in_the_recovery_directory() {
+            let (_config, _root, ws, index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            write(store, "v1/documents/stray");
+            assert!(index.inventory(&ws).is_err());
+            assert!(index.reserve(store, "a.md", 0).is_err());
+        }
+
+        #[test]
+        fn post_inventory_damage_can_be_preserved_after_refused_retirement() {
+            let (_config, _root, ws, index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            let key = history(store, "a.md", 1, b"cache");
+            index.inventory(&ws).unwrap();
+            write(store, &key.record);
+            assert!(index.retire(store, "a.md").is_err());
+            assert!(!index.retiring("a.md"));
+            assert_eq!(totals(&index), (1, 5));
+            assert!(History::read(&ws, &index, "a.md", Selector::Clean, "file")
+                .unwrap()
+                .is_none());
+            assert_eq!(store.list("lineage/bad").unwrap().records.len(), 1);
+            assert!(!index.persisted("a.md"));
+        }
+
+        #[test]
+        fn quarantine_clears_damage_even_when_cache_cleanup_fails() {
+            let (_config, _root, ws, index) = fixture();
+            let store = ws.editor_sessions().unwrap();
+            let key = history(store, "a.md", 1, b"cache");
+            write(store, &key.record);
+            index.inventory(&ws).unwrap();
+            let root = store.root().to_path_buf();
+            let fault = stages::observe(move |at, rel, stage| {
+                if at == root && rel == key.tail && stage == Stage::Unlink {
+                    return Err(std::io::Error::other("cannot unlink cache"));
+                }
+                Ok(())
+            });
+            assert!(History::read(&ws, &index, "a.md", Selector::Clean, "file")
+                .unwrap()
+                .is_none());
+            drop(fault);
+            assert_eq!(totals(&index), (1, 5));
+            assert!(!index.lock().rows["a.md"].damaged);
+            index.retire(store, "a.md").unwrap();
+            assert_eq!(totals(&index), (0, 0));
         }
 
         #[test]

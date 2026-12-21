@@ -1291,7 +1291,6 @@ impl Plan {
                 // The recovery name is already invalidated. Commit Removed,
                 // and let the slot retry the cache and selector unlinks.
                 tracing::warn!(path, %error, "document history cleanup is pending");
-                index.protect(path, true);
                 Outcome::Done(())
             }),
         };
@@ -2329,7 +2328,45 @@ struct AttachSink {
 struct Outbox {
     tx: Output,
     queued: Arc<AtomicU64>,
-    terminal: Arc<AtomicBool>,
+    terminal: Arc<Terminal>,
+}
+
+#[derive(Default)]
+struct Terminal(AtomicU8);
+
+#[repr(u8)]
+enum EndReason {
+    Open = 0,
+    Superseded,
+    WrongEpoch,
+    Other,
+}
+
+impl Terminal {
+    fn end(&self, reason: &str) -> bool {
+        let end = match reason {
+            "superseded" => EndReason::Superseded,
+            "wrong-epoch" => EndReason::WrongEpoch,
+            _ => EndReason::Other,
+        };
+        self.0
+            .compare_exchange(
+                EndReason::Open as u8,
+                end as u8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    fn refusal(&self) -> Option<PushError> {
+        match self.0.load(Ordering::Acquire) {
+            n if n == EndReason::Open as u8 => None,
+            n if n == EndReason::Superseded as u8 => Some(PushError::Superseded),
+            n if n == EndReason::WrongEpoch as u8 => Some(PushError::WrongEpoch),
+            _ => Some(PushError::Closed),
+        }
+    }
 }
 
 pub(crate) enum OutItem {
@@ -2391,13 +2428,13 @@ impl Outbox {
     }
 
     fn send(&self, frame: String) {
-        if !self.terminal.load(Ordering::Relaxed) {
+        if self.terminal.refusal().is_none() {
             self.enqueue(OutItem::Frame(frame));
         }
     }
 
     fn end(&self, frame: String, code: u16, reason: &'static str) -> bool {
-        if self.terminal.swap(true, Ordering::Release) {
+        if !self.terminal.end(reason) {
             return false;
         }
         self.enqueue(OutItem::ErrorClose {
@@ -2852,7 +2889,7 @@ pub struct DocAttachHandle {
     attach_id: u64,
     frames: Option<Frames>,
     client: Option<String>,
-    terminal: Arc<AtomicBool>,
+    terminal: Arc<Terminal>,
     /// The count of this attachment's [`Outbox`], read under the session's
     /// state lock.
     queued: Arc<AtomicU64>,
@@ -3115,7 +3152,7 @@ pub struct Resume<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct AttachRequest<'a> {
+pub(crate) struct AttachRequest<'a> {
     resume: Option<Resume<'a>>,
     client: Option<&'a str>,
     base: Option<&'a str>,
@@ -3123,7 +3160,32 @@ struct AttachRequest<'a> {
     wire: bool,
 }
 
-impl AttachRequest<'_> {
+impl<'a> AttachRequest<'a> {
+    pub(crate) fn wire(
+        resume: Option<Resume<'a>>,
+        client: Option<&'a str>,
+        base: Option<&'a str>,
+        snapshot: bool,
+    ) -> Result<Self, AttachError> {
+        if client.is_some_and(|id| !lineage::valid_client(id)) {
+            return Err(AttachError::Task("invalid document client".into()));
+        }
+        if client.is_some()
+            && resume.and_then(|r| r.epoch).is_some()
+            && !base
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(AttachError::Task("invalid document base hash".into()));
+        }
+        Ok(Self {
+            resume,
+            client,
+            base,
+            snapshot,
+            wire: true,
+        })
+    }
+
     fn lost(self, st: &DocState) -> bool {
         let Some(Resume {
             version,
@@ -4339,7 +4401,10 @@ impl DocSession {
         };
         let voids = matches!(ran.first(), Outcome::Done(()));
         held.slot.lineage_unsettled = match ran.first() {
-            Outcome::Done(()) => retiring && self.histories.unsettled(&self.path),
+            Outcome::Done(()) => {
+                retiring
+                    && (self.histories.unsettled(&self.path) || self.histories.retiring(&self.path))
+            }
             Outcome::Unknown(_) => true,
             Outcome::NotDone(_) => repair,
         };
@@ -6072,8 +6137,8 @@ impl DocSession {
     /// Enter the conflict over the disk side `disk_version` at
     /// `disk_mtime_ns` ([`Self::enter_conflict_locked`]) where `still` holds
     /// of the session's state. An entry over the side the session already
-    /// holds moves that side's time and its pending observation alone:
-    /// bookkeeping, under the state lock alone. Any other entry is decided,
+    /// holds at the same time clears only the pending observation, under
+    /// the state lock alone. Any other entry is decided,
     /// then the record slot is taken and the entry decided again from the
     /// state found there (a push may have committed while it waited), then
     /// committed and recorded by a rebase before the slot is let go
@@ -6098,12 +6163,18 @@ impl DocSession {
             if !still(&st) {
                 return;
             }
-            if superseding.is_none() && Self::reenters(&st, disk_version) {
-                Self::enter_conflict_locked(&mut st, disk_version, disk_mtime_ns);
+            if superseding.is_none() && Self::reenters(&st, disk_version, disk_mtime_ns) {
+                st.session_state.clear_conflict_observation();
                 return;
             }
         }
-        let mut held = self.hold_slot().await;
+        let Some(mut held) = self
+            .repair_for_change(self.hold_slot().await, workspace)
+            .await
+        else {
+            self.lock_state().fold_owed = true;
+            return;
+        };
         {
             let mut st = self.lock_state();
             if self.closed.load(Ordering::SeqCst) || !still(&st) {
@@ -6118,24 +6189,57 @@ impl DocSession {
     }
 
     /// Whether entering the conflict over `disk_version` enters again the
-    /// one `st` holds, over that same side from the same baseline.
-    fn reenters(st: &DocState, disk_version: u64) -> bool {
+    /// one `st` holds, over that same side and time from the same baseline.
+    fn reenters(st: &DocState, disk_version: u64, disk_mtime_ns: Option<i64>) -> bool {
         matches!(
             &st.session_state,
             SessionState::Conflicted(conflict)
                 if conflict.baseline_version == st.baseline.content_hash
                     && conflict.disk_version == disk_version
+                    && conflict.disk_mtime_ns == disk_mtime_ns
         )
     }
 
-    /// Forget `superseded`, the maybe-published intent a read of class other
-    /// superseded, where no change of the session commits beside it: under
-    /// the slot, where it holds that intent still. The pair then carries an
-    /// intent the slot does not hold, so it is not current, and a rebase
-    /// with no intent is owed, which the tick runs. The sticky cap stands.
-    async fn supersede(self: &Arc<Self>, superseded: &journal::Intent) {
-        let mut held = self.hold_slot().await;
-        held.slot.supersede(superseded);
+    /// Restore the committed generation before a new disk decision can
+    /// replace it. The caller keeps the io lock and the returned slot
+    /// through its decision.
+    async fn repair_for_change(
+        self: &Arc<Self>,
+        held: SlotHeld,
+        workspace: &Arc<Workspace>,
+    ) -> Option<SlotHeld> {
+        if !held.slot.unsettled() {
+            return Some(held);
+        }
+        let (held, result) = self.step_held(held, workspace, Recording::Owed).await;
+        result.ok()?;
+        let held = held?;
+        if !held.slot.unsettled() {
+            return Some(held);
+        }
+        if !held.slot.look_owed || self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        // A clean load without a synced checkpoint owes a look. Its
+        // ordinary repair skips invalidation, but the file may now hold
+        // different bytes. Preserve the committed text over its own
+        // baseline until this caller can prove the new file or its absence.
+        let record = {
+            let st = self.lock_state();
+            let mut record =
+                pushed_record(&self.path, &st, st.image.version, held.slot.intent_due());
+            record.authority.content.clone_from(&st.text);
+            record
+        };
+        let (held, end) = self
+            .run_plan(held, workspace, Plan::Rebase(Box::new(record)))
+            .await;
+        let mut held = held?;
+        if !matches!(end, StepEnd::Done { .. }) || held.slot.unsettled() {
+            return None;
+        }
+        held.slot.look_owed = true;
+        Some(held)
     }
 
     /// The rebase that a change leaving unwritten text, with only its
@@ -6353,7 +6457,15 @@ impl DocSession {
             };
             match next {
                 Fold::Take(taken) => break taken,
-                Fold::Slot => held = Some(self.hold_slot().await),
+                Fold::Slot => {
+                    held = self
+                        .repair_for_change(self.hold_slot().await, workspace)
+                        .await;
+                    if held.is_none() {
+                        Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
+                        return io;
+                    }
+                }
                 Fold::Plan(key, authority, dirty_baseline) => {
                     held = None;
                     let (next, back) = self
@@ -6584,9 +6696,9 @@ impl DocSession {
     /// session takes no edit until a file is back at the path, which folds
     /// it back in), and tell every client. That leaves it with nothing
     /// unwritten, so under the record slot, decided again from the state
-    /// found there, it takes its invalidation before it commits, unless the
-    /// slot is absent ([`Self::invalidate_held`]); `NotDone` takes no change
-    /// and leaves the absence observed for the next reconcile. An absence
+    /// found there, it takes its invalidation before it commits, even if
+    /// only a clean history remains. A failed or uncertain step leaves
+    /// the absence observed for the next reconcile. An absence
     /// that supersedes a maybe-published intent (`superseding`) has the
     /// slot forget it under the guard of the entry or of the invalidation.
     async fn mark_removed(
@@ -6602,7 +6714,7 @@ impl DocSession {
                 .await;
             return;
         }
-        let mut held = self.hold_slot().await;
+        let held = self.hold_slot().await;
         let dirty = {
             let st = self.lock_state();
             if self.closed.load(Ordering::SeqCst) {
@@ -6618,10 +6730,7 @@ impl DocSession {
                 .await;
             return;
         }
-        if let Some(superseded) = superseding {
-            held.slot.supersede(superseded);
-        }
-        let (held, end) = self.invalidate_held(held, workspace, None).await;
+        let (mut held, end) = self.invalidate_held(held, workspace, None).await;
         match &end {
             StepEnd::NotDone(error) => {
                 tracing::warn!(
@@ -6637,6 +6746,7 @@ impl DocSession {
                     %error,
                     "a removal's record removal is not known; the tick repairs it"
                 );
+                return;
             }
             StepEnd::Done { .. } => {}
         }
@@ -6647,6 +6757,9 @@ impl DocSession {
             // removal's to let go.
             if st.session_state.is_dirty() {
                 return;
+            }
+            if let Some(superseded) = superseding {
+                held.slot.supersede(superseded);
             }
             Self::removed_locked(&mut st);
             st.recovery_pending = false;
@@ -6908,17 +7021,28 @@ impl DocSession {
             }
         };
         let checkpoint = candidate.image.checkpoint.clone();
-        let mut held = held;
-        if self.lock_state().session_state.is_dirty() {
-            held.arm_discard(workspace);
-        }
-        let (mut held, end) = self.invalidate_held(held, workspace, Some(candidate)).await;
-        if !matches!(end, StepEnd::Unknown(_)) {
-            held.disarm_discard();
-        }
-        if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
-            tracing::warn!(path = %self.path, %error, "the reload awaits a proved selector");
+        let Some(mut held) = self.repair_for_change(held, workspace).await else {
             return (Resolution::Failed, io);
+        };
+        let dirty = self.lock_state().session_state.is_dirty();
+        if changes.is_some()
+            || version != 0
+            || dirty
+            || !held.slot.found_absent()
+            || self.histories.persisted(&self.path)
+        {
+            if dirty {
+                held.arm_discard(workspace);
+            }
+            let (mut back, end) = self.invalidate_held(held, workspace, Some(candidate)).await;
+            if !matches!(end, StepEnd::Unknown(_)) {
+                back.disarm_discard();
+            }
+            if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = end {
+                tracing::warn!(path = %self.path, %error, "the reload awaits a proved selector");
+                return (Resolution::Failed, io);
+            }
+            held = back;
         }
         {
             let mut st = self.lock_state();
@@ -6966,7 +7090,9 @@ impl DocSession {
             st.image.version
         };
         // Unwritten text let go arms the mark, as over a file.
-        let mut held = held;
+        let Some(mut held) = self.repair_for_change(held, workspace).await else {
+            return Resolution::Failed;
+        };
         if self.lock_state().session_state.is_dirty() {
             held.arm_discard(workspace);
         }
@@ -7414,7 +7540,11 @@ impl DocSession {
             }
             proof.version = Some(0);
             history.image.checkpoint = Some(proof);
-            Plan::Remove
+            if held.slot.removal_issued {
+                Plan::Empty(Box::new(empty_record(&self.path)))
+            } else {
+                Plan::Remove
+            }
         };
         held.arm_discard(workspace);
         let (held, end) = self
@@ -7436,8 +7566,20 @@ impl DocSession {
         if let SessionState::Conflicted(c) = &mut st.session_state {
             c.authority_version = 0;
         }
+        if matches!(st.session_state, SessionState::Clean) {
+            let mtime_ns = st
+                .image
+                .checkpoint
+                .as_ref()
+                .and_then(|c| c.mtime_ns.as_ref()?.parse().ok());
+            st.flushed_mtime_ns = mtime_ns;
+            st.baseline.mtime_ns = mtime_ns;
+        }
         st.end_handles(replacement, true);
         self.attach_count.store(0, Ordering::Relaxed);
+        // A freeze may refuse the replacement registration after the switch.
+        self.detached_at.store(now_unix_millis(), Ordering::Relaxed);
+        st.flush_now |= st.session_state.is_dirty();
         Ok(held)
     }
 
@@ -7671,7 +7813,7 @@ impl DocAttachHandle {
     }
 
     pub(crate) fn terminated(&self) -> bool {
-        self.terminal.load(Ordering::Acquire)
+        self.terminal.refusal().is_some()
     }
 
     pub(crate) fn error_close(&self, frame: String, code: u16, reason: &'static str) -> bool {
@@ -7793,8 +7935,11 @@ impl DocAttachHandle {
         if let Err(ref error) = result {
             if self.client.is_some() && matches!(error.error, PushError::NotRecorded) {
                 let st = self.session.lock_state();
-                if self.terminated() || !st.attaches.contains_key(&self.attach_id) {
-                    return Err(PushError::Superseded.into());
+                if let Some(reason) = self.terminal.refusal() {
+                    return Err(reason.into());
+                }
+                if !st.attaches.contains_key(&self.attach_id) {
+                    return Err(PushError::Closed.into());
                 }
                 st.send_to(
                     self.attach_id,
@@ -7816,8 +7961,8 @@ impl DocAttachHandle {
         epoch: Option<&str>,
         updates: &[WireUpdate],
     ) -> Result<Option<u64>, PushError> {
-        if self.terminated() {
-            return Err(PushError::Superseded);
+        if let Some(reason) = self.terminal.refusal() {
+            return Err(reason);
         }
         for update in updates {
             if update.client_id.starts_with(RESERVED_CLIENT_PREFIX)
@@ -8033,8 +8178,8 @@ impl DocAttachHandle {
     /// a close, the registry's freeze, another session object, a move's mark
     /// and the removed state. Read under the state lock.
     fn refusal(&self, st: &DocState, epoch: Option<&str>) -> Option<PushError> {
-        if self.terminated() {
-            return Some(PushError::Superseded);
+        if let Some(reason) = self.terminal.refusal() {
+            return Some(reason);
         }
         if self.session.closed.load(Ordering::Relaxed) {
             return Some(PushError::Closed);
@@ -8113,7 +8258,7 @@ impl DocAttachHandle {
         let Some(window_id) = st
             .attaches
             .get(&self.attach_id)
-            .filter(|s| !s.outbox.terminal.load(Ordering::Relaxed))
+            .filter(|s| s.outbox.terminal.refusal().is_none())
             .map(|s| s.window_id.clone())
         else {
             return;
@@ -8184,8 +8329,10 @@ async fn retire_history<G: Send + 'static>(
 ) -> Result<G, ChanError> {
     let (workspace, index, path) = (Arc::clone(workspace), index.clone(), path.to_owned());
     tokio::task::spawn_blocking(move || {
-        if let Some(store) = recovery::existing_store(&workspace)? {
-            index.retire(&store, &path)?;
+        if recovery::existing_store(&workspace)?.is_some() {
+            index.retire(workspace.editor_sessions()?, &path)?;
+        } else {
+            index.forgotten(&path);
         }
         Ok(guards)
     })
@@ -8217,12 +8364,12 @@ impl DeleteHold {
             // Pair-free at preflight or under the live slot. A failed
             // recheck must not lend the old id to a file that comes back
             // before the next lookup, including after a reap.
-            if !self.index.unsettled(path) {
+            if !self.index.unsettled(path) && !self.index.damaged(path) {
                 self.index.retirement_owed(path);
             }
             Err(error)
         };
-        for (held, _io) in self.slots {
+        for (mut held, _io) in self.slots {
             let session = Arc::clone(&held.session);
             if !Self::ready(&held) {
                 result = Err(ChanError::Io("document recovery is unsettled".into()));
@@ -8255,6 +8402,8 @@ impl DeleteHold {
                 }
             }
             if let Err(error) = retire_history(workspace, &self.index, &session.path, ()).await {
+                held.slot.lineage_unsettled = true;
+                session.lock_state().recovery_pending = true;
                 result = failed(&session.path, error);
             }
         }
@@ -8742,18 +8891,17 @@ fn load_pair(
         return load_marked(workspace, path, loader, notices, index);
     }
     if index.retiring(path) {
-        let retired = workspace
-            .editor_sessions()
-            .and_then(|store| index.retire(store, path));
-        if let Err(error) = retired {
-            return Loaded::Refused(error.into());
+        match recovery::finish_retirement(workspace, path, index) {
+            Ok(aside) => tell(notices, set_aside_notices(&aside)),
+            Err(error) => return Loaded::Refused(error.into()),
         }
     }
     if index.unsettled(path) {
-        if let Err(error) = recovery::stabilize_load(workspace, path) {
-            return Loaded::Refused(error.into());
+        match recovery::stabilize_load(workspace, path) {
+            Ok(true) => index.forgotten(path),
+            Ok(false) => index.protect(path, false),
+            Err(error) => return Loaded::Refused(error.into()),
         }
-        index.protect(path, false);
     }
     let mut loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
         Ok(loaded) => loaded,
@@ -9271,8 +9419,10 @@ fn build_from_file(
                 WorkspacePath::Missing
             )
         {
-            if let Some(store) = recovery::existing_store(workspace)? {
-                index.retire(&store, path)?;
+            if recovery::existing_store(workspace)?.is_some() {
+                index.retire(workspace.editor_sessions()?, path)?;
+            } else {
+                index.forgotten(path);
             }
         }
         return Err(AttachError::Workspace(ChanError::NotFound(format!(
@@ -9639,13 +9789,18 @@ impl DocRegistry {
         tokio::task::spawn_blocking(move || {
             let store = recovery::existing_store(&workspace)?;
             for path in cold {
-                if index.unsettled(&path) || recovery::marked(&workspace, &path) {
+                if index.unsettled(&path)
+                    || index.retiring(&path)
+                    || index.damaged(&path)
+                    || recovery::marked(&workspace, &path)
+                {
                     return Err(ChanError::Io("document recovery is unsettled".into()));
                 }
                 if let Some(store) = &store {
                     if !recovery::pair_absent(store, &path)? {
                         return Err(ChanError::Io("document source needs recovery".into()));
                     }
+                    index.check_retirable(store, &path)?;
                 }
             }
             Ok(())
@@ -9838,10 +9993,11 @@ impl DocRegistry {
             snapshot: false,
             wire: false,
         };
-        self.attach_request(workspace, path, window_id, request)
+        self.attach_request(workspace, path, window_id, request, &SelfWrites::new())
             .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn attach_wire(
         self: &Arc<Self>,
@@ -9853,29 +10009,9 @@ impl DocRegistry {
         base: Option<&str>,
         snapshot: bool,
     ) -> Result<DocAttachHandle, AttachError> {
-        if client.is_some_and(|id| !lineage::valid_client(id)) {
-            return Err(AttachError::Task("invalid document client".into()));
-        }
-        if client.is_some()
-            && resume.and_then(|r| r.epoch).is_some()
-            && !base
-                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(AttachError::Task("invalid document base hash".into()));
-        }
-        self.attach_request(
-            workspace,
-            path,
-            window_id,
-            AttachRequest {
-                resume,
-                client,
-                base,
-                snapshot,
-                wire: true,
-            },
-        )
-        .await
+        let request = AttachRequest::wire(resume, client, base, snapshot)?;
+        self.attach_request(workspace, path, window_id, request, &SelfWrites::new())
+            .await
     }
 
     pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
@@ -9923,30 +10059,36 @@ impl DocRegistry {
         workspace: &Arc<Workspace>,
         path: &str,
     ) -> Result<HttpHistory, ChanError> {
-        if self.histories.unsettled(path) || self.histories.retiring(path) {
+        if self.histories.unsettled(path) {
             return Ok(HttpHistory::Stored);
         }
+        let retiring = self.histories.retiring(path);
         let (ws, path) = (Arc::clone(workspace), path.to_owned());
         tokio::task::spawn_blocking(move || {
             if recovery::marked(&ws, &path) {
                 return Ok(HttpHistory::Stored);
             }
-            let Some(store) = recovery::existing_store(&ws)? else {
-                return Ok(HttpHistory::None);
-            };
-            if !recovery::pair_absent(&store, &path)? {
-                return Ok(HttpHistory::Stored);
-            }
             let key = lineage::Key::new(&path)?;
-            match key.read(&store)? {
-                lineage::Metadata::Missing => Ok(HttpHistory::None),
-                lineage::Metadata::Images(_)
-                    if matches!(ws.classify_workspace_path(&path)?, WorkspacePath::Missing)
-                        && matches!(ws.look(&path), Look::Absent(_)) =>
-                {
-                    Ok(HttpHistory::Gone)
+            if let Some(store) = recovery::existing_store(&ws)? {
+                if !recovery::pair_absent(&store, &path)? {
+                    return Ok(HttpHistory::Stored);
                 }
-                _ => Ok(HttpHistory::Stored),
+                match key.read(&store)? {
+                    lineage::Metadata::Missing if !retiring => return Ok(HttpHistory::None),
+                    lineage::Metadata::Damaged => return Ok(HttpHistory::Stored),
+                    _ => {}
+                }
+            } else if !retiring {
+                return Ok(HttpHistory::None);
+            }
+            // Even an unlinked selector can owe its final directory sync.
+            // Only proved absence admits a creator through prepare_destination.
+            if matches!(ws.classify_workspace_path(&path)?, WorkspacePath::Missing)
+                && matches!(ws.look(&path), Look::Absent(_))
+            {
+                Ok(HttpHistory::Gone)
+            } else {
+                Ok(HttpHistory::Stored)
             }
         })
         .await
@@ -10079,12 +10221,13 @@ impl DocRegistry {
         Ok((guard, session))
     }
 
-    async fn attach_request(
+    pub(crate) async fn attach_request(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
         window_id: &str,
         request: AttachRequest<'_>,
+        self_writes: &SelfWrites,
     ) -> Result<DocAttachHandle, AttachError> {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
@@ -10131,13 +10274,8 @@ impl DocRegistry {
             let mut lost = false;
             if request.lost(&session.lock_state()) {
                 drop(held);
-                let (settled, guard) = settle_first(
-                    &session,
-                    workspace,
-                    &SelfWrites::new(),
-                    session.lock_io().await,
-                )
-                .await;
+                let (settled, guard) =
+                    settle_first(&session, workspace, self_writes, session.lock_io().await).await;
                 io = Some(guard);
                 if settled.stands() {
                     return Err(AttachError::Task(
@@ -10148,6 +10286,10 @@ impl DocRegistry {
                 if session.closed.load(Ordering::SeqCst) {
                     continue;
                 }
+                let slot = session
+                    .repaired_by(slot, workspace, Instant::now() + self.push_deadline())
+                    .await
+                    .map_err(|_| AttachError::Task("document history repair failed".into()))?;
                 if self.freezes.held() || slot.slot.unsettled() || slot.slot.intent.is_some() {
                     return Err(AttachError::Task("document history is unsettled".into()));
                 }
@@ -10287,7 +10429,8 @@ impl DocRegistry {
             // Told once its session is in the map: the notice of a conflict
             // no session holds ends at the next read of the notices.
             let conflict = session.conflict_baseline();
-            self.lock_sessions().insert(path.clone(), Arc::new(session));
+            let replaced = self.lock_sessions().insert(path.clone(), Arc::new(session));
+            drop(replaced);
             if let Some(baseline) = conflict {
                 self.keep_notices(vec![KeptNotice {
                     notice: RecoveryNotice::Conflict { path },
@@ -10497,7 +10640,10 @@ impl DocRegistry {
             else {
                 continue;
             };
-            if !slot.reapable() {
+            if !slot.reapable()
+                || self.histories.retiring(&session.path)
+                || self.histories.unsettled(&session.path)
+            {
                 continue;
             }
             let mut sessions = self.lock_sessions();
@@ -10924,8 +11070,12 @@ impl DocRegistry {
         if !self
             .get(&session.path)
             .is_some_and(|live| Arc::ptr_eq(&live, session))
-            || !file_is_back(workspace, &session.path).await
+            || !session.is_removed()
         {
+            return;
+        }
+        if !file_is_back(workspace, &session.path).await {
+            session.lock_state().fold_owed = false;
             return;
         }
         if let Err(error) = self.evict_removed(session, workspace, guards).await {
@@ -12984,9 +13134,8 @@ enum ConflictedRead {
     Moved,
 }
 
-/// The part of a conflicted session's reconcile of a read that changes
-/// nothing a step in flight was admitted under, done under the state lock
-/// alone, and what is left to take of the read. `disk` is the file's text,
+/// The conflict's observation and decision under the record slot and
+/// state lock. `disk` is the file's text,
 /// its line ends folded; `None` for a file it could not read as text, whose
 /// side `hash` names by the marker of its size, time and failure. The
 /// authority, the baseline and the flush stay frozen until the person
@@ -13061,20 +13210,17 @@ fn conflicted_read(
 /// refreshes the retained side in place, each change of it fanned as a
 /// `conflict` frame naming its time.
 ///
-/// Each of the three is decided under the state lock, then the record slot
-/// is taken and it is decided again from the state found there (a push may
-/// have committed while it waited, and a collapse to clean that no longer
-/// holds is another change), then committed and stepped before the slot is
-/// let go. A clean adoption syncs the file before staging the clean
-/// selector and commits only on a proved switch. A collapse to dirty and a new
+/// Decide under the repaired record slot and state lock: a push may have
+/// committed while the read waited, and a collapse to clean that no longer
+/// holds is another change. A clean adoption syncs the file before staging
+/// the selector and commits only on a proved switch. A collapse to dirty and a new
 /// retained side are recorded by a rebase after the commit
 /// ([`DocSession::rebase_held`]).
 ///
 /// A read that supersedes a maybe-published intent (`superseding`, a read
 /// of class other) has the slot forget it under the guard that commits the
 /// read's change, once the read has held; the side the conflict already
-/// holds, and a file with no usable time, supersede it at once, under a
-/// guard of their own.
+/// holds, and a pending file with no usable time, supersede it at once.
 async fn reconcile_conflicted(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -13089,27 +13235,30 @@ async fn reconcile_conflicted(
     } = read;
     let disk_stat = &stat;
     let text = disk.as_ref().map(|(text, _)| text.as_str());
-    let at_once = disk_stat.mtime_ns.is_none()
-        || matches!(
-            &session.lock_state().session_state,
-            SessionState::Conflicted(conflict) if conflict.disk_version == hash
-        );
-    let first = conflicted_read(&mut session.lock_state(), text, disk_stat, hash);
-    if matches!(first, ConflictedRead::Kept) {
-        if let Some(superseded) = superseding.filter(|_| at_once) {
-            session.supersede(superseded).await;
-        }
+    let Some(mut held) = session
+        .repair_for_change(session.hold_slot().await, workspace)
+        .await
+    else {
+        session.lock_state().fold_owed = true;
         return;
-    }
-    let mut held = session.hold_slot().await;
+    };
     let converged = {
         let mut st = session.lock_state();
+        let SessionState::Conflicted(conflict) = &st.session_state else {
+            return;
+        };
+        let at_once = disk_stat.mtime_ns.is_none() || conflict.disk_version == hash;
         if session.closed.load(Ordering::SeqCst) {
             return;
         }
         let decided = conflicted_read(&mut st, text, disk_stat, hash);
-        if let Some(superseded) = superseding.filter(|_| !matches!(decided, ConflictedRead::Kept)) {
-            held.slot.supersede(superseded);
+        let committed = match decided {
+            ConflictedRead::Kept => at_once,
+            ConflictedRead::Restored | ConflictedRead::Moved => true,
+            ConflictedRead::Converged => false,
+        };
+        if let Some(intent) = superseding.filter(|_| committed) {
+            held.slot.supersede(intent);
         }
         match decided {
             ConflictedRead::Kept => return,
@@ -13152,6 +13301,9 @@ async fn reconcile_conflicted(
         };
         if st.image.version != version {
             return;
+        }
+        if let Some(intent) = superseding {
+            held.slot.supersede(intent);
         }
         converged_locked(&mut st, disk_text, disk_verbatim, disk_stat, hash);
         st.image.checkpoint = Some(proof);
@@ -15541,6 +15693,7 @@ mod tests {
                         snapshot: false,
                         wire: false,
                     },
+                    &fx.self_writes,
                 )
                 .await
                 .unwrap();
@@ -16472,6 +16625,159 @@ mod tests {
         assert_eq!(epochs[0], epochs[1]);
     }
 
+    #[tokio::test]
+    async fn failed_live_retirement_blocks_reap_and_retries_until_cleanup() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let fx = fixture(&[("a.md", "hello")]);
+        let ws = &fx.workspace;
+        let registry = &fx.registry;
+        seed_cold_checkpoint(ws, "a.md", b"hello", ws.stat("a.md").unwrap().mtime_ns, 7);
+        let (page, _) = attach(&fx, "a.md", "w", None).await;
+        let session = Arc::clone(page.session());
+        drop(page);
+        session.detached_at.store(1, Ordering::Relaxed);
+        let rel = "lineage/f/a.md/record";
+        let (fault, count) = pair_load::fail_stage(&fx, Stage::Unlink, rel);
+        ws.remove("a.md").unwrap();
+        assert!(registry.retire_removed("a.md", ws).await.is_err());
+        assert!(session.is_removed());
+        assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+        drop(fault);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        for _ in 0..2 {
+            let (fault, count) = pair_load::fail_stage(&fx, Stage::Unlink, rel);
+            registry.flush_pass(ws, &fx.self_writes).await;
+            drop(fault);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+            registry.reap_pass();
+            assert!(registry.get("a.md").is_some());
+        }
+        registry.flush_pass(ws, &fx.self_writes).await;
+        assert!(!ws.paths().editor_sessions.join(rel).exists());
+        assert!(!registry.histories.retiring("a.md"));
+        registry.reap_pass();
+        assert!(registry.get("a.md").is_none());
+    }
+
+    #[tokio::test]
+    async fn reaping_checks_the_index_even_if_the_slot_is_clear() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (page, _) = attach(&fx, "a.md", "w", None).await;
+        let session = Arc::clone(page.session());
+        drop(page);
+        session.detached_at.store(1, Ordering::Relaxed);
+        let index = &fx.registry.histories;
+        index.protect("a.md", true);
+        fx.registry.reap_pass();
+        assert!(fx.registry.get("a.md").is_some());
+        index.retirement_owed("a.md");
+        fx.registry.reap_pass();
+        assert!(fx.registry.get("a.md").is_some());
+        index.forgotten("a.md");
+        fx.registry.reap_pass();
+        assert!(fx.registry.get("a.md").is_none());
+    }
+
+    #[tokio::test]
+    async fn rotation_marks_the_last_detach_and_ends_handles_with_their_own_reason() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (legacy, _) = attach(&fx, "a.md", "legacy", None).await;
+        let named = fx
+            .registry
+            .attach_wire(&fx.workspace, "a.md", "old", None, Some("c"), None, false)
+            .await
+            .unwrap();
+        let session = legacy.session();
+        let slot = session.hold_slot().await;
+        let _held = session
+            .rotate(&fx.workspace, slot, Some("c"))
+            .await
+            .unwrap();
+        assert_eq!(session.attach_count(), 0);
+        assert!(session.detached_at.load(Ordering::Relaxed) > 0);
+        drop(_held);
+        assert!(matches!(
+            legacy.push(Ok(&fx.workspace), 0, None, Vec::new()).await,
+            Err(PushError::WrongEpoch)
+        ));
+        assert!(matches!(
+            named.push(Ok(&fx.workspace), 0, None, Vec::new()).await,
+            Err(PushError::Superseded)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_lost_attach_repairs_an_uncertain_selector() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let (page, _) = attach(&fx, "a.md", "w", None).await;
+        let old = page.session().epoch();
+        page.session()
+            .record_slot
+            .try_lock()
+            .unwrap()
+            .lineage_unsettled = true;
+        let recovered = fx
+            .registry
+            .attach(
+                &fx.workspace,
+                "a.md",
+                "new",
+                Some(Resume {
+                    version: 1,
+                    epoch: Some(&old),
+                }),
+            )
+            .await;
+        assert!(recovered.is_ok());
+        assert_ne!(recovered.unwrap().session().epoch(), old);
+    }
+
+    #[tokio::test]
+    async fn lineage_extra_read_only_lifecycle() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        for persisted in [false, true] {
+            let fx = fixture(&[("a.md", "hello")]);
+            let ws = &fx.workspace;
+            let store = ws.paths().editor_sessions.clone();
+            let when = ws.stat("a.md").unwrap().mtime_ns;
+            let saved = persisted.then(|| seed_cold_checkpoint(ws, "a.md", b"hello", when, 7));
+            let selector = store.join("lineage/f/a.md/record");
+            let prior = persisted.then(|| std::fs::read(&selector).unwrap());
+            let history = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&history);
+            let at = store.clone();
+            let _observer = stages::observe(move |root, rel, stage| {
+                if root == at
+                    && !matches!(stage, Stage::ReadLook | Stage::ReadOpen | Stage::ReadEnd)
+                {
+                    seen.lock().unwrap().push((rel.to_owned(), stage));
+                }
+                Ok(())
+            });
+            for _ in 0..2 {
+                let docs = Arc::new(DocRegistry::new());
+                let scenes = crate::scene_sessions::SceneRegistry::new();
+                docs.load_recoveries(ws).await;
+                scenes.load_recoveries(ws).await;
+                let page = docs
+                    .attach_wire(ws, "a.md", "w", None, Some("c1"), None, false)
+                    .await
+                    .unwrap();
+                if let Some(id) = &saved {
+                    assert_eq!(page.session().epoch(), *id);
+                }
+                drop(page);
+                docs.test_reap_detached("a.md");
+                assert_eq!(store.exists(), persisted);
+                let events = history.lock().unwrap().clone();
+                assert!(events.is_empty(), "write on open: {events:?}");
+                assert_eq!(std::fs::read(&selector).ok(), prior);
+            }
+            seed_cold_checkpoint(ws, "probe.md", b"hello", when, 1);
+            assert!(!history.lock().unwrap().is_empty(), "observer not live");
+        }
+    }
     #[tokio::test]
     async fn numbered_updates_and_receipts_survive_clean_reap_and_restart() {
         fn next(rx: &mut mpsc::UnboundedReceiver<OutItem>) -> Value {
@@ -27337,6 +27643,22 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn an_equal_reload_of_a_fresh_document_creates_no_history() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = handle.session();
+            fx.advance_mtime("a.md");
+            assert_eq!(reload(session, &fx).await, Resolution::Resolved);
+            assert_eq!(session.lock_state().image.version, 0);
+            assert_eq!(
+                session.authority_view().1,
+                fx.workspace.stat("a.md").unwrap().mtime_ns
+            );
+            assert!(!fx.registry.histories.persisted("a.md"));
+            assert!(recovery::existing_store(&fx.workspace).unwrap().is_none());
+        }
+
         /// A reload commits only once the invalidation of the pair it leaves
         /// behind is `Done`: while the record's removal is held, the session
         /// still serves its unwritten head.
@@ -28846,6 +29168,105 @@ mod tests {
                     expected,
                     "{outcome}: (the session, a read pending, the pair)"
                 );
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn convergence_keeps_an_ambiguous_intent_until_the_clean_switch_commits() {
+            let path = "sub/a.md";
+            let fx = fixture(&[(path, "hello")]);
+            let (handle, session) = over_a_pair(&fx, path).await;
+            fx.external_write(path, "theirs");
+            let stat = fx.workspace.stat(path).unwrap();
+            session.test_force_conflict("theirs".to_string(), &stat);
+            let intent = with_a_maybe_published_intent(&session);
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .unwrap();
+            bounded(handle.push(
+                Ok(&fx.workspace),
+                2,
+                None,
+                vec![update("c1", json!([6, [0, "Y"]]))],
+            ))
+            .await
+            .unwrap();
+            fx.external_write(path, "hello!Y");
+            observed_and_held(&session, &fx).await;
+            let (watching, events) = syncs_and_removals(&fx, true);
+            reconcile(&session, &fx).await;
+            drop(watching);
+            assert_eq!(*events.lock().unwrap(), ["sync file"]);
+            let standing = (Some((intent, IntentNote::MaybePublished)), true);
+            assert_eq!(intent_held(&session), standing);
+            assert_eq!(conflict_side(&session), Some(content_hash("theirs")));
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/sub/a.md.json");
+            reconcile(&session, &fx).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            assert_eq!(intent_held(&session), standing);
+            assert_eq!(conflict_side(&session), Some(content_hash("theirs")));
+            reconcile(&session, &fx).await;
+            assert_eq!(intent_held(&session), (None, false));
+            assert_eq!(state_of(&session), ("hello!Y".into(), "clean"));
+        }
+
+        #[tokio::test]
+        async fn disk_changes_wait_for_repair_of_the_committed_generation() {
+            for (site, file) in [
+                ("enter", ""),
+                ("merge", "hello?"),
+                ("adopt", "hello!"),
+                ("restore", "hello"),
+                ("move", "other"),
+                ("converge", "hello!"),
+                ("reload", "outside"),
+                ("gone", ""),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (mut handle, session) = over_a_pair(&fx, "a.md").await;
+                let mut frames = handle.take_frames();
+                if matches!(site, "restore" | "move" | "converge") {
+                    fx.external_write("a.md", "theirs");
+                    let stat = fx.workspace.stat("a.md").unwrap();
+                    session.test_force_conflict("theirs".to_string(), &stat);
+                    bounded(session.persist_record(&fx.workspace))
+                        .await
+                        .unwrap();
+                }
+                match site {
+                    "enter" => unreadable(&fx, "a.md"),
+                    "gone" => std::fs::remove_file(fx.root.path().join("a.md")).unwrap(),
+                    _ => {
+                        fx.external_write("a.md", file);
+                        if !matches!(site, "reload" | "adopt") {
+                            observed_and_held(&session, &fx).await;
+                        }
+                    }
+                }
+                drain(&mut frames);
+                let before = (state_of(&session), conflict_side(&session));
+                session.test_mark_record_pending();
+                // Let the selector stabilize, then fail publication of
+                // the committed head under its fresh journal id.
+                let (failing, fired) =
+                    super::pair_load::fail_stage_after(&fx, Stage::PublishStart, RECORD, 1);
+                if matches!(site, "reload" | "gone") {
+                    assert_eq!(reload(&session, &fx).await, Resolution::Failed, "{site}");
+                } else {
+                    reconcile(&session, &fx).await;
+                }
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 2, "{site}");
+                assert!(
+                    session.record_slot.try_lock().unwrap().unsettled(),
+                    "{site}"
+                );
+                assert!(drain(&mut frames).is_empty(), "{site}");
+                assert_eq!(conflict_side(&session), before.1, "{site}");
+                assert_eq!(session.authority_view().0, before.0 .0, "{site}");
+                assert!(session.lock_state().session_state.is_dirty(), "{site}");
             }
         }
 
@@ -31433,6 +31854,51 @@ mod tests {
                 lineage::Metadata::Missing
             ));
             assert!(!fx.registry.histories.persisted(PATH));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_uncertain_removal_owing_a_look_accepts_a_replacement_after_repair() {
+            for replacement in ["hello!", "different"] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (mut handle, session) = owed(&fx).await;
+                let mut frames = handle.take_frames();
+                drain(&mut frames);
+                std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
+                super::census::observed_and_held(&session, &fx).await;
+                let (failing, fired) = fail_stage(&fx, Stage::UnlinkDirSync, "v1/documents/sub");
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 1);
+                assert!(!session.is_removed());
+                assert!(drain(&mut frames).is_empty());
+                assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+                assert_eq!(owes_a_look(&session), (true, true));
+
+                fx.external_write(PATH, replacement);
+                if replacement != "hello!" {
+                    // A second failure leaves a proven pair. A restart
+                    // must still take the replacement, not write over it.
+                    let (watching, events) = watch_syncs_and_removals(&fx, true);
+                    bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                    bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                    drop(watching);
+                    assert!(events.lock().unwrap().iter().any(|s| s == "sync file"));
+                    assert_eq!(owes_a_look(&session), (true, true));
+                    assert_eq!(pair_on_disk(&fx, PATH).0.unwrap().0, "hello!");
+                    let copy = crashed_copy(&fx);
+                    let (_, text) = bounded(served(&copy, PATH)).await;
+                    assert_eq!(text, json!(replacement));
+                }
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                assert_eq!(owes_a_look(&session), (false, false));
+                assert!(session.record_slot.try_lock().unwrap().reapable());
+                let next = bounded(fx.registry.attach(&fx.workspace, PATH, "w2", None))
+                    .await
+                    .unwrap();
+                assert_eq!(next.session().authority_view().0, replacement);
+            }
         }
 
         /// A failed reload cannot discard the only proven copy of the text.
@@ -35467,6 +35933,163 @@ mod tests {
             assert!(conflict_of(&session).is_some());
             assert_eq!(note(&session), None);
             assert_eq!(record_in_store(&fx, name), Some(("conflicted", false)));
+        }
+
+        use crate::routes::doc::tests::{note_state, refused_rotation};
+
+        const SELECTOR: &str = "lineage/f/a.md/record";
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_repair_with_numbered_receipt() {
+            use chan_workspace::sidecar_store::stages::Stage;
+            for unlinked in [false, true] {
+                let (fx, _state, page) = numbered_note().await;
+                let session = page.session();
+                let image = session.lock_state().image.clone();
+                let (hook, fired) = if unlinked {
+                    super::pair_load::fail_stage(&fx, Stage::UnlinkDirSync, "v1/documents")
+                } else {
+                    super::owed_removal::unlink_not_taken(&fx)
+                };
+                let result = super::census::reload(session, &fx).await;
+                drop(hook);
+                assert_eq!(fired.load(Ordering::SeqCst), 1);
+                assert_eq!(result, Resolution::Failed);
+                assert_eq!(session.lock_state().image.receipts, image.receipts);
+                assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
+                session.persist_pending_recovery(&fx.workspace).await;
+                assert!(!session.record_slot.try_lock().unwrap().lineage_unsettled);
+                let copy = crashed_copy(&fx);
+                let (next, text) = served(&copy, "a.md").await;
+                assert_eq!(text, json!("one note\nX"));
+                let restored = next.session().lock_state().image.clone();
+                assert_eq!(restored.id, image.id);
+                assert_eq!(restored.version, 1);
+                assert_ne!(restored.owner, image.owner);
+                assert_eq!(restored.receipts, image.receipts);
+                assert_eq!(restored.receipts["c1"].seq, 7);
+            }
+        }
+
+        async fn numbered_note() -> (Fixture, Arc<crate::state::AppState>, DocAttachHandle) {
+            let (cfg, root, state) = note_state();
+            let fx = Fixture {
+                _cfg: cfg,
+                root,
+                workspace: state.try_workspace().unwrap(),
+                registry: Arc::clone(&state.doc_sessions),
+                self_writes: SelfWrites::new(),
+            };
+            let page = fx
+                .registry
+                .attach_wire(&fx.workspace, "a.md", "old", None, Some("c1"), None, false)
+                .await
+                .unwrap();
+            let epoch = page.session().epoch();
+            page.push_wire_at(
+                Instant::now(),
+                Ok(&fx.workspace),
+                0,
+                Some(&epoch),
+                vec![serde_json::from_value(json!({
+                    "clientID": "c1", "seq": 7, "changes": [9, [0, "X"]]
+                }))
+                .unwrap()],
+            )
+            .await
+            .unwrap();
+            let image = page.session().lock_state().image.clone();
+            assert_eq!((image.version, image.receipts["c1"].seq), (1, 7));
+            (fx, state, page)
+        }
+
+        async fn check_refusal(
+            fx: &Fixture,
+            state: Arc<crate::state::AppState>,
+            page: &DocAttachHandle,
+            detail: &str,
+        ) {
+            let session = page.session();
+            let image = session.lock_state().image.clone();
+            let path = fx
+                .workspace
+                .editor_sessions()
+                .unwrap()
+                .root()
+                .join(SELECTOR);
+            let bytes = std::fs::read(&path).unwrap();
+            refused_rotation(state, &image.id, detail).await;
+            assert!(!page.terminated());
+            assert_eq!(session.lock_state().image, image);
+            assert_eq!(session.lock_state().text, "one note\nX");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_unresolved_publication() {
+            let (fx, state, page) = numbered_note().await;
+            let _seam = WriterSeam::new(&fx, "a.md", At::Publish, false);
+            assert!(!bounded(flush_alone(page.session(), &fx)).await);
+            assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
+            let at = fx.root.path().join("a.md");
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
+                std::fs::write(&at, "another writer")
+            });
+            check_refusal(&fx, state, &page, "document publication is unresolved").await;
+            assert_eq!(looks.load(Ordering::SeqCst), 1);
+            assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
+            assert_eq!(
+                intent_in_store(&fx, "a.md"),
+                Some(journal::Intent::of(1, "one note\nX"))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_missing_checkpoint() {
+            let (fx, state, page) = numbered_note().await;
+            assert!(fx
+                .registry
+                .flush_all(&fx.workspace, &fx.self_writes)
+                .await
+                .is_empty());
+            // Remove only the live proof. The bytes still match the settled head.
+            let proof = page.session().lock_state().image.checkpoint.take().unwrap();
+            assert_eq!(proof.version, Some(1));
+            assert!(proof.matches(fx.workspace.read_text("a.md").unwrap().as_bytes()));
+            check_refusal(&fx, state, &page, "the file changed before rotation").await;
+            assert_eq!(note(page.session()), None);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_selector_read_error() {
+            use chan_workspace::sidecar_store::stages::Stage;
+            let (fx, state, page) = numbered_note().await;
+            assert!(fx
+                .registry
+                .flush_all(&fx.workspace, &fx.self_writes)
+                .await
+                .is_empty());
+            let (hook, reads) = super::pair_load::fail_stage(&fx, Stage::ReadOpen, SELECTOR);
+            check_refusal(&fx, state, &page, "injected failure").await;
+            drop(hook);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(note(page.session()), None);
+
+            // Finish inventory before the fault so the cold load has to meet it.
+            let cold = Arc::new(DocRegistry::new());
+            cold.ensure_inventory(&fx.workspace).await;
+            let (hook, reads) = super::pair_load::fail_stage(&fx, Stage::ReadOpen, SELECTOR);
+            let answer = cold.attach(&fx.workspace, "a.md", "retry", None).await;
+            drop(hook);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert!(matches!(answer, Err(AttachError::Workspace(_))));
+            assert!(cold.get("a.md").is_none());
+            let retry = cold
+                .attach(&fx.workspace, "a.md", "retry", None)
+                .await
+                .unwrap();
+            let image = retry.session().lock_state().image.clone();
+            assert_eq!(image.id, page.session().epoch());
+            assert_eq!((image.version, image.receipts["c1"].seq), (1, 7));
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

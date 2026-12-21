@@ -37,7 +37,9 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
-use crate::doc_sessions::{AttachError, DocAttachHandle, OutItem, PushError, RefusedPush, Resume};
+use crate::doc_sessions::{
+    AttachError, AttachRequest, DocAttachHandle, OutItem, PushError, RefusedPush, Resume,
+};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -350,10 +352,7 @@ async fn upgraded_ws<S>(
         error_close(&mut socket, "snapshot must be 1", "attach-failed").await;
         return;
     }
-    match workspace {
-        Ok(workspace) => doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await,
-        Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
-    }
+    doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await;
 }
 
 /// Drive the same upgrade and socket pump over a schedule's transport.
@@ -601,7 +600,7 @@ where
 async fn doc_ws<S>(
     mut socket: S,
     state: Arc<AppState>,
-    workspace: Arc<chan_workspace::Workspace>,
+    workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     query: DocQuery,
     answer_limit: Duration,
 ) where
@@ -616,16 +615,33 @@ async fn doc_ws<S>(
         version,
         epoch: query.epoch.as_deref(),
     });
+    let request = match AttachRequest::wire(
+        resume,
+        query.client.as_deref(),
+        query.base_sha256.as_deref(),
+        query.snapshot.is_some(),
+    ) {
+        Ok(request) => request,
+        Err(e) => {
+            error_close(&mut socket, &e.to_string(), "attach-failed").await;
+            return;
+        }
+    };
+    let workspace = match workspace {
+        Ok(ws) => ws,
+        Err(e) => {
+            error_close(&mut socket, &e.to_string(), "no-workspace").await;
+            return;
+        }
+    };
     let mut handle = match state
         .doc_sessions
-        .attach_wire(
+        .attach_request(
             &workspace,
             &query.path,
             &query.w,
-            resume,
-            query.client.as_deref(),
-            query.base_sha256.as_deref(),
-            query.snapshot.is_some(),
+            request,
+            &state.self_writes,
         )
         .await
     {
@@ -914,7 +930,7 @@ fn goodbye(frame: String, code: u16, reason: &'static str) -> [Message; 2] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::doc_sessions::changes::{apply_all, replace_diff, utf16_len, UpdateJson};
     use crate::doc_sessions::{flush_session, DocAttachHandle, DocRegistry};
@@ -1092,7 +1108,8 @@ mod tests {
                     draft_id: None,
                 };
                 let workspace = state.try_workspace().expect("the state's workspace");
-                let ended = tokio::spawn(doc_ws(pipe, Arc::clone(state), workspace, query, limit));
+                let ended =
+                    tokio::spawn(doc_ws(pipe, Arc::clone(state), Ok(workspace), query, limit));
                 Self { page, seen, ended }
             }
 
@@ -1717,7 +1734,13 @@ mod tests {
                 draft_id: None,
             };
             let workspace = state.try_workspace().expect("the state's workspace");
-            let ended = tokio::spawn(doc_ws(pipe, Arc::clone(&state), workspace, query, SHORT));
+            let ended = tokio::spawn(doc_ws(
+                pipe,
+                Arc::clone(&state),
+                Ok(workspace),
+                query,
+                SHORT,
+            ));
             let mut route = Route { page, seen, ended };
             let opened = route.next().await;
             route.send(format!(
@@ -2732,7 +2755,7 @@ mod tests {
     const ATTACH_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// A tenant's state over one workspace holding one note.
-    fn note_state() -> (TempDir, TempDir, Arc<AppState>) {
+    pub(crate) fn note_state() -> (TempDir, TempDir, Arc<AppState>) {
         let cfg = TempDir::new().expect("temp config");
         let root = TempDir::new().expect("temp workspace");
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -2898,6 +2921,21 @@ mod tests {
             serde_json::json!({"type": "hello", "caps": ["durable-ack"]}),
             "the first frame of a document socket, whole"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_named_attaches_precede_workspace_errors() {
+        let (address, server) = serve(crate::state::test_support::make_test_state(false)).await;
+        for query in [
+            "client=",
+            "client=ok&epoch=old&version=1",
+            "client=ok&epoch=old&version=1&base_sha256=xyz",
+        ] {
+            let (mut client, error) = open_note_with(address, query).await;
+            assert_eq!(error["reason"], "attach-failed", "{error}");
+            assert_policy_close(&mut client, "attach-failed").await;
+        }
         server.abort();
     }
 
@@ -3191,6 +3229,23 @@ mod tests {
         assert_eq!(next_texts(&mut client, 1).await, [HELLO]);
         let opening = next_frame(&mut client).await;
         (client, opening)
+    }
+
+    pub(crate) async fn refused_rotation(state: Arc<AppState>, epoch: &str, detail: &str) {
+        let (address, server) = serve(state).await;
+        let query = format!(
+            "client=c1&epoch={epoch}&version=1&snapshot=1&base_sha256={}",
+            "0".repeat(64)
+        );
+        let (mut client, error) = open_note_with(address, &query).await;
+        assert_eq!(error["type"], "error", "{error}");
+        assert_eq!(error["reason"], "attach-failed", "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(detail),
+            "{error}"
+        );
+        assert_policy_close(&mut client, "attach-failed").await;
+        server.abort();
     }
 
     async fn assert_push_refused(client: &mut Client, push: &Value, reason: &str) {

@@ -425,13 +425,13 @@ pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<Strin
 
 /// The workspace path whose record the store entry `rel`, under `dir`, is,
 /// when its name spells a record's.
-fn recorded_path(dir: &str, rel: &str) -> Option<String> {
+pub(super) fn recorded_path(dir: &str, rel: &str) -> Option<String> {
     spelled_path(dir, rel, ".json")
 }
 
 /// The workspace path whose journal the store entry `rel`, under `dir`, is,
 /// when its name spells a journal's.
-fn journaled_path(dir: &str, rel: &str) -> Option<String> {
+pub(super) fn journaled_path(dir: &str, rel: &str) -> Option<String> {
     spelled_path(dir, rel, ".journal")
 }
 
@@ -761,7 +761,7 @@ impl Unsettled {
 /// wipes the store, refuses while any is left.
 pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled {
     match existing_store(workspace) {
-        Ok(Some(store)) => unsettled_in(&store, kind),
+        Ok(Some(store)) => unsettled_in(&store, kind, || workspace.editor_sessions()),
         Ok(None) => Unsettled::default(),
         Err(error) => {
             tracing::warn!(?kind, %error, "the recovery records cannot be opened");
@@ -774,7 +774,11 @@ pub(crate) fn unsettled(workspace: &Workspace, kind: RecoveryKind) -> Unsettled 
 }
 
 /// [`unsettled`] in `store`.
-fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
+fn unsettled_in<'a>(
+    store: &SidecarStore,
+    kind: RecoveryKind,
+    writer: impl Fn() -> Result<&'a SidecarStore, ChanError>,
+) -> Unsettled {
     let dir = records_dir(kind);
     let mut found = Unsettled::default();
     match store.list(&dir) {
@@ -791,7 +795,7 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
             );
             for path in listed_paths(kind, &dir, &listing.records) {
                 if kind == RecoveryKind::Document {
-                    if pair_unsettled(store, &path, &mut found) {
+                    if pair_unsettled(store, &path, &mut found, &writer) {
                         found.paths.push(path);
                     }
                     continue;
@@ -824,7 +828,9 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
                     }
                 };
                 if let Some(reason) = unusable {
-                    if let Err(moved) = set_aside_in(store, kind, &path, &reason) {
+                    if let Err(moved) =
+                        writer().and_then(|store| set_aside_in(store, kind, &path, &reason))
+                    {
                         found.unusable.push(UnusableRecord {
                             record: store.root().join(format!("{dir}/{path}.json")),
                             reason: format!("{reason}; it could not be set aside: {moved}"),
@@ -863,7 +869,12 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
 /// record's own id ([`kept_beside_settled`]), which stays named until a copy
 /// of it is made and the pair swept, and either file when it cannot be read
 /// or is not a regular file.
-fn pair_unsettled(store: &SidecarStore, path: &str, found: &mut Unsettled) -> bool {
+fn pair_unsettled<'a>(
+    store: &SidecarStore,
+    path: &str,
+    found: &mut Unsettled,
+    writer: impl FnOnce() -> Result<&'a SidecarStore, ChanError>,
+) -> bool {
     let dir = records_dir(RecoveryKind::Document);
     let place = |file: &str| store.root().join(format!("{dir}/{path}.{file}"));
     let held_journal = |found: &mut Unsettled, reason: &str| {
@@ -894,7 +905,9 @@ fn pair_unsettled(store: &SidecarStore, path: &str, found: &mut Unsettled) -> bo
         Ok(Pair::Record { .. }) => true,
         Ok(Pair::Unusable(error)) => {
             let reason = error.to_string();
-            if let Err(error) = set_aside_in(store, RecoveryKind::Document, path, &reason) {
+            if let Err(error) = writer()
+                .and_then(|store| set_aside_in(store, RecoveryKind::Document, path, &reason))
+            {
                 found.unusable.push(UnusableRecord {
                     path: path.to_string(),
                     record: place("json"),
@@ -1114,7 +1127,9 @@ fn set_aside_pair_in(
     // Once the unusable record is gone an older clean image would
     // become selectable. Retire it while the record still fences the key.
     let key = lineage::Key::new(path)?;
-    match key.read(store)? {
+    let metadata = key.read(store)?;
+    store.remove_reported(&key.tail).into_result()?;
+    match metadata {
         lineage::Metadata::Damaged => key.quarantine(store)?,
         lineage::Metadata::Missing | lineage::Metadata::Images(_) => {
             key.publish(store, None, None).into_result()?;
@@ -1582,29 +1597,68 @@ pub(super) fn pair_absent(store: &SidecarStore, path: &str) -> Result<bool, Chan
     Ok(true)
 }
 
+/// Invalidation committed, but a marker or void journal may have outlived
+/// it. Apply the normal preservation rules before retrying retirement.
+pub(super) fn finish_retirement(
+    workspace: &Workspace,
+    path: &str,
+    index: &lineage::index::Index,
+) -> Result<Vec<UnusableRecord>, ChanError> {
+    let store = workspace.editor_sessions()?;
+    let loaded = load_document_in(store, path, || Ok(store))?;
+    if loaded
+        .record
+        .as_ref()
+        .is_some_and(|record| !settled(record))
+    {
+        return Err(ChanError::Io(
+            "document history still has a live recovery record".into(),
+        ));
+    }
+    if loaded.record.is_some() || loaded.skipped {
+        remove_pair(workspace, path).into_result()?;
+    }
+    index.retire(store, path)?;
+    Ok(loaded.aside)
+}
+
 /// A failed cold publication has no live session to perform repair.
 /// Stabilize the selector before a new load may discard either owner.
-pub(super) fn stabilize_load(workspace: &Workspace, path: &str) -> Result<(), ChanError> {
+/// Return true only when the pair, selector and cache are all absent.
+pub(super) fn stabilize_load(workspace: &Workspace, path: &str) -> Result<bool, ChanError> {
     let store = workspace.editor_sessions()?;
     match read_pair_in(store, path)? {
-        Pair::Record { record, .. } => store_reported(workspace, &record).into_result(),
-        Pair::Nothing | Pair::Alone(_) | Pair::Skipped(_) => {
+        Pair::Record { record, .. } => store_reported(workspace, &record).into_result()?,
+        pair @ (Pair::Nothing | Pair::Alone(_) | Pair::Skipped(_)) => {
             let key = lineage::Key::new(path)?;
-            let lineage::Metadata::Images(images) = key.read(store)? else {
-                return Err(ChanError::Io(
-                    "unsettled document selector is missing".into(),
-                ));
-            };
-            if images.iter().any(|image| image.owner.is_some()) {
-                // The absent name may be an uncertain invalidation.
-                store_reported(workspace, &super::empty_record(path)).into_result()
-            } else {
-                key.publish(store, None, images.first()).into_result()
+            match key.read(store)? {
+                lineage::Metadata::Missing => {
+                    // The first publication may not have reached its rename.
+                    // Credit the absence only after its directory sync.
+                    let absent = matches!(pair, Pair::Nothing);
+                    if absent {
+                        store.remove_reported(&key.tail).into_result()?;
+                    }
+                    store.remove_reported(&key.record).into_result()?;
+                    return Ok(absent);
+                }
+                lineage::Metadata::Images(images) => {
+                    if images.iter().any(|image| image.owner.is_some()) {
+                        // The absent name may be an uncertain invalidation.
+                        store_reported(workspace, &super::empty_record(path)).into_result()?;
+                    } else {
+                        key.publish(store, None, images.first()).into_result()?;
+                    }
+                }
+                // The normal load preserves malformed files before reuse.
+                lineage::Metadata::Damaged => {}
             }
         }
-        Pair::Unreadable { error, .. } | Pair::Unusable(error) => Err(error),
-        Pair::Refused { file, kind } => Err(ChanError::Io(format!("{file} is a {kind}"))),
+        Pair::Unusable(_) => {}
+        Pair::Unreadable { error, .. } => return Err(error),
+        Pair::Refused { file, kind } => return Err(ChanError::Io(format!("{file} is a {kind}"))),
     }
+    Ok(false)
 }
 
 /// Read `path`'s document pair in `store`: the record, bounded by
@@ -1888,11 +1942,11 @@ pub(crate) fn read(
     kind: RecoveryKind,
     path: &str,
 ) -> Result<Stored, ChanError> {
+    let rel = recovery_path(kind, path)?;
     let Some(store) = existing_store(workspace)? else {
-        recovery_path(kind, path)?;
         return Ok(Stored::Missing);
     };
-    read_in(&store, kind, path)
+    Ok(load_inner(&store, kind, path, &rel).unwrap_or_else(Stored::Unreadable))
 }
 
 fn read_in(store: &SidecarStore, kind: RecoveryKind, path: &str) -> Result<Stored, ChanError> {
@@ -2472,6 +2526,21 @@ mod tests {
             );
             assert!(load(&workspace, kind, "../a.md").is_err());
             assert!(read(&workspace, kind, "../a.md").is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_recovery_paths_are_refused_before_probing_an_unusable_store() {
+        let (_config, _root, workspace) = fixture();
+        let root = &workspace.paths().editor_sessions;
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(root, b"not a directory").unwrap();
+        assert!(existing_store(&workspace).is_err());
+        for kind in [RecoveryKind::Document, RecoveryKind::Scene] {
+            assert!(matches!(
+                read(&workspace, kind, "../a"),
+                Err(ChanError::PathEscape)
+            ));
         }
     }
 
@@ -3964,7 +4033,7 @@ mod tests {
             put(&workspace, None, Some(&bytes));
             let [copy] = <[UnusableRecord; 1]>::try_from(loaded(&workspace).aside).unwrap();
             assert_eq!(live(&workspace, "journal"), None);
-            let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
+            let found = unsettled(&workspace, RecoveryKind::Document);
             assert_eq!(found.paths, vec!["a.md".to_string()]);
             assert_eq!(
                 found
@@ -3985,14 +4054,14 @@ mod tests {
         fn the_pre_check_names_and_the_settle_step_removes_journals_by_what_they_are() {
             let (_config, _root, workspace) = fixture();
             put(&workspace, None, Some(&journal_over(ID, &TEXTS).0));
-            assert!(unsettled_in(sessions(&workspace), RecoveryKind::Document).is_empty());
+            assert!(unsettled(&workspace, RecoveryKind::Document).is_empty());
             settle_recovery_records(sessions(&workspace));
             assert_eq!(live(&workspace, "journal"), None);
 
             let (mut damaged, starts) = journal_over(ID, &TEXTS);
             damaged[starts[0] + 14] ^= 0x01;
             put(&workspace, None, Some(&damaged));
-            let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
+            let found = unsettled(&workspace, RecoveryKind::Document);
             assert_eq!(found.paths, vec!["a.md".to_string()]);
             settle_recovery_records(sessions(&workspace));
             assert_eq!(live(&workspace, "journal"), Some(damaged.clone()));
@@ -4017,7 +4086,7 @@ mod tests {
             let (mut stray, starts) = journal_over(OTHER, &TEXTS);
             stray[starts[0] + 14] ^= 0x01;
             put(&workspace, Some(&clean), Some(&stray));
-            let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
+            let found = unsettled(&workspace, RecoveryKind::Document);
             assert_eq!(found.paths, vec!["a.md".to_string()]);
             settle_recovery_records(sessions(&workspace));
             assert_eq!(
@@ -4122,6 +4191,166 @@ mod tests {
             })
         }
 
+        #[test]
+        fn stabilization_proves_a_missing_selector_and_clears_orphan_cache() {
+            let (_config, _root, workspace) = fixture();
+            let store = sessions(&workspace);
+            let key = lineage::Key::new("a.md").unwrap();
+            store
+                .publish_record(&key.tail, AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(b"orphan")
+                })
+                .into_result()
+                .unwrap();
+            let fault = at_stage(
+                store.root(),
+                Stage::UnlinkDirSync,
+                "lineage/f/a.md",
+                2,
+                || Err(std::io::Error::other("cannot prove absence")),
+            );
+            assert!(stabilize_load(&workspace, "a.md").is_err());
+            drop(fault);
+            assert!(stabilize_load(&workspace, "a.md").is_ok());
+            assert_eq!(store.read_strict(&key.tail, 0).unwrap(), StrictRead::Absent);
+            assert!(matches!(key.read(store), Ok(lineage::Metadata::Missing)));
+            assert!(pair_absent(store, "a.md").unwrap());
+        }
+
+        #[test]
+        fn stabilization_leaves_corrupt_files_for_preservation() {
+            let (_config, _root, workspace) = fixture();
+            let store = sessions(&workspace);
+            let key = lineage::Key::new("a.md").unwrap();
+            store
+                .publish_record(&key.record, AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(b"{")
+                })
+                .into_result()
+                .unwrap();
+            assert!(stabilize_load(&workspace, "a.md").is_ok());
+            assert!(matches!(key.read(store), Ok(lineage::Metadata::Damaged)));
+            write_raw(&workspace, b"{");
+            assert!(stabilize_load(&workspace, "a.md").is_ok());
+            assert_eq!(live(&workspace, "json"), Some(b"{".to_vec()));
+            assert!(
+                load(&workspace, RecoveryKind::Document, "a.md")
+                    .unwrap()
+                    .discarded
+            );
+            assert_eq!(store.list("lineage/bad").unwrap().records.len(), 1);
+            assert_eq!(set_aside_files(store.root()).len(), 1);
+        }
+
+        #[test]
+        fn unproved_selector_retirement_retries_cleanup_instead_of_repairing_a_missing_pair() {
+            let (_config, _root, workspace) = fixture();
+            let store = sessions(&workspace);
+            let key = lineage::Key::new("a.md").unwrap();
+            put(&workspace, Some(&named(Some(ID))), None);
+            let mut image = lineage::Image::new(2, None);
+            image.owner = Some(ID.to_string());
+            key.publish(store, None, Some(&image))
+                .into_result()
+                .unwrap();
+            store
+                .replace_cache(&key.tail, b"tail")
+                .into_result()
+                .unwrap();
+            let index = lineage::index::Index::default();
+            index.inventory(&workspace).unwrap();
+            let fault = at_stage(
+                store.root(),
+                Stage::UnlinkDirSync,
+                "lineage/f/a.md",
+                2,
+                || Err(std::io::Error::other("cannot prove selector removal")),
+            );
+            let result = lineage::History::retire_with(
+                &workspace,
+                &index,
+                "a.md",
+                || remove_pair(&workspace, "a.md"),
+                |_| {
+                    index.protect("a.md", true);
+                    Outcome::Done(())
+                },
+            );
+            drop(fault);
+            result.into_result().unwrap();
+            assert!(matches!(key.read(store), Ok(lineage::Metadata::Missing)));
+            assert!(index.retiring("a.md"));
+            assert!(!index.unsettled("a.md"));
+            #[cfg(unix)]
+            assert_eq!(index.charged_tail_bytes("a.md"), 0);
+            index.retire(store, "a.md").unwrap();
+            assert!(!index.persisted("a.md"));
+        }
+
+        #[test]
+        fn unsettled_reuses_verified_copies_when_set_aside_is_retried() {
+            let (_config, _root, workspace) = fixture();
+            let store = sessions(&workspace);
+            write_raw(&workspace, b"{");
+            let fault = at_stage(
+                store.root(),
+                Stage::Unlink,
+                "v1/documents/a.md.json",
+                1,
+                || Err(std::io::Error::other("cannot remove unusable record")),
+            );
+            assert_eq!(
+                unsettled(&workspace, RecoveryKind::Document).paths,
+                ["a.md"]
+            );
+            drop(fault);
+            assert_eq!(live(&workspace, "json"), Some(b"{".to_vec()));
+            assert_eq!(set_aside_files(store.root()).len(), 1);
+            assert_eq!(
+                unsettled(&workspace, RecoveryKind::Document).paths,
+                ["a.md"]
+            );
+            assert!(live(&workspace, "json").is_none());
+            assert_eq!(set_aside_files(store.root()).len(), 1);
+        }
+
+        #[test]
+        fn unsettled_removes_cache_before_retiring_the_fenced_selector() {
+            let (_config, _root, workspace) = fixture();
+            let store = sessions(&workspace);
+            let key = lineage::Key::new("a.md").unwrap();
+            write_raw(&workspace, b"{");
+            let image = lineage::Image::new(0, Some(lineage::Checkpoint::new(Some(0), None, b"a")));
+            key.publish(store, None, Some(&image))
+                .into_result()
+                .unwrap();
+            store
+                .replace_cache(&key.tail, b"stale")
+                .into_result()
+                .unwrap();
+            let fault = at_stage(
+                store.root(),
+                Stage::Unlink,
+                "lineage/f/a.md/tail",
+                1,
+                || Err(std::io::Error::other("cannot remove tail")),
+            );
+            assert_eq!(
+                unsettled(&workspace, RecoveryKind::Document).paths,
+                ["a.md"]
+            );
+            drop(fault);
+            assert!(matches!(key.read(store), Ok(lineage::Metadata::Images(_))));
+            assert_eq!(live(&workspace, "json"), Some(b"{".to_vec()));
+            assert_eq!(
+                unsettled(&workspace, RecoveryKind::Document).paths,
+                ["a.md"]
+            );
+            assert!(live(&workspace, "json").is_none());
+            assert!(matches!(key.read(store), Ok(lineage::Metadata::Missing)));
+            assert_eq!(store.read_strict(&key.tail, 0).unwrap(), StrictRead::Absent);
+        }
+
         /// The cuts of a set-aside of an unusable record and its journal,
         /// each a stage reached and how many times: (a) before the
         /// journal's copy; (b) inside it, a short file under `unusable/`;
@@ -4212,7 +4441,7 @@ mod tests {
                 copy_tree(&left, &scanned);
                 let store = SidecarStore::open_existing(scanned).unwrap().unwrap();
                 assert_eq!(
-                    unsettled_in(&store, RecoveryKind::Document).paths,
+                    unsettled_in(&store, RecoveryKind::Document, || Ok(&store)).paths,
                     vec!["a.md".to_string()],
                     "{label}: the pre-check names the document once"
                 );
@@ -4234,6 +4463,34 @@ mod tests {
                             .map(|(name, kept)| (name, kept.len()))
                             .collect::<Vec<_>>()
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn cold_retirement_sweeps_void_journals_and_markers_but_keeps_live_pairs() {
+            use crate::doc_sessions::{empty_record, load_pair, Loaded, Loader};
+
+            for record in [Some(named(Some(ID))), Some(empty_record("a.md")), None] {
+                let (_config, _root, workspace) = fixture();
+                let store = sessions(&workspace);
+                let (journal, _) = journal_over(ID, &TEXTS);
+                put(&workspace, record.as_ref(), Some(&journal));
+                let before = live(&workspace, "json");
+                let index = lineage::index::Index::default();
+                index.inventory(&workspace).unwrap();
+                index.retirement_owed("a.md");
+                let notices = Mutex::new(Vec::new());
+                let answer = load_pair(&workspace, "a.md", Loader::Attach, &notices, &index);
+                if record.as_ref().is_some_and(|r| !settled(r)) {
+                    assert!(matches!(answer, Loaded::Refused(_)));
+                    assert_eq!(live(&workspace, "json"), before);
+                    assert_eq!(live(&workspace, "journal"), Some(journal));
+                    assert!(index.retiring("a.md"));
+                } else {
+                    assert!(matches!(answer, Loaded::NoPair { .. }));
+                    assert!(pair_absent(store, "a.md").unwrap());
+                    assert!(!index.persisted("a.md"));
                 }
             }
         }
@@ -4602,7 +4859,7 @@ mod tests {
                     let (_config, _root, workspace) = fixture();
                     put(&workspace, Some(&settled(lifecycle.clone())), Some(&bytes));
                     let record = live(&workspace, "json");
-                    let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
+                    let found = unsettled(&workspace, RecoveryKind::Document);
                     assert_eq!(
                         found.paths,
                         strings(&["a.md"]),

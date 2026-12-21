@@ -6619,6 +6619,59 @@ mod write_tests {
     }
 
     #[tokio::test]
+    async fn a_cold_directory_read_is_an_unsupported_file() {
+        let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+        for path in ["dir.md", "subdir"] {
+            std::fs::create_dir(root.path().join(path)).unwrap();
+            for suffix in ["", "?stream=1"] {
+                let uri = format!("/api/fs/{path}{suffix}");
+                let (status, body) = super::doc_divert_tests::http(&state, "GET", &uri, "").await;
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lineage_extra_open_count() {
+        use chan_workspace::look_hooks::before_chunked_read_first_change_time;
+        let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+        for (path, text) in [
+            ("lf.md", "one\n".to_owned()),
+            ("crlf.md", "one\r\n".to_owned()),
+            ("cr.md", "one\r".to_owned()),
+            (
+                "large.service",
+                "x".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1),
+            ),
+        ] {
+            std::fs::write(root.path().join(path), &text).unwrap();
+            for stream in [true, false] {
+                if !stream && text.len() as u64 > chan_workspace::TEXT_WRITE_LIMIT {
+                    continue;
+                }
+                // Each open reaches its first handle stat once. Arm a second
+                // observer on that path to catch a reopen even in parallel runs.
+                let opened = Arc::new(std::sync::Mutex::new(None));
+                let seen = Arc::clone(&opened);
+                let at = root.path().join(path);
+                let _first = before_chunked_read_first_change_time(&at.clone(), move || {
+                    let again = before_chunked_read_first_change_time(&at, || {
+                        panic!("the cold read reopened the file")
+                    });
+                    *seen.lock().unwrap() = Some(again);
+                    Ok(())
+                });
+                let (_, body) = disk_get(&state, path, stream).await;
+                assert_eq!(body.len(), text.len());
+                assert!(body == text);
+                assert!(
+                    opened.lock().unwrap().is_some(),
+                    "no cold read: {path} {stream}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn cold_get_and_stream_label_only_a_proved_raw_checkpoint() {
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
         let ws = state.try_workspace().unwrap();
@@ -9829,12 +9882,6 @@ async fn write_sessions_a_move_takes(
     if editors_closing(state) {
         return Err(editors_frozen_response("move"));
     }
-    if destination == RenameDestination::Absent {
-        locked
-            .prepare_destinations(state, workspace, items)
-            .await
-            .map_err(|error| err_from(&error))?;
-    }
     let paths: Vec<_> = locked
         .keys
         .iter()
@@ -9907,6 +9954,12 @@ async fn write_sessions_a_move_takes(
     } else if !unproven.is_empty() {
         Err(unproven_text_refusal(&unproven))
     } else {
+        if destination == RenameDestination::Absent {
+            hold.paths
+                .prepare_destinations(state, workspace, items)
+                .await
+                .map_err(|error| err_from(&error))?;
+        }
         Ok(hold)
     }
 }
@@ -17509,6 +17562,10 @@ mod text_safety_tests {
         assert_eq!(snapshot["doc"], "same!");
         if let Some(old) = old {
             assert!(old.terminated());
+            assert!(matches!(
+                old.push(Ok(&workspace), 1, Some(&epoch), Vec::new()).await,
+                Err(PushError::WrongEpoch)
+            ));
             let end = std::iter::from_fn(|| items.try_recv().ok()).find_map(|item| match item {
                 OutItem::ErrorClose {
                     frame,
@@ -17997,6 +18054,88 @@ mod text_safety_tests {
                 Some(None)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn damaged_unloaded_metadata_blocks_removal_before_mutation() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "notes/bad.md";
+        let _history = cold_history(&workspace, path);
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("lineage/d/notes/f/bad.md/record");
+        std::fs::write(&record, b"{").unwrap();
+        for (method, uri, body) in [
+            ("DELETE", "/api/fs/notes", ""),
+            ("POST", "/api/move", r#"{"from":"notes","to":"saved"}"#),
+            (
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+        ] {
+            let (status, answer) = http(&state, method, uri, body).await;
+            assert!(status.is_server_error(), "{uri}: {answer}");
+            assert!(
+                workspace.try_exists(path).unwrap(),
+                "{uri} removed a refused source"
+            );
+            assert_eq!(workspace.read_text(path).unwrap(), "same");
+            assert_eq!(std::fs::read(&record).unwrap(), b"{");
+        }
+        let (_page, _, snapshot) = attach_page(&state, path, "new").await;
+        assert_eq!(snapshot["version"], 0);
+        assert!(!record.exists());
+    }
+
+    #[tokio::test]
+    async fn creating_put_retries_unloaded_retirement_before_publishing() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let read = cold_history(&workspace, "a.md");
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let (fault, count) = fail_in_store(&state, Stage::Unlink, "lineage/f/a.md/record");
+        let (status, _) = http(&state, "DELETE", "/api/fs/a.md", "").await;
+        drop(fault);
+        assert!(status.is_server_error());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!workspace.try_exists("a.md").unwrap());
+        let (status, body) = http(&state, "PUT", "/api/fs/a.md?if_absent=1", "same").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(read(), None);
+        assert_eq!(workspace.read_text("a.md").unwrap(), "same");
+    }
+
+    #[tokio::test]
+    async fn a_refused_move_preserves_the_removed_destination_handle() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("to.md", "old").unwrap();
+        let (old, _, _) = attach_page(&state, "to.md", "old").await;
+        assert_eq!(
+            http(&state, "DELETE", "/api/fs/to.md", "").await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(old.session().is_removed());
+        let (source, _frames) = confirmed_unwritten_edit(&state, "from.md").await;
+        source
+            .session()
+            .test_force_conflict("theirs".into(), &workspace.stat("from.md").unwrap());
+        let (status, body) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"from.md","to":"to.md"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "unwritten_edits");
+        assert!(!old.terminated());
+        assert!(!workspace.try_exists("to.md").unwrap());
     }
 
     #[tokio::test]
@@ -23394,7 +23533,7 @@ mod text_safety_tests {
 
     /// Fail every reach of `stage` named `rel` in the editor-session store of
     /// the workspace `state` holds, counting them.
-    fn fail_in_store(
+    pub(super) fn fail_in_store(
         state: &Arc<AppState>,
         stage: chan_workspace::sidecar_store::stages::Stage,
         rel: &'static str,
@@ -24185,7 +24324,11 @@ mod workspace_upload_ordering_tests {
                     .filter_map(|entry| {
                         let name = entry.file_name().into_string().ok()?;
                         chan_workspace::fs_ops::is_atomic_write_temp_name(&name).then(|| {
-                            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                            // On NTFS the directory entry can retain the size at
+                            // creation until the streaming writer closes the file.
+                            let len = std::fs::metadata(entry.path())
+                                .map(|meta| meta.len())
+                                .unwrap_or(0);
                             (name, len)
                         })
                     })
@@ -24689,6 +24832,41 @@ mod workspace_upload_ordering_tests {
     }
 
     #[tokio::test]
+    async fn a_creating_upload_retries_unloaded_retirement() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let fx = Fixture::new();
+        let ws = fx.state.try_workspace().unwrap();
+        ws.write_text("a.md", "same").unwrap();
+        let stat = ws.stat("a.md").unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(&ws, "a.md", b"same", stat.mtime_ns, 7);
+        fx.state.doc_sessions.ensure_inventory(&ws).await;
+        let (fault, count) = super::text_safety_tests::fail_in_store(
+            &fx.state,
+            Stage::Unlink,
+            "lineage/f/a.md/record",
+        );
+        let (status, _) =
+            super::doc_divert_tests::http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        drop(fault);
+        assert!(status.is_server_error());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!ws.try_exists("a.md").unwrap());
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "a.md",
+            },
+            HeaderMap::new(),
+        );
+        upload.finish(b"same");
+        let (status, body) = upload.answer().await;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(ws.read_text("a.md").unwrap(), "same");
+        assert!(crate::doc_sessions::cold_authority(&ws, "a.md", "same", &stat).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replace_upload_keeps_an_unloaded_history_even_if_it_appears_during_staging() {
         let fx = Fixture::new();
         let workspace = fx.state.try_workspace().unwrap();
