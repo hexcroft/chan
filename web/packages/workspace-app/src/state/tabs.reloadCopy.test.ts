@@ -7,6 +7,8 @@
 // stored at the install, or a yes given after the person edited the tab,
 // installs nothing and the tab keeps its text. A load that would make a
 // pump the writer of classic unsaved text stores that text and keeps it.
+//
+// A yes is carried out only as the reload its question described: a live pump that stops while the question is open, the first one or the one asked again after a refused resolution, installs nothing, and the tab keeps its text and its stored copy.
 
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -18,13 +20,14 @@ import { pushFailed } from "../__tests__/replicaPump";
 import { answer, blank, goLive, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
+import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { classifyStored, RECOVERY_PREFIX } from "./recoveryCodec";
 import { installRecoveryCopies } from "./recoveryCopies.svelte";
 import { hubFor, pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, forceReloadFromDisk, setTabContentByPerson } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -203,6 +206,69 @@ describe("Reload from disk of a stopped pumped tab", () => {
     await settle();
 
     expect({ text: hubText(), reads: reloading.reads() }).toEqual({ text: UNSENT, reads: 0 });
+  });
+});
+
+describe("Reload from disk of a live pumped tab", () => {
+  test("whose pump stops while the question is open installs nothing, and the tab keeps its text and its stored copy", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    goLive();
+    await settle();
+    await edit(UNSENT);
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+    const reloading = await askReload();
+    const asked = confirmState.message;
+    lastDocSocket().deliver({ type: "moved" });
+    await settle();
+    resolveConfirm(true);
+    await reloading.done;
+    await settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+
+    expect({ asked, text: hubText(), stop: replicaReading(TAB)?.stop, said: notes.at(-1), reads: reloading.reads(), resolves: resolve.mock.calls.length, stored: storedTexts() }).toEqual({
+      asked: DOC_DISK_CONFLICT_BODY,
+      text: UNSENT,
+      stop: "moved",
+      said: `Reload from disk of ${PATH} was not applied: the tab's live session changed while the question was open. The tab keeps its text.`,
+      reads: 0,
+      resolves: 0,
+      stored: [UNSENT],
+    });
+  });
+
+  test("whose pump stops while the question asked again after a refused resolution is open installs nothing, and the tab keeps its text and its stored copy", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    goLive();
+    await settle();
+    await edit(UNSENT);
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(new ApiError(409, "stale", { code: "stale_resolution" }));
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, DISK));
+    const reloading = await askReload();
+    resolveConfirm(true);
+    await settle();
+    const again = confirmState.open ? confirmState.message : null;
+    goLive();
+    await settle();
+    lastDocSocket().deliver({ type: "moved" });
+    await settle();
+    resolveConfirm(true);
+    await reloading.done;
+    await settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+
+    expect({ again: again?.startsWith(`${PATH} changed after Reload from disk was chosen`), text: hubText(), stop: replicaReading(TAB)?.stop, said: notes.at(-1), reads: reloading.reads(), resolves: resolve.mock.calls.length, stored: storedTexts() }).toEqual({
+      again: true,
+      text: UNSENT,
+      stop: "moved",
+      said: `Reload from disk of ${PATH} was not applied: the tab's live session changed while the question was open. The tab keeps its text.`,
+      reads: 0,
+      resolves: 1,
+      stored: [UNSENT],
+    });
   });
 });
 

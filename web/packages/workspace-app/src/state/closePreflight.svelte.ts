@@ -93,6 +93,7 @@ import { discardWindowSessionLocal, retainNativeTerminalExit } from "./store.sve
 import {
   allPaneTabs,
   consumeLastMovedOutSession,
+  drainWaitsOnSaves,
   editFlushTabIds,
   flushEditsBeforeLeave,
   flushEditsToRecovery,
@@ -563,7 +564,9 @@ async function drain(op: Op, deadline: number): Promise<boolean> {
   if (waits.length > 0 || saves.length > 0) {
     const ctl = new AbortController();
     op.drain = ctl;
-    await Promise.all([...waits.map((s) => s.whenSettled(deadline, ctl.signal)), savesSettled(saves, deadline, ctl.signal)]);
+    // A save already running is left to finish while the drain waits on it (`drainWaitsOnSaves`).
+    const saving = savesSettled(saves, deadline, ctl.signal);
+    await Promise.all([...waits.map((s) => s.whenSettled(deadline, ctl.signal)), saves.length > 0 ? drainWaitsOnSaves(op.id, saving) : saving]);
     ctl.abort();
     if (op.drain === ctl) op.drain = null;
     if (!isCurrent(op)) return false;

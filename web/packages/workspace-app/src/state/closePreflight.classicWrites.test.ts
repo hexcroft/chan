@@ -21,6 +21,8 @@
 // A fake desktop answers each invoke; the real tabs, recovery copies, close
 // state and controller run on one simulated page with fake timers, and the
 // file API's write is stood in for, so a test counts each classic write.
+//
+// A save whose base is still hashing when the close begins is sent while the drain waits on it, and once the drain's budget has passed it sends nothing, under the question or the report's hold. Those tests hold the hash and count the requests the real write sends.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -55,6 +57,7 @@ afterEach(async () => {
   closePages();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -122,6 +125,20 @@ async function settled(b: Booted): Promise<void> {
 
 function named(b: Booted): string[] | undefined {
   return b.cp.closeView.question?.atRisk.map((t) => t.tabId);
+}
+
+/// A save of `t1` that waits on the hash of its base until `release`, with every request answered as an accepted write; `puts` counts the writes sent.
+async function hashingSave(b: Booted): Promise<{ release(): void; puts(): number; saving: Promise<void> }> {
+  const gate = deferred<ArrayBuffer>();
+  const digest = vi.fn(() => gate.promise);
+  vi.stubGlobal("crypto", { subtle: { digest }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+  const transport = await import("../api/transport");
+  const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(WRITTEN), { status: 200 }));
+  transport.setFetchImpl(fetch);
+  const saving = b.p.tabs.saveTab(tab(b));
+  await settled(b);
+  expect(digest).toHaveBeenCalledTimes(1);
+  return { release: () => gate.resolve(new ArrayBuffer(32)), puts: () => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length, saving };
 }
 
 function request(b: Booted, requestId: string, mode: string): void {
@@ -274,6 +291,33 @@ describe("the window's own close", () => {
       after: 2,
       saved: "typed more\n",
     });
+  });
+
+  test("a save running as it begins whose base is still hashing is sent within the drain, and the question no longer names its tab", async () => {
+    const b = await boot("typed\n");
+    const save = await hashingSave(b);
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    await vi.advanceTimersByTimeAsync(500);
+    const early = b.cp.closeView.question;
+    save.release();
+    await save.saving;
+    await settled(b);
+
+    expect({ early, named: named(b), puts: save.puts(), saved: tab(b).saved }).toEqual({ early: null, named: [], puts: 1, saved: "typed\n" });
+  });
+
+  test("a save whose base is hashed only past the drain's budget sends nothing while its question is up", async () => {
+    const b = await boot("typed\n");
+    const save = await hashingSave(b);
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settled(b);
+    const question = { named: named(b), saveSentence: b.cp.closeView.question?.saveSentence };
+    save.release();
+    await save.saving;
+    await settled(b);
+
+    expect({ question, puts: save.puts(), saved: tab(b).saved }).toEqual({ question: { named: ["t1"], saveSentence: SAVE_RUNNING }, puts: 0, saved: SAVED });
   });
 
   test("a tab opened while its question is up is held from the question that names it", async () => {
@@ -495,6 +539,33 @@ describe("a close the host asks about", () => {
       early: 0,
       reports: [["done", 0, []]],
     });
+  });
+
+  test("a save running at the request whose base is still hashing is sent within its drain, and the report names nothing at risk", async () => {
+    const b = await boot("typed\n");
+    const save = await hashingSave(b);
+    request(b, "req-1", "report_only");
+    await vi.advanceTimersByTimeAsync(500);
+    const early = host.reports().length;
+    save.release();
+    await save.saving;
+    await settled(b);
+
+    expect({ early, puts: save.puts(), reports: host.reports().map((r) => [r.phase, r.unconfirmedCount]) }).toEqual({ early: 0, puts: 1, reports: [["done", 0]] });
+  });
+
+  test("a save whose base is hashed only after the report sends nothing while the report holds the tab", async () => {
+    const b = await boot("typed\n");
+    const save = await hashingSave(b);
+    request(b, "req-1", "report_only");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settled(b);
+    const reports = host.reports().map((r) => [r.phase, r.unconfirmedCount]);
+    save.release();
+    await save.saving;
+    await settled(b);
+
+    expect({ reports, held: held(b), puts: save.puts(), saved: tab(b).saved }).toEqual({ reports: [["done", 1]], held: true, puts: 0, saved: SAVED });
   });
 
   test("a newer request ends the older one's wait on a running save at once: its timer goes and it never reports", async () => {

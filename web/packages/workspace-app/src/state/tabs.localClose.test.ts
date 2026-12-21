@@ -9,6 +9,8 @@
 // page from, also while the close waited on its own save, asks the person
 // nothing afterwards. Each page here is a fresh load over the shared jsdom
 // storage (`recoveryHarness`).
+//
+// A save whose base is still hashing as the close begins is sent while the close's drain waits on it, and once the drain's budget has passed it sends nothing, the question open or answered.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -43,6 +45,7 @@ afterEach(() => {
   closePages();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -412,6 +415,85 @@ describe("a tab's close", () => {
     await saving;
 
     expect({ saved: tab(b.p, "t1").saved, mtime: tab(b.p, "t1").savedMtimeNs }).toEqual(before);
+  });
+});
+
+describe("a tab's close over a save whose base is still hashing", () => {
+  /// A classic tab holding typed text whose save waits on the hash of its base, with every request answered as an accepted write.
+  async function hashingSave(): Promise<{ b: Booted; release(): void; puts(): number; saving: Promise<void> }> {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    vi.useFakeTimers();
+    const gate = deferred<ArrayBuffer>();
+    const digest = vi.fn(() => gate.promise);
+    vi.stubGlobal("crypto", { subtle: { digest }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+    const transport = await import("../api/transport");
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(WRITTEN), { status: 200 }));
+    transport.setFetchImpl(fetch);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    await turns();
+    expect(digest).toHaveBeenCalledTimes(1);
+    return { b, release: () => gate.resolve(new ArrayBuffer(32)), puts: () => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length, saving };
+  }
+
+  /// Answers every question the close asks with `yes`; the messages asked.
+  async function answerAll(p: Page, yes: boolean): Promise<string[]> {
+    const messages: string[] = [];
+    for (let i = 0; i < 4 && p.confirm.confirmState.open; i += 1) {
+      messages.push(p.confirm.confirmState.message);
+      p.confirm.resolveConfirm(yes);
+      await turns(80);
+    }
+    return messages;
+  }
+
+  test("sends it once hashed within the drain, and the tab closes with nothing asked", async () => {
+    const { b, release, puts, saving } = await hashingSave();
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(500);
+    release();
+    await saving;
+    await vi.advanceTimersByTimeAsync(2_000);
+    await turns(80);
+    const asked = await answerAll(b.p, false);
+    await closing;
+
+    expect({ puts: puts(), asked, open: b.p.harness.readTab("t1") !== undefined }).toEqual({ puts: 1, asked: [], open: false });
+  });
+
+  test("sends nothing once the drain's budget passed: hashed under the question, it writes nothing, and the yes closes the tab", async () => {
+    const { b, release, puts, saving } = await hashingSave();
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await turns(80);
+    const question = b.p.confirm.confirmState.open ? b.p.confirm.confirmState.message : null;
+    release();
+    await saving;
+    await turns(80);
+    const underQuestion = puts();
+    await answerAll(b.p, true);
+    await closing;
+
+    expect({ question, underQuestion, puts: puts(), open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      question: "a.md holds edits that are not confirmed saved. They will be lost. A save is still running and may still complete.",
+      underQuestion: 0,
+      puts: 0,
+      open: false,
+    });
+  });
+
+  test("sends nothing when hashed after the person closed the tab without saving", async () => {
+    const { b, release, puts, saving } = await hashingSave();
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await turns(80);
+    const asked = await answerAll(b.p, true);
+    await closing;
+    const open = b.p.harness.readTab("t1") !== undefined;
+    release();
+    await saving;
+    await turns(80);
+
+    expect({ asked: asked.length, open, puts: puts() }).toEqual({ asked: 1, open: false, puts: 0 });
   });
 });
 

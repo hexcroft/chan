@@ -5170,7 +5170,8 @@ async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true):
       );
     }
   }
-  if (waits.length > 0) await settledBy(waits, owned.deadline);
+  // A save already running is left to finish while the drain waits on it (`drainWaitsOnSaves`).
+  if (waits.length > 0) await drainWaitsOnSaves(owned.close.opId, settledBy(waits, owned.deadline));
   if ((await drained) === null) return null;
   // The drain can answer before a save it did not wait on ends, and a host
   // request that comes in between takes the page from this close. The drain
@@ -8535,6 +8536,19 @@ export function holdPageClassicWrites(opId: string, report: ReportHold | null = 
   pageHolds.set(opId, report);
 }
 
+/// The closes whose drain is waiting now on the classic saves of their tabs that were already running when they took the writes (`drainWaitsOnSaves`).
+const drainsWaitingOnSaves = new Set<string>();
+
+/// Run `wait`, the drain of the close `opId` waiting on the classic saves of its tabs that were already running as it took their writes. Such a save was admitted before the close held its tab and is left to finish: its request still goes out once its base is hashed while the wait runs (`closeRefusesSend`). Past the wait, which ends where those saves did, at the drain's deadline or at its abort, the close's hold refuses that request as any other write, since a question, a consent or a report can follow.
+export async function drainWaitsOnSaves(opId: string, wait: Promise<void>): Promise<void> {
+  drainsWaitingOnSaves.add(opId);
+  try {
+    await wait;
+  } finally {
+    drainsWaitingOnSaves.delete(opId);
+  }
+}
+
 /// A host dialog can end without notifying the page. The person's next
 /// action retires its report synchronously, before the write is tried.
 export function notePersonWrite(lifetime: string): void {
@@ -8556,11 +8570,13 @@ export function resetPageHoldsForTests(): void {
 /// Whether a close holds the classic writes of the tab of `tabLifetimeId`:
 /// its autosave arms nothing and a due one writes nothing. Reactive, so an
 /// effect that skips such a tab runs again once no close holds it.
-export function classicWriteSuspended(tabLifetimeId: string, byOp?: string): boolean {
+///
+/// The hold of a close named in `waived` does not count.
+export function classicWriteSuspended(tabLifetimeId: string, byOp?: string, waived?: ReadonlySet<string>): boolean {
   const ops = classicSuspensions.get(tabLifetimeId);
-  if (ops) for (const op of ops) if (op !== byOp) return true;
+  if (ops) for (const op of ops) if (op !== byOp && !waived?.has(op)) return true;
   for (const [op, report] of pageHolds) {
-    if (op !== byOp && (report === null || report.lifetimes.has(tabLifetimeId))) return true;
+    if (op !== byOp && !waived?.has(op) && (report === null || report.lifetimes.has(tabLifetimeId))) return true;
   }
   return false;
 }
@@ -9890,6 +9906,13 @@ function closeRefusesWrite(t: FileTab, byOp?: string): boolean {
   return untrack(() => closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp));
 }
 
+/// Whether a close refuses a classic write of `t`'s text as its request is about to go out, the write having been admitted before (`classicWriteAdmitted`). As `closeRefusesWrite`, except that the hold of a close whose drain is waiting on the tab's running save lets the request out (`drainWaitsOnSaves`): a write admitted under a hold is refused before it is built, so one that meets a hold here began before that close held the tab, which is the save the drain waits for. A barrier and a discard refuse it whatever waits.
+function closeRefusesSend(t: FileTab, byOp?: string): boolean {
+  if (untrack(() => classicWriteSuspended(t.tabLifetimeId, byOp, drainsWaitingOnSaves))) return true;
+  if (isWriteFenced(t.tabLifetimeId)) return true;
+  return untrack(() => closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp));
+}
+
 /// The tab the layout holds for the life `t` is of: null once that life
 /// closed, also where a tab reopened under its id since, which is another
 /// life. A move keeps the life and replaces the object, so what is applied
@@ -10044,9 +10067,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // the file's text: the buffer is the load's, not the text the save was
   // asked for, and nothing is written.
   if (live.loading) return null;
-  // A save asked for before a close began refusing the tab's writes writes
-  // nothing once it refuses them. From here to the request below nothing
-  // awaits, so what is checked here is what holds as the write goes out.
+  // A save asked for before a close began refusing the tab's writes writes nothing once it refuses them. The request below is checked once more after its base is hashed, just before it goes out (`classicWriteAdmitted`).
   if (closeRefusesWrite(live, byOp)) return "held";
   // The gate every classic write of a tab's text passes. A document
   // session that has not stopped for good holds the save whatever its
@@ -10459,15 +10480,10 @@ function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
     (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
 }
 
-/// Whether a classic write of `live`'s text at `path`, built over `sent`, may
-/// still go out: the tab of that life is open at that path, no close refuses
-/// its writes, and it still holds the load and the base the write was built
-/// over, with no load reading and no pump bound since
-/// (`holdsWhatWasSentOver`). Asked just before the request is sent, after
-/// its base is hashed.
+/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load and the base the write was built over, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed.
 function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?: string): boolean {
   const now = tabOfLife(live);
-  if (now === null || now.path !== path || closeRefusesWrite(now, byOp)) return false;
+  if (now === null || now.path !== path || closeRefusesSend(now, byOp)) return false;
   return holdsWhatWasSentOver(now, sent);
 }
 
@@ -13570,6 +13586,8 @@ export async function reloadChangedOnDisk(tabId: string, byOp?: string): Promise
 /// installs only over a copy of the text proved stored apart from the tab's
 /// lifetime (`loadTabContent`'s `keepsReplaced`).
 ///
+/// A yes is carried out only as the reload the question described, by the resolve route or by a load (`sessionReloads`): where the tab's live session stopped, lost its file or took the tab while the question was open, nothing is installed and the tab keeps its text.
+///
 /// A yes to a reload by a load is the person's choice over the text the
 /// question was asked over. It is carried out only while the tab is of the
 /// same life at the same path with no close refusing it (`stillChosenFor`),
@@ -13610,6 +13628,7 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     // or once a close froze it (`stillChosenFor`).
     const asked = choice.current();
     if (!asked) return;
+    if (!reloadRouteStands(asked, throughSession)) return;
     if (!sessionReloads(asked) && localEditRevision(asked.tabLifetimeId) !== editsAtQuestion) {
       notify(`Reload from disk of ${asked.path} was not applied: the tab changed while the question was open. The tab keeps its text.`);
       return;
@@ -13618,6 +13637,13 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     keepsReplaced = !throughSession && copyKept === true;
   }
   await takeDiskText(t, byOp, keepsReplaced);
+}
+
+/// Whether a Reload from disk the person said yes to still runs as its question described it, through the resolve route where `throughSession`, by a load otherwise (`sessionReloads`). A session that stopped or lost its file while the question was open would turn the yes into a load that replaces the text with no copy kept apart from the tab, and one that took the tab would turn it into a replacement of everyone's live edits; neither was asked about, so the status line says so, nothing is installed and the tab keeps its text.
+function reloadRouteStands(asked: FileTab, throughSession: boolean): boolean {
+  if (sessionReloads(asked) === throughSession) return true;
+  notify(`Reload from disk of ${asked.path} was not applied: the tab's live session changed while the question was open. The tab keeps its text.`);
+  return false;
 }
 
 /// Whether a Reload from disk of `t` goes through the resolve route: a live
@@ -13740,6 +13766,8 @@ async function takeDiskText(t: FileTab, byOp?: string, keepsReplaced = false): P
 /// a Reload chosen over it would discard text the person never saw. Where the
 /// editor has taken that text by the yes, the request names it; where it has
 /// not, the server refuses again and the page asks again.
+///
+/// The question describes the resolve route, so a yes given once the tab's live session stopped or lost its file installs nothing (`reloadRouteStands`).
 async function askReloadAgain(choice: DiskChoice): Promise<void> {
   const { path } = choice;
   const read = await readToAskAgain(path);
@@ -13753,7 +13781,7 @@ async function askReloadAgain(choice: DiskChoice): Promise<void> {
     destructive: true,
   });
   const asked = choice.current();
-  if (!ok || !asked) return;
+  if (!ok || !asked || !reloadRouteStands(asked, true)) return;
   await takeDiskText(asked, choice.byOp);
 }
 
