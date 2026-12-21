@@ -284,7 +284,7 @@ function checkStep(step: Obj, s: Schedule, at: string): void {
 function checkServerFrame(f: Obj, at: string): void {
   switch (f.type) {
     case "hello":
-      expect(f.caps, `${at}: a conforming server announces lineage`).toEqual(["lineage"]);
+      expect(f.caps, `${at}: a conforming server announces durable-ack and lineage`).toEqual(["durable-ack", "lineage"]);
       return;
     case "snapshot":
       for (const k of ["doc", "version", "epoch", "reset", "landed"]) expect(k in f, `${at}: a named snapshot carries ${k}`).toBe(true);
