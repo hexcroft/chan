@@ -213,7 +213,7 @@ impl<T: Send + 'static> Drop for DropOnPool<T> {
 pub use attachments::api_post_attachment;
 pub use build_info::api_build_info;
 pub use contacts::{api_get_contacts, api_post_contacts_import};
-pub use doc::api_doc_ws;
+pub use doc::{api_doc_sync, api_doc_ws};
 pub use drafts::{
     api_create_diagram, api_create_draft, api_discard_draft, api_draft_terminal_paths,
     api_inspect_draft, api_list_drafts, api_promote_draft,

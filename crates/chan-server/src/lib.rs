@@ -171,7 +171,7 @@ use bus::{make_progress_broadcast, make_watch_bridge};
 use routes::{
     api_backlinks, api_build_info, api_cloud_workspaces, api_create_diagram, api_create_draft,
     api_create_file, api_create_terminal, api_delete_file, api_delete_session, api_delete_terminal,
-    api_discard_draft, api_doc_ws, api_draft_terminal_paths, api_excluded_dirs_get,
+    api_discard_draft, api_doc_sync, api_doc_ws, api_draft_terminal_paths, api_excluded_dirs_get,
     api_excluded_dirs_put, api_extensions, api_fs_graph, api_fs_transfer, api_get_config,
     api_get_contacts, api_get_mentions, api_get_session, api_get_workspace, api_graph,
     api_headings, api_health, api_index_rebuild, api_index_status, api_indexing_state,
@@ -1519,6 +1519,13 @@ impl crate::standalone_watch::WatchScopeResolver for MiniScopeResolver {
 /// 2 MiB default would refuse the request before the handler reads it.
 const FS_CREATE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
+/// The body limit of `POST /api/doc/sync`, inclusive. A sync carries one
+/// socket `push`, whose inserted text arrives as JSON strings, and JSON
+/// escaping spends up to 6 bytes on one byte of text, where axum's 2 MiB
+/// default would refuse a push a socket takes. A page splits its edits into
+/// pushes at update boundaries to stay under it.
+const DOC_SYNC_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
 /// Slim sibling of [`router_with_extensions`] for a workspace-less terminal
 /// tenant.
 ///
@@ -2576,6 +2583,12 @@ fn router_with_extensions(
         // Live co-editing doc sessions: one duplex socket per (editor
         // mount, document). Wire contract pinned in routes/doc.rs.
         .route("/api/doc/ws", get(api_doc_ws))
+        // One exchange of that socket over HTTP, for a page that cannot
+        // hold one.
+        .route(
+            "/api/doc/sync",
+            post(api_doc_sync).layer(DefaultBodyLimit::max(DOC_SYNC_BODY_LIMIT)),
+        )
         // Live Excalidraw scene sessions: one duplex socket per (canvas
         // mount, scene). Wire contract pinned in routes/scene.rs.
         .route("/api/scene/ws", get(api_scene_ws))

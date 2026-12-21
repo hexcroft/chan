@@ -184,6 +184,7 @@ pub(crate) static WORKSPACE_TENANT: RouteTable = &[
     (Get, "/api/health", NonOwner),
     (Get, "/api/terminal/ws", NonOwner),
     (Get, "/api/doc/ws", NonOwner),
+    (Post, "/api/doc/sync", NonOwner),
     (Get, "/api/scene/ws", NonOwner),
     (Get, "/api/terminal/next-name", NonOwner),
     (Get, "/api/terminal/shells", NonOwner),

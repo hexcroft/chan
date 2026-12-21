@@ -2446,6 +2446,14 @@ impl DocSession {
     pub(crate) fn test_io_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.io_lock
     }
+
+    /// The session's count of flushes failed in a row and the last one's
+    /// error, for a test outside this module that checks what a flush
+    /// counted.
+    pub(crate) fn test_flush_failures(&self) -> (u32, Option<String>) {
+        let st = self.lock_state();
+        (st.flush_failures, st.last_flush_error.clone())
+    }
 }
 
 /// Flush `session` until it holds no unwritten text, folding in a disk
@@ -3236,9 +3244,10 @@ mod write_budget {
 
 use write_budget::WriteBudget;
 
-/// A registered attachment. Dropping it detaches: the outbox and
-/// cursor are removed (peers see `cursor-gone`), and the last drop
-/// stamps the detach time and requests a prompt flush.
+/// A registered attachment. Dropping it or ending it ([`Self::end`])
+/// detaches, once: the outbox and cursor are removed (peers see
+/// `cursor-gone`), and the last detach stamps the detach time and requests a
+/// prompt flush.
 pub struct DocAttachHandle {
     registry: Arc<DocRegistry>,
     session: Arc<DocSession>,
@@ -3249,6 +3258,9 @@ pub struct DocAttachHandle {
     /// The count of this attachment's [`Outbox`], read under the session's
     /// state lock.
     queued: Arc<AtomicU64>,
+    /// Whether the attach was answered incrementally, a resume, rather than
+    /// with a snapshot, a reset.
+    resumed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3259,6 +3271,22 @@ pub enum AttachError {
     Workspace(#[from] ChanError),
     #[error("doc session read task failed: {0}")]
     Task(String),
+    /// A lost base asked for a rotation that a later attach of the same
+    /// request can take and this one could not, for a cause met once the
+    /// attach has settled the session's outstanding publication: that
+    /// publication is still unresolved or its settlement still owed, the
+    /// registry's freeze was taken meanwhile, an intent stands in the record
+    /// slot once it is repaired, or the pair owes a look before its removal.
+    /// No identity changed and nothing was registered, though a settlement
+    /// attempt and a repair may have run before the refusal. A socket hears
+    /// it as `attach-failed` in the words of a [`Self::Task`] failure; the
+    /// sync route answers 503 with the sentence alone. A freeze or a move's
+    /// mark that a named attach meets at its start is refused before any
+    /// settlement as a [`Self::Task`] failure, "document is not ready", as is
+    /// a slot whose repair at arrival fails, "document history repair
+    /// failed": `attach-failed` on both transports.
+    #[error("doc session read task failed: {0}")]
+    Unsettled(&'static str),
     /// The document's recovery record would not fit its budget, so the
     /// session could not keep its unsaved text across a restart. The route
     /// answers `doc-too-large`, which stops the page's live editing.
@@ -9038,13 +9066,17 @@ impl DocSession {
     ) -> Result<SlotHeld, AttachError> {
         let (generation, mut history, record) = {
             let st = self.lock_state();
-            if matches!(st.session_state, SessionState::Removed)
-                || st.move_mark.is_some()
+            // A gone file is no state a later attach of the same request can
+            // rotate: its page learns of the removal by looking at the file.
+            if matches!(st.session_state, SessionState::Removed) {
+                return Err(AttachError::Task("document cannot be rotated".into()));
+            }
+            if st.move_mark.is_some()
                 || held.slot.look_owed
                 || held.slot.unsettled()
                 || held.slot.intent.is_some()
             {
-                return Err(AttachError::Task("document cannot be rotated".into()));
+                return Err(AttachError::Unsettled("document cannot be rotated"));
             }
             let generation = st
                 .generation
@@ -9391,6 +9423,67 @@ impl DocAttachHandle {
             panic!("expected an unused wire attachment");
         };
         rx
+    }
+
+    /// Whether the attach was answered incrementally, a resume, rather than
+    /// with a snapshot, a reset.
+    pub(crate) fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// End this attachment as dropping it does ([`Self::detach`]) and take
+    /// what its stream holds, in order, with the session it was attached to.
+    /// Every item is queued under the session's state lock through the sink
+    /// the detach removes there, so once it is gone nothing more is queued,
+    /// and the items are an exact prefix of the attachment's stream: up to
+    /// and including a terminal item where one ended it. A stream whose
+    /// receiver was taken already gives nothing.
+    pub(crate) fn end(mut self) -> Ended {
+        let live = self.detach();
+        let mut items = Vec::new();
+        if let Some(Frames::Wire(mut rx)) = self.frames.take() {
+            while let Ok(item) = rx.try_recv() {
+                items.push(item);
+            }
+        }
+        Ended {
+            items,
+            session: Arc::clone(&self.session),
+            live,
+        }
+    }
+
+    /// Remove this attachment's sink under the session's state lock: the
+    /// peers hear `cursor-gone` for its cursor, the attach count follows, and
+    /// the last detach of a session not closed stamps the detach time and asks
+    /// the flusher for a prompt flush. A sink gone already, by a supersede, a
+    /// rotation, a close or an earlier detach, leaves nothing to do, so the
+    /// detach happens once however many paths reach it. Answers whether this
+    /// call removed the sink.
+    fn detach(&self) -> bool {
+        let mut st = self.session.lock_state();
+        if st.attaches.remove(&self.attach_id).is_none() {
+            return false;
+        }
+        if st.cursors.remove(&self.attach_id).is_some() {
+            let frame = serialize(&ServerFrame::CursorGone { id: self.attach_id });
+            st.fan(&frame);
+        }
+        self.session
+            .attach_count
+            .store(st.attaches.len(), Ordering::Relaxed);
+        let last = st.attaches.is_empty();
+        if last && !self.session.closed.load(Ordering::Relaxed) {
+            self.session
+                .detached_at
+                .store(now_unix_millis(), Ordering::Relaxed);
+            st.flush_now = true;
+        }
+        drop(st);
+        if last {
+            self.registry.flush_wake.notify_one();
+        }
+        true
     }
 
     pub(crate) fn terminated(&self) -> bool {
@@ -9869,29 +9962,19 @@ impl DocAttachHandle {
 
 impl Drop for DocAttachHandle {
     fn drop(&mut self) {
-        let mut st = self.session.lock_state();
-        if st.attaches.remove(&self.attach_id).is_none() {
-            return;
-        }
-        if st.cursors.remove(&self.attach_id).is_some() {
-            let frame = serialize(&ServerFrame::CursorGone { id: self.attach_id });
-            st.fan(&frame);
-        }
-        self.session
-            .attach_count
-            .store(st.attaches.len(), Ordering::Relaxed);
-        let last = st.attaches.is_empty();
-        if last && !self.session.closed.load(Ordering::Relaxed) {
-            self.session
-                .detached_at
-                .store(now_unix_millis(), Ordering::Relaxed);
-            st.flush_now = true;
-        }
-        drop(st);
-        if last {
-            self.registry.flush_wake.notify_one();
-        }
+        self.detach();
     }
+}
+
+/// What an attachment's stream held when it ended ([`DocAttachHandle::end`]).
+pub(crate) struct Ended {
+    /// The items queued to it from its registration on, in order.
+    pub(crate) items: Vec<OutItem>,
+    /// The session it was attached to.
+    pub(crate) session: Arc<DocSession>,
+    /// Whether its sink was still registered when it ended: false where the
+    /// session had ended it first, by a supersede, a rotation or a close.
+    pub(crate) live: bool,
 }
 
 pub(crate) struct DeleteHold {
@@ -12093,9 +12176,7 @@ impl DocRegistry {
                     settle_first(&session, workspace, self_writes, session.lock_io().await).await;
                 io = Some(guard);
                 if settled.stands() {
-                    return Err(AttachError::Task(
-                        "document publication is unresolved".into(),
-                    ));
+                    return Err(AttachError::Unsettled("document publication is unresolved"));
                 }
                 let slot = session.hold_slot().await;
                 if session.closed.load(Ordering::SeqCst) {
@@ -12106,7 +12187,7 @@ impl DocRegistry {
                     .await
                     .map_err(|_| AttachError::Task("document history repair failed".into()))?;
                 if self.freezes.held() || slot.slot.unsettled() || slot.slot.intent.is_some() {
-                    return Err(AttachError::Task("document history is unsettled".into()));
+                    return Err(AttachError::Unsettled("document history is unsettled"));
                 }
                 held = Some(if request.lost(&session.lock_state()) {
                     lost = true;
@@ -12384,6 +12465,7 @@ impl DocRegistry {
             client: client.map(str::to_owned),
             terminal,
             queued,
+            resumed: incremental.is_some(),
         })
     }
 
@@ -13025,6 +13107,62 @@ pub(crate) async fn flush_session(
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
     durable
+}
+
+/// Flush `session` now, as a whole-text write does ([`flush_session`]), and
+/// answer the `flush` frame that reports it, in the forms a socket hears.
+/// The session's io lock is taken first, and what the flush asks is decided
+/// under it, before anything is written, so neither a reconcile nor a close
+/// can change the answer between the decision and the write:
+///
+/// - A session that holds a conflict is not asked to write, as
+///   [`DocRegistry::flush_path`] does not ask it: a conflict writes nothing,
+///   and asked anyway it tells every page of a failed write nobody asked them
+///   for. Its asker alone is answered the failure form with the conflict's
+///   words, and nothing is fanned or counted.
+/// - A session a close took is not asked either: the close has said what
+///   became of its text, so nothing is written, fanned or counted, and the
+///   answer is the flush state the close left, which says whether the
+///   session is dirty.
+/// - Otherwise the session is flushed under the lock already held, then its
+///   record step runs, as [`flush_session`] runs them, and the answer is
+///   built from its state after the flush: the conflict's failure form where
+///   a conflict arose meanwhile; the flush state where the flush left the
+///   file holding the text it captured; else the failure form with the last
+///   flush error; and a flush that failed and left no error, its capture
+///   outrun or a standing intent unsettled, the flush state, which says the
+///   session is dirty.
+pub(crate) async fn forced_flush_frame(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+) -> String {
+    let io = session.lock_io().await;
+    {
+        let st = session.lock_state();
+        if matches!(st.session_state, SessionState::Conflicted(_)) {
+            return flush_error_frame(CONFLICT_FLUSH_ERROR);
+        }
+        // A close stores `closed` holding the io lock, so the flag does not
+        // change while `io` is held.
+        if session.closed.load(Ordering::SeqCst) {
+            return flush_frame(&st);
+        }
+    }
+    let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
+    if let Err(error) = session.record_step(workspace, Recording::Owed).await {
+        tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+    }
+    let st = session.lock_state();
+    if matches!(st.session_state, SessionState::Conflicted(_)) {
+        flush_error_frame(CONFLICT_FLUSH_ERROR)
+    } else if durable {
+        flush_frame(&st)
+    } else if let Some(error) = &st.last_flush_error {
+        flush_error_frame(error)
+    } else {
+        flush_frame(&st)
+    }
 }
 
 /// Write or remove each session's record for its state now, before any file
@@ -23395,6 +23533,259 @@ mod tests {
                 .any(|frame| frame["type"] == "flush" && frame["error"].is_string()),
             "{seen:?}"
         );
+    }
+
+    /// The frames of a sync route's answer.
+    fn sync_frames(answer: &Value) -> Vec<Value> {
+        answer["frames"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// The sync route's forced flush asks nothing of a session that holds a
+    /// conflict: its asker alone hears the conflict's failure form, as its
+    /// answer's last frame, while the session's pages hear no failed write
+    /// and its failure count and last error stay where they were.
+    #[tokio::test]
+    async fn a_sync_flush_asks_nothing_of_a_conflicted_session_and_tells_its_asker_alone() {
+        use crate::routes::doc::tests::{note_state, post_sync};
+        let (_cfg, _root, state) = note_state();
+        let workspace = state.try_workspace().unwrap();
+        let mut peer = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "peer", None)
+            .await
+            .unwrap();
+        let mut peer_frames = peer.take_frames();
+        let session = Arc::clone(peer.session());
+        workspace.write_text("a.md", "disk").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        session.test_force_conflict("disk".into(), &stat);
+        drain(&mut peer_frames);
+        let failures = |session: &DocSession| {
+            let st = session.lock_state();
+            (st.flush_failures, st.last_flush_error.clone())
+        };
+        let before = failures(session.as_ref());
+        let (status, answer) = post_sync(
+            &state,
+            json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+        )
+        .await;
+        let heard = drain(&mut peer_frames);
+        assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+        assert_eq!(
+            sync_frames(&answer).last(),
+            Some(&json!({"type": "flush", "dirty": true, "error": CONFLICT_FLUSH_ERROR})),
+            "{answer}"
+        );
+        assert!(
+            heard.iter().all(|frame| frame["type"] != "flush"),
+            "the peer heard a flush: {heard:?}"
+        );
+        assert_eq!(failures(session.as_ref()), before);
+    }
+
+    /// A conflict the session takes while the sync route's forced flush waits
+    /// for its io lock is seen by that flush once it holds the lock, before
+    /// anything is written: its asker alone hears the conflict's failure
+    /// form, as its answer's last frame, while the session's pages hear no
+    /// failed write and its failure count and last error stay where they
+    /// were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflict_taken_while_a_sync_flush_waits_for_the_io_lock_is_told_its_asker_alone() {
+        use crate::routes::doc::tests::{note_state, post_sync};
+        let (_cfg, _root, state) = note_state();
+        let workspace = state.try_workspace().unwrap();
+        let mut peer = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "peer", None)
+            .await
+            .unwrap();
+        let mut peer_frames = peer.take_frames();
+        let session = Arc::clone(peer.session());
+        let failures = |session: &DocSession| {
+            let st = session.lock_state();
+            (st.flush_failures, st.last_flush_error.clone())
+        };
+        // The test holds the io lock, as a reconcile does while it reads.
+        let io = session.lock_io().await;
+        let answering = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                post_sync(
+                    &state,
+                    json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+                )
+                .await
+            }
+        });
+        // The lock's users: the session, the test's guard and, once the
+        // exchange's attachment ended, the forced flush waiting for it.
+        let waits = tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&session.io_lock) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(waits, "fixture: the forced flush waits for the io lock");
+        workspace.write_text("a.md", "disk").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        session.test_force_conflict("disk".into(), &stat);
+        drain(&mut peer_frames);
+        let before = failures(session.as_ref());
+        drop(io);
+        let (status, answer) = tokio::time::timeout(Duration::from_secs(10), answering)
+            .await
+            .expect("the sync answers")
+            .unwrap();
+        let heard = drain(&mut peer_frames);
+        assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+        assert_eq!(
+            sync_frames(&answer).last(),
+            Some(&json!({"type": "flush", "dirty": true, "error": CONFLICT_FLUSH_ERROR})),
+            "{answer}"
+        );
+        assert!(
+            heard.iter().all(|frame| frame["type"] != "flush"),
+            "the peer heard a flush: {heard:?}"
+        );
+        assert_eq!(failures(session.as_ref()), before);
+    }
+
+    /// A sync route's forced flush whose write fails is answered, with 200,
+    /// the flush's failure form carrying the error the session keeps.
+    #[tokio::test]
+    async fn a_sync_flush_whose_write_fails_answers_the_failure_form_with_its_error() {
+        use crate::routes::doc::tests::{note_state, post_sync};
+        let (_cfg, _root, state) = note_state();
+        let workspace = state.try_workspace().unwrap();
+        let peer = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "peer", None)
+            .await
+            .unwrap();
+        peer.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("p", json!([9, [0, "y"]]))],
+        )
+        .await
+        .unwrap();
+        peer.session().test_fail_after_preflight();
+        let (status, answer) = post_sync(
+            &state,
+            json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+        )
+        .await;
+        let error = peer
+            .session()
+            .lock_state()
+            .last_flush_error
+            .clone()
+            .expect("the failed write's error is kept");
+        assert_eq!(status, axum::http::StatusCode::OK, "{answer}");
+        assert_eq!(
+            sync_frames(&answer).last(),
+            Some(&json!({"type": "flush", "dirty": true, "error": error})),
+            "{answer}"
+        );
+    }
+
+    /// A rotation a later attach can take is told to a socket in the words
+    /// of a task's failure, byte for byte, for each of its three sentences.
+    #[test]
+    fn an_unsettled_rotation_is_told_in_the_words_of_a_task_failure() {
+        for sentence in [
+            "document publication is unresolved",
+            "document history is unsettled",
+            "document cannot be rotated",
+        ] {
+            let told = AttachError::Unsettled(sentence).to_string();
+            assert_eq!(told, AttachError::Task(sentence.into()).to_string());
+            assert_eq!(told, format!("doc session read task failed: {sentence}"));
+        }
+    }
+
+    /// Ending an attachment does what dropping it does and hands over its
+    /// stream: every item queued so far, in order; the peers hear
+    /// `cursor-gone` and the count drops; ending the last attachment of an
+    /// open session stamps the detach time and asks for a prompt flush;
+    /// nothing fanned after reaches the ended attachment; and a handle a newer
+    /// registration superseded gives its terminal item last and counts
+    /// nothing.
+    #[tokio::test]
+    async fn ending_an_attachment_detaches_it_once_and_hands_over_its_stream() {
+        let fx = fixture(&[("a.md", "hello")]);
+        let item_kinds = |items: &[OutItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| match item {
+                    OutItem::Frame(frame) => serde_json::from_str::<Value>(frame).unwrap()["type"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    OutItem::ErrorClose { reason, .. } => format!("terminal {reason}"),
+                })
+                .collect()
+        };
+        let (peer, mut peer_frames) = attach(&fx, "a.md", "peer", None).await;
+        let named = |window: &'static str, client: &'static str| {
+            fx.registry.attach_wire(
+                &fx.workspace,
+                "a.md",
+                window,
+                None,
+                Some(client),
+                None,
+                false,
+            )
+        };
+        let handle = named("w1", "c1").await.unwrap();
+        let session = Arc::clone(handle.session());
+        let id = handle.attach_id();
+        handle.cursor(1, 1);
+        peer.cursor(2, 2);
+        drain(&mut peer_frames);
+        assert_eq!(session.attach_count(), 2);
+        let ended = handle.end();
+        assert_eq!(item_kinds(&ended.items), ["snapshot", "cursor"]);
+        assert!(ended.live);
+        assert!(Arc::ptr_eq(&ended.session, &session));
+        assert_eq!(
+            drain(&mut peer_frames),
+            vec![json!({"type": "cursor-gone", "id": id})]
+        );
+        assert_eq!(session.attach_count(), 1);
+        peer.cursor(3, 3);
+        {
+            let st = session.lock_state();
+            assert!(!st.attaches.contains_key(&id) && !st.cursors.contains_key(&id));
+        }
+
+        let last = named("w2", "c2").await.unwrap();
+        drop(peer);
+        assert_eq!(session.attach_count(), 1);
+        session.detached_at.store(0, Ordering::Relaxed);
+        session.lock_state().flush_now = false;
+        let ended = last.end();
+        assert!(ended.live);
+        assert_eq!(session.attach_count(), 0);
+        assert!(session.detached_at.load(Ordering::Relaxed) > 0);
+        assert!(session.lock_state().flush_now);
+
+        let old = named("w3", "c3").await.unwrap();
+        let _newer = named("w4", "c3").await.unwrap();
+        assert_eq!(session.attach_count(), 1);
+        session.detached_at.store(0, Ordering::Relaxed);
+        let ended = old.end();
+        assert!(!ended.live);
+        assert_eq!(
+            item_kinds(&ended.items),
+            ["snapshot", "terminal superseded"]
+        );
+        assert_eq!(session.attach_count(), 1);
+        assert_eq!(session.detached_at.load(Ordering::Relaxed), 0);
     }
 
     /// A shutdown that finds the workspace cell gone flushes nothing and
@@ -38091,7 +38482,7 @@ mod tests {
             assert_eq!(record_in_store(&fx, name), Some(("conflicted", false)));
         }
 
-        use crate::routes::doc::tests::{note_state, refused_rotation};
+        use crate::routes::doc::tests::{note_state, post_sync, refused_rotation};
 
         const SELECTOR: &str = "lineage/f/a.md/record";
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38158,12 +38549,15 @@ mod tests {
             (fx, state, page)
         }
 
+        /// A socket's lost base refused with words holding `detail`: the
+        /// error frame's whole message, the page, history, text and selector
+        /// as they were.
         async fn check_refusal(
             fx: &Fixture,
             state: Arc<crate::state::AppState>,
             page: &DocAttachHandle,
             detail: &str,
-        ) {
+        ) -> String {
             let session = page.session();
             let image = session.lock_state().image.clone();
             let path = fx
@@ -38173,11 +38567,12 @@ mod tests {
                 .root()
                 .join(SELECTOR);
             let bytes = std::fs::read(&path).unwrap();
-            refused_rotation(state, &image.id, detail).await;
+            let message = refused_rotation(state, &image.id, detail).await;
             assert!(!page.terminated());
             assert_eq!(session.lock_state().image, image);
             assert_eq!(session.lock_state().text, "one note\nX");
             assert_eq!(std::fs::read(path).unwrap(), bytes);
+            message
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38190,13 +38585,113 @@ mod tests {
             let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
                 std::fs::write(&at, "another writer")
             });
-            check_refusal(&fx, state, &page, "document publication is unresolved").await;
+            let message =
+                check_refusal(&fx, state, &page, "document publication is unresolved").await;
+            assert_eq!(
+                message,
+                "doc session read task failed: document publication is unresolved"
+            );
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
             assert_eq!(
                 intent_in_store(&fx, "a.md"),
                 Some(journal::Intent::of(1, "one note\nX"))
             );
+        }
+
+        /// The sync route's answer to the same lost base: 503 with the
+        /// refusal's words and no frame, the history, its receipts, the
+        /// selector and the standing intent as they were, and the page of
+        /// the same client not superseded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_unresolved_publication_over_sync() {
+            let (fx, state, page) = numbered_note().await;
+            let _seam = WriterSeam::new(&fx, "a.md", At::Publish, false);
+            assert!(!bounded(flush_alone(page.session(), &fx)).await);
+            assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
+            let at = fx.root.path().join("a.md");
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
+                std::fs::write(&at, "another writer")
+            });
+            let session = page.session();
+            let image = session.lock_state().image.clone();
+            let selector = fx
+                .workspace
+                .editor_sessions()
+                .unwrap()
+                .root()
+                .join(SELECTOR);
+            let bytes = std::fs::read(&selector).unwrap();
+            let (status, answer) = post_sync(
+                &state,
+                json!({
+                    "path": "a.md", "w": "win-1", "client": "c1", "epoch": image.id,
+                    "version": 1, "snapshot": 1, "base_sha256": "0".repeat(64),
+                }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{answer}"
+            );
+            assert_eq!(
+                answer,
+                json!({"error": "document publication is unresolved"})
+            );
+            assert_eq!(looks.load(Ordering::SeqCst), 1);
+            assert!(!page.terminated());
+            assert_eq!(session.lock_state().image, image);
+            assert_eq!(session.lock_state().text, "one note\nX");
+            assert_eq!(std::fs::read(selector).unwrap(), bytes);
+            assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
+            assert_eq!(
+                intent_in_store(&fx, "a.md"),
+                Some(journal::Intent::of(1, "one note\nX"))
+            );
+        }
+
+        /// A lost base whose attach meets the registry's freeze, taken while
+        /// the attach settles the standing intent, past the attach's first
+        /// look at the freeze: the sync route answers 503 with the refusal's
+        /// sentence, and the history keeps its identity and its page.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lineage_extra_freeze_over_sync() {
+            let (fx, state, page) = numbered_note().await;
+            let _seam = WriterSeam::new(&fx, "a.md", At::Publish, false);
+            assert!(!bounded(flush_alone(page.session(), &fx)).await);
+            assert_eq!(note(page.session()), Some(IntentNote::MaybePublished));
+            let holds = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let held = Arc::clone(&holds);
+            let registry = Arc::clone(&fx.registry);
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, "a.md", move |_| {
+                held.lock().unwrap().push(registry.freeze());
+                Ok(())
+            });
+            let session = page.session();
+            let image = session.lock_state().image.clone();
+            let (status, answer) = post_sync(
+                &state,
+                json!({
+                    "path": "a.md", "w": "win-1", "client": "c1", "epoch": image.id,
+                    "version": 1, "snapshot": 1, "base_sha256": "0".repeat(64),
+                }),
+            )
+            .await;
+            let frozen = holds.lock().unwrap().len();
+            holds.lock().unwrap().clear();
+            assert_eq!(
+                (status, &answer),
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"error": "document history is unsettled"})
+                ),
+                "{answer}"
+            );
+            assert!(frozen >= 1 && looks.load(Ordering::SeqCst) >= 1);
+            assert!(!page.terminated());
+            assert_eq!(session.lock_state().image.id, image.id);
+            assert_eq!(session.lock_state().text, "one note\nX");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -38273,7 +38768,7 @@ mod tests {
                 true,
             ))
             .await;
-            assert!(matches!(answer, Err(AttachError::Task(_))));
+            assert!(matches!(answer, Err(AttachError::Unsettled(_))));
             assert_eq!(looks.load(Ordering::SeqCst), 1);
             assert!(!handle.terminated());
             assert_eq!(session.epoch(), epoch);
