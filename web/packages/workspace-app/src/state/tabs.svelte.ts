@@ -13338,6 +13338,11 @@ export async function reloadChangedOnDisk(tabId: string, byOp?: string): Promise
 /// stale authority right back -- while classic tabs simply re-fetch.
 /// Prompts before discarding unsaved edits or a conflict's authority
 /// side.
+///
+/// A tab a pump holds has its text stored as its recovery copy before
+/// anything is asked, so a reload never takes its only copy; where the
+/// reload is a load (the pump stopped or lost its file), the question says
+/// whether that copy is kept.
 export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise<void> {
   if (barrierRefusesTab(tabId, byOp)) return;
   const before = findFileTabById(tabId);
@@ -13346,6 +13351,7 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
+  const copyKept = replicaReadingOf(t) === null ? null : storeCopyNow(t.tabLifetimeId).stored;
   if (holdsOnlyCopyText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
     const choice = diskQuestion(t, byOp);
     const throughSession = sessionReloads(t);
@@ -13353,9 +13359,13 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
       title: "Reload from disk?",
       message: throughSession
         ? DOC_DISK_CONFLICT_BODY
-        : holdsUnsavedText(t)
-          ? "Unsaved changes in this tab will be replaced by the file on disk."
-          : "This tab's text, which may be its only copy, will be replaced by the file on disk.",
+        : copyKept !== null
+          ? copyKept
+            ? "This tab's text will be replaced by the file on disk. It stays available as a recovery copy."
+            : "This tab's text could not be kept as a recovery copy and will be replaced by the file on disk."
+          : holdsUnsavedText(t)
+            ? "Unsaved changes in this tab will be replaced by the file on disk."
+            : "This tab's text, which may be its only copy, will be replaced by the file on disk.",
       confirmLabel: throughSession ? "Use disk text (replace everyone's live edits)" : "Reload",
       destructive: true,
     });

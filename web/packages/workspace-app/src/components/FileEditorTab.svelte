@@ -83,6 +83,9 @@
     saveGoneDraftAsNewDraft,
     closeTab,
     chooseFirstAttachForTab,
+    exportReplicaCopy,
+    tabLabel,
+    type ReplicaExport,
     DOC_OVERWRITE_READ_ONLY,
     tabSendsNothing,
     dismissExternalChange,
@@ -145,6 +148,7 @@
     setTransientStatus,
     surfaceThemeOverride,
     ui,
+    uiPrompt,
   } from "../state/store.svelte";
   import {
     openInActivePane,
@@ -193,7 +197,11 @@
     openTabMenu,
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
-  import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { registerFocusProbe, replicaFlagOn, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { notify } from "../state/notify.svelte";
+  import { downloadReplicaText } from "../state/docSyncReplica.svelte";
+  import type { PumpReading } from "../state/replica/pump";
+  import type { StopReason } from "../state/replica/replica";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
   import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
@@ -715,15 +723,124 @@
       ? `loading ${formatSize(tab.loadProgress.loadedBytes)} / ${formatSize(tab.loadProgress.totalBytes)}`
       : "loading...",
   );
+  /// The reading of the pump that holds this tab's text, or null where none
+  /// does (a classic tab, a hub with replica sync off, a pump bound to an
+  /// earlier life of this id). A pumped tab's banner and save line read it
+  /// alone: the load's legacy fields and the legacy session's banners say
+  /// nothing of what its pump holds.
+  const replicaReading = $derived(replicaReadingOf(tab));
+  const pumped = $derived(replicaReading !== null);
+
+  const STILL_IN_TAB = "Your text is still in this tab.";
+  const STOP_TEXT: Record<StopReason, string> = {
+    "older-server": "This server cannot keep live edits for this file.",
+    moved: "This file moved on the server.",
+    "version-overflow": "The server cannot record more edits for this file.",
+    crlf: "This file has Windows line endings, which live editing does not keep.",
+  };
+
+  type ReplicaBanner = { text: string; reload?: true; copy?: true; download?: true; close?: true };
+
+  /// The one banner a pumped tab shows. What ends live editing for this load
+  /// ranks first, then what holds its edits back from the server, then what
+  /// only delays the disk write. A flush error and a conflict offer nothing:
+  /// the server holds the edits either way, and a Save reports them again.
+  const replicaBanner = $derived.by((): ReplicaBanner | null => {
+    const r = replicaReading;
+    if (r === null) return null;
+    if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
+    if (r.missing) return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, copy: true, download: true, close: true };
+    if (r.recordFailure !== null) {
+      return { text: `The server could not record your edits: ${r.recordFailure}. Retrying.`, copy: true, download: true };
+    }
+    if (r.sizeBlocked === "over-budget") {
+      return { text: "This text is larger than the server keeps live. Shorten it, or save a copy.", copy: true, download: true };
+    }
+    if (r.sizeBlocked !== null) {
+      return { text: `This browser could not store what it needs to send this change. ${STILL_IN_TAB}`, download: true };
+    }
+    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
+    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
+    if (r.exchangeRefused !== null) {
+      return { text: `The server refused this tab's edits (HTTP ${r.exchangeRefused}). ${STILL_IN_TAB}`, copy: true, download: true };
+    }
+    return null;
+  });
+
+  /// The name a copy is offered under: the file's name with " copy" before
+  /// its extension, in the same folder.
+  function copyPathFor(path: string): string {
+    const dot = path.lastIndexOf(".");
+    return dot > path.lastIndexOf("/") + 1 ? `${path.slice(0, dot)} copy${path.slice(dot)}` : `${path} copy`;
+  }
+
+  const COPY_REFUSALS: Record<Extract<ReplicaExport, { kind: "refused" }>["why"], string> = {
+    "no-replica": "this tab no longer holds live text",
+    busy: "another copy of this tab is still being saved",
+    held: "a close holds this tab's writes",
+    input: "the editor is still taking input",
+  };
+
+  function copyOutcome(path: string, result: ReplicaExport): string {
+    switch (result.kind) {
+      case "created":
+        return result.current
+          ? `Saved a copy of ${tabLabel(tab)} to ${path}.`
+          : `Saved a copy of ${tabLabel(tab)} to ${path}. This tab changed after the copy was taken.`;
+      case "exists":
+        return `${path} already exists. Nothing was written.`;
+      case "too-large":
+        return `The copy was not saved: this text is too large for this server. Nothing was written.`;
+      case "uncertain":
+        return `The copy to ${path} may or may not exist: the server did not answer.`;
+      case "failed":
+        return `The copy to ${path} failed: ${result.reason}.`;
+      case "refused":
+        return `The copy was not saved: ${COPY_REFUSALS[result.why]}. Nothing was sent.`;
+    }
+  }
+
+  /// Save a copy writes the tab's text to another file by one exclusive
+  /// create and says what came of it. The tab's own path takes no write, the
+  /// tab keeps its text, queue and recovery copy, and nothing is retried.
+  async function saveReplicaCopy(): Promise<void> {
+    const answer = (await uiPrompt("Save a copy as", copyPathFor(tab.path)))?.trim() ?? "";
+    if (answer === "") return;
+    if (answer === tab.path) {
+      notify(`The copy was not saved: ${answer} is this tab's own file. Nothing was written.`);
+      return;
+    }
+    notify(copyOutcome(answer, await exportReplicaCopy(tab.id, answer)));
+  }
+
+  /// Download saves the text this tab holds, never the server's copy, which
+  /// can lack edits the pump has not settled.
+  async function downloadReplica(): Promise<void> {
+    const failure = await downloadReplicaText(tab.id);
+    if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
+  }
+
+  /// A pumped tab's line reads its pump's reading: none while saved;
+  /// otherwise the reason a held Save left, or, with no transport to the
+  /// server usable, that there is none. A stop and a missing file read
+  /// offline by themselves, and their banners say why.
+  function replicaNotSaved(r: PumpReading): string | null {
+    if (r.status === "saved") return null;
+    if (tab.saveError) return tab.saveError;
+    return r.status === "offline" && r.stop === null && !r.missing ? "there is no connection to the server" : null;
+  }
+
   /// Why the buffer was not saved, while the file lacks it: the tab differs
   /// from what it last saved, or a live session holds what it could not
   /// write (its confirmed text counts as saved, so the tab is clean).
   const notSaved = $derived(
-    tab.diskConflicted && !tab.doc?.firstAttachChoice
-      ? DOC_SAVE_SENTENCES.diskConflict
-      : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
-        ? DOC_SAVE_SENTENCES.classicRefusal
-        : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
+    replicaReading !== null
+      ? replicaNotSaved(replicaReading)
+      : tab.diskConflicted && !tab.doc?.firstAttachChoice
+        ? DOC_SAVE_SENTENCES.diskConflict
+        : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
+          ? DOC_SAVE_SENTENCES.classicRefusal
+          : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
 
   const saveLine = $derived(notSaved === null ? null : formatSaveErrorLine(notSaved));
@@ -1623,7 +1740,29 @@
          line), a copy that is not kept says so. -->
     <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
-  {#if tab.externalChange && !isDocAttached(tab) && !tab.diskConflicted}
+  {#if replicaBanner}
+    <!-- A pumped tab's one banner, in place of the legacy session's: why
+         its edits stop, wait or stay off the disk, with the ways out that
+         keep its text. Reuses the recovery-banner palette + layout. -->
+    <div class="recovery-banner" role="alert">
+      <span class="recovery-banner-text">{replicaBanner.text}</span>
+      {#if replicaBanner.reload}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>
+          Reload
+        </button>
+      {/if}
+      {#if replicaBanner.copy}
+        <button type="button" class="recovery-banner-btn" onclick={() => void saveReplicaCopy()}>Save a copy</button>
+      {/if}
+      {#if replicaBanner.download}
+        <button type="button" class="recovery-banner-btn" onclick={() => void downloadReplica()}>Download</button>
+      {/if}
+      {#if replicaBanner.close}
+        <button type="button" class="recovery-banner-btn" onclick={doCloseTab}>Close</button>
+      {/if}
+    </div>
+  {/if}
+  {#if !pumped && tab.externalChange && !isDocAttached(tab) && !tab.diskConflicted}
     <!-- An external (non-self) write to this file landed on disk
          while the tab is open. We never auto-reload (that would
          replace the buffer and snap the caret to 1:1 mid-edit); the
@@ -1652,7 +1791,7 @@
       </button>
     </div>
   {/if}
-  {#if tab.doc?.firstAttachChoice}
+  {#if !pumped && tab.doc?.firstAttachChoice}
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
         {DOC_CHOICE_COPY[tab.doc.choiceReason ?? "first_attach"].banner}
@@ -1676,12 +1815,12 @@
       </button>
     </div>
   {/if}
-  {#if tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
+  {#if !pumped && tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">The server has not answered yet. Your text is still in this tab. Reconnecting...</span>
     </div>
   {/if}
-  {#if tab.diskConflicted && !tab.doc?.firstAttachChoice}
+  {#if !pumped && tab.diskConflicted && !tab.doc?.firstAttachChoice}
     <!-- The live session's authority and an external disk write both
          changed the same region: the server paused flushing and holds
          both sides. Not dismissable -- the divergence is real until
