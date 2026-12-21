@@ -1648,7 +1648,7 @@ pub(super) mod index {
             self.lock().rows.get(path).is_some_and(|row| row.damaged)
         }
 
-        pub(super) fn preserved(&self, path: &str) {
+        pub(crate) fn preserved(&self, path: &str) {
             self.lock().edit(path, |row| row.damaged = false);
         }
 

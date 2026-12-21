@@ -9344,6 +9344,10 @@ fn load_marked(
         let key = lineage::Key::new(path)?;
         if matches!(key.read(&store)?, lineage::Metadata::Damaged) {
             key.quarantine(workspace.editor_sessions()?)?;
+            // The damage is set aside whether or not the rest of this load
+            // retires the pair: a row left damaged would count as persisted
+            // and refuse retirement over metadata no longer at its name.
+            index.preserved(path);
         }
         Ok(())
     });
@@ -17105,6 +17109,56 @@ mod tests {
             let session = load(&fx).unwrap();
             assert_ne!(session.epoch(), old.id);
             assert_ne!(session.epoch(), owned.id);
+        }
+
+        /// A marked path's load sets its damaged lineage aside before it
+        /// keeps the pair's text as a draft, and the history's row is then no
+        /// longer damaged, even where the draft's removal of the pair fails
+        /// and the load is refused: a damaged row counts as persisted and
+        /// refuses retirement over metadata that is already set aside.
+        #[test]
+        fn a_marked_load_that_sets_damaged_lineage_aside_clears_the_rows_damage() {
+            let fx = fixture(&[("a.md", "base")]);
+            let record = record_of(
+                "a.md",
+                "local",
+                "base",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            recovery::store(&fx.workspace, &record).unwrap();
+            let store = fx.workspace.editor_sessions().unwrap();
+            store
+                .write_atomic_stream(
+                    "lineage/f/a.md/record",
+                    chan_workspace::AtomicWriteKind::Bytes,
+                    |sink| sink.write_chunk(b"broken"),
+                )
+                .unwrap();
+            drop(recovery::ArmedMark::arm(&fx.workspace, "a.md"));
+            let index = &fx.registry.histories;
+            index.inventory(&fx.workspace).unwrap();
+            assert!(
+                index.damaged("a.md"),
+                "fixture: the inventory finds the history damaged"
+            );
+            let (fault, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+            let loaded = load(&fx);
+            drop(fault);
+            let key = lineage::Key::new("a.md").unwrap();
+            assert_eq!(
+                (
+                    loaded.is_err(),
+                    fired.load(Ordering::SeqCst),
+                    store.list("lineage/bad").unwrap().records.len(),
+                    matches!(key.read(store).unwrap(), lineage::Metadata::Missing),
+                    recovery::marked(&fx.workspace, "a.md"),
+                    index.damaged("a.md"),
+                ),
+                (true, 1, 1, true, true, false),
+                "(the load refused, the draft's removal of the pair failed, the lineage set \
+                 aside, none left at its name, the path still marked, the row damaged)"
+            );
         }
 
         #[test]
