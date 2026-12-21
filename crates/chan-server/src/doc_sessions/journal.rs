@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::changes::{self, ApplyError, Effect, Folded, UpdateJson};
+use super::lineage::{self, Eviction};
 
 /// The most batches one journal holds, as many as the update log's ring
 /// holds updates.
@@ -57,6 +58,23 @@ impl Intent {
     }
 }
 
+/// Wire spelling of an update on disk. A legacy entry has no sequence.
+#[derive(Debug, Serialize, Deserialize)]
+struct Entry<'a> {
+    #[serde(flatten)]
+    update: Cow<'a, UpdateJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Sighting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eviction: Option<Eviction>,
+}
+
 /// One frame's payload.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
@@ -67,7 +85,9 @@ enum Payload<'a> {
     },
     Batch {
         base: u64,
-        updates: Cow<'a, [UpdateJson]>,
+        updates: Vec<Entry<'a>>,
+        #[serde(flatten)]
+        sighting: Sighting,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
@@ -111,19 +131,40 @@ pub(crate) fn start(id: &str, base: u64) -> Result<Vec<u8>, FrameRefused> {
 /// The `batch` frame of `updates` accepted at version `base`, which make
 /// `text`; the frame carries `text`'s SHA-256 while it is within
 /// [`HASHED_TEXT_LIMIT`] bytes. A batch with no update is refused.
+#[cfg(test)]
 pub(crate) fn batch_frame(
     base: u64,
     updates: &[UpdateJson],
     text: &str,
 ) -> Result<Vec<u8>, FrameRefused> {
+    accepted_batch(base, updates, text, None, Sighting::default())
+}
+
+/// Called only after admission has checked every sequence number. Retain
+/// each number on its own entry so replay and the wire have one meaning.
+pub(super) fn accepted_batch(
+    base: u64,
+    updates: &[UpdateJson],
+    text: &str,
+    first: Option<u64>,
+    sighting: Sighting,
+) -> Result<Vec<u8>, FrameRefused> {
     if updates.is_empty() {
         return Err(FrameRefused::EmptyBatch);
     }
-    let sha256 = (text.len() <= HASHED_TEXT_LIMIT).then(|| sha256_hex(text.as_bytes()));
+    let updates = updates
+        .iter()
+        .enumerate()
+        .map(|(offset, update)| Entry {
+            update: Cow::Borrowed(update),
+            seq: first.map(|n| n + offset as u64),
+        })
+        .collect();
     encode(&Payload::Batch {
         base,
-        updates: Cow::Borrowed(updates),
-        sha256,
+        updates,
+        sighting,
+        sha256: lineage::text_hash(text),
     })
 }
 
@@ -153,7 +194,7 @@ fn encode(payload: &Payload<'_>) -> Result<Vec<u8>, FrameRefused> {
     Ok(journal_frames::frame(&serde_json::to_vec(payload)?)?)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         let _ = write!(out, "{byte:02x}");
@@ -240,9 +281,20 @@ pub(crate) enum Judgement {
     Replayed(Replayed),
 }
 
+/// The verified suffix is bounded by the journal byte limit. Keep the
+/// text proof for each batch end, even when that batch predates receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub updates: Vec<UpdateJson>,
+    pub sequences: Vec<Option<u64>>,
+    pub hash: Option<String>,
+    pub sighting: Sighting,
+}
+
 /// A journal replayed over its record's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Replayed {
+    pub(super) suffix: Vec<Batch>,
     /// The text after the batches and its UTF-16 length, or
     /// [`Effect::Unchanged`] where no batch changed the record's text.
     pub(crate) text: Effect,
@@ -305,7 +357,8 @@ pub(crate) fn judge(bytes: &[u8], record: Option<&RecordView<'_>>) -> Judgement 
             conflict_version: record.conflicted.then_some(head.version),
             text: head.text,
             version: head.version,
-            batches: head.batches,
+            batches: head.suffix.len(),
+            suffix: head.suffix,
             bytes: walk.covered,
             damaged_after: walk.end == End::Damaged,
             intent: head.intent,
@@ -353,7 +406,7 @@ fn owner(payloads: &[&[u8]], record: &RecordView<'_>) -> Option<Result<u64, Stri
 struct Head {
     text: Effect,
     version: u64,
-    batches: usize,
+    suffix: Vec<Batch>,
     intent: Option<Intent>,
 }
 
@@ -368,7 +421,7 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
     }
     let mut text = Effect::Unchanged;
     let mut version = record.version;
-    let mut batches = 0;
+    let mut suffix = Vec::new();
     // The last batch's hash, and the last intent or cancel; `None` where the
     // journal has none.
     let mut last_hash: Option<Option<String>> = None;
@@ -383,8 +436,13 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
             Payload::Batch {
                 base,
                 updates,
+                sighting,
                 sha256,
             } => {
+                let (updates, sequences): (Vec<_>, Vec<_>) = updates
+                    .into_iter()
+                    .map(|e| (e.update.into_owned(), e.seq))
+                    .unzip();
                 if base != version {
                     return Err(format!(
                         "the batch in frame {n} is based on version {base} and the text is at version {version}"
@@ -414,7 +472,16 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
                     text = Effect::Changed(applied);
                 }
                 version = advanced.version;
-                batches += 1;
+                let hash = lineage::text_hash(match &text {
+                    Effect::Unchanged => record.text,
+                    Effect::Changed(applied) => &applied.text,
+                });
+                suffix.push(Batch {
+                    updates,
+                    sequences,
+                    hash,
+                    sighting,
+                });
                 last_hash = Some(sha256);
             }
             Payload::Intent(found) => intent = Some(Some(found)),
@@ -441,7 +508,7 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
     Ok(Head {
         text,
         version,
-        batches,
+        suffix,
         intent: intent.unwrap_or_else(|| record.intent.cloned()),
     })
 }
@@ -578,10 +645,12 @@ mod tests {
             base,
             updates,
             sha256,
+            ..
         }) = serde_json::from_slice::<Payload<'_>>(changed_payload)
         else {
             panic!("the changed payload is no batch");
         };
+        let updates: Vec<_> = updates.into_iter().map(|e| e.update.into_owned()).collect();
         assert_eq!(updates[0].client_id, "peer7");
         let advanced = advance(
             TEXTS[1],
@@ -657,7 +726,8 @@ mod tests {
         let mut bytes = start(ID, 3).expect("start");
         bytes.extend(frame_of(&Payload::Batch {
             base: 3,
-            updates: Cow::Owned(Vec::new()),
+            updates: Vec::new(),
+            sighting: Sighting::default(),
             sha256: Some(sha256_hex(b"x")),
         }));
         let reason = damage(judge(&bytes, Some(&record(Some(ID), 3, "x"))));
@@ -670,7 +740,11 @@ mod tests {
         let unhashed = |base: u64, update: UpdateJson| {
             frame_of(&Payload::Batch {
                 base,
-                updates: Cow::Owned(vec![update]),
+                updates: vec![Entry {
+                    update: Cow::Owned(update),
+                    seq: None,
+                }],
+                sighting: Sighting::default(),
                 sha256: None,
             })
         };
@@ -685,7 +759,11 @@ mod tests {
         bytes.extend(unhashed(0, edit("a", "", "x")));
         bytes.extend(frame_of(&Payload::Batch {
             base: 1,
-            updates: Cow::Owned(vec![edit("a", "x", "xy")]),
+            updates: vec![Entry {
+                update: Cow::Owned(edit("a", "x", "xy")),
+                seq: None,
+            }],
+            sighting: Sighting::default(),
             sha256: Some(sha256_hex(b"not the text")),
         }));
         bytes.extend(batch_frame(2, &[edit("a", "xy", "xyz")], "xyz").expect("batch"));
@@ -694,7 +772,11 @@ mod tests {
         let mut bytes = start(ID, 0).expect("start");
         bytes.extend(frame_of(&Payload::Batch {
             base: 0,
-            updates: Cow::Owned(vec![edit("a", "", "x")]),
+            updates: vec![Entry {
+                update: Cow::Owned(edit("a", "", "x")),
+                seq: None,
+            }],
+            sighting: Sighting::default(),
             sha256: Some(sha256_hex(b"y")),
         }));
         let reason = damage(judge(&bytes, Some(&view)));
@@ -890,7 +972,11 @@ mod tests {
         let mut bytes = start(ID, 0).expect("start");
         bytes.extend(frame_of(&Payload::Batch {
             base: 0,
-            updates: Cow::Owned(vec![split]),
+            updates: vec![Entry {
+                update: Cow::Owned(split),
+                seq: None,
+            }],
+            sighting: Sighting::default(),
             sha256: Some(sha256_hex(text.as_bytes())),
         }));
         let reason = damage(judge(&bytes, Some(&record(Some(ID), 0, text))));

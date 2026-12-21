@@ -1347,14 +1347,6 @@ mod tests {
         for rename_fails in [true, false] {
             let (_cfg, root, state) = board_state();
             let workspace = state.try_workspace().unwrap();
-            if rename_fails {
-                workspace
-                    .write_text(
-                        "c.excalidraw",
-                        r#"{"type":"excalidraw","version":2,"source":"taken","elements":[],"appState":{},"files":{}}"#,
-                    )
-                    .unwrap();
-            }
             let (address, server) = serve(state.clone()).await;
             let mut board = dial(address, "b.excalidraw").await;
             assert_eq!(next_frame(&mut board).await["type"], "hello");
@@ -1364,6 +1356,16 @@ mod tests {
                 crate::routes::files::move_rename_hold::hold(workspace.root(), "b.excalidraw");
             let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
             assert!(held.entered(), "fixture: the move reaches its seam");
+            // A collision at preflight would leave the board free to edit.
+            // Occupy the destination while the move holds the source.
+            if rename_fails {
+                workspace
+                    .write_text(
+                        "c.excalidraw",
+                        r#"{"type":"excalidraw","version":2,"source":"taken","elements":[],"appState":{},"files":{}}"#,
+                    )
+                    .unwrap();
+            }
             board
                 .send(tokio_tungstenite::tungstenite::Message::text(push.clone()))
                 .await

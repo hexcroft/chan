@@ -472,6 +472,19 @@ impl RootedFs {
                     .map_err(|error| map_cap_err(error, rel_path))?;
             }
         }
+        let target_dir = self.writable_folder(rel_path)?;
+        let probe =
+            fs_ops::AtomicWriteTemp::new(&*target_dir, fs_ops::AtomicWriteDestination::Replace)
+                .map_err(|error| map_cap_err(error, rel_path))?;
+        probe
+            .close()
+            .map_err(|error| map_cap_err(error, rel_path))?;
+        Ok(())
+    }
+
+    /// A reader can inspect permissions without creating the destination
+    /// directory or putting a temporary in it for the watcher to observe.
+    fn writable_folder(&self, rel_path: &std::path::Path) -> Result<Arc<cap_std::fs::Dir>> {
         let parent = rel_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty());
@@ -494,12 +507,12 @@ impl RootedFs {
                     .display()
             )));
         }
-        let probe =
-            fs_ops::AtomicWriteTemp::new(&*target_dir, fs_ops::AtomicWriteDestination::Replace)
-                .map_err(|error| map_cap_err(error, rel_path))?;
-        probe
-            .close()
-            .map_err(|error| map_cap_err(error, rel_path))?;
+        Ok(target_dir)
+    }
+
+    pub(crate) fn writable_hint(&self, rel: &str) -> Result<()> {
+        self.writable_target(rel)?;
+        self.writable_folder(&self.rel(rel)?)?;
         Ok(())
     }
 
@@ -805,10 +818,12 @@ impl RootedFs {
     /// still names `folder` once the body is synced. A path that names
     /// another folder by then, or none, publishes nothing and is
     /// [`ChanError::WriteConflict`], [`fs_ops::Published::No`]
-    /// ([`fs_ops::stream_and_publish_into`]).
+    /// ([`fs_ops::stream_and_publish_into`]). The caller owns the no-follow
+    /// walk, including the final check and any text sniff at the leaf.
     pub(crate) fn write_atomic_stream_into<F>(
         &self,
         folder: &cap_std::fs::Dir,
+        still_named: impl Fn() -> bool,
         rel: &str,
         kind: AtomicWriteKind,
         feed: F,
@@ -817,7 +832,7 @@ impl RootedFs {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         self.write_reported_in(
-            Some(folder),
+            Some((folder, &still_named)),
             rel,
             kind,
             fs_ops::Publication::Replace,
@@ -826,11 +841,36 @@ impl RootedFs {
         )
     }
 
+    /// Check a sidecar target from the folder the store has already opened.
+    /// The exclusive create of the actual temporary tests write permission.
+    pub(crate) fn writable_in(
+        &self,
+        folder: &cap_std::fs::Dir,
+        path: &std::path::Path,
+    ) -> Result<WritableFile> {
+        self.ensure_root_available()?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?;
+        let stat = match folder.symlink_metadata(leaf) {
+            Ok(metadata) => Some(writable_target_stat(&metadata, path)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(map_cap_err(error, path)),
+        };
+        if folder.dir_metadata()?.permissions().readonly() {
+            return Err(ChanError::Io(format!(
+                "destination directory is read-only: {}",
+                path.parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .display()
+            )));
+        }
+        Ok(WritableFile { stat })
+    }
+
     /// The write of both: into `folder` where the caller holds one, else
     /// into the folder the path names when the write opens it.
     fn write_reported_in<F>(
         &self,
-        folder: Option<&cap_std::fs::Dir>,
+        folder: Option<(&cap_std::fs::Dir, &dyn Fn() -> bool)>,
         rel: &str,
         kind: AtomicWriteKind,
         publication: fs_ops::Publication,
@@ -841,47 +881,59 @@ impl RootedFs {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         use fs_ops::WriteFailure;
-        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
+        if folder.is_none() && kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
             return Err(WriteFailure::none(ChanError::NotEditableText(
                 rel.to_string(),
             )));
         }
-        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
+        let path = self.rel(rel).map_err(WriteFailure::none)?;
+        let writable = match folder {
+            Some((folder, _)) => self.writable_in(folder, &path),
+            None => self.ensure_writable(rel),
+        }
+        .map_err(WriteFailure::none)?;
         let destination = if writable.stat.is_some() {
             fs_ops::AtomicWriteDestination::Replace
         } else {
             fs_ops::AtomicWriteDestination::Create
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
-        let (dir, rel_path) = self.resolve_io(rel).map_err(WriteFailure::none)?;
-        let point = self.root_look();
-        let written = match folder {
-            None => fs_ops::stream_and_publish_as(
-                &dir,
-                &rel_path,
-                destination,
-                kind,
-                policy.limit,
-                policy.validate_utf8,
-                publication,
-                durability,
-                &point,
-                feed,
-            ),
-            Some(folder) => fs_ops::stream_and_publish_into(
-                &dir,
-                folder,
-                &rel_path,
-                destination,
-                kind,
-                policy.limit,
-                policy.validate_utf8,
-                publication,
-                durability,
-                &point,
-                feed,
-            ),
+        let root = self.dir();
+        let (dir, target, point) = match folder {
+            None => (&*root, path.as_path(), self.root_look()),
+            Some((folder, still_named)) => {
+                // A sidecar path can exceed the OS path limit. Only the
+                // leaf goes to the writer, with the full walk at commit.
+                let leaf = path
+                    .file_name()
+                    .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
+                let root = &root;
+                let path = &path;
+                let point = fs_ops::PublishPoint {
+                    step: Box::new(|| {}),
+                    root_named: Box::new(move |_| {
+                        if !self.root_path_names(root)? || !still_named() {
+                            return Ok(false);
+                        }
+                        self.writable_in(folder, path)?;
+                        Ok(true)
+                    }),
+                };
+                (folder, std::path::Path::new(leaf), point)
+            }
         };
+        let written = fs_ops::stream_and_publish_as(
+            dir,
+            target,
+            destination,
+            kind,
+            policy.limit,
+            policy.validate_utf8,
+            publication,
+            durability,
+            &point,
+            feed,
+        );
         written.map_err(|failure| WriteFailure {
             error: self.write_failed(rel, &policy, failure.error),
             published: failure.published,
@@ -891,7 +943,14 @@ impl RootedFs {
         // Do not report that unreachable commit as success.
         self.ensure_root_available()
             .map_err(WriteFailure::unknown)?;
-        self.stat(rel).map_err(WriteFailure::unknown)
+        match folder {
+            None => self.stat(rel),
+            Some(_) => dir
+                .symlink_metadata(target)
+                .map(|metadata| file_stat_from_cap(&metadata))
+                .map_err(|error| map_cap_err(error, &path)),
+        }
+        .map_err(WriteFailure::unknown)
     }
 
     /// Create the file `rel` from caller-fed chunks, only where nothing has
@@ -1385,6 +1444,168 @@ impl RootedFs {
         Ok(())
     }
 
+    /// Decide whether to buffer from the handle's stat alone. A caller can
+    /// release its path lock before even the sniff of a larger file.
+    pub(crate) fn read_cold_text(&self, rel: &str) -> Result<ColdTextRead> {
+        self.ensure_root_available()?;
+        let (dir, path) = self.resolve_io(rel)?;
+        let leaf = path.file_name().ok_or(ChanError::PathEmpty)?;
+        let folder = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => Arc::new(dir.open_dir(parent).map_err(|e| map_cap_err(e, &path))?),
+            None => dir,
+        };
+        let named = folder
+            .symlink_metadata(leaf)
+            .map_err(|e| map_cap_err(e, &path))?;
+        regular_file(&named, &path)?;
+        let file = open_to_look(&folder, leaf).map_err(|e| map_cap_err(e, &path))?;
+        let meta = file.metadata()?;
+        regular_file(&meta, &path)?;
+        let changed = self.chunked_read_change_time(&file, &meta, rel, LookStat::First)?;
+        let mut reader = LargeTextReader {
+            file,
+            stat: file_stat_from_cap(&meta),
+            changed,
+            rel: rel.to_owned(),
+            pending: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            hook_path: self.root_path.join(rel),
+        };
+        if reader.stat.size > crate::TEXT_WRITE_LIMIT {
+            return Ok(ColdTextRead::Large(reader));
+        }
+        reader.text_stat()?;
+        reader.fill(reader.stat.size as usize)?;
+        reader.finish()?;
+        let content = String::from_utf8(reader.pending)
+            .map_err(|_| ChanError::Io(format!("invalid UTF-8 in editable text file: {rel}")))?;
+        Ok(ColdTextRead::Buffered {
+            content,
+            stat: reader.stat,
+        })
+    }
+}
+
+/// A disk text read split at [`crate::TEXT_WRITE_LIMIT`] to bound the
+/// amount a caller must read while serializing access to the path.
+#[derive(Debug)]
+pub enum ColdTextRead {
+    /// The whole, verified UTF-8 file, preserving line endings.
+    Buffered { content: String, stat: FileStat },
+    /// The same handle that supplied the size, still at byte zero.
+    Large(LargeTextReader),
+}
+
+/// A large file opened by [`crate::Workspace::read_cold_text`]. Its
+/// editable-text gate runs on this handle when the caller resumes.
+#[derive(Debug)]
+pub struct LargeTextReader {
+    file: cap_std::fs::File,
+    stat: FileStat,
+    changed: Option<(i64, i64)>,
+    rel: String,
+    pending: Vec<u8>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    hook_path: std::path::PathBuf,
+}
+
+impl LargeTextReader {
+    /// Check the text gate before reporting an oversized file. Keep any
+    /// bytes needed for the sniff so [`Self::stream`] can deliver them.
+    pub fn text_stat(&mut self) -> Result<&FileStat> {
+        if !fs_ops::is_editable_text(&self.rel) {
+            let len = self.stat.size.min(fs_ops::TEXT_SNIFF_BYTES as u64) as usize;
+            if self.pending.len() < len {
+                self.fill(len)?;
+            }
+            if !fs_ops::looks_like_text(&self.pending[..len]) {
+                return Err(ChanError::NotEditableText(self.rel.clone()));
+            }
+        }
+        Ok(&self.stat)
+    }
+
+    /// Emit the opened file's metadata, UTF-8 chunks and, only after the
+    /// exact byte count and final stat agree, `Done`. Returning false stops
+    /// the read without error or further events.
+    pub fn stream(mut self, mut on_event: impl FnMut(TextReadEvent<'_>) -> bool) -> Result<()> {
+        const _: () = assert!(crate::TEXT_READ_CHUNK_SIZE > fs_ops::TEXT_SNIFF_BYTES);
+        if !on_event(TextReadEvent::Meta(self.text_stat()?)) {
+            return Ok(());
+        }
+        let mut remaining = self.stat.size - self.pending.len() as u64;
+        while remaining > 0 {
+            let len = remaining.min((crate::TEXT_READ_CHUNK_SIZE - self.pending.len()) as u64);
+            self.fill(self.pending.len() + len as usize)?;
+            remaining -= len;
+            if !emit_valid_utf8_chunks(&self.rel, &mut self.pending, &mut on_event)? {
+                return Ok(());
+            }
+        }
+        self.finish()?;
+        if !self.pending.is_empty() {
+            return Err(ChanError::Io(format!(
+                "invalid UTF-8 in editable text file: {}",
+                self.rel
+            )));
+        }
+        let _ = on_event(TextReadEvent::Done);
+        Ok(())
+    }
+
+    /// Retain any sniffed prefix or unfinished UTF-8 character.
+    fn fill(&mut self, len: usize) -> Result<()> {
+        use std::io::Read;
+        let additional = len - self.pending.len();
+        self.pending.reserve_exact(additional);
+        self.file
+            .by_ref()
+            .take(additional as u64)
+            .read_to_end(&mut self.pending)?;
+        if self.pending.len() != len {
+            return Err(ChanError::Io(format!(
+                "{} was cut short while it was read",
+                self.rel
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check EOF explicitly even for a zero-size stat. A file replaced
+    /// while open can lose its last link and change time without a write.
+    fn finish(&mut self) -> Result<()> {
+        use std::io::Read;
+        loop {
+            match self.file.read(&mut [0]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(ChanError::Io(format!(
+                        "{} exceeded its stated size",
+                        self.rel
+                    )))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let end = self.file.metadata()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_chunked_read_change_time(&self.hook_path, LookStat::Second)?;
+        let changed = change_time_queried(&self.file, &end)? != self.changed;
+        if end.len() != self.stat.size
+            || mtime_ns_cap(&end) != self.stat.mtime_ns
+            || (changed && still_linked(&self.file, &end))
+        {
+            return Err(ChanError::Io(format!(
+                "{} was written while it was read",
+                self.rel
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl RootedFs {
     /// Look at the file `rel` names ([`Look`]): absent, no look, cannot be
     /// read, or present and read whole through one handle between two
     /// stats that agree. It never follows a final symlink and never blocks
@@ -1435,7 +1656,7 @@ impl RootedFs {
             }
             Err(error) => return stat_failed(error, &rel_path, None),
         };
-        if let Err(error) = regular_file(&named, rel, &rel_path) {
+        if let Err(error) = look_regular_file(&named, rel, &rel_path) {
             return Look::CannotBeRead {
                 error,
                 stat: Some(file_stat_from_cap(&named)),
@@ -1466,7 +1687,7 @@ impl RootedFs {
             Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&first))),
         };
         let stat = file_stat_from_cap(&first);
-        if let Err(error) = regular_file(&first, rel, &rel_path) {
+        if let Err(error) = look_regular_file(&first, rel, &rel_path) {
             return Look::CannotBeRead {
                 error,
                 stat: Some(stat),
@@ -1858,31 +2079,40 @@ impl RootedFs {
     /// because they could not be read: an entry error, or a type that could
     /// not be read. A name the policy skips is not counted.
     pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
-        self.list_entries(rel, policy, true)
+        self.list_entries(None, rel, policy, true)
     }
 
     /// [`list_counted`](Self::list_counted) that skips no name of the atomic
     /// writer's reserved namespace, for a tree whose own names may begin with
     /// its prefix and whose owner tells the writer's temporaries apart by
     /// their exact shape ([`fs_ops::is_made_temp_name`]): the editor-session
-    /// store's.
+    /// store's. List the handle its no-follow walk opened, even when the
+    /// store-relative path is too long to open in a single call.
     pub(crate) fn list_counted_keeping_reserved(
         &self,
+        folder: &cap_std::fs::Dir,
         rel: &str,
         policy: ListPolicy,
     ) -> Result<Listed> {
-        self.list_entries(rel, policy, false)
+        self.list_entries(Some(folder), rel, policy, false)
     }
 
     /// The listing of both, skipping every name of the reserved namespace
     /// where `hide_reserved` says so.
-    fn list_entries(&self, rel: &str, policy: ListPolicy, hide_reserved: bool) -> Result<Listed> {
+    fn list_entries(
+        &self,
+        folder: Option<&cap_std::fs::Dir>,
+        rel: &str,
+        policy: ListPolicy,
+        hide_reserved: bool,
+    ) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
         let rel_path = if at_root { None } else { Some(self.rel(rel)?) };
-        let read = match &rel_path {
-            None => self.dir().read_dir("."),
-            Some(rel_path) => self.dir().read_dir(rel_path),
+        let read = match (folder, &rel_path) {
+            (Some(folder), _) => folder.entries(),
+            (None, None) => self.dir().read_dir("."),
+            (None, Some(rel_path)) => self.dir().read_dir(rel_path),
         }
         .map_err(ChanError::from)?;
         #[cfg(any(test, feature = "test-hooks"))]
@@ -2305,18 +2535,46 @@ impl RootedFs {
         Ok(destination)
     }
 
+    pub(crate) fn preflight_rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+    ) -> Result<RenameDestination> {
+        let destination = self.preflight_rename(from, to)?;
+        if expected.is_some_and(|expected| expected != destination) {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        Ok(destination)
+    }
+
     /// Rename within the root through the capability handle. A destination
     /// the preflight found absent is committed with a rename that refuses an
     /// existing name, so one created after the check is kept and the rename
     /// is `PathAlreadyExists`: of two moves to one free name, one lands and
     /// the other keeps its source.
     pub(crate) fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let destination = self.preflight_rename(from, to)?;
+        self.rename_checked(from, to, None).map(|_| ())
+    }
+
+    /// Return false for a verified no-op so a link rewrite cannot turn
+    /// two names of one file into separate files.
+    pub(crate) fn rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+    ) -> Result<bool> {
+        let destination = self.preflight_rename_checked(from, to, expected)?;
         let from_rel = self.rel(from)?;
         let to_rel = self.rel(to)?;
-        // A directory renamed onto itself, by the same path or another
-        // spelling, needs no write probe; everything else is checked like
-        // any write target.
+        if from_rel == to_rel && matches!(destination, RenameDestination::Source { .. }) {
+            return Ok(false);
+        }
+        // A directory renamed onto another spelling of itself needs no
+        // write probe.
         if destination != (RenameDestination::Source { directory: true }) {
             self.ensure_writable(to)?;
         }
@@ -2331,15 +2589,68 @@ impl RootedFs {
             RenameDestination::Absent => self
                 .move_entry(&from_rel, &to_rel)
                 .map_err(|refused| refused.into_error(to)),
-            // The destination is the source itself: the same path, another
-            // spelling, or a hard link. A no-replace rename would refuse that,
-            // or not, by platform (see `no_replace`), so these cases keep the
-            // plain rename they mean.
-            RenameDestination::Source { .. } => self
-                .dir()
-                .rename(&from_rel, &self.dir(), &to_rel)
-                .map_err(ChanError::from),
+            RenameDestination::Source { .. } => {
+                #[cfg(unix)]
+                {
+                    // A rename between hard links has no effect while both
+                    // names still denote the same inode. Issuing it could
+                    // replace an intervening file and vacate the source.
+                    let case_change = self.changes_stored_case(&from_rel, &to_rel)?;
+                    self.preflight_rename_checked(from, to, Some(destination))?;
+                    if !case_change {
+                        return Ok(false);
+                    }
+                }
+                self.dir()
+                    .rename(&from_rel, &self.dir(), &to_rel)
+                    .map_err(ChanError::from)
+            }
+        }?;
+        Ok(true)
+    }
+
+    /// Two hard links can differ only in case on a case-sensitive mount.
+    /// Only a spelling that resolves but has no entry of its own needs a
+    /// rename. A directory or a singly linked file has just one spelling.
+    #[cfg(unix)]
+    fn changes_stored_case(&self, from: &std::path::Path, to: &std::path::Path) -> Result<bool> {
+        use cap_std::fs::MetadataExt as _;
+
+        if from.file_name() == to.file_name()
+            || fs_ops::rel_path_text(from).to_uppercase()
+                != fs_ops::rel_path_text(to).to_uppercase()
+        {
+            return Ok(false);
         }
+        let dir = self.dir();
+        let source = dir
+            .symlink_metadata(from)
+            .map_err(|error| map_cap_err(error, from))?;
+        if source.is_dir() || source.nlink() == 1 {
+            return Ok(true);
+        }
+        if from.parent() != to.parent() {
+            use crate::file_identity::NodeId;
+            let old = dir.metadata(from.parent().ok_or(ChanError::PathEmpty)?)?;
+            let new = dir.metadata(to.parent().ok_or(ChanError::PathEmpty)?)?;
+            if NodeId::from_metadata(&old) != NodeId::from_metadata(&new) {
+                return Ok(false);
+            }
+        }
+        let leaf = to.file_name().ok_or(ChanError::PathEmpty)?;
+        let parent = to
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        for entry in dir
+            .read_dir(parent)
+            .map_err(|error| map_cap_err(error, parent))?
+        {
+            if entry?.file_name() == leaf {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Duplicate a regular file or subtree; the destination must not exist.
@@ -2751,6 +3062,15 @@ impl RootedFs {
     /// Finder-style collision-free destination name for pasting `name`
     /// into `dest_dir`.
     pub(crate) fn resolve_free_name(&self, dest_dir: &str, name: &str) -> Result<String> {
+        self.resolve_free_name_excluding(dest_dir, name, &Default::default())
+    }
+
+    pub(crate) fn resolve_free_name_excluding(
+        &self,
+        dest_dir: &str,
+        name: &str,
+        reserved: &std::collections::HashSet<String>,
+    ) -> Result<String> {
         let base_dir = canonical_posix(dest_dir);
         let prefix = if base_dir.is_empty() {
             String::new()
@@ -2758,32 +3078,34 @@ impl RootedFs {
             format!("{base_dir}/")
         };
         let (stem, ext) = split_name_ext(name);
-        let mut candidate = format!("{prefix}{name}");
-        if !self.path_exists_any(&candidate) {
-            return Ok(candidate);
-        }
-        let mut n = 1u32;
-        loop {
-            candidate = format!("{prefix}{}", beside_name(&stem, &ext, n));
-            if !self.path_exists_any(&candidate) {
+        let folded: std::collections::HashSet<_> =
+            reserved.iter().map(|path| path.to_uppercase()).collect();
+        for n in 0..=10_000 {
+            let candidate = if n == 0 {
+                format!("{prefix}{name}")
+            } else {
+                format!("{prefix}{}", beside_name(&stem, &ext, n))
+            };
+            if (folded.is_empty() || !folded.contains(&candidate.to_uppercase()))
+                && !self.path_exists_any(&candidate)?
+            {
                 return Ok(candidate);
             }
-            n += 1;
-            if n > 10_000 {
-                return Err(ChanError::Io(format!(
-                    "could not find a free name for {name} in {dest_dir}"
-                )));
-            }
         }
+        Err(ChanError::Io(format!(
+            "could not find a free name for {name} in {dest_dir}"
+        )))
     }
 
     /// Existence check for collision resolution: true if a file OR
     /// directory (or any non-regular node) occupies `rel`.
-    fn path_exists_any(&self, rel: &str) -> bool {
-        let Ok(rel_path) = self.rel(rel) else {
-            return false;
-        };
-        self.dir().symlink_metadata(&rel_path).is_ok()
+    fn path_exists_any(&self, rel: &str) -> Result<bool> {
+        let rel_path = self.rel(rel)?;
+        match self.dir().symlink_metadata(&rel_path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(map_cap_err(error, &rel_path)),
+        }
     }
 }
 
@@ -2861,9 +3183,9 @@ impl MoveRefused {
     }
 }
 
-/// What `RootedFs::preflight_rename` found at a rename's destination.
+/// What the workspace found at a rename's destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RenameDestination {
+pub enum RenameDestination {
     /// Nothing: the commit must refuse whatever appears there meanwhile.
     Absent,
     /// The source itself: the same path, a case-only spelling of it, or on
@@ -3257,15 +3579,33 @@ fn stat_failed(error: std::io::Error, rel_path: &std::path::Path, stat: Option<F
     }
 }
 
-/// `Ok` for a regular file, and for anything else the refusal a text read
-/// gives it: `not a file` for a directory, `SpecialFile` for the rest.
-fn regular_file(meta: &cap_std::fs::Metadata, rel: &str, rel_path: &std::path::Path) -> Result<()> {
+/// A look distinguishes a directory at the path from a special file.
+fn look_regular_file(
+    meta: &cap_std::fs::Metadata,
+    rel: &str,
+    rel_path: &std::path::Path,
+) -> Result<()> {
+    if meta.is_dir() {
+        return Err(ChanError::Io(format!("not a file: {rel}")));
+    }
+    regular_file(meta, rel_path)
+}
+
+fn regular_file(meta: &cap_std::fs::Metadata, rel_path: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ChanError::SpecialFile {
+                kind: "reparse point".into(),
+                path: rel_path.to_path_buf(),
+            });
+        }
+    }
     let file_type = meta.file_type();
     if file_type.is_file() && !file_type.is_symlink() {
         return Ok(());
-    }
-    if file_type.is_dir() {
-        return Err(ChanError::Io(format!("not a file: {rel}")));
     }
     Err(ChanError::SpecialFile {
         kind: describe_cap_file_kind(&file_type).to_string(),
@@ -3274,8 +3614,8 @@ fn regular_file(meta: &cap_std::fs::Metadata, rel: &str, rel_path: &std::path::P
 }
 
 /// Open `leaf` in `folder` to read it, without following a final symlink
-/// and without blocking on a FIFO put there since it was looked at. Off
-/// Unix the open follows what the capability handle allows.
+/// and without blocking on a FIFO put there since it was looked at. On
+/// Windows open a reparse point itself so the handle check can refuse it.
 fn open_to_look(
     folder: &cap_std::fs::Dir,
     leaf: &std::ffi::OsStr,
@@ -3293,7 +3633,16 @@ fn open_to_look(
     }
     #[cfg(not(unix))]
     {
-        folder.open(leaf)
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        folder.open_with(leaf, &options)
     }
 }
 
@@ -3766,13 +4115,7 @@ fn writable_target_stat(
     metadata: &cap_std::fs::Metadata,
     rel_path: &std::path::Path,
 ) -> Result<FileStat> {
-    let file_type = metadata.file_type();
-    if !file_type.is_file() || file_type.is_symlink() {
-        return Err(ChanError::SpecialFile {
-            kind: describe_cap_file_kind(&file_type).to_string(),
-            path: rel_path.to_path_buf(),
-        });
-    }
+    regular_file(metadata, rel_path)?;
     if metadata.permissions().readonly() {
         return Err(ChanError::Io(format!(
             "path is read-only: {}",
@@ -3849,14 +4192,7 @@ pub(crate) fn describe_cap_file_kind(ft: &cap_std::fs::FileType) -> &'static str
 /// regular file (symlink / FIFO / socket / device / directory).
 pub(crate) fn ensure_regular_file_in(dir: &cap_std::fs::Dir, rel: &std::path::Path) -> Result<()> {
     let meta = dir.symlink_metadata(rel).map_err(|e| map_cap_err(e, rel))?;
-    let ft = meta.file_type();
-    if ft.is_file() && !ft.is_symlink() {
-        return Ok(());
-    }
-    Err(ChanError::SpecialFile {
-        kind: describe_cap_file_kind(&ft).to_string(),
-        path: rel.to_path_buf(),
-    })
+    regular_file(&meta, rel)
 }
 
 /// Canonicalize a workspace-relative POSIX path for use as a mapping key.
@@ -4623,11 +4959,76 @@ mod mutation_tests {
         assert_eq!(fs::read_to_string(&destination).unwrap(), "note");
         let metadata = fs::metadata(&destination).unwrap();
         assert_eq!((metadata.dev(), metadata.ino()), identity);
-        // Case-insensitive macOS filesystems may remove the source name.
-        match fs::metadata(root.path().join("notes.md")) {
-            Ok(metadata) => assert_eq!((metadata.dev(), metadata.ino()), identity),
-            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        let source = fs::metadata(root.path().join("notes.md")).unwrap();
+        assert_eq!((source.dev(), source.ino()), identity);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_onto_a_hard_link_keeps_both_names_if_the_link_changes() {
+        for replace in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+            let source = root.path().join("a.md");
+            let link = root.path().join("b.md");
+            fs::write(&source, "source").unwrap();
+            fs::hard_link(&source, &link).unwrap();
+            let expected = rooted.preflight_rename("a.md", "b.md").unwrap();
+            assert_eq!(expected, RenameDestination::Source { directory: false });
+            let raced = link.clone();
+            rename_window::set(move || {
+                if replace {
+                    let fresh = raced.with_file_name("fresh");
+                    fs::write(&fresh, "replacement").unwrap();
+                    fs::rename(fresh, raced).unwrap();
+                } else {
+                    fs::remove_file(raced).unwrap();
+                }
+            });
+            let result = rooted.rename_checked("a.md", "b.md", Some(expected));
+            assert!(
+                result.is_err(),
+                "a changed hard link was accepted: {result:?}"
+            );
+            assert_eq!(fs::read(source).unwrap(), b"source");
+            if replace {
+                assert_eq!(fs::read(link).unwrap(), b"replacement");
+            } else {
+                assert!(!link.try_exists().unwrap());
+            }
         }
+    }
+
+    #[test]
+    fn resolve_free_name_rejects_invalid_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        assert!(matches!(
+            rooted.resolve_free_name("../escape", "a.md"),
+            Err(ChanError::PathEscape)
+        ));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("..", root.path().join("escape")).unwrap();
+            assert!(matches!(
+                rooted.resolve_free_name("escape", "a.md"),
+                Err(ChanError::SymlinkEscape(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn resolve_free_name_reserves_batch_names_without_regard_to_case() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        let reserved =
+            std::collections::HashSet::from(["notes/Note.md".into(), "notes/note COPY.MD".into()]);
+        assert_eq!(
+            rooted
+                .resolve_free_name_excluding("notes", "note.md", &reserved)
+                .unwrap(),
+            "notes/note copy 2.md"
+        );
     }
 
     #[test]

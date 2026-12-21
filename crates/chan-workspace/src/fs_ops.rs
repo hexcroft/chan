@@ -2570,6 +2570,17 @@ where
     }))
 }
 
+/// Give a disposable cache its name by the same replacing rename as the
+/// durable writer, deliberately leaving both the file and folder unsynced.
+pub(crate) fn publish_cache(
+    tmp: AtomicWriteTemp<&cap_std::fs::Dir>,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::publish(tmp.parent(), leaf)?;
+    tmp.replace(leaf)
+}
+
 /// A streamed write held in its temporary beside its target, not yet
 /// published: [`stream_and_publish_in`] in two steps, so its caller can do
 /// what must come between the body and the publication (take a lock, judge
