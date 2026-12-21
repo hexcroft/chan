@@ -347,6 +347,7 @@ fn terminal_program_tmux_pane_keeps_empty_pair() {
     Arc::get_mut(&mut session).unwrap().tmux_pane = Some(TmuxPaneRef {
         connection: TmuxConnectionId(1),
         pane: chan_tmux::PaneId(1),
+        incarnation: TmuxPaneIncarnation(1),
     });
     register(&registry, &session);
     let source = Source::new(&registry, &session);

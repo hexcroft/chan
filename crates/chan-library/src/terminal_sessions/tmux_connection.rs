@@ -126,7 +126,6 @@ pub(super) enum TmuxWork {
     /// [`WorkDone::PaneRefused`].
     AddPane {
         spec: TmuxPaneSpec,
-        incarnation: TmuxPaneIncarnation,
         sink: Sender<PaneCommand>,
     },
     /// Record the pane's exit and retire its local mirror session without
@@ -178,10 +177,13 @@ pub(super) enum TmuxWork {
     ControlWindow { title: String },
     /// The connection's status changed: hand it to the host for the
     /// connection's record.
-    Status { status: TmuxConnectionStatus },
+    Status {
+        connection: TmuxConnectionId,
+        status: TmuxConnectionStatus,
+    },
     /// The connection ended, after its panes' ends and its windows'
     /// removals: the host drops its record and releases its control window.
-    Ended,
+    Ended { connection: TmuxConnectionId },
     /// Drop a chan window the host minted.
     RemoveWindow { window_id: String },
     /// Start the gateway thread that reads the panes' commands.
@@ -242,7 +244,7 @@ pub(super) enum Purpose {
     /// it for a window that lives on in any session, which a move leaves,
     /// and refuses it for one that is gone.
     Unlinked(WindowId),
-    Capture(PaneId),
+    Capture(PaneId, TmuxPaneIncarnation),
     /// A `new-window` a client asked for; the window it adds is bound by
     /// `pending_new_windows`, not the reply.
     NewWindow,
@@ -311,24 +313,43 @@ pub(super) enum UnsentOutcome {
     Refused,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InitialCapture {
+    Pending,
+    Deferred,
+    Ready,
+}
+
 #[derive(Debug)]
 struct Pane {
     window: WindowId,
     /// Monotonic mirror incarnation within this connection.
     incarnation: TmuxPaneIncarnation,
     session: Option<Arc<Session>>,
-    /// The capture landed, and output is the session's from here. Output
-    /// read before it is dropped: tmux writes a pane's `%output` and its
-    /// command replies in one order, so what arrives ahead of the capture's
-    /// reply was on the screen the capture read, and writing it again would
-    /// draw it twice.
-    captured: bool,
+    /// Output preceding the initial capture is already in its rows. Keep
+    /// the retry on this mirror so moves and reconnects retire it too.
+    capture: InitialCapture,
     /// A session was asked for and not yet answered.
     requested: bool,
     /// The name the session was asked for with or last renamed to: a name
     /// tmux reports while the registry makes the session is the session's
     /// to take once it exists.
     named: String,
+}
+
+impl Pane {
+    fn initial_capture(&self, id: PaneId, window: Option<&Window>, scrollback_mb: u32) -> Step {
+        let cols = window
+            .and_then(|w| w.sizes.get(&id))
+            .map_or(80, |size| size.0);
+        Step::Submit(
+            Command::CapturePane {
+                pane: id,
+                history_rows: capture_history_rows(scrollback_mb, cols),
+            },
+            Purpose::Capture(id, self.incarnation),
+        )
+    }
 }
 
 /// One connection's state. See the module doc.
@@ -412,6 +433,17 @@ impl TmuxConnection {
             },
             rx,
         )
+    }
+
+    /// A retained pane handle may outlive either its client or its mirror.
+    pub(super) fn owns_pane(&self, target: TmuxPaneRef) -> bool {
+        self.id == target.connection
+            && self.panes.get(&target.pane).is_some_and(|pane| {
+                pane.incarnation == target.incarnation
+                    && pane.session.as_ref().is_some_and(|session| {
+                        !session.closed.load(std::sync::atomic::Ordering::Acquire)
+                    })
+            })
     }
 
     /// The connection's process-unique generation id.
@@ -694,9 +726,14 @@ impl TmuxConnection {
                     message,
                     "tmux refused a command"
                 );
-                if let Purpose::Capture(pane) = purpose {
-                    // The pane is gone; tmux says so with a notification too.
-                    self.pane_gone(pane, &mut steps);
+                if let Purpose::Capture(pane, incarnation) = purpose {
+                    if self
+                        .panes
+                        .get(&pane)
+                        .is_some_and(|current| current.incarnation == incarnation)
+                    {
+                        self.pane_gone(pane, &mut steps);
+                    }
                 } else if let Purpose::Unlinked(window) = purpose {
                     // tmux has no such window in any session: it closed.
                     self.window_closed(window, &mut steps);
@@ -715,7 +752,7 @@ impl TmuxConnection {
             }
         };
         match purpose {
-            Purpose::Fire | Purpose::Capture(_) | Purpose::NewWindow => {}
+            Purpose::Fire | Purpose::Capture(..) | Purpose::NewWindow => {}
             // tmux lists panes for a window it reported closed: the window
             // moved, and keeps its chan window and its pane sessions.
             Purpose::Unlinked(_) => {}
@@ -757,11 +794,15 @@ impl TmuxConnection {
         rows: Vec<Vec<u8>>,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
-        let Some(Purpose::Capture(pane_id)) = self.pending.remove(&token) else {
+        let Some(Purpose::Capture(pane_id, incarnation)) = self.pending.remove(&token) else {
             return steps;
         };
         self.retry_backlog(&mut steps);
-        let Some(pane) = self.panes.get_mut(&pane_id) else {
+        let Some(pane) = self
+            .panes
+            .get_mut(&pane_id)
+            .filter(|current| current.incarnation == incarnation)
+        else {
             return steps;
         };
         let Some(session) = pane.session.clone() else {
@@ -792,7 +833,7 @@ impl TmuxConnection {
         bytes.extend_from_slice(
             format!("\x1b[{};{}H", state.cursor_y + 1, state.cursor_x + 1).as_bytes(),
         );
-        pane.captured = true;
+        pane.capture = InitialCapture::Ready;
         session.record_output(&bytes);
         steps
     }
@@ -820,9 +861,6 @@ impl TmuxConnection {
                 };
                 pane.requested = false;
                 let window = self.windows.get(&pane.window);
-                let size = window
-                    .and_then(|w| w.sizes.get(&pane_id).copied())
-                    .unwrap_or((80, 24));
                 if let Some(chan_window) = window.and_then(|w| w.chan_window.clone()) {
                     steps.push(Step::Action(Action::Work(TmuxWork::BindPaneWindow {
                         session: Arc::clone(&session),
@@ -846,14 +884,7 @@ impl TmuxConnection {
                 }
                 let tmux_window = pane.window;
                 pane.session = Some(session);
-                let history_rows = capture_history_rows(self.scrollback_mb, size.0);
-                steps.push(Step::Submit(
-                    Command::CapturePane {
-                        pane: pane_id,
-                        history_rows,
-                    },
-                    Purpose::Capture(pane_id),
-                ));
+                steps.push(pane.initial_capture(pane_id, window, self.scrollback_mb));
                 self.push_layout(tmux_window, &mut steps);
                 return steps;
             }
@@ -967,7 +998,7 @@ impl TmuxConnection {
                             pane,
                             history_rows: 0,
                         },
-                        Purpose::Capture(pane),
+                        Purpose::Capture(pane, incarnation),
                     ));
                 }
             }
@@ -994,9 +1025,8 @@ impl TmuxConnection {
         self.input_backlog.push_back((pane, bytes));
     }
 
-    /// The client refused a submit for a full queue. `Unlinked` and `ListPanes`
-    /// are deferred once per window and resubmitted automatically once a reply
-    /// frees a slot; all other commands are dropped and reported as refused.
+    /// A full queue defers window inventories and initial captures until
+    /// replies make room. Interactive commands report refusal to the caller.
     pub(super) fn unsent(&mut self, purpose: Purpose) -> UnsentOutcome {
         match purpose {
             Purpose::Unlinked(window) => {
@@ -1015,7 +1045,16 @@ impl TmuxConnection {
                 self.pending_new_windows = self.pending_new_windows.saturating_sub(1);
                 UnsentOutcome::Refused
             }
-            Purpose::Fire | Purpose::ListWindows | Purpose::Capture(_) => UnsentOutcome::Refused,
+            Purpose::Capture(id, incarnation) => {
+                if let Some(pane) = self.panes.get_mut(&id).filter(|pane| {
+                    pane.incarnation == incarnation && pane.capture == InitialCapture::Pending
+                }) {
+                    pane.capture = InitialCapture::Deferred;
+                    return UnsentOutcome::Deferred;
+                }
+                UnsentOutcome::Refused
+            }
+            Purpose::Fire | Purpose::ListWindows => UnsentOutcome::Refused,
         }
     }
 
@@ -1070,7 +1109,7 @@ impl TmuxConnection {
             // past the cap, or one not yet listed.
             return;
         };
-        if !pane.captured {
+        if pane.capture != InitialCapture::Ready {
             return;
         }
         if let Some(session) = &pane.session {
@@ -1093,6 +1132,18 @@ impl TmuxConnection {
     }
 
     fn retry_backlog(&mut self, steps: &mut Vec<Step>) {
+        // A capture needs two slots. A second refusal leaves the same
+        // mirror deferred until the next reply.
+        for (&id, pane) in &mut self.panes {
+            if pane.capture == InitialCapture::Deferred {
+                pane.capture = InitialCapture::Pending;
+                steps.push(pane.initial_capture(
+                    id,
+                    self.windows.get(&pane.window),
+                    self.scrollback_mb,
+                ));
+            }
+        }
         while let Some((pane, bytes)) = self.input_backlog.pop_front() {
             self.backlog_bytes -= bytes.len();
             for command in Command::send_keys(pane, &bytes) {
@@ -1384,7 +1435,7 @@ impl TmuxConnection {
                     window,
                     incarnation,
                     session: None,
-                    captured: false,
+                    capture: InitialCapture::Pending,
                     requested: true,
                     named: named.clone(),
                 },
@@ -1395,6 +1446,7 @@ impl TmuxConnection {
                     pane: TmuxPaneRef {
                         connection: self.id,
                         pane: pane_id,
+                        incarnation,
                     },
                     name: Some(named),
                     group: "tmux".to_owned(),
@@ -1406,7 +1458,6 @@ impl TmuxConnection {
                         pixel_height: 0,
                     },
                 },
-                incarnation,
                 sink: self.sink.clone(),
             })));
         }
@@ -1538,7 +1589,10 @@ mod tests {
         );
         assert_eq!(status.version, "3.8");
         // A refused capture is the pane's end, not an error.
-        c.submitted(Token(99), Purpose::Capture(PaneId(3)));
+        c.submitted(
+            Token(99),
+            Purpose::Capture(PaneId(3), TmuxPaneIncarnation(1)),
+        );
         c.on_reply(Token(99), Err(vec![b"can't find pane".to_vec()]));
         assert_eq!(c.status().errors.len(), ERRORS_MAX);
         assert!(!c.take_dirty());

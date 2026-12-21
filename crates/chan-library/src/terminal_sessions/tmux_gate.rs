@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use super::tmux_connection::{
     self, Purpose, Step, TmuxConnection, TmuxOrigin, TmuxWork, UnsentOutcome, WorkDone,
 };
-use super::{PtyCommand, TerminalExit, TmuxConnectionId, TmuxPaneTarget, TmuxRequestError};
+use super::{PtyCommand, TerminalExit, TmuxConnectionId, TmuxPaneRef, TmuxRequestError};
 use crate::config::TerminalTmuxConfig;
 
 /// Numbers connections across the process.
@@ -185,6 +185,9 @@ pub(super) struct TmuxGate {
     /// The terminal scrollback setting, which sizes a pane's capture.
     scrollback_mb: u32,
     phase: Phase,
+    /// A socket can attach before tmux starts. It belongs to that first
+    /// connection until the connection ends, even across output recovery.
+    control_id: Option<TmuxConnectionId>,
     /// An earlier answer of allow-for-tab; dies with the session.
     allow_for_tab: bool,
     /// Permanently closed with its control session; rejects late output and
@@ -204,6 +207,7 @@ impl TmuxGate {
             policy,
             scrollback_mb,
             phase: Phase::Plain,
+            control_id: None,
             allow_for_tab: false,
             closed: false,
             published,
@@ -234,7 +238,6 @@ impl TmuxGate {
     }
 
     /// The connection, while connected.
-    #[cfg(test)]
     pub(super) fn connection(&self) -> Option<&TmuxConnection> {
         match &self.phase {
             Phase::Connected { connection, .. } => Some(connection),
@@ -244,10 +247,14 @@ impl TmuxGate {
 
     /// The active connection generation id while connected.
     pub(super) fn active_connection_id(&self) -> Option<TmuxConnectionId> {
-        match &self.phase {
-            Phase::Connected { connection, .. } => Some(connection.id()),
-            _ => None,
-        }
+        self.connection().map(TmuxConnection::id)
+    }
+
+    /// Reserve an id for the current or next client without starting it.
+    pub(super) fn control_id(&mut self) -> TmuxConnectionId {
+        *self.control_id.get_or_insert_with(|| {
+            TmuxConnectionId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed))
+        })
     }
 
     /// The registry answered a piece of the connection's work.
@@ -375,7 +382,7 @@ impl TmuxGate {
     /// the gate lock before forwarding any command to tmux.
     pub(super) fn pane_command(
         &mut self,
-        target: TmuxPaneTarget,
+        target: TmuxPaneRef,
         command: PtyCommand,
         now: Instant,
     ) -> Vec<Action> {
@@ -428,7 +435,10 @@ impl TmuxGate {
                     actions.push(action);
                 }
             }
-            actions.push(Action::Work(TmuxWork::Ended));
+            actions.push(Action::Work(TmuxWork::Ended {
+                connection: connection.id(),
+            }));
+            self.control_id = None;
         }
     }
 
@@ -648,8 +658,7 @@ impl TmuxGate {
                         .and_then(|text| Version::parse(&text));
                     match version {
                         Some(version) if version >= VERSION_FLOOR => {
-                            let id =
-                                TmuxConnectionId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
+                            let id = self.control_id();
                             let title = origin.control_title();
                             let (mut connection, rx) = TmuxConnection::new(
                                 id,
@@ -801,6 +810,7 @@ impl TmuxGate {
             return;
         }
         actions.push(Action::Work(TmuxWork::Status {
+            connection: connection.id(),
             status: connection.status(),
         }));
     }
@@ -1209,7 +1219,7 @@ mod tests {
     /// The status the host is handed last among `actions`, if any.
     fn last_status(actions: &[Action]) -> Option<tmux_connection::TmuxConnectionStatus> {
         actions.iter().rev().find_map(|a| match a {
-            Action::Work(TmuxWork::Status { status }) => Some(status.clone()),
+            Action::Work(TmuxWork::Status { status, .. }) => Some(status.clone()),
             _ => None,
         })
     }
@@ -1218,7 +1228,7 @@ mod tests {
     fn ended_at(actions: &[Action]) -> Option<usize> {
         actions
             .iter()
-            .position(|a| matches!(a, Action::Work(TmuxWork::Ended)))
+            .position(|a| matches!(a, Action::Work(TmuxWork::Ended { .. })))
     }
 
     #[test]
