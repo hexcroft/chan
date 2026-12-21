@@ -287,7 +287,7 @@ pub(crate) fn main_may_show(state: &AppState, url: &Url) -> bool {
         })
 }
 
-fn send_main_home_on_ui_thread<R: tauri::Runtime>(
+pub(crate) fn send_main_home_on_ui_thread<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
@@ -328,6 +328,44 @@ pub(crate) fn send_main_home<R: tauri::Runtime>(
         }
     } else {
         send_main_home_on_ui_thread(app, window, state);
+    }
+}
+
+/// Retry a deferred eviction on the UI thread. A later dispatch owns the
+/// next attempt if it starts before this turn. Fall back to the native page
+/// when the launcher itself was the failed successor.
+pub(crate) fn retry_deferred_retirement<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    generation: u64,
+    launcher_failed: bool,
+) {
+    let app_for_ui = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let Some(state) = app_for_ui.try_state::<Arc<AppState>>() else {
+            return;
+        };
+        {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if nav.deferred_retirement != Some(generation)
+                || nav.committed.committed_gen != generation
+                || nav.pending.is_some()
+            {
+                return;
+            }
+        }
+        if let Some(window) = app_for_ui.get_webview_window("main") {
+            if launcher_failed {
+                crate::show_computers_unavailable_on_ui_thread(&window, &state);
+                crate::mobile_auth::schedule_listener_recovery(&app_for_ui);
+            } else {
+                send_main_home_on_ui_thread(&app_for_ui, &window, &state);
+            }
+        }
+    }) {
+        tracing::warn!(%error, "scheduling deferred retirement failed");
     }
 }
 
@@ -619,17 +657,12 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
             }
         }
         let should_go_home = {
-            let nav = state
+            let mut nav = state
                 .navigation_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let still_on_retired_doc = nav.committed.committed_gen == retired_committed_gen
-                || nav.committed.url.as_ref().and_then(http_origin).as_deref() == Some(origin);
-            let has_unrevoked_successor = nav
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !pending.target_revoked);
-            still_on_retired_doc && !has_unrevoked_successor
+            let still_on_retired_doc = nav.matches_retired_page(retired_committed_gen, origin);
+            still_on_retired_doc && !nav.defer_retirement_for_successor()
         };
         if should_go_home {
             send_main_home_on_ui_thread(app, window, state);

@@ -190,7 +190,13 @@ internal class NavigationGuard(
         if (unfinishedCount == 0 || latestUnfinished == null) {
             return UNMATCHED_SEQ
         }
-        dispatchMarker(url)?.let { retireDispatchMarker(it) }
+        val marker = dispatchMarker(url)
+        // An error has no attempt id. Only a retry of an already retired
+        // dispatch can name the same operation across overlapping starts.
+        if (unfinishedCount > 1 && (marker == null || !retiredDispatchMarkers.contains(marker))) {
+            return UNMATCHED_SEQ
+        }
+        marker?.let { retireDispatchMarker(it) }
         return latestUnfinished.seq
     }
 

@@ -688,7 +688,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
             || !is_launcher_target
             || left_remote;
         if should_watch {
-            watch_uncommitted_navigation(app, window, state, staged.dispatch_id);
+            watch_uncommitted_navigation(app, window, staged.dispatch_id);
         }
     }
     #[cfg(not(any(target_os = "ios", test)))]
@@ -697,7 +697,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
     #[cfg(target_os = "android")]
     {
         if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
-            close_preflight::spawn_android_departure_bound(
+            close_preflight::spawn_departure_bound(
                 app.clone(),
                 Arc::clone(state_arc.inner()),
                 staged.dispatch_id,
@@ -713,7 +713,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
             .is_some();
         if !ios_watch_enabled {
             if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
-                close_preflight::spawn_android_departure_bound(
+                close_preflight::spawn_departure_bound(
                     app.clone(),
                     Arc::clone(state_arc.inner()),
                     staged.dispatch_id,
@@ -748,9 +748,8 @@ pub(crate) fn commit_navigation<R: tauri::Runtime>(
     res.committed
 }
 
-/// Fail `failed_dispatch_id` if it is still pending, leaving committed
-/// document state untouched and restoring either a listening launcher or a
-/// frozen outgoing remote page.
+/// Fail `failed_dispatch_id` if it is still pending. Restore the outgoing
+/// document or finish evicting it when its connection has retired.
 pub(crate) fn fail_pending_navigation<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
@@ -810,22 +809,25 @@ pub(crate) fn navigate_main<R: tauri::Runtime>(
 }
 
 /// How often an uncommitted navigation on iOS is polled for provisional URL
-/// revert: every 2 s up to the 150 s departure bound (75 checks).
+/// revert. Its independent deadline also covers a blocked URL read.
 #[cfg(any(target_os = "ios", test))]
 #[cfg_attr(test, allow(dead_code))]
 const UNCOMMITTED_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Watch an uncommitted navigation on iOS for both departing launchers and
 /// departing remote pages. Infers failure from a URL revert only when
-/// `target_url` and `committed_url` differ ignoring fragment; equal-target
+/// `target_url` and `committed_url` differ ignoring token and fragment. Equal-target
 /// reloads fail only on explicit error or watch expiry at the 150 s bound.
 #[cfg(any(target_os = "ios", test))]
 fn watch_uncommitted_navigation<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
-    state: &AppState,
     dispatch_id: u64,
 ) {
+    let Some(managed) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let state = Arc::clone(managed.inner());
     #[cfg(test)]
     let Some(every) = *state
         .uncommitted_check_every_for_test
@@ -837,41 +839,25 @@ fn watch_uncommitted_navigation<R: tauri::Runtime>(
     #[cfg(not(test))]
     let every = UNCOMMITTED_CHECK_EVERY;
 
-    #[cfg(test)]
-    let bound = state.uncommitted_bound();
-    #[cfg(not(test))]
-    let bound = close_preflight::UNCOMMITTED_DEPARTURE_BOUND;
-
+    let deadline =
+        close_preflight::spawn_departure_bound(app.clone(), Arc::clone(&state), dispatch_id);
     let app = app.clone();
     let window = window.clone();
-    let deadline = tokio::time::Instant::now() + bound;
     tauri::async_runtime::spawn(async move {
         loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                if let Some(state) = window.try_state::<Arc<AppState>>() {
-                    close_preflight::expire_pending_navigation(
-                        &app,
-                        Arc::clone(state.inner()),
-                        dispatch_id,
-                    );
-                }
-                return;
-            }
-            let sleep_for = every.min(deadline.saturating_duration_since(now));
-            tokio::time::sleep(sleep_for).await;
-            let Some(state) = window.try_state::<Arc<AppState>>() else {
-                return;
-            };
+            tokio::time::sleep(every).await;
             if tokio::time::Instant::now() >= deadline {
-                close_preflight::expire_pending_navigation(
-                    &app,
-                    Arc::clone(state.inner()),
-                    dispatch_id,
-                );
                 return;
             }
-            if !check_uncommitted_navigation(&app, &window, state.inner(), dispatch_id) {
+            // Wry can block on a main-thread round trip indefinitely. Keep
+            // even a single-worker runtime free to release the waiter.
+            let app = app.clone();
+            let window = window.clone();
+            let state = Arc::clone(&state);
+            let poll = tauri::async_runtime::spawn_blocking(move || {
+                check_uncommitted_navigation(&app, &window, &state, dispatch_id, deadline)
+            });
+            if !matches!(poll.await, Ok(true)) {
                 return;
             }
         }
@@ -884,6 +870,7 @@ fn check_uncommitted_navigation<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
     dispatch_id: u64,
+    deadline: tokio::time::Instant,
 ) -> bool {
     let (target_url, committed_url) = {
         let nav = state
@@ -898,9 +885,19 @@ fn check_uncommitted_navigation<R: tauri::Runtime>(
         }
         (pending.target_url.clone(), nav.committed.url.clone())
     };
+    #[cfg(test)]
+    {
+        let hook = state.uncommitted_url_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     let Ok(observed_url) = window.url() else {
         return true;
     };
+    if tokio::time::Instant::now() >= deadline {
+        return false;
+    }
     let reverted = committed_url.as_ref().is_some_and(|committed| {
         close_preflight::should_infer_url_revert(&target_url, committed, &observed_url)
     });
@@ -15524,6 +15521,7 @@ mod tests {
                     .await
                     .expect("freeze_and_verify dispatched")
                     .unwrap();
+            let before_discard = std::time::Instant::now();
             close_preflight::close_preflight_finalized_impl(
                 &state,
                 close_preflight::ClosePreflightFinalized {
@@ -15590,6 +15588,11 @@ mod tests {
                     close_preflight::MobileCommitPrepareOutcome::Ready(p) => p,
                     other => panic!("expected Ready(prepared), got {other:?}"),
                 };
+            assert!(
+                prepared.backstop_commit_deadline
+                    >= close_preflight::backstop_commit_deadline_from(before_discard),
+                "nonempty discard backstop started before the disarming send"
+            );
             assert_eq!(prepared.operation_id, op_id);
 
             // Forced Home overtakes in the finalize-to-staging gap before the
@@ -16754,6 +16757,15 @@ mod tests {
         // Run REAL expire_pending_navigation for d_other.
         close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), d_other);
         assert!(!dep_rx.await.unwrap());
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "stop:main"),
+            "expiry stopped the unrelated active WebView load"
+        );
         assert!(!state.has_pending_navigation());
         assert_eq!(
             state
@@ -16799,5 +16811,815 @@ mod tests {
         on_android_page_started(app.handle(), 7, expired_computers_url.as_str());
         on_android_commit_visible(app.handle(), 7, expired_computers_url.as_str());
         assert_eq!(state.committed_gen(), gen_other);
+    }
+
+    enum Successor {
+        Failed,
+        Expired,
+        ApprovedSameOrigin,
+        OrganicSameOrigin,
+        OrganicWhileDeferred,
+    }
+
+    async fn exercise_deferred_retirement(wireguard: bool, successor: Successor) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://retired.example";
+        let page: url::Url = format!("{origin}/notes?w=old").parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", page.as_str());
+        state.set_committed_url_for_test(Some(page.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), "old".into())));
+        let conn = devserver::direct_conn(origin, "old-token").unwrap();
+        state.devservers.set("old".into(), conn.clone());
+        let reload = wireguard.then(|| {
+            wireguard::select_for_test(&state, "old", origin);
+            state.set_defer_mock_commit_for_test(true);
+            navigate_main_on_ui_thread(
+                app.handle(),
+                &main,
+                &state,
+                page.clone(),
+                state::NavigationClaim::Force,
+                staged_meta_for_remote_reload(&state, &page, None),
+            )
+            .unwrap()
+        });
+
+        let (queue, queued) = std::sync::mpsc::channel();
+        *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+            queue.send(job).unwrap();
+            Ok(())
+        }));
+        state.devservers.remove("old");
+        if wireguard {
+            state.bump_native_policy_generation("old");
+            wireguard::stop_selected(app.handle(), &state, "old");
+        } else {
+            navigation::leave_retired_connection(app.handle(), &state, "old", Some(&conn));
+        }
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+        let retire = queued.try_recv().unwrap();
+        if let Some(id) = reload {
+            assert!(fail_pending_navigation(app.handle(), &state, id));
+        }
+
+        let same_origin = matches!(
+            successor,
+            Successor::ApprovedSameOrigin | Successor::OrganicSameOrigin
+        );
+        let next_origin = if same_origin {
+            origin
+        } else {
+            "https://successor.example"
+        };
+        let next: url::Url = format!("{next_origin}/notes?w=new").parse().unwrap();
+        state.devservers.set(
+            "new".into(),
+            devserver::direct_conn(next_origin, "new-token").unwrap(),
+        );
+        state.set_defer_mock_commit_for_test(!same_origin);
+        if matches!(successor, Successor::OrganicSameOrigin) {
+            main.navigate(next.clone()).unwrap();
+            assert!(commit_navigation(app.handle(), &state, &next, None));
+            retire();
+            assert!(
+                same_page(&state.committed_url().unwrap(), &home),
+                "retirement spared an organic same-origin replacement"
+            );
+            return;
+        }
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            next.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((next_origin.into(), "new".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.set_defer_mock_commit_for_test(false);
+        retire();
+        assert!(!fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "stop:main"));
+        if same_origin {
+            assert_eq!(
+                state.committed_url(),
+                Some(next),
+                "retirement evicted an approved same-origin successor"
+            );
+            return;
+        }
+        assert!(state.has_pending_navigation());
+        assert_eq!(state.committed_url(), Some(page));
+        if matches!(successor, Successor::OrganicWhileDeferred) {
+            state.devservers.set("reintroduced".into(), conn);
+            let organic: url::Url = format!("{origin}/notes?w=organic").parse().unwrap();
+            main.navigate(organic.clone()).unwrap();
+            assert!(commit_navigation(app.handle(), &state, &organic, None));
+            assert!(
+                same_page(&main.url().unwrap(), &home),
+                "organic load canceled deferred eviction"
+            );
+            return;
+        }
+        if matches!(successor, Successor::Expired) {
+            close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        } else {
+            assert!(fail_pending_navigation(app.handle(), &state, id));
+        }
+        assert!(
+            same_page(&state.committed_url().unwrap(), &home),
+            "retired page survived successor rollback"
+        );
+        assert!(same_page(&main.url().unwrap(), &home));
+    }
+
+    #[tokio::test]
+    async fn wireguard_retirement_evicts_after_spared_successor_fails() {
+        exercise_deferred_retirement(true, Successor::Failed).await;
+    }
+
+    #[tokio::test]
+    async fn direct_retirement_evicts_after_spared_successor_expires() {
+        exercise_deferred_retirement(false, Successor::Expired).await;
+    }
+
+    #[tokio::test]
+    async fn direct_retirement_spares_only_approved_same_origin_successor() {
+        exercise_deferred_retirement(false, Successor::OrganicSameOrigin).await;
+        exercise_deferred_retirement(false, Successor::ApprovedSameOrigin).await;
+    }
+
+    #[tokio::test]
+    async fn wireguard_retirement_spares_only_approved_same_origin_successor() {
+        exercise_deferred_retirement(true, Successor::ApprovedSameOrigin).await;
+        exercise_deferred_retirement(true, Successor::OrganicSameOrigin).await;
+    }
+
+    #[tokio::test]
+    async fn direct_retirement_rejects_organic_reentry_while_eviction_is_deferred() {
+        exercise_deferred_retirement(false, Successor::OrganicWhileDeferred).await;
+    }
+
+    #[tokio::test]
+    async fn android_suspend_before_marked_start_still_releases_load_on_expiry() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote: url::Url = "https://suspend.example/notes".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote.clone()));
+        state.set_defer_mock_commit_for_test(true);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            mobile_auth::mobile_launcher_url(&state).unwrap(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                departure_tx: Some(tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let marked = main.url().unwrap();
+        assert!(marked.as_str().contains("chan_dispatch="));
+        state.listeners_proved.store(false, Ordering::Release);
+        on_android_page_started(app.handle(), 6, marked.as_str());
+        close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        assert!(!rx.await.unwrap());
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "stop:main"),
+            "suspend skipped stop for the marked Android load"
+        );
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "suspend orphaned the marked Android load"
+        );
+        on_android_page_finished(app.handle(), 6, marked.as_str());
+        assert_eq!(state.committed_url(), Some(remote));
+        close_preflight::close_preflight_register_impl(&state, "outgoing".into(), 1, true, None)
+            .unwrap();
+        assert!(matches!(
+            state.document_support_snapshot().1,
+            close_preflight::DocumentSupport::Registered { .. }
+        ));
+    }
+
+    async fn same_url_android_error(new_start: bool) {
+        let (_dir, state) = test_state();
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote: url::Url = "https://same.example/notes?w=outgoing".parse().unwrap();
+        let target: url::Url = "https://same.example/notes?w=next".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote));
+        state.set_defer_mock_commit_for_test(true);
+        let mut events = state.close_preflight.tap_finalize_events();
+        on_android_page_started(app.handle(), 1, target.as_str());
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            target.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some(("https://same.example".into(), "dev".into())),
+                prepared_commit: Some(prepared_commit_for_test(&state, "leave", "outgoing", true)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::CommitPoint
+        );
+        let seq = if new_start {
+            on_android_page_started(app.handle(), 2, target.as_str());
+            2
+        } else {
+            1
+        };
+        on_android_main_frame_error(app.handle(), seq, Some(target.as_str()), -2, false);
+        assert!(
+            state.has_pending_navigation(),
+            "ambiguous error failed a same-URL successor"
+        );
+        assert!(events.try_recv().is_err());
+        close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        assert!(fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call == "stop:main"));
+        assert_eq!(
+            events.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+    }
+
+    #[tokio::test]
+    async fn android_ambiguous_unmarked_error_waits_for_positive_stop() {
+        same_url_android_error(true).await;
+    }
+
+    #[tokio::test]
+    async fn android_old_error_cannot_fail_an_unstarted_same_url_successor() {
+        same_url_android_error(false).await;
+    }
+
+    #[tokio::test]
+    async fn ios_stalled_url_poll_does_not_delay_departure_timeout() {
+        use std::time::Duration;
+        let (_dir, state) = test_state();
+        let _ = state
+            .platform
+            .set(Arc::new(platform::FakePlatform::default()));
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let page: url::Url = "https://stalled.example/notes".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", page.as_str());
+        state.set_committed_url_for_test(Some(page.clone()));
+        *state.uncommitted_check_every_for_test.lock().unwrap() = Some(Duration::from_millis(5));
+        state.set_uncommitted_bound_for_test(Some(Duration::from_millis(250)));
+        let (entered, poll) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        *state.uncommitted_url_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        }));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            page,
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                departure_tx: Some(tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), poll)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), rx).await;
+        release.send(()).unwrap();
+        assert!(
+            matches!(result, Ok(Ok(false))),
+            "blocked URL read starved departure expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn android_pre_dispatch_stale_active_load_does_not_block_expiry_stop() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://pre-dispatch.example";
+        let cur_url: url::Url = format!("{origin}/notes?w=cur").parse().unwrap();
+        let stale_url: url::Url = format!("{origin}/notes?w=stale").parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", cur_url.as_str());
+        state.set_committed_url_for_test(Some(cur_url));
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        // An earlier unfinished load is already active before the next dispatch stages.
+        on_android_page_started(app.handle(), 3, stale_url.as_str());
+        assert_eq!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .as_ref()
+                .map(|a| a.load_seq),
+            Some(3)
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            mobile_auth::mobile_launcher_url(&state).unwrap(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                departure_tx: Some(tx),
+                prepared_commit: Some(prepared_commit_for_test(&state, "op-pre", "doc-cur", true)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::CommitPoint
+        );
+
+        // The new dispatch expires before emitting its own onPageStarted.
+        close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        assert!(!rx.await.unwrap());
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "stop:main"),
+            "pre-dispatch stale active load skipped stop on expiry"
+        );
+        assert!(!state.has_pending_navigation());
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "pre-dispatch stale active load remained orphaned after stop"
+        );
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+        close_preflight::close_preflight_register_impl(&state, "doc-cur".into(), 1, true, None)
+            .unwrap();
+        assert!(matches!(
+            state.document_support_snapshot().1,
+            close_preflight::DocumentSupport::Registered { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn android_revoked_remote_pending_still_tracks_stops_and_fences_on_expiry() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        fake.fail_stop.store(true, Ordering::Release);
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin_cur = "https://keep-rev.example";
+        let origin_old = "https://revoked-pending.example";
+        let conn_cur = devserver::direct_conn(origin_cur, "tok-cur").unwrap();
+        let conn_old = devserver::direct_conn(origin_old, "tok-old").unwrap();
+        state.devservers.set("dev-cur".into(), conn_cur);
+        state.devservers.set("dev-old".into(), conn_old.clone());
+
+        let url_cur: url::Url = format!("{origin_cur}/notes?w=w-cur").parse().unwrap();
+        let url_old: url::Url = format!("{origin_old}/notes?w=w-old&t=tok-old")
+            .parse()
+            .unwrap();
+        let url_old_stripped: url::Url = format!("{origin_old}/notes?w=w-old").parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", url_cur.as_str());
+        state.set_committed_url_for_test(Some(url_cur.clone()));
+        state.set_committed_last_remote_origin(Some((origin_cur.into(), "dev-cur".into())));
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            url_old.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_old.into(), "dev-old".into())),
+                departure_tx: Some(tx),
+                prepared_commit: Some(prepared_commit_for_test(
+                    &state,
+                    "op-rev-exp",
+                    "doc-cur",
+                    true,
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::CommitPoint
+        );
+
+        // Revoke the pending remote destination before its onPageStarted arrives;
+        // stop fails so pending stays alive with target_revoked == true.
+        state.devservers.remove("dev-old");
+        navigation::leave_retired_connection(app.handle(), &state, "dev-old", Some(&conn_old));
+        assert!(!rx.await.unwrap());
+        assert!(state.has_pending_navigation());
+        assert!(state
+            .navigation_lock
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.target_revoked));
+
+        fake.fail_stop.store(false, Ordering::Release);
+        fake.calls.lock().unwrap().clear();
+
+        // Start arrives after revocation, then expiry runs.
+        on_android_page_started(app.handle(), 6, url_old_stripped.as_str());
+        close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "stop:main"),
+            "revoked remote pending skipped stop on expiry"
+        );
+        assert!(!state.has_pending_navigation());
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "revoked remote pending orphaned its Android load on expiry"
+        );
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+
+        let gen_before = state.committed_gen();
+        on_android_page_finished(app.handle(), 6, url_old_stripped.as_str());
+        assert_eq!(state.committed_gen(), gen_before);
+        assert_eq!(state.committed_url(), Some(url_cur));
+
+        close_preflight::close_preflight_register_impl(&state, "doc-cur".into(), 1, true, None)
+            .unwrap();
+        assert!(matches!(
+            state.document_support_snapshot().1,
+            close_preflight::DocumentSupport::Registered { .. }
+        ));
+
+        // A revoked remote load whose start arrives after revocation also fails
+        // cleanly on a main-frame error and restores its recovery op.
+        let conn_old2 = devserver::direct_conn(origin_old, "tok-old2").unwrap();
+        state.devservers.set("dev-old2".into(), conn_old2.clone());
+        fake.fail_stop.store(true, Ordering::Release);
+        let _id2 = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            url_old,
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_old.into(), "dev-old2".into())),
+                prepared_commit: Some(prepared_commit_for_test(
+                    &state,
+                    "op-rev-err",
+                    "doc-cur",
+                    true,
+                )),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::CommitPoint
+        );
+        state.devservers.remove("dev-old2");
+        navigation::leave_retired_connection(app.handle(), &state, "dev-old2", Some(&conn_old2));
+        assert!(state.has_pending_navigation());
+
+        on_android_page_started(app.handle(), 7, url_old_stripped.as_str());
+        on_android_main_frame_error(app.handle(), 7, Some(url_old_stripped.as_str()), -6, false);
+        assert!(!state.has_pending_navigation());
+        assert!(state
+            .navigation_lock
+            .lock()
+            .unwrap()
+            .android_active_load
+            .is_none());
+        assert_eq!(
+            finalize_rx.try_recv().unwrap().action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+    }
+
+    #[tokio::test]
+    async fn android_rotated_launcher_port_still_tracks_stops_and_fences_marked_load_on_expiry() {
+        let (dir, state) = test_state();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let remote: url::Url = "https://rotated-launcher.example/notes".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote.as_str());
+        state.set_committed_url_for_test(Some(remote.clone()));
+        state.set_defer_mock_commit_for_test(true);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            mobile_auth::mobile_launcher_url(&state).unwrap(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                departure_tx: Some(tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let marked = main.url().unwrap();
+        let mut marked_stripped = marked.clone();
+        {
+            let kept: Vec<(String, String)> = marked
+                .query_pairs()
+                .filter(|(k, _)| k != "t")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let mut query = marked_stripped.query_pairs_mut();
+            query.clear();
+            for (k, v) in kept {
+                query.append_pair(&k, &v);
+            }
+        }
+        assert!(marked_stripped.as_str().contains("chan_dispatch="));
+
+        // Suspend and rotate the loopback launcher to a fresh port, then restore proof on the new port.
+        let old_port = state.embedded.get().unwrap().addr().port();
+        state.listeners_proved.store(false, Ordering::Release);
+        state
+            .embedded
+            .get()
+            .unwrap()
+            .restart_listener_on_fresh_port()
+            .await
+            .unwrap();
+        assert_ne!(state.embedded.get().unwrap().addr().port(), old_port);
+        state.listeners_proved.store(true, Ordering::Release);
+
+        on_android_page_started(app.handle(), 6, marked_stripped.as_str());
+        close_preflight::expire_pending_navigation(app.handle(), Arc::clone(&state), id);
+        assert!(!rx.await.unwrap());
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "stop:main"),
+            "rotated launcher port skipped stop on expiry"
+        );
+        assert!(!state.has_pending_navigation());
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "rotated launcher port orphaned the marked Android load"
+        );
+
+        // Late finish for seq 6 and retries on a new seq carrying the same old-port
+        // marker are both fenced without reopening android_active_load.
+        on_android_page_finished(app.handle(), 6, marked_stripped.as_str());
+        on_android_page_started(app.handle(), 7, marked_stripped.as_str());
+        on_android_commit_visible(app.handle(), 7, marked_stripped.as_str());
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "rotated launcher port failed to fence the expired dispatch marker"
+        );
+        assert_eq!(state.committed_url(), Some(remote));
+
+        close_preflight::close_preflight_register_impl(&state, "outgoing".into(), 1, true, None)
+            .unwrap();
+        assert!(matches!(
+            state.document_support_snapshot().1,
+            close_preflight::DocumentSupport::Registered { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn mobile_freeze_wire_carries_report_request_id_and_others_omit_it() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://freeze-wire.example";
+        state.devservers.set(
+            "dev-freeze".into(),
+            devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-freeze".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-freeze", "w-freeze", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_url: url::Url = format!("{origin}/notes?w=w-freeze&lib=lib-freeze")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url));
+        close_preflight::close_preflight_register_impl(&state, "doc-freeze".into(), 1, true, None)
+            .unwrap();
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev1 = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(
+                &state_responder,
+                &ev1.request_id,
+                "doc-freeze",
+            )
+            .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev1.request_id, "doc-freeze", "clean", 1),
+            )
+            .unwrap();
+            let fin = finalize_rx.recv().await.unwrap();
+            close_preflight::close_preflight_finalized_impl(
+                &state_responder,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: fin.operation_id.clone(),
+                    request_id: fin.request_id.clone(),
+                    document_id: "doc-freeze".into(),
+                    status: close_preflight::FinalizeStatus::NewlyProtected,
+                    short_lease_disarmed: false,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: vec!["new-edit".into()],
+                },
+            )
+            .unwrap();
+            let resume = finalize_rx.recv().await.unwrap();
+            let ev2 = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(
+                &state_responder,
+                &ev2.request_id,
+                "doc-freeze",
+            )
+            .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev2.request_id, "doc-freeze", "cancel", 2),
+            )
+            .unwrap();
+            (ev1.request_id, fin, resume)
+        });
+
+        let outcome = request_close_window_impl(&main, &state).await.unwrap();
+        let (report_req_id, fin, resume) = responder.await.unwrap();
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("user_cancelled")
+        );
+        assert_eq!(fin.action, close_preflight::FinalizeAction::FreezeAndVerify);
+        let fin_wire = serde_json::to_value(&fin).unwrap();
+        assert_eq!(
+            fin_wire
+                .get("reportRequestId")
+                .and_then(serde_json::Value::as_str),
+            Some(report_req_id.as_str()),
+            "freeze_and_verify wire payload must carry reportRequestId"
+        );
+        assert_eq!(resume.action, close_preflight::FinalizeAction::Resume);
+        assert!(
+            serde_json::to_value(&resume)
+                .unwrap()
+                .get("reportRequestId")
+                .is_none(),
+            "resume wire payload must omit reportRequestId"
+        );
+
+        for detail in [
+            close_preflight::ClosePreflightFinalizeDetail::commit_discard(
+                "op-1".into(),
+                "req-cd".into(),
+                "doc-freeze".into(),
+                1,
+                Vec::new(),
+            ),
+            close_preflight::ClosePreflightFinalizeDetail::renew_lease(
+                "op-1".into(),
+                "req-rl".into(),
+                "doc-freeze".into(),
+            ),
+            close_preflight::ClosePreflightFinalizeDetail::commit_point(
+                "op-1".into(),
+                "req-cp".into(),
+                "doc-freeze".into(),
+            ),
+            close_preflight::ClosePreflightFinalizeDetail::resume_and_restore(
+                "op-1".into(),
+                "req-rr".into(),
+                "doc-freeze".into(),
+            ),
+        ] {
+            assert!(
+                serde_json::to_value(&detail)
+                    .unwrap()
+                    .get("reportRequestId")
+                    .is_none(),
+                "{:?} wire payload must omit reportRequestId",
+                detail.action
+            );
+        }
     }
 }

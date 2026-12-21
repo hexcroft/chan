@@ -129,6 +129,8 @@ pub(crate) enum BootIpcEvent {
 pub(crate) struct BufferedBootIpc {
     pub started_url: url::Url,
     pub load_seq: u64,
+    /// Multiple unproven starts have the same callback URL.
+    pub ambiguous_error: bool,
     pub events: Vec<BootIpcEvent>,
 }
 
@@ -148,6 +150,9 @@ pub(crate) struct PendingNavigationTicket {
     pub dispatch_id: u64,
     pub from_committed_gen: u64,
     pub target_url: url::Url,
+    pub launcher_dispatch_marker: Option<String>,
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    pub active_load_seq_at_dispatch: Option<u64>,
     pub target_selected_wireguard: Option<crate::wireguard::Selected>,
     pub target_last_remote_origin: Option<(String, String)>,
     pub target_computers_error_page: bool,
@@ -223,6 +228,8 @@ pub(crate) struct PendingStopAttempt {
 pub(crate) struct NavigationState {
     pub committed: CommittedDocumentState,
     pub pending: Option<PendingNavigationTicket>,
+    /// Committed generation still owed eviction if a spared navigation fails.
+    pub deferred_retirement: Option<u64>,
     pub android_active_load: Option<BufferedBootIpc>,
     pub fenced_android_load_seqs: VecDeque<u64>,
     pub errored_android_load_seqs: VecDeque<u64>,
@@ -237,6 +244,31 @@ pub(crate) struct NavigationState {
 }
 
 impl NavigationState {
+    /// Retirement clears the parked owner. Only a fresh approved dispatch
+    /// restores ownership across a same-origin document replacement.
+    pub(crate) fn matches_retired_page(&self, generation: u64, origin: &str) -> bool {
+        self.committed.committed_gen == generation
+            || (self.committed.last_remote_origin.is_none()
+                && self
+                    .committed
+                    .url
+                    .as_ref()
+                    .and_then(crate::navigation::http_origin)
+                    .as_deref()
+                    == Some(origin))
+    }
+
+    /// A new dispatch can supersede this one without replacing the retired
+    /// document. Keep the obligation on the mounted generation through both.
+    pub(crate) fn defer_retirement_for_successor(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|p| !p.target_revoked) {
+            self.deferred_retirement = Some(self.committed.committed_gen);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn fence_android_load_seq(&mut self, seq: u64) {
         if seq == 0 || self.fenced_android_load_seqs.contains(&seq) {
             return;
@@ -287,6 +319,7 @@ impl Default for NavigationState {
         Self {
             committed: CommittedDocumentState::default(),
             pending: None,
+            deferred_retirement: None,
             android_active_load: None,
             fenced_android_load_seqs: VecDeque::new(),
             errored_android_load_seqs: VecDeque::new(),
@@ -457,6 +490,9 @@ pub struct AppState {
     /// failure before it committed; none keeps the watch off.
     #[cfg(test)]
     pub(crate) uncommitted_check_every_for_test: Mutex<Option<std::time::Duration>>,
+    /// Simulate a synchronous WebView URL read blocked on the UI thread.
+    #[cfg(test)]
+    pub(crate) uncommitted_url_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Override for the 150 s uncommitted departure bound in tests.
     #[cfg(test)]
     pub(crate) uncommitted_bound_for_test: Mutex<Option<std::time::Duration>>,
@@ -609,6 +645,8 @@ impl AppState {
             delivery_evals: Mutex::new(Vec::new()),
             #[cfg(test)]
             uncommitted_check_every_for_test: Mutex::new(None),
+            #[cfg(test)]
+            uncommitted_url_hook: Mutex::new(None),
             #[cfg(test)]
             uncommitted_bound_for_test: Mutex::new(None),
             #[cfg(test)]

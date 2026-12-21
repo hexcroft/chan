@@ -460,6 +460,23 @@ class NavigationGuardTest {
         assertFalse(order2.calls.any { it.startsWith("cb:finished ") })
     }
 
+    @Test
+    fun unmarkedLateErrorCannotFailTheNewestSameUrlStart() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_HOST_LOOKUP) {
+            driver.calls += "wry-error"
+        }
+        assertTrue(driver.calls.contains("wry-error"))
+        assertFalse(
+            "ambiguous unmarked error was assigned to a live attempt",
+            driver.calls.any { it.startsWith("cb:error ") },
+        )
+        driver.guard.onPageFinished(driver.page, remote)
+        assertFalse(driver.calls.any { it.startsWith("cb:finished ") })
+    }
+
     private fun response() = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     private class Request(val target: String, private val main: Boolean) : WebResourceRequest {

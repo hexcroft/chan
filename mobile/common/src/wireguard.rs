@@ -2610,29 +2610,12 @@ impl TakenWireguardSelections {
             return false;
         }
         let window_origin = window_url.and_then(crate::navigation::http_origin);
-        let nav = state
+        let mut nav = state
             .navigation_lock
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let no_selection = nav.committed.selected_wireguard.is_none()
-            && nav
-                .pending
-                .as_ref()
-                .and_then(|pending| pending.target_selected_wireguard.as_ref())
-                .is_none();
-        if !no_selection {
+        if nav.committed.selected_wireguard.is_some() {
             return false;
-        }
-        // Spare any genuine unrevoked successor navigation in flight.
-        if let Some(pending) = nav.pending.as_ref() {
-            let is_our_pending = self
-                .pending
-                .as_ref()
-                .and_then(|sel| sel.dispatch_id)
-                .is_some_and(|dispatch_id| pending.dispatch_id == dispatch_id);
-            if !is_our_pending && !pending.target_revoked {
-                return false;
-            }
         }
         let committed_origin = nav
             .committed
@@ -2654,7 +2637,7 @@ impl TakenWireguardSelections {
                 }
             }
             if let Some(sel_gen) = sel.committed_gen {
-                nav.committed.committed_gen == sel_gen
+                nav.matches_retired_page(sel_gen, &sel.origin)
             } else if let Some(sel_dispatch) = sel.dispatch_id {
                 nav.pending
                     .as_ref()
@@ -2665,8 +2648,15 @@ impl TakenWireguardSelections {
             }
         };
 
-        (pending_policy_moved && self.pending.as_ref().is_some_and(matches_binding))
-            || (committed_policy_moved && self.committed.as_ref().is_some_and(matches_binding))
+        let retired_committed =
+            committed_policy_moved && self.committed.as_ref().is_some_and(matches_binding);
+        let retired_pending =
+            pending_policy_moved && self.pending.as_ref().is_some_and(matches_binding);
+        if retired_committed && nav.defer_retirement_for_successor() {
+            return false;
+        }
+        (retired_committed || retired_pending)
+            && nav.pending.as_ref().is_none_or(|p| p.target_revoked)
     }
 }
 
@@ -2708,7 +2698,10 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
             {
                 tracing::warn!(%error, "stopping the WireGuard page failed");
             }
-            crate::navigation::send_main_home(&app_for_stop, &window, &state);
+            // A stop may synchronously deliver callbacks that change ownership.
+            if selected.should_stop(&state, window_url.as_ref()) {
+                crate::navigation::send_main_home_on_ui_thread(&app_for_stop, &window, &state);
+            }
         }
         let _ = send.send(());
     };
