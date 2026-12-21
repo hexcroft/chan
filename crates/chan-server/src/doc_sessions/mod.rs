@@ -93,8 +93,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::sidecar_store::{AppendHandle, Outcome};
 use chan_workspace::{
-    semantic_write_budget, ChanError, FileStat, Look, Published, WatchEvent, WatchKind, Workspace,
-    WorkspacePath, WriteFailure, TEXT_WRITE_LIMIT,
+    semantic_write_budget, ChanError, FileStat, JudgedLook, Look, Published, WatchEvent, WatchKind,
+    Workspace, WorkspacePath, WriteFailure, TEXT_WRITE_LIMIT,
 };
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -543,8 +543,26 @@ struct Recorded {
     /// What the record says of the session.
     on_record: OnRecord,
     /// The intent the pair answers as outstanding at a load: the journal's
-    /// last `intent` or `cancel` frame, else the record's `intent` field.
+    /// last `intent` or `cancel` frame, else the record's `intent` field. A
+    /// protected conflict's mark in that field is no outstanding intent, and
+    /// `held` tells of it.
     intent: Option<journal::Intent>,
+    /// Whether the record carries a protected conflict's mark in its
+    /// `intent` field ([`journal::JudgedUpload::Held`]).
+    held: bool,
+}
+
+impl Recorded {
+    /// What `record` says, for a slot that holds it.
+    fn of_record(record: &RecoveryRecord) -> Self {
+        let held = record.intent.as_ref().is_some_and(journal::Intent::is_held);
+        Self {
+            id: record.journal.clone(),
+            on_record: OnRecord::of_record(record),
+            intent: record.intent.clone().filter(|_| !held),
+            held,
+        }
+    }
 }
 
 /// What a record says of its session's lifecycle and baseline, which a
@@ -629,7 +647,10 @@ struct SlotIntent {
     /// The version, and the length and SHA-256 of the bytes handed to the
     /// writer.
     intent: journal::Intent,
-    /// Those bytes, which a republication writes again.
+    /// Those bytes, which a republication writes again. Empty for a guarded
+    /// intent a load built with no look at its file: a guarded intent is
+    /// never published again, and its settle takes the bytes from the look
+    /// that finds them ([`settle_guarded`]).
     bytes: Arc<str>,
     /// Whether the flush is a conflict's overwrite, whose publication ends
     /// the conflict ([`DocSession::finish_flush`]).
@@ -674,7 +695,10 @@ enum Over {
     /// Nothing a look at the file can be classed against as the intent's
     /// disk side: a conflict's overwrite's, where its look could not read the
     /// side it found as text, and an intent a load built over a conflicted
-    /// record, whose overwrite's look found bytes no record holds.
+    /// record, whose overwrite's look found bytes no record holds. A guarded
+    /// intent a load built with no look at its file is held so too
+    /// ([`RecordSlot::guard_standing`]): its settle classes no look against
+    /// what it was captured over ([`settle_guarded`]).
     Nothing,
 }
 
@@ -703,17 +727,14 @@ impl RecordSlot {
     /// the one a merge's record voids) may have failed, so its removal is
     /// owed; a foreign journal is the pair's, and nothing is owed for it.
     /// The intent on record is `record`'s `intent`, which a load's replay
-    /// sets to the pair's outstanding intent ([`replayed_over`]).
+    /// sets to the pair's outstanding intent ([`replayed_over`]), or the
+    /// mark of a protected conflict it carries there ([`Recorded::of_record`]).
     fn loaded(record: &RecoveryRecord, foreign: bool) -> Self {
-        let on_record = OnRecord::of_record(record);
+        let recorded = Recorded::of_record(record);
         let recorded_version =
-            (on_record.class != RecordClass::None).then_some(record.authority.version);
+            (recorded.on_record.class != RecordClass::None).then_some(record.authority.version);
         Self {
-            holds: Holds::Recorded(Recorded {
-                id: record.journal.clone(),
-                on_record,
-                intent: record.intent.clone(),
-            }),
+            holds: Holds::Recorded(recorded),
             journal: if foreign {
                 SlotJournal::Foreign
             } else {
@@ -737,6 +758,7 @@ impl RecordSlot {
                     budget: 0,
                 },
                 intent: None,
+                held: false,
             }),
             ..Self::absent()
         }
@@ -808,6 +830,26 @@ impl RecordSlot {
         self
     }
 
+    /// This slot once its load could not look at the file of a pair whose
+    /// outstanding intent is guarded ([`IntentAtLoad::Unlooked`]): it holds
+    /// that intent as maybe published, with no bytes, for the flusher's pass
+    /// to settle by a look of its own ([`settle_guarded`]). The intent is an
+    /// overwrite's where `record` is conflicted. With no outstanding intent
+    /// the slot is as it was.
+    fn guard_standing(mut self, record: &RecoveryRecord) -> Self {
+        let Some(intent) = record.intent.clone().filter(journal::Intent::is_pending) else {
+            return self;
+        };
+        self.intent = Some(Box::new(SlotIntent {
+            intent,
+            bytes: Arc::from(""),
+            overwrite: matches!(record.lifecycle, RecoveryState::Conflicted { .. }),
+            over: Over::Nothing,
+            note: IntentNote::MaybePublished,
+        }));
+        self
+    }
+
     /// This slot once a load settled its pair clean on a look it could not
     /// sync: the pair stays, and its removal is owed only behind a look of
     /// its remover's own ([`Self::look_owed`]).
@@ -823,8 +865,9 @@ impl RecordSlot {
     /// it is void, so every batch appended there would be lost at a crash,
     /// and the tick rebases it under a new id instead. The pair also carries
     /// the intent it should ([`Self::intent_due`]), so a pair is never current
-    /// while a published intent's settlement is owed. Read under the state
-    /// lock with the slot held.
+    /// while a published intent's settlement is owed, and the mark of a
+    /// protected conflict exactly where the session holds one with no intent
+    /// due. Read under the state lock with the slot held.
     fn current(&self, st: &DocState) -> bool {
         self.current_with(st, self.intent_due())
     }
@@ -841,6 +884,7 @@ impl RecordSlot {
                         && recorded.on_record.class != RecordClass::None
                         && recorded.on_record == OnRecord::of_state(st)
                         && recorded.intent.as_ref() == intent
+                        && recorded.held == (intent.is_none() && st.protected())
             )
     }
 
@@ -863,10 +907,15 @@ impl RecordSlot {
     /// Forget the outstanding intent where it is `superseded`, maybe
     /// published: a read of class other has held over it. Every record
     /// written after carries no intent, and a pair that carries it is not
-    /// current. The caps are the state's, and the sticky cap stands.
+    /// current. The caps are the state's, and the sticky cap stands. A
+    /// guarded intent is never forgotten here: no read of the file tells
+    /// that a judged publication did not reach it but the look that settles
+    /// it ([`settle_guarded`]).
     fn supersede(&mut self, superseded: &journal::Intent) {
         if self.intent.as_ref().is_some_and(|held| {
-            held.intent == *superseded && held.note == IntentNote::MaybePublished
+            held.intent == *superseded
+                && held.note == IntentNote::MaybePublished
+                && !held.intent.is_pending()
         }) {
             self.intent = None;
         }
@@ -1243,11 +1292,7 @@ struct Wrote {
 impl Wrote {
     fn of(record: &RecoveryRecord) -> Self {
         Self {
-            recorded: Recorded {
-                id: record.journal.clone(),
-                on_record: OnRecord::of_record(record),
-                intent: record.intent.clone(),
-            },
+            recorded: Recorded::of_record(record),
             version: record.authority.version,
         }
     }
@@ -1295,13 +1340,16 @@ impl Plan {
             }),
         };
         match self {
-            Self::Rebase(record) => Ran::Rebase {
-                wrote: Wrote::of(&record),
-                outcome: history
-                    .as_ref()
-                    .expect("a rebase carries its history")
-                    .store(workspace, index, &record, repair),
-            },
+            Self::Rebase(mut record) => {
+                bind_held(&mut record);
+                Ran::Rebase {
+                    wrote: Wrote::of(&record),
+                    outcome: history
+                        .as_ref()
+                        .expect("a rebase carries its history")
+                        .store(workspace, index, &record, repair),
+                }
+            }
             Self::Remove if absent => Ran::Metadata(select(&mut || Outcome::Done(()))),
             Self::Remove => Ran::Remove(select(&mut || {
                 recovery::remove_document_record(workspace, path)
@@ -1450,7 +1498,10 @@ fn lifecycle_of(state: &SessionState) -> Option<RecoveryState> {
 
 /// The record of `path`'s session in `st`, in `lifecycle`, holding `text` at
 /// `version` as its authority over the state's baseline, naming no journal
-/// yet.
+/// yet. A conflicted record of a session in a protected conflict carries the
+/// conflict's mark as its intent, not bound to its text yet
+/// ([`bind_held`]); a writer whose slot owes an intent on record puts that
+/// intent in the mark's place.
 fn record_holding(
     path: &str,
     st: &DocState,
@@ -1458,7 +1509,8 @@ fn record_holding(
     text: String,
     version: u64,
 ) -> RecoveryRecord {
-    RecoveryRecord::new(
+    let held = st.protected() && matches!(lifecycle, RecoveryState::Conflicted { .. });
+    let mut record = RecoveryRecord::new(
         RecoveryKind::Document,
         path.to_string(),
         RecoveryAuthority {
@@ -1474,15 +1526,34 @@ fn record_holding(
             authority_version: st.baseline.authority_version,
         },
         lifecycle,
-    )
+    );
+    if held {
+        record.intent = Some(journal::Intent::held_unbound());
+    }
+    record
+}
+
+/// Bind the mark of a protected conflict that `record` carries to the
+/// record's own authority, its version and its text: every full record of
+/// such a conflict names the text it holds, so the mark is made again for
+/// each. A record that carries no mark is left as it is. Binding hashes the
+/// text, so it runs in the job that writes the record, off the state lock.
+fn bind_held(record: &mut RecoveryRecord) {
+    if record.intent.as_ref().is_some_and(journal::Intent::is_held) {
+        record.intent = Some(journal::Intent::held(
+            record.authority.version,
+            &record.authority.content,
+        ));
+    }
 }
 
 /// The record of the head a push makes of `path`'s session in `st`, at
 /// `version`, under a new journal id: dirty, or in its conflict with the
 /// conflict's version following the head's, as the push's commit leaves the
 /// session ([`SessionState::mark_dirty`]), carrying `intent`, the intent its
-/// slot owes on record ([`RecordSlot::intent_due`]). Its text is left empty
-/// for the push's job to fill.
+/// slot owes on record ([`RecordSlot::intent_due`]), or with none owed the
+/// mark of a protected conflict the session holds ([`record_holding`]). Its
+/// text is left empty for the push's job to fill.
 fn pushed_record(
     path: &str,
     st: &DocState,
@@ -1498,7 +1569,9 @@ fn pushed_record(
     };
     let mut record =
         record_holding(path, st, lifecycle, String::new(), version).with_journal(journal::new_id());
-    record.intent = intent.cloned();
+    if let Some(intent) = intent {
+        record.intent = Some(intent.clone());
+    }
     record
 }
 
@@ -2133,7 +2206,9 @@ fn frame_step(
 
 /// Publish `record`, the record of the head a push makes, holding that head's
 /// text: `next`'s where the batch changed the text, else `head`. The text is
-/// moved into the record and back once the store has answered.
+/// moved into the record and back once the store has answered. A protected
+/// conflict's mark the record carries is bound to that text first
+/// ([`bind_held`]).
 fn publish_pushed(
     workspace: &Workspace,
     record: &mut RecoveryRecord,
@@ -2146,6 +2221,7 @@ fn publish_pushed(
         Some(applied) => std::mem::take(&mut applied.text),
         None => head,
     };
+    bind_held(record);
     let outcome = history.store(workspace, index, record, false);
     if let Some(applied) = next {
         applied.text = std::mem::take(&mut record.authority.content);
@@ -2810,6 +2886,14 @@ struct DocState {
     look_owed: bool,
     /// The tick's tries at that look, after one not had or whose sync failed.
     owed_look: OwedLookTries,
+    /// Whether the conflict the session holds is a protected one: entered
+    /// where a judged publication was found not to have reached the file, or
+    /// loaded from a record that carries its mark. No reconcile ends it,
+    /// whatever the file comes to hold; only a resolution the person asks
+    /// for does. Meaningful only while `session_state` is conflicted
+    /// ([`Self::protected`]), and cleared by every change of state that
+    /// leaves the conflict ([`Self::set_session_state`]).
+    protected: bool,
 }
 
 /// The tick's tries at the look a pair owes ([`RecordSlot::look_owed`]), after
@@ -2843,6 +2927,11 @@ impl OwedLookTries {
 }
 
 impl DocState {
+    /// Whether the session holds a protected conflict.
+    fn protected(&self) -> bool {
+        self.protected && matches!(self.session_state, SessionState::Conflicted(_))
+    }
+
     /// The disk is in step again: no failure to report or restate.
     fn clear_flush_failures(&mut self) {
         self.flush_failures = 0;
@@ -3083,6 +3172,18 @@ impl DocReplaceOutcome {
             applied_epoch: st.image.id.clone(),
         }
     }
+}
+
+/// A conflict's overwrite that is on record and whose write of the file did
+/// not land, or is not known to have ([`DocSession::overwrite_conflict`]):
+/// the session holds the text, at this version of this history, and the
+/// conflict stands for the person to choose over again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unflushed {
+    /// The version the session holds the text at.
+    pub(crate) version: u64,
+    /// The id of the history that version counts in.
+    pub(crate) epoch: String,
 }
 
 /// Why a whole-text write of a document applied nothing, beside the answers
@@ -3644,8 +3745,11 @@ impl DocState {
     /// left until a record step writes or removes it, so a caller dropped
     /// before its own record step (a cancelled request) leaves that to the
     /// flusher's next tick, and the reaper leaves the session until then.
+    /// A protected conflict's mark goes with its conflict: it stands across a
+    /// change to another conflicted state (a new disk side) and no other.
     fn set_session_state(&mut self, state: SessionState) -> SessionState {
         self.recovery_pending = true;
+        self.protected &= matches!(state, SessionState::Conflicted(_));
         std::mem::replace(&mut self.session_state, state)
     }
 
@@ -3757,6 +3861,7 @@ impl DocSession {
                 fold_owed: false,
                 look_owed: false,
                 owed_look: OwedLookTries::default(),
+                protected: false,
             }),
             attach_count: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
@@ -3819,6 +3924,17 @@ impl DocSession {
     /// its target the session is the pair's as it is and nothing is
     /// compared with the file ([`Self::pair_over_target`]), and over any
     /// other file an outside edit enters the conflict where it would merge.
+    ///
+    /// A pair whose outstanding intent is guarded settles by none of the
+    /// rules that compare the file with the pair's texts. Over a file that
+    /// is definitely not its target ([`IntentAtLoad::Protected`]) the
+    /// session is in a protected conflict over that file as its disk side,
+    /// whatever the record's lifecycle and whatever the file holds, the
+    /// record's baseline or its authority included: nothing is merged and
+    /// nothing collapses. With no look ([`IntentAtLoad::Unlooked`]) it is
+    /// the pair's as it is, as over a target. A conflicted record that
+    /// carries a protected conflict's mark stays in that conflict, protected,
+    /// over the side the look found.
     fn settle_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
@@ -3873,7 +3989,7 @@ impl DocSession {
             // A restored record does not carry the raw disk bytes.
             verbatim: false,
         };
-        if at == IntentAtLoad::Target {
+        if matches!(at, IntentAtLoad::Target | IntentAtLoad::Unlooked) {
             return Self::pair_over_target(
                 path,
                 record.lifecycle,
@@ -3884,6 +4000,11 @@ impl DocSession {
                 record.authority.flushed_mtime_ns,
             );
         }
+        // A protected conflict: the one a judged publication that did not
+        // reach the file leaves, or the one the record holds by its mark.
+        // Neither is ended or avoided by what the file holds.
+        let protected = at == IntentAtLoad::Protected
+            || record.intent.as_ref().is_some_and(journal::Intent::is_held);
         let disk_budget = disk_stat
             .as_ref()
             .map(|stat| semantic_write_budget(Some(stat.size)));
@@ -3900,7 +4021,7 @@ impl DocSession {
         // known base, and the record enters the conflict.
         let merged = match &record.lifecycle {
             RecoveryState::Dirty
-                if at != IntentAtLoad::Other
+                if at == IntentAtLoad::NoIntent
                     && disk_present
                     && disk_text != authority
                     && disk_text != baseline.content
@@ -3990,8 +4111,10 @@ impl DocSession {
             RecoveryState::Clean => {
                 return Err("document recovery is clean but the source file is missing".into());
             }
-            RecoveryState::Dirty if disk_present && disk_text == authority => SessionState::Clean,
-            RecoveryState::Dirty if disk_present && disk_text == baseline.content => {
+            RecoveryState::Dirty if disk_present && disk_text == authority && !protected => {
+                SessionState::Clean
+            }
+            RecoveryState::Dirty if disk_present && disk_text == baseline.content && !protected => {
                 SessionState::Dirty {
                     since: Instant::now(),
                 }
@@ -4010,7 +4133,9 @@ impl DocSession {
                 {
                     return Err("document recovery conflict version mismatch".into());
                 }
-                let collapsed = if disk_present && disk_text == authority {
+                let collapsed = if protected {
+                    None
+                } else if disk_present && disk_text == authority {
                     Some(("clean", SessionState::Clean))
                 } else if disk_present && disk_text == baseline.content {
                     Some((
@@ -4082,7 +4207,7 @@ impl DocSession {
         } else {
             baseline
         };
-        let session = Self::recovered(
+        let mut session = Self::recovered(
             path,
             authority,
             version,
@@ -4093,6 +4218,11 @@ impl DocSession {
             disk_mtime_ns,
             disk_stat.as_ref().map(|stat| stat.size),
         );
+        let st = session
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        st.protected = protected && matches!(st.session_state, SessionState::Conflicted(_));
         Ok((session, if clean { Settled::Clean } else { Settled::Held }))
     }
 
@@ -4106,6 +4236,13 @@ impl DocSession {
     /// and the disk the session knows of is the pair's: the baseline, or the
     /// conflict's side. A record with nothing unwritten carries no intent a
     /// load settles over, and is the error.
+    ///
+    /// The session of a pair whose guarded intent's file no look could read
+    /// ([`IntentAtLoad::Unlooked`]) is built the same way. While a guarded
+    /// intent stands over a conflicted record nothing asks whether the
+    /// conflict is protected, and each way the intent is settled says it
+    /// again: its target ends the conflict, and any other file enters the
+    /// protected one ([`settle_guarded`]).
     fn pair_over_target(
         path: &str,
         lifecycle: RecoveryState,
@@ -4204,6 +4341,7 @@ impl DocSession {
                 fold_owed: false,
                 look_owed: false,
                 owed_look: OwedLookTries::default(),
+                protected: false,
             }),
             attach_count: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
@@ -4537,7 +4675,10 @@ impl DocSession {
     /// settled, its pair current and the frame fits ([`frame_step`]); else,
     /// and where that creation is not `Done`, a rebase of the session's
     /// state that carries it in the record's `intent` field, which repairs an
-    /// unsettled slot too. The write passes the record gate as every record
+    /// unsettled slot too. A guarded intent is always written in that
+    /// record, never as a frame: it stands in the one place a load reads
+    /// first, and in a protected conflict it takes the conflict's mark's
+    /// place there. The write passes the record gate as every record
     /// step's does. A closed session
     /// writes nothing, and its intent is not `Done`. Gives the guard back
     /// with the step's result, or none where a blocking job that owned it
@@ -4554,9 +4695,13 @@ impl DocSession {
         held.slot.take_unsettled_step();
         let (step, record) = {
             let mut st = self.lock_state();
-            let step = journal::intent_frame(intent)
-                .ok()
-                .and_then(|frame| frame_step(&held.slot, &st, None, frame, true));
+            let step = if intent.is_pending() {
+                None
+            } else {
+                journal::intent_frame(intent)
+                    .ok()
+                    .and_then(|frame| frame_step(&held.slot, &st, None, frame, true))
+            };
             let record = record_of(&self.path, &st).map(|record| {
                 let mut record = record.with_journal(journal::new_id());
                 record.intent = Some(intent.clone());
@@ -4720,7 +4865,9 @@ impl DocSession {
     /// over a slot that owes a look ([`RecordSlot::look_owed`]): the pair may
     /// be the only proven copy of the session's text, and only
     /// [`Self::remove_owed_pair`], handed the proof of a look of its caller's
-    /// own, removes it.
+    /// own, removes it. Nor over a slot that holds a guarded intent not yet
+    /// published: the record is the one place that guard stands, and it goes
+    /// only once the intent is settled ([`settle_guarded`]).
     fn record_plan(&self, slot: &RecordSlot, recording: Recording) -> Option<Plan> {
         let mut st = self.lock_state();
         st.recovery_pending = false;
@@ -4729,10 +4876,15 @@ impl DocSession {
         }
         if let Some(record) = record_of(&self.path, &st) {
             let mut record = record.with_journal(journal::new_id());
-            record.intent = slot.intent_due().cloned();
+            if let Some(due) = slot.intent_due() {
+                record.intent = Some(due.clone());
+            }
             return Some(Plan::Rebase(Box::new(record)));
         }
         if matches!(slot.holds, Holds::Absent) && !slot.lineage_unsettled || slot.look_owed {
+            return None;
+        }
+        if slot.intent_due().is_some_and(journal::Intent::is_pending) {
             return None;
         }
         Some(if slot.removal_issued {
@@ -6391,7 +6543,27 @@ impl DocSession {
         }
     }
 
+    /// Enter the conflict over the disk side `disk_version` at
+    /// `disk_mtime_ns` under the state lock ([`Self::conflict_over`],
+    /// [`Self::install_conflict`]). A protected conflict that takes another
+    /// side stays protected.
     fn enter_conflict_locked(st: &mut DocState, disk_version: u64, disk_mtime_ns: Option<i64>) {
+        let (conflict, announce) = Self::conflict_over(st, disk_version, disk_mtime_ns);
+        Self::install_conflict(st, conflict, announce);
+    }
+
+    /// The conflict `st` holds once it enters the one over the disk side
+    /// `disk_version` at `disk_mtime_ns`, and whether its pages are told of
+    /// it: the conflict it holds already keeps its id where it is entered
+    /// again over the same side from the same baseline, and any other is a
+    /// new one. Pages are told of an entry and of every change of the
+    /// retained side, its bytes or its time, since an overwrite names the
+    /// side its page was told; an identical re-entry has nothing new to say.
+    fn conflict_over(
+        st: &DocState,
+        disk_version: u64,
+        disk_mtime_ns: Option<i64>,
+    ) -> (SessionConflict, bool) {
         let baseline_version = st.baseline.content_hash;
         // The time of the disk side held where this enters the conflict the
         // session holds again, over the same side.
@@ -6417,10 +6589,13 @@ impl DocSession {
             disk_mtime_ns,
             pending: None,
         };
-        // Announce entry, and every change of the retained side, its bytes
-        // or its time, to every attachment: an overwrite names the side its
-        // page was told. An identical re-entry has nothing new to say.
-        let frame = (held_time != Some(disk_mtime_ns)).then(|| held_conflict_frame(&conflict));
+        (conflict, held_time != Some(disk_mtime_ns))
+    }
+
+    /// Put `st` in `conflict` ([`Self::conflict_over`]), its flush clock
+    /// stopped, and tell its pages where `announce` says so.
+    fn install_conflict(st: &mut DocState, conflict: SessionConflict, announce: bool) {
+        let frame = announce.then(|| held_conflict_frame(&conflict));
         st.set_session_state(SessionState::Conflicted(conflict));
         st.flush_now = false;
         if let Some(frame) = frame {
@@ -6492,6 +6667,174 @@ impl DocSession {
                     && conflict.disk_version == disk_version
                     && conflict.disk_mtime_ns == disk_mtime_ns
         )
+    }
+
+    /// Take a judged publication as landed: `file` is the one look that
+    /// found the file holding exactly the bytes of `standing`, the guarded
+    /// intent the slot holds maybe published. The look is synced as read
+    /// first, since nobody is known to have synced those bytes; then, under
+    /// the slot, the checkpoint settles at the intent's version as a
+    /// publication that answered success settles it ([`Self::finish_flush`],
+    /// then the settlement), a head newer than that version left unwritten
+    /// with its pushes. A sync that fails proves nothing: the guard stands.
+    /// Called with the io lock held.
+    async fn adopt_judged_target(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        standing: &Standing,
+        file: Box<chan_workspace::LookedFile>,
+    ) -> Settle {
+        let version = standing.intent.version;
+        let synced = tokio::task::spawn_blocking(move || {
+            file.sync_as_read()?;
+            let text = std::str::from_utf8(file.bytes())
+                .map_err(|_| ChanError::Io("the published bytes are not UTF-8".into()))?
+                .to_owned();
+            Ok::<_, ChanError>((file.stat().clone(), text))
+        })
+        .await;
+        let (stat, text) = match synced {
+            Ok(Ok(proved)) => proved,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    path = self.path,
+                    %error,
+                    "the file of a judged publication is not proven on stable storage; the \
+                     publication stays outstanding"
+                );
+                return Settle::Unknown;
+            }
+            Err(error) => {
+                tracing::warn!(path = self.path, %error, "the sync of a judged publication's file failed");
+                return Settle::Unknown;
+            }
+        };
+        let mut held = self.hold_slot().await;
+        let ours = held.slot.intent.as_ref().is_some_and(|held| {
+            held.intent == standing.intent && held.note == IntentNote::MaybePublished
+        });
+        // The bytes the intent names at the head's version are the head's
+        // text, with no carriage return: a record that says otherwise names
+        // another text than the session's, and nothing is adopted from it.
+        let sound = {
+            let st = self.lock_state();
+            !text.contains('\r')
+                && (version < st.image.version || version == st.image.version && text == st.text)
+        };
+        if !ours || !sound || self.closed.load(Ordering::SeqCst) {
+            if ours && !sound {
+                tracing::error!(
+                    path = self.path,
+                    "a judged publication's intent does not name the session's text; it stays \
+                     outstanding"
+                );
+            }
+            return Settle::Unknown;
+        }
+        self.finish_flush(&mut held.slot, version, &stat, &text);
+        let (held, stepped) = self
+            .step_and_clean(held, workspace, Recording::Always)
+            .await;
+        if let Err(error) = stepped {
+            tracing::warn!(
+                path = self.path,
+                %error,
+                "a judged publication's settlement is not done; the next pass tries again"
+            );
+        }
+        Settle::Published {
+            version,
+            overwrite: standing.overwrite,
+            owed: held.is_none_or(|held| held.slot.intent.is_some()),
+        }
+    }
+
+    /// Enter the protected conflict a judged publication that did not land
+    /// leaves: over the disk side `disk_version` at `disk_mtime_ns`, as one
+    /// look found the file, with `guard` the intent the slot holds maybe
+    /// published. Under one hold of the slot: the full record of the session
+    /// in that conflict, carrying the conflict's mark in the intent's place,
+    /// is published first, and only once that is `Done` does the session
+    /// enter the conflict, protected, and the slot let the intent go. A
+    /// record that is not `Done` changes nothing: the guard stands, and the
+    /// next settle tries again. Called with the io lock held.
+    ///
+    /// The record goes before the entry because the guard is the only thing
+    /// that keeps the publication from being made again unjudged: it leaves
+    /// the store only in the record that puts the conflict's mark there.
+    async fn enter_protected_conflict(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        guard: &journal::Intent,
+        disk_version: u64,
+        disk_mtime_ns: Option<i64>,
+    ) -> Settle {
+        let mut held = self.hold_slot().await;
+        held.slot.take_unsettled_step();
+        let (record, conflict, announce, version) = {
+            let st = self.lock_state();
+            let ours = held.slot.intent.as_ref().is_some_and(|held| {
+                held.intent == *guard && held.note == IntentNote::MaybePublished
+            });
+            if !ours
+                || self.closed.load(Ordering::SeqCst)
+                || matches!(st.session_state, SessionState::Removed)
+            {
+                return Settle::Unknown;
+            }
+            let (conflict, announce) = Self::conflict_over(&st, disk_version, disk_mtime_ns);
+            let lifecycle = RecoveryState::Conflicted {
+                conflict: RecoveryConflict {
+                    id: conflict.id.clone(),
+                    baseline_version: conflict.baseline_version,
+                    disk_version: conflict.disk_version,
+                    authority_version: conflict.authority_version,
+                    disk_mtime_ns: conflict.disk_mtime_ns,
+                },
+            };
+            let mut record = record_holding(
+                &self.path,
+                &st,
+                lifecycle,
+                st.text.clone(),
+                st.image.version,
+            )
+            .with_journal(journal::new_id());
+            record.intent = Some(journal::Intent::held_unbound());
+            (Box::new(record), conflict, announce, st.image.version)
+        };
+        #[cfg(test)]
+        self.wait_at_record_gate().await;
+        let (held, end) = self.run_plan(held, workspace, Plan::Rebase(record)).await;
+        let Some(mut held) = held else {
+            return Settle::Unknown;
+        };
+        if let StepEnd::NotDone(error) | StepEnd::Unknown(error) = &end {
+            tracing::warn!(
+                path = self.path,
+                %error,
+                "a protected conflict's record is not done; its judged publication stays \
+                 outstanding"
+            );
+            return Settle::Unknown;
+        }
+        {
+            let mut st = self.lock_state();
+            // Every change of the text takes `io_lock` or the slot, both held
+            // since the record was built; a head that moved all the same is
+            // not the one on record, and the store holds a state the session
+            // does not.
+            if st.image.version != version || matches!(st.session_state, SessionState::Removed) {
+                held.slot.holds = Holds::Unsettled;
+                held.slot.recorded_version = None;
+                return Settle::Unknown;
+            }
+            Self::install_conflict(&mut st, conflict, announce);
+            st.protected = true;
+            held.slot.intent = None;
+        }
+        self.finish_held(held, workspace).await;
+        Settle::Gone
     }
 
     /// Restore the committed generation before a new disk decision can
@@ -7546,13 +7889,34 @@ impl DocSession {
     /// each answers `Failed`, as a flush that ends before its intent does.
     /// After the flush, still under the io lock, the record step of what the
     /// pair owes runs, as the flusher's tick runs it.
+    ///
+    /// The overwrite of a protected conflict is a judged publication. Once
+    /// the request is checked against the look as above, the file the look
+    /// found is judged anew and held against that look and the conflict's
+    /// time ([`Self::judged_side`]), a side that is neither that file nor a
+    /// proved absence refusing the request. The flush then records the
+    /// conflicted record with a guarded intent, which takes the conflict's
+    /// mark's place there, before it publishes over the judged file, or
+    /// creates the file at a name proved empty. A publication that does not
+    /// answer success, `No` or `Unknown`, withdraws nothing: one look
+    /// settles its intent at once, under the same hold of the io lock
+    /// ([`Self::settle_unpublished`], [`settle_guarded`]). Where that look
+    /// finds the file holding the published bytes the overwrite landed, and
+    /// the request answers `Resolved`. Otherwise the conflict stays,
+    /// protected over the side the look found, or with the guard standing
+    /// where no look was had or the record of that conflict is not `Done`,
+    /// and the request answers [`Unflushed`], the version and the history
+    /// the session holds the text at: the overwrite is on record and its
+    /// write of the file did not land. A flush that failed before its
+    /// guarded record was stored answers `Failed`, as every refusal before
+    /// the record does.
     pub(crate) async fn overwrite_conflict(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
-    ) -> Resolution {
+    ) -> Result<Resolution, Unflushed> {
         let mut io = self.lock_io().await;
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
@@ -7575,7 +7939,7 @@ impl DocSession {
         };
         if settled.stands() && landed.is_none() {
             self.note_flush_failure(UNSETTLED_WRITE_ERROR.to_string());
-            return Resolution::Failed;
+            return Ok(Resolution::Failed);
         }
         // Under the io lock, which every reconcile takes, so the conflict
         // takes no other disk side between the look and the write.
@@ -7588,14 +7952,14 @@ impl DocSession {
         } else {
             None
         };
-        let side = {
+        let (side, judging) = {
             let st = self.lock_state();
             if editors.held() {
-                return Resolution::Frozen;
+                return Ok(Resolution::Frozen);
             }
             // A close took this session: it takes and writes nothing.
             if self.closed.load(Ordering::SeqCst) {
-                return Resolution::Closed;
+                return Ok(Resolution::Closed);
             }
             let held = match &st.session_state {
                 SessionState::Conflicted(conflict) => Some(conflict),
@@ -7603,33 +7967,176 @@ impl DocSession {
             };
             if let Some(version) = landed {
                 if chosen.passed_by(version, Some(&st.image.id)) {
-                    return Resolution::Stale;
+                    return Ok(Resolution::Stale);
                 }
                 self.notify_unchanged(&st, None);
-                return Resolution::Resolved;
+                return Ok(Resolution::Resolved);
             }
             if chosen.passed_by(st.image.version, Some(&st.image.id))
                 || !chosen.finds(looked.as_ref().map(|looked| &looked.found), held)
             {
-                return Resolution::Stale;
+                return Ok(Resolution::Stale);
             }
             match (held, looked) {
-                (Some(_), Some(looked)) => OverwriteSide {
-                    expected_disk: looked.found.text,
-                    over: looked.over,
-                },
-                _ => return Resolution::Failed,
+                (Some(conflict), Some(looked)) => {
+                    let judging = st
+                        .protected()
+                        .then_some((looked.raw, conflict.disk_mtime_ns));
+                    let side = OverwriteSide {
+                        expected_disk: looked.found.text,
+                        over: looked.over,
+                        judged: None,
+                    };
+                    (side, judging)
+                }
+                _ => return Ok(Resolution::Failed),
             }
         };
-        let (written, _io) = flush_with(self, workspace, self_writes, Some(side), io).await;
+        let side = match judging {
+            None => side,
+            Some((raw, disk_mtime_ns)) => {
+                match self.judged_side(workspace, side, raw, disk_mtime_ns).await {
+                    Ok(side) => side,
+                    Err(refused) => return Ok(refused),
+                }
+            }
+        };
+        let judged = side.judged.is_some();
+        let (written, io) = flush_with(self, workspace, self_writes, Some(side), io).await;
+        let (settled, _io) = if judged && !written {
+            self.settle_unpublished(workspace, self_writes, io).await
+        } else {
+            (None, io)
+        };
         // What the session's pair owes now, as the flusher's tick takes it: a
         // conflict its entry left unrecorded, a step the flush left unsettled.
         self.persist_pending_recovery(workspace).await;
-        if !written {
-            return Resolution::Failed;
+        // A judged overwrite on record whose one look found its bytes at the
+        // name landed after all: the conflict ended where they were adopted.
+        let landed = matches!(
+            settled,
+            Some(Settle::Published {
+                overwrite: true,
+                ..
+            })
+        ) && self.conflict_baseline().is_none();
+        if written || landed {
+            self.notify_unchanged(&self.lock_state(), None);
+            return Ok(Resolution::Resolved);
         }
-        self.notify_unchanged(&self.lock_state(), None);
-        Resolution::Resolved
+        match settled {
+            None => Ok(Resolution::Failed),
+            Some(_) => {
+                let st = self.lock_state();
+                Err(Unflushed {
+                    version: st.image.version,
+                    epoch: st.image.id.clone(),
+                })
+            }
+        }
+    }
+
+    /// Settle at once, under `io`, the guarded intent of a judged
+    /// publication that did not answer success, by one look at the file
+    /// ([`settle_first`], [`settle_guarded`]): nothing withdraws it, whether
+    /// the writer answered that nothing was published or that it does not
+    /// know. Answers what that look made of the intent; none where the slot
+    /// holds no guarded intent, the flush having failed before its record
+    /// was stored.
+    async fn settle_unpublished(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        io: IoGuard,
+    ) -> (Option<Settle>, IoGuard) {
+        let recorded = self
+            .record_slot
+            .lock()
+            .await
+            .intent
+            .as_ref()
+            .is_some_and(|held| held.intent.is_pending());
+        if !recorded {
+            return (None, io);
+        }
+        let (settled, io) = settle_first(self, workspace, self_writes, io).await;
+        (Some(settled), io)
+    }
+
+    /// The side a protected conflict's overwrite publishes over, judged, or
+    /// the refusal of the request. `side` is what the overwrite's look found,
+    /// `raw` the length and SHA-256 of the regular file that look read, and
+    /// `disk_mtime_ns` the time of the side the conflict holds, each already
+    /// held against the request ([`ChosenOver::finds`]).
+    ///
+    /// - A name the look found empty, under a conflict over a gone file, is
+    ///   created and replaces nothing.
+    /// - Anything else at the name is judged anew ([`Workspace::judge_file`])
+    ///   and looked at through that judgment ([`Workspace::judged_look`]).
+    ///   Where the overwrite's look read the file, the judgment is taken only
+    ///   where it pins those bytes at the conflict's time. Where that look
+    ///   could not read it, nobody chose over its bytes and the side is the
+    ///   file at the conflict's time: the judgment is taken where the judged
+    ///   look finds that time, the strength of an ordinary overwrite's
+    ///   compare by time alone, with the file pinned from then on. A file
+    ///   moved or written since is [`Resolution::Stale`], and the person
+    ///   chooses again.
+    /// - A name that holds no regular file to judge (a directory, a symlink,
+    ///   a special file), and a file the judged look cannot read (one it is
+    ///   refused, one over its bound), is [`Resolution::Failed`], told as a
+    ///   failed flush is, with the reason: a missing time alone is never
+    ///   taken for absence, and no time read by name stands in for a look
+    ///   through the judgment. Such a conflict is resolved once the file can
+    ///   be read.
+    ///
+    /// A refusal changes nothing: the conflict stays protected.
+    async fn judged_side(
+        &self,
+        workspace: &Arc<Workspace>,
+        side: OverwriteSide,
+        raw: Option<(u64, [u8; 32])>,
+        disk_mtime_ns: Option<i64>,
+    ) -> Result<OverwriteSide, Resolution> {
+        if matches!(side.over, Over::Absent) && disk_mtime_ns.is_none() {
+            return Ok(OverwriteSide {
+                judged: Some(JudgedSide::Absent),
+                ..side
+            });
+        }
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let judged = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            classed_hooks::run(&ws.root().join(&path));
+            let judgment = ws.judge_file(&path)?;
+            let look = ws.judged_look(&path, &judgment)?;
+            Ok::<_, ChanError>((judgment, look))
+        })
+        .await;
+        let (judgment, look) = match judged {
+            Ok(Ok(judged)) => judged,
+            Ok(Err(error)) => {
+                self.note_flush_failure(flush_failure_words(&error));
+                return Err(Resolution::Failed);
+            }
+            Err(join) => {
+                self.note_flush_failure(join.to_string());
+                return Err(Resolution::Failed);
+            }
+        };
+        let pinned = match (look, raw) {
+            (JudgedLook::Live { stat, sha256 }, Some((len, chosen))) => {
+                stat.mtime_ns == disk_mtime_ns && stat.size == len && sha256 == chosen
+            }
+            (JudgedLook::Live { stat, .. }, None) => stat.mtime_ns == disk_mtime_ns,
+            (JudgedLook::Moved, _) => false,
+        };
+        if !pinned {
+            return Err(Resolution::Stale);
+        }
+        Ok(OverwriteSide {
+            judged: Some(JudgedSide::File(judgment)),
+            ..side
+        })
     }
 
     /// First half of a flush: capture the text and token under the
@@ -7663,6 +8170,7 @@ impl DocSession {
                 None => Over::Absent,
             },
             overwrite: false,
+            judged: None,
         })
     }
 
@@ -7684,6 +8192,7 @@ impl DocSession {
             epoch: st.image.version,
             over: side.over,
             overwrite: true,
+            judged: side.judged,
         })
     }
 
@@ -7970,6 +8479,22 @@ struct FlushJob {
     /// Whether the flush is a conflict's overwrite, which writes over the
     /// bytes the overwrite's look found.
     overwrite: bool,
+    /// For the overwrite of a protected conflict, what its judged
+    /// publication replaces; none for every other flush.
+    judged: Option<JudgedSide>,
+}
+
+/// What the overwrite of a protected conflict publishes over: a judged
+/// publication, whose intent is guarded and written before it
+/// ([`journal::JudgedUpload::Pending`]).
+enum JudgedSide {
+    /// The regular file this judgment pins, taken once the request was
+    /// checked and found to hold the bytes and the time the person chose
+    /// over: the publication replaces that very file or nothing.
+    File(chan_workspace::FileJudgment),
+    /// A name proved to hold nothing: the publication creates the file and
+    /// replaces nothing.
+    Absent,
 }
 
 /// What a conflict's overwrite's look at its file found ([`overwrite_look`]).
@@ -7980,6 +8505,11 @@ struct OverwriteLook {
     found: DiskFound,
     /// What the overwrite's intent is captured over.
     over: Over,
+    /// The length and SHA-256 of the bytes of a regular file the look read
+    /// whole, text or not, which a judged look of the same file is held
+    /// against ([`DocSession::judged_side`]); none where the look read no
+    /// regular file.
+    raw: Option<(u64, [u8; 32])>,
 }
 
 /// The disk side a conflict's overwrite writes over, as its look found it,
@@ -7992,6 +8522,9 @@ struct OverwriteSide {
     expected_disk: Option<String>,
     /// What the overwrite's intent is captured over.
     over: Over,
+    /// What a protected conflict's overwrite publishes over, judged
+    /// ([`DocSession::judged_side`]); none for an ordinary conflict's.
+    judged: Option<JudgedSide>,
 }
 
 /// Look at `path`'s file in `ws` for a conflict's overwrite, reading what a
@@ -8010,8 +8543,10 @@ struct OverwriteSide {
 /// ([`unreadable_disk_hash`]), the intent captured over nothing, and None
 /// where that stat fails. Blocking.
 fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
+    let mut raw = None;
     match ws.look(path) {
         Look::Present(looked) => {
+            raw = Some((looked.bytes().len() as u64, looked.sha256()));
             if let Ok(text) = String::from_utf8(looked.bytes().to_vec()) {
                 return Some(OverwriteLook {
                     found: DiskFound {
@@ -8023,6 +8558,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
                         len: looked.bytes().len() as u64,
                         sha256: looked.sha256(),
                     },
+                    raw,
                 });
             }
         }
@@ -8034,6 +8570,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
                     text: None,
                 },
                 over: Over::Absent,
+                raw,
             });
         }
         Look::NoLook(_) => return None,
@@ -8047,6 +8584,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
                 text: Some(text),
             },
             over: Over::Nothing,
+            raw,
         }),
         Err(error) => {
             let stat = ws.stat(path).ok()?;
@@ -8057,6 +8595,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
                     text: None,
                 },
                 over: Over::Nothing,
+                raw,
             })
         }
     }
@@ -8850,7 +9389,8 @@ fn look_beside_record(
 }
 
 /// One test action after a load classifies the file or a reconcile stats
-/// it and before the first look. Each guard owns one workspace path.
+/// it and before the first look, or before a protected conflict's overwrite
+/// judges its file. Each guard owns one workspace path.
 #[cfg(test)]
 mod classed_hooks {
     use std::collections::HashMap;
@@ -9067,6 +9607,17 @@ enum IntentAtLoad {
     /// class of its own: the settle finds nothing changed there and merges
     /// nothing, and there too the session holds no intent.
     Other,
+    /// The pair's outstanding intent is guarded, a judged publication's, and
+    /// the file is definitely not its target: other bytes, the bytes the
+    /// publication was to replace included, no file, or a file that cannot
+    /// be read. The publication did not reach the file and cannot be made
+    /// again without a judgment, so the load settles in a protected conflict
+    /// over the file as it is, and the session holds no intent.
+    Protected,
+    /// The pair's outstanding intent is guarded and no look at the file was
+    /// had: the session is built from the pair as it is, holding the intent
+    /// maybe published, and the flusher's pass looks again.
+    Unlooked,
 }
 
 /// What `file`, the one look that read `record`'s file as text (none where
@@ -9075,12 +9626,16 @@ enum IntentAtLoad {
 /// its target where the look's bytes are exactly the bytes the intent's
 /// flush handed the writer, by their length and the SHA-256 the look took
 /// of them as read, before any line end is folded, so a file that only
-/// folds to the same text is not the target; any other file otherwise.
+/// folds to the same text is not the target; any other file otherwise,
+/// which for a guarded intent is a definite non-target
+/// ([`IntentAtLoad::Protected`]), never classed by what the pair's texts
+/// are. A protected conflict's mark in the record's `intent` is no
+/// outstanding intent.
 fn intent_at_load(
     record: &RecoveryRecord,
     file: Option<&chan_workspace::LookedFile>,
 ) -> IntentAtLoad {
-    let Some(intent) = &record.intent else {
+    let Some(intent) = record.intent.as_ref().filter(|intent| !intent.is_held()) else {
         return IntentAtLoad::NoIntent;
     };
     match file {
@@ -9090,6 +9645,7 @@ fn intent_at_load(
         {
             IntentAtLoad::Target
         }
+        _ if intent.is_pending() => IntentAtLoad::Protected,
         _ => IntentAtLoad::Other,
     }
 }
@@ -9170,6 +9726,23 @@ fn rehydrate(
 ///    ([`remove_settled_pair`]); where it is not, the pair stays, and a
 ///    session an attach builds over it owes its removal behind a look of
 ///    the remover's own ([`RecordSlot::file_unproven`]).
+///
+/// A pair whose outstanding intent is guarded, a judged publication's, is
+/// settled by that one look and by none of the comparisons of step 5
+/// ([`IntentAtLoad`]). Over its target the look is synced as read and the
+/// checkpoint settles at the intent's version before the session is served,
+/// a newer head left unwritten; a sync that fails leaves the guard standing
+/// in the session's slot. Over any other file, one that is gone at an attach
+/// included, the session is in a protected conflict over the file as found,
+/// and its record, with the conflict's mark, is written before the session
+/// is built ([`record_merge`]); one that is not `Done` refuses the load. A
+/// file that is gone at an open is handled as step 4 says for any pair: its
+/// text kept as a draft, or the pair left as it is. With no stable look the
+/// session is built from the pair with the guard standing. A pair with no
+/// history settles its intent before its new history starts, so its load is
+/// refused, the pair as it was, with no stable look and where the sync of
+/// its target fails. A record that carries a protected conflict's mark
+/// loads conflicted and protected over the file as found.
 ///
 /// Each draft it keeps is told of in `notices` as soon as it is proven,
 /// whatever its pair's removal then answers, and the files it sets aside
@@ -9254,6 +9827,15 @@ fn load_pair(
     };
     let foreign = loaded.head.is_some();
     let record = replayed_over(record, loaded.head);
+    // A pair with no history starts a new one at version zero, which no
+    // intent of the old one is carried into.
+    let upgrade = history.is_none();
+    // Whether the pair's outstanding intent is a judged publication's: the
+    // file alone, by one look, says what became of it.
+    let guarded = record
+        .intent
+        .as_ref()
+        .is_some_and(journal::Intent::is_pending);
     if !recovery::admits(&record, &record.authority.content)
         || !recovery::admits(&record, &record.baseline.content)
     {
@@ -9314,10 +9896,25 @@ fn load_pair(
         },
         _ => false,
     };
+    let mut unlooked = false;
     let (disk, unreadable_disk, looked) = match look_beside_record(workspace, path, &classified) {
         Ok(PairFile::Gone) => (None, None, None),
         Ok(PairFile::Unreadable(hash, mtime_ns)) => (None, Some((hash, mtime_ns)), None),
         Ok(PairFile::Read(text, file)) => (Some((text, file.stat().clone())), None, Some(file)),
+        // No look says what became of a judged publication: its guard
+        // stands in the session's slot, and the flusher's pass looks again.
+        // Not over a pair with no history, whose intent no new history
+        // carries: that pair waits for a load that can look.
+        Err(error) if guarded && !upgrade => {
+            tracing::warn!(
+                path,
+                %error,
+                "a recovered document's file changed while it was looked at, or cannot be looked \
+                 at; its judged publication stays outstanding"
+            );
+            unlooked = true;
+            (None, None, None)
+        }
         Err(error) => {
             tracing::warn!(
                 path,
@@ -9330,7 +9927,19 @@ fn load_pair(
     };
     // What the file is to the pair's outstanding intent is decided on the
     // bytes the look read, raw, before the settle folds their line ends.
-    let at = intent_at_load(&record, looked.as_deref());
+    let at = if unlooked {
+        IntentAtLoad::Unlooked
+    } else {
+        intent_at_load(&record, looked.as_deref())
+    };
+    if unlooked
+        && record
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.version > record.authority.version)
+    {
+        return Loaded::Refused(AttachError::Task("invalid document intent target".into()));
+    }
     let slot = RecordSlot::loaded(&record, foreign);
     // A keep that answered an error may have removed the record.
     let slot = if draft_not_kept {
@@ -9346,6 +9955,7 @@ fn load_pair(
         (IntentAtLoad::Target, Some((bytes, _))) => {
             (slot.over_target(&record, Arc::from(bytes)), None)
         }
+        (IntentAtLoad::Unlooked, disk) => (slot.guard_standing(&record), disk),
         (_, disk) => (slot, disk),
     };
     let (mut session, mut settled) =
@@ -9358,7 +9968,6 @@ fn load_pair(
         };
     session.histories = index.clone();
     let mut slot = slot;
-    let upgrade = history.is_none();
     if upgrade && at == IntentAtLoad::Target {
         // Settle V in the old version space. A newer H must remain
         // unwritten, even if it differs by retain-only updates.
@@ -9403,6 +10012,44 @@ fn load_pair(
             conflict.authority_version = 0;
         }
     }
+    // The file holds exactly the bytes of a judged publication: that look,
+    // synced as read, proves the publication landed, and the checkpoint
+    // settles at the intent's version as a publication that answered
+    // success settles it, a newer head left unwritten. A sync that fails
+    // proves nothing: the guard stands, and the flusher's pass looks again.
+    // A pair with no history settled its target above.
+    let mut adopted = false;
+    if guarded && !upgrade && at == IntentAtLoad::Target {
+        let Some(file) = looked.as_deref() else {
+            return Loaded::Refused(AttachError::Task("missing intent target".into()));
+        };
+        let target = slot.intent.as_ref().expect("matched a recorded intent");
+        let version = target.intent.version;
+        let bytes = Arc::clone(&target.bytes);
+        if version > st.image.version
+            || version == st.image.version && bytes.as_ref() != st.text
+            || bytes.contains('\r')
+        {
+            return Loaded::Refused(AttachError::Task("invalid document intent target".into()));
+        }
+        let at_head = version == st.image.version;
+        match file.sync_as_read() {
+            Ok(()) => {
+                session.finish_flush(&mut slot, version, file.stat(), &bytes);
+                adopted = true;
+                if at_head {
+                    settled = Settled::Clean;
+                }
+            }
+            Err(error) => tracing::warn!(
+                path,
+                %error,
+                "the file of a judged publication is not proven on stable storage; the \
+                 publication stays outstanding"
+            ),
+        }
+    }
+    let st = session.state.get_mut().unwrap_or_else(|e| e.into_inner());
     if let Some(file) = looked.as_deref() {
         // A merge can change the raw baseline without changing the
         // authority. Only an exact prior proof can carry its version.
@@ -9435,6 +10082,10 @@ fn load_pair(
             {
                 return Loaded::Refused(error.into());
             }
+            // A judged publication proved above and not proven here: the
+            // pair, untouched, still says it is outstanding, for a later
+            // load to settle.
+            Err(error) if adopted => return Loaded::Refused(error.into()),
             Ok(outcome) => slot.removed_at_load(outcome),
             Err(error) => {
                 tracing::warn!(path, %error, "unproven document checkpoint, keeping the pair");
@@ -9442,7 +10093,10 @@ fn load_pair(
             }
         };
         session.set_record_slot(slot);
-    } else if upgrade || settled == Settled::Merged {
+    } else if upgrade || settled == Settled::Merged || at == IntentAtLoad::Protected {
+        // A protected conflict a load entered is on record, with its mark,
+        // before the session takes any change: the pair it replaces still
+        // says a judged publication is outstanding.
         if let Err(error) = record_merge(workspace, &mut session, draft_not_kept) {
             tracing::warn!(path, %error, "recovered document generation could not be written");
             return Loaded::Refused(error.into());
@@ -9453,9 +10107,9 @@ fn load_pair(
     Loaded::Built(Box::new(session), settled)
 }
 
-/// Before serving a merged head or a fresh identity, publish its complete
-/// generation. The journal still belongs to the old record until the new
-/// owner is durably selected.
+/// Before serving a merged head, a fresh identity or a protected conflict a
+/// load entered, publish its complete generation. The journal still belongs
+/// to the old record until the new owner is durably selected.
 fn record_merge(
     workspace: &Workspace,
     session: &mut DocSession,
@@ -9470,11 +10124,12 @@ fn record_merge(
         .get_mut()
         .unwrap_or_else(|error| error.into_inner())
         .recovery_pending = true;
-    let Some(record) = record else {
+    let Some(mut record) = record else {
         return Err(ChanError::Io(
             "a merged session holds no unwritten text to record".into(),
         ));
     };
+    bind_held(&mut record);
     let history = session.lock_state().history();
     let index = &session.histories;
     let outcome = history.store(workspace, index, &record, stabilize);
@@ -11833,10 +12488,27 @@ async fn flush_task(
         epoch,
         over,
         overwrite,
+        judged,
     } = job;
+    // A judged publication's intent is guarded, and its create replaces
+    // nothing whatever the capture offered.
+    let (judgment, expected_mtime_ns, expected_disk, guarded) = match judged {
+        Some(JudgedSide::File(judgment)) => {
+            (Some(judgment), expected_mtime_ns, expected_disk, true)
+        }
+        Some(JudgedSide::Absent) => (None, None, None, true),
+        None => (None, expected_mtime_ns, expected_disk, false),
+    };
     let hashed = {
         let text = Arc::clone(&text);
-        tokio::task::spawn_blocking(move || journal::Intent::of(epoch, &text)).await
+        tokio::task::spawn_blocking(move || {
+            if guarded {
+                journal::Intent::pending(epoch, &text)
+            } else {
+                journal::Intent::of(epoch, &text)
+            }
+        })
+        .await
     };
     let intent = match hashed {
         Ok(intent) => intent,
@@ -11906,6 +12578,7 @@ async fn flush_task(
         expected_disk,
         epoch,
         intent,
+        judgment,
     };
     let (flushed, io) = publish(&session, &workspace, publication, attempt, io).await;
     (FlushEnd::Write(flushed), io)
@@ -11921,6 +12594,10 @@ struct Publication {
     epoch: u64,
     /// The intent the slot holds for these bytes.
     intent: journal::Intent,
+    /// The judgment of the file a judged publication replaces: the bytes
+    /// are published over that very file, unwritten since it was judged, or
+    /// not at all. None for a publication made by time and bytes.
+    judgment: Option<chan_workspace::FileJudgment>,
 }
 
 /// Steps 6 and 7 of a flush ([`flush_task`]): the file's write with the
@@ -11932,6 +12609,11 @@ struct Publication {
 /// could not be made whole on any attempt; `Unknown` keeps the intent, now
 /// maybe published. A `WriteConflict` on `attempt` 0 goes back to the caller,
 /// which reconciles.
+///
+/// A guarded intent's publication, a judged one, is never withdrawn and
+/// never tried again here: answered `No`, its intent stands open for the one
+/// look that settles it ([`settle_guarded`]), and a `WriteConflict` is a
+/// failure like any other.
 async fn publish(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -11945,6 +12627,7 @@ async fn publish(
         expected_disk,
         epoch,
         intent,
+        judgment,
     } = publication;
     let ws = Arc::clone(workspace);
     let path = session.path.clone();
@@ -11968,12 +12651,15 @@ async fn publish(
             let _ = std::fs::remove_file(&target);
             let _ = std::fs::create_dir(&target);
         }
-        let answer = ws.write_text_if_unchanged_reported(
-            &path,
-            expected_mtime_ns,
-            expected_disk.as_deref(),
-            &content,
-        );
+        let answer = match judgment {
+            Some(judgment) => ws.write_text_judged_reported(&path, judgment, &content),
+            None => ws.write_text_if_unchanged_reported(
+                &path,
+                expected_mtime_ns,
+                expected_disk.as_deref(),
+                &content,
+            ),
+        };
         #[cfg(test)]
         if let Some(gate) = job_gate
             .lock()
@@ -12055,8 +12741,11 @@ async fn publish(
             // chan's own write, and with that attempt's bytes on disk the load
             // would read chan's own text as an outside edit. A creation the
             // filesystem cannot make whole put nothing at the name on any
-            // attempt.
+            // attempt. Nor is a guarded intent: it is a veto on publishing
+            // without a judgment, which a `cancel` would lift.
+            let guarded = intent.is_pending();
             let withdraw = ours
+                && !guarded
                 && (held.slot.intent_note() == Some(IntentNote::Open)
                     || matches!(error, ChanError::NoReplaceUnsupported { .. }));
             if withdraw {
@@ -12066,7 +12755,7 @@ async fn publish(
                 drop(held);
             }
             match error {
-                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => {
+                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 && !guarded => {
                     (FlushWrite::Conflict { current_mtime_ns }, io)
                 }
                 error => {
@@ -12308,6 +12997,9 @@ fn republished_over(look: &Look, class: FileClass) -> Option<(Option<i64>, Optio
 /// - Anything else issues no writer call: the look goes to the reconcile as
 ///   its read, in this same hold of the io lock ([`reconcile_under_intent`]).
 ///
+/// A guarded intent, a judged publication's, takes none of these branches:
+/// it is settled by one look and no writer call ([`settle_guarded`]).
+///
 /// A session a close took looks at nothing and writes nothing: the intent
 /// stands.
 async fn settle_maybe_published(
@@ -12324,6 +13016,9 @@ async fn settle_maybe_published(
     // publishes nothing, and its intent stands for its pair to carry.
     if session.closed.load(Ordering::SeqCst) {
         return (Settle::Unknown, io);
+    }
+    if standing.intent.is_pending() {
+        return settle_guarded(session, workspace, standing, io).await;
     }
     let Some(classed) = looked_and_classed(session, workspace, standing).await else {
         return (Settle::Unknown, io);
@@ -12343,6 +13038,112 @@ async fn settle_maybe_published(
     };
     drop(look);
     republish(session, workspace, self_writes, standing, over, io).await
+}
+
+/// What one look at the file of a guarded intent found ([`guarded_look`]).
+enum GuardedLook {
+    /// No look was had: nothing is decided.
+    NoLook,
+    /// A regular file that holds exactly the intent's bytes, by their length
+    /// and SHA-256: the look, kept for its sync.
+    Target(Box<chan_workspace::LookedFile>),
+    /// Anything else, by what a conflict over it holds as its disk side and
+    /// that side's time: other bytes, those the publication was to replace
+    /// included, nothing at the name, or a file that cannot be read.
+    Side { hash: u64, mtime_ns: Option<i64> },
+}
+
+/// Look once at `path`'s file in `ws` for the guarded `intent`
+/// ([`Workspace::look`]). The look alone says whether the file is the
+/// intent's target. Any other file is named as a reconcile names it
+/// ([`read_under_intent`]): a text by its hash with its line ends folded, a
+/// gone file by the removal's marker, and a file the look could not give as
+/// text by the plain read of it ([`read_past_the_look`]). Blocking.
+fn guarded_look(ws: &Workspace, path: &str, intent: &journal::Intent) -> GuardedLook {
+    let stat = match ws.look(path) {
+        Look::NoLook(_) => return GuardedLook::NoLook,
+        Look::Absent(_) => {
+            return GuardedLook::Side {
+                hash: content_hash(REMOVED_DISK_MARKER),
+                mtime_ns: None,
+            };
+        }
+        Look::Present(looked) if names_bytes(intent, &looked) => {
+            return GuardedLook::Target(Box::new(looked));
+        }
+        Look::Present(looked) => match std::str::from_utf8(looked.bytes()) {
+            Ok(text) => {
+                return GuardedLook::Side {
+                    hash: document_disk_hash(text),
+                    mtime_ns: looked.stat().mtime_ns,
+                };
+            }
+            Err(_) => Some(looked.stat().clone()),
+        },
+        Look::CannotBeRead { stat, .. } => stat,
+    };
+    match read_past_the_look(ws, path) {
+        Ok((text, read)) => GuardedLook::Side {
+            hash: document_disk_hash(&text),
+            mtime_ns: read.mtime_ns,
+        },
+        Err(error) => match stat {
+            Some(stat) => GuardedLook::Side {
+                hash: unreadable_disk_hash(&stat, &error),
+                mtime_ns: stat.mtime_ns,
+            },
+            None => GuardedLook::Side {
+                hash: unreadable_hash_without_stat(&error),
+                mtime_ns: None,
+            },
+        },
+    }
+}
+
+/// Settle the guarded intent `session`'s slot holds maybe published
+/// (`standing`, a judged publication's), under `io`, by one look at the file
+/// ([`guarded_look`]) and no writer call. The handle that pinned the file
+/// the publication was to replace is gone, and no look tells that file from
+/// another with its time and bytes, so nothing is published again, the
+/// intent is never withdrawn and no `cancel` is written for it. Answers what
+/// became of the intent ([`Settle`]).
+///
+/// - No look: the guard stands and nothing changes.
+/// - The intent's own bytes: the publication landed
+///   ([`DocSession::adopt_judged_target`]).
+/// - Anything else, the bytes the publication was to replace included: the
+///   publication did not land and cannot be made again, so the session
+///   enters a protected conflict over the file as the look found it
+///   ([`DocSession::enter_protected_conflict`]).
+///
+/// A session a close took looks at nothing and writes nothing: the guard
+/// stands.
+async fn settle_guarded(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    standing: Standing,
+    io: IoGuard,
+) -> (Settle, IoGuard) {
+    if session.closed.load(Ordering::SeqCst) {
+        return (Settle::Unknown, io);
+    }
+    let (ws, path) = (Arc::clone(workspace), session.path.clone());
+    let intent = standing.intent.clone();
+    let looked = tokio::task::spawn_blocking(move || guarded_look(&ws, &path, &intent)).await;
+    let settled = match looked {
+        Err(_) | Ok(GuardedLook::NoLook) => Settle::Unknown,
+        Ok(GuardedLook::Target(file)) => {
+            session
+                .adopt_judged_target(workspace, &standing, file)
+                .await
+        }
+        Ok(GuardedLook::Side { hash, mtime_ns }) => {
+            session
+                .enter_protected_conflict(workspace, &standing.intent, hash, mtime_ns)
+                .await
+        }
+    };
+    (settled, io)
 }
 
 /// What a holder of the io lock found at a session's file for a
@@ -12417,6 +13218,7 @@ async fn republish(
         expected_disk,
         epoch: standing.intent.version,
         intent: standing.intent,
+        judgment: None,
     };
     let (written, mut io) = publish(session, workspace, publication, 0, io).await;
     match written {
@@ -12465,7 +13267,10 @@ enum ReloadSettle {
 /// Settle a pending intent under `io`. Republish its own bytes as
 /// [`settle_first`] does, but leave the original disk side for the reload
 /// to adopt. Any other side goes to [`reconcile_under_intent`]. Without
-/// a stable look the intent stands.
+/// a stable look the intent stands. A guarded intent is settled as every
+/// holder of the io lock settles it ([`settle_guarded`]): its disk side is
+/// never adopted in its place, and where it leaves a protected conflict the
+/// reload goes on over that conflict.
 async fn settle_for_reload(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -12483,6 +13288,10 @@ async fn settle_for_reload(
         let (settled, io) = settle_first(session, workspace, self_writes, io).await;
         return (left(settled), io);
     };
+    if standing.intent.is_pending() {
+        let (settled, io) = settle_guarded(session, workspace, standing, io).await;
+        return (left(settled), io);
+    }
     let Some(classed) = looked_and_classed(session, workspace, standing).await else {
         return (ReloadSettle::Outstanding, io);
     };
@@ -12801,6 +13610,11 @@ async fn reconcile_session_locked(
     // stat's token stands for a read: under an `Unknown` answer the token is
     // the old file's time, which another program's file can carry.
     if let Some(standing) = standing_intent(session).await {
+        // A judged publication's intent is settled by its own look, never
+        // superseded by what a reconcile reads.
+        if standing.intent.is_pending() {
+            return settle_guarded(session, workspace, standing, io).await.1;
+        }
         return reconcile_under_intent(session, workspace, standing, None, io).await;
     }
     let ws = Arc::clone(workspace);
@@ -13441,7 +14255,9 @@ enum ConflictedRead {
 /// offers a ghost: a read of the retained side at another time takes that
 /// time at once, its pages told; a read that differs is the pending
 /// observation until it has held for `CORROBORATE_AFTER`, as a dirty
-/// session's fold does, and only then is it taken in.
+/// session's fold does, and only then is it taken in. A protected conflict
+/// takes in every read that has held as another side, the session's own text
+/// and the baseline included: it ends by an explicit resolution alone.
 fn conflicted_read(
     st: &mut DocState,
     disk: Option<&str>,
@@ -13491,12 +14307,15 @@ fn conflicted_read(
         }
         return ConflictedRead::Kept;
     }
+    let protected = st.protected();
     match disk {
         // A file it could not read holds neither side's text, so it never
         // ends the conflict: an overwrite writes the session's text over it.
         None => ConflictedRead::Moved,
-        Some(disk_text) if disk_text == st.text => ConflictedRead::Converged,
-        Some(disk_text) if disk_text == st.baseline.content => ConflictedRead::Restored,
+        Some(disk_text) if disk_text == st.text && !protected => ConflictedRead::Converged,
+        Some(disk_text) if disk_text == st.baseline.content && !protected => {
+            ConflictedRead::Restored
+        }
         Some(_) => ConflictedRead::Moved,
     }
 }
@@ -13506,7 +14325,8 @@ fn conflicted_read(
 /// the session's text collapses the conflict to clean, one restored to the
 /// baseline collapses it to dirty (the flusher resumes), and anything else
 /// refreshes the retained side in place, each change of it fanned as a
-/// `conflict` frame naming its time.
+/// `conflict` frame naming its time. A protected conflict collapses to
+/// neither: every read that has held is another side for it to hold.
 ///
 /// Decide under the repaired record slot and state lock: a push may have
 /// committed while the read waited, and a collapse to clean that no longer
@@ -14008,7 +14828,8 @@ pub(crate) async fn characterization_http_trace(
                 &Freezes::default(),
                 &ChosenOver::UNNAMED
             )
-            .await,
+            .await
+            .expect("only a protected conflict's overwrite is left unflushed"),
         Resolution::Resolved
     );
     let overwritten_view = view(&session, None);
@@ -15906,7 +16727,8 @@ mod tests {
                     &Freezes::default(),
                     &ChosenOver::UNNAMED
                 )
-                .await,
+                .await
+                .expect("only a protected conflict's overwrite is left unflushed"),
             Resolution::Resolved,
             "keep-mine must land on the first click"
         );
@@ -16011,6 +16833,7 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     )
                     .await
+                    .expect("only a protected conflict's overwrite is left unflushed")
             } else {
                 fx.external_write("a.md", local);
                 session
@@ -16069,7 +16892,8 @@ mod tests {
                     &Freezes::default(),
                     &ChosenOver::UNNAMED
                 )
-                .await,
+                .await
+                .expect("only a protected conflict's overwrite is left unflushed"),
             Resolution::Resolved
         );
         assert_eq!(fx.workspace.read_text("a.md").unwrap(), local);
@@ -18592,7 +19416,8 @@ mod tests {
                                 fx.registry.freezes(),
                                 &ChosenOver::UNNAMED,
                             )
-                            .await;
+                            .await
+                            .expect("only a protected conflict's overwrite is left unflushed");
                     }
                 }
             };
@@ -18752,7 +19577,8 @@ mod tests {
                 &Freezes::default(),
                 &ChosenOver::UNNAMED,
             )
-            .await;
+            .await
+            .expect("only a protected conflict's overwrite is left unflushed");
         assert_eq!(
             (
                 resolution == Resolution::Resolved,
@@ -18863,7 +19689,8 @@ mod tests {
                 fx.registry.freezes(),
                 &ChosenOver::UNNAMED,
             )
-            .await;
+            .await
+            .expect("only a protected conflict's overwrite is left unflushed");
         assert_eq!(
             (
                 matches!(write, Ok(HttpReplaceOutcome::Frozen)),
@@ -18995,6 +19822,7 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     )
                     .await
+                    .expect("only a protected conflict's overwrite is left unflushed")
             })
         };
         tokio::time::timeout(Duration::from_secs(10), entered)
@@ -19057,6 +19885,7 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     )
                     .await
+                    .expect("only a protected conflict's overwrite is left unflushed")
             })
         };
         tokio::time::timeout(Duration::from_secs(10), entered)
@@ -21001,7 +21830,9 @@ mod tests {
     /// Above about 4 MiB of write budget the record's limit is flat: a
     /// session whose record fits it plain, but not with a journal id, an
     /// intent and a conflict at their longest, could write a record it
-    /// cannot hold, so `record_fits` refuses it.
+    /// cannot hold, so `record_fits` refuses it. The intent's longest form
+    /// carries its guard: a record that fits with all three and no guard,
+    /// by less than the guard takes, is refused too.
     #[test]
     fn record_fits_counts_a_journal_an_intent_and_a_conflict_at_their_longest() {
         struct Count(u64);
@@ -21050,6 +21881,25 @@ mod tests {
             version: u64::MAX,
             len: u64::MAX,
             sha256: "f".repeat(64),
+            judged_upload: Some(journal::JudgedUpload::Pending),
+        });
+        // The same with a conflict at its longest, and the intent with no
+        // guard.
+        let mut no_guard = no_conflict.clone();
+        no_guard.lifecycle = RecoveryState::Conflicted {
+            conflict: RecoveryConflict {
+                id: "doc-18446744073709551615".into(),
+                baseline_version: u64::MAX,
+                disk_version: u64::MAX,
+                authority_version: u64::MAX,
+                disk_mtime_ns: Some(i64::MIN),
+            },
+        };
+        no_guard.intent = Some(journal::Intent {
+            version: u64::MAX,
+            len: u64::MAX,
+            sha256: "f".repeat(64),
+            judged_upload: None,
         });
         // Each text escapes to `escaped` bytes: control characters six
         // each, the rest one.
@@ -21096,6 +21946,27 @@ mod tests {
         assert!(
             !session.record_fits(),
             "and not with a conflict beside them"
+        );
+
+        // Each text escapes to what the record with a journal id, an intent
+        // with no guard and a conflict leaves: the guard does not fit.
+        let escaped = (limit - size(&no_guard)) / 2;
+        let text = "a".repeat(escaped as usize);
+        {
+            let mut st = session.lock_state();
+            st.text = text.clone();
+            st.baseline.content = text.clone();
+        }
+        let mut unguarded = no_guard;
+        unguarded.authority.content = text.clone();
+        unguarded.baseline.content = text;
+        assert!(
+            size(&unguarded) <= limit,
+            "the record fits with a journal id, an intent with no guard and a conflict"
+        );
+        assert!(
+            !session.record_fits(),
+            "and not with the intent's guard beside them"
         );
     }
 
@@ -34122,6 +34993,7 @@ mod tests {
                             &ChosenOver::UNNAMED,
                         )
                         .await
+                        .expect("only a protected conflict's overwrite is left unflushed")
                 })
             };
             assert!(
@@ -35209,7 +36081,8 @@ mod tests {
                     &Freezes::default(),
                     &ChosenOver::UNNAMED,
                 ))
-                .await;
+                .await
+                .expect("only a protected conflict's overwrite is left unflushed");
                 // The overwrite wrote a new file at the name; a file left
                 // unreadable is given its mode back.
                 let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
@@ -35646,6 +36519,7 @@ mod tests {
                         &ChosenOver::UNNAMED,
                     ))
                     .await
+                    .expect("only a protected conflict's overwrite is left unflushed")
                 };
                 let kept = if resolve == "reload" { "" } else { "helloX" };
                 assert_eq!(
@@ -36633,6 +37507,2116 @@ mod tests {
         }
     }
 
+    /// The guard of a judged publication's intent, and the protected
+    /// conflict it leaves where the publication did not land. A standing
+    /// guard is arranged in two ways: for a load, by the full record a judged
+    /// publication leaves once its record is written and before its outcome
+    /// is known ([`put_pending`], built with the record fixtures and the
+    /// guarded intent in its field); for a live session, by putting
+    /// that intent in the session's slot, maybe published, and writing the
+    /// record that carries it ([`with_a_pending_guard`]).
+    #[cfg(unix)]
+    mod judged_guard {
+        use super::flush_intent::{append, bounded, intent_in_store, journal_kinds, reached};
+        use super::flush_intent::{pushed, store_name};
+        use super::intent_settle::AfterRename;
+        use super::pair_load::{at_every_look, conflicted, fail_stage, journal_file};
+        use super::pair_load::{journal_of, put_pair, record_of};
+        use super::*;
+        use chan_workspace::fs_ops::durability_hooks::{self, Op};
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        use std::os::unix::fs::MetadataExt;
+
+        /// What a session holds, as these tests read it.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Holds {
+            text: String,
+            version: u64,
+            /// `clean`, `dirty`, `conflicted` or `removed`.
+            state: &'static str,
+            protected: bool,
+            /// The disk side of the conflict held: its hash and its time.
+            side: Option<(u64, Option<i64>)>,
+            baseline: String,
+            /// The intent the slot holds, with its note.
+            guard: Option<(journal::Intent, IntentNote)>,
+        }
+
+        fn holds(session: &DocSession) -> Holds {
+            let guard = session
+                .record_slot
+                .try_lock()
+                .expect("no step holds the slot")
+                .intent
+                .as_ref()
+                .map(|held| (held.intent.clone(), held.note));
+            let st = session.lock_state();
+            Holds {
+                text: st.text.clone(),
+                version: st.image.version,
+                state: match &st.session_state {
+                    SessionState::Clean => "clean",
+                    SessionState::Removed => "removed",
+                    SessionState::Conflicted(_) => "conflicted",
+                    _ => "dirty",
+                },
+                protected: st.protected(),
+                side: match &st.session_state {
+                    SessionState::Conflicted(conflict) => {
+                        Some((conflict.disk_version, conflict.disk_mtime_ns))
+                    }
+                    _ => None,
+                },
+                baseline: st.baseline.content.clone(),
+                guard,
+            }
+        }
+
+        /// A session in a protected conflict over the side `hash` at
+        /// `mtime_ns`, holding `text` at `version` over the baseline `hello`,
+        /// its slot holding no intent.
+        fn protected_over(text: &str, version: u64, hash: u64, mtime_ns: Option<i64>) -> Holds {
+            Holds {
+                text: text.to_string(),
+                version,
+                state: "conflicted",
+                protected: true,
+                side: Some((hash, mtime_ns)),
+                baseline: "hello".to_string(),
+                guard: None,
+            }
+        }
+
+        /// The record at `path`'s name in `fx`'s store: its text, its
+        /// version, its lifecycle's name and its intent; none where no
+        /// record is there.
+        type OnRecord = (String, u64, &'static str, Option<journal::Intent>);
+
+        fn on_record(fx: &Fixture, path: &str) -> Option<OnRecord> {
+            match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
+                Ok(recovery::Stored::Record(record)) => Some((
+                    record.authority.content,
+                    record.authority.version,
+                    match record.lifecycle {
+                        RecoveryState::Clean => "clean",
+                        RecoveryState::Dirty => "dirty",
+                        RecoveryState::Conflicted { .. } => "conflicted",
+                        RecoveryState::Removed => "removed",
+                    },
+                    record.intent,
+                )),
+                Ok(recovery::Stored::Missing) => None,
+                Ok(_) | Err(_) => panic!("the store holds something other than a record or none"),
+            }
+        }
+
+        /// The conflicted record of `text` at `version` that carries the
+        /// mark of a protected conflict, bound to that text.
+        fn held_record(text: &str, version: u64) -> Option<OnRecord> {
+            Some((
+                text.to_string(),
+                version,
+                "conflicted",
+                Some(journal::Intent::held(version, text)),
+            ))
+        }
+
+        /// What is at `path`'s name in `fx`'s workspace: its inode, its time
+        /// and its bytes; none where nothing is there.
+        fn file_of(fx: &Fixture, path: &str) -> Option<(u64, i64, i64, String)> {
+            let at = fx.root.path().join(path);
+            let meta = std::fs::symlink_metadata(&at).ok()?;
+            let bytes = if meta.is_file() {
+                String::from_utf8_lossy(&std::fs::read(&at).ok()?).into_owned()
+            } else {
+                "(not a file)".to_string()
+            };
+            Some((meta.ino(), meta.mtime(), meta.mtime_nsec(), bytes))
+        }
+
+        /// The time of `path`'s file in `fx`'s workspace, as a look reads it.
+        fn time_of(fx: &Fixture, path: &str) -> Option<i64> {
+            fx.workspace.stat(path).unwrap().mtime_ns
+        }
+
+        /// One flusher pass over `fx`'s sessions.
+        async fn pass(fx: &Fixture) {
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+        }
+
+        /// Put in `fx`'s store the pair a judged publication leaves once its
+        /// record is written and before its outcome is known: `target`
+        /// at version 1 over `baseline`, in `lifecycle`, carrying the guarded
+        /// intent to publish `target` as version 1's text; with `head`, a
+        /// journal of one batch that makes `head`, version 2. Answers the
+        /// intent.
+        fn put_pending(
+            fx: &Fixture,
+            path: &str,
+            baseline: &str,
+            target: &str,
+            head: Option<&str>,
+            lifecycle: RecoveryState,
+        ) -> journal::Intent {
+            let mut record = record_of(path, target, baseline, TEXT_WRITE_LIMIT, lifecycle);
+            let intent = journal::Intent::pending(1, target);
+            record.intent = Some(intent.clone());
+            let journal = head.map(|head| journal_of(&record, &[head]).0);
+            put_pair(fx, &record, journal.as_deref());
+            intent
+        }
+
+        /// The load of `path` over `fx` by its registry: an attach, or with
+        /// `open` the open of the workspace. The session it built, if any,
+        /// with the attach's handle.
+        async fn load(
+            fx: &Fixture,
+            path: &str,
+            open: bool,
+        ) -> (Option<Arc<DocSession>>, Option<DocAttachHandle>) {
+            if open {
+                bounded(fx.registry.load_recoveries(&fx.workspace)).await;
+                (fx.registry.get(path), None)
+            } else {
+                let handle = bounded(fx.registry.attach(&fx.workspace, path, "w-after", None))
+                    .await
+                    .expect("the attach");
+                (Some(Arc::clone(handle.session())), Some(handle))
+            }
+        }
+
+        /// Put in `session`'s slot the guarded intent of a judged publication
+        /// of its head, maybe published, as a judged publication whose writer's
+        /// answer is not known leaves it, and write the record that carries
+        /// it. It is captured over the baseline, so a publication made again
+        /// by time and bytes would write over a file that still holds the
+        /// baseline. Answers the intent.
+        async fn with_a_pending_guard(session: &Arc<DocSession>, fx: &Fixture) -> journal::Intent {
+            let (intent, text, baseline) = {
+                let st = session.lock_state();
+                (
+                    journal::Intent::pending(st.image.version, &st.text),
+                    st.text.clone(),
+                    st.baseline.content.clone(),
+                )
+            };
+            session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent = Some(Box::new(SlotIntent {
+                intent: intent.clone(),
+                bytes: Arc::from(text.as_str()),
+                overwrite: false,
+                over: Over::Baseline(baseline),
+                note: IntentNote::MaybePublished,
+            }));
+            session.lock_state().intent_outstanding = true;
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .expect("fixture: the record that carries the guard is done");
+            assert_eq!(
+                on_record(fx, &session.path).and_then(|record| record.3),
+                Some(intent.clone()),
+                "fixture: the record carries the guard"
+            );
+            intent
+        }
+
+        /// `fx`'s session of `name`, whose file holds `hello`, in a protected
+        /// conflict: the page's `helloX` at version 1, a judged publication
+        /// of it outstanding, and the file found holding `disk` (gone for
+        /// none) by the pass that settles it. With the page's handle and its
+        /// frames, drained.
+        async fn protected(
+            fx: &Fixture,
+            name: &str,
+            disk: Option<&str>,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            let (handle, mut frames, session) = pushed(fx, name, false).await;
+            with_a_pending_guard(&session, fx).await;
+            match disk {
+                Some("hello") => {}
+                Some(text) => fx.external_write(name, text),
+                None => std::fs::remove_file(fx.root.path().join(name)).unwrap(),
+            }
+            pass(fx).await;
+            let side = match disk {
+                Some(text) => (content_hash(text), time_of(fx, name)),
+                None => (content_hash(REMOVED_DISK_MARKER), None),
+            };
+            assert_eq!(
+                (holds(&session), on_record(fx, name)),
+                (
+                    protected_over("helloX", 1, side.0, side.1),
+                    held_record("helloX", 1)
+                ),
+                "fixture: (the session in a protected conflict, its record)"
+            );
+            drain(&mut frames);
+            (handle, frames, session)
+        }
+
+        /// `session`'s overwrite of its conflict, naming nothing the page was
+        /// shown.
+        async fn overwrite(
+            session: &Arc<DocSession>,
+            fx: &Fixture,
+        ) -> Result<Resolution, Unflushed> {
+            bounded(session.overwrite_conflict(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await
+        }
+
+        /// `session`'s reload from its file, naming nothing the page was
+        /// shown.
+        async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
+            bounded(session.reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                fx.registry.freezes(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await
+        }
+
+        /// Reconcile `session` twice, the read the first one keeps as its
+        /// pending observation aged between them, so the second takes it in.
+        async fn reconcile_held(session: &Arc<DocSession>, fx: &Fixture) {
+            super::census::reconcile(session, fx).await;
+            backdate_conflict_observation(session);
+            super::census::reconcile(session, fx).await;
+        }
+
+        /// A load that finds the file holding exactly the bytes of a judged
+        /// publication takes the publication as landed, from that one look,
+        /// synced: the checkpoint settles at the intent's version and the
+        /// file is not written (the same inode and time). With the head at
+        /// that version the session is clean and the pair is gone; with a
+        /// newer head, kept with its push, the session is dirty over the
+        /// published text, and its first pass leaves the record a published
+        /// flush leaves, the head's with no intent, before a later pass
+        /// writes the head. A conflicted record's guarded intent is the
+        /// overwrite of a protected conflict, the shape a crash right after
+        /// that overwrite's publication leaves: its target ends the conflict
+        /// the same way.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_over_a_judged_publications_target_settles_at_its_version_without_a_write() {
+            let rows = [None, Some("helloXY")].into_iter().flat_map(|head| {
+                [false, true].into_iter().flat_map(move |open| {
+                    [false, true]
+                        .into_iter()
+                        .map(move |was_conflicted| (head, open, was_conflicted))
+                })
+            });
+            for (n, (head, open, was_conflicted)) in rows.enumerate() {
+                let label = format!(
+                    "a newer head: {}, open: {open}, a conflicted record: {was_conflicted}",
+                    head.is_some()
+                );
+                let name = format!("target-{n}.md");
+                let fx = fixture(&[(name.as_str(), "helloX")]);
+                let (lifecycle, recorded) = if was_conflicted {
+                    (conflicted("hello", "side", 1), "conflicted")
+                } else {
+                    (RecoveryState::Dirty, "dirty")
+                };
+                let intent = put_pending(&fx, &name, "hello", "helloX", head, lifecycle);
+                let file = file_of(&fx, &name);
+                let (session, _handle) = load(&fx, &name, open).await;
+                let Some(head) = head else {
+                    assert_eq!(
+                        (
+                            session.as_deref().map(holds),
+                            on_record(&fx, &name),
+                            file_of(&fx, &name) == file
+                        ),
+                        ((!open).then(|| clean("helloX", 1)), None, true),
+                        "{label}: (the session, none kept by an open; the record; the file as \
+                         it was)"
+                    );
+                    continue;
+                };
+                let session = session.expect("a session that holds a newer head");
+                let checkpoint = session
+                    .lock_state()
+                    .image
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|proof| proof.version);
+                let at_load = (
+                    holds(&session),
+                    checkpoint,
+                    on_record(&fx, &name),
+                    file_of(&fx, &name) == file,
+                );
+                pass(&fx).await;
+                let after_a_pass = (
+                    holds(&session),
+                    on_record(&fx, &name),
+                    file_of(&fx, &name) == file,
+                );
+                backdate_dirty(&session);
+                pass(&fx).await;
+                let after_a_due_pass = (
+                    holds(&session).state,
+                    file_of(&fx, &name).map(|file| file.3),
+                );
+                let dirty = |guard| Holds {
+                    text: head.to_string(),
+                    version: 2,
+                    state: "dirty",
+                    protected: false,
+                    side: None,
+                    baseline: "helloX".to_string(),
+                    guard,
+                };
+                assert_eq!(
+                    (at_load, after_a_pass, after_a_due_pass),
+                    (
+                        (
+                            dirty(Some((intent.clone(), IntentNote::Published))),
+                            Some(1),
+                            Some(("helloX".to_string(), 1, recorded, Some(intent))),
+                            true
+                        ),
+                        (
+                            dirty(None),
+                            Some((head.to_string(), 2, "dirty", None)),
+                            true
+                        ),
+                        ("clean", Some(head.to_string()))
+                    ),
+                    "{label}: ((the session, its checkpoint's version, the record, the file as \
+                     it was) at the load, (the session, the record, the file as it was) after a \
+                     pass, (the state, the file) after a pass that finds the session due)"
+                );
+            }
+        }
+
+        /// A load that finds the file still holding the baseline the judged
+        /// publication was to replace does not go on as a plain flush: the
+        /// publication cannot be made again without a judgment, so the
+        /// session is in a protected conflict over the file, nothing is
+        /// written to the file, and the record in the store is the
+        /// conflict's, carrying its mark bound to its text, before anything
+        /// else happens. No pass and no reconcile ends it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_over_the_unchanged_baseline_enters_a_protected_conflict() {
+            for open in [false, true] {
+                let name = format!("baseline-{open}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                put_pending(&fx, &name, "hello", "helloX", None, RecoveryState::Dirty);
+                let file = file_of(&fx, &name);
+                let (session, _handle) = load(&fx, &name, open).await;
+                let session = session.expect("the session of the conflict");
+                let expected =
+                    protected_over("helloX", 1, content_hash("hello"), time_of(&fx, &name));
+                assert_eq!(
+                    (
+                        holds(&session),
+                        on_record(&fx, &name),
+                        file_of(&fx, &name) == file
+                    ),
+                    (expected.clone(), held_record("helloX", 1), true),
+                    "open: {open}: (the session, the record, the file as it was) at the load"
+                );
+                for _ in 0..2 {
+                    pass(&fx).await;
+                    super::census::reconcile(&session, &fx).await;
+                }
+                assert_eq!(
+                    (
+                        holds(&session),
+                        on_record(&fx, &name),
+                        file_of(&fx, &name) == file
+                    ),
+                    (expected, held_record("helloX", 1), true),
+                    "open: {open}: (the session, the record, the file as it was) after two \
+                     passes and two reconciles"
+                );
+            }
+        }
+
+        /// A load that finds anything but the target at the name enters the
+        /// protected conflict over what it found: other bytes, a file that
+        /// is gone at an attach, bytes that are no text; and so does one
+        /// whose record was already conflicted, the judged overwrite of a
+        /// protected conflict. The file is never written. At an open that
+        /// keeps drafts, a gone file's text becomes a draft and the pair
+        /// goes, as for any pair.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_over_any_file_but_the_target_enters_a_protected_conflict_over_it() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Disk {
+                Other,
+                Gone,
+                NotText,
+            }
+            const NOT_TEXT: [u8; 3] = [0xff, 0xfe, 0xfd];
+            let rows = [
+                (Disk::Other, false, false),
+                (Disk::Other, true, false),
+                (Disk::Other, false, true),
+                (Disk::Gone, false, false),
+                (Disk::NotText, false, false),
+                (Disk::NotText, true, false),
+            ];
+            for (n, (disk, open, was_conflicted)) in rows.into_iter().enumerate() {
+                let label =
+                    format!("{disk:?}, open: {open}, a conflicted record: {was_conflicted}");
+                let name = format!("other-{n}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                let lifecycle = if was_conflicted {
+                    conflicted("hello", "side", 1)
+                } else {
+                    RecoveryState::Dirty
+                };
+                put_pending(&fx, &name, "hello", "helloX", None, lifecycle);
+                let at = fx.root.path().join(&name);
+                match disk {
+                    Disk::Other => fx.external_write(&name, "other"),
+                    Disk::Gone => std::fs::remove_file(&at).unwrap(),
+                    Disk::NotText => std::fs::write(&at, NOT_TEXT).unwrap(),
+                }
+                let file = file_of(&fx, &name);
+                let side = match disk {
+                    Disk::Other => (content_hash("other"), time_of(&fx, &name)),
+                    Disk::Gone => (content_hash(REMOVED_DISK_MARKER), None),
+                    // Named by the marker of the file's stat and of the
+                    // failure a read of those bytes as text gives.
+                    Disk::NotText => {
+                        let stat = fx.workspace.stat(&name).unwrap();
+                        let failure =
+                            std::io::Read::read_to_string(&mut &NOT_TEXT[..], &mut String::new())
+                                .unwrap_err();
+                        (
+                            unreadable_disk_hash(&stat, &ChanError::from(failure)),
+                            stat.mtime_ns,
+                        )
+                    }
+                };
+                let (session, _handle) = load(&fx, &name, open).await;
+                let session = session.unwrap_or_else(|| panic!("{label}: a session"));
+                assert_eq!(
+                    (
+                        holds(&session),
+                        on_record(&fx, &name),
+                        file_of(&fx, &name) == file
+                    ),
+                    (
+                        protected_over("helloX", 1, side.0, side.1),
+                        held_record("helloX", 1),
+                        true
+                    ),
+                    "{label}: (the session, the record, the file as it was)"
+                );
+            }
+
+            let name = "gone-draft.md";
+            let fx = fixture(&[(name, "hello")]);
+            put_pending(&fx, name, "hello", "helloX", None, RecoveryState::Dirty);
+            std::fs::remove_file(fx.root.path().join(name)).unwrap();
+            bounded(fx.registry.load_recoveries(&fx.workspace)).await;
+            assert_eq!(
+                (
+                    fx.registry.get(name).is_some(),
+                    on_record(&fx, name),
+                    drafts_of(&fx, name)
+                ),
+                (false, None, 1),
+                "an open that keeps drafts: (a session, the record, the drafts told of)"
+            );
+        }
+
+        /// The drafts `fx`'s registry tells of for `path`.
+        fn drafts_of(fx: &Fixture, path: &str) -> usize {
+            fx.registry
+                .recovery_notices()
+                .into_iter()
+                .filter(
+                    |notice| matches!(notice, RecoveryNotice::Draft { path: of, .. } if of == path),
+                )
+                .count()
+        }
+
+        /// An open that leaves gone files leaves a guarded pair whose file is
+        /// gone as it leaves any other pair: no session is built, and the
+        /// record is byte for byte as it was, its guard on it. An open that
+        /// keeps drafts then keeps its text as a draft, and the pair goes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_open_that_leaves_gone_files_leaves_a_guarded_pair_as_it_is() {
+            let name = "gone-left.md";
+            let fx = fixture(&[(name, "hello")]);
+            let intent = put_pending(&fx, name, "hello", "helloX", None, RecoveryState::Dirty);
+            std::fs::remove_file(fx.root.path().join(name)).unwrap();
+            let pair = std::fs::read(sidecar_record(&fx, name)).unwrap();
+            bounded(
+                fx.registry
+                    .load_recoveries_with(&fx.workspace, GoneFiles::Leave),
+            )
+            .await;
+            let left = (
+                fx.registry.get(name).is_some(),
+                std::fs::read(sidecar_record(&fx, name)).ok() == Some(pair),
+                on_record(&fx, name).and_then(|record| record.3),
+            );
+            bounded(fx.registry.load_recoveries(&fx.workspace)).await;
+            assert_eq!(
+                (
+                    left,
+                    (
+                        fx.registry.get(name).is_some(),
+                        on_record(&fx, name),
+                        drafts_of(&fx, name)
+                    )
+                ),
+                ((false, true, Some(intent)), (false, None, 1)),
+                "((a session, the record as it was, the intent on record) after an open that \
+                 leaves gone files, (a session, the record, the drafts told of) after one that \
+                 keeps drafts)"
+            );
+        }
+
+        /// A load that has no look at the file (it changes under every look)
+        /// builds the session from the pair with the guard standing in its
+        /// slot. Passes that still have no look write nothing and leave the
+        /// pair byte for byte as it was. Once a look is had and finds the
+        /// target, the next pass settles the publication without a write.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_with_no_look_keeps_the_guard_standing_until_a_look_is_had() {
+            let name = "unlooked.md";
+            let fx = fixture(&[(name, "helloX")]);
+            let intent = put_pending(&fx, name, "hello", "helloX", None, RecoveryState::Dirty);
+            let (looks, looking) = {
+                let file = fx.root.path().join(name);
+                at_every_look(&fx, name, move |_| {
+                    let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                    let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                    open.set_times(std::fs::FileTimes::new().set_modified(later))
+                })
+            };
+            let (session, _handle) = load(&fx, name, false).await;
+            let session = session.expect("the session of the pair");
+            let standing = Holds {
+                text: "helloX".to_string(),
+                version: 1,
+                state: "dirty",
+                protected: false,
+                side: None,
+                baseline: "hello".to_string(),
+                guard: Some((intent.clone(), IntentNote::MaybePublished)),
+            };
+            let pair = std::fs::read(sidecar_record(&fx, name)).unwrap();
+            let loaded = (
+                looks.load(Ordering::SeqCst) >= LOOKS_AT_A_FILE,
+                holds(&session),
+            );
+            let mut unlooked = Vec::new();
+            for _ in 0..2 {
+                backdate_dirty(&session);
+                pass(&fx).await;
+                unlooked.push((
+                    holds(&session),
+                    std::fs::read(sidecar_record(&fx, name)).unwrap() == pair,
+                    file_of(&fx, name).map(|file| file.3),
+                ));
+            }
+            drop(looking);
+            let file = file_of(&fx, name);
+            backdate_dirty(&session);
+            pass(&fx).await;
+            assert_eq!(
+                (
+                    loaded,
+                    unlooked,
+                    holds(&session),
+                    on_record(&fx, name),
+                    file_of(&fx, name) == file
+                ),
+                (
+                    (true, standing.clone()),
+                    vec![(standing.clone(), true, Some("helloX".to_string())); 2],
+                    Holds {
+                        state: "clean",
+                        baseline: "helloX".to_string(),
+                        guard: None,
+                        ..standing
+                    },
+                    None,
+                    true
+                ),
+                "((every look of the load was had and lost, the session) at the load, (the \
+                 session, the record as it was, the file) after each pass with no look, the \
+                 session, the record and the file as it was once a pass had a look)"
+            );
+        }
+
+        /// A guard that stands in a live session is never published again and
+        /// never withdrawn. Over a file that is not its target, the baseline
+        /// it was to replace included, the first settle (a pass that finds
+        /// the session due, or a reconcile) enters the protected conflict and
+        /// records it with its mark; the file is not written by that settle
+        /// or by any pass after it, and no `cancel` frame is written. Over a
+        /// file that holds its target the settle takes the publication as
+        /// landed, without a write.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_standing_guard_is_settled_by_a_look_and_never_by_a_write() {
+            for (n, (disk, by_reconcile)) in [
+                (Some("hello"), false),
+                (Some("hello"), true),
+                (Some("other"), false),
+                (None, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let label = format!("the file: {disk:?}, by a reconcile: {by_reconcile}");
+                let name: &'static str = Box::leak(format!("standing-{n}.md").into_boxed_str());
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = pushed(&fx, name, false).await;
+                with_a_pending_guard(&session, &fx).await;
+                match disk {
+                    Some("hello") => {}
+                    Some(text) => fx.external_write(name, text),
+                    None => std::fs::remove_file(fx.root.path().join(name)).unwrap(),
+                }
+                let file = file_of(&fx, name);
+                let side = match disk {
+                    Some(text) => (content_hash(text), time_of(&fx, name)),
+                    None => (content_hash(REMOVED_DISK_MARKER), None),
+                };
+                let appends = Arc::new(AtomicUsize::new(0));
+                let _appending = {
+                    let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+                    let (journal, appends) = (store_name(name, "journal"), Arc::clone(&appends));
+                    stages::observe(move |at, named, reached| {
+                        if at == root.as_path() && named == journal && reached == Stage::AppendWrite
+                        {
+                            appends.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    })
+                };
+                let mut seen = Vec::new();
+                for round in 0..3 {
+                    if round == 0 && by_reconcile {
+                        super::census::reconcile(&session, &fx).await;
+                    } else {
+                        if round == 0 {
+                            backdate_dirty(&session);
+                        }
+                        pass(&fx).await;
+                    }
+                    seen.push((
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name) == file,
+                        journal_kinds(&fx, name).contains(&"cancel".to_string()),
+                    ));
+                }
+                assert_eq!(
+                    (seen, appends.load(Ordering::SeqCst)),
+                    (
+                        vec![
+                            (
+                                protected_over("helloX", 1, side.0, side.1),
+                                held_record("helloX", 1),
+                                true,
+                                false
+                            );
+                            3
+                        ],
+                        0
+                    ),
+                    "{label}: ((the session, the record, the file as it was, a cancel frame in \
+                     the journal) after each of three settles, the frames appended to the \
+                     journal)"
+                );
+            }
+
+            // The file comes to hold the target: the publication landed.
+            let name = "standing-target.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            with_a_pending_guard(&session, &fx).await;
+            fx.external_write(name, "helloX");
+            let file = file_of(&fx, name);
+            pass(&fx).await;
+            assert_eq!(
+                (
+                    holds(&session),
+                    on_record(&fx, name),
+                    file_of(&fx, name) == file
+                ),
+                (
+                    Holds {
+                        text: "helloX".to_string(),
+                        version: 1,
+                        state: "clean",
+                        protected: false,
+                        side: None,
+                        baseline: "helloX".to_string(),
+                        guard: None,
+                    },
+                    None,
+                    true
+                ),
+                "over its target: (the session, the record, the file as it was)"
+            );
+        }
+
+        /// Every record written while a guard stands carries it: a push's
+        /// batch leaves the pair answering it, a rebase writes it in the
+        /// record's field, and a push whose journal cannot be created writes
+        /// it in the record of the head it makes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn every_record_written_while_a_guard_stands_carries_it() {
+            let name: &'static str = "carried.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            let intent = with_a_pending_guard(&session, &fx).await;
+            assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "a push");
+            let after_a_batch = (
+                journal_kinds(&fx, name),
+                intent_in_store(&fx, name),
+                on_record(&fx, name).map(|record| record.1),
+            );
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .expect("the rebase is done");
+            let after_a_rebase = on_record(&fx, name);
+            let (failing, failed) = fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+            assert_eq!(append(&handle, &fx, 2, "Z").await, "Ok(())", "a push");
+            drop(failing);
+            assert_eq!(
+                (
+                    after_a_batch,
+                    after_a_rebase,
+                    failed.load(Ordering::SeqCst),
+                    on_record(&fx, name),
+                    holds(&session).guard
+                ),
+                (
+                    (
+                        vec!["journal".to_string(), "batch".to_string()],
+                        Some(intent.clone()),
+                        Some(1)
+                    ),
+                    Some(("helloXY".to_string(), 2, "dirty", Some(intent.clone()))),
+                    1,
+                    Some(("helloXYZ".to_string(), 3, "dirty", Some(intent.clone()))),
+                    Some((intent, IntentNote::MaybePublished))
+                ),
+                "((the journal's frames, the intent the pair answers, the record's version) \
+                 after a push's batch, the record after a rebase, the journal creations that \
+                 failed, the record after a push's record step, the slot's intent)"
+            );
+        }
+
+        /// The slot never forgets a guarded intent for a read that would
+        /// supersede an ordinary one.
+        #[test]
+        fn a_read_never_supersedes_a_guarded_intent() {
+            for (intent, stands) in [
+                (journal::Intent::of(1, "x"), false),
+                (journal::Intent::pending(1, "x"), true),
+            ] {
+                let mut slot = RecordSlot::absent();
+                slot.intent = Some(Box::new(SlotIntent {
+                    intent: intent.clone(),
+                    bytes: Arc::from("x"),
+                    overwrite: false,
+                    over: Over::Nothing,
+                    note: IntentNote::MaybePublished,
+                }));
+                slot.supersede(&intent);
+                assert_eq!(slot.intent.is_some(), stands, "{intent:?}");
+            }
+        }
+
+        /// A record step never removes the pair of a session that holds
+        /// nothing unwritten while a guarded intent stands in its slot, as
+        /// it removes any other such pair: the record is the one place the
+        /// guard stands. Once the intent is noted published the removal is
+        /// planned as for any settled flush. This is the plan's rule at unit
+        /// level, on a state the test sets by hand: no path of a session
+        /// leaves it holding nothing unwritten while a guard stands.
+        #[tokio::test]
+        async fn a_record_step_never_removes_the_pair_of_a_standing_guard() {
+            let name = "kept.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let guard = with_a_pending_guard(&session, &fx).await;
+            // The session with nothing unwritten, its pair still in the store.
+            session.lock_state().session_state = SessionState::Clean;
+            let planned = |session: &DocSession| {
+                let slot = session
+                    .record_slot
+                    .try_lock()
+                    .expect("no step holds the slot");
+                [Recording::Owed, Recording::Always].map(|recording| {
+                    match session.record_plan(&slot, recording) {
+                        None => "none",
+                        Some(Plan::Rebase(_)) => "a rebase",
+                        Some(Plan::Remove | Plan::Empty(_)) => "a removal",
+                    }
+                })
+            };
+            assert_eq!(
+                planned(&session),
+                ["none", "none"],
+                "the steps planned while the guard stands"
+            );
+            for _ in 0..2 {
+                bounded(session.persist_record(&fx.workspace))
+                    .await
+                    .expect("the record step");
+            }
+            let kept = on_record(&fx, name).and_then(|record| record.3);
+            let plain = journal::Intent::of(guard.version, "helloX");
+            let unguarded = {
+                let mut slot = session.record_slot.try_lock().expect("the slot is free");
+                let held = slot.intent.as_mut().expect("the guard stands");
+                held.intent = plain;
+                drop(slot);
+                planned(&session)
+            };
+            let published = {
+                let mut slot = session.record_slot.try_lock().expect("the slot is free");
+                let held = slot.intent.as_mut().expect("the intent stands");
+                held.intent = guard.clone();
+                held.note = IntentNote::Published;
+                drop(slot);
+                planned(&session)
+            };
+            assert_eq!(
+                (kept, unguarded, published),
+                (
+                    Some(guard),
+                    ["a removal", "a removal"],
+                    ["a removal", "a removal"]
+                ),
+                "(the intent the record still carries after two record steps, the steps \
+                 planned for an intent with no guard, and for the guarded one once published)"
+            );
+        }
+
+        /// The record of the protected conflict goes into the store before
+        /// the session enters it: while that record is not done the guard
+        /// stands, the session is as it was and nothing is written; the next
+        /// settle enters the conflict.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_protected_conflict_whose_record_is_not_done_leaves_the_guard_standing() {
+            for (n, stage) in [Stage::PublishStart, Stage::PublishEnd]
+                .into_iter()
+                .enumerate()
+            {
+                let name: &'static str = Box::leak(format!("not-done-{n}.md").into_boxed_str());
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = pushed(&fx, name, false).await;
+                let intent = with_a_pending_guard(&session, &fx).await;
+                fx.external_write(name, "other");
+                let file = file_of(&fx, name);
+                let before = holds(&session);
+                assert_eq!(
+                    before.guard,
+                    Some((intent, IntentNote::MaybePublished)),
+                    "fixture: the guard stands"
+                );
+                let (failing, failed) = fail_stage(&fx, stage, store_name(name, "json"));
+                pass(&fx).await;
+                drop(failing);
+                let refused = (
+                    failed.load(Ordering::SeqCst) > 0,
+                    holds(&session),
+                    intent_in_store(&fx, name)
+                        .is_some_and(|carried| carried.judged_upload.is_some()),
+                );
+                pass(&fx).await;
+                assert_eq!(
+                    (
+                        refused,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name) == file
+                    ),
+                    (
+                        (true, before, true),
+                        protected_over("helloX", 1, content_hash("other"), time_of(&fx, name)),
+                        held_record("helloX", 1),
+                        true
+                    ),
+                    "{stage:?}: ((the record's publication failed, the session as it was, a \
+                     guard still in the store), the session, the record and the file as it was \
+                     after the next pass)"
+                );
+            }
+        }
+
+        /// No reconcile ends a protected conflict. A file that comes back to
+        /// the baseline does not make the session dirty again, and a file
+        /// that comes to hold the session's own text does not make it
+        /// clean: each is one more side the conflict takes in, as any file
+        /// that moves is, and the conflict stays protected, its record
+        /// carrying its mark. No pass writes the file meanwhile.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn no_reconcile_ends_a_protected_conflict() {
+            for (n, disk) in ["hello", "helloX", "third"].into_iter().enumerate() {
+                let name = format!("no-exit-{n}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                let (_handle, _frames, session) = protected(&fx, &name, Some("other")).await;
+                fx.external_write(&name, disk);
+                let file = file_of(&fx, &name);
+                reconcile_held(&session, &fx).await;
+                pass(&fx).await;
+                assert_eq!(
+                    (
+                        holds(&session),
+                        on_record(&fx, &name),
+                        file_of(&fx, &name) == file
+                    ),
+                    (
+                        protected_over("helloX", 1, content_hash(disk), time_of(&fx, &name)),
+                        held_record("helloX", 1),
+                        true
+                    ),
+                    "the file holds {disk:?}: (the session, the record, the file as it was)"
+                );
+            }
+        }
+
+        /// A push into a protected conflict is taken as into any conflict,
+        /// and every full record written after it carries the conflict's
+        /// mark bound to the text that record holds: the record a push's own
+        /// step writes, and the one a rebase writes after a push's batch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_into_a_protected_conflict_rebinds_its_mark_to_the_new_text() {
+            let name: &'static str = "pushed-into.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let side = (content_hash("other"), time_of(&fx, name));
+            let (failing, failed) = fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+            assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "a push");
+            drop(failing);
+            let after_a_record_step = (
+                failed.load(Ordering::SeqCst),
+                holds(&session),
+                on_record(&fx, name),
+            );
+            assert_eq!(append(&handle, &fx, 2, "Z").await, "Ok(())", "a push");
+            let after_a_batch = (journal_kinds(&fx, name), on_record(&fx, name));
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .expect("the rebase is done");
+            assert_eq!(
+                (
+                    after_a_record_step,
+                    after_a_batch,
+                    holds(&session),
+                    on_record(&fx, name)
+                ),
+                (
+                    (
+                        1,
+                        protected_over("helloXY", 2, side.0, side.1),
+                        held_record("helloXY", 2)
+                    ),
+                    (
+                        vec!["journal".to_string(), "batch".to_string()],
+                        held_record("helloXY", 2)
+                    ),
+                    protected_over("helloXYZ", 3, side.0, side.1),
+                    held_record("helloXYZ", 3)
+                ),
+                "((the journal creations that failed, the session, the record) after a push's \
+                 record step, (the journal's frames, the record) after a push's batch, the \
+                 session and the record after a rebase)"
+            );
+        }
+
+        /// A restart loads a protected conflict as it was, protected, over
+        /// the file as it finds it, whatever the file holds: the side it was
+        /// held over, the baseline again, or the session's own text, with or
+        /// without a push's batch in its journal. Nothing collapses and
+        /// nothing is written to the file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_restart_loads_a_protected_conflict_protected() {
+            for (n, (disk, pushed_after)) in [
+                ("other", false),
+                ("hello", false),
+                ("helloX", false),
+                ("hello", true),
+                ("helloXY", true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let label = format!("the file holds {disk:?}, a push after: {pushed_after}");
+                let name = format!("restart-{n}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                let (handle, _frames, _session) = protected(&fx, &name, Some("other")).await;
+                if pushed_after {
+                    assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "{label}");
+                }
+                let (text, version) = if pushed_after {
+                    ("helloXY", 2)
+                } else {
+                    ("helloX", 1)
+                };
+                for open in [false, true] {
+                    let copy = crashed_copy(&fx);
+                    if disk != "other" {
+                        copy.external_write(&name, disk);
+                    }
+                    let file = file_of(&copy, &name);
+                    let (session, _handle) = load(&copy, &name, open).await;
+                    let session = session.unwrap_or_else(|| panic!("{label}: a session"));
+                    assert_eq!(
+                        (holds(&session), file_of(&copy, &name) == file),
+                        (
+                            protected_over(
+                                text,
+                                version,
+                                content_hash(disk),
+                                time_of(&copy, &name)
+                            ),
+                            true
+                        ),
+                        "{label}, open: {open}: (the session, the file as it was)"
+                    );
+                    // The pass after the load writes nothing either, and the
+                    // record it leaves carries the mark.
+                    pass(&copy).await;
+                    bounded(session.persist_record(&copy.workspace))
+                        .await
+                        .expect("the rebase is done");
+                    assert_eq!(
+                        (on_record(&copy, &name), file_of(&copy, &name) == file),
+                        (held_record(text, version), true),
+                        "{label}, open: {open}: (the record, the file as it was) after a pass"
+                    );
+                }
+            }
+        }
+
+        /// A rotation of the history of a protected conflict keeps it
+        /// protected: the record of the new history is the conflict's at
+        /// version zero, its mark bound to the text at that version, and a
+        /// restart loads it so.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_rotation_keeps_a_protected_conflict_protected_at_version_zero() {
+            let name = "rotated.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let side = (content_hash("other"), time_of(&fx, name));
+            let old = session.epoch();
+            let slot = session.hold_slot().await;
+            drop(
+                bounded(session.rotate(&fx.workspace, slot, None))
+                    .await
+                    .expect("the rotation"),
+            );
+            let copy = crashed_copy(&fx);
+            let (loaded, _handle) = load(&copy, name, false).await;
+            assert_eq!(
+                (
+                    session.epoch() != old,
+                    holds(&session),
+                    on_record(&fx, name),
+                    loaded.as_deref().map(holds)
+                ),
+                (
+                    true,
+                    protected_over("helloX", 0, side.0, side.1),
+                    held_record("helloX", 0),
+                    Some(protected_over("helloX", 0, side.0, time_of(&copy, name)))
+                ),
+                "(a new history, the session, the record, the session a restart loads)"
+            );
+        }
+
+        /// An explicit reload resolves a protected conflict as it resolves
+        /// any conflict: the session takes the file's text, clean, its pair
+        /// gone, and a restart loads a clean session. It does so too where
+        /// the guard still stands when it is asked: the reload settles it
+        /// first, which enters the protected conflict, and goes on over it.
+        /// A reload that fails leaves the conflict protected.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_resolves_a_protected_conflict_and_a_restart_loads_it_clean() {
+            for standing in [false, true] {
+                let name = format!("reloaded-{standing}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                let (_handle, _frames, session) = if standing {
+                    let (handle, frames, session) = pushed(&fx, &name, false).await;
+                    with_a_pending_guard(&session, &fx).await;
+                    fx.external_write(&name, "other");
+                    (handle, frames, session)
+                } else {
+                    protected(&fx, &name, Some("other")).await
+                };
+                let resolved = reload(&session, &fx).await;
+                let copy = crashed_copy(&fx);
+                let (loaded, _loaded_handle) = load(&copy, &name, false).await;
+                let clean = |version| Holds {
+                    text: "other".to_string(),
+                    version,
+                    state: "clean",
+                    protected: false,
+                    side: None,
+                    baseline: "other".to_string(),
+                    guard: None,
+                };
+                let live = holds(&session);
+                assert_eq!(
+                    (
+                        resolved,
+                        live.clone(),
+                        on_record(&fx, &name),
+                        loaded.as_deref().map(holds),
+                        on_record(&copy, &name)
+                    ),
+                    (
+                        Resolution::Resolved,
+                        clean(live.version),
+                        None,
+                        Some(clean(live.version)),
+                        None
+                    ),
+                    "the guard standing when asked: {standing}: (the reload, the session, the \
+                     record, the session a restart loads, its record)"
+                );
+            }
+
+            let name = "reload-refused.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let before = holds(&session);
+            std::fs::remove_file(fx.root.path().join(name)).unwrap();
+            std::fs::create_dir(fx.root.path().join(name)).unwrap();
+            assert_eq!(
+                (
+                    reload(&session, &fx).await,
+                    holds(&session),
+                    on_record(&fx, name)
+                ),
+                (Resolution::Failed, before, held_record("helloX", 1)),
+                "a directory at the name: (the reload, the session, the record)"
+            );
+        }
+
+        /// What a judged publication of `name` in `fx` found in the store at
+        /// its publication call: the record there, taken by an observer of
+        /// the writer.
+        struct AtPublish {
+            record: Arc<Mutex<Option<Option<OnRecord>>>>,
+            _observing: durability_hooks::ObserverGuard,
+        }
+
+        impl AtPublish {
+            /// Observe the publications of `name` at the root of `fx`'s
+            /// workspace; with `fail`, fail the first, so its writer answers
+            /// that it is not known to be published.
+            fn new(fx: &Arc<Fixture>, name: &'static str, fail: bool) -> Self {
+                let folder = durability_hooks::node(fx.root.path()).unwrap();
+                let record = Arc::new(Mutex::new(None));
+                let (seen, at) = (Arc::clone(&record), Arc::clone(fx));
+                let armed = AtomicBool::new(true);
+                let observing = durability_hooks::observe(move |op| match op {
+                    Op::Publish { dir, leaf }
+                        if *dir == folder
+                            && leaf == name
+                            && armed.swap(false, Ordering::SeqCst) =>
+                    {
+                        *seen.lock().unwrap() = Some(on_record(&at, name));
+                        if fail {
+                            return Err(std::io::Error::other("injected publication failure"));
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                });
+                Self {
+                    record,
+                    _observing: observing,
+                }
+            }
+
+            /// The record the store held at the publication call; none where
+            /// no publication was made.
+            fn record(&self) -> Option<Option<OnRecord>> {
+                self.record.lock().unwrap().clone()
+            }
+        }
+
+        /// An action that whichever of a test's hooks is reached first runs,
+        /// once.
+        type RunOnce = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        /// The conflicted record of `text` at `version` that carries the
+        /// guarded intent to publish it.
+        fn pending_record(text: &str, version: u64) -> Option<OnRecord> {
+            Some((
+                text.to_string(),
+                version,
+                "conflicted",
+                Some(journal::Intent::pending(version, text)),
+            ))
+        }
+
+        fn clean(text: &str, version: u64) -> Holds {
+            Holds {
+                text: text.to_string(),
+                version,
+                state: "clean",
+                protected: false,
+                side: None,
+                baseline: text.to_string(),
+                guard: None,
+            }
+        }
+
+        /// The explicit overwrite of a protected conflict is a judged
+        /// publication. Over a regular file, and over a name that holds
+        /// nothing, it records the conflicted record with the guarded intent
+        /// before the file is written (the record the store holds at the
+        /// publication call), then publishes: the file holds the session's
+        /// text, the session is clean and its pair is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_of_a_protected_conflict_records_its_guard_and_then_publishes() {
+            for (n, disk) in [Some("other"), None].into_iter().enumerate() {
+                let name: &'static str = Box::leak(format!("overwritten-{n}.md").into_boxed_str());
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (_handle, _frames, session) = protected(&fx, name, disk).await;
+                let seam = AtPublish::new(&fx, name, false);
+                assert_eq!(
+                    (
+                        overwrite(&session, &fx).await,
+                        seam.record(),
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3)
+                    ),
+                    (
+                        Ok(Resolution::Resolved),
+                        Some(pending_record("helloX", 1)),
+                        clean("helloX", 1),
+                        None,
+                        Some("helloX".to_string())
+                    ),
+                    "over {disk:?}: (the overwrite, the record at the publication call, the \
+                     session, the record, the file)"
+                );
+            }
+        }
+
+        /// A file swapped in at the name for the one the overwrite judged,
+        /// with the same bytes and the same time, after the choice and
+        /// before the publication, is not written: the publication replaces
+        /// the judged file or nothing. Its intent is not withdrawn and no
+        /// `cancel` frame is written, even with a journal of the slot's own
+        /// to append one to (a push landed while the publication was
+        /// held); one look settles it, and the conflict stays protected over
+        /// the file that is there. The request is answered as recorded and
+        /// not landed, with the version and the history the session holds
+        /// the text at.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_never_writes_a_file_swapped_in_for_the_one_it_judged() {
+            let name: &'static str = "swapped.md";
+            let fx = Arc::new(fixture(&[(name, "hello")]));
+            let (handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let judged = file_of(&fx, name).expect("the judged file");
+            let at = fx.workspace.root().join(name);
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (go, go_rx) = std::sync::mpsc::channel::<()>();
+            // Whichever writer publishes runs the swap, once, at its publish
+            // point, once the test lets it go.
+            let swap: RunOnce = {
+                let (root, modified) = (
+                    fx.root.path().to_path_buf(),
+                    std::fs::metadata(fx.root.path().join(name))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                );
+                Arc::new(Mutex::new(Some(Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    let twin = root.join("twin.tmp");
+                    std::fs::write(&twin, "other").unwrap();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&twin)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                    std::fs::rename(&twin, root.join(name)).unwrap();
+                }))))
+            };
+            let run = |swap: &RunOnce| {
+                let swap = Arc::clone(swap);
+                move || {
+                    let swap = swap.lock().unwrap().take();
+                    if let Some(swap) = swap {
+                        swap();
+                    }
+                }
+            };
+            let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&swap));
+            let _cas_hook =
+                chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&swap));
+            let appends = Arc::new(AtomicUsize::new(0));
+            let _appending = {
+                let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+                let (journal, appends) = (store_name(name, "journal"), Arc::clone(&appends));
+                stages::observe(move |at, named, reached| {
+                    if at == root.as_path() && named == journal && reached == Stage::AppendWrite {
+                        appends.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            };
+            let (resolved, pushed_meanwhile) = tokio::join!(overwrite(&session, &fx), async {
+                assert!(
+                    reached(&entered).await,
+                    "the publication reached its publish point"
+                );
+                let at_publish = on_record(&fx, name);
+                let pushed = append(&handle, &fx, 1, "Y").await;
+                let kinds = journal_kinds(&fx, name);
+                go.send(()).unwrap();
+                (at_publish, pushed, kinds)
+            });
+            let swapped = file_of(&fx, name).expect("the file swapped in");
+            assert_eq!(
+                (
+                    resolved,
+                    pushed_meanwhile,
+                    holds(&session),
+                    on_record(&fx, name),
+                    (
+                        swapped.0 != judged.0,
+                        swapped.1,
+                        swapped.2,
+                        swapped.3.as_str()
+                    ),
+                    appends.load(Ordering::SeqCst),
+                    journal_kinds(&fx, name).contains(&"cancel".to_string())
+                ),
+                (
+                    Err(Unflushed {
+                        version: 2,
+                        epoch: session.epoch()
+                    }),
+                    (
+                        pending_record("helloX", 1),
+                        "Ok(())".to_string(),
+                        vec!["journal".to_string(), "batch".to_string()]
+                    ),
+                    protected_over("helloXY", 2, content_hash("other"), time_of(&fx, name)),
+                    held_record("helloXY", 2),
+                    (true, judged.1, judged.2, "other"),
+                    0,
+                    false
+                ),
+                "(the overwrite, (the record at the publish point, a push meanwhile, the \
+                 journal's frames after it), the session, the record, (another file at the \
+                 name, its time and its bytes as the judged file's), the frames appended to the \
+                 journal, a cancel frame in the journal)"
+            );
+        }
+
+        /// A file written in place between the look the choice is checked
+        /// against and the judgment, its length and its time as they were,
+        /// is not the file the person chose over: the judgment pins it, but
+        /// its bytes are not those the look read, so the overwrite is stale,
+        /// nothing is recorded or written, and the conflict stays protected.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_whose_file_was_written_before_its_judgment_is_stale() {
+            let name = "written-before.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let before = (holds(&session), on_record(&fx, name));
+            let written = Arc::new(AtomicBool::new(false));
+            let _write = {
+                let (file, written) = (fx.root.path().join(name), Arc::clone(&written));
+                classed_hooks::set(&fx.workspace.root().join(name), move || {
+                    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+                    std::fs::write(&file, "OTHER").unwrap();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&file)
+                        .unwrap()
+                        .set_times(std::fs::FileTimes::new().set_modified(modified))
+                        .unwrap();
+                    written.store(true, Ordering::SeqCst);
+                })
+            };
+            let time = time_of(&fx, name);
+            assert_eq!(
+                (
+                    overwrite(&session, &fx).await,
+                    written.load(Ordering::SeqCst),
+                    (holds(&session), on_record(&fx, name)),
+                    file_of(&fx, name).map(|file| file.3),
+                    time_of(&fx, name) == time
+                ),
+                (
+                    Ok(Resolution::Stale),
+                    true,
+                    before,
+                    Some("OTHER".to_string()),
+                    true
+                ),
+                "(the overwrite, the file written before the judgment, the session and the \
+                 record as they were, the file, its time as it was)"
+            );
+        }
+
+        /// A judged publication whose writer answers that it does not know
+        /// is looked at once, at once, as one it answers was not made. Where
+        /// the bytes landed the look finds them: the overwrite is taken as
+        /// landed and the request is resolved. Where they did not, the
+        /// conflict is protected again over the file the look found, its mark
+        /// back on record, and the request is answered as recorded and not
+        /// landed. Where no look is had the guard stands, on record too, with
+        /// the same answer, and the next pass settles it: over the target
+        /// without a write, over other bytes into the protected conflict.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_not_known_to_be_published_is_settled_by_one_look_at_once() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Row {
+                Landed,
+                NotLanded,
+                NoLookThenOther,
+                NoLookThenTarget,
+            }
+            let rows = [
+                Row::Landed,
+                Row::NotLanded,
+                Row::NoLookThenOther,
+                Row::NoLookThenTarget,
+            ];
+            for (n, row) in rows.into_iter().enumerate() {
+                let name: &'static str = Box::leak(format!("unknown-{n}.md").into_boxed_str());
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+                let side = (content_hash("other"), time_of(&fx, name));
+                let recorded = Err(Unflushed {
+                    version: 1,
+                    epoch: session.epoch(),
+                });
+                // The writer does not know: after its rename, the bytes at
+                // the name, or at its publication call, nothing there.
+                let after_rename = (row == Row::Landed).then(|| AfterRename::new(&fx, name));
+                let at_publish = (row != Row::Landed).then(|| AtPublish::new(&fx, name, true));
+                // The overwrite's own two looks are had; the one after the
+                // writer's answer is not.
+                let no_look = matches!(row, Row::NoLookThenOther | Row::NoLookThenTarget);
+                let looking = no_look.then(|| {
+                    let file = fx.root.path().join(name);
+                    at_every_look(&fx, name, move |look| {
+                        if look < 3 {
+                            return Ok(());
+                        }
+                        let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                        open.set_times(std::fs::FileTimes::new().set_modified(later))
+                    })
+                });
+                let answered = overwrite(&session, &fx).await;
+                let not_known = match (&after_rename, &at_publish) {
+                    (Some(seam), _) => seam.seen() == (1, true),
+                    (_, Some(seam)) => seam.record() == Some(pending_record("helloX", 1)),
+                    _ => false,
+                };
+                let looks = looking
+                    .as_ref()
+                    .map(|(looks, _)| looks.load(Ordering::SeqCst));
+                drop((after_rename, at_publish, looking));
+                let at_once = (
+                    not_known,
+                    answered,
+                    holds(&session),
+                    on_record(&fx, name),
+                    file_of(&fx, name).map(|file| file.3),
+                );
+                let standing = Holds {
+                    guard: Some((
+                        journal::Intent::pending(1, "helloX"),
+                        IntentNote::MaybePublished,
+                    )),
+                    ..protected_over("helloX", 1, side.0, side.1)
+                };
+                let expected = match row {
+                    Row::Landed => (
+                        true,
+                        Ok(Resolution::Resolved),
+                        clean("helloX", 1),
+                        None,
+                        Some("helloX".to_string()),
+                    ),
+                    Row::NotLanded => (
+                        true,
+                        recorded,
+                        protected_over("helloX", 1, side.0, side.1),
+                        held_record("helloX", 1),
+                        Some("other".to_string()),
+                    ),
+                    Row::NoLookThenOther | Row::NoLookThenTarget => (
+                        true,
+                        recorded,
+                        standing,
+                        pending_record("helloX", 1),
+                        Some("other".to_string()),
+                    ),
+                };
+                assert_eq!(
+                    (at_once, looks),
+                    (expected, no_look.then_some(3)),
+                    "{row:?}: ((the writer did not know, the overwrite, the session, the \
+                     record, the file), the looks at the file while the last was not had)"
+                );
+                if !no_look {
+                    continue;
+                }
+                if row == Row::NoLookThenTarget {
+                    fx.external_write(name, "helloX");
+                }
+                let file = file_of(&fx, name);
+                pass(&fx).await;
+                let settled = if row == Row::NoLookThenTarget {
+                    (clean("helloX", 1), None)
+                } else {
+                    (
+                        protected_over("helloX", 1, side.0, time_of(&fx, name)),
+                        held_record("helloX", 1),
+                    )
+                };
+                assert_eq!(
+                    (
+                        (holds(&session), on_record(&fx, name)),
+                        file_of(&fx, name) == file
+                    ),
+                    (settled, true),
+                    "{row:?}: ((the session, the record), the file as it was) after the next \
+                     pass"
+                );
+            }
+        }
+
+        /// A judged overwrite whose guarded record is not stored fails before
+        /// anything of it is on record: the request is answered as failed, as
+        /// every refusal before the record is, never as recorded and not
+        /// landed. The conflict is protected as it was, its mark on record,
+        /// and the file is not written.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_whose_record_is_not_stored_answers_failed() {
+            for (n, stage) in [Stage::PublishStart, Stage::PublishEnd]
+                .into_iter()
+                .enumerate()
+            {
+                let name: &'static str = Box::leak(format!("unstored-{n}.md").into_boxed_str());
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+                let before = holds(&session);
+                let file = file_of(&fx, name);
+                let (failing, failed) = fail_stage(&fx, stage, store_name(name, "json"));
+                let answered = overwrite(&session, &fx).await;
+                drop(failing);
+                assert_eq!(
+                    (
+                        failed.load(Ordering::SeqCst) > 0,
+                        answered,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name) == file
+                    ),
+                    (
+                        true,
+                        Ok(Resolution::Failed),
+                        before,
+                        held_record("helloX", 1),
+                        true
+                    ),
+                    "{stage:?}: (the record's publication failed, the overwrite, the session \
+                     as it was, the record, the file as it was)"
+                );
+            }
+        }
+
+        /// A protected conflict over a regular file the overwrite's look
+        /// cannot read is overwritten by the file's time alone where the
+        /// judged look can read it (the file readable again by the
+        /// judgment), with the file judged and pinned: nobody chose over its
+        /// bytes. A file whose time moved after the look is not the side the
+        /// conflict holds, and the overwrite is stale. A file the judged
+        /// look cannot read either (a write-only file) fails the overwrite:
+        /// no time read by name stands in for the look. Neither refusal
+        /// records or writes anything. Bytes that are no text are read by
+        /// both looks, and are overwritten as the bytes the look read.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrite_over_a_side_its_look_cannot_read_goes_by_the_files_time() {
+            use std::os::unix::fs::PermissionsExt;
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Row {
+                NotText,
+                WriteOnly,
+                ReadableByTheJudgment,
+                ReadableAndTouched,
+            }
+            let rows = [
+                Row::NotText,
+                Row::WriteOnly,
+                Row::ReadableByTheJudgment,
+                Row::ReadableAndTouched,
+            ];
+            for (n, row) in rows.into_iter().enumerate() {
+                let name = format!("unread-{n}.md");
+                let fx = fixture(&[(name.as_str(), "hello")]);
+                let (_handle, _frames, session) = protected(&fx, &name, Some("other")).await;
+                let file = fx.root.path().join(&name);
+                let mode = {
+                    let file = file.clone();
+                    move |bits| {
+                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits))
+                    }
+                };
+                if row == Row::NotText {
+                    std::fs::write(&file, [0xff, 0xfe, 0xfd]).unwrap();
+                    fx.advance_mtime(&name);
+                } else {
+                    // Write-only: it cannot be read, and a write can still
+                    // replace it.
+                    mode(0o200).unwrap();
+                    if std::fs::read(&file).is_ok() {
+                        mode(0o644).unwrap();
+                        eprintln!("SKIPPED: this process reads a write-only file");
+                        return;
+                    }
+                }
+                let other = holds(&session).side;
+                reconcile_held(&session, &fx).await;
+                let before = (holds(&session), on_record(&fx, &name));
+                assert!(
+                    before.0.protected && before.0.side != other,
+                    "{row:?}: fixture: the conflict holds the file as its side: {before:?}"
+                );
+                let touched = row == Row::ReadableAndTouched;
+                let readable = matches!(row, Row::ReadableByTheJudgment | Row::ReadableAndTouched);
+                // Between the overwrite's look and its judgment.
+                let _between = {
+                    let (file, mode) = (file.clone(), mode.clone());
+                    classed_hooks::set(&fx.workspace.root().join(&name), move || {
+                        if touched {
+                            let open = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+                            let later = open.metadata().unwrap().modified().unwrap()
+                                + Duration::from_secs(5);
+                            open.set_times(std::fs::FileTimes::new().set_modified(later))
+                                .unwrap();
+                        }
+                        if readable {
+                            mode(0o644).unwrap();
+                        }
+                    })
+                };
+                let answered = overwrite(&session, &fx).await;
+                // A file left write-only is given its mode back to be read.
+                let _ = mode(0o644);
+                let after = (
+                    answered,
+                    holds(&session),
+                    on_record(&fx, &name),
+                    std::fs::read(&file).unwrap() == b"helloX",
+                );
+                let expected = match row {
+                    Row::WriteOnly => (Ok(Resolution::Failed), before.0, before.1, false),
+                    Row::ReadableAndTouched => (Ok(Resolution::Stale), before.0, before.1, false),
+                    Row::NotText | Row::ReadableByTheJudgment => {
+                        (Ok(Resolution::Resolved), clean("helloX", 1), None, true)
+                    }
+                };
+                assert_eq!(
+                    after, expected,
+                    "{row:?}: (the overwrite, the session, the record, the file holds the \
+                     session's text)"
+                );
+            }
+        }
+
+        /// A name that holds no regular file is not absence: a directory at
+        /// the name refuses the overwrite of a protected conflict, as stale
+        /// while the conflict holds another side and as failed once the
+        /// conflict holds the directory as its side. Nothing is recorded or
+        /// written, and the conflict stays protected.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_directory_at_the_name_refuses_the_overwrite_of_a_protected_conflict() {
+            let name = "directory.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let before = (holds(&session), on_record(&fx, name));
+            std::fs::remove_file(fx.root.path().join(name)).unwrap();
+            std::fs::create_dir(fx.root.path().join(name)).unwrap();
+            let moved = (
+                overwrite(&session, &fx).await,
+                (holds(&session), on_record(&fx, name)),
+            );
+            reconcile_held(&session, &fx).await;
+            let held = holds(&session);
+            let taken_in = (
+                held.protected,
+                held.side != before.0.side,
+                on_record(&fx, name),
+            );
+            assert_eq!(
+                (
+                    moved,
+                    taken_in,
+                    overwrite(&session, &fx).await,
+                    holds(&session),
+                    on_record(&fx, name),
+                    fx.root.path().join(name).is_dir()
+                ),
+                (
+                    (Ok(Resolution::Stale), before),
+                    (true, true, held_record("helloX", 1)),
+                    Ok(Resolution::Failed),
+                    held,
+                    held_record("helloX", 1),
+                    true
+                ),
+                "((the overwrite, the session and the record as they were) with the directory \
+                 not yet the conflict's side, (protected, another side, the record) once it \
+                 is, the overwrite, the session, the record, the directory still there)"
+            );
+        }
+
+        /// Put in `fx`'s store the pair of [`put_pending`] with no history
+        /// beside it: the record and, with `head`, its journal, and no
+        /// lineage image, as a store whose history is lost holds it.
+        fn put_pending_alone(
+            fx: &Fixture,
+            path: &str,
+            baseline: &str,
+            target: &str,
+            head: Option<&str>,
+            lifecycle: RecoveryState,
+        ) -> journal::Intent {
+            let mut record = record_of(path, target, baseline, TEXT_WRITE_LIMIT, lifecycle);
+            let intent = journal::Intent::pending(1, target);
+            record.intent = Some(intent.clone());
+            let stored = recovery::store_reported(&fx.workspace, &record);
+            assert!(matches!(stored, Outcome::Done(())), "{stored:?}");
+            if let Some(head) = head {
+                std::fs::write(journal_file(fx, path), journal_of(&record, &[head]).0).unwrap();
+            }
+            intent
+        }
+
+        /// The bytes of `path`'s record and of its journal in `fx`'s store;
+        /// none for a file that is not there.
+        fn pair_bytes(fx: &Fixture, path: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+            (
+                std::fs::read(sidecar_record(fx, path)).ok(),
+                std::fs::read(journal_file(fx, path)).ok(),
+            )
+        }
+
+        /// Fail, while the guard lives, every sync of the file that `name`
+        /// holds in `fx`'s workspace when this is called: the sync a look's
+        /// proof of that file rests on. With the count of the syncs it
+        /// failed.
+        fn failing_sync(
+            fx: &Fixture,
+            name: &str,
+        ) -> (durability_hooks::ObserverGuard, Arc<AtomicUsize>) {
+            let file = durability_hooks::node(&fx.root.path().join(name)).unwrap();
+            let failed = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&failed);
+            let guard = durability_hooks::observe(move |op| match op {
+                Op::SyncFile(node) if *node == file => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::Error::other("injected sync failure"))
+                }
+                _ => Ok(()),
+            });
+            (guard, failed)
+        }
+
+        /// The look that finds a judged publication's bytes at the name
+        /// proves nothing until it is synced. While the sync of that file
+        /// fails the guard stands, in a live session and in one a load
+        /// builds: the session holds its text unwritten over the baseline
+        /// its record holds, the record is as it was, and nothing is
+        /// written. Once the sync holds, the next pass settles the
+        /// publication.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_target_whose_sync_fails_leaves_the_guard_standing() {
+            // Live.
+            let name = "unsynced-live.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let intent = with_a_pending_guard(&session, &fx).await;
+            fx.external_write(name, "helloX");
+            let file = file_of(&fx, name);
+            let before = (holds(&session), pair_bytes(&fx, name));
+            let (failing, failed) = failing_sync(&fx, name);
+            pass(&fx).await;
+            let unsynced = (
+                failed.load(Ordering::SeqCst) > 0,
+                (holds(&session), pair_bytes(&fx, name)) == before,
+                before.0.guard.clone(),
+            );
+            drop(failing);
+            pass(&fx).await;
+            assert_eq!(
+                (
+                    unsynced,
+                    holds(&session),
+                    on_record(&fx, name),
+                    file_of(&fx, name) == file
+                ),
+                (
+                    (true, true, Some((intent, IntentNote::MaybePublished))),
+                    clean("helloX", 1),
+                    None,
+                    true
+                ),
+                "live: ((the sync failed, the session and the pair as they were, the guard), \
+                 the session, the record and the file as it was once the sync held)"
+            );
+
+            // At a load: with a newer head, which that sync alone holds back,
+            // and with the head at the intent's version.
+            for (n, head) in [Some("helloXY"), None].into_iter().enumerate() {
+                let name = format!("unsynced-load-{n}.md");
+                let fx = fixture(&[(name.as_str(), "helloX")]);
+                let intent = put_pending(&fx, &name, "hello", "helloX", head, RecoveryState::Dirty);
+                let file = file_of(&fx, &name);
+                let record = std::fs::read(sidecar_record(&fx, &name)).unwrap();
+                let (failing, failed) = failing_sync(&fx, &name);
+                let (session, _handle) = load(&fx, &name, false).await;
+                let session = session.expect("the session of the pair");
+                let loaded = (
+                    failed.load(Ordering::SeqCst) > 0,
+                    holds(&session),
+                    std::fs::read(sidecar_record(&fx, &name)).ok() == Some(record),
+                );
+                drop(failing);
+                pass(&fx).await;
+                let (text, version) = match head {
+                    Some(head) => (head, 2),
+                    None => ("helloX", 1),
+                };
+                let unwritten = |baseline: &str, guard| Holds {
+                    text: text.to_string(),
+                    version,
+                    state: "dirty",
+                    protected: false,
+                    side: None,
+                    baseline: baseline.to_string(),
+                    guard,
+                };
+                let settled = match head {
+                    Some(head) => (
+                        unwritten("helloX", None),
+                        Some((head.to_string(), 2, "dirty", None)),
+                    ),
+                    None => (clean("helloX", 1), None),
+                };
+                assert_eq!(
+                    (
+                        loaded,
+                        (holds(&session), on_record(&fx, &name)),
+                        file_of(&fx, &name) == file
+                    ),
+                    (
+                        (
+                            true,
+                            unwritten("hello", Some((intent, IntentNote::MaybePublished))),
+                            true
+                        ),
+                        settled,
+                        true
+                    ),
+                    "a load, a newer head: {}: ((the sync failed, the session, the record as \
+                     it was) at the load, (the session, the record) and the file as it was \
+                     after a pass once the sync held)",
+                    head.is_some()
+                );
+            }
+        }
+
+        /// A pair whose history is lost starts a new one at version zero,
+        /// and its guarded intent is settled first, in the pair's own
+        /// versions, or the load is refused with the pair byte for byte as
+        /// it was: with no look at the file, and with a target whose sync
+        /// fails. Over a file that is not the target the session is in a
+        /// protected conflict at version zero, its mark on record bound to
+        /// that version. Over the target the publication is taken as landed:
+        /// with the head at the intent's version the session is clean and the
+        /// pair gone, and with a newer head that head is unwritten at version
+        /// zero over the published text, the file not written.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pair_with_no_history_settles_its_guarded_intent_before_it_starts_one() {
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Disk {
+                Target,
+                Other,
+            }
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Fault {
+                None,
+                NoLook,
+                NoSync,
+            }
+            let rows = [
+                (Disk::Target, Fault::None),
+                (Disk::Target, Fault::NoLook),
+                (Disk::Target, Fault::NoSync),
+                (Disk::Other, Fault::None),
+                (Disk::Other, Fault::NoLook),
+            ];
+            let heads = [None, Some("helloXY")];
+            for (n, ((disk, fault), head)) in rows
+                .into_iter()
+                .flat_map(|row| heads.into_iter().map(move |head| (row, head)))
+                .enumerate()
+            {
+                let label = format!("{disk:?}, {fault:?}, a newer head: {}", head.is_some());
+                let name = format!("no-history-{n}.md");
+                let on_disk = match disk {
+                    Disk::Target => "helloX",
+                    Disk::Other => "other",
+                };
+                let fx = fixture(&[(name.as_str(), on_disk)]);
+                put_pending_alone(&fx, &name, "hello", "helloX", head, RecoveryState::Dirty);
+                let pair = pair_bytes(&fx, &name);
+                let looking = (fault == Fault::NoLook).then(|| {
+                    let file = fx.root.path().join(&name);
+                    at_every_look(&fx, &name, move |_| {
+                        let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                        open.set_times(std::fs::FileTimes::new().set_modified(later))
+                    })
+                });
+                let syncing = (fault == Fault::NoSync).then(|| failing_sync(&fx, &name));
+                let mut file = file_of(&fx, &name);
+                let attached =
+                    bounded(fx.registry.attach(&fx.workspace, &name, "w-after", None)).await;
+                let handle = if fault == Fault::None {
+                    attached.unwrap_or_else(|error| panic!("{label}: the load: {error}"))
+                } else {
+                    assert_eq!(
+                        (
+                            attached.is_err(),
+                            fx.registry.get(&name).is_some(),
+                            pair_bytes(&fx, &name) == pair
+                        ),
+                        (true, false, true),
+                        "{label}: (the load refused, a session, the pair as it was)"
+                    );
+                    drop((looking, syncing));
+                    file = file_of(&fx, &name);
+                    bounded(fx.registry.attach(&fx.workspace, &name, "w-again", None))
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{label}: the load once it can look and sync: {error}")
+                        })
+                };
+                let session = Arc::clone(handle.session());
+                let text = head.unwrap_or("helloX");
+                let expected = match (disk, head) {
+                    (Disk::Other, _) => (
+                        protected_over(text, 0, content_hash("other"), time_of(&fx, &name)),
+                        held_record(text, 0),
+                    ),
+                    (Disk::Target, None) => (clean("helloX", 0), None),
+                    (Disk::Target, Some(head)) => (
+                        Holds {
+                            text: head.to_string(),
+                            version: 0,
+                            state: "dirty",
+                            protected: false,
+                            side: None,
+                            baseline: "helloX".to_string(),
+                            guard: None,
+                        },
+                        Some((head.to_string(), 0, "dirty", None)),
+                    ),
+                };
+                assert_eq!(
+                    (
+                        (holds(&session), on_record(&fx, &name)),
+                        file_of(&fx, &name) == file
+                    ),
+                    (expected, true),
+                    "{label}: ((the session, the record), the file as it was)"
+                );
+            }
+        }
+
+        /// A pair is current only where its record carries the conflict's
+        /// mark exactly when its session is protected with no intent due:
+        /// either way round the record step rebases it, and the record it
+        /// writes carries the mark as the session calls for it. This is the
+        /// rule at unit level, on a slot and a state the test sets by hand:
+        /// no path of a session leaves a pair that is current but for the
+        /// mark.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pair_is_current_only_with_the_mark_its_session_calls_for() {
+            let name = "marked.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+            let current = |session: &DocSession| {
+                let slot = session
+                    .record_slot
+                    .try_lock()
+                    .expect("no step holds the slot");
+                let st = session.lock_state();
+                slot.current(&st)
+            };
+            let mark = |session: &DocSession, held: bool| {
+                let mut slot = session.record_slot.try_lock().expect("the slot is free");
+                let crate::doc_sessions::Holds::Recorded(recorded) = &mut slot.holds else {
+                    panic!("fixture: the slot holds a record");
+                };
+                recorded.held = held;
+            };
+            let as_recorded = current(&session);
+            mark(&session, false);
+            let unmarked = current(&session);
+            bounded(session.record_step(&fx.workspace, Recording::Owed))
+                .await
+                .expect("the record step");
+            let rebased = (current(&session), on_record(&fx, name));
+            session.lock_state().protected = false;
+            let unprotected = current(&session);
+            session.lock_state().protected = true;
+            assert_eq!(
+                (
+                    as_recorded,
+                    unmarked,
+                    rebased,
+                    unprotected,
+                    current(&session)
+                ),
+                (true, false, (true, held_record("helloX", 1)), false, true),
+                "(the pair is current as recorded, with the mark missing from what the slot \
+                 knows of the record, (current, the record) once the record step ran, with the \
+                 session not protected, and protected again)"
+            );
+        }
+    }
+
     /// The limit of a publication that shrinks the file: a flush whose head
     /// outran it ends before its intent; the open cap stands from the
     /// intent's `Done` to the writer's answer, the sticky cap once the
@@ -36927,6 +39911,7 @@ mod tests {
                             &ChosenOver::UNNAMED,
                         )
                         .await
+                        .expect("only a protected conflict's overwrite is left unflushed")
                 })
             };
             bounded(entered)
@@ -37827,6 +40812,7 @@ mod tests {
                         &chosen,
                     )
                     .await
+                    .expect("only a protected conflict's overwrite is left unflushed")
             })
         }
 

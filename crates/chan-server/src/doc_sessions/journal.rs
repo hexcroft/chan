@@ -14,6 +14,10 @@
 //!   version's text ([`Intent`]);
 //! - `cancel`: that intent was not published and is withdrawn.
 //!
+//! An intent that carries a guard ([`JudgedUpload`]) is written in a record
+//! alone, and a replay never lets a later `cancel` or unguarded `intent`
+//! frame take its place.
+//!
 //! A record names, by a random id, the one journal that may extend it. A
 //! journal alone, or beside a record that names another id or none, means
 //! nothing, whatever its payloads say ([`judge`]). Everything here is pure:
@@ -40,11 +44,35 @@ pub(crate) const HASHED_TEXT_LIMIT: usize = 2 * 1024 * 1024;
 /// A flush's word that it is about to publish exactly these bytes as a
 /// version's text: the version, the bytes' length and their SHA-256 in
 /// lowercase hex. A record carries the same object in its `intent` field.
+///
+/// `judged_upload` is the guard of a publication that replaces one file
+/// pinned by an open handle ([`JudgedUpload`]). An ordinary flush's intent
+/// carries none, and the field is then left out of what is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Intent {
     pub(crate) version: u64,
     pub(crate) len: u64,
     pub(crate) sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judged_upload: Option<JudgedUpload>,
+}
+
+/// The guard an intent carries in its `judged_upload` field. A judged
+/// publication replaces the one file an open handle pinned before its text
+/// was taken in. Once that handle is gone, a file with the same time and
+/// bytes at the name cannot be told from the one it pinned, so guarded work
+/// is never published again by time and bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JudgedUpload {
+    /// An outstanding publication that only a judged publication, or the
+    /// file itself holding exactly the intent's bytes, settles: it is never
+    /// withdrawn, cancelled or published again without a judgment.
+    Pending,
+    /// No publication: the mark of a conflict that only an explicit
+    /// resolution ends. Its version, length and SHA-256 are those of the
+    /// authority in the conflicted record that carries it.
+    Held,
 }
 
 impl Intent {
@@ -54,7 +82,56 @@ impl Intent {
             version,
             len: text.len() as u64,
             sha256: sha256_hex(text.as_bytes()),
+            judged_upload: None,
         }
+    }
+
+    /// The guarded intent of a judged publication of `text` as `version`'s
+    /// text ([`JudgedUpload::Pending`]).
+    pub(crate) fn pending(version: u64, text: &str) -> Self {
+        Self {
+            judged_upload: Some(JudgedUpload::Pending),
+            ..Self::of(version, text)
+        }
+    }
+
+    /// The mark of a protected conflict whose record holds `text` at
+    /// `version` as its authority ([`JudgedUpload::Held`]).
+    pub(crate) fn held(version: u64, text: &str) -> Self {
+        Self {
+            judged_upload: Some(JudgedUpload::Held),
+            ..Self::of(version, text)
+        }
+    }
+
+    /// The mark of a protected conflict before it is bound to the text of
+    /// the record it is written in: the record's writer binds it once that
+    /// text is in the record, off every lock, since binding hashes the text.
+    pub(crate) fn held_unbound() -> Self {
+        Self {
+            version: 0,
+            len: 0,
+            sha256: String::new(),
+            judged_upload: Some(JudgedUpload::Held),
+        }
+    }
+
+    /// Whether this is a guarded outstanding publication.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.judged_upload == Some(JudgedUpload::Pending)
+    }
+
+    /// Whether this is a protected conflict's mark, which is no publication.
+    pub(crate) fn is_held(&self) -> bool {
+        self.judged_upload == Some(JudgedUpload::Held)
+    }
+
+    /// Whether this names `text` as `version`'s text: that version, the
+    /// text's length and its SHA-256.
+    pub(crate) fn names(&self, version: u64, text: &str) -> bool {
+        self.version == version
+            && self.len == text.len() as u64
+            && self.sha256 == sha256_hex(text.as_bytes())
     }
 }
 
@@ -315,7 +392,9 @@ pub(crate) struct Replayed {
     /// journal before it uses the replay.
     pub(crate) damaged_after: bool,
     /// The outstanding intent: the journal's last `intent` or `cancel` frame
-    /// where it has one, a `cancel` meaning none, else the record's field.
+    /// where it has one, a `cancel` meaning none, else the record's field. A
+    /// guarded intent, the record's or a frame's, stands over every later
+    /// `cancel` and over every later `intent` frame that carries no guard.
     pub(crate) intent: Option<Intent>,
 }
 
@@ -337,8 +416,9 @@ pub(crate) struct Replayed {
 /// each update taking one version; the last batch replayed carries the
 /// replayed text's SHA-256, which may be absent only past
 /// [`HASHED_TEXT_LIMIT`], and earlier batches' hashes are not checked; and
-/// no frame is of another kind or a second `journal` frame. A breach of any
-/// is [`Judgement::ContentDamage`].
+/// no frame is of another kind or a second `journal` frame, and no `intent`
+/// frame carries a protected conflict's mark, which only a record holds. A
+/// breach of any is [`Judgement::ContentDamage`].
 pub(crate) fn judge(bytes: &[u8], record: Option<&RecordView<'_>>) -> Judgement {
     let walk = journal_frames::walk(bytes);
     let owned = record.and_then(|record| Some((record, owner(&walk.payloads, record)?)));
@@ -426,6 +506,17 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
     // journal has none.
     let mut last_hash: Option<Option<String>> = None;
     let mut intent: Option<Option<Intent>> = None;
+    // Whether the intent that stands so far, a frame's or else the record's,
+    // carries a guard. A guard is a veto on publishing without a judgment,
+    // or the mark of a protected conflict: a `cancel` or an ordinary intent
+    // written after it by a flush that knew nothing of it must not end it.
+    let guarded = |standing: &Option<Option<Intent>>| {
+        let standing = match standing {
+            Some(last) => last.as_ref(),
+            None => record.intent,
+        };
+        standing.is_some_and(|intent| intent.judged_upload.is_some())
+    };
     for (at, frame) in frames.iter().enumerate() {
         // Frames are counted from one, the `journal` frame being the first.
         let n = at + 2;
@@ -484,8 +575,21 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
                 });
                 last_hash = Some(sha256);
             }
-            Payload::Intent(found) => intent = Some(Some(found)),
-            Payload::Cancel { .. } => intent = Some(None),
+            Payload::Intent(found) => {
+                if found.is_held() {
+                    return Err(format!(
+                        "the intent in frame {n} carries a conflict's mark, which only a record holds"
+                    ));
+                }
+                if found.is_pending() || !guarded(&intent) {
+                    intent = Some(Some(found));
+                }
+            }
+            Payload::Cancel { .. } => {
+                if !guarded(&intent) {
+                    intent = Some(None);
+                }
+            }
         }
     }
     if let Some(hash) = last_hash {
@@ -1003,6 +1107,106 @@ mod tests {
 
         let (neither, _) = journal_over(ID, 0, "", &TEXTS);
         assert_eq!(replayed(judge(&neither, Some(&view))).intent, Some(held));
+    }
+
+    /// A guarded intent on record stands over a `cancel` frame and over an
+    /// `intent` frame that carries no guard, whichever comes last; a guarded
+    /// `intent` frame stands over those that follow it too, and takes the
+    /// place of a pending one before it. An `intent` frame that carries a
+    /// protected conflict's mark is content damage.
+    #[test]
+    fn a_guarded_intent_stands_over_a_later_cancel_and_unguarded_intent_frame() {
+        let plain = Intent::of(2, "plain");
+        for guard in [Intent::pending(1, "guarded"), Intent::held(0, "")] {
+            let mut view = record(Some(ID), 0, "");
+            view.conflicted = guard.is_held();
+            view.intent = Some(&guard);
+
+            let mut cancelled = start(ID, 0).expect("start");
+            cancelled.extend(cancel_frame(1).expect("cancel"));
+            assert_eq!(
+                replayed(judge(&cancelled, Some(&view))).intent,
+                Some(guard.clone()),
+                "{guard:?}: a cancel frame"
+            );
+
+            let mut overwritten = start(ID, 0).expect("start");
+            overwritten.extend(intent_frame(&plain).expect("intent"));
+            assert_eq!(
+                replayed(judge(&overwritten, Some(&view))).intent,
+                Some(guard.clone()),
+                "{guard:?}: an unguarded intent frame"
+            );
+
+            let mut both = start(ID, 0).expect("start");
+            both.extend(intent_frame(&plain).expect("intent"));
+            both.extend(cancel_frame(2).expect("cancel"));
+            assert_eq!(
+                replayed(judge(&both, Some(&view))).intent,
+                Some(guard.clone()),
+                "{guard:?}: an unguarded intent frame, then its cancel"
+            );
+        }
+
+        // A frame's own guard stands as a record's does, over a record with
+        // no intent and over a pending one before it.
+        let first = Intent::pending(1, "first");
+        let second = Intent::pending(2, "second");
+        let mut framed = start(ID, 0).expect("start");
+        framed.extend(intent_frame(&first).expect("intent"));
+        framed.extend(cancel_frame(1).expect("cancel"));
+        framed.extend(intent_frame(&plain).expect("intent"));
+        let view = record(Some(ID), 0, "");
+        assert_eq!(
+            replayed(judge(&framed, Some(&view))).intent,
+            Some(first.clone())
+        );
+        framed.extend(intent_frame(&second).expect("intent"));
+        assert_eq!(replayed(judge(&framed, Some(&view))).intent, Some(second));
+
+        let mut marked = start(ID, 0).expect("start");
+        marked.extend(intent_frame(&Intent::held(0, "")).expect("intent"));
+        let reason = damage(judge(&marked, Some(&view)));
+        assert!(reason.contains("conflict's mark"), "{reason}");
+    }
+
+    /// An ordinary intent is written with no `judged_upload` field, in a
+    /// frame and in what a record carries. A guarded one spells its guard
+    /// `pending` or `held`, and a value this reader does not know is
+    /// refused, never read as no guard.
+    #[test]
+    fn an_intents_guard_is_spelled_pending_or_held_and_omitted_without_one() {
+        let plain = Intent::of(1, "hello");
+        assert_eq!(
+            serde_json::to_value(&plain).expect("json"),
+            serde_json::json!({"version": 1, "len": 5, "sha256": plain.sha256})
+        );
+        assert_eq!(
+            serde_json::to_value(Intent::pending(1, "hello")).expect("json"),
+            serde_json::json!({
+                "version": 1, "len": 5, "sha256": plain.sha256, "judged_upload": "pending"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Intent::held(1, "hello")).expect("json"),
+            serde_json::json!({
+                "version": 1, "len": 5, "sha256": plain.sha256, "judged_upload": "held"
+            })
+        );
+        let read = |guard: &str| {
+            serde_json::from_value::<Intent>(serde_json::json!({
+                "version": 1, "len": 5, "sha256": plain.sha256, "judged_upload": guard
+            }))
+        };
+        assert_eq!(
+            read("pending").expect("pending"),
+            Intent::pending(1, "hello")
+        );
+        assert_eq!(read("held").expect("held"), Intent::held(1, "hello"));
+        assert!(read("other").is_err(), "an unknown guard is refused");
+        assert!(Intent::held(1, "hello").names(1, "hello"));
+        assert!(!Intent::held(1, "hello").names(2, "hello"));
+        assert!(!Intent::held(1, "hello").names(1, "hellO"));
     }
 
     #[test]

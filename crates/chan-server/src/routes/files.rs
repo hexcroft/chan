@@ -16,7 +16,7 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
-use crate::doc_sessions::{flush_session, DocSession, HttpWriteError};
+use crate::doc_sessions::{flush_session, DocSession, HttpWriteError, Unflushed};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::routes::run_blocking;
@@ -1955,6 +1955,12 @@ where
 /// back included), not at the time the body names, or not the side whose
 /// name the body names (a side the conflict took in after the page was
 /// shown another). A field the body leaves out is not compared.
+///
+/// A document's overwrite that was recorded and whose write of the file did
+/// not land answers 503 `write_unflushed`, naming the version and the
+/// history the session holds the text at ([`overwrite_unflushed_response`]):
+/// the conflict stands, and the person chooses again. A resolution refused
+/// before anything of it was recorded answers 409.
 pub async fn api_resolve_session_conflict(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ConflictResolutionBody>,
@@ -2017,19 +2023,19 @@ pub async fn api_resolve_session_conflict(
                 let session = &writer.session;
                 let _path = state.doc_sessions.path_locks().lock(&session.path).await;
                 if editors_closing(&state) {
-                    return Resolution::Frozen;
+                    return Ok(Resolution::Frozen);
                 }
                 if !state
                     .doc_sessions
                     .get(&session.path)
                     .is_some_and(|live| Arc::ptr_eq(session, &live))
                 {
-                    return Resolution::Closed;
+                    return Ok(Resolution::Closed);
                 }
                 if session.is_removed()
                     && crate::doc_sessions::file_is_back(&workspace, &session.path).await
                 {
-                    return Resolution::Stale;
+                    return Ok(Resolution::Stale);
                 }
                 let editors = state.doc_sessions.freezes();
                 match action {
@@ -2039,11 +2045,9 @@ pub async fn api_resolve_session_conflict(
                     // retained capture that may lag further external writes.
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
-                    ConflictResolutionAction::Reload => {
-                        session
-                            .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
-                            .await
-                    }
+                    ConflictResolutionAction::Reload => Ok(session
+                        .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
+                        .await),
                     ConflictResolutionAction::Overwrite => {
                         session
                             .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
@@ -2053,7 +2057,8 @@ pub async fn api_resolve_session_conflict(
             }
         });
         let resolved = match resolving.await {
-            Ok(resolved) => resolved,
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(unflushed)) => return overwrite_unflushed_response(unflushed),
             Err(failed) => return failed.into_response(),
         };
         match resolved {
@@ -4174,6 +4179,26 @@ struct WriteUnflushedBody {
     /// session names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     authority_epoch: Option<String>,
+}
+
+/// The answer to a document conflict's overwrite that is on record and whose
+/// write of the file did not land, or is not known to have: 503
+/// `write_unflushed` with the version and the history the session holds the
+/// text at, and no `Retry-After`: the conflict stands, over the side it held
+/// or over one the failed write's look found, and the person chooses over it
+/// again.
+fn overwrite_unflushed_response(unflushed: Unflushed) -> Response {
+    err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the overwrite was recorded but its write of the file did not land; the conflict \
+         stands, and the choice must be made again over the file as it is"
+            .into(),
+        "write_unflushed",
+        WriteUnflushedBody {
+            authority_version: unflushed.version,
+            authority_epoch: Some(unflushed.epoch),
+        },
+    )
 }
 
 /// The answer to a classic write a session took, at version `applied`, once
@@ -13242,6 +13267,173 @@ mod doc_divert_tests {
         assert_eq!(session.authority_view().0, "local\n");
         assert_eq!(workspace.read_text("n.md").unwrap(), "disk\n");
         assert!(frames.try_recv().is_err(), "conflicted PUT must not fan");
+    }
+
+    /// Put in `workspace`'s store the pair a judged publication of `text`
+    /// over `baseline` leaves once its record is written and before its
+    /// outcome is known: `text` at version 1, unwritten, carrying the guarded
+    /// intent to publish it, with no history beside it.
+    #[cfg(unix)]
+    fn put_guarded_pair(
+        workspace: &chan_workspace::Workspace,
+        path: &str,
+        baseline: &str,
+        text: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+        let sha256: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let record: crate::doc_sessions::recovery::RecoveryRecord =
+            serde_json::from_value(serde_json::json!({
+                "format": 1,
+                "kind": "document",
+                "path": path,
+                "authority": text,
+                "authority_version": 1,
+                "write_budget": chan_workspace::TEXT_WRITE_LIMIT,
+                "flushed_mtime_ns": null,
+                "baseline": {
+                    "content": baseline,
+                    "content_hash": crate::disk_echo::content_hash(baseline),
+                    "mtime_ns": null,
+                    "authority_version": 0,
+                },
+                "lifecycle": {"state": "dirty"},
+                "journal": "0123456789abcdef0123456789abcdef",
+                "intent": {
+                    "version": 1,
+                    "len": text.len(),
+                    "sha256": sha256,
+                    "judged_upload": "pending",
+                },
+            }))
+            .expect("a record");
+        let stored = crate::doc_sessions::recovery::store_reported(workspace, &record);
+        assert!(
+            matches!(stored, chan_workspace::sidecar_store::Outcome::Done(())),
+            "{stored:?}"
+        );
+    }
+
+    /// A document conflict's overwrite that is on record and whose write of
+    /// the file did not land answers 503 `write_unflushed`, with the version
+    /// and the history the session holds the text at and no `Retry-After`.
+    /// One refused before its record was stored answers 409, as every
+    /// refusal before the record does. Neither writes the file, and the
+    /// session holds its text in conflict after both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_overwrite_whose_file_write_did_not_land_answers_write_unflushed() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        async fn overwrite(state: &Arc<AppState>, path: &str) -> axum::response::Response {
+            crate::router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/session-conflicts/resolve")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"path":"{path}","action":"overwrite"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "guarded.md";
+        workspace.write_text(path, "theirs\n").unwrap();
+        put_guarded_pair(&workspace, path, "base\n", "mine\n");
+        // The load finds a file that is not the judged publication's target:
+        // the session holds its text in a protected conflict.
+        let handle = state
+            .doc_sessions
+            .attach(&workspace, path, "win-1", None)
+            .await
+            .unwrap();
+        let session = handle.session().clone();
+        let held = session.http_read_view();
+        assert!(
+            held.disk_conflicted && held.content == "mine\n",
+            "fixture: the session holds its text in conflict"
+        );
+
+        // The overwrite's own record is not stored: nothing of it is on
+        // record.
+        let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let failing = stages::observe(move |at, named, reached| {
+            if at == store.as_path()
+                && named == "v1/documents/guarded.md.json"
+                && reached == Stage::PublishStart
+            {
+                return Err(std::io::Error::other("injected failure"));
+            }
+            Ok(())
+        });
+        let refused = overwrite(&state, path).await;
+        drop(failing);
+        let refused = (refused.status(), body_json(refused).await);
+
+        // The overwrite is on record, and another file takes the name at its
+        // publish point: the write does not land.
+        let _swap = chan_workspace::judged_publish_hooks::set(&workspace.root().join(path), {
+            let file = root.path().join(path);
+            move || {
+                let twin = file.with_extension("twin");
+                std::fs::write(&twin, "theirs\n").unwrap();
+                std::fs::rename(&twin, &file).unwrap();
+            }
+        });
+        let unflushed = overwrite(&state, path).await;
+        let answered = (
+            unflushed.status(),
+            unflushed.headers().contains_key(header::RETRY_AFTER),
+        );
+        let body = body_json(unflushed).await;
+        let said = body["error"].as_str().unwrap_or_default().to_string();
+        let after = session.http_read_view();
+        assert_eq!(
+            (
+                (
+                    refused.0,
+                    refused.1["code"].clone(),
+                    refused.1["error"].clone()
+                ),
+                answered,
+                (
+                    body["code"].clone(),
+                    body["authority_version"].as_u64(),
+                    body["authority_epoch"].as_str().map(str::to_string)
+                ),
+                (said.contains("recorded"), said.contains("retry")),
+                (after.disk_conflicted, after.content.as_str()),
+                std::fs::read_to_string(root.path().join(path)).unwrap()
+            ),
+            (
+                (
+                    StatusCode::CONFLICT,
+                    Value::Null,
+                    Value::from("document session conflict could not be resolved")
+                ),
+                (StatusCode::SERVICE_UNAVAILABLE, false),
+                (
+                    Value::from("write_unflushed"),
+                    Some(after.authority_version),
+                    after.epoch.clone()
+                ),
+                (true, false),
+                (true, "mine\n"),
+                "theirs\n".to_string()
+            ),
+            "((status, code, error) of an overwrite refused before its record, (status, a \
+             Retry-After) of one recorded and not landed, (its code, version, history), (its \
+             words say recorded, say retry), (the session conflicted, its text), the file)"
+        );
     }
 
     #[tokio::test]
