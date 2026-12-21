@@ -279,6 +279,11 @@ pub enum ReapControlWindowOutcome {
     HasLiveTerminals(usize),
 }
 
+/// Async shutdown future returned when a detached control-terminal tenant must
+/// be closed and drained off the caller's synchronous lock path.
+pub type ControlShutdownFut =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
 /// Which authority owns a window resolved by [`WorkspaceHost::resolve_window_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOwner {
@@ -1917,6 +1922,15 @@ impl WorkspaceHost {
             records.extend(feed.tmux_connections());
         }
         records
+    }
+
+    /// Whether this host owns a live local tmux control-mode connection with
+    /// session id `connection`.
+    pub fn has_local_tmux_control(&self, connection: &str) -> bool {
+        self.tmux_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(connection)
     }
 
     /// A client's request of the live tmux connection `connection` (a
@@ -4261,34 +4275,29 @@ impl WorkspaceHost {
         self.control_tenants.read().ok()?.get(window_id).cloned()
     }
 
-    /// Synchronously validate `expected` and `policy`, mark any matched control
+    /// Synchronously validate `expected`, `policy`, and `before_mutate` under
+    /// the host's workspace and lifecycle locks, mark any matched control
     /// tenant closed against late windowless spawns, drop the control-tenant
     /// mapping and registry row, and detach the control tenant from
     /// `workspaces` without awaiting runtime shutdown.
     ///
-    /// Returns the reap outcome alongside an optional async shutdown future
-    /// that closes the detached tenant's terminal sessions and awaits
-    /// `runtime.shutdown()`. Splitting synchronous detachment from slow
-    /// runtime shutdown lets desktop UI callers finalize window teardown on
-    /// the main thread without blocking it on runtime drain, while retaining a
-    /// cleanup owner responsible for completing shutdown.
+    /// `before_mutate` runs after acquiring `workspaces`, `control_tenants`,
+    /// and `window_lifecycle` locks and verifying `expected`, `row_exists`,
+    /// and live-terminal counts, immediately before marking any tenant closed
+    /// or removing any map or registry entry. Returning `Err(refused)` aborts
+    /// without mutating state and returns `Ok(Err(refused))`.
     ///
     /// Acquires locks strictly in canonical order: `workspaces` ->
     /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
     /// `WindowRegistry`.
     #[allow(clippy::type_complexity)]
-    pub fn detach_control_window_with_policy(
+    pub fn detach_control_window_with_policy_checked<E>(
         &self,
         window_id: &str,
         expected: ExpectedControlTenant,
         policy: DiscardPolicy,
-    ) -> Result<
-        (
-            ReapControlWindowOutcome,
-            Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>>,
-        ),
-        Error,
-    > {
+        before_mutate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(ReapControlWindowOutcome, Option<ControlShutdownFut>), E>, Error> {
         let registry = self.window_registry();
         let (outcome, detached_runtime) = {
             let mut workspaces = self
@@ -4304,19 +4313,19 @@ impl WorkspaceHost {
             match &expected {
                 ExpectedControlTenant::Exact(expected_prefix) => {
                     if current_prefix.as_deref() != Some(expected_prefix.as_str()) {
-                        return Ok((
+                        return Ok(Ok((
                             if current_prefix.is_some() {
                                 ReapControlWindowOutcome::Replaced
                             } else {
                                 ReapControlWindowOutcome::NotFound
                             },
                             None,
-                        ));
+                        )));
                     }
                 }
                 ExpectedControlTenant::Absent => {
                     if current_prefix.is_some() {
-                        return Ok((ReapControlWindowOutcome::Replaced, None));
+                        return Ok(Ok((ReapControlWindowOutcome::Replaced, None)));
                     }
                 }
                 ExpectedControlTenant::Any => {}
@@ -4335,7 +4344,7 @@ impl WorkspaceHost {
             let row_exists = registry
                 .is_some_and(|reg| reg.snapshot().iter().any(|row| row.window_id == window_id));
             if current_prefix.is_none() && !row_exists {
-                return Ok((ReapControlWindowOutcome::NotFound, None));
+                return Ok(Ok((ReapControlWindowOutcome::NotFound, None)));
             }
 
             if policy == DiscardPolicy::RequireNoLiveTerminals {
@@ -4350,8 +4359,12 @@ impl WorkspaceHost {
                     })
                     .sum();
                 if live > 0 {
-                    return Ok((ReapControlWindowOutcome::HasLiveTerminals(live), None));
+                    return Ok(Ok((ReapControlWindowOutcome::HasLiveTerminals(live), None)));
                 }
+            }
+
+            if let Err(refused) = before_mutate() {
+                return Ok(Err(refused));
             }
 
             for (is_control, guard) in &guards {
@@ -4382,24 +4395,53 @@ impl WorkspaceHost {
 
         let window_id_owned = window_id.to_string();
         let shutdown = detached_runtime.map(|runtime| {
-            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
-                Box::pin(async move {
-                    if row_removed {
-                        if let Some(frame) =
-                            window_command_frame(&window_id_owned, "window_discarded", None)
-                        {
-                            let _ = runtime.artifacts.events_tx.send(frame);
-                        }
+            let fut: ControlShutdownFut = Box::pin(async move {
+                if row_removed {
+                    if let Some(frame) =
+                        window_command_frame(&window_id_owned, "window_discarded", None)
+                    {
+                        let _ = runtime.artifacts.events_tx.send(frame);
                     }
-                    runtime
-                        .artifacts
-                        .terminal_sessions
-                        .close_all(CloseReason::Shutdown);
-                    runtime.shutdown().await;
-                });
+                }
+                runtime
+                    .artifacts
+                    .terminal_sessions
+                    .close_all(CloseReason::Shutdown);
+                runtime.shutdown().await;
+            });
             fut
         });
-        Ok((outcome, shutdown))
+        Ok(Ok((outcome, shutdown)))
+    }
+
+    /// Synchronously validate `expected` and `policy`, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, and detach the control tenant from
+    /// `workspaces` without awaiting runtime shutdown.
+    ///
+    /// Returns the reap outcome alongside an optional async shutdown future
+    /// that closes the detached tenant's terminal sessions and awaits
+    /// `runtime.shutdown()`. Splitting synchronous detachment from slow
+    /// runtime shutdown lets desktop UI callers finalize window teardown on
+    /// the main thread without blocking it on runtime drain, while retaining a
+    /// cleanup owner responsible for completing shutdown.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    #[allow(clippy::type_complexity)]
+    pub fn detach_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<(ReapControlWindowOutcome, Option<ControlShutdownFut>), Error> {
+        match self.detach_control_window_with_policy_checked(window_id, expected, policy, || {
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(outcome) => Ok(outcome),
+            Err(never) => match never {},
+        }
     }
 
     /// Atomically validate `expected` and `policy`, mark any matched control
@@ -22108,5 +22150,153 @@ pub(crate) mod tests {
         );
 
         sessions.close_all(CloseReason::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn detach_control_window_with_policy_checked_refuses_under_lock_without_mutating_state() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+
+        // Case 1: caller retires while detach waits on `workspaces.write()`.
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let host_holder = Arc::clone(&host);
+        let retired_holder = Arc::clone(&retired);
+        let holder = std::thread::spawn(move || {
+            let guard = host_holder.workspaces.write().expect("workspaces write");
+            locked_tx.send(()).expect("signal locked");
+            calling_rx.recv().expect("wait for caller");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            retired_holder.store(true, std::sync::atomic::Ordering::Release);
+            drop(guard);
+        });
+
+        locked_rx.recv().expect("wait for holder lock");
+        calling_tx.send(()).expect("signal calling");
+        let retired_res = host.detach_control_window_with_policy_checked(
+            "control-terminal-ds1",
+            ExpectedControlTenant::Exact("/control-0".into()),
+            DiscardPolicy::RequireNoLiveTerminals,
+            || {
+                if retired.load(std::sync::atomic::Ordering::Acquire) {
+                    Err("retired")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        holder.join().expect("join retirement holder");
+
+        assert!(
+            matches!(retired_res, Ok(Err("retired"))),
+            "expected Ok(Err(\"retired\")), got {}",
+            match &retired_res {
+                Ok(Ok((outcome, _))) => format!("Ok(Ok({outcome:?}))"),
+                Ok(Err(e)) => format!("Ok(Err({e:?}))"),
+                Err(e) => format!("Err({e})"),
+            }
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-0")
+        );
+        assert!(host.workspaces.read().unwrap().contains_key("/control-0"));
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Case 2: deadline expires while detach waits on `workspaces.write()`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let host_holder = Arc::clone(&host);
+        let holder = std::thread::spawn(move || {
+            let guard = host_holder.workspaces.write().expect("workspaces write");
+            locked_tx.send(()).expect("signal locked");
+            calling_rx.recv().expect("wait for caller");
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+
+        locked_rx.recv().expect("wait for holder lock");
+        calling_tx.send(()).expect("signal calling");
+        let deadline_res = host.detach_control_window_with_policy_checked(
+            "control-terminal-ds1",
+            ExpectedControlTenant::Exact("/control-0".into()),
+            DiscardPolicy::RequireNoLiveTerminals,
+            || {
+                if std::time::Instant::now() >= deadline {
+                    Err("deadline expired")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        holder.join().expect("join deadline holder");
+
+        assert!(
+            matches!(deadline_res, Ok(Err("deadline expired"))),
+            "expected Ok(Err(\"deadline expired\")), got {}",
+            match &deadline_res {
+                Ok(Ok((outcome, _))) => format!("Ok(Ok({outcome:?}))"),
+                Ok(Err(e)) => format!("Ok(Err({e:?}))"),
+                Err(e) => format!("Err({e})"),
+            }
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-0")
+        );
+        assert!(host.workspaces.read().unwrap().contains_key("/control-0"));
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Confirm the refused detach did not mark the control tenant closed.
+        let control0_sessions = terminal_sessions_for(&host, "/control-0");
+        let spawned = control0_sessions.create(CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        });
+        assert!(
+            spawned.is_ok(),
+            "refused detach must leave control tenant open"
+        );
+        control0_sessions.close_all(CloseReason::Shutdown);
+        let _ = host.close_terminal_tenant("/control-0").await;
     }
 }

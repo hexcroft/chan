@@ -605,11 +605,13 @@ impl WindowBuilds {
     ) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if pending.retired.is_some() {
-            return pending.kept_builds.remove(label);
+            return self.view.accepts_build(false) && pending.kept_builds.remove(label);
         }
         let wanted = match (pending.entries.get(label), build_token) {
-            (Some(entry), Some(expected)) => entry.build_token == expected,
-            (Some(_), None) => true,
+            (Some(entry), Some(expected)) => {
+                entry.build_token == expected && self.view.accepts_build(entry.key.tmux)
+            }
+            (Some(entry), None) => self.view.accepts_build(entry.key.tmux),
             (None, _) => false,
         };
         if wanted {
@@ -884,6 +886,22 @@ impl RemoteLaunches {
         }
     }
 
+    fn may_dispatch(&self, label: &str, ticket: &serve::RetargetTicket) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get(label)
+            .is_some_and(|attempt| {
+                attempt.phase == LaunchPhase::InFlight
+                    && attempt.ticket.as_ref() == Some(ticket)
+                    && attempt
+                        .reload_ack
+                        .as_ref()
+                        .is_none_or(|ack| !ack.is_closed())
+            })
+    }
+
     /// Mark an in-flight retarget attempt as having dispatched navigation on
     /// the webview. Invoked inside `RetargetTickets::with_current` so
     /// `RetargetTickets.0 -> RemoteLaunches.0` lock order holds and a later
@@ -984,7 +1002,11 @@ impl RemoteLaunches {
         reload_ack: Option<ReloadDispatchHandle>,
     ) -> Option<Option<serve::RetargetTicket>> {
         let label = native_label(record);
-        let ticket = retarget.then(|| tickets.begin(&label));
+        let ticket = if retarget {
+            Some(tickets.begin_for_view(&label, Some(Arc::clone(&builds.view)))?)
+        } else {
+            None
+        };
         // Reserve the deadline before URL resolution so completion order cannot
         // move an attempt's next eligible dispatch behind another window's.
         let remember = || {
@@ -1123,7 +1145,6 @@ impl RemoteLaunches {
                 });
             }
             Ok(serve::RetargetOutcome::Navigated) => {
-                let mut navigated_ack = None;
                 tickets.with_current(ticket, || {
                     let mut state = self.0.lock().unwrap();
                     let Some(attempt) = state.entries.get_mut(label) else {
@@ -1135,13 +1156,11 @@ impl RemoteLaunches {
                     attempt.retry_now = false;
                     attempt.dispatched = false;
                     attempt.approved_reload = None;
-                    navigated_ack = attempt.reload_ack.take();
+                    // Only the navigation turn may acknowledge a Reload.
+                    drop(attempt.reload_ack.take());
                     drop(state);
                     builds.retry();
                 });
-                if let Some(ack) = navigated_ack {
-                    ack.ack_navigated();
-                }
             }
             Ok(serve::RetargetOutcome::NotReady) => {
                 tickets.with_current(ticket, || {
@@ -1277,6 +1296,32 @@ impl RemoteLaunches {
             fail(error);
         }
     }
+}
+
+/// A successor (under the same devserver id or another devserver id serving
+/// the same library) can adopt an existing native surface in place.
+pub(crate) fn watcher_replaced_for_library(
+    state: &AppState,
+    view: &Arc<WatcherViewState>,
+    library_id: Option<&str>,
+) -> bool {
+    let library_owners = library_id
+        .filter(|lib| !lib.is_empty())
+        .map(|lib| state.devserver_feed.devserver_ids_for_library(lib))
+        .unwrap_or_default();
+    let views = state
+        .devserver_watcher_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let replaced_by_id = view
+        .devserver_id()
+        .and_then(|id| views.get(id))
+        .is_some_and(|current| !Arc::ptr_eq(current, view));
+    let replaced_by_library = library_owners
+        .iter()
+        .filter_map(|id| views.get(id))
+        .any(|current| !Arc::ptr_eq(current, view));
+    replaced_by_id || replaced_by_library
 }
 
 /// The Tauri native-window surface: opens windows via the shared SPA builder,
@@ -1474,6 +1519,10 @@ impl TauriNativeSurface {
                                 ) {
                                     return Ok(serve::RetargetOutcome::Sealed);
                                 }
+                                let pending = Arc::clone(&launches_for_mark);
+                                let ready = move |label: &str, ticket: &serve::RetargetTicket| {
+                                    pending.may_dispatch(label, ticket)
+                                };
                                 let mark = move || {
                                     launches_for_mark
                                         .mark_dispatched(&label_for_mark, ticket_for_mark);
@@ -1485,6 +1534,7 @@ impl TauriNativeSurface {
                                     ticket,
                                     raise,
                                     expected_reload_target,
+                                    ready,
                                     mark,
                                 )
                                 .await
@@ -1556,7 +1606,14 @@ impl TauriNativeSurface {
                 on_sealed,
                 destroy,
                 |completion| {
-                    serve::open_watched_remote_window(&app, &url, &conn.name, &record, completion)
+                    serve::open_watched_remote_window(
+                        &app,
+                        &url,
+                        &conn.name,
+                        &record,
+                        Arc::clone(&builds.view),
+                        completion,
+                    )
                 },
             );
         });
@@ -1661,7 +1718,12 @@ impl NativeSurface for TauriNativeSurface {
     }
 
     fn retire(&self, stop: WatchLoopStop) {
-        self.remote_launches.retire(&self.builds, stop);
+        // The stopped view invalidates all its tickets. Let any dispatch
+        // already inside the lock settle before dropping the waiters.
+        let state = self.app.state::<Arc<AppState>>();
+        state
+            .retarget_tickets
+            .with_lock(|_| self.remote_launches.retire(&self.builds, stop));
     }
 
     fn open_labels(&self, library_id: &str) -> HashSet<String> {
@@ -1831,6 +1893,10 @@ impl NativeSurface for TauriNativeSurface {
                 .current_incarnation(&label_owned);
             let window = app.get_webview_window(&label_owned);
             let window_present = window.is_some();
+            let library_id = label_owned.split_once("::").map(|(lib, _)| lib);
+            if watcher_replaced_for_library(&state, &builds.view, library_id) {
+                return;
+            }
             finish_surface_close_on_main(
                 sealed,
                 &label_owned,
@@ -1841,13 +1907,23 @@ impl NativeSurface for TauriNativeSurface {
                 &builds,
                 &remote_launches,
                 &applied_titles,
-                || window.is_some_and(|w| w.destroy().is_ok()),
+                || window.is_some_and(|w| destroy_watched_window(&w)),
             );
         });
         if let Err(e) = result {
             tracing::warn!(window = %label, error = %e, "window watcher: closing a window failed");
         }
     }
+}
+
+/// A graceful close owns the window until its destruction barrier settles.
+/// The watcher can wake both before and after CloseRequested is consumed.
+fn destroy_watched_window<R: Runtime>(window: &WebviewWindow<R>) -> bool {
+    let state = window.state::<Arc<AppState>>();
+    if state.close_preflight.graceful_close_pending(window.label()) {
+        return false;
+    }
+    window.destroy().is_ok()
 }
 
 /// Whether watcher admission is sealed by whole-app shutdown or an active
@@ -1934,7 +2010,7 @@ fn finish_surface_close_on_main(
     applied_titles: &Mutex<HashMap<String, String>>,
     destroy: impl FnOnce() -> bool,
 ) -> bool {
-    if sealed {
+    if sealed || !builds.view.owns_incarnation(expected_incarnation) {
         return false;
     }
     let matches_incarnation = current_incarnation == Some(expected_incarnation);
@@ -1967,7 +2043,7 @@ fn refresh_local_window<R: Runtime>(
     reload: bool,
     in_page: impl FnOnce(&WebviewWindow<R>),
 ) {
-    refresh_local_window_for_target(
+    refresh_local_window_on_main(
         app,
         addr,
         record,
@@ -1980,6 +2056,25 @@ fn refresh_local_window<R: Runtime>(
 }
 
 fn refresh_local_window_for_target<R: Runtime>(
+    app: &AppHandle<R>,
+    addr: SocketAddr,
+    record: &WindowRecord,
+    reload: Option<ReloadRequest>,
+    in_page: impl FnOnce(&WebviewWindow<R>) -> bool + Send + 'static,
+) {
+    if reload.is_none() {
+        return;
+    }
+    let handle = app.clone();
+    let record = record.clone();
+    if let Err(error) = serve::queue_navigation(app, move || {
+        refresh_local_window_on_main(&handle, addr, &record, reload, in_page);
+    }) {
+        tracing::warn!(%error, "window watcher: scheduling a local Reload failed");
+    }
+}
+
+fn refresh_local_window_on_main<R: Runtime>(
     app: &AppHandle<R>,
     addr: SocketAddr,
     record: &WindowRecord,
@@ -2006,6 +2101,9 @@ fn refresh_local_window_for_target<R: Runtime>(
     // retarget lock, which a preflight takes once it stops waiting, so a
     // navigation it no longer waits for cannot start.
     state.retarget_tickets.with_lock(|_| {
+        if ack.as_ref().is_some_and(ReloadDispatchHandle::is_closed) {
+            return;
+        }
         match serve::reload_watched_local_window(app, addr, record, expected_target) {
             Ok(serve::RetargetOutcome::Navigated) => {
                 if let Some(ack) = ack {
@@ -3462,6 +3560,43 @@ mod tests {
     const LOCAL_ADDR: &str = "127.0.0.1:1234";
     const LOADED: &str = "http://127.0.0.1:1234/terminal/index.html?w=w-1&transparent=1";
 
+    #[test]
+    fn watcher_yields_until_the_graceful_close_barrier_settles() {
+        let dir = tempfile::tempdir().expect("config dir");
+        for record in [local_record(), rec()] {
+            let label = native_label(&record);
+            let app = local_window_app(
+                &dir.path().join("config.json"),
+                &record,
+                &LOADED.parse().unwrap(),
+            );
+            let state = app.state::<Arc<AppState>>();
+            let close = &state.close_preflight;
+            close.reserve_window(&label);
+            let window = app.get_webview_window(&label).unwrap();
+            let view = WatcherViewState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            view.set_on_wake_for_tests(move || tx.send(destroy_watched_window(&window)).unwrap());
+
+            let barrier = close.register_destroy_barrier([label.clone()]);
+            view.bury(&label);
+            assert!(
+                !rx.try_recv().unwrap(),
+                "watcher destroyed a window awaiting its graceful close"
+            );
+            close.mark_unprevented_close(&label);
+            assert!(close.take_unprevented_close(&label));
+            view.wake();
+            assert!(
+                !rx.try_recv().unwrap(),
+                "watcher raced the accepted graceful close"
+            );
+            drop(barrier);
+            view.wake();
+            assert!(rx.try_recv().unwrap(), "unowned window must still close");
+        }
+    }
+
     /// A local window is navigated by a Reload and by nothing else: a pass
     /// without one leaves its page alone, a Reload navigates it once to the
     /// URL its record's token rides on, and the passes after it leave it
@@ -4675,6 +4810,574 @@ mod tests {
             );
             assert!(harness.applied(&record));
             harness.stop(WatchLoopStop::KeepWindows).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_retiring_watcher_spares_a_new_editor_in_the_same_library() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-same";
+        let registry = &state.close_preflight.registry;
+        let first = registry.reserve_incarnation(&label);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        assert_eq!(harness.surface.current_incarnation(&label), Some(first));
+        state
+            .devservers
+            .set(id.into(), StreamedFeed::conn(9991, "A"));
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&harness.view));
+        let (tx, mut stopped) = watch::channel(DevserverWatcherStop::Running);
+        state
+            .devserver_watchers
+            .lock()
+            .unwrap()
+            .insert(id.into(), tx);
+
+        // The retiring watcher cannot consume CloseWindows until the
+        // replacement has occupied the same label.
+        let retired = crate::retire_devserver_generation(&state, id, None).unwrap();
+        stopped.changed().await.unwrap();
+        let stop = (*stopped.borrow()).watch_loop_stop().unwrap();
+        assert_eq!(stop, WatchLoopStop::CloseWindows);
+        state
+            .devservers
+            .set(id.into(), StreamedFeed::conn(9992, "B"));
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::default());
+        let second = registry.reserve_incarnation(&label);
+        assert_eq!(harness.surface.reserve_incarnation(&label), second);
+        let surface = harness.stop(stop).await;
+        drop(retired);
+        assert!(
+            surface.live.lock().unwrap().contains(&label),
+            "the retiring watcher closed the new connection's editor"
+        );
+        assert_eq!(surface.current_incarnation(&label), Some(second));
+    }
+
+    #[test]
+    fn a_stopped_watcher_never_recovers_an_editor_kept_by_its_successor() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let label = native_label(&record);
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let inc = state.close_preflight.reserve_window(&label);
+        let id = "ds-adopted";
+        let stop = |view: Arc<WatcherViewState>, reason| {
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), view);
+            crate::stop_devserver_watcher(&state, id, reason);
+        };
+        let first = Arc::new(WatcherViewState::default());
+        stop(Arc::clone(&first), DevserverWatcherStop::CloseWindows);
+        // The second connection adopted the same editor, then its
+        // transport failed before the first watcher's UI turn ran.
+        stop(Arc::default(), DevserverWatcherStop::RetireKeepWindows);
+        let window = app.get_webview_window(&label).unwrap();
+        let destroyed = finish_surface_close_on_main(
+            false,
+            &label,
+            inc,
+            None,
+            state.close_preflight.registry.current_incarnation(&label),
+            true,
+            &WindowBuilds::new(Arc::default(), first),
+            &RemoteLaunches::default(),
+            &Mutex::default(),
+            || window.destroy().is_ok(),
+        );
+        assert!(!destroyed, "an earlier watcher closed the adopted editor");
+    }
+
+    #[test]
+    fn a_queued_remote_build_cannot_replace_an_occupied_label() {
+        let record = rec();
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-queued";
+        let view = Arc::new(WatcherViewState::default());
+        view.set_devserver_id(id.into());
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&view));
+        crate::stop_devserver_watcher(&state, id, DevserverWatcherStop::RetireKeepWindows);
+
+        // Even a kept build must leave an occupied label alone on the exact
+        // main-thread build guard `build_workspace_window_with_completion` runs.
+        for occupied in [true, false] {
+            let mut candidate = record.clone();
+            if !occupied {
+                candidate.window_id = "w-2".into();
+            }
+            let candidate_label = native_label(&candidate);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let completion: serve::WindowBuildCompletion =
+                Box::new(move |outcome| tx.send(outcome).unwrap());
+            let admitted = serve::admit_remote_watcher_build(
+                app.handle(),
+                state.inner(),
+                &candidate_label,
+                &candidate.library_id,
+                &view,
+                candidate.tmux.is_some(),
+                completion,
+            );
+            if let Some(completion) = admitted {
+                completion(BuildOutcome::Built);
+            }
+            let expected = if occupied {
+                BuildOutcome::Sealed
+            } else {
+                BuildOutcome::Built
+            };
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                expected,
+                "queued builder would replace a live editor"
+            );
+        }
+
+        // Verify the guard sits directly inside `build_workspace_window_with_completion`'s
+        // single main-thread closure ahead of `old.destroy()`, with no outer
+        // `run_on_main_thread` wrapper in `navigate_remote`.
+        const SERVE_RS: &str = include_str!("serve.rs");
+        let build_fn = SERVE_RS
+            .split_once("\nfn build_workspace_window_with_completion(")
+            .expect("build_workspace_window_with_completion exists")
+            .1
+            .split_once("\n}\n")
+            .expect("build_workspace_window_with_completion ends")
+            .0;
+        let guard_pos = build_fn
+            .find("admit_remote_watcher_build(")
+            .expect("remote build guard inside build_workspace_window_with_completion");
+        let destroy_pos = build_fn
+            .find("if let Some(old) = app_owned.get_webview_window(&label_owned)")
+            .expect("collision destroy inside build_workspace_window_with_completion");
+        assert!(
+            guard_pos < destroy_pos,
+            "remote build guard must run before collision destroy on the same UI turn"
+        );
+    }
+
+    #[test]
+    fn a_kept_build_from_keep_windows_is_revoked_after_a_later_stop() {
+        let record = rec();
+        let label = native_label(&record);
+        let view = Arc::new(WatcherViewState::default());
+        let builds = WindowBuilds::new(Arc::default(), Arc::clone(&view));
+        let token = builds.begin(&record, false).expect("begin build");
+        view.retire_through(10, WatchLoopStop::KeepWindows);
+        builds
+            .pending
+            .lock()
+            .unwrap()
+            .retire(WatchLoopStop::KeepWindows);
+        // A later stop revokes the earlier KeepWindows build permission.
+        view.retire_through(0, WatchLoopStop::StopOnly);
+        assert!(
+            !builds.land_with_token(&label, Some(token), || {}),
+            "a later stop must revoke kept builds from an earlier KeepWindows retirement"
+        );
+    }
+
+    #[test]
+    fn cross_devserver_id_same_library_adoption_blocks_stale_watcher_close_and_build() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let inc = state.close_preflight.reserve_window(&label);
+
+        let old_id = "ds-direct";
+        let new_id = "ds-gateway";
+        let old_view = Arc::new(WatcherViewState::default());
+        old_view.set_devserver_id(old_id.into());
+        state
+            .devserver_feed
+            .seed_library_id(old_id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(old_id.into(), Arc::clone(&old_view));
+        crate::stop_devserver_watcher(&state, old_id, DevserverWatcherStop::RetireKeepWindows);
+
+        // A different devserver_id connects for the SAME library_id and adopts
+        // the live surface.
+        let new_view = Arc::new(WatcherViewState::default());
+        new_view.set_devserver_id(new_id.into());
+        state
+            .devserver_feed
+            .seed_library_id(new_id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(new_id.into(), Arc::clone(&new_view));
+
+        assert!(
+            watcher_replaced_for_library(state.inner(), &old_view, Some(&record.library_id)),
+            "cross-devserver_id adoption for the same library_id was not detected"
+        );
+
+        // A queued remote build for an unoccupied label from old_view must be
+        // sealed once new_id owns the library.
+        let mut free_record = record.clone();
+        free_record.window_id = "w-free".into();
+        let free_label = native_label(&free_record);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let admitted = serve::admit_remote_watcher_build(
+            app.handle(),
+            state.inner(),
+            &free_label,
+            &free_record.library_id,
+            &old_view,
+            false,
+            Box::new(move |outcome| tx.send(outcome).unwrap()),
+        );
+        assert!(
+            admitted.is_none(),
+            "stale watcher build admitted despite cross-devserver_id adoption"
+        );
+        assert_eq!(rx.try_recv().unwrap(), BuildOutcome::Sealed);
+
+        // Stopping the new connection must revoke old_view's retiring ownership
+        // across the shared library_id as well.
+        crate::stop_devserver_watcher(&state, new_id, DevserverWatcherStop::RetireKeepWindows);
+        assert!(
+            !old_view.owns_incarnation(inc),
+            "stopping successor under a different devserver_id failed to revoke earlier watcher for the same library"
+        );
+        assert!(
+            !old_view.accepts_build(false),
+            "revoked earlier watcher must not retain KeepWindows build permission"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ticket_issued_between_cancellation_and_stop_cannot_dispatch_after_restore() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-retiring";
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        let view = Arc::new(WatcherViewState::default());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&view));
+        let builds = WindowBuilds::new(Arc::default(), Arc::clone(&view));
+        let launches = RemoteLaunches::default();
+        let tickets = &state.retarget_tickets;
+        let (request, mut ack) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+            native_incarnation: state.close_preflight.registry.reserve_incarnation(&label),
+            started_gen: 0,
+            commit_deadline: None,
+        }));
+        assert!(view.request_reload_with_request(&label, request));
+        let request = view
+            .take_reload_requests_with_targets()
+            .remove(&label)
+            .unwrap();
+        crate::cancel_devserver_retargets(&state, id);
+        let ticket = launches
+            .begin_remote_with_reload(
+                &record,
+                false,
+                true,
+                tickets,
+                || false,
+                || state.close_preflight.registry.current_incarnation(&label),
+                None,
+                &builds,
+                request.target,
+                request.ack,
+            )
+            .flatten()
+            .unwrap();
+        assert!(tickets.with_current(&ticket, || ()).is_some());
+        crate::stop_devserver_watcher(&state, id, DevserverWatcherStop::RetireKeepWindows);
+        launches.retire(&builds, WatchLoopStop::KeepWindows);
+        assert_eq!(
+            ack.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected)
+        );
+        let window = app.get_webview_window(&label).unwrap();
+        tickets.with_current(&ticket, || {
+            window
+                .navigate("http://127.0.0.1/late".parse().unwrap())
+                .unwrap()
+        });
+        assert_eq!(
+            window.url().unwrap().as_str(),
+            LOADED,
+            "a rejected Reload navigated after restore"
+        );
+
+        let successor = tickets.begin(&label);
+        assert!(launches
+            .begin_remote(
+                &record,
+                false,
+                true,
+                tickets,
+                || false,
+                || None,
+                None,
+                &builds
+            )
+            .is_none());
+        assert!(
+            tickets.with_current(&successor, || ()).is_some(),
+            "a stopped watcher displaced the successor's ticket"
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WhileQueued {
+        Replaced,
+        Canceled,
+        Sealed,
+        Unchanged,
+    }
+
+    #[test]
+    fn local_reload_waits_for_ui_and_rechecks_the_document_before_acknowledging() {
+        use crate::window_watcher::ReloadDispatchOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        use WhileQueued::*;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = local_record();
+        let label = native_label(&record);
+        let loaded = LOADED.parse().unwrap();
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        app.manage(serve::HeldNavigationQueue::default());
+        let state = app.state::<Arc<AppState>>();
+        let registry = &state.close_preflight.registry;
+        let window = app.get_webview_window(&label).unwrap();
+        for change in [Replaced, Canceled, Sealed, Unchanged] {
+            let incarnation = registry.reserve_incarnation(&label);
+            let (request, mut ack) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+                native_incarnation: incarnation,
+                started_gen: 0,
+                commit_deadline: None,
+            }));
+            refresh_local_window_for_target(
+                app.handle(),
+                LOCAL_ADDR.parse().unwrap(),
+                &record,
+                Some(request),
+                |_| panic!("unexpected fallback"),
+            );
+            assert_eq!(
+                ack.try_recv(),
+                Err(TryRecvError::Empty),
+                "local Reload settled ahead of the UI"
+            );
+            assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 0);
+            assert_eq!(window.url().unwrap(), loaded);
+            match change {
+                Replaced => {
+                    registry.on_page_load_started(&label, incarnation);
+                }
+                Canceled => ack.close(),
+                Sealed => state.close_preflight.seal_shutdown_admission(),
+                Unchanged => {}
+            }
+            let before = registry.snapshot_window(&label).unwrap().dispatch_gen;
+            let turn = app
+                .state::<serve::HeldNavigationQueue>()
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap();
+            turn();
+            if change == Unchanged {
+                assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Navigated));
+                assert_ne!(window.url().unwrap(), loaded);
+                assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 1);
+            } else {
+                if change != Canceled {
+                    assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Rejected));
+                }
+                assert_eq!(window.url().unwrap(), loaded, "refused local navigation");
+                assert_eq!(
+                    registry.snapshot_window(&label).unwrap().dispatch_gen,
+                    before
+                );
+                state.close_preflight.unseal_shutdown_admission();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_reload_waits_for_ui_and_settles_a_superseded_document() {
+        use crate::window_watcher::ReloadDispatchOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        use WhileQueued::*;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let label = native_label(&record);
+        let loaded = LOADED.parse().unwrap();
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        app.manage(serve::HeldNavigationQueue::default());
+        let state = app.state::<Arc<AppState>>();
+        let registry = &state.close_preflight.registry;
+        let tickets = &state.retarget_tickets;
+        let builds = WindowBuilds::new(Arc::default(), Arc::default());
+        let id = "ds-queue";
+        builds.view.set_devserver_id(id.to_string());
+        let launches = Arc::new(RemoteLaunches::default());
+        let window = app.get_webview_window(&label).unwrap();
+        for change in [Replaced, Canceled, Sealed, Unchanged] {
+            let incarnation = registry.reserve_incarnation(&label);
+            let target = Some(ReloadTargetIdentity {
+                native_incarnation: incarnation,
+                started_gen: 0,
+                commit_deadline: None,
+            });
+            let (request, mut ack) = ReloadRequest::tracked(target);
+            let ticket = launches
+                .begin_remote_with_reload(
+                    &record,
+                    false,
+                    true,
+                    tickets,
+                    || false,
+                    || Some(incarnation),
+                    None,
+                    &builds,
+                    target,
+                    request.ack,
+                )
+                .flatten()
+                .unwrap();
+            let mark = Arc::clone(&launches);
+            let mark_label = label.clone();
+            let mark_ticket = ticket.clone();
+            let pending = Arc::clone(&launches);
+            let dispatch = serve::retarget_with_probe(
+                app.handle(),
+                "http://127.0.0.1:1234/terminal/index.html?t=fresh",
+                &record,
+                &ticket,
+                false,
+                target,
+                move |label, ticket| pending.may_dispatch(label, ticket),
+                move || mark.mark_dispatched(&mark_label, mark_ticket),
+                || {
+                    std::future::ready(crate::ProbeResult {
+                        reachable: true,
+                        status: Some(200),
+                        detail: String::new(),
+                        tunnel: None,
+                    })
+                },
+            );
+            tokio::pin!(dispatch);
+            let first = futures::poll!(&mut dispatch);
+            assert_eq!(
+                ack.try_recv(),
+                Err(TryRecvError::Empty),
+                "remote Reload settled ahead of the UI"
+            );
+            assert!(first.is_pending());
+            assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 0);
+            assert_eq!(window.url().unwrap(), loaded);
+            if change == Replaced {
+                registry.on_page_load_started(&label, incarnation);
+            }
+            if change == Canceled {
+                ack.close();
+            }
+            let _seal = (change == Sealed).then(|| {
+                state
+                    .close_preflight
+                    .connection_admission
+                    .seal_entities(vec![id.to_string()], vec![])
+            });
+            let before = registry.snapshot_window(&label).unwrap().dispatch_gen;
+            let turn = app
+                .state::<serve::HeldNavigationQueue>()
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap();
+            turn();
+            if change == Unchanged {
+                assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Navigated));
+                assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 1);
+                assert_ne!(window.url().unwrap(), loaded);
+            }
+            let outcome = dispatch.await;
+            launches.finish_retarget(&label, tickets, &ticket, &builds, outcome);
+            if change != Unchanged {
+                assert_eq!(window.url().unwrap(), loaded, "refused remote navigation");
+                assert_eq!(
+                    registry.snapshot_window(&label).unwrap().dispatch_gen,
+                    before
+                );
+                if change != Canceled {
+                    assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Rejected));
+                }
+            }
         }
     }
 

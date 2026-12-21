@@ -103,6 +103,18 @@ impl LastWindowState {
             .is_some_and(|tokens| !tokens.is_empty())
     }
 
+    fn contains_excluding(&self, label: &str, own_entries: &[(String, u64)]) -> bool {
+        self.pending_closing_labels
+            .get(label)
+            .is_some_and(|tokens| {
+                tokens.iter().any(|token| {
+                    !own_entries
+                        .iter()
+                        .any(|(own_label, own_token)| own_label == label && own_token == token)
+                })
+            })
+    }
+
     /// Compute the last-window reading for `label` against `shown`, treating
     /// both `buried` and already-reserved closing labels as put away.
     pub(crate) fn reading_for(
@@ -143,6 +155,22 @@ impl LastWindowState {
         live: usize,
         own: usize,
     ) -> Option<Reading> {
+        self.reading_for_set_excluding_reservation(shown, buried, closing, &[], live, own)
+    }
+
+    /// Compute the last-window reading when closing or hiding every label in
+    /// `closing` simultaneously against `shown`, treating `buried` and any
+    /// reservation in `pending_closing_labels` whose `(label, token)` is not in
+    /// `own_entries` as put away.
+    pub(crate) fn reading_for_set_excluding_reservation(
+        &self,
+        shown: &[String],
+        buried: &HashSet<String>,
+        closing: &[String],
+        own_entries: &[(String, u64)],
+        live: usize,
+        own: usize,
+    ) -> Option<Reading> {
         let closing_set: HashSet<&str> = closing.iter().map(String::as_str).collect();
         let effective: HashSet<&str> = shown
             .iter()
@@ -150,7 +178,7 @@ impl LastWindowState {
             .filter(|candidate| {
                 keeps_chan_running(candidate)
                     && !buried.contains(*candidate)
-                    && !self.contains(candidate)
+                    && !self.contains_excluding(candidate, own_entries)
             })
             .collect();
         let closing_shown_count = effective
@@ -254,6 +282,11 @@ impl CloseSetReservation {
             entries,
             committed_awaiting_destroy: false,
         }
+    }
+
+    /// The `(label, token)` pairs currently held by this reservation.
+    pub(crate) fn entries(&self) -> &[(String, u64)] {
+        &self.entries
     }
 
     /// Disarm automatic rollback for every reserved label: each one's native
@@ -1133,5 +1166,110 @@ pub(crate) mod tests {
 
         gate.lock().unwrap().clear_label("local::w-a");
         assert!(!gate.lock().unwrap().pending_labels().contains("local::w-a"));
+    }
+
+    #[test]
+    fn reading_for_set_excluding_reservation_ignores_own_entries_and_sees_other_reservations() {
+        let gate = Arc::new(Mutex::new(LastWindowState::new()));
+        let shown = vec![
+            "control-terminal-ds".to_string(),
+            "lib-ds::w-1".to_string(),
+            "local::w-other".to_string(),
+        ];
+        let buried = HashSet::new();
+        let closing = vec!["control-terminal-ds".to_string(), "lib-ds::w-1".to_string()];
+
+        let (initial, entries) = gate
+            .lock()
+            .unwrap()
+            .check_and_reserve_close_set(&shown, &buried, &closing, Gesture::Close, 3, 1)
+            .expect("initial set reservation");
+        assert_eq!(initial, Some(reading(1, 3, 1)));
+        let reservation = CloseSetReservation::new(Arc::clone(&gate), entries);
+
+        // With own entries reserved, plain reading_for_set treats the closing
+        // set as already gone, whereas excluding own entries reproduces the
+        // live reading.
+        {
+            let guard = gate.lock().unwrap();
+            assert_eq!(guard.reading_for_set(&shown, &buried, &closing, 3, 1), None);
+            assert_eq!(
+                guard.reading_for_set_excluding_reservation(
+                    &shown,
+                    &buried,
+                    &closing,
+                    reservation.entries(),
+                    3,
+                    1,
+                ),
+                Some(reading(1, 3, 1))
+            );
+        }
+
+        // A concurrent reservation on the sibling shown window drops
+        // others_shown to zero while own entries remain ignored.
+        let sibling_token = gate.lock().unwrap().reserve_closing("local::w-other");
+        {
+            let guard = gate.lock().unwrap();
+            assert_eq!(
+                guard.reading_for_set_excluding_reservation(
+                    &shown,
+                    &buried,
+                    &closing,
+                    reservation.entries(),
+                    3,
+                    1,
+                ),
+                Some(reading(0, 3, 1))
+            );
+        }
+        gate.lock()
+            .unwrap()
+            .release_reservation("local::w-other", sibling_token);
+
+        // Burying the sibling shown window also drops others_shown to zero.
+        let mut buried_sibling = HashSet::new();
+        buried_sibling.insert("local::w-other".to_string());
+        {
+            let guard = gate.lock().unwrap();
+            assert_eq!(
+                guard.reading_for_set_excluding_reservation(
+                    &shown,
+                    &buried_sibling,
+                    &closing,
+                    reservation.entries(),
+                    3,
+                    1,
+                ),
+                Some(reading(0, 3, 1))
+            );
+        }
+
+        // A competing reservation with a different token on the same closing
+        // labels still excludes them.
+        let competing_ctrl = gate.lock().unwrap().reserve_closing("control-terminal-ds");
+        let competing_win = gate.lock().unwrap().reserve_closing("lib-ds::w-1");
+        {
+            let guard = gate.lock().unwrap();
+            assert_eq!(
+                guard.reading_for_set_excluding_reservation(
+                    &shown,
+                    &buried,
+                    &closing,
+                    reservation.entries(),
+                    3,
+                    1,
+                ),
+                None
+            );
+        }
+        gate.lock()
+            .unwrap()
+            .release_reservation("control-terminal-ds", competing_ctrl);
+        gate.lock()
+            .unwrap()
+            .release_reservation("lib-ds::w-1", competing_win);
+        drop(reservation);
+        assert!(gate.lock().unwrap().pending_labels().is_empty());
     }
 }

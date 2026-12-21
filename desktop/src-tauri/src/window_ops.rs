@@ -74,8 +74,20 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             request,
             reply,
         } => {
-            let result = request_remote_tmux(&state, &library_id, &connection, request).await;
-            let _ = reply.send(result);
+            run_with_reply_retirement(reply, move |retired| async move {
+                Some(
+                    handle_tmux_request(
+                        &app,
+                        &state,
+                        &library_id,
+                        &connection,
+                        request,
+                        Some(retired),
+                    )
+                    .await,
+                )
+            })
+            .await;
         }
         DesktopWindowOp::Hide { id, reply } => {
             hide_window_async(app, state, id, reply).await;
@@ -768,13 +780,13 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                     &app_commit,
                                     std::slice::from_ref(p),
                                 );
+                                state_commit.close_preflight.registry.settle_inert(p);
                             }
                             if keep_promised {
                                 state_commit.close_preflight.webview2.note_keep_promised();
                                 let barrier = state_commit
                                     .close_preflight
                                     .register_destroy_barrier(vec![label_commit.clone()]);
-                                app_commit.bury_window_now(&state_commit, &label_commit);
                                 if app_commit.window_exists(&label_commit) {
                                     state_commit
                                         .close_preflight
@@ -787,6 +799,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                 } else {
                                     barrier.barrier().mark_destroyed(&label_commit);
                                 }
+                                app_commit.bury_window_now(&state_commit, &label_commit);
                                 reservation.commit_awaiting_destroy();
                                 HideCommitStep::CommittedGraceful {
                                     barrier,
@@ -1365,9 +1378,50 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         } else {
                             None
                         };
+                        enum ControlDetachRefusal {
+                            CallerClosed,
+                            DeadlineExpired,
+                        }
                         let (_, runtime_shutdown) =
-                            match crate::detach_control_window_guarded(&state_gate, &guard_gate) {
-                                Ok(detached) => detached,
+                            match crate::detach_control_window_guarded_checked(
+                                &state_gate,
+                                &guard_gate,
+                                || {
+                                    if retired_gate.is_retired() {
+                                        return Err(ControlDetachRefusal::CallerClosed);
+                                    }
+                                    if backstop_deadline
+                                        .is_some_and(|limit| std::time::Instant::now() >= limit)
+                                    {
+                                        return Err(ControlDetachRefusal::DeadlineExpired);
+                                    }
+                                    Ok(())
+                                },
+                            ) {
+                                Ok(Ok(detached)) => detached,
+                                Ok(Err(ControlDetachRefusal::CallerClosed)) => {
+                                    if let Some(p) = prepared_for_gate.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_gate,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    drop(reservation);
+                                    return ControlMainGate::CallerClosed;
+                                }
+                                Ok(Err(ControlDetachRefusal::DeadlineExpired)) => {
+                                    if let Some(p) = prepared_for_gate.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_gate,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    drop(reservation);
+                                    return ControlMainGate::Aborted(
+                                        "close commit deadline expired during preflight"
+                                            .to_string(),
+                                    );
+                                }
                                 Err(err) => {
                                     if let Some(p) = prepared_for_gate.as_ref() {
                                         crate::dispatch_resume_and_restore_host(
@@ -1397,6 +1451,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         );
                         if let Some(p) = prepared_for_gate.as_ref() {
                             crate::emit_commit_point_on_main(&app_gate, std::slice::from_ref(p));
+                            state_gate.close_preflight.registry.settle_inert(p);
                         }
                         let close_res = if keep_promised {
                             state_gate
@@ -1463,7 +1518,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         reservation,
                         mut runtime_shutdown,
                     } => {
-                        restore_guard.restore_now().await;
+                        restore_guard.disarm();
                         if let Some(shutdown) = runtime_shutdown.take() {
                             shutdown.await;
                         }
@@ -1889,6 +1944,9 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
         // Authoritative discard succeeded: disarm abort restore and close only
         // the exact verified native surface that was preflighted.
         restore_guard.disarm();
+        if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
+            state.close_preflight.registry.settle_inert(p);
+        }
         let app_close = app.clone();
         let state_close = Arc::clone(&state);
         let label_close = label.clone();
@@ -2006,19 +2064,54 @@ async fn set_remote_window_label(
     crate::devserver::set_window_label(&conn, &record.window_id, label).await
 }
 
-async fn request_remote_tmux(
+/// Dispatch a bridged tmux control request, running edit-aware preflight
+/// across the connection's live materialized windows for destructive `Detach`
+/// and `End` actions before forwarding the RPC.
+pub(crate) async fn handle_tmux_request<D: DesktopActionHost>(
+    host: &D,
     state: &Arc<AppState>,
     library_id: &str,
     connection: &str,
     request: chan_server::TmuxRequest,
+    caller_retired: Option<chan_server::handoff::CallerRetired>,
 ) -> Result<(), String> {
-    let Some(id) = state.devserver_feed.devserver_id_for_library(library_id) else {
-        return Err(format!("library {library_id} is not connected"));
-    };
-    let Some(conn) = state.devservers.get(&id) else {
-        return Err(format!("devserver {id} is not connected"));
-    };
-    crate::devserver::tmux_request(&conn, connection, request).await
+    if matches!(
+        request,
+        chan_server::TmuxRequest::Detach | chan_server::TmuxRequest::End
+    ) {
+        let expected_devserver = if library_id == "local" {
+            None
+        } else {
+            let devserver_id = state
+                .devserver_feed
+                .devserver_id_for_library(library_id)
+                .ok_or_else(|| format!("library {library_id} is not connected"))?;
+            let (_, conn_gen) = state
+                .devservers
+                .get_with_gen(&devserver_id)
+                .ok_or_else(|| format!("devserver {devserver_id} is not connected"))?;
+            Some((devserver_id, conn_gen))
+        };
+        let expected_ref = expected_devserver
+            .as_ref()
+            .map(|(ds, gen)| (ds.as_str(), *gen));
+        return match crate::run_guarded_tmux_teardown(
+            host,
+            state,
+            library_id,
+            connection,
+            request,
+            expected_ref,
+            caller_retired,
+        )
+        .await
+        {
+            Ok(TmuxDetachOutcome::Detached) => Ok(()),
+            Ok(TmuxDetachOutcome::Cancelled) => Err("cancelled".to_string()),
+            Err(err) => Err(err),
+        };
+    }
+    crate::execute_tmux_request_rpc(state, library_id, connection, request, None).await
 }
 
 /// Run `f` on the Tauri main thread and await its result. Tauri window

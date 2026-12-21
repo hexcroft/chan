@@ -28,14 +28,31 @@
     },
     emit(event, payload) {
       const handlers = listeners.get(event);
-      if (!handlers) return;
+      if (!handlers || handlers.size === 0) return 0;
+      let delivered = 0;
       for (const handler of Array.from(handlers.values())) {
         try {
           handler({ event, payload });
+          delivered += 1;
         } catch (err) {
           console.error('[chan] launcher event ' + event + ' handler failed:', err);
         }
       }
+      return delivered;
+    },
+    deliver(expectedToken, requiredEvent, events) {
+      if (!Boolean(expectedToken && expectedToken === docToken)) return false;
+      const required = listeners.get(requiredEvent);
+      if (!(required && required.size > 0)) return false;
+      let requiredDelivered = 0;
+      for (const item of Array.isArray(events) ? events : []) {
+        if (!item) continue;
+        const count = window.__chanLauncherHost.emit(item.event, item.payload);
+        if (item.event === requiredEvent) {
+          requiredDelivered += count;
+        }
+      }
+      return requiredDelivered > 0;
     },
   };
   function invoke(cmd, args) {
@@ -58,10 +75,29 @@
       handlers = new Map();
       listeners.set(event, handlers);
     }
+    const prevSize = handlers.size;
     const id = ++seq;
     handlers.set(id, handler);
+    if (event === "desktop-update-ready" && prevSize === 0 && handlers.size === 1) {
+      try {
+        window.ipc.postMessage(
+          JSON.stringify({ id: 0, docToken, cmd: "__chan_launcher_event_subscribed", event })
+        );
+      } catch (err) {
+        console.error('[chan] launcher subscribe notice failed:', err);
+      }
+    }
     return Promise.resolve(() => {
-      handlers.delete(id);
+      const removed = handlers.delete(id);
+      if (removed && event === "desktop-update-ready" && handlers.size === 0) {
+        try {
+          window.ipc.postMessage(
+            JSON.stringify({ id: 0, docToken, cmd: "__chan_launcher_event_unsubscribed", event })
+          );
+        } catch (err) {
+          console.error('[chan] launcher unsubscribe notice failed:', err);
+        }
+      }
     });
   }
   window.__TAURI__ = { core: { invoke }, event: { listen } };

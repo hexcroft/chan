@@ -75,8 +75,28 @@ struct NativeWindow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DocSnapshot {
     identity: Option<(u64, u64)>,
-    registered_document_id: Option<String>,
-    conflict_unverified: bool,
+    support: Option<close_preflight::DocumentSupport>,
+}
+
+impl DocSnapshot {
+    fn registered_document_id(&self) -> Option<&str> {
+        match self.support.as_ref() {
+            Some(close_preflight::DocumentSupport::Registered { document_id, .. }) => {
+                Some(document_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn is_blocked_support(&self) -> bool {
+        matches!(
+            self.support,
+            Some(
+                close_preflight::DocumentSupport::ConflictUnverified
+                    | close_preflight::DocumentSupport::SettledInert
+            )
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -88,8 +108,7 @@ struct Pending {
     exit: Option<chan_server::NativeTerminalClaim>,
     page: Option<crate::serve::PageReading>,
     document_edit_revision: Option<u64>,
-    doc_identity: Option<(u64, u64)>,
-    registered_document_id: Option<String>,
+    doc: DocSnapshot,
 }
 
 impl Pending {
@@ -101,14 +120,15 @@ impl Pending {
         document_edit_revision: Option<u64>,
         doc: &DocSnapshot,
     ) -> bool {
-        if doc.conflict_unverified {
+        if !self.decision.close_redirects_to_host && doc.is_blocked_support() {
             return false;
         }
-        let doc_matches = self.doc_identity == doc.identity
+        let doc_matches = self.doc.identity == doc.identity
             && self
-                .registered_document_id
-                .as_ref()
-                .is_none_or(|expected| doc.registered_document_id.as_ref() == Some(expected));
+                .doc
+                .registered_document_id()
+                .is_none_or(|expected| doc.registered_document_id() == Some(expected))
+            && (self.decision.close_redirects_to_host || self.doc.support == doc.support);
         self.occupancy == occupancy
             && reading == Some(self.reading)
             && self
@@ -127,8 +147,8 @@ impl Pending {
         document_edit_revision: Option<u64>,
         finalize: &LocalFinalizeArgs,
     ) -> Option<(u64, u64)> {
-        let identity = self.doc_identity?;
-        (self.registered_document_id.as_deref() == Some(finalize.document_id.as_str())
+        let identity = self.doc.identity?;
+        (self.doc.registered_document_id() == Some(finalize.document_id.as_str())
             && document_edit_revision == Some(finalize.expected_document_edit_revision))
         .then_some(identity)
     }
@@ -213,6 +233,15 @@ impl NativeCloses {
             .clone()
     }
 
+    /// Read the active surface identity for `label` without minting one.
+    pub(crate) fn current_identity(&self, label: &str) -> Option<String> {
+        self.windows
+            .lock()
+            .unwrap()
+            .get(label)
+            .map(|window| window.identity.clone())
+    }
+
     pub(crate) fn forget(&self, label: &str) {
         self.windows.lock().unwrap().remove(label);
     }
@@ -246,8 +275,7 @@ impl NativeCloses {
             exit,
             page,
             document_edit_revision,
-            doc_identity: doc.identity,
-            registered_document_id: doc.registered_document_id,
+            doc,
         };
         if let Some(window) = self.windows.lock().unwrap().get_mut(label) {
             window.pending = Some(pending);
@@ -294,17 +322,9 @@ fn doc_snapshot(state: &AppState, label: &str) -> DocSnapshot {
     let Some(snap) = state.close_preflight.registry.snapshot_window(label) else {
         return DocSnapshot::default();
     };
-    let (registered_document_id, conflict_unverified) = match snap.support {
-        crate::close_preflight::DocumentSupport::Registered { document_id, .. } => {
-            (Some(document_id), false)
-        }
-        crate::close_preflight::DocumentSupport::ConflictUnverified => (None, true),
-        _ => (None, false),
-    };
     DocSnapshot {
         identity: Some((snap.native_incarnation, snap.started_gen)),
-        registered_document_id,
-        conflict_unverified,
+        support: Some(snap.support),
     }
 }
 
@@ -557,8 +577,8 @@ pub(crate) fn prepare_on<V: NativeCloseView>(
     }
     verify_close_claim_available(state, label)?;
     let doc = doc_snapshot(state, label);
-    if doc.conflict_unverified {
-        return Err("window close-preflight state is conflicted".to_string());
+    if !label.starts_with("control-terminal-") && doc.is_blocked_support() {
+        return Err("window close-preflight state is conflicted or inert".to_string());
     }
     let reading = read_close_with_gate(host, state, label)
         .ok_or_else(|| "the native window is no longer shown".to_string())?;
@@ -632,6 +652,7 @@ struct CloseAdmission {
     reservation: Option<last_window::CloseSetReservation>,
     control_guard: Option<crate::ControlTerminalReapGuard>,
     proved: Option<ProvedPage>,
+    legacy_check: Option<LegacyCommitCheck>,
 }
 
 /// The registered page a finalized answer may freeze, and its reply budget.
@@ -639,6 +660,113 @@ struct ProvedPage {
     native_incarnation: u64,
     started_gen: u64,
     finalize_timeout: Duration,
+}
+
+/// The exact owning remote connection, feed snapshot, watcher view, and
+/// window record captured on the commit main-thread turn for a remote close.
+pub(crate) struct BoundRemoteClose {
+    pub(crate) devserver_id: String,
+    pub(crate) record: chan_server::WindowRecord,
+    pub(crate) snapshot: Arc<Mutex<crate::window_watcher_wiring::DevserverWindowSnapshot>>,
+    pub(crate) conn_gen: Option<u64>,
+    pub(crate) watcher_view: Option<Arc<crate::window_watcher::WatcherViewState>>,
+    pub(crate) exit: Option<chan_server::NativeTerminalClaim>,
+}
+
+/// The commit-turn verification state for a close that carried no `finalize`
+/// proof. Revalidated on the main thread before any irreversible step runs so
+/// replacement windows, changed document support, navigated connecting screens,
+/// or shifted last-window consequences turn stale instead of closing the wrong
+/// surface.
+#[derive(Clone)]
+struct LegacyCommitCheck {
+    label: String,
+    op_id: uuid::Uuid,
+    expected_doc: DocSnapshot,
+    expected_target: ExpectedNativeTarget,
+    expected_claimed: Vec<(String, u64, u64)>,
+    pending: Pending,
+    occupancy: String,
+    document_edit_revision: Option<u64>,
+    own_reservation_entries: Vec<(String, u64)>,
+    deadline: Instant,
+}
+
+impl LegacyCommitCheck {
+    fn holds<H: NativeCloseHost>(&self, host: &H, state: &AppState) -> bool {
+        if gate_now() >= self.deadline {
+            return false;
+        }
+        if crate::verify_native_target_on_main(
+            host,
+            state,
+            &self.label,
+            Some(self.op_id),
+            self.expected_target,
+            &self.expected_claimed,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if state.native_closes.current_identity(&self.label).as_deref()
+            != Some(self.pending.native_window.as_str())
+        {
+            return false;
+        }
+        if self.pending.page == Some(crate::serve::PageReading::Connecting) {
+            if let Some(page) = host.page_reading(&self.label) {
+                if page != crate::serve::PageReading::Connecting {
+                    return false;
+                }
+            }
+        }
+        let current_doc = doc_snapshot(state, &self.label);
+        if current_doc != self.expected_doc
+            || (!self.pending.decision.close_redirects_to_host && current_doc.is_blocked_support())
+        {
+            return false;
+        }
+        let shown = host.shown_windows(state);
+        let base = last_window::read_close(&shown, state, &self.label);
+        let current_exit = pending_exit(state, &self.label);
+        let closing = closing_set(host, state, &self.label);
+        let buried = last_window::put_away(state);
+        let gate = state
+            .last_window_gate
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let current_reading = base.and_then(|reading| {
+            let single = gate.reading_for_set_excluding_reservation(
+                &shown,
+                &buried,
+                std::slice::from_ref(&self.label),
+                &self.own_reservation_entries,
+                reading.live,
+                reading.own,
+            )?;
+            if closing.len() == 1 {
+                Some(single)
+            } else {
+                let (live, own) = last_window::close_set_sessions(state, &closing);
+                gate.reading_for_set_excluding_reservation(
+                    &shown,
+                    &buried,
+                    &closing,
+                    &self.own_reservation_entries,
+                    live,
+                    own,
+                )
+            }
+        });
+        self.pending.current(
+            &self.occupancy,
+            current_reading,
+            current_exit.as_ref(),
+            self.document_edit_revision,
+            &current_doc,
+        )
+    }
 }
 
 /// The irreversible step a close's commit turn took, or why it took none.
@@ -655,10 +783,13 @@ enum CloseCommit {
     },
     /// The owning remote close is next; the turn passed every check.
     Remote {
-        devserver_id: String,
-        record: Box<chan_server::WindowRecord>,
-        exit: Option<chan_server::NativeTerminalClaim>,
+        bound: Box<BoundRemoteClose>,
         kept: Option<KeptCopies>,
+        expected_doc: DocSnapshot,
+        expected_native_window: String,
+        op_id: uuid::Uuid,
+        expected_target: ExpectedNativeTarget,
+        expected_claimed: Vec<(String, u64, u64)>,
     },
     Refused(Result<Answer, String>),
 }
@@ -704,13 +835,26 @@ pub(crate) fn promise_kept_copies(state: &AppState, label: &str) -> KeptCopies {
 }
 
 /// Main thread only. Ask `label`'s surface to close after a close that kept
-/// copies committed, and destroy it when it cannot be asked.
+/// copies committed, and destroy it when it cannot be asked. Refuses to touch
+/// a replacement window whose identity no longer matches `barrier`.
 pub(crate) fn close_kept_surface<D: PreflightPageHost>(
     host: &D,
     state: &AppState,
     label: &str,
     barrier: &close_preflight::DestroyBarrier,
 ) {
+    let current_identity = state
+        .close_preflight
+        .registry
+        .snapshot_window(label)
+        .map(|snap| (snap.native_incarnation, snap.started_gen));
+    if !host.window_exists(label) && current_identity.is_none() {
+        barrier.mark_destroyed(label);
+        return;
+    }
+    if !barrier.is_pending_matching(label, current_identity) {
+        return;
+    }
     if !host.window_exists(label) {
         barrier.mark_destroyed(label);
         return;
@@ -723,23 +867,122 @@ pub(crate) fn close_kept_surface<D: PreflightPageHost>(
     }
 }
 
-/// [`close_kept_surface`] from off the main thread.
-async fn close_kept_surface_on_main<D: PreflightPageHost>(
-    host: &D,
+enum RemoteSettlement {
+    SettledOriginal { should_quit: bool },
+    OriginalAlreadyGone { should_quit: bool },
+    Replaced,
+}
+
+/// Main thread only. Bury the committed label on its exact watcher view and
+/// record the landed delete ONLY if the bound connection generation and feed
+/// snapshot are still current.
+fn bury_and_record_landed_if_owner_matches(state: &AppState, bound: &BoundRemoteClose) {
+    if !state
+        .devserver_feed
+        .snapshot_is_current(&bound.devserver_id, &bound.snapshot)
+    {
+        return;
+    }
+    if let Some(expected_gen) = bound.conn_gen {
+        if state
+            .devservers
+            .get_with_gen(&bound.devserver_id)
+            .map(|(_, cur_gen)| cur_gen)
+            != Some(expected_gen)
+        {
+            return;
+        }
+    }
+    // Bury before recording the landed close: feed settlement removes pending
+    // deletes before publishing its new snapshot. The current view must still
+    // suppress its old snapshot after that removal, including during shutdown.
+    let label = crate::window_watcher::native_label(&bound.record);
+    let current_view = state
+        .devserver_watcher_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bound.devserver_id)
+        .cloned();
+    if let Some(view) = current_view {
+        let matches_view = bound
+            .watcher_view
+            .as_ref()
+            .is_none_or(|expected| Arc::ptr_eq(&view, expected));
+        if matches_view {
+            view.bury(&label);
+        }
+    } else if let Some(view) = bound.watcher_view.as_ref() {
+        view.bury(&label);
+    }
+    state
+        .pending_window_deletes
+        .record_landed(&bound.devserver_id, &bound.record);
+}
+
+/// Main thread only. Settle a `RemoteClose::Committed` outcome against the
+/// live window state so a replacement window built while HTTP was in flight is
+/// never buried, closed, destroyed, or quit over.
+#[allow(clippy::too_many_arguments)]
+fn settle_committed_remote_close_on_main<H: NativeCloseHost>(
+    host: &H,
     state: &Arc<AppState>,
     label: &str,
-    kept: &KeptCopies,
-) {
-    let host_main = host.clone();
-    let state_main = Arc::clone(state);
-    let label_main = label.to_owned();
-    let barrier = kept.barrier_arc();
-    let asked = host
-        .on_main(move || close_kept_surface(&host_main, &state_main, &label_main, &barrier))
-        .await;
-    if asked.is_err() {
-        destroy_committed(host, label);
+    bound: &BoundRemoteClose,
+    expected_doc: &DocSnapshot,
+    expected_native_window: &str,
+    op_id: uuid::Uuid,
+    expected_target: ExpectedNativeTarget,
+    expected_claimed: &[(String, u64, u64)],
+    prepared: Option<&PreparedTarget>,
+    kept_barrier: Option<&close_preflight::DestroyBarrier>,
+    last_shown: bool,
+) -> RemoteSettlement {
+    let window_present = host.window_exists(label);
+    let current_doc = doc_snapshot(state, label);
+    let current_native_window = state.native_closes.current_identity(label);
+
+    if !window_present && current_doc.identity.is_none() {
+        bury_and_record_landed_if_owner_matches(state, bound);
+        if let Some(barrier) = kept_barrier {
+            barrier.mark_destroyed(label);
+        }
+        let should_quit = last_shown && host.shown_windows(state).is_empty();
+        return RemoteSettlement::OriginalAlreadyGone { should_quit };
     }
+
+    let original_matches = window_present
+        && current_native_window.as_deref() == Some(expected_native_window)
+        && current_doc == *expected_doc
+        && crate::verify_native_target_on_main(
+            host,
+            state,
+            label,
+            Some(op_id),
+            expected_target,
+            expected_claimed,
+        )
+        .is_ok();
+
+    if !original_matches {
+        return RemoteSettlement::Replaced;
+    }
+
+    if let Some(p) = prepared {
+        state.close_preflight.registry.settle_inert(p);
+    }
+    match kept_barrier {
+        Some(barrier) => {
+            close_kept_surface(host, state, label, barrier);
+            bury_and_record_landed_if_owner_matches(state, bound);
+        }
+        None => {
+            bury_and_record_landed_if_owner_matches(state, bound);
+            destroy_committed(host, label);
+        }
+    }
+    let other_shown = host.shown_windows(state).iter().any(|w| w != label);
+    let should_quit = last_shown && !other_shown;
+    RemoteSettlement::SettledOriginal { should_quit }
 }
 
 /// Answer a close decision for `label` on `host`. A finalized Close runs the
@@ -790,12 +1033,14 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
     // asked. A new shell, replacement surface, hide, sibling close reservation,
     // edit revision change, or changed consequence needs a new decision, never
     // a reused Close and Quit answer.
+    let claim_op_id = window_claim.as_ref().map(|claim| claim.op_id());
     let admission = {
         let host_main = host.clone();
         let state_main = Arc::clone(state);
         let label_main = label.to_owned();
         let pending_main = pending.clone();
         let finalize_main = finalize.clone();
+        let occupancy_main = occupancy.clone();
         host.on_main(move || {
             if close && gate_now() >= admission_deadline {
                 return None;
@@ -805,7 +1050,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                 &state_main,
                 &label_main,
                 &pending_main,
-                &occupancy,
+                &occupancy_main,
                 close,
                 document_edit_revision,
             )?;
@@ -821,6 +1066,32 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                 }
                 None => None,
             };
+            let legacy_check = if close && proved.is_none() {
+                let op_id = claim_op_id?;
+                let expected_doc = doc_snapshot(&state_main, &label_main);
+                let (native_incarnation, started_gen) = expected_doc.identity.unwrap_or((0, 0));
+                let own_reservation_entries = reservation
+                    .as_ref()
+                    .map(|res| res.entries().to_vec())
+                    .unwrap_or_default();
+                Some(LegacyCommitCheck {
+                    label: label_main.clone(),
+                    op_id,
+                    expected_doc,
+                    expected_target: ExpectedNativeTarget::Present {
+                        native_incarnation,
+                        started_gen,
+                    },
+                    expected_claimed: vec![(label_main.clone(), native_incarnation, started_gen)],
+                    pending: pending_main.clone(),
+                    occupancy: occupancy_main,
+                    document_edit_revision,
+                    own_reservation_entries,
+                    deadline: admission_deadline,
+                })
+            } else {
+                None
+            };
             // Bound in the turn that verified the window's identity, so the
             // teardown reaps the run that window belongs to.
             let control_guard = label_main
@@ -830,6 +1101,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                 reservation,
                 control_guard,
                 proved,
+                legacy_check,
             })
         })
         .await?
@@ -838,6 +1110,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         mut reservation,
         control_guard,
         proved,
+        legacy_check,
     }) = admission
     else {
         return Ok(Answer::Stale);
@@ -929,11 +1202,14 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         let state_main = Arc::clone(state);
         let label_main = label.to_owned();
         let exit = pending.exit.clone();
+        let expected_native_window = pending.native_window.clone();
         let page = pending.page.unwrap_or(crate::serve::PageReading::Other);
         host.on_main(move || {
             let holds = match check.as_ref() {
                 Some(check) => check.holds(&host_main, &state_main),
-                None => gate_now() < admission_deadline,
+                None => legacy_check
+                    .as_ref()
+                    .is_some_and(|legacy| legacy.holds(&host_main, &state_main)),
             };
             if !holds {
                 return CloseCommit::Refused(Ok(Answer::Stale));
@@ -949,13 +1225,15 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                 page,
                 last_shown,
                 keeps,
+                op_id,
+                expected_native_window,
             )
         })
         .await
         .unwrap_or_else(|error| CloseCommit::Refused(Err(error)))
     };
 
-    let (release_for_quit, kept) = match commit {
+    let (release_for_quit, kept, should_quit) = match commit {
         CloseCommit::Refused(answer) => {
             if let Some(frozen) = frozen {
                 frozen.restore().await;
@@ -963,29 +1241,83 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             return answer;
         }
         CloseCommit::ExitClosed { kept } => {
-            committed(frozen);
-            (true, kept)
+            committed(frozen, state);
+            (true, kept, last_shown)
         }
         CloseCommit::WindowClosed { kept } => {
-            committed(frozen);
-            (false, kept)
+            committed(frozen, state);
+            (false, kept, last_shown)
         }
         CloseCommit::Remote {
-            devserver_id,
-            record,
-            exit,
+            bound,
             kept,
-        } => match host
-            .remote_close(state, &devserver_id, &record, exit.as_ref())
-            .await
-        {
+            expected_doc,
+            expected_native_window,
+            op_id,
+            expected_target,
+            expected_claimed,
+        } => match host.remote_close(state, &bound).await {
             RemoteClose::Committed => {
-                committed(frozen);
-                match kept.as_ref() {
-                    Some(kept) => close_kept_surface_on_main(host, state, label, kept).await,
-                    None => destroy_committed(host, label),
+                let prepared_for_settle = frozen.as_ref().map(|f| f.check.prepared.clone());
+                let host_settle = host.clone();
+                let state_settle = Arc::clone(state);
+                let label_settle = label.to_owned();
+                let kept_barrier = kept
+                    .as_ref()
+                    .map(close_preflight::DestroyBarrierRegistration::barrier_arc);
+                let settlement = host
+                    .on_main(move || {
+                        settle_committed_remote_close_on_main(
+                            &host_settle,
+                            &state_settle,
+                            &label_settle,
+                            &bound,
+                            &expected_doc,
+                            &expected_native_window,
+                            op_id,
+                            expected_target,
+                            &expected_claimed,
+                            prepared_for_settle.as_ref(),
+                            kept_barrier.as_deref(),
+                            last_shown,
+                        )
+                    })
+                    .await;
+                committed(frozen, state);
+                match settlement {
+                    Ok(RemoteSettlement::SettledOriginal { should_quit }) => {
+                        (true, kept, should_quit)
+                    }
+                    Ok(RemoteSettlement::OriginalAlreadyGone { should_quit }) => {
+                        drop(reservation.take());
+                        drop(kept);
+                        drop(window_claim.take());
+                        if should_quit {
+                            if let Some(hold) = closing.take() {
+                                hold.release_for_quit();
+                            }
+                            host.quit_after_close();
+                        }
+                        return Ok(Answer::Closed);
+                    }
+                    Ok(RemoteSettlement::Replaced) => {
+                        drop(reservation.take());
+                        drop(kept);
+                        drop(window_claim.take());
+                        return Ok(Answer::Closed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            window = %label,
+                            %error,
+                            "scheduling post-remote-close settlement failed"
+                        );
+                        drop(reservation.take());
+                        drop(kept);
+                        drop(window_claim.take());
+                        return Ok(Answer::Closed);
+                    }
                 }
-                (true, kept)
             }
             RemoteClose::NotApplied => {
                 if let Some(frozen) = frozen {
@@ -1003,7 +1335,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                 // The owner may already have closed the window, so the page
                 // keeps its freeze and no destroy or quit follows: the inert
                 // page keeps its own copy and download recovery.
-                committed(frozen);
+                committed(frozen, state);
                 tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
                 return Ok(Answer::Indeterminate);
             }
@@ -1025,7 +1357,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         .await;
     }
     drop(window_claim.take());
-    if last_shown {
+    if should_quit {
         if release_for_quit {
             if let Some(hold) = closing.take() {
                 hold.release_for_quit();
@@ -1105,6 +1437,7 @@ async fn prepare_move_close(
 /// close's irreversible step, or hand back the remote close that is. A close
 /// that `keeps` edits on this device latches that promise right before the
 /// step and asks its surface to close instead of destroying it.
+#[allow(clippy::too_many_arguments)]
 fn commit_close_on_main<H: NativeCloseHost>(
     host: &H,
     state: &Arc<AppState>,
@@ -1113,7 +1446,45 @@ fn commit_close_on_main<H: NativeCloseHost>(
     page: crate::serve::PageReading,
     last_shown: bool,
     keeps: bool,
+    op_id: uuid::Uuid,
+    expected_native_window: String,
 ) -> CloseCommit {
+    let build_remote_commit = |exit: Option<chan_server::NativeTerminalClaim>| {
+        let Some((devserver_id, snapshot, record)) = state
+            .devserver_feed
+            .record_and_snapshot_for_native_label(label)
+        else {
+            return CloseCommit::Refused(Err("window owner changed".to_string()));
+        };
+        let conn_gen = state.devservers.get_with_gen(&devserver_id).map(|(_, g)| g);
+        let watcher_view = state
+            .devserver_watcher_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&devserver_id)
+            .cloned();
+        let expected_doc = doc_snapshot(state, label);
+        let (native_incarnation, started_gen) = expected_doc.identity.unwrap_or((0, 0));
+        CloseCommit::Remote {
+            bound: Box::new(BoundRemoteClose {
+                devserver_id,
+                record,
+                snapshot,
+                conn_gen,
+                watcher_view,
+                exit,
+            }),
+            kept: keeps.then(|| promise_kept_copies(state, label)),
+            expected_doc,
+            expected_native_window: expected_native_window.clone(),
+            op_id,
+            expected_target: ExpectedNativeTarget::Present {
+                native_incarnation,
+                started_gen,
+            },
+            expected_claimed: vec![(label.to_string(), native_incarnation, started_gen)],
+        }
+    };
     if let Some(exit) = exit {
         if let Some(window_id) = label.strip_prefix("local::") {
             let Some(embedded) = state.embedded() else {
@@ -1135,33 +1506,12 @@ fn commit_close_on_main<H: NativeCloseHost>(
                 Err(error) => CloseCommit::Refused(Err(error)),
             };
         }
-        let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(label)
-        else {
-            return CloseCommit::Refused(Err("window owner changed".to_string()));
-        };
-        if let Err(error) = state.devserver_feed.native_terminal_snapshot(&record) {
-            return CloseCommit::Refused(Err(error));
-        }
-        return CloseCommit::Remote {
-            devserver_id,
-            record: Box::new(record),
-            exit: Some(exit),
-            kept: keeps.then(|| promise_kept_copies(state, label)),
-        };
+        return build_remote_commit(Some(exit));
     }
     // The final shown remote surface cannot rely on a process-local retry
     // surviving quit. Complete its owning DELETE before normal shutdown.
     if last_shown && label.starts_with("lib-") && page == crate::serve::PageReading::Other {
-        let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(label)
-        else {
-            return CloseCommit::Refused(Err("window owner changed".to_string()));
-        };
-        return CloseCommit::Remote {
-            devserver_id,
-            record: Box::new(record),
-            exit: None,
-            kept: keeps.then(|| promise_kept_copies(state, label)),
-        };
+        return build_remote_commit(None);
     }
     // Admission is complete. Registry/blob cleanup remains with its existing
     // local owner or the remote pending-delete path.
@@ -1186,9 +1536,9 @@ fn destroy_committed<D: PreflightPageHost>(host: &D, label: &str) {
     }
 }
 
-fn committed<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>) {
+fn committed<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>, state: &AppState) {
     if let Some(frozen) = frozen {
-        frozen.committed();
+        frozen.committed(state);
     }
 }
 
@@ -1273,9 +1623,15 @@ impl<D: PreflightPageHost> FrozenPage<D> {
         self.guard.restore_now().await;
     }
 
-    /// The close committed: the page stays frozen until its window goes.
-    pub(crate) fn committed(mut self) {
+    /// The close committed or became indeterminate: disarm abort restore and
+    /// mark the exact navigation inert so later close, reload, disconnect, or
+    /// quit gestures never deadlock trying to freeze it again.
+    pub(crate) fn committed(mut self, state: &AppState) {
         self.guard.disarm();
+        state
+            .close_preflight
+            .registry
+            .settle_inert(&self.check.prepared);
     }
 }
 
@@ -1708,6 +2064,51 @@ pub(crate) enum RemoteClose {
     Ambiguous(String),
 }
 
+async fn send_remote_close_http(
+    conn: &crate::devserver::DevserverConn,
+    record: &chan_server::WindowRecord,
+    exit: Option<&chan_server::NativeTerminalClaim>,
+) -> RemoteClose {
+    let sent = match exit {
+        Some(exit) => {
+            crate::devserver::answer_native_terminal_exit_sent(conn, record, exit, false).await
+        }
+        None => crate::devserver::discard_library_window_sent(conn, &record.window_id)
+            .await
+            .map(|()| true),
+    };
+    match sent {
+        Err(RequestError::Unsent(error)) => RemoteClose::Unsent(error),
+        Err(RequestError::Sent(error)) => RemoteClose::Ambiguous(error),
+        Ok(false) => RemoteClose::NotApplied,
+        Ok(true) => RemoteClose::Committed,
+    }
+}
+
+/// Send the bound remote close HTTP request ONLY if the exact connection
+/// generation and live feed snapshot captured on the commit turn are still
+/// current. Does not bury or record landed deletes off the main thread.
+pub(crate) async fn send_remote_close_bound(
+    state: &AppState,
+    bound: &BoundRemoteClose,
+) -> RemoteClose {
+    let Some(expected_gen) = bound.conn_gen else {
+        return RemoteClose::Unsent("window owner disconnected".to_string());
+    };
+    let Some((conn, cur_gen)) = state.devservers.get_with_gen(&bound.devserver_id) else {
+        return RemoteClose::Unsent("window owner disconnected".to_string());
+    };
+    if cur_gen != expected_gen
+        || !state
+            .devserver_feed
+            .snapshot_is_current(&bound.devserver_id, &bound.snapshot)
+    {
+        return RemoteClose::Unsent("window owner changed".to_string());
+    }
+    send_remote_close_http(&conn, &bound.record, bound.exit.as_ref()).await
+}
+
+#[cfg(test)]
 pub(crate) async fn close_remote_window_outcome(
     state: &AppState,
     devserver_id: &str,
@@ -1717,19 +2118,9 @@ pub(crate) async fn close_remote_window_outcome(
     let Some(conn) = state.devservers.get(devserver_id) else {
         return RemoteClose::Unsent("window owner disconnected".to_string());
     };
-    let sent = match exit {
-        Some(exit) => {
-            crate::devserver::answer_native_terminal_exit_sent(&conn, record, exit, false).await
-        }
-        None => crate::devserver::discard_library_window_sent(&conn, &record.window_id)
-            .await
-            .map(|()| true),
-    };
-    match sent {
-        Err(RequestError::Unsent(error)) => return RemoteClose::Unsent(error),
-        Err(RequestError::Sent(error)) => return RemoteClose::Ambiguous(error),
-        Ok(false) => return RemoteClose::NotApplied,
-        Ok(true) => {}
+    let outcome = send_remote_close_http(&conn, record, exit).await;
+    if outcome != RemoteClose::Committed {
+        return outcome;
     }
     // Bury before recording the landed close: feed settlement removes pending
     // deletes before publishing its new snapshot. The current view must still
@@ -1767,6 +2158,11 @@ pub(crate) trait NativeCloseView: PreflightPageHost {
     /// The windows that count as shown: visible or minimized, or any while
     /// macOS hides the application, minus the ones the desktop put away.
     fn shown_windows(&self, state: &AppState) -> Vec<String>;
+
+    /// Current page reading of `label` when this host exposes a webview URL.
+    fn page_reading(&self, _label: &str) -> Option<crate::serve::PageReading> {
+        None
+    }
 }
 
 /// The steps that commit a close a native decision admitted.
@@ -1782,14 +2178,12 @@ pub(crate) trait NativeCloseHost: NativeCloseView {
         surface: SurfaceClose,
     ) -> Result<WindowCloseOutcome, String>;
 
-    /// Send `record`'s owning remote close: its DELETE, or the close answer
-    /// to its pending terminal `exit`.
+    /// Send `bound`'s owning remote close: its DELETE, or the close answer
+    /// to its pending terminal exit.
     fn remote_close(
         &self,
         state: &Arc<AppState>,
-        devserver_id: &str,
-        record: &chan_server::WindowRecord,
-        exit: Option<&chan_server::NativeTerminalClaim>,
+        bound: &BoundRemoteClose,
     ) -> impl Future<Output = RemoteClose> + Send;
 
     /// Run the guarded devserver teardown a confirmed control window close
@@ -1810,11 +2204,59 @@ impl NativeCloseView for tauri::AppHandle {
     fn shown_windows(&self, state: &AppState) -> Vec<String> {
         last_window::shown_windows(self, state)
     }
+
+    fn page_reading(&self, label: &str) -> Option<crate::serve::PageReading> {
+        Some(crate::serve::read_page(self, label))
+    }
+}
+
+impl NativeCloseHost for tauri::AppHandle {
+    fn commit_window_close(
+        &self,
+        state: &Arc<AppState>,
+        label: &str,
+        page: crate::serve::PageReading,
+        surface: SurfaceClose,
+    ) -> Result<WindowCloseOutcome, String> {
+        TauriReloadHost::new(self.clone()).commit_window_close(state, label, page, surface)
+    }
+
+    fn remote_close(
+        &self,
+        state: &Arc<AppState>,
+        bound: &BoundRemoteClose,
+    ) -> impl Future<Output = RemoteClose> + Send {
+        send_remote_close_bound(state, bound)
+    }
+
+    fn close_control_window(
+        &self,
+        state: &Arc<AppState>,
+        devserver_id: String,
+        reservation: last_window::CloseSetReservation,
+        guard: crate::ControlTerminalReapGuard,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let app = self.clone();
+        let state = Arc::clone(state);
+        async move {
+            TauriReloadHost::new(app)
+                .close_control_window(&state, devserver_id, reservation, guard)
+                .await
+        }
+    }
+
+    fn quit_after_close(&self) {
+        tauri::Wry::quit_after_close(self);
+    }
 }
 
 impl<R: tauri::Runtime> NativeCloseView for TauriReloadHost<R> {
     fn shown_windows(&self, state: &AppState) -> Vec<String> {
         last_window::shown_windows(self.app(), state)
+    }
+
+    fn page_reading(&self, label: &str) -> Option<crate::serve::PageReading> {
+        Some(crate::serve::read_page(self.app(), label))
     }
 }
 
@@ -1837,11 +2279,9 @@ impl<R: NativeCloseRuntime> NativeCloseHost for TauriReloadHost<R> {
     fn remote_close(
         &self,
         state: &Arc<AppState>,
-        devserver_id: &str,
-        record: &chan_server::WindowRecord,
-        exit: Option<&chan_server::NativeTerminalClaim>,
+        bound: &BoundRemoteClose,
     ) -> impl Future<Output = RemoteClose> + Send {
-        close_remote_window_outcome(state, devserver_id, record, exit)
+        send_remote_close_bound(state, bound)
     }
 
     fn close_control_window(
@@ -1886,6 +2326,56 @@ pub(crate) fn request_without_page_preserving<R: NativeCloseRuntime>(
     observed_page: crate::serve::PageReading,
     effective_page: crate::serve::PageReading,
 ) {
+    // Defense-in-depth: never silently close a non-control window whose page
+    // declared or registered preflight support (or is conflicted/inert) off
+    // the connecting screen. Route it through bounded host preflight instead.
+    if !label.starts_with("control-terminal-")
+        && effective_page != crate::serve::PageReading::Connecting
+    {
+        let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+        let support = state
+            .close_preflight
+            .registry
+            .snapshot_window(label)
+            .map(|snap| snap.support);
+        if crate::serve::is_capable_or_unverified_support(support.as_ref()) {
+            let preserve_remote_record = label.starts_with("lib-")
+                && !matches!(
+                    support,
+                    Some(
+                        close_preflight::DocumentSupport::SettledInert
+                            | close_preflight::DocumentSupport::ConflictUnverified
+                    )
+                );
+            if let Some(desktop) = R::desktop(app) {
+                let label_owned = label.to_owned();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = crate::run_host_red_dot_close(
+                        &desktop,
+                        &state,
+                        &label_owned,
+                        preserve_remote_record,
+                    )
+                    .await
+                    {
+                        if error != "cancelled" {
+                            tracing::warn!(
+                                label = %label_owned,
+                                %error,
+                                "host red-dot close refused"
+                            );
+                        }
+                    }
+                });
+            } else {
+                tracing::warn!(
+                    label = %label,
+                    "refusing silent native close for capable or unverified page"
+                );
+            }
+            return;
+        }
+    }
     let occupancy = format!("page:{effective_page:?}");
     let decision =
         match prepare_with_page(app, label, occupancy.clone(), false, Some(effective_page)) {
@@ -1960,7 +2450,7 @@ pub(crate) fn request_without_page_preserving<R: NativeCloseRuntime>(
 /// close is generic over the runtime, so tests run it on the mock runtime.
 pub(crate) trait NativeCloseRuntime: tauri::Runtime {
     /// The host a control window's close tears its devserver down through.
-    type Desktop: crate::preflight_driver::DesktopActionHost;
+    type Desktop: crate::preflight_driver::DesktopActionHost + NativeCloseHost;
 
     /// `app`'s desktop host, or `None` on a runtime that has none.
     fn desktop(app: &AppHandle<Self>) -> Option<Self::Desktop>;
@@ -2231,8 +2721,10 @@ mod tests {
         };
         let doc = DocSnapshot {
             identity: Some((3, 1)),
-            registered_document_id: Some("doc-1".into()),
-            conflict_unverified: false,
+            support: Some(close_preflight::DocumentSupport::Registered {
+                document_id: "doc-1".into(),
+                protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+            }),
         };
         let decision = closes.prepare(
             "local::w",
@@ -2259,7 +2751,7 @@ mod tests {
         }
         assert!(!pending.current("pane", Some(reading(0, 3, 0)), None, Some(7), &doc));
         // Edit revision change, navigation generation change, document id
-        // change, or conflicted bridge support all mark the decision stale.
+        // change, or conflicted/inert bridge support all mark the decision stale.
         assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), Some(8), &doc));
         assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), None, &doc));
         assert!(!pending.current(
@@ -2278,7 +2770,10 @@ mod tests {
             Some(&claim),
             Some(7),
             &DocSnapshot {
-                registered_document_id: Some("doc-2".into()),
+                support: Some(close_preflight::DocumentSupport::Registered {
+                    document_id: "doc-2".into(),
+                    protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                }),
                 ..doc.clone()
             }
         ));
@@ -2288,9 +2783,48 @@ mod tests {
             Some(&claim),
             Some(7),
             &DocSnapshot {
-                conflict_unverified: true,
+                support: Some(close_preflight::DocumentSupport::ConflictUnverified),
                 ..doc.clone()
             }
+        ));
+        assert!(!pending.current(
+            "pane",
+            Some(reading(0, 3, 0)),
+            Some(&claim),
+            Some(7),
+            &DocSnapshot {
+                support: Some(close_preflight::DocumentSupport::SettledInert),
+                ..doc.clone()
+            }
+        ));
+        // A control terminal redirects Close to host teardown, so conflicted
+        // or inert support does not stall its close decision.
+        let ctrl_decision = closes.prepare(
+            "control-terminal-ds-1",
+            "ctrl".into(),
+            reading(1, 0, 0),
+            None,
+            None,
+            None,
+            DocSnapshot {
+                identity: Some((4, 0)),
+                support: Some(close_preflight::DocumentSupport::SettledInert),
+            },
+            HideClassification::HiddenLive,
+        );
+        let ctrl_pending = closes
+            .take("control-terminal-ds-1", &ctrl_decision.id)
+            .unwrap();
+        assert!(ctrl_pending.decision.close_redirects_to_host);
+        assert!(ctrl_pending.current(
+            "ctrl",
+            Some(reading(1, 0, 0)),
+            None,
+            None,
+            &DocSnapshot {
+                identity: Some((4, 0)),
+                support: Some(close_preflight::DocumentSupport::SettledInert),
+            },
         ));
         let mut next = claim.clone();
         next.pending.as_mut().unwrap().generation += 1;
@@ -2531,5 +3065,106 @@ mod tests {
                 .is_none(),
             "sealed shutdown returns Ok(None) without erroring"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decision_wire_reports_redirect_and_hide_consequence() {
+        let desk = last_window::tests::Desk::new().await;
+        for label in [
+            "local::w-a",
+            "control-terminal-ds-c",
+            "lib-k::w-1",
+            "lib-h::w-1",
+            "lib-d::w-1",
+            "lib-t::w-1",
+            "lib-t::w-2",
+        ] {
+            desk.window(label);
+        }
+        for (devserver, library) in [
+            ("ds-k", "lib-k"),
+            ("ds-h", "lib-h"),
+            ("ds-d", "lib-d"),
+            ("ds-t", "lib-t"),
+        ] {
+            desk.state
+                .devserver_feed
+                .seed_library_id(devserver.into(), library.into());
+        }
+        for devserver in ["ds-h", "ds-d", "ds-t"] {
+            desk.state.devserver_watcher_views.lock().unwrap().insert(
+                devserver.into(),
+                Arc::new(crate::window_watcher::WatcherViewState::default()),
+            );
+        }
+        desk.state
+            .devserver_active_transfers
+            .lock()
+            .unwrap()
+            .insert("lib-h::w-1".into());
+        let tmux_record = |window_id: &str| chan_server::WindowRecord {
+            window_id: window_id.into(),
+            library_id: "lib-t".into(),
+            kind: chan_server::WindowKind::Terminal,
+            title: format!("Tmux {window_id}"),
+            ordinal: 1,
+            label: String::new(),
+            workspace_path: None,
+            prefix: "/terminal".into(),
+            token: "tenant-tok".into(),
+            persisted: true,
+            connected: true,
+            holders: None,
+            active_transfer: false,
+            control: false,
+            tmux: Some(chan_server::TmuxWindowMark {
+                connection: "shared".into(),
+                control: false,
+                user_label: false,
+            }),
+            hidden: false,
+            origin: chan_server::WindowOrigin::Native,
+            start_terminal: false,
+            native_terminal: None,
+        };
+        desk.state.devserver_feed.register_windows(
+            "ds-t".into(),
+            Arc::new(Mutex::new(
+                crate::window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                    tmux_record("w-1"),
+                    tmux_record("w-2"),
+                ]),
+            )),
+        );
+
+        let handle = desk.app.handle();
+        let check = |label: &str, expected_redirect: bool, expected_hide: &str| {
+            let decision = prepare_inner(handle, label, "occ".into(), false, None, Some(1))
+                .unwrap()
+                .expect("decision");
+            let wire = serde_json::to_value(&decision).unwrap();
+            assert_eq!(
+                wire.get("close_redirects_to_host")
+                    .and_then(serde_json::Value::as_bool),
+                Some(expected_redirect),
+                "{label}: close_redirects_to_host in {wire}"
+            );
+            assert_eq!(
+                wire.get("hide_consequence")
+                    .and_then(serde_json::Value::as_str),
+                Some(expected_hide),
+                "{label}: hide_consequence in {wire}"
+            );
+        };
+
+        check("local::w-a", false, "departing");
+        check("control-terminal-ds-c", true, "hidden_live");
+        check("lib-k::w-1", false, "kept_open");
+        check("lib-h::w-1", false, "hidden_live");
+        check("lib-d::w-1", false, "departing");
+        check("lib-t::w-1", false, "departing");
+
+        desk.state.bury_window("lib-t::w-2", "Tmux w-2");
+        check("lib-t::w-1", false, "detach_tmux");
     }
 }

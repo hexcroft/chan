@@ -226,11 +226,12 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         policy: chan_server::CloseOpPolicy,
     ) -> impl Future<Output = Result<chan_server::CloseOutcome, String>> + Send;
 
-    fn tmux_detach_rpc(
+    fn tmux_request_rpc(
         &self,
         state: &AppState,
         library_id: &str,
         connection: &str,
+        request: chan_server::TmuxRequest,
         expected_devserver: Option<(&str, u64)>,
     ) -> impl Future<Output = Result<(), String>> + Send;
 
@@ -617,14 +618,15 @@ impl DesktopActionHost for tauri::AppHandle {
         crate::discard_devserver_window_exact(state, target, policy)
     }
 
-    fn tmux_detach_rpc(
+    fn tmux_request_rpc(
         &self,
         state: &AppState,
         library_id: &str,
         connection: &str,
+        request: chan_server::TmuxRequest,
         expected_devserver: Option<(&str, u64)>,
     ) -> impl Future<Output = Result<(), String>> + Send {
-        crate::execute_tmux_detach_rpc(state, library_id, connection, expected_devserver)
+        crate::execute_tmux_request_rpc(state, library_id, connection, request, expected_devserver)
     }
 
     fn reap_control_terminal_ui(
@@ -975,6 +977,17 @@ pub(crate) mod test_driver {
     type UpdateUiEmitHook = Arc<dyn Fn(&ScriptedDesktopDriver) + Send + Sync>;
     type TmuxDetachHook =
         Arc<dyn Fn(&AppState, &str, &str, Option<(&str, u64)>) -> Result<(), String> + Send + Sync>;
+    type TmuxRequestHook = Arc<
+        dyn Fn(
+                &AppState,
+                &str,
+                &str,
+                chan_server::TmuxRequest,
+                Option<(&str, u64)>,
+            ) -> Result<(), String>
+            + Send
+            + Sync,
+    >;
     type RemoteDiscardHook = Arc<
         dyn Fn(
                 &ScriptedDesktopDriver,
@@ -1020,6 +1033,7 @@ pub(crate) mod test_driver {
         on_main_fail_at: Mutex<Option<usize>>,
         reload_in_page_error: Mutex<Option<String>>,
         tmux_detach_hook: Mutex<Option<TmuxDetachHook>>,
+        tmux_request_hook: Mutex<Option<TmuxRequestHook>>,
         remote_discard_hook: Mutex<Option<RemoteDiscardHook>>,
         remote_close_hook: Mutex<Option<RemoteCloseHook>>,
         remote_closes: Mutex<Vec<RecordedRemoteClose>>,
@@ -1027,6 +1041,7 @@ pub(crate) mod test_driver {
         window_close_refusals: Mutex<HashMap<String, WindowCloseRefusal>>,
         destroy_errors: Mutex<HashMap<String, String>>,
         quits_after_close: AtomicUsize,
+        page_readings: Mutex<HashMap<String, serve::PageReading>>,
         on_main_calls: AtomicUsize,
         on_main_probe_calls: AtomicUsize,
         off_main_probe_calls: AtomicUsize,
@@ -1048,6 +1063,7 @@ pub(crate) mod test_driver {
         restored_update_ui: Mutex<Vec<String>>,
         remote_discards: Mutex<Vec<(String, String, u64, chan_server::CloseOpPolicy)>>,
         tmux_detaches: Mutex<Vec<RecordedTmuxDetach>>,
+        tmux_requests: Mutex<Vec<RecordedTmuxRequest>>,
         reaped_control_terminals: Mutex<Vec<String>>,
         cascaded_gateways: Mutex<Vec<(String, gateway::CascadeReason)>>,
         launcher_refreshes: AtomicUsize,
@@ -1062,6 +1078,12 @@ pub(crate) mod test_driver {
     }
 
     pub(crate) type RecordedTmuxDetach = (String, String, Option<(String, u64)>);
+    pub(crate) type RecordedTmuxRequest = (
+        String,
+        String,
+        chan_server::TmuxRequest,
+        Option<(String, u64)>,
+    );
 
     /// The outcome a scripted launcher presentation reports. One that ends
     /// listening stands for a launcher its hand-over found settled, so the
@@ -1105,6 +1127,7 @@ pub(crate) mod test_driver {
                     on_main_fail_at: Mutex::new(None),
                     reload_in_page_error: Mutex::new(None),
                     tmux_detach_hook: Mutex::new(None),
+                    tmux_request_hook: Mutex::new(None),
                     remote_discard_hook: Mutex::new(None),
                     remote_close_hook: Mutex::new(None),
                     remote_closes: Mutex::new(Vec::new()),
@@ -1112,6 +1135,7 @@ pub(crate) mod test_driver {
                     window_close_refusals: Mutex::new(HashMap::new()),
                     destroy_errors: Mutex::new(HashMap::new()),
                     quits_after_close: AtomicUsize::new(0),
+                    page_readings: Mutex::new(HashMap::new()),
                     on_main_calls: AtomicUsize::new(0),
                     on_main_probe_calls: AtomicUsize::new(0),
                     off_main_probe_calls: AtomicUsize::new(0),
@@ -1133,6 +1157,7 @@ pub(crate) mod test_driver {
                     restored_update_ui: Mutex::new(Vec::new()),
                     remote_discards: Mutex::new(Vec::new()),
                     tmux_detaches: Mutex::new(Vec::new()),
+                    tmux_requests: Mutex::new(Vec::new()),
                     reaped_control_terminals: Mutex::new(Vec::new()),
                     cascaded_gateways: Mutex::new(Vec::new()),
                     launcher_refreshes: AtomicUsize::new(0),
@@ -1156,6 +1181,7 @@ pub(crate) mod test_driver {
         /// preflight registry.
         pub(crate) fn add_window(&self, window: ScriptedWindow) -> u64 {
             let label = window.label.clone();
+            let _ = self.inner.state.native_closes.identity(&label);
             let inc = self
                 .inner
                 .state
@@ -1164,6 +1190,18 @@ pub(crate) mod test_driver {
                 .reserve_incarnation(&label);
             self.inner.windows.lock().unwrap().insert(label, window);
             inc
+        }
+
+        pub(crate) fn set_page_reading(&self, label: &str, page: Option<serve::PageReading>) {
+            let mut readings = self.inner.page_readings.lock().unwrap();
+            match page {
+                Some(page) => {
+                    readings.insert(label.to_string(), page);
+                }
+                None => {
+                    readings.remove(label);
+                }
+            }
         }
 
         /// Open a simulated window and register a document id in the real
@@ -1510,6 +1548,22 @@ pub(crate) mod test_driver {
             *self.inner.tmux_detach_hook.lock().unwrap() = Some(Arc::new(hook));
         }
 
+        pub(crate) fn set_tmux_request_hook<F>(&self, hook: F)
+        where
+            F: Fn(
+                    &AppState,
+                    &str,
+                    &str,
+                    chan_server::TmuxRequest,
+                    Option<(&str, u64)>,
+                ) -> Result<(), String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            *self.inner.tmux_request_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
         pub(crate) fn set_remote_discard_hook<F>(&self, hook: F)
         where
             F: Fn(
@@ -1699,6 +1753,10 @@ pub(crate) mod test_driver {
             self.inner.tmux_detaches.lock().unwrap().clone()
         }
 
+        pub(crate) fn tmux_requests(&self) -> Vec<RecordedTmuxRequest> {
+            self.inner.tmux_requests.lock().unwrap().clone()
+        }
+
         pub(crate) fn cascaded_gateways(&self) -> Vec<(String, gateway::CascadeReason)> {
             self.inner.cascaded_gateways.lock().unwrap().clone()
         }
@@ -1752,6 +1810,7 @@ pub(crate) mod test_driver {
 
         fn remove_window_and_notify_destroyed(&self, label: &str) {
             self.inner.windows.lock().unwrap().remove(label);
+            self.inner.state.native_closes.forget(label);
             self.inner
                 .state
                 .close_preflight
@@ -2053,6 +2112,10 @@ pub(crate) mod test_driver {
             self.assert_on_main("NativeCloseView::shown_windows");
             self.shown_labels_excluding(&last_window::put_away(state))
         }
+
+        fn page_reading(&self, label: &str) -> Option<serve::PageReading> {
+            self.inner.page_readings.lock().unwrap().get(label).copied()
+        }
     }
 
     impl crate::native_close::NativeCloseHost for ScriptedDesktopDriver {
@@ -2084,18 +2147,16 @@ pub(crate) mod test_driver {
         fn remote_close(
             &self,
             _state: &Arc<AppState>,
-            devserver_id: &str,
-            record: &chan_server::WindowRecord,
-            exit: Option<&chan_server::NativeTerminalClaim>,
+            bound: &crate::native_close::BoundRemoteClose,
         ) -> impl Future<Output = crate::native_close::RemoteClose> + Send {
             self.inner.remote_closes.lock().unwrap().push((
-                devserver_id.to_string(),
-                record.window_id.clone(),
-                exit.is_some(),
+                bound.devserver_id.clone(),
+                bound.record.window_id.clone(),
+                bound.exit.is_some(),
             ));
             let hook = self.inner.remote_close_hook.lock().unwrap().clone();
             let outcome = match hook {
-                Some(hook) => hook(devserver_id, record, exit.is_some()),
+                Some(hook) => hook(&bound.devserver_id, &bound.record, bound.exit.is_some()),
                 None => crate::native_close::RemoteClose::Committed,
             };
             async move { outcome }
@@ -2396,7 +2457,8 @@ pub(crate) mod test_driver {
                     run_on_scripted_main(|| {
                         let state = driver.state();
                         crate::replay_pending_update_ui_on_launcher_shown(state, |replay| {
-                            driver.emit_update_ui_replay(state, replay)
+                            driver.emit_update_ui_replay(state, replay);
+                            true
                         });
                     });
                 }
@@ -2432,30 +2494,57 @@ pub(crate) mod test_driver {
             }
         }
 
-        fn tmux_detach_rpc(
+        fn tmux_request_rpc(
             &self,
             state: &AppState,
             library_id: &str,
             connection: &str,
+            request: chan_server::TmuxRequest,
             expected_devserver: Option<(&str, u64)>,
         ) -> impl Future<Output = Result<(), String>> + Send {
-            self.inner.tmux_detaches.lock().unwrap().push((
+            let expected_owned = expected_devserver.map(|(ds, gen)| (ds.to_string(), gen));
+            self.inner.tmux_requests.lock().unwrap().push((
                 library_id.to_string(),
                 connection.to_string(),
-                expected_devserver.map(|(ds, gen)| (ds.to_string(), gen)),
+                request.clone(),
+                expected_owned.clone(),
             ));
-            let hook = self.inner.tmux_detach_hook.lock().unwrap().clone();
+            let driver = self.clone();
             let library_id = library_id.to_string();
             let connection = connection.to_string();
-            let expected_owned = expected_devserver.map(|(ds, gen)| (ds.to_string(), gen));
             async move {
-                if let Some(hook) = hook {
-                    let expected_ref = expected_owned.as_ref().map(|(ds, gen)| (ds.as_str(), *gen));
-                    hook(state, &library_id, &connection, expected_ref)
-                } else {
-                    let expected_ref = expected_owned.as_ref().map(|(ds, gen)| (ds.as_str(), *gen));
-                    crate::execute_tmux_detach_rpc(state, &library_id, &connection, expected_ref)
+                let expected_ref = expected_owned.as_ref().map(|(ds, gen)| (ds.as_str(), *gen));
+                if matches!(request, chan_server::TmuxRequest::Detach) {
+                    driver.inner.tmux_detaches.lock().unwrap().push((
+                        library_id.clone(),
+                        connection.clone(),
+                        expected_owned.clone(),
+                    ));
+                    let hook = driver.inner.tmux_detach_hook.lock().unwrap().clone();
+                    return if let Some(hook) = hook {
+                        hook(state, &library_id, &connection, expected_ref)
+                    } else {
+                        crate::execute_tmux_detach_rpc(
+                            state,
+                            &library_id,
+                            &connection,
+                            expected_ref,
+                        )
                         .await
+                    };
+                }
+                let hook = driver.inner.tmux_request_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(state, &library_id, &connection, request, expected_ref)
+                } else {
+                    crate::execute_tmux_request_rpc(
+                        state,
+                        &library_id,
+                        &connection,
+                        request,
+                        expected_ref,
+                    )
+                    .await
                 }
             }
         }

@@ -238,13 +238,18 @@ pub enum ClosePreflightAction {
     Reload,
 }
 
-/// Execution mode for `chan:close-preflight`. `DrainOnly` is reserved strictly
-/// for authorized forced removals.
+/// Execution mode for `chan:close-preflight`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClosePreflightMode {
     Interactive,
     ReportOnly,
+    /// Reserved strictly for authorized forced removals (`--force`).
+    ///
+    /// Under `DrainOnly`, unverified and `SettledInert` windows proceed
+    /// without `freeze_and_verify` (still latching keep-promised flush
+    /// tracking), while healthy responsive windows still run
+    /// `freeze_and_verify` for copy-fence proof.
     DrainOnly,
 }
 
@@ -818,6 +823,9 @@ pub(crate) enum DocumentSupport {
     /// Contradictory capability messages arrived within one navigation; always
     /// fails closed to unverified.
     ConflictUnverified,
+    /// A committed or uncertain departure cannot resume. Only a new
+    /// navigation can register a writable document again.
+    SettledInert,
 }
 
 /// Reload preflight policy for desktop `reload_window`.
@@ -837,7 +845,9 @@ pub(crate) fn reload_preflight_policy(support: &DocumentSupport) -> ReloadPrefli
         DocumentSupport::Registered { .. } | DocumentSupport::ProtocolDeclared(_) => {
             ReloadPreflightPolicy::RunPreflight
         }
-        DocumentSupport::ConflictUnverified => ReloadPreflightPolicy::FailClosedConflict,
+        DocumentSupport::ConflictUnverified | DocumentSupport::SettledInert => {
+            ReloadPreflightPolicy::FailClosedConflict
+        }
         DocumentSupport::Unregistered | DocumentSupport::LegacyBootIpc => {
             ReloadPreflightPolicy::BypassToReload
         }
@@ -864,6 +874,7 @@ pub(crate) enum WindowSurfaceClass {
 pub(crate) enum UnverifiedReason {
     BootingOrHung,
     ConflictingSupport,
+    SettledInert,
     AckTimeout,
     DrainTimeout,
     EvalError(String),
@@ -876,6 +887,7 @@ impl UnverifiedReason {
     pub(crate) fn description(&self) -> String {
         match self {
             Self::BootingOrHung => "page did not finish registering".to_string(),
+            Self::SettledInert => "the previous close left the document read-only".to_string(),
             Self::ConflictingSupport => "conflicting bridge state".to_string(),
             Self::AckTimeout => "page did not respond in time".to_string(),
             Self::DrainTimeout => "saving did not finish in time".to_string(),
@@ -1112,6 +1124,11 @@ impl ClosePreflightRegistry {
         }
     }
 
+    /// Highest incarnation reserved so far, including in-progress native builds.
+    pub(crate) fn incarnation_watermark(&self) -> u64 {
+        self.next_incarnation.load(Ordering::Relaxed)
+    }
+
     /// Read the active incarnation for `label`.
     pub(crate) fn current_incarnation(&self, label: &str) -> Option<u64> {
         let inner = lock_or_recover(&self.inner);
@@ -1128,6 +1145,36 @@ impl ClosePreflightRegistry {
             started_gen: state.started_gen,
             support: state.support.clone(),
         })
+    }
+
+    /// Retire just the page that disarmed its short lease. Its eventual
+    /// owner reply can arrive after the label has been reused.
+    pub(crate) fn settle_inert(&self, target: &PreparedTarget) {
+        let notify = {
+            let mut inner = lock_or_recover(&self.inner);
+            let notify = {
+                let Some(page) = inner.windows.get_mut(&target.label) else {
+                    return;
+                };
+                let same_nav = page.native_incarnation == target.native_incarnation
+                    && page.started_gen == target.started_gen;
+                let matching_support = match &page.support {
+                    DocumentSupport::Registered { document_id, .. } => {
+                        document_id == &target.document_id
+                    }
+                    DocumentSupport::ProtocolDeclared(_) => true,
+                    _ => false,
+                };
+                if !same_nav || !matching_support {
+                    return;
+                }
+                page.support = DocumentSupport::SettledInert;
+                Arc::clone(&page.support_notify)
+            };
+            inner.retire_waiters_for(&target.label, Some(target.native_incarnation));
+            notify
+        };
+        notify.notify_waiters();
     }
 
     /// Record a navigation, retarget, or reload dispatch that succeeded.
@@ -1218,6 +1265,7 @@ impl ClosePreflightRegistry {
                 return DocumentSupport::Unregistered;
             };
             let next = match (is_remote, preflight_protocol, &state.support) {
+                (_, _, DocumentSupport::SettledInert) => return DocumentSupport::SettledInert,
                 (true, None, DocumentSupport::Unregistered)
                 | (true, None, DocumentSupport::LegacyBootIpc) => DocumentSupport::LegacyBootIpc,
                 (false, None, DocumentSupport::Unregistered) => DocumentSupport::Unregistered,
@@ -1271,7 +1319,9 @@ impl ClosePreflightRegistry {
             let notify = {
                 let mut inner = lock_or_recover(&self.inner);
                 if let Some(state) = inner.windows.get_mut(label) {
-                    state.support = DocumentSupport::ConflictUnverified;
+                    if state.support != DocumentSupport::SettledInert {
+                        state.support = DocumentSupport::ConflictUnverified;
+                    }
                     Some(Arc::clone(&state.support_notify))
                 } else {
                     None
@@ -1291,6 +1341,9 @@ impl ClosePreflightRegistry {
                 return Err(format!("window {label} has no active incarnation"));
             };
             match &state.support {
+                DocumentSupport::SettledInert => {
+                    return Err("the document has already departed".into())
+                }
                 DocumentSupport::Unregistered => {
                     state.support = DocumentSupport::Registered {
                         document_id,
@@ -1478,6 +1531,9 @@ impl ClosePreflightRegistry {
                 .get(label)
                 .ok_or_else(|| format!("window {label} is no longer tracked"))?;
             let reg_id = match &state.support {
+                DocumentSupport::SettledInert => {
+                    return Err(format!("window {label} document has already departed"));
+                }
                 DocumentSupport::Registered { document_id, .. } => Some(document_id.clone()),
                 _ => None,
             };
@@ -1530,6 +1586,9 @@ impl ClosePreflightRegistry {
                 .get(label)
                 .ok_or_else(|| format!("window {label} is no longer tracked"))?;
             let reg_id = match &state.support {
+                DocumentSupport::SettledInert => {
+                    return Err(format!("window {label} document has already departed"));
+                }
                 DocumentSupport::Registered { document_id, .. } => Some(document_id.clone()),
                 _ => None,
             };
@@ -1642,6 +1701,9 @@ impl ClosePreflightRegistry {
                 .get(label)
                 .ok_or_else(|| format!("window {label} is no longer tracked"))?;
             let reg_id = match &state.support {
+                DocumentSupport::SettledInert => {
+                    return Err(format!("window {label} document has already departed"));
+                }
                 DocumentSupport::Registered { document_id, .. } => Some(document_id.clone()),
                 _ => None,
             };
@@ -1693,6 +1755,9 @@ fn classify_snapshot(
                 started_gen: snapshot.started_gen,
                 document_id: None,
             },
+            DocumentSupport::SettledInert => {
+                SupportClassification::Unverified(UnverifiedReason::SettledInert)
+            }
             DocumentSupport::ConflictUnverified => {
                 SupportClassification::Unverified(UnverifiedReason::ConflictingSupport)
             }
@@ -1711,6 +1776,9 @@ fn classify_snapshot(
                 started_gen: snapshot.started_gen,
                 document_id: None,
             },
+            DocumentSupport::SettledInert => {
+                SupportClassification::Unverified(UnverifiedReason::SettledInert)
+            }
             DocumentSupport::ConflictUnverified => {
                 SupportClassification::Unverified(UnverifiedReason::ConflictingSupport)
             }
@@ -1730,6 +1798,9 @@ fn classify_snapshot(
                 document_id: None,
             },
             DocumentSupport::LegacyBootIpc => SupportClassification::UnsupportedOlder,
+            DocumentSupport::SettledInert => {
+                SupportClassification::Unverified(UnverifiedReason::SettledInert)
+            }
             DocumentSupport::ConflictUnverified => {
                 SupportClassification::Unverified(UnverifiedReason::ConflictingSupport)
             }
@@ -2179,12 +2250,15 @@ pub(crate) fn dispatch_resume_and_restore_with(
 }
 
 /// Summary inputs for rendering a consolidated multi-window confirmation dialog.
+///
+/// Pre-protocol windows (`SupportClassification::UnsupportedOlder`) stay
+/// silent: they are omitted from `unverified_window_titles` and `format_body()`,
+/// and they do not disable Keep-on-device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MultiWindowPromptSummary {
     pub action_label: String,
     pub unconfirmed_window_titles: Vec<String>,
     pub unverified_window_titles: Vec<String>,
-    pub unsupported_older_window_titles: Vec<String>,
     pub copy_failure_reasons: Vec<String>,
     pub all_copies_stored: bool,
     pub active_transfer_window_titles: Vec<String>,
@@ -2192,11 +2266,11 @@ pub(crate) struct MultiWindowPromptSummary {
 
 impl MultiWindowPromptSummary {
     /// Keep-on-device is offered ONLY when every participating window was
-    /// verified and stored its recovery copies cleanly.
+    /// verified and stored its recovery copies cleanly. Pre-protocol windows
+    /// (`SupportClassification::UnsupportedOlder`) stay silent and do not
+    /// disable Keep-on-device.
     pub(crate) fn can_keep_on_device(&self) -> bool {
-        self.all_copies_stored
-            && self.unverified_window_titles.is_empty()
-            && self.unsupported_older_window_titles.is_empty()
+        self.all_copies_stored && self.unverified_window_titles.is_empty()
     }
 
     /// Format the factual dialog body using unknown-existence wording whenever
@@ -2222,15 +2296,8 @@ impl MultiWindowPromptSummary {
                 "Recovery copies could not be saved on this device ({reasons})."
             ));
         }
-        let mut unverified_all: Vec<&str> = Vec::new();
-        for title in &self.unverified_window_titles {
-            unverified_all.push(title.as_str());
-        }
-        for title in &self.unsupported_older_window_titles {
-            unverified_all.push(title.as_str());
-        }
-        if !unverified_all.is_empty() {
-            let joined = unverified_all.join(", ");
+        if !self.unverified_window_titles.is_empty() {
+            let joined = self.unverified_window_titles.join(", ");
             parts.push(format!(
                 "{UNKNOWN_EXISTENCE_MULTI_PREFIX}{joined}{UNKNOWN_EXISTENCE_MULTI_SUFFIX}"
             ));
@@ -4699,8 +4766,23 @@ impl ClosePreflightState {
         lock_or_recover(&self.unprevented_closes).remove(label)
     }
 
+    /// The barrier is armed before the discard wakes a watcher, and lasts
+    /// beyond consumption of the one-shot CloseRequested bypass. Only the
+    /// barrier owner may force a stalled graceful close to finish.
+    pub(crate) fn graceful_close_pending(&self, label: &str) -> bool {
+        if self.has_unprevented_close(label) {
+            return true;
+        }
+        let identity = self
+            .registry
+            .snapshot_window(label)
+            .map(|doc| (doc.native_incarnation, doc.started_gen));
+        lock_or_recover(&self.destroy_barriers.barriers)
+            .values()
+            .any(|barrier| barrier.is_pending_matching(label, identity))
+    }
+
     /// Whether `label` holds an unprevented-close bypass marker.
-    #[cfg(test)]
     pub(crate) fn has_unprevented_close(&self, label: &str) -> bool {
         lock_or_recover(&self.unprevented_closes).contains(label)
     }
@@ -5792,8 +5874,7 @@ mod tests {
         let summary = MultiWindowPromptSummary {
             action_label: "quit Chan".to_string(),
             unconfirmed_window_titles: vec!["Notes".to_string()],
-            unverified_window_titles: vec!["Remote Box".to_string()],
-            unsupported_older_window_titles: vec!["Legacy Box".to_string()],
+            unverified_window_titles: vec!["Remote Box".to_string(), "Other Box".to_string()],
             copy_failure_reasons: Vec::new(),
             all_copies_stored: true,
             active_transfer_window_titles: Vec::new(),
@@ -5801,7 +5882,7 @@ mod tests {
         assert!(!summary.can_keep_on_device());
         let body = summary.format_body();
         assert!(body.contains(
-            "Could not verify whether Remote Box, Legacy Box have unsaved edits; if those windows hold device copies, those copies could not be removed automatically."
+            "Could not verify whether Remote Box, Other Box have unsaved edits; if those windows hold device copies, those copies could not be removed automatically."
         ));
 
         let single = format_single_window_unverified_prompt(

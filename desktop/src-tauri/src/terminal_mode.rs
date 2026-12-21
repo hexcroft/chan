@@ -491,6 +491,9 @@ async fn commit_terminal_exec_on_main<D: DesktopActionHost>(
                 state_commit.shutdown_started.store(true, Ordering::SeqCst);
                 state_commit.quit_confirmed.store(true, Ordering::SeqCst);
                 if !prepared_slice.is_empty() {
+                    for p in prepared_slice {
+                        state_commit.close_preflight.registry.settle_inert(p);
+                    }
                     crate::emit_commit_point_on_main(&host_commit, prepared_slice);
                 }
                 Ok(final_code)

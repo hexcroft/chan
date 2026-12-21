@@ -777,23 +777,29 @@ impl EmbeddedServer {
     }
 
     /// Synchronously detach a control window and its mapped tenant iff they
-    /// match `expected` and `policy`, returning an optional async shutdown
-    /// future to complete off the UI thread.
+    /// match `expected`, `policy`, and `before_mutate` (evaluated under the
+    /// host's workspace and lifecycle locks immediately before any mutation),
+    /// returning an optional async shutdown future to complete off the UI
+    /// thread.
     #[allow(clippy::type_complexity)]
-    pub fn detach_control_window_with_policy(
+    pub(crate) fn detach_control_window_with_policy_checked<E>(
         &self,
         window_id: &str,
         expected: chan_server::ExpectedControlTenant,
         policy: chan_server::DiscardPolicy,
+        before_mutate: impl FnOnce() -> Result<(), E>,
     ) -> Result<
-        (
-            chan_server::ReapControlWindowOutcome,
-            Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>>,
-        ),
+        Result<
+            (
+                chan_server::ReapControlWindowOutcome,
+                Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>>,
+            ),
+            E,
+        >,
         String,
     > {
         self.host
-            .detach_control_window_with_policy(window_id, expected, policy)
+            .detach_control_window_with_policy_checked(window_id, expected, policy, before_mutate)
             .map_err(|e| format!("reaping control window {window_id}: {e}"))
     }
 

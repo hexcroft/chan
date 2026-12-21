@@ -632,6 +632,12 @@ impl ReloadDispatchHandle {
         (Self { tx: Some(tx) }, rx)
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+    }
+
     pub(crate) fn ack_navigated(mut self) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(ReloadDispatchOutcome::Navigated);
@@ -844,6 +850,7 @@ pub struct WatcherViewState {
 struct ViewRequests {
     labels: HashMap<String, ReloadRequest>,
     stopped: bool,
+    retirement: Option<(u64, WatchLoopStop)>,
     reconcile: bool,
     #[cfg(test)]
     on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -913,6 +920,10 @@ impl WatcherViewState {
         let _ = self.devserver_id.set(devserver_id);
     }
 
+    pub(crate) fn devserver_id(&self) -> Option<&str> {
+        self.devserver_id.get().map(String::as_str)
+    }
+
     /// Queue a user-requested retarget for this watcher's next pass. The loop
     /// checks its fresh snapshot and native presence before dispatching it.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -957,11 +968,55 @@ impl WatcherViewState {
             .collect()
     }
 
+    /// Bound this watcher's final close pass before a successor can publish.
+    /// The feed can already have lost rows for still-live native windows.
+    pub(crate) fn retire_through(&self, incarnation: u64, stop: WatchLoopStop) {
+        self.stop_with(Some((incarnation, stop)));
+    }
+
+    /// An ordinary build already queued for a kept connection can land.
+    /// A disconnect or a retired tmux feed cannot install a late window.
+    pub(crate) fn accepts_build(&self, tmux: bool) -> bool {
+        let requests = self.requests.lock().unwrap();
+        !requests.stopped
+            || (!tmux && matches!(requests.retirement, Some((_, WatchLoopStop::KeepWindows))))
+    }
+
+    pub(crate) fn owns_incarnation(&self, incarnation: u64) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .retirement
+            .is_none_or(|(last, _)| incarnation <= last)
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.requests.lock().unwrap().stopped
+    }
+
     /// Refuse every later Reload and drop the queued ones, which rejects any
     /// preflight waiting on their dispatch.
     pub(crate) fn stop(&self) {
+        self.stop_with(None);
+    }
+
+    /// Stop the view with `stop` when no earlier retirement watermark is set.
+    pub(crate) fn stop_with_kind(&self, stop: WatchLoopStop) {
         let dropped = {
             let mut requests = self.requests.lock().unwrap();
+            if requests.retirement.is_none() {
+                requests.retirement = Some((u64::MAX, stop));
+            }
+            requests.stopped = true;
+            std::mem::take(&mut requests.labels)
+        };
+        drop(dropped);
+    }
+
+    fn stop_with(&self, retirement: Option<(u64, WatchLoopStop)>) {
+        let dropped = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.retirement = retirement.or(requests.retirement);
             requests.stopped = true;
             std::mem::take(&mut requests.labels)
         };
@@ -1107,7 +1162,7 @@ pub async fn watch_loop<F, S, C>(
         tokio::select! {
             biased;
             stop = &mut cancel => {
-                view.stop();
+                view.stop_with_kind(stop);
                 match stop {
                     WatchLoopStop::KeepWindows => {
                         for record in snapshot.iter().filter(|record| record.tmux.is_some()) {

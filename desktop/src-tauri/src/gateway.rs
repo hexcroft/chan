@@ -825,18 +825,15 @@ pub async fn fetch_roster(roster_url: &str, pat_secret: &str, etag: Option<&str>
     }
 }
 
-/// Emit a launcher-notice bubble. Fire-and-forget: the launcher's notice
-/// store keeps what it receives; nothing is replayed to a launcher that
-/// was not yet listening.
-pub fn emit_notice<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+/// Serialize a launcher-notice payload using the launcher notice schema.
+pub(crate) fn build_notice_json(
     kind: &str,
     source_type: &str,
     source_id: &str,
     source_label: &str,
     title: &str,
     message: &str,
-) {
+) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     struct Source<'a> {
         r#type: &'a str,
@@ -857,22 +854,38 @@ pub fn emit_notice<R: tauri::Runtime>(
         Ok(()) => format!("ntc-{:02x}{:02x}", buf[0], buf[1]),
         Err(_) => format!("ntc-{:04x}", config::now_millis() as u16),
     };
-    let _ = crate::launcher_panel::emit_event(
-        app,
-        LAUNCHER_NOTICE,
-        &Notice {
-            id,
-            kind,
-            source: Source {
-                r#type: source_type,
-                id: source_id,
-                label: source_label,
-            },
-            title,
-            message,
-            at: config::now_millis(),
+    serde_json::to_string(&Notice {
+        id,
+        kind,
+        source: Source {
+            r#type: source_type,
+            id: source_id,
+            label: source_label,
         },
-    );
+        title,
+        message,
+        at: config::now_millis(),
+    })
+}
+
+/// Emit a launcher-notice bubble. Fire-and-forget: the launcher's notice
+/// store keeps what it receives; nothing is replayed to a launcher that
+/// was not yet listening.
+pub fn emit_notice<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    kind: &str,
+    source_type: &str,
+    source_id: &str,
+    source_label: &str,
+    title: &str,
+    message: &str,
+) {
+    if let Ok(json) = build_notice_json(kind, source_type, source_id, source_label, title, message)
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) {
+            let _ = crate::launcher_panel::emit_event(app, LAUNCHER_NOTICE, &value);
+        }
+    }
 }
 
 /// Push the launcher a fresh devserver/gateway list (the feed re-lists

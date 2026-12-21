@@ -2168,6 +2168,18 @@ async fn handle_tmux_connection_request(
         })
         .await;
     }
+    if host.has_desktop_bridge()
+        && matches!(request, TmuxRequest::Detach | TmuxRequest::End)
+        && host.has_local_tmux_control(&connection)
+    {
+        return dispatch_window_op(&host, |reply| DesktopWindowOp::TmuxRequest {
+            library_id: host.library_id().to_string(),
+            connection,
+            request,
+            reply,
+        })
+        .await;
+    }
     match host.try_tmux_request(&connection, request) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(TmuxRequestError::NotFound) => {
@@ -9990,6 +10002,29 @@ mod refusal_envelopes {
         .await;
     }
 
+    fn headless_host(registry: bool) -> (tempfile::TempDir, Arc<WorkspaceHost>) {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let bridge = crate::DesktopBridge {
+            window_ops: None,
+            window_titles: Default::default(),
+        };
+        let host = Arc::new(WorkspaceHost::with_desktop_bridge(
+            library,
+            bridge,
+            crate::route_builder(),
+        ));
+        if registry {
+            host.install_window_registry(
+                Arc::new(chan_library::windows::WindowRegistry::open(
+                    dir.path().join("windows.json"),
+                )),
+                "local".into(),
+            );
+        }
+        (dir, host)
+    }
+
     fn bridge_host(
         registry: bool,
     ) -> (
@@ -10188,7 +10223,7 @@ mod refusal_envelopes {
 
     #[tokio::test]
     async fn tmux_request_route_returns_503_on_too_many_pending_and_204_when_unsaturated() {
-        let (_dir, host, _rx) = bridge_host(true);
+        let (_dir, host) = headless_host(true);
         host.open_terminal_session(
             ServeConfig {
                 addr: "127.0.0.1:0".parse().unwrap(),
@@ -10281,6 +10316,123 @@ mod refusal_envelopes {
             .recv_timeout(std::time::Duration::from_secs(1))
             .expect("detach-client write");
         assert_eq!(detach_bytes, b"detach-client\n");
+        let _ = host.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn local_launcher_tmux_detach_and_end_route_through_desktop_bridge_when_attached_and_emit_nothing_on_refusal(
+    ) {
+        let (_dir, host, mut rx) = bridge_host(true);
+        host.open_terminal_session(
+            ServeConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                no_token: true,
+                prefix: "/terminal".into(),
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                verbose: false,
+                settings_disabled: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("mount /terminal");
+        let app = launcher_router(Arc::clone(&host), None, None);
+        let (conn_id, pty_rx) = host.test_connect_tmux_control("term-local");
+
+        let path = format!("/api/library/tmux/{conn_id}/request");
+        for (req_name, expected_req) in [("detach", TmuxRequest::Detach), ("end", TmuxRequest::End)]
+        {
+            let mut req = std::pin::pin!(send(
+                &app,
+                "POST",
+                &path,
+                Some(serde_json::json!({ "request": req_name })),
+            ));
+            let resp = tokio::select! {
+                resp = &mut req => {
+                    panic!(
+                        "local {req_name} bypassed desktop bridge with status {}",
+                        resp.status()
+                    );
+                }
+                op = rx.recv() => {
+                    let DesktopWindowOp::TmuxRequest {
+                        library_id,
+                        connection,
+                        request,
+                        reply,
+                    } = op.expect("tmux op expected")
+                    else {
+                        panic!("tmux request op expected");
+                    };
+                    assert_eq!(library_id, "local");
+                    assert_eq!(connection, conn_id);
+                    assert_eq!(request, expected_req);
+                    reply.send(Err("cancelled".into())).unwrap();
+                    req.await
+                }
+            };
+            assert_refusal(resp, StatusCode::CONFLICT, "cancelled").await;
+            assert!(
+                pty_rx.try_recv().is_err(),
+                "refused {req_name} must emit zero PTY bytes"
+            );
+        }
+        let _ = host.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn headless_tmux_detach_and_end_bypass_bridge_and_emit_commands() {
+        let (_dir, host) = headless_host(true);
+        host.open_terminal_session(
+            ServeConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                no_token: true,
+                prefix: "/terminal".into(),
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                verbose: false,
+                settings_disabled: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("mount /terminal");
+        let app = launcher_router(Arc::clone(&host), None, None);
+
+        let (detach_id, detach_rx) = host.test_connect_tmux_control("term-detach");
+        let detach_resp = send(
+            &app,
+            "POST",
+            &format!("/api/library/tmux/{detach_id}/request"),
+            Some(serde_json::json!({ "request": "detach" })),
+        )
+        .await;
+        assert_eq!(detach_resp.status(), StatusCode::NO_CONTENT);
+        let detach_bytes = detach_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("detach-client write");
+        assert_eq!(detach_bytes, b"detach-client\n");
+
+        let (end_id, end_rx) = host.test_connect_tmux_control("term-end");
+        let end_resp = send(
+            &app,
+            "POST",
+            &format!("/api/library/tmux/{end_id}/request"),
+            Some(serde_json::json!({ "request": "end" })),
+        )
+        .await;
+        assert_eq!(end_resp.status(), StatusCode::NO_CONTENT);
+        let end_bytes = end_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("kill-server write");
+        assert_eq!(end_bytes, b"kill-server\n");
+
         let _ = host.shutdown_all().await;
     }
 
