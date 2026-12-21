@@ -132,7 +132,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [closes do not ask the page][closeask] | built | landed |
 | [writers around a live session][pathgate] | not started | build |
 | [drawings on the envelope][drawepoch] | parked | after documents |
-| [a late board push over Source text][drawlate] | not started | design |
+| [a late board push over Source text][drawlate] | built | landed |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phone release-build hardening][phonehardening] | part built | credential, device reading |
 | [page-scoped tunnel ready][pageready] | built | landed |
