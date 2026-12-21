@@ -3231,6 +3231,7 @@ pub(crate) mod tests {
         (client, opening)
     }
 
+    #[cfg(unix)]
     pub(crate) async fn refused_rotation(state: Arc<AppState>, epoch: &str, detail: &str) {
         let (address, server) = serve(state).await;
         let query = format!(
