@@ -240,9 +240,17 @@ describe("a tab's close", () => {
   test("a save already running is waited on within the drain, and the question then says it may still complete", async () => {
     const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
     vi.useFakeTimers();
-    const write = deferred<Awaited<ReturnType<typeof b.api.write>>>();
-    const writes = vi.spyOn(b.api, "write").mockImplementation(() => write.promise);
+    vi.stubGlobal("crypto", { subtle: { digest: vi.fn(async () => new ArrayBuffer(32)) }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+    // The save's request is out: only its answer is held.
+    const written = deferred<Response>();
+    const transport = await import("../api/transport");
+    const fetch = vi.fn((_url: string, init?: RequestInit) =>
+      init?.method === "PUT" ? written.promise : Promise.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 })));
+    transport.setFetchImpl(fetch);
+    const puts = () => fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length;
     const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    await turns();
+    expect(puts()).toBe(1);
     b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
     const closing = b.p.tabs.closeTab(b.paneA, "t1");
     await vi.advanceTimersByTimeAsync(1_999);
@@ -254,10 +262,10 @@ describe("a tab's close", () => {
     await turns(80);
     // The close observed the running save and queued nothing behind it: what
     // the save left unsaved waits for the autosave the close's end arms.
-    write.resolve(WRITTEN);
+    written.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 }));
     await saving;
     await turns();
-    const after = writes.mock.calls.length;
+    const after = puts();
     await closing;
 
     expect({ early, message, writes: after }).toEqual({
@@ -474,7 +482,7 @@ describe("a tab's close over a save whose base is still hashing", () => {
     await closing;
 
     expect({ question, underQuestion, puts: puts(), open: b.p.harness.readTab("t1") !== undefined }).toEqual({
-      question: "a.md holds edits that are not confirmed saved. They will be lost. A save is still running and may still complete.",
+      question: "a.md holds edits that are not confirmed saved. They will be lost.",
       underQuestion: 0,
       puts: 0,
       open: false,

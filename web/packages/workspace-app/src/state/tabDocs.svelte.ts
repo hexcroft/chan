@@ -1,14 +1,6 @@
-/// Which tabs' text a hub holds. A tab whose successful load found its text
-/// eligible holds a Mirror from then on: its editor views mirror the hub's
-/// replica and every write of its text goes through the hub. Any other tab is
-/// "legacy" or has no entry, and its editors keep their own value sync.
+/// Which tabs' text a hub holds. A tab whose successful load found its text eligible holds a Mirror from then on: its editor views mirror the hub's replica and every write of its text goes through the hub. Any other tab is "legacy" or has no entry, and its editors keep their own value sync.
 ///
-/// A hub saves classically with no live session, unless the load that
-/// installed it found replica sync on (`replicaSyncOn`): then a pump bound to
-/// that load is the tab's one writer, and nothing writes the tab's text whole.
-/// Which of the two a hub is, the load decides at its install and nothing
-/// else changes: a flag, a remount, a rename or a lost transport leaves it as
-/// it is until the tab's next successful load or its end.
+/// A hub saves classically with no live session, unless the load that installed it found replica sync on (`replicaSyncOn`): then a pump bound to that load is the tab's one writer, and nothing writes the tab's text whole. Which of the two a hub is, the load decides at its install and nothing else changes: a flag, a remount, a rename or a lost transport leaves it as it is until the tab's next successful load or its end.
 ///
 /// The entry sits beside the tab, keyed by its id, never on the tab object:
 /// a move or a step of Hybrid Nav puts a copy of the tab in its place, and
@@ -16,9 +8,7 @@
 /// id, so the copy the layout holds now takes the write, and a hub that is no
 /// longer its id's entry writes nothing.
 ///
-/// This module imports nothing at runtime from the tab or session modules or
-/// the network: the tab module hands it the resolver and the two writers once,
-/// at load, and the sync module hands it the pump factory at its own.
+/// This module imports nothing at runtime from the tab or session modules or the network: the tab module hands it the resolver and the two writers once, at load, and the sync module hands it the pump factory at its own.
 
 import { untrack } from "svelte";
 import { createSubscriber } from "svelte/reactivity";
@@ -44,18 +34,14 @@ export interface TabDocsDeps {
 
 export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy";
 
-/// The load an install comes from: the tab's load counter for it, whether it
-/// replaces the tab's only copy by the person's choice, and whether the tab
-/// holds text its classic writer has not written (`holdsUnsavedText` of a
-/// tab no pump holds).
+/// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds).
 export interface InstallLoad {
   readonly version: number;
   readonly discard: boolean;
   readonly unsaved?: boolean;
 }
 
-/// The load a pump serves: a tab, the lifetime and load counter of the tab
-/// then, and the path its load read.
+/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read.
 export interface PumpBinding {
   readonly tabId: string;
   readonly tabLifetimeId: string;
@@ -65,19 +51,15 @@ export interface PumpBinding {
 
 /// What the sync module hands the registry, once, at its load.
 export interface ReplicaSync {
-  /// A pump, not started, for the pumped load `binding` names over `hub`.
-  /// `alive` answers whether the binding still stands; `changed` says the
-  /// pump's reading may have moved.
+  /// A pump, not started, for the pumped load `binding` names over `hub`. `alive` answers whether the binding still stands; `changed` says the pump's reading may have moved.
   create(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; changed(): void }): ReplicaPump;
   /// Stores the tab's recovery copy now: true once it is proved.
   storeNow(tabId: string): boolean;
-  /// The reading of a pumped tab may have moved. Called outside every view's
-  /// update, so the sync module may write the tab's own fields.
+  /// The reading of a pumped tab may have moved. Called outside every view's update, so the sync module may write the tab's own fields.
   readingMoved(tabId: string): void;
 }
 
-/// Why a pumped tab's text may be lost if the page went away now, from its
-/// replica and its pump.
+/// Why a pumped tab's text may be lost if the page went away now, from its replica and its pump.
 export type ReplicaRisk =
   | "queued"
   | "held-input"
@@ -131,8 +113,7 @@ class Entry {
     this.#changed?.();
   }
 
-  /// Follows the id's pump reading where it is read in a derived or an
-  /// effect: its binding coming or going, and every move of its reading.
+  /// Follows the id's pump reading where it is read in a derived or an effect: its binding coming or going, and every move of its reading.
   followReading(): void {
     this.#followReading();
   }
@@ -156,16 +137,14 @@ interface Bound {
   readonly binding: PumpBinding;
   readonly hub: Mirror;
   readonly pump: ReplicaPump;
-  /// The tab left the path or the lifetime the pump was bound to while the
-  /// hub still holds it: the pump has retired, or does at its next turn.
+  /// The tab left the path or the lifetime the pump was bound to while the hub still holds it: the pump has retired, or does at its next turn.
   lost: boolean;
 }
 
 let deps: TabDocsDeps | null = null;
 let sync: ReplicaSync | null = null;
 const entries = new Map<string, Entry>();
-/// The pump of each pumped hub, by tab id. An entry here never outlives its
-/// hub's entry above.
+/// The pump of each pumped hub, by tab id. An entry here never outlives its hub's entry above.
 const bound = new Map<string, Bound>();
 /// Hubs whose pump has a kick queued for the end of the current turn.
 const kicksQueued = new Set<Mirror>();
@@ -180,8 +159,7 @@ export function configureTabDocs(d: TabDocsDeps): void {
   deps = d;
 }
 
-/// The sync module hands over its pump factory here (null: none, as in a
-/// test that never loads it). Without one no load is pumped.
+/// The sync module hands over its pump factory here (null: none, as in a test that never loads it). Without one no load is pumped.
 export function configureReplicaSync(s: ReplicaSync | null): void {
   sync = s;
 }
@@ -202,8 +180,7 @@ export function replicaFlagOn(): boolean {
   return readStorageFlag("chan.replica", false);
 }
 
-/// Whether a load installed now gets a pump: both `chan.replica` and
-/// `chan.replica.sync` on. Off wherever storage is missing or its read throws.
+/// Whether a load installed now gets a pump: both `chan.replica` and `chan.replica.sync` on. Off wherever storage is missing or its read throws.
 export function replicaSyncOn(): boolean {
   return replicaFlagOn() && readStorageFlag("chan.replica.sync", false);
 }
@@ -233,36 +210,18 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
   return isReplicaEligible(load) ? load : null;
 }
 
-/// Decides the tab's entry at a load's install, before the load writes the
-/// tab's text. A created or reseeded hub writes that text through its sink,
-/// so the load leaves `content` alone; after "retired" or "legacy" the load
-/// writes it as it always has. "busy" installs nothing: a view still composes
-/// or holds input CodeMirror has not read, or the tab's pump still holds work
-/// the server has not settled and the load is not the person's choice to
-/// replace it (`load.discard`). The load ends as one whose tab was edited
-/// while it read.
+/// Decides the tab's entry at a load's install, before the load writes the tab's text. A created or reseeded hub writes that text through its sink, so the load leaves `content` alone; after "retired" or "legacy" the load writes it as it always has. "busy" installs nothing: a view still composes or holds input CodeMirror has not read, or the tab's pump still holds work the server has not settled and the load is not the person's choice to replace it (`load.discard`). The load ends as one whose tab was edited while it read.
 ///
-/// The load picks the hub's kind: pumped where replica sync is on and the
-/// sync module is loaded, classic otherwise. A reseed keeps the hub where the
-/// kind stays; a change of kind gives the tab a new hub, whose options and
-/// sinks are the new kind's. The pump of the load before retires before the
-/// new replica goes in, so nothing of it reads or sends over that replica,
-/// and the new one is bound here and started by the load once it has written
-/// the tab's tokens (`startReplicaSync`).
+/// The load picks the hub's kind: pumped where replica sync is on and the sync module is loaded, classic otherwise. A reseed keeps the hub where the kind stays; a change of kind gives the tab a new hub, whose options and sinks are the new kind's. The pump of the load before retires before the new replica goes in, so nothing of it reads or sends over that replica, and the new one is bound here and started by the load once it has written the tab's tokens (`startReplicaSync`).
 ///
-/// A load that would make a pump the writer of a tab whose classic writer
-/// holds unsaved text is "busy" too, unless the person chose to replace that
-/// text: a pumped load starts from the file's text alone and never takes a
-/// classic buffer into its queue, so its install would drop the text. The
-/// text is stored first, as a pumped predecessor's is.
+/// A load that would make a pump the writer of a tab whose classic writer holds unsaved text is "busy" too, unless the person chose to replace that text: a pumped load starts from the file's text alone and never takes a classic buffer into its queue, so its install would drop the text. The text is stored first, as a pumped predecessor's is.
 export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad = { version: 0, discard: false }): InstallEnd {
   const before = entries.get(tab.id)?.peek();
   const hub = before === "legacy" ? undefined : before;
   if (hub?.busy()) return "busy";
   const prior = hub === undefined ? undefined : boundTo(tab.id, hub);
   if (prior !== undefined && !load.discard && !boundSettled(prior)) {
-    // The text past the server's word is the person's: it is stored before
-    // the load is refused, so it is kept whatever the page does next.
+    // The text past the server's word is the person's: it is stored before the load is refused, so it is kept whatever the page does next.
     sync?.storeNow(tab.id);
     return "busy";
   }
@@ -312,22 +271,12 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   return "created";
 }
 
-/// Starts the pump the tab's last install bound, once the load has written
-/// the tab's tokens. Nothing for a tab no pump holds.
+/// Starts the pump the tab's last install bound, once the load has written the tab's tokens. Nothing for a tab no pump holds.
 export function startReplicaSync(tabId: string): void {
   bound.get(tabId)?.pump.start();
 }
 
-/// A file install that is not a load (a conflict's answer, a sibling's
-/// save) over the hub `tab` holds. The caller has already found the hub not
-/// busy and written the tab's saved text and tokens, from which the new
-/// replica takes its base. "reseeded": the hub took `text` and its sink wrote
-/// `content`. "retired": the text may not have a hub, the tab is legacy from
-/// here, and the caller writes `content` itself. "kept": a pump holds the
-/// hub, whose base is the server's word alone, never the tab's fields, so
-/// nothing is installed and the caller leaves the tab's text and tokens as
-/// they are. null: the tab holds no hub and the caller keeps its own path,
-/// since only a load creates one.
+/// A file install that is not a load (a conflict's answer, a sibling's save) over the hub `tab` holds. The caller has already found the hub not busy and written the tab's saved text and tokens, from which the new replica takes its base. "reseeded": the hub took `text` and its sink wrote `content`. "retired": the text may not have a hub, the tab is legacy from here, and the caller writes `content` itself. "kept": a pump holds the hub, whose base is the server's word alone, never the tab's fields, so nothing is installed and the caller leaves the tab's text and tokens as they are. null: the tab holds no hub and the caller keeps its own path, since only a load creates one.
 export function reinstallTabDoc(tab: FileTab, text: string, budget: number): "reseeded" | "retired" | "kept" | null {
   const hub = hubFor(tab.id);
   if (hub === undefined) return null;
@@ -370,34 +319,26 @@ export function reapTabDocs(liveIds: ReadonlySet<string>): void {
   }
 }
 
-/// The pump of the hub `tabId` holds, or undefined for a classic hub or a
-/// tab with none. Read untracked: a caller that must follow the tab's pump
-/// reads `replicaReading`.
+/// The pump of the hub `tabId` holds, or undefined for a classic hub or a tab with none. Read untracked: a caller that must follow the tab's pump reads `replicaReading`.
 export function pumpFor(tabId: string): ReplicaPump | undefined {
   return untrack(() => boundOf(tabId)?.pump);
 }
 
-/// The reading of the pump of the hub `tabId` holds, or null for a classic
-/// hub or a tab with none. Read inside a derived or an effect, it follows
-/// that tab's pump alone: one bound or let go, and each move of its reading.
+/// The reading of the pump of the hub `tabId` holds, or null for a classic hub or a tab with none. Read inside a derived or an effect, it follows that tab's pump alone: one bound or let go, and each move of its reading.
 export function replicaReading(tabId: string): PumpReading | null {
   entryOf(tabId).followReading();
   const b = boundOf(tabId);
   return b === undefined ? null : readingOf(b);
 }
 
-/// `replicaReading` of `tab`, or null where its pump was bound to another
-/// life of its id.
+/// `replicaReading` of `tab`, or null where its pump was bound to another life of its id.
 export function replicaReadingOf(tab: FileTab): PumpReading | null {
   entryOf(tab.id).followReading();
   const b = boundOf(tab.id);
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : readingOf(b);
 }
 
-/// The binding of the pump that holds `tab`'s text now, or null where none
-/// is bound to `tab`'s lifetime: the lifetime and the load generation that
-/// pump serves. One binding object stands for one load, so a caller that
-/// keeps it can tell whether a later load replaced it. Untracked.
+/// The binding of the pump that holds `tab`'s text now, or null where none is bound to `tab`'s lifetime: the lifetime and the load generation that pump serves. One binding object stands for one load, so a caller that keeps it can tell whether a later load replaced it. Untracked.
 export function pumpBindingOf(tab: FileTab): PumpBinding | null {
   const b = untrack(() => boundOf(tab.id));
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : b.binding;
@@ -410,10 +351,7 @@ export function replicaSettled(tabId: string): boolean | null {
   return b === undefined ? null : boundSettled(b);
 }
 
-/// Why `tab`'s text may be lost if the page went away now, from its pump's
-/// replica and reading; empty where its text is settled, null where no pump
-/// holds it. A fresh load's base alone is no risk. Tracked as
-/// `replicaReading` is.
+/// Why `tab`'s text may be lost if the page went away now, from its pump's replica and reading; empty where its text is settled, null where no pump holds it. A fresh load's base alone is no risk. Tracked as `replicaReading` is.
 export function replicaRisks(tab: FileTab): ReplicaRisk[] | null {
   entryOf(tab.id).followReading();
   const b = boundOf(tab.id);
@@ -435,16 +373,13 @@ export function replicaRisks(tab: FileTab): ReplicaRisk[] | null {
   return out;
 }
 
-/// The epoch and version of the server text the pumped hub of `tabId` last
-/// took (S), null where it has taken none, or undefined for a tab no pump
-/// holds. What a resolution of the tab names as the text it chose over.
+/// The epoch and version of the server text the pumped hub of `tabId` last took (S), null where it has taken none, or undefined for a tab no pump holds. What a resolution of the tab names as the text it chose over.
 export function replicaBase(tabId: string): { epoch: string; version: number } | null | undefined {
   const b = untrack(() => boundOf(tabId));
   return b === undefined ? undefined : b.hub.replica().base;
 }
 
-/// Every bound pump with its binding, untracked: the sync module wakes,
-/// holds and kicks them from here.
+/// Every bound pump with its binding, untracked: the sync module wakes, holds and kicks them from here.
 export function boundPumps(): Array<{ binding: PumpBinding; pump: ReplicaPump }> {
   return [...bound.values()].map(({ binding, pump }) => ({ binding, pump }));
 }
@@ -499,8 +434,7 @@ function noteFocus(id: string): void {
   else focusHandoffs.set(id, focused);
 }
 
-/// Retires the hub of `id` with its pump, noting first whether its editor
-/// holds the focus, and leaves `next` as the entry: "legacy", or none.
+/// Retires the hub of `id` with its pump, noting first whether its editor holds the focus, and leaves `next` as the entry: "legacy", or none.
 function retireHub(id: string, hub: Mirror, next: "legacy" | null): void {
   noteFocus(id);
   unbind(id);
@@ -536,8 +470,7 @@ function bindPump(tab: FileTab, hub: Mirror, version: number): void {
   entryOf(tab.id).readingMoved();
 }
 
-/// Retires the pump bound to `id`, if any: its generation ends and its
-/// transports close. The hub stays.
+/// Retires the pump bound to `id`, if any: its generation ends and its transports close. The hub stays.
 function unbind(id: string): void {
   const b = bound.get(id);
   if (b === undefined) return;
@@ -546,11 +479,7 @@ function unbind(id: string): void {
   entries.get(id)?.readingMoved();
 }
 
-/// Whether `b`'s binding still stands: it is still the tab's pump over the
-/// tab's hub, and the tab the layout holds for its id is of the same lifetime
-/// and at the same path. A tab that left the path keeps its hub, whose pump
-/// is then done for good: the hub stays pumped and reads as stopped until a
-/// load installs again. The pump asks this before every continuation.
+/// Whether `b`'s binding still stands: it is still the tab's pump over the tab's hub, and the tab the layout holds for its id is of the same lifetime and at the same path. A tab that left the path keeps its hub, whose pump is then done for good: the hub stays pumped and reads as stopped until a load installs again. The pump asks this before every continuation.
 function stillBound(b: Bound): boolean {
   if (bound.get(b.binding.tabId) !== b || entries.get(b.binding.tabId)?.peek() !== b.hub || b.hub.retired) return false;
   if (!leftBinding(b)) return true;
@@ -571,25 +500,20 @@ function boundSettled(b: Bound): boolean {
   return !b.lost && !leftBinding(b) && b.pump.settledNow();
 }
 
-/// A pump whose tab left its binding stops as the server stops one whose
-/// file moved: nothing it holds is sent again, and nothing reads saved.
+/// A pump whose tab left its binding stops as the server stops one whose file moved: nothing it holds is sent again, and nothing reads saved.
 function readingOf(b: Bound): PumpReading {
   const reading = b.pump.reading();
   if (!b.lost && !leftBinding(b)) return reading;
   return { ...reading, status: "offline", stop: reading.stop ?? "moved" };
 }
 
-/// Tells the readers of `id`'s pump reading, and the sync module, that it
-/// may have moved.
+/// Tells the readers of `id`'s pump reading, and the sync module, that it may have moved.
 function readingMoved(id: string): void {
   entries.get(id)?.readingMoved();
   sync?.readingMoved(id);
 }
 
-/// A pumped hub's revision moved inside a view's update, which takes no
-/// dispatch until it ends, while a step the pump installs may dispatch into
-/// every view: the kick waits for the end of the turn. Its readers hear at
-/// once, since the text they read moved already.
+/// A pumped hub's revision moved inside a view's update, which takes no dispatch until it ends, while a step the pump installs may dispatch into every view: the kick waits for the end of the turn. Its readers hear at once, since the text they read moved already.
 function revisionMoved(id: string, hub: Mirror): void {
   entries.get(id)?.readingMoved();
   if (kicksQueued.has(hub)) return;
@@ -639,8 +563,7 @@ interface ProbeHub {
   content: string | null;
   queue: Array<{ client: string; seq: number }>;
   views: number;
-  /// The hub's pump, with the load counter it is bound to; absent for a
-  /// classic hub, whose entry reads as it always has.
+  /// The hub's pump, with the load counter it is bound to; absent for a classic hub, whose entry reads as it always has.
   pump?: { load: number; reading: PumpReading };
 }
 

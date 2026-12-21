@@ -281,7 +281,7 @@ describe("which loads bind a pump", () => {
       text: "hello there\n",
       samePump: true,
       stored: true,
-      note: `Reload of ${PATH} was not applied: the tab was edited while it read. The tab keeps its text.`,
+      note: `Reload of ${PATH} was not applied: the server has not settled this tab's edits. The tab keeps its text.`,
     });
   });
 

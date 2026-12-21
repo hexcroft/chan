@@ -485,25 +485,12 @@ export class UploadAbortError extends Error {
   }
 }
 
-/// The rejection of a file write its caller's admission refused once the
-/// request was built: nothing was sent.
-export class WriteNotAdmittedError extends Error {
-  constructor() {
-    super("write not admitted");
-    this.name = "WriteNotAdmittedError";
-  }
-}
+export { WriteNotAdmittedError } from "./transport";
 
-/// The admission `admittedWrite` hands to the `api.write` call it wraps.
-/// `api.write` takes it in its first synchronous step, so it never reaches
-/// another call.
+/// The admission `admittedWrite` hands to the `api.write` call it wraps. `api.write` takes it in its first synchronous step, so it never reaches another call. It goes from there to the transport as an argument (`chanFetch`): the global only carries it past `api.write`'s parameters, which its callers and their tests name exactly.
 let pendingWriteAdmission: (() => boolean) | null = null;
 
-/// Runs `send`, whose `api.write` call goes out only if `admit()` still holds
-/// once the request is built (its base hashed) and just before it is sent;
-/// otherwise that call rejects with `WriteNotAdmittedError` and sends nothing.
-/// Hashing takes a turn or more, in which the writer the caller checked can
-/// lose the tab: a load that changes its kind, or a close that freezes it.
+/// Runs `send`, whose `api.write` call goes out only if `admit()` still holds each time the request is about to be handed to fetch: once its base is hashed, after a cold desktop token is read, and before the retry of a 403 (`chanFetch`). Otherwise that call rejects with `WriteNotAdmittedError` and that send goes out no more. Each of these takes a turn or more, in which the writer the caller checked can lose the tab: a load that changes its kind, or a close that freezes it.
 export function admittedWrite<T>(admit: () => boolean, send: () => Promise<T>): Promise<T> {
   const prior = pendingWriteAdmission;
   pendingWriteAdmission = admit;
@@ -1122,9 +1109,7 @@ const calls = {
   },
   read: (path: string) => req<FileResponse>("GET", fsRoute(path)),
   readStream: readFileStream,
-  /// Whether `path` is there now, read from a read's status alone: 404 is
-  /// gone, 2xx is there, and any other status or a failed request says
-  /// neither. The body is cancelled unread.
+  /// Whether `path` is there now, read from a read's status alone: 404 is gone, 2xx is there, and any other status or a failed request says neither. The body is cancelled unread.
   probeFile: async (path: string, signal?: AbortSignal): Promise<"present" | "absent" | "unknown"> => {
     try {
       const res = await chanFetch(apiPath(fsRoute(path)), { method: "GET", headers: directAuthHeaders(), signal });
@@ -1135,11 +1120,7 @@ const calls = {
       return "unknown";
     }
   },
-  /// One exchange with the document sync route. Every status comes back
-  /// with its body (`undefined` when that is not JSON), so the caller reads
-  /// a refusal, or an older server's 404, itself; only a failed request or
-  /// the caller's abort rejects. No retry and no deadline of its own: the
-  /// caller owns both.
+  /// One exchange with the document sync route. Every status comes back with its body (`undefined` when that is not JSON), so the caller reads a refusal, or an older server's 404, itself; only a failed request or the caller's abort rejects. No retry and no deadline of its own: the caller owns both.
   docSync: async (body: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown }> => {
     const res = await chanFetch(apiPath("/api/doc/sync"), {
       method: "POST",
@@ -1202,8 +1183,7 @@ const calls = {
   /// the write by its time alone, as it did. Neither hash is sent where the
   /// page has no WebCrypto (a plain-HTTP origin).
   ///
-  /// A call made inside `admittedWrite` is sent only if its admission still
-  /// holds after the hash, and rejects with `WriteNotAdmittedError` otherwise.
+  /// A call made inside `admittedWrite` is sent only while its admission holds as the request is handed to fetch, and rejects with `WriteNotAdmittedError` otherwise.
   write: async (
     path: string,
     content: string,
@@ -1237,7 +1217,6 @@ const calls = {
       else params.set("base_sha256", await sha256Text(loadedText.replace(/\r\n?/g, "\n")));
     }
     if (ifAbsent) params.set("if_absent", "1");
-    if (admit !== null && !admit()) throw new WriteNotAdmittedError();
     const headers = {
       ...directAuthHeaders(),
       "content-type": "text/plain; charset=utf-8",
@@ -1246,7 +1225,7 @@ const calls = {
       method: "PUT",
       headers,
       body: content,
-    });
+    }, admit ?? undefined);
     if (!res.ok) await responseTextError(res);
     return (await res.json()) as FileWriteResponse;
   },

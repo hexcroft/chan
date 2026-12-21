@@ -362,15 +362,26 @@ export function setXhrFactory(factory: XhrFactory | null): void {
   xhrFactory = factory ?? (() => new XMLHttpRequest());
 }
 
+/// The rejection of a request its caller's admission refused just before it was handed to fetch: nothing was sent.
+export class WriteNotAdmittedError extends Error {
+  constructor() {
+    super("write not admitted");
+    this.name = "WriteNotAdmittedError";
+  }
+}
+
 /// The fetch every API call routes through: typed api methods, streaming
 /// NDJSON, and multipart uploads alike. Defaults to the global fetch.
-export function chanFetch(input: string, init: RequestInit = {}): Promise<Response> {
+///
+/// `admit` is asked each time the request is about to be handed to fetch, in the same turn: after a cold desktop token is read and again before the retry of a 403. Where it refuses, the call rejects with `WriteNotAdmittedError` and that send goes out no more.
+export function chanFetch(input: string, init: RequestInit = {}, admit?: () => boolean): Promise<Response> {
   const resume = new URL(input, window.location.href).pathname.endsWith("/api/session/resume");
   if (clientDetached() && !resume) return Promise.reject(new Error("client session detached"));
   init = { ...init, headers: headersWithValue(init.headers, "x-chan-holder", clientHolder()) };
   const method = init.method ?? "GET";
   return withGatewayCsrfRetry(method, (pairs) => {
     if (clientDetached() && !resume) return Promise.reject(new Error("client session detached"));
+    if (admit !== undefined && !admit()) return Promise.reject(new WriteNotAdmittedError());
     if (pairs.length === 0) return fetchImpl(input, init);
     let headers = init.headers;
     for (const [name, value] of pairs) {

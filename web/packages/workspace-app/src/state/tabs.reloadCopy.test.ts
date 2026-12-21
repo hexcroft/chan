@@ -16,8 +16,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { pushFailed } from "../__tests__/replicaPump";
-import { answer, blank, goLive, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { peer, pushFailed } from "../__tests__/replicaPump";
+import { answer, blank, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -25,9 +25,9 @@ import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { classifyStored, RECOVERY_PREFIX } from "./recoveryCodec";
-import { installRecoveryCopies } from "./recoveryCopies.svelte";
+import { installRecoveryCopies, isOwnCopyId } from "./recoveryCopies.svelte";
 import { hubFor, pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, setTabContentByPerson } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, conflictDialog, DOC_DISK_CONFLICT_BODY, forceReloadFromDisk, reloadConflictedTab, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -150,6 +150,47 @@ describe("Reload from disk of a stopped pumped tab", () => {
     });
   });
 
+  test("keeps the replaced text in a copy this page minted, which it offers nowhere", async () => {
+    await stoppedOverUnsentText();
+    const reloading = await askReload();
+    resolveConfirm(true);
+    await reloading.done;
+    await settle();
+
+    const copies: Array<{ text: string; own: boolean }> = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (!key.startsWith(RECOVERY_PREFIX)) continue;
+      const c = classifyStored(key, { raw: localStorage.getItem(key) });
+      if (c.class === "valid" && c.value.kind === "text") copies.push({ text: c.value.text, own: isOwnCopyId(c.value.id) });
+    }
+    expect({ text: hubText(), copies }).toEqual({ text: DISK, copies: [{ text: UNSENT, own: true }] });
+  });
+
+  test("whose install a busy editor refuses keeps the tab's text and no second copy of it", async () => {
+    await stoppedOverUnsentText();
+    let finish: (r: ReturnType<typeof answer>) => void = () => {};
+    vi.spyOn(api, "readStream").mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    const reloading = forceReloadFromDisk(TAB);
+    await settle();
+    const asked = confirmState.message;
+    resolveConfirm(true);
+    await settle();
+    const before = storedTexts();
+    vi.spyOn(hubFor(TAB)!, "busy").mockReturnValue(true);
+    finish(answer(PATH, DISK));
+    await reloading;
+    await settle();
+
+    expect({ asked, before, text: hubText(), stored: storedTexts(), said: notes.at(-1) }).toEqual({
+      asked: KEPT,
+      before: [UNSENT],
+      text: UNSENT,
+      stored: [UNSENT],
+      said: `Reload of ${PATH} was not applied: the tab was edited while it read. The tab keeps its text.`,
+    });
+  });
+
   test("where no copy can be stored when the file's text arrives, installs nothing and keeps the tab's text", async () => {
     await stoppedOverUnsentText();
     const reloading = await askReload();
@@ -209,7 +250,65 @@ describe("Reload from disk of a stopped pumped tab", () => {
   });
 });
 
+/// A live pumped tab holding an edit the server has not taken, with Reload from disk's question open.
+async function liveAsked(): Promise<{ done: Promise<void>; resolves(): unknown[][] }> {
+  resetLayout([blank(TAB)]);
+  await load(TAB, "hello\n");
+  goLive();
+  await settle();
+  await edit(UNSENT);
+  const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(PATH, DISK));
+  const reloading = await askReload();
+  expect(confirmState.message).toBe(DOC_DISK_CONFLICT_BODY);
+  return { done: reloading.done, resolves: () => resolve.mock.calls };
+}
+
+const CHANGED = `Reload from disk of ${PATH} was not applied: the tab changed while the question was open. The tab keeps its text.`;
+
 describe("Reload from disk of a live pumped tab", () => {
+  test("a yes given after the person edited the tab while the question was open sends nothing and keeps the edit", async () => {
+    const asked = await liveAsked();
+    await edit("typed while asked\n");
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ text: hubText(), said: notes.at(-1), resolves: asked.resolves() }).toEqual({
+      text: "typed while asked\n",
+      said: CHANGED,
+      resolves: [],
+    });
+  });
+
+  test("a yes given after another writer's edit reached the tab while the question was open sends nothing", async () => {
+    const asked = await liveAsked();
+    lastDocSocket().deliver(peer(6, { from: 0, insert: "> " }, 1));
+    await settle();
+    const shown = hubText();
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ peerShown: shown.startsWith("> "), text: hubText(), said: notes.at(-1), resolves: asked.resolves() }).toEqual({
+      peerShown: true,
+      text: shown,
+      said: CHANGED,
+      resolves: [],
+    });
+  });
+
+  test("a yes over what the question was asked over names that server text", async () => {
+    const asked = await liveAsked();
+    resolveConfirm(true);
+    await asked.done;
+    await settle();
+
+    expect({ said: notes.includes(CHANGED), resolves: asked.resolves().map((c) => [c[0], c[1], c[2]]) }).toEqual({
+      said: false,
+      resolves: [[PATH, "reload", { version: 1, epoch: L1 }]],
+    });
+  });
+
   test("whose pump stops while the question is open installs nothing, and the tab keeps its text and its stored copy", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
@@ -283,11 +382,43 @@ describe("a load over classic unsaved text that would make a pump its writer", (
     await load(TAB, "hello\n");
     await settle();
 
-    expect({ before, pump: pumpFor(TAB) !== undefined, content: readTab(TAB)!.content, stored: storedTexts() }).toEqual({
+    expect({ before, pump: pumpFor(TAB) !== undefined, content: readTab(TAB)!.content, stored: storedTexts(), said: notes.at(-1) }).toEqual({
       before: [],
       pump: false,
       content: "classic unsaved\n",
       stored: ["classic unsaved\n"],
+      said: `Reload of ${PATH} was not applied: the tab holds unsaved text. The tab keeps its text.`,
     });
+  });
+});
+
+describe("the write conflict's Reload over classic unsaved text", () => {
+  async function reloadInDialog(flags: "off" | "sync over a classic hub" | "sync over no hub"): Promise<{ content: string; pump: boolean; notes: string[] }> {
+    localStorage.removeItem("chan.replica.sync");
+    if (flags !== "sync over a classic hub") localStorage.removeItem("chan.replica");
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    if (flags !== "off") {
+      localStorage.setItem("chan.replica", "1");
+      localStorage.setItem("chan.replica.sync", "1");
+    }
+    await edit("classic unsaved\n");
+    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: TAB, path: PATH, diskConflicted: false });
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, DISK));
+    await reloadConflictedTab();
+    await settle();
+    return { content: readTab(TAB)!.content, pump: pumpFor(TAB) !== undefined, notes };
+  }
+
+  test("takes the file's text with the flags off", async () => {
+    expect(await reloadInDialog("off")).toEqual({ content: DISK, pump: false, notes: [] });
+  });
+
+  test("takes the file's text and binds a pump where replica sync is on over a classic hub", async () => {
+    expect(await reloadInDialog("sync over a classic hub")).toEqual({ content: DISK, pump: true, notes: [] });
+  });
+
+  test("takes the file's text and binds a pump where replica sync is on over a tab with no hub", async () => {
+    expect(await reloadInDialog("sync over no hub")).toEqual({ content: DISK, pump: true, notes: [] });
   });
 });

@@ -17,7 +17,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import type { SaveResult, SyncReply } from "./replica/pump";
 import { pumpFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
-import { attemptInPlaceReopen, clearRecentlyClosedTabsForTest, rekeyTabsForRename, saveTab, setTabContentByPerson } from "./tabs.svelte";
+import { attemptInPlaceReopen, clearRecentlyClosedTabsForTest, rekeyTabsForRename, saveTab, saveTabEdits, setTabContentByPerson } from "./tabs.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -123,6 +123,29 @@ describe("an explicit Save's outcome", () => {
     await saveTab(readTab(TAB)!);
 
     expect(seen()).toEqual({ field, outcome: { result, line } });
+  });
+
+  test("answered as unproved on disk is not saved to a caller that goes on to read the file, and says why", async () => {
+    await pumped();
+    const notes: string[] = [];
+    setNotifyHandler((m) => notes.push(m));
+    vi.spyOn(pumpFor(TAB)!, "save").mockResolvedValue("unproved-concurrent-activity");
+
+    const saved = await saveTabEdits(readTab(TAB)!);
+
+    expect({ saved, notes, status: replicaReading(TAB)?.status, outcome: seen().outcome?.result }).toEqual({
+      saved: false,
+      notes: ["a.md is saved on the server, but other edits reached it meanwhile, so the file is not confirmed to hold its text."],
+      status: "saved",
+      outcome: "unproved-concurrent-activity",
+    });
+  });
+
+  test("answered as saved is saved to a caller that goes on to read the file (control)", async () => {
+    await pumped();
+    vi.spyOn(pumpFor(TAB)!, "save").mockResolvedValue("saved");
+
+    expect(await saveTabEdits(readTab(TAB)!)).toBe(true);
   });
 
   test("held while edits wait ends once they land, with no keystroke", async () => {

@@ -85,6 +85,7 @@
     chooseFirstAttachForTab,
     exportReplicaCopy,
     offerReplicaCopy,
+    replicaCopyGrounds,
     tabLabel,
     type ReplicaExport,
     DOC_OVERWRITE_READ_ONLY,
@@ -747,14 +748,15 @@
   /// only delays the disk write. A flush error and a conflict offer nothing:
   /// the server holds the edits either way, and a Save reports them again.
   ///
-  /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given.
+  /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given: also beside a banner that ranks above that ground's own.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
     const r = replicaReading;
     if (r === null) return null;
     if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
     if (r.missing) return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, copy: true, download: true, close: true };
     if (r.unchecked) {
-      return { text: `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`, download: true };
+      const text = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`;
+      return replicaCopyGrounds(r).length > 0 ? { text, copy: true, download: true } : { text, download: true };
     }
     if (r.recordFailure !== null) {
       return { text: `The server could not record your edits: ${r.recordFailure}. Retrying.`, copy: true, download: true };

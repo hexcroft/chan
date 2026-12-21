@@ -34,7 +34,7 @@ vi.mock("../state/recoveryCopies.svelte", async (importOriginal) => {
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { diskState, errorFrame, flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
-import { answer, blank, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { downloadBytes } from "../api/download";
@@ -272,6 +272,24 @@ describe("the banner of a pumped tab, by its reading", () => {
       unchecked: true,
       banners: [{ text: UNCHECKED, role: "alert", buttons: ["Download"] }],
       line: null,
+    });
+  });
+
+  test("a refused attach over an edit the server could not record offers Save a copy beside Download", async () => {
+    const target = await pumpedTab();
+    await recordFailed();
+    vi.spyOn(api, "probeFile").mockResolvedValue("unknown");
+    const before = docSockets.length;
+    lastDocSocket().onclose?.({ code: 1006 });
+    await settle();
+    for (let spent = 0; docSockets.length === before && spent < 30_000; spent += 50) await vi.advanceTimersByTimeAsync(50);
+    await deliver(hello(), errorFrame("attach-failed"));
+
+    const r = replicaReading(TAB);
+    expect({ recordFailure: r?.recordFailure, unchecked: r?.unchecked, banners: banners(target) }).toEqual({
+      recordFailure: "quota",
+      unchecked: true,
+      banners: [{ text: UNCHECKED, role: "alert", buttons: ["Save a copy", "Download"] }],
     });
   });
 

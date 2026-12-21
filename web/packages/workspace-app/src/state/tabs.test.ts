@@ -93,9 +93,9 @@ import {
   resolveTerminalMetadataRename,
   reopenClosedTab,
   rekeyTabsForRename,
+  renamesFollowed,
   localEditsForTests,
   noteLocalEdit,
-  renamesFollowedForTests,
   reorderTab,
   reloadConflictedTab,
   restoreLayout,
@@ -3123,7 +3123,7 @@ describe("Hybrid side flip", () => {
     const seed = resetLayout(tabs);
     noteLocalEdit("first");
     rekeyTabsForRename("notes/first.md", "notes/renamed.md");
-    const counts = () => ({ edits: localEditsForTests("first"), renames: renamesFollowedForTests("first") });
+    const counts = () => ({ edits: localEditsForTests("first"), renames: renamesFollowed("first") });
     const counted = counts();
     await closeTab(seed.id, "first", { force: true });
     const closed = counts();

@@ -355,7 +355,7 @@ registerLiveSessionKind({
   // keeps the save with its reason on the save line, and nothing is written
   // another way.
   //
-  // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers as a save, and its outcome says it is not proved on disk.
+  // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
   async save(t: FileTab) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
@@ -364,7 +364,7 @@ registerLiveSessionKind({
     const live = liveTabOfLife(t);
     if (live === null || !stillServes(pump)) return "held";
     recordOutcome(live, pump, result);
-    return isHeld(result) ? "held" : "saved";
+    return isHeld(result) ? "held" : result === "unproved-concurrent-activity" ? "unproved" : "saved";
   },
   // A pump lets go only when its hub does: never at a view's leaving or a
   // session's release. A rename takes the tab off the pump's path; the pump
@@ -404,6 +404,10 @@ registerLiveSessionKind({
     return true;
   },
   bufferEnded() {},
+  heldSaveLine(tabId: string) {
+    const live = liveFileTabById(tabId);
+    return live === null ? null : outcomes.get(live.tabLifetimeId)?.held ?? null;
+  },
 });
 
 // ---- the local text -------------------------------------------------------
