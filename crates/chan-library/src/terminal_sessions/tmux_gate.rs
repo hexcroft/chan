@@ -14,8 +14,10 @@ use chan_tmux::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::tmux_connection::{self, Purpose, Step, TmuxConnection, TmuxOrigin, TmuxWork, WorkDone};
-use super::{PtyCommand, TerminalExit, TmuxConnectionId};
+use super::tmux_connection::{
+    self, Purpose, Step, TmuxConnection, TmuxOrigin, TmuxWork, UnsentOutcome, WorkDone,
+};
+use super::{PtyCommand, TerminalExit, TmuxConnectionId, TmuxPaneRef, TmuxRequestError};
 use crate::config::TerminalTmuxConfig;
 
 /// Numbers connections across the process.
@@ -183,8 +185,14 @@ pub(super) struct TmuxGate {
     /// The terminal scrollback setting, which sizes a pane's capture.
     scrollback_mb: u32,
     phase: Phase,
+    /// A socket can attach before tmux starts. It belongs to that first
+    /// connection until the connection ends, even across output recovery.
+    control_id: Option<TmuxConnectionId>,
     /// An earlier answer of allow-for-tab; dies with the session.
     allow_for_tab: bool,
+    /// Permanently closed with its control session; rejects late output and
+    /// stale work completions so no windows publish after close.
+    closed: bool,
     published: watch::Sender<Arc<TmuxConsentSnapshot>>,
     revision: u64,
 }
@@ -199,7 +207,9 @@ impl TmuxGate {
             policy,
             scrollback_mb,
             phase: Phase::Plain,
+            control_id: None,
             allow_for_tab: false,
+            closed: false,
             published,
             revision: 0,
         }
@@ -209,7 +219,7 @@ impl TmuxGate {
     /// on. A connection already in control mode runs on until it ends, and
     /// an open question stands until it is answered or times out.
     pub(super) fn set_policy(&mut self, policy: TerminalTmuxConfig) {
-        self.client.arm(policy.enabled);
+        self.client.arm(policy.enabled && !self.closed);
         self.policy = policy;
     }
 
@@ -228,7 +238,6 @@ impl TmuxGate {
     }
 
     /// The connection, while connected.
-    #[cfg(test)]
     pub(super) fn connection(&self) -> Option<&TmuxConnection> {
         match &self.phase {
             Phase::Connected { connection, .. } => Some(connection),
@@ -236,33 +245,76 @@ impl TmuxGate {
         }
     }
 
+    /// The active connection generation id while connected.
+    pub(super) fn active_connection_id(&self) -> Option<TmuxConnectionId> {
+        self.connection().map(TmuxConnection::id)
+    }
+
+    /// Reserve an id for the current or next client without starting it.
+    pub(super) fn control_id(&mut self) -> TmuxConnectionId {
+        *self.control_id.get_or_insert_with(|| {
+            TmuxConnectionId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed))
+        })
+    }
+
     /// The registry answered a piece of the connection's work.
     pub(super) fn work_done(&mut self, done: WorkDone, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
-        if let Phase::Connected { connection, .. } = &mut self.phase {
-            let steps = connection.on_work_done(done);
-            if let Err(error) = drive(&mut self.client, connection, steps, &mut actions) {
-                self.end_control(
-                    &format!("tmux control mode ended: {error}"),
-                    &mut actions,
-                    now,
-                );
+        let same_connection = matches!(
+            &self.phase,
+            Phase::Connected { connection, .. } if connection.id() == done.connection()
+        );
+        if same_connection {
+            if let Phase::Connected { connection, .. } = &mut self.phase {
+                let steps = connection.on_work_done(done);
+                if let Err(error) = drive(&mut self.client, connection, steps, &mut actions) {
+                    self.end_control(
+                        &format!("tmux control mode ended: {error}"),
+                        &mut actions,
+                        now,
+                    );
+                }
+            }
+        } else {
+            // The connection ended or was replaced before this completion
+            // landed: roll back any stale window row, pending reservation, or
+            // mirror session without terminating the real tmux pane.
+            match done {
+                WorkDone::WindowMinted {
+                    window_id: Some(window_id),
+                    ..
+                } => {
+                    actions.push(Action::Work(TmuxWork::RemoveWindow { window_id }));
+                }
+                WorkDone::PaneAdded { session, .. } => {
+                    actions.push(Action::Work(TmuxWork::RetirePane { session }));
+                }
+                WorkDone::WindowMinted {
+                    window_id: None, ..
+                }
+                | WorkDone::PaneRefused { .. }
+                | WorkDone::PaneWindowClosed { .. } => {}
             }
         }
         self.publish_status_if_dirty(&mut actions);
         actions
     }
 
-    /// A client's request of the connection. Nothing happens without one,
-    /// or for a window tmux has not listed.
-    pub(super) fn request(&mut self, request: TmuxRequest, now: Instant) -> Vec<Action> {
+    /// A client's request of the connection, reporting submission refusal when
+    /// no connection is live, the pending command queue is full, or the stream
+    /// refuses the command.
+    pub(super) fn try_request(
+        &mut self,
+        request: TmuxRequest,
+        now: Instant,
+    ) -> (Vec<Action>, Result<(), TmuxRequestError>) {
         let mut actions = Vec::new();
         tracing::debug!(
             ?request,
             connected = matches!(self.phase, Phase::Connected { .. }),
             "tmux request at the gate"
         );
-        if let Phase::Connected { connection, .. } = &mut self.phase {
+        let outcome = if let Phase::Connected { connection, .. } = &mut self.phase {
             let steps = match request {
                 TmuxRequest::OpenWindow { window } => match WindowId::parse(&window) {
                     Some(window) => connection.open_window(window),
@@ -295,28 +347,51 @@ impl TmuxGate {
                 TmuxRequest::Detach => vec![Step::Submit(Command::Detach, Purpose::Fire)],
                 TmuxRequest::End => vec![Step::Submit(Command::KillServer, Purpose::Fire)],
             };
-            if let Err(error) = drive(&mut self.client, connection, steps, &mut actions) {
-                self.end_control(
-                    &format!("tmux control mode ended: {error}"),
-                    &mut actions,
-                    now,
-                );
+            match drive(&mut self.client, connection, steps, &mut actions) {
+                Ok(report) if report.too_many_pending => Err(TmuxRequestError::TooManyPending),
+                Ok(report) if report.bad_argument.is_some() => Err(TmuxRequestError::BadArgument(
+                    report.bad_argument.unwrap_or_default(),
+                )),
+                Ok(_) => Ok(()),
+                Err(error) => {
+                    let msg = error.to_string();
+                    self.end_control(
+                        &format!("tmux control mode ended: {error}"),
+                        &mut actions,
+                        now,
+                    );
+                    Err(TmuxRequestError::Closed(msg))
+                }
             }
-        }
+        } else {
+            Err(TmuxRequestError::NotFound)
+        };
         self.publish_status_if_dirty(&mut actions);
-        actions
+        (actions, outcome)
     }
 
-    /// A pane session's command, from the gateway thread.
+    /// A client's request of the connection. Nothing happens without one,
+    /// or for a window tmux has not listed.
+    #[cfg(test)]
+    pub(super) fn request(&mut self, request: TmuxRequest, now: Instant) -> Vec<Action> {
+        self.try_request(request, now).0
+    }
+
+    /// A pane session's command, from the gateway thread. Both the active
+    /// connection id and the pane's incarnation are validated atomically under
+    /// the gate lock before forwarding any command to tmux.
     pub(super) fn pane_command(
         &mut self,
-        pane: PaneId,
+        target: TmuxPaneRef,
         command: PtyCommand,
         now: Instant,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Phase::Connected { connection, .. } = &mut self.phase {
-            let steps = connection.on_pane_command(pane, command);
+            if connection.id() != target.connection {
+                return actions;
+            }
+            let steps = connection.on_pane_command(target.pane, target.incarnation, command);
             if let Err(error) = drive(&mut self.client, connection, steps, &mut actions) {
                 self.end_control(
                     &format!("tmux control mode ended: {error}"),
@@ -340,6 +415,16 @@ impl TmuxGate {
         actions
     }
 
+    /// The control session closed explicitly: invalidate the active connection
+    /// generation immediately and disarm the parser so neither queued work nor
+    /// trailing output can publish new windows after close.
+    pub(super) fn control_closed(&mut self) -> Vec<Action> {
+        self.closed = true;
+        let actions = self.control_exited();
+        self.client.arm(false);
+        actions
+    }
+
     /// End the connection's panes and windows, if there is one, and tell
     /// the host it ended, after them, so its record and its control window
     /// go once nothing of it is left.
@@ -350,7 +435,10 @@ impl TmuxGate {
                     actions.push(action);
                 }
             }
-            actions.push(Action::Work(TmuxWork::Ended));
+            actions.push(Action::Work(TmuxWork::Ended {
+                connection: connection.id(),
+            }));
+            self.control_id = None;
         }
     }
 
@@ -389,6 +477,10 @@ impl TmuxGate {
         foreground: impl FnOnce() -> Foreground,
     ) -> Fed {
         let mut fed = Fed::default();
+        if self.closed {
+            fed.passthrough.extend_from_slice(bytes);
+            return fed;
+        }
         if let Phase::Asking { held_bytes, .. } = &mut self.phase {
             *held_bytes += bytes.len();
             if *held_bytes > HELD_BYTES_MAX {
@@ -566,8 +658,7 @@ impl TmuxGate {
                         .and_then(|text| Version::parse(&text));
                     match version {
                         Some(version) if version >= VERSION_FLOOR => {
-                            let id =
-                                TmuxConnectionId(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
+                            let id = self.control_id();
                             let title = origin.control_title();
                             let (mut connection, rx) = TmuxConnection::new(
                                 id,
@@ -696,7 +787,7 @@ impl TmuxGate {
 
     fn reset(&mut self) {
         self.client = Client::new(Limits::default());
-        self.client.arm(self.policy.enabled);
+        self.client.arm(self.policy.enabled && !self.closed);
         self.phase = Phase::Plain;
     }
 
@@ -719,9 +810,17 @@ impl TmuxGate {
             return;
         }
         actions.push(Action::Work(TmuxWork::Status {
+            connection: connection.id(),
             status: connection.status(),
         }));
     }
+}
+
+/// Non-fatal submission refusals recorded by [`drive`].
+#[derive(Debug, Default)]
+struct DriveReport {
+    too_many_pending: bool,
+    bad_argument: Option<String>,
 }
 
 /// Submit the connection's commands through the client and collect its
@@ -733,7 +832,8 @@ fn drive(
     connection: &mut TmuxConnection,
     steps: Vec<Step>,
     actions: &mut Vec<Action>,
-) -> Result<(), chan_tmux::Error> {
+) -> Result<DriveReport, chan_tmux::Error> {
+    let mut report = DriveReport::default();
     for step in steps {
         match step {
             Step::Action(action) => actions.push(action),
@@ -746,18 +846,28 @@ fn drive(
                     if let Command::SendKeys { pane, bytes } = command {
                         connection.backlog(pane, bytes);
                     } else {
-                        tracing::debug!(?purpose, "tmux command queue full; not sent");
-                        connection.unsent(purpose);
+                        match connection.unsent(purpose) {
+                            UnsentOutcome::Deferred => {
+                                tracing::debug!(?purpose, "tmux command queue full; deferred");
+                            }
+                            UnsentOutcome::Refused => {
+                                tracing::debug!(?purpose, "tmux command queue full; not sent");
+                                report.too_many_pending = true;
+                            }
+                        }
                     }
                 }
                 Err(chan_tmux::Error::BadArgument(what)) => {
                     tracing::warn!(what, ?purpose, "tmux command refused");
+                    if report.bad_argument.is_none() {
+                        report.bad_argument = Some(what.to_owned());
+                    }
                 }
                 Err(error) => return Err(error),
             },
         }
     }
-    Ok(())
+    Ok(report)
 }
 
 /// The program a process name names: its first word, since a program that
@@ -1109,7 +1219,7 @@ mod tests {
     /// The status the host is handed last among `actions`, if any.
     fn last_status(actions: &[Action]) -> Option<tmux_connection::TmuxConnectionStatus> {
         actions.iter().rev().find_map(|a| match a {
-            Action::Work(TmuxWork::Status { status }) => Some(status.clone()),
+            Action::Work(TmuxWork::Status { status, .. }) => Some(status.clone()),
             _ => None,
         })
     }
@@ -1118,7 +1228,7 @@ mod tests {
     fn ended_at(actions: &[Action]) -> Option<usize> {
         actions
             .iter()
-            .position(|a| matches!(a, Action::Work(TmuxWork::Ended)))
+            .position(|a| matches!(a, Action::Work(TmuxWork::Ended { .. })))
     }
 
     #[test]
@@ -1185,8 +1295,10 @@ mod tests {
             }]
         );
         // The host's answer and a rename land in it.
+        let conn_id = gate.active_connection_id().expect("connected");
         let actions = gate.work_done(
             WorkDone::WindowMinted {
+                connection: conn_id,
                 key: WindowId(5),
                 window_id: Some("w-1".into()),
             },
@@ -1582,5 +1694,232 @@ mod tests {
         let closed = rx.borrow_and_update().clone();
         assert_eq!(closed.revision, 2);
         assert!(closed.question.is_none());
+    }
+
+    #[test]
+    fn stale_work_done_rolls_back_window_mint_after_exit_or_reconnect() {
+        let now = Instant::now();
+        let mut gate = TmuxGate::new(policy(true, &[]), 10);
+        gate.feed(&entry(), now, tmux);
+        gate.feed(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+            now,
+            tmux,
+        );
+        let first_conn = gate.active_connection_id().expect("first connection");
+
+        // After exit, a late WindowMinted for the ended connection emits RemoveWindow.
+        gate.feed(b"%exit\r\n\x1b\\", now, tmux);
+        assert!(gate.active_connection_id().is_none());
+        let rollback = gate.work_done(
+            WorkDone::WindowMinted {
+                connection: first_conn,
+                key: WindowId(1),
+                window_id: Some("w-stale".into()),
+            },
+            now,
+        );
+        assert!(
+            rollback.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::RemoveWindow { window_id }) if window_id == "w-stale"
+            )),
+            "disconnected gate must emit RemoveWindow for stale WindowMinted: {rollback:?}"
+        );
+
+        // Even after a replacement connection connects and adds the same
+        // tmux window id, a completion carrying the old connection id must
+        // still roll back rather than bind into the new connection.
+        gate.feed(&entry(), now, tmux);
+        gate.feed(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+            now,
+            tmux,
+        );
+        let second_conn = gate.active_connection_id().expect("second connection");
+        assert_ne!(first_conn, second_conn);
+        let added = gate.feed(b"%window-add @1\r\n", now, tmux);
+        assert!(
+            added.actions.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::MintWindow { connection, key, .. })
+                    if *connection == second_conn && *key == WindowId(1)
+            )),
+            "second connection must request mint for @1: {:?}",
+            added.actions
+        );
+        let stale_reconnect = gate.work_done(
+            WorkDone::WindowMinted {
+                connection: first_conn,
+                key: WindowId(1),
+                window_id: Some("w-stale-2".into()),
+            },
+            now,
+        );
+        assert!(
+            stale_reconnect.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::RemoveWindow { window_id }) if window_id == "w-stale-2"
+            )),
+            "new connection must roll back stale generation WindowMinted: {stale_reconnect:?}"
+        );
+        let second_window = gate
+            .connection()
+            .expect("second connection active")
+            .status()
+            .windows
+            .into_iter()
+            .find(|w| w.id == "@1")
+            .expect("second connection must keep @1");
+        assert_eq!(
+            second_window.chan_window, None,
+            "stale WindowMinted must not bind into second connection's @1"
+        );
+        let live_mint = gate.work_done(
+            WorkDone::WindowMinted {
+                connection: second_conn,
+                key: WindowId(1),
+                window_id: Some("w-live".into()),
+            },
+            now,
+        );
+        assert!(
+            !live_mint
+                .iter()
+                .any(|action| matches!(action, Action::Work(TmuxWork::RemoveWindow { .. }))),
+            "current connection WindowMinted must not roll back: {live_mint:?}"
+        );
+        let bound_window = gate
+            .connection()
+            .expect("second connection active")
+            .status()
+            .windows
+            .into_iter()
+            .find(|w| w.id == "@1")
+            .expect("second connection must keep @1");
+        assert_eq!(
+            bound_window.chan_window.as_deref(),
+            Some("w-live"),
+            "current connection WindowMinted must bind @1"
+        );
+    }
+
+    #[test]
+    fn try_request_propagates_too_many_pending_and_not_found() {
+        let now = Instant::now();
+        let mut gate = TmuxGate::new(policy(true, &[]), 10);
+        assert_eq!(
+            gate.try_request(TmuxRequest::Detach, now).1,
+            Err(TmuxRequestError::NotFound)
+        );
+        gate.feed(&entry(), now, tmux);
+        let startup = gate.feed(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+            now,
+            tmux,
+        );
+        let startup_cmds = writes(&startup.actions).len();
+        let replies: String = (0..startup_cmds)
+            .map(|i| format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n", n = 4 + i))
+            .collect();
+        gate.feed(replies.as_bytes(), now, tmux);
+
+        for i in 0..256 {
+            let (actions, res) = gate.try_request(TmuxRequest::NewWindow, now);
+            assert_eq!(res, Ok(()), "NewWindow #{i} should fit in queue");
+            assert_eq!(writes(&actions).len(), 1);
+        }
+        let (detach_actions, detach_res) = gate.try_request(TmuxRequest::Detach, now);
+        assert_eq!(detach_res, Err(TmuxRequestError::TooManyPending));
+        assert!(
+            writes(&detach_actions).is_empty(),
+            "refused Detach must emit no PTY write"
+        );
+    }
+
+    #[test]
+    fn try_request_accepts_open_window_with_deferred_list_panes_while_refusing_saturated_detach() {
+        let now = Instant::now();
+        let mut gate = TmuxGate::new(policy(true, &[]), 10);
+        gate.feed(&entry(), now, tmux);
+        let startup = gate.feed(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+            now,
+            tmux,
+        );
+        let startup_cmds = writes(&startup.actions).len();
+        let mut seq = 4u64;
+        for _ in 0..startup_cmds - 1 {
+            let reply = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+            gate.feed(reply.as_bytes(), now, tmux);
+            seq += 1;
+        }
+        // Answer list-windows with 10 windows so @8 and @9 sit past WINDOW_CAP (8).
+        let mut list = format!("%begin 2 {seq} 1\r\n");
+        for i in 0..10 {
+            list.push_str(&format!(
+                "@{i} b25d,80x24,0,0,{i} b25d,80x24,0,0,{i} - w{i}\r\n"
+            ));
+        }
+        list.push_str(&format!("%end 2 {seq} 1\r\n"));
+        seq += 1;
+        let listed = gate.feed(list.as_bytes(), now, tmux);
+        let list_panes_count = writes(&listed.actions).len();
+        assert_eq!(list_panes_count, 8, "initial 8 windows submit list-panes");
+        for _ in 0..list_panes_count {
+            let reply = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+            gate.feed(reply.as_bytes(), now, tmux);
+            seq += 1;
+        }
+
+        // Fill all 256 pending command slots.
+        for i in 0..256 {
+            let (actions, res) = gate.try_request(TmuxRequest::NewWindow, now);
+            assert_eq!(res, Ok(()), "NewWindow #{i} should fit in queue");
+            assert_eq!(writes(&actions).len(), 1);
+        }
+
+        // OpenWindow queues MintWindow and defers ListPanes(@9): must succeed, not return TooManyPending.
+        let (open_actions, open_res) = gate.try_request(
+            TmuxRequest::OpenWindow {
+                window: "@9".into(),
+            },
+            now,
+        );
+        assert_eq!(
+            open_res,
+            Ok(()),
+            "accepted OpenWindow with deferred ListPanes must not return TooManyPending"
+        );
+        assert!(
+            open_actions.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::MintWindow { key, .. }) if *key == WindowId(9)
+            )),
+            "OpenWindow must still emit MintWindow for @9: {open_actions:?}"
+        );
+        assert!(
+            writes(&open_actions).is_empty(),
+            "saturated OpenWindow must defer ListPanes rather than writing immediately"
+        );
+
+        // Unsent Detach on the same saturated queue must still return TooManyPending.
+        let (detach_actions, detach_res) = gate.try_request(TmuxRequest::Detach, now);
+        assert_eq!(detach_res, Err(TmuxRequestError::TooManyPending));
+        assert!(
+            writes(&detach_actions).is_empty(),
+            "refused Detach must emit no PTY write"
+        );
+
+        // Free one slot: deferred ListPanes(@9) submits automatically.
+        let free_one = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+        let after_free = gate.feed(free_one.as_bytes(), now, tmux);
+        assert!(
+            writes(&after_free.actions)
+                .iter()
+                .any(|cmd| cmd.starts_with(b"list-panes -t @9 ")),
+            "deferred ListPanes(@9) must submit once a pending slot frees: {:?}",
+            writes(&after_free.actions)
+        );
     }
 }

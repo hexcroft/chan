@@ -24,7 +24,8 @@ use crate::terminal_sessions::{
     AttachHandle, CloseReason, CreateError, CreateOptions, OutputFlow, ProgramReading,
     ProgramStatusSnapshot, QueuedMessagePreview, RestartOverrides, SessionEvent, SessionLifecycle,
     TerminalExit, TerminalPlacement, TerminalScreen, TmuxAnswer, TmuxConsentSnapshot, TmuxPaneRef,
-    TmuxRequest, ALT_SCREEN_ATTACH_PRELUDE, DEFAULT_TERMINAL_GROUP, NO_PROGRESS_LIMIT,
+    TmuxRequest, TmuxRequestError, ALT_SCREEN_ATTACH_PRELUDE, DEFAULT_TERMINAL_GROUP,
+    NO_PROGRESS_LIMIT,
 };
 
 #[path = "terminal_socket.rs"]
@@ -693,8 +694,10 @@ pub async fn api_create_terminal(
 /// connection `session` belongs to, from a client with no socket to it at
 /// hand: Cmd+T in a tmux window asks for a new window, the close prompt's
 /// Detach drops the connection. A pane session's request reaches the control
-/// session that holds its connection; a request with no connection changes
-/// nothing. `404` for an unknown session.
+/// session that holds its connection. Returns `204` on acceptance, `404` when
+/// the session or live connection is absent, `503` when the tmux pending
+/// command queue is full, `400` on invalid arguments, and `409` when the
+/// control stream is closed.
 pub async fn api_terminal_tmux_request(
     State(state): State<Arc<AppState>>,
     AxumPath(session): AxumPath<String>,
@@ -706,10 +709,20 @@ pub async fn api_terminal_tmux_request(
             "invalid tmux request: a JSON body with a request is required".into(),
         );
     };
-    if state.terminal_sessions.tmux_request(&session, request) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        err(StatusCode::NOT_FOUND, "terminal session not found".into())
+    match state.terminal_sessions.try_tmux_request(&session, request) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(TmuxRequestError::NotFound) => {
+            err(StatusCode::NOT_FOUND, "terminal session not found".into())
+        }
+        Err(TmuxRequestError::TooManyPending) => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            TmuxRequestError::TooManyPending.to_string(),
+        ),
+        Err(TmuxRequestError::BadArgument(msg)) => err(StatusCode::BAD_REQUEST, msg),
+        Err(TmuxRequestError::Closed(msg)) => err(
+            StatusCode::CONFLICT,
+            format!("tmux connection unavailable: {msg}"),
+        ),
     }
 }
 
@@ -2296,6 +2309,111 @@ mod tests {
                 "{method} {path}: {message:?}, expected {sentence:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn api_terminal_tmux_request_returns_503_when_saturated_404_when_missing_and_204_when_unsaturated(
+    ) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let state = crate::state::test_support::make_test_state(false);
+        let app = crate::terminal_router(Arc::clone(&state));
+
+        let post = |path: &str, body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+
+        // Missing session maps NotFound -> 404.
+        let missing_resp = app
+            .clone()
+            .oneshot(post(
+                "/api/terminals/missing-session/tmux-request",
+                r#"{"request":"detach"}"#,
+            ))
+            .await
+            .unwrap();
+        let missing_msg = refusal_message(missing_resp, StatusCode::NOT_FOUND).await;
+        assert_eq!(missing_msg, "terminal session not found");
+
+        // Saturated session: 256 pending new-window commands fill the queue,
+        // then detach must return 503 SERVICE_UNAVAILABLE (not 404) and emit no
+        // detach-client.
+        let (sat_id, sat_rx) = state
+            .terminal_sessions
+            .connect_tmux_control_for_test("term-sat");
+        for i in 0..256 {
+            let resp = app
+                .clone()
+                .oneshot(post(
+                    &format!("/api/terminals/{sat_id}/tmux-request"),
+                    r#"{"request":"new-window"}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NO_CONTENT,
+                "new-window #{i} must fit in pending queue"
+            );
+        }
+        let mut drained = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while drained < 256 && std::time::Instant::now() < deadline {
+            if sat_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_ok()
+            {
+                drained += 1;
+            }
+        }
+        assert_eq!(drained, 256);
+
+        let sat_detach = app
+            .clone()
+            .oneshot(post(
+                &format!("/api/terminals/{sat_id}/tmux-request"),
+                r#"{"request":"detach"}"#,
+            ))
+            .await
+            .unwrap();
+        let sat_msg = refusal_message(sat_detach, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(
+            sat_msg,
+            "tmux command queue is full; try again once pending commands finish"
+        );
+        assert!(
+            sat_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "refused saturated Detach must not emit detach-client"
+        );
+
+        // Unsaturated session maps Ok(()) -> 204 and emits detach-client.
+        let (ok_id, ok_rx) = state
+            .terminal_sessions
+            .connect_tmux_control_for_test("term-ok");
+        let ok_detach = app
+            .clone()
+            .oneshot(post(
+                &format!("/api/terminals/{ok_id}/tmux-request"),
+                r#"{"request":"detach"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_detach.status(), StatusCode::NO_CONTENT);
+        let written = ok_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("unsaturated detach must emit detach-client");
+        assert_eq!(written, b"detach-client\n");
+
+        state.terminal_sessions.close_all(CloseReason::Shutdown);
     }
 
     #[tokio::test]

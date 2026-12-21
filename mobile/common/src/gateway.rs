@@ -184,12 +184,15 @@ pub struct FetchEffect {
 pub(crate) type TransportInvalidateHook =
     Arc<dyn Fn(&str, crate::wireguard::RouteChange) + Send + Sync>;
 
+pub(crate) type TransportReconciledHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Process-wide gateway runtime map. Lives in [`AppState`] and is shared
 /// with the config registry for its live-state projection.
 #[derive(Default)]
 pub struct GatewayManager {
     pub(crate) fabric: std::sync::OnceLock<Arc<crate::wireguard::Fabric>>,
     pub(crate) transport_invalidate: std::sync::OnceLock<TransportInvalidateHook>,
+    pub(crate) transport_reconciled: std::sync::OnceLock<TransportReconciledHook>,
     state: Mutex<GatewayState>,
     #[cfg(test)]
     after_cancel_intent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -206,7 +209,28 @@ impl GatewayManager {
             invalidate(id, change);
         }
     }
+
+    pub(crate) fn notify_transport_reconciled(&self, id: &str) {
+        if let Some(reconciled) = self.transport_reconciled.get() {
+            reconciled(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_state_for_test(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_state_for_test(&self) -> GatewayStateLockGuard<'_> {
+        GatewayStateLockGuard(self.state.lock().unwrap())
+    }
 }
+
+#[cfg(test)]
+pub(crate) struct GatewayStateLockGuard<'a>(
+    #[allow(dead_code)] std::sync::MutexGuard<'a, GatewayState>,
+);
 
 #[derive(Default)]
 struct GatewayState {
@@ -1297,7 +1321,7 @@ fn publish_discovery<R: tauri::Runtime>(
     }
     let (title, msg) = match result {
         Ok(discovery) => {
-            if let Some(fabric) = state.gateway_manager.fabric.get() {
+            let reconciled = if let Some(fabric) = state.gateway_manager.fabric.get() {
                 let mut config = store.get().map_err(|error| error.to_string())?;
                 let gateway = config
                     .gateways
@@ -1318,6 +1342,19 @@ fn publish_discovery<R: tauri::Runtime>(
                     fabric.route_change(gateway_id, &prepared, gateway.enabled),
                 );
                 fabric.reconcile(&gateway, prepared)?;
+                true
+            } else {
+                false
+            };
+            // Drop both locks before transport_reconciled notifies recovery listeners
+            // so the store -> gateway_manager.state domain stays disjoint from
+            // recovery_event_lock.
+            drop(live);
+            drop(store);
+            if reconciled {
+                state
+                    .gateway_manager
+                    .notify_transport_reconciled(gateway_id);
             }
             return Ok(Some(discovery));
         }
@@ -1860,12 +1897,73 @@ pub(super) fn fail_gateway_signin<R: tauri::Runtime>(
 
 /// Pause or resume roster polling on mobile. Ticks skip their fetch while
 /// suspended; the loop itself keeps sleeping, so resume needs no restart.
+#[cfg(test)]
 pub(super) fn set_roster_poll_suspended(state: &Arc<AppState>, suspended: bool) {
     let mut live = state.gateway_manager.state.lock().unwrap();
     if suspended {
         live.suspend_generation = live.suspend_generation.wrapping_add(1);
     }
     live.suspended = suspended;
+}
+
+/// Pause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` when the platform backgrounds the app.
+pub(super) fn pause_polls_for_suspend(state: &Arc<AppState>) {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    live.suspend_generation = live.suspend_generation.wrapping_add(1);
+    live.suspended = true;
+    state.devserver_feed.set_focused(false);
+}
+
+/// Pause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` only while `token` has not been cancelled.
+///
+/// Serializing the token check and pause under `gateway_manager.state` prevents
+/// a stale listener-retry caller from overtaking a concurrent foreground resume
+/// unpause while keeping `gateway_manager.state` disjoint from
+/// `recovery_event_lock`.
+pub(super) fn pause_polls_if_token_active(
+    state: &Arc<AppState>,
+    token: &CancellationToken,
+) -> bool {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    if token.is_cancelled() {
+        return false;
+    }
+    live.suspend_generation = live.suspend_generation.wrapping_add(1);
+    live.suspended = true;
+    state.devserver_feed.set_focused(false);
+    true
+}
+
+/// Unpause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` while the foreground suspend epoch and fabric resume
+/// ticket are still current.
+pub(super) fn unpause_polls_if_foreground(
+    state: &Arc<AppState>,
+    expected_suspend_epoch: u64,
+    expected_fabric_epoch: Option<u64>,
+) -> bool {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != expected_suspend_epoch
+        || state
+            .gateway_manager
+            .fabric
+            .get()
+            .zip(expected_fabric_epoch)
+            .is_some_and(|(fabric, epoch)| fabric.resume_ticket() != epoch)
+    {
+        return false;
+    }
+    live.suspended = false;
+    state.devserver_feed.set_focused(true);
+    true
 }
 
 /// Whether mobile background suspension currently pauses background polling.
@@ -4421,6 +4519,76 @@ pub(crate) mod tests {
         assert!(!fixture.attempt.credentials_kept());
         assert!(auth::load_gateway_pat(&origin).unwrap().is_none());
         assert_eq!(revoking.available_permits(), 0, "exactly one revoke");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_discovery_releases_store_and_gateway_state_before_transport_reconciled() {
+        let (origin, server) = spawn_gateway_stub(false).await;
+        let (_dir, state) = pat_load_test_state(&origin);
+        let fabric = crate::wireguard::Fabric::bind().await.unwrap();
+        fabric.set_capability(Ok(()));
+        assert!(state.gateway_manager.fabric.set(fabric).is_ok());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(bool, bool)>();
+        let state_for_hook = Arc::clone(&state);
+        assert!(state
+            .gateway_manager
+            .transport_reconciled
+            .set(Arc::new(move |_| {
+                let store_free = state_for_hook.store.try_lock().is_ok();
+                let gw_free = state_for_hook.gateway_manager.try_lock_state_for_test();
+                let _ = entered_tx.send((store_free, gw_free));
+                let _events = state_for_hook.recovery_event_lock.lock().unwrap();
+            }))
+            .is_ok());
+
+        let attempt = begin_connect(&state, "gw-keychain")
+            .unwrap()
+            .expect("connect attempt admitted");
+        let discovery = devserver::discover_gateway(&origin).await;
+        let app = tauri::test::mock_app();
+
+        // Hold recovery_event_lock while publish_discovery runs on a worker
+        // thread so transport_reconciled blocks on it after releasing store
+        // and gateway_manager.state.
+        let events_guard = state.recovery_event_lock.lock().unwrap();
+        let app_handle = app.handle().clone();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            publish_discovery(
+                &app_handle,
+                &worker_state,
+                "gw-keychain",
+                "test",
+                &attempt.attempt,
+                discovery,
+            )
+        });
+
+        let (store_free, gw_free) = entered_rx.recv_timeout(Duration::from_secs(5)).expect(
+            "publish_discovery must reach transport_reconciled while recovery_event_lock is held",
+        );
+        assert!(
+            store_free,
+            "store must be released before transport_reconciled"
+        );
+        assert!(
+            gw_free,
+            "gateway_manager.state must be released before transport_reconciled"
+        );
+        assert!(
+            state.store.try_lock().is_ok(),
+            "store must stay free while transport_reconciled waits on recovery_event_lock"
+        );
+        assert!(
+            state.gateway_manager.try_lock_state_for_test(),
+            "gateway_manager.state must stay free while transport_reconciled waits on recovery_event_lock"
+        );
+
+        drop(events_guard);
+        let outcome = worker.join().expect("worker did not panic").unwrap();
+        assert!(outcome.is_some());
         server.abort();
     }
 }

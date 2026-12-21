@@ -675,7 +675,15 @@ async fn window_new_reports_success_timeout_and_refusal_on_the_right_streams() {
     let case = Case {
         name: "window hide",
         args: &["window", "hide", "w-existing"],
-        request: |request| matches!(request, ControlRequest::WindowHide { id } if id == "w-existing"),
+        request: |request| {
+            matches!(
+                request,
+                ControlRequest::WindowHide {
+                    id,
+                    cancel_on_eof: true,
+                } if id == "w-existing"
+            )
+        },
         ..case
     };
     let run = run_cs_response(
@@ -684,13 +692,121 @@ async fn window_new_reports_success_timeout_and_refusal_on_the_right_streams() {
             message: "window operation timed out".into(),
         },
         &[],
-        Answer::AfterClientEof,
+        Answer::WhileClientOpen,
     )
     .await;
     assert!((case.request)(&run.request), "{:?}", run.request);
     assert_eq!(run.output.status.code(), Some(1));
     assert!(run.output.stdout.is_empty());
     assert_eq!(run.output.stderr, b"Error: window operation timed out\n");
+}
+
+#[tokio::test]
+async fn window_rm_and_hide_opt_in_to_client_eof_cancellation() {
+    for (name, args, expected_force) in [
+        ("window rm", &["window", "rm", "w-target"][..], false),
+        (
+            "window rm --force",
+            &["window", "rm", "--force", "w-target"][..],
+            true,
+        ),
+    ] {
+        let case = Case {
+            name,
+            args,
+            noun: name,
+            env: &[],
+            reply: "removed window w-target",
+            pretty: "",
+            markdown: "",
+            request: |_| true,
+        };
+        let run = run_cs(&case, case.reply, &[], Answer::WhileClientOpen).await;
+        assert!(
+            run.output.status.success(),
+            "{name}: exit {:?}, stderr: {}",
+            run.output.status,
+            String::from_utf8_lossy(&run.output.stderr)
+        );
+        assert!(
+            matches!(
+                &run.request,
+                ControlRequest::WindowClose {
+                    id,
+                    force,
+                    cancel_on_eof: true,
+                } if id == "w-target" && *force == expected_force
+            ),
+            "{name}: unexpected request {:?}",
+            run.request
+        );
+        assert_eq!(
+            run.request_json.get("cancel_on_eof"),
+            Some(&serde_json::Value::Bool(true)),
+            "{name}: {}",
+            run.request_json
+        );
+        assert_eq!(run.output.stdout, b"removed window w-target\n");
+        assert!(run.output.stderr.is_empty());
+    }
+
+    let hide = Case {
+        name: "window hide",
+        args: &["window", "hide", "w-target"],
+        noun: "window hide",
+        env: &[],
+        reply: "hid window w-target",
+        pretty: "",
+        markdown: "",
+        request: |request| {
+            matches!(
+                request,
+                ControlRequest::WindowHide {
+                    id,
+                    cancel_on_eof: true,
+                } if id == "w-target"
+            )
+        },
+    };
+    let run = run_cs(&hide, hide.reply, &[], Answer::WhileClientOpen).await;
+    assert!(
+        run.output.status.success(),
+        "window hide: exit {:?}, stderr: {}",
+        run.output.status,
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    assert!((hide.request)(&run.request), "{:?}", run.request);
+    assert_eq!(
+        run.request_json.get("cancel_on_eof"),
+        Some(&serde_json::Value::Bool(true)),
+        "window hide: {}",
+        run.request_json
+    );
+    assert_eq!(run.output.stdout, b"hid window w-target\n");
+    assert!(run.output.stderr.is_empty());
+
+    // `window open` stays one-shot and half-closes after writing its request.
+    let open = Case {
+        name: "window open",
+        args: &["window", "open", "w-target"],
+        noun: "window open",
+        env: &[],
+        reply: "opened window w-target",
+        pretty: "",
+        markdown: "",
+        request: |request| matches!(request, ControlRequest::WindowOpen { id } if id == "w-target"),
+    };
+    let run = run_cs(&open, open.reply, &[], Answer::AfterClientEof).await;
+    assert!(
+        run.output.status.success(),
+        "window open: exit {:?}, stderr: {}",
+        run.output.status,
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    assert!((open.request)(&run.request), "{:?}", run.request);
+    assert!(run.request_json.get("cancel_on_eof").is_none());
+    assert_eq!(run.output.stdout, b"opened window w-target\n");
+    assert!(run.output.stderr.is_empty());
 }
 
 #[tokio::test]

@@ -99,6 +99,10 @@ pub(crate) mod tests {
             names,
             vec![
                 "allow-abandon-devserver-for-window",
+                "allow-close-preflight-ack",
+                "allow-close-preflight-finalized",
+                "allow-close-preflight-register",
+                "allow-close-preflight-report",
                 "allow-close-window-refusal",
                 "allow-create-library-window",
                 "allow-focus-library-window",

@@ -1226,9 +1226,22 @@ impl EmbeddedServer {
     /// the native window closed (`^W`/`^D`/empty-pane). The
     /// record is gone, so the watcher never reopens it. Returns whether a row
     /// existed.
+    #[cfg(test)]
     pub fn discard_window(&self, window_id: &str) -> Result<bool, String> {
         self.host
             .discard_window(window_id)
+            .map_err(|e| format!("discarding window {window_id}: {e}"))
+    }
+
+    /// Discard a window under `policy`, coupling the live-terminal check to
+    /// terminal admission and registry removal inside the host.
+    pub fn discard_window_with_policy(
+        &self,
+        window_id: &str,
+        policy: chan_server::DiscardPolicy,
+    ) -> Result<chan_server::DiscardWindowOutcome, String> {
+        self.host
+            .discard_window_with_policy(window_id, policy)
             .map_err(|e| format!("discarding window {window_id}: {e}"))
     }
 

@@ -286,6 +286,7 @@ mod tests {
             token: "devserver-token".into(),
             name: "dev".into(),
             gateway: None,
+            devserver_version: None,
         }
     }
 
@@ -302,6 +303,7 @@ mod tests {
                 proxy_origin.into(),
                 "pat".into(),
             ))),
+            devserver_version: None,
         }
     }
 
@@ -496,6 +498,7 @@ mod tests {
             token: "devserver-token".into(),
             name: "alice".into(),
             gateway: Some(Box::new(gateway)),
+            devserver_version: None,
         };
 
         let cfg = client_config(&conn, "tun-1".into(), spec(), true)

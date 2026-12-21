@@ -1,5 +1,6 @@
 package app.chan.android
 
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
@@ -21,6 +22,10 @@ import java.util.concurrent.TimeUnit
 object ChanAndroidBridge {
     private var activity = WeakReference<MainActivity>(null)
     private var webView = WeakReference<WebView>(null)
+    private var currentAlert: AlertDialog? = null
+    private var alertOwner: MainActivity? = null
+    private var alertRequestId: Long = 0L
+    private var alertSettle: ((Boolean) -> Unit)? = null
     private val ui = Handler(Looper.getMainLooper())
     private val auth = AuthBridge(
         nativeResume = ::nativeResume,
@@ -54,6 +59,7 @@ object ChanAndroidBridge {
     internal fun attachWebView(value: WebView) {
         requireMainThread()
         webView = WeakReference(value)
+        nativeWebViewAttached()
         // wry installs its own client after this returns, in the same main-looper
         // turn, and queues the first load through the view, which holds it until
         // the view is first attached. The main looper runs the wrap on its next
@@ -68,14 +74,25 @@ object ChanAndroidBridge {
             client,
             allowed = { nativeMainUrlAllowed(it.url.toString()) },
             home = ::nativeMainIsHome,
+            onStarted = ::nativeMainPageStarted,
+            onCommitVisible = ::nativeMainPageCommitVisible,
+            onFinished = ::nativeMainPageFinished,
+            onMainFrameError = ::nativeMainFrameError,
         )
     }
 
     internal fun detach(value: MainActivity) {
         requireMainThread()
+        if (alertOwner === value) {
+            dismissActiveBackAlert()
+        }
         if (activity.get() === value) {
+            val notifyDestroyed = webView.get() != null || auth.nativeEnabled
             activity.clear()
             webView.clear()
+            if (notifyDestroyed) {
+                nativeActivityDestroyed()
+            }
         }
     }
 
@@ -227,6 +244,81 @@ object ChanAndroidBridge {
     }
 
     @JvmStatic
+    fun showBackConfirm(requestId: Long, title: String, message: String) {
+        requireMainThread()
+        dismissActiveBackAlert()
+        val current = activity.get()
+        if (current == null || current.isFinishing || current.isDestroyed) {
+            nativeBackConfirmSettled(requestId, false)
+            return
+        }
+        var settled = false
+        val settle: (Boolean) -> Unit = { proceed ->
+            if (!settled) {
+                settled = true
+                nativeBackConfirmSettled(requestId, proceed)
+            }
+        }
+        val dialog = try {
+            AlertDialog.Builder(current)
+                .setTitle(title)
+                .setMessage(message)
+                .setCancelable(true)
+                .setPositiveButton("Keep editing") { _, _ -> settle(false) }
+                .setNegativeButton("Leave without these edits") { _, _ -> settle(true) }
+                .setOnCancelListener { settle(false) }
+                .create()
+        } catch (_: RuntimeException) {
+            settle(false)
+            return
+        }
+        dialog.setOnDismissListener {
+            if (currentAlert === dialog) {
+                currentAlert = null
+                alertOwner = null
+                alertRequestId = 0L
+                alertSettle = null
+            }
+            settle(false)
+        }
+        currentAlert = dialog
+        alertOwner = current
+        alertRequestId = requestId
+        alertSettle = settle
+        try {
+            dialog.show()
+        } catch (_: RuntimeException) {
+            if (currentAlert === dialog) {
+                currentAlert = null
+                alertOwner = null
+                alertRequestId = 0L
+                alertSettle = null
+            }
+            runCatching { dialog.dismiss() }
+            settle(false)
+        }
+    }
+
+    @JvmStatic
+    fun dismissBackConfirm(requestId: Long) {
+        requireMainThread()
+        if (currentAlert != null && alertRequestId == requestId) {
+            dismissActiveBackAlert()
+        }
+    }
+
+    private fun dismissActiveBackAlert() {
+        val dialog = currentAlert ?: return
+        val settle = alertSettle
+        currentAlert = null
+        alertOwner = null
+        alertRequestId = 0L
+        alertSettle = null
+        runCatching { dialog.dismiss() }
+        settle?.invoke(false)
+    }
+
+    @JvmStatic
     fun mainWebViewReady() {
         requireMainThread()
         activity.get()?.refreshInsets()
@@ -240,6 +332,13 @@ object ChanAndroidBridge {
     @JvmStatic private external fun nativeCookieRequestCurrent(id: Long): Boolean
     @JvmStatic private external fun nativeCookiesComplete(id: Long, error: String?)
     @JvmStatic private external fun nativeBack(): Boolean
+    @JvmStatic private external fun nativeBackConfirmSettled(requestId: Long, proceed: Boolean)
+    @JvmStatic private external fun nativeWebViewAttached()
+    @JvmStatic private external fun nativeActivityDestroyed()
+    @JvmStatic private external fun nativeMainPageStarted(loadSeq: Long, url: String)
+    @JvmStatic private external fun nativeMainPageCommitVisible(loadSeq: Long, url: String)
+    @JvmStatic private external fun nativeMainPageFinished(loadSeq: Long, url: String)
+    @JvmStatic private external fun nativeMainFrameError(loadSeq: Long, url: String?, errorCode: Int, retrying: Boolean)
     @JvmStatic private external fun nativeMainUrlAllowed(url: String): Boolean
     @JvmStatic private external fun nativeMainIsHome(url: String): Boolean
 }

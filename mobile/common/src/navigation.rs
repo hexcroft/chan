@@ -13,7 +13,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
@@ -206,14 +206,8 @@ fn is_parked_origin(state: &AppState, url: &Url) -> bool {
     let Some(origin) = http_origin(url) else {
         return false;
     };
-    let parked = state.last_remote_origin.lock().unwrap().clone();
-    let shown = state
-        .main_url
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(http_origin);
-    parked.is_some_and(|(parked, _)| parked == origin) || shown.as_deref() == Some(origin.as_str())
+    let (parked, shown) = state.parked_and_committed_origins();
+    parked.as_deref() == Some(origin.as_str()) || shown.as_deref() == Some(origin.as_str())
 }
 
 /// Whether `url` carries a `t` query parameter to one of chan's own origins:
@@ -288,31 +282,90 @@ pub(crate) fn main_may_show(state: &AppState, url: &Url) -> bool {
     decide(url, |origin| main_origin_allowed(state, origin)) == Decision::Allow
         || http_origin(url).is_some_and(|origin| {
             state
-                .last_remote_origin
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(parked, _)| *parked == origin)
+                .last_remote_origin_snapshot()
+                .is_some_and(|(parked, _)| parked == origin)
         })
 }
 
-/// Send `"main"` home from a page it must not keep: to the launcher when its
-/// listener is proved, else to the native Computers page, recorded as shown
-/// so no check reads the page it left.
-pub(crate) fn send_main_home<R: tauri::Runtime>(
+pub(crate) fn send_main_home_on_ui_thread<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) {
     if state.listeners_proved.load(Ordering::Acquire) {
-        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(window, state) {
+        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher_with_claim(
+            app,
+            window,
+            state,
+            crate::state::NavigationClaim::Force,
+        ) {
             tracing::warn!(%error, "returning main home failed");
         }
     } else {
-        crate::show_computers_unavailable(window, state);
-        state.last_remote_origin.lock().unwrap().take();
-        *state.main_url.lock().unwrap() = Some(crate::computers_unavailable_url());
+        crate::show_computers_unavailable_on_ui_thread(window, state);
         crate::mobile_auth::schedule_listener_recovery(app);
+    }
+}
+
+/// Send `"main"` home from a page it must not keep: to the launcher when its
+/// listener is proved, else to the native Computers page, posted onto the main
+/// UI thread under `NavigationClaim::Force` so security and off-list evictions
+/// serialize with SPA navigations and are never blocked by a stale ticket.
+pub(crate) fn send_main_home<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) {
+    if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+        let app_for_ui = app.clone();
+        let window_for_ui = window.clone();
+        let state_for_ui = Arc::clone(state_arc.inner());
+        if let Err(error) = app.run_on_main_thread(move || {
+            send_main_home_on_ui_thread(&app_for_ui, &window_for_ui, &state_for_ui);
+        }) {
+            tracing::warn!(%error, "scheduling return home on main thread failed");
+            send_main_home_on_ui_thread(app, window, state);
+        }
+    } else {
+        send_main_home_on_ui_thread(app, window, state);
+    }
+}
+
+/// Retry a deferred eviction on the UI thread. A later dispatch owns the
+/// next attempt if it starts before this turn. Fall back to the native page
+/// when the launcher itself was the failed successor.
+pub(crate) fn retry_deferred_retirement<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    generation: u64,
+    launcher_failed: bool,
+) {
+    let app_for_ui = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let Some(state) = app_for_ui.try_state::<Arc<AppState>>() else {
+            return;
+        };
+        {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if nav.deferred_retirement != Some(generation)
+                || nav.committed.committed_gen != generation
+                || nav.pending.is_some()
+            {
+                return;
+            }
+        }
+        if let Some(window) = app_for_ui.get_webview_window("main") {
+            if launcher_failed {
+                crate::show_computers_unavailable_on_ui_thread(&window, &state);
+                crate::mobile_auth::schedule_listener_recovery(&app_for_ui);
+            } else {
+                send_main_home_on_ui_thread(&app_for_ui, &window, &state);
+            }
+        }
+    }) {
+        tracing::warn!(%error, "scheduling deferred retirement failed");
     }
 }
 
@@ -373,53 +426,277 @@ pub(crate) fn filter_main<R: tauri::Runtime>(
     })
 }
 
-/// Send `"main"` home when it shows a page of `retired`, the connection `id`
-/// just lost, and nothing on the list still serves that origin: to the
-/// launcher when its listener is proved, else to the native Computers page.
-/// The origin is off the list now, so the page could no longer move within
-/// it. With no connection left to retire, the page is the one native code
-/// last opened for `id`, still up after a reconnect's teardown. The shown
-/// page comes from the recorded URL, never the WebView's getter, so this may
-/// run on any thread. A WireGuard-selected page is left to
-/// [`crate::wireguard::stop_selected`], which also stops the platform's load.
+/// Send `"main"` home (or evict a pending direct navigation) when `id` retires
+/// and nothing on the list still serves that origin.
+///
+/// Resolves the retired origin across `retired`, `committed.last_remote_origin`,
+/// and `pending.target_last_remote_origin` under `navigation_lock`. A WireGuard
+/// selection is left to [`crate::wireguard::stop_selected`]. On full retirement,
+/// clears matching committed `last_remote_origin` and revokes matching pending
+/// targets immediately so a racing same-origin commit is rejected as off-list,
+/// and serializes the pending identity check, `stop_webview_loading`, and
+/// rollback in one UI turn so a successor dispatch can never be stopped.
 pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     id: &str,
     retired: Option<&DevserverConn>,
 ) {
-    let origin = match retired {
-        Some(retired) => crate::devserver::conn_base_origin(retired),
-        None => match state.last_remote_origin.lock().unwrap().clone() {
-            Some((origin, held)) if held == id => origin,
-            _ => return,
-        },
+    let retired_origin = retired.map(crate::devserver::conn_base_origin);
+    let (origin, has_selected_wg) = {
+        let nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let origin = retired_origin
+            .or_else(|| {
+                nav.committed
+                    .last_remote_origin
+                    .as_ref()
+                    .and_then(|(origin, held)| (held == id).then(|| origin.clone()))
+            })
+            .or_else(|| {
+                nav.pending
+                    .as_ref()
+                    .and_then(|pending| pending.target_last_remote_origin.as_ref())
+                    .and_then(|(origin, held)| (held == id).then(|| origin.clone()))
+            });
+        let Some(origin) = origin else {
+            return;
+        };
+        let has_selected_wg = nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id);
+        (origin, has_selected_wg)
     };
-    if main_origin_allowed(state, &origin) {
+    if main_origin_allowed(state, &origin) || has_selected_wg {
         return;
     }
-    let shown = state
-        .main_url
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(http_origin);
-    if shown.as_deref() != Some(origin.as_str()) {
+
+    let (committed_matches, retired_committed_gen, pending_matches, pending_dispatch_id) = {
+        let mut nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let has_selected_wg = nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id);
+        if has_selected_wg {
+            return;
+        }
+        let committed_matches = nav.committed.url.as_ref().and_then(http_origin).as_deref()
+            == Some(origin.as_str())
+            || nav
+                .committed
+                .last_remote_origin
+                .as_ref()
+                .is_some_and(|(o, held)| o == &origin && held == id);
+        let pending_matches = nav.pending.as_ref().is_some_and(|pending| {
+            http_origin(&pending.target_url).as_deref() == Some(origin.as_str())
+                || pending
+                    .target_last_remote_origin
+                    .as_ref()
+                    .is_some_and(|(o, held)| o == &origin && held == id)
+        });
+        if committed_matches
+            && nav
+                .committed
+                .last_remote_origin
+                .as_ref()
+                .is_some_and(|(o, held)| held == id || o == &origin)
+        {
+            nav.committed.last_remote_origin = None;
+        }
+        let pending_dispatch_id = if pending_matches {
+            nav.pending.as_mut().map(|pending| {
+                pending.target_last_remote_origin = None;
+                pending.target_revoked = true;
+                pending.dispatch_id
+            })
+        } else {
+            None
+        };
+        (
+            committed_matches,
+            nav.committed.committed_gen,
+            pending_matches,
+            pending_dispatch_id,
+        )
+    };
+    if !committed_matches && !pending_matches {
         return;
     }
-    if state
-        .selected_wireguard
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|selected| selected.id == id)
-    {
+
+    let run_pending_only_ui = |app: &tauri::AppHandle<R>, state: &AppState, dispatch_id: u64| {
+        let still_pending = {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.pending
+                .as_ref()
+                .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+        };
+        if !still_pending {
+            return;
+        }
+        match state
+            .platform()
+            .and_then(|platform| platform.stop_webview_loading("main"))
+        {
+            Ok(()) => {
+                crate::fail_pending_navigation(app, state, dispatch_id);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    dispatch_id,
+                    %error,
+                    "stopping retired pending WebView load failed; retaining pending ownership"
+                );
+                let departure_tx = {
+                    let mut nav = state
+                        .navigation_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    nav.pending.as_mut().and_then(|pending| {
+                        (pending.dispatch_id == dispatch_id)
+                            .then(|| pending.departure_tx.take())
+                            .flatten()
+                    })
+                };
+                if let Some(tx) = departure_tx {
+                    let _ = tx.send(false);
+                }
+            }
+        }
+    };
+
+    if pending_matches && !committed_matches {
+        let Some(dispatch_id) = pending_dispatch_id else {
+            return;
+        };
+        if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+            let app_for_ui = app.clone();
+            let state_for_ui = Arc::clone(state_arc.inner());
+            let ui_closure = move || {
+                run_pending_only_ui(&app_for_ui, &state_for_ui, dispatch_id);
+            };
+            #[cfg(test)]
+            let scheduled = {
+                let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(Box::new(ui_closure))
+                } else {
+                    app.run_on_main_thread(ui_closure)
+                        .map_err(|err| err.to_string())
+                }
+            };
+            #[cfg(not(test))]
+            let scheduled = app
+                .run_on_main_thread(ui_closure)
+                .map_err(|err| err.to_string());
+            if let Err(error) = scheduled {
+                tracing::warn!(
+                    %error,
+                    "dispatching retired pending WebView stop onto main thread failed"
+                );
+            }
+        } else {
+            run_pending_only_ui(app, state, dispatch_id);
+        }
         return;
     }
+
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    send_main_home(app, &window, state);
+    let run_committed_ui = move |app: &tauri::AppHandle<R>,
+                                 window: &tauri::WebviewWindow<R>,
+                                 state: &AppState,
+                                 origin: &str| {
+        if let Some(dispatch_id) = pending_dispatch_id {
+            let still_pending = {
+                let nav = state
+                    .navigation_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                nav.pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+            };
+            if still_pending {
+                match state
+                    .platform()
+                    .and_then(|platform| platform.stop_webview_loading("main"))
+                {
+                    Ok(()) => {
+                        crate::fail_pending_navigation(app, state, dispatch_id);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            dispatch_id,
+                            %error,
+                            "stopping retired pending WebView load failed; retaining pending ownership"
+                        );
+                    }
+                }
+            }
+        }
+        let should_go_home = {
+            let mut nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_on_retired_doc = nav.matches_retired_page(retired_committed_gen, origin);
+            still_on_retired_doc && !nav.defer_retirement_for_successor()
+        };
+        if should_go_home {
+            send_main_home_on_ui_thread(app, window, state);
+        }
+    };
+    if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+        let app_for_ui = app.clone();
+        let window_for_ui = window.clone();
+        let state_for_ui = Arc::clone(state_arc.inner());
+        let origin_for_ui = origin.clone();
+        let ui_closure = move || {
+            run_committed_ui(&app_for_ui, &window_for_ui, &state_for_ui, &origin_for_ui);
+        };
+        #[cfg(test)]
+        let scheduled = {
+            let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(Box::new(ui_closure))
+            } else {
+                app.run_on_main_thread(ui_closure)
+                    .map_err(|err| err.to_string())
+            }
+        };
+        #[cfg(not(test))]
+        let scheduled = app
+            .run_on_main_thread(ui_closure)
+            .map_err(|err| err.to_string());
+        if let Err(error) = scheduled {
+            tracing::warn!(%error, "scheduling retired connection return home failed");
+            run_committed_ui(app, &window, state, &origin);
+        }
+    } else {
+        run_committed_ui(app, &window, state, &origin);
+    }
 }
 
 #[cfg(test)]
@@ -1021,7 +1298,7 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(state));
         let main = crate::runtime_capability::tests::window_at(&app, "main", page);
-        *state.main_url.lock().unwrap() = Some(url(page));
+        state.set_committed_url_for_test(Some(url(page)));
         (app, main)
     }
 
@@ -1048,7 +1325,7 @@ mod tests {
 
         crate::teardown_devserver_connection(app.handle(), &state, "tail").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+        assert_eq!(state.committed_url(), Some(home));
     }
 
     /// With the launcher's listeners not proved, `"main"` goes to the native
@@ -1172,9 +1449,9 @@ mod tests {
 
         leave_retired_connection(app.handle(), &state, "tail", Some(&conn));
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
-        assert!(state.selected_wireguard.lock().unwrap().is_some());
+        assert!(state.selected_wireguard_snapshot().is_some());
 
-        state.selected_wireguard.lock().unwrap().take();
+        state.clear_selected_wireguard_for_test();
         leave_retired_connection(app.handle(), &state, "tail", Some(&conn));
         assert_ne!(main.url().unwrap(), url(DEVSERVER_PAGE));
     }
@@ -1249,7 +1526,7 @@ mod tests {
     #[test]
     fn a_parked_pages_reload_after_its_connection_left_stays_in_place() {
         let (_dir, state) = test_state();
-        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        state.set_committed_url_for_test(Some(url(DEVSERVER_PAGE)));
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
         let gate = ExternalOpenGate::default();
         let now = Instant::now();
@@ -1266,9 +1543,9 @@ mod tests {
         }
         assert!(opened.is_empty(), "{opened:?}");
 
-        state.last_remote_origin.lock().unwrap().take();
+        state.set_committed_last_remote_origin(None);
         let gateway_page = "https://carol--cccccccccccc.p1.devserver.example.test/notes/index.html";
-        *state.main_url.lock().unwrap() = Some(url(gateway_page));
+        state.set_committed_url_for_test(Some(url(gateway_page)));
         assert!(!filter_main_with(
             &state,
             &url(gateway_page),
@@ -1298,7 +1575,7 @@ mod tests {
         state
             .devservers
             .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
-        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        state.set_committed_url_for_test(Some(url(DEVSERVER_PAGE)));
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
         let links = [
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
@@ -1416,12 +1693,12 @@ mod tests {
             .set("lan".into(), direct_conn(disconnected, "tok").unwrap());
         main.navigate(url(&format!("{disconnected}/api/notes-2/index.html?t=y")))
             .unwrap();
-        *state.main_url.lock().unwrap() = Some(main.url().unwrap());
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
         crate::mobile_auth::record_last_remote_origin(&state, disconnected, "lan");
         crate::disconnect_devserver(app.handle(), &state, "lan").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
 
         let gate = ExternalOpenGate::default();
         let now = Instant::now();
@@ -1458,8 +1735,8 @@ mod tests {
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
         crate::disconnect_devserver(app.handle(), &state, "tail").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
     }
 
     /// The same for a gateway page with no WireGuard selection, retired by
@@ -1485,8 +1762,8 @@ mod tests {
         assert_ne!(main.url().unwrap(), home);
         crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
     }
 
     /// Without a proved launcher, the final disconnect after a reconnect's
@@ -1507,8 +1784,8 @@ mod tests {
         crate::disconnect_devserver(app.handle(), &state, "tail").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1536,8 +1813,8 @@ mod tests {
         crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1601,8 +1878,8 @@ mod tests {
         crate::teardown_devserver_connection(app.handle(), &state, "tail").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1618,10 +1895,10 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = crate::runtime_capability::tests::window_at(&app, "main", off.as_str());
-        *state.main_url.lock().unwrap() = Some(home.clone());
+        state.set_committed_url_for_test(Some(home.clone()));
 
         crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home.clone()));
+        assert_eq!(state.committed_url(), Some(home.clone()));
         assert_eq!(main.url().unwrap(), home);
 
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
@@ -1631,7 +1908,7 @@ mod tests {
             tauri::webview::PageLoadEvent::Finished,
             &url(DEVSERVER_PAGE),
         );
-        assert_eq!(*state.main_url.lock().unwrap(), Some(url(DEVSERVER_PAGE)));
+        assert_eq!(state.committed_url(), Some(url(DEVSERVER_PAGE)));
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
     }
 
@@ -1649,7 +1926,7 @@ mod tests {
         crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        assert_eq!(state.committed_url(), Some(computers));
         state.cancel_listener_recovery();
     }
 
@@ -2015,5 +2292,157 @@ mod tests {
         let rows = store.lock().unwrap().get().unwrap().devservers;
         assert_eq!(rows.len(), 1);
         assert!(rows[0].url.contains(":8787"), "{}", rows[0].url);
+    }
+
+    #[tokio::test]
+    async fn pending_direct_destination_removed_before_commit_fails_pending_stops_load_and_rejects_late_commit(
+    ) {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let fake = Arc::new(crate::platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let origin_b = "https://direct-b.tail1234.ts.net";
+        let page_b = url(&format!("{origin_b}/notes/index.html?w=w-b"));
+        let conn_b = direct_conn(origin_b, "tok-b").unwrap();
+        state.devservers.set("direct-b".into(), conn_b.clone());
+
+        let (app, main) = app_showing(&state, home.as_str());
+        state.set_defer_mock_commit_for_test(true);
+
+        // Stage a pending direct navigation to B without committing yet.
+        let (dep_tx, dep_rx) = tokio::sync::oneshot::channel();
+        let staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                departure_tx: Some(dep_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(state.has_pending_navigation());
+        let _ = staged;
+
+        // Full teardown while B is still pending clears nav.pending, stops the
+        // WebView load, and signals departure_tx(false) without disturbing home.
+        crate::teardown_devserver_connection(app.handle(), &state, "direct-b").await;
+        assert!(!state.has_pending_navigation());
+        assert!(!dep_rx.await.unwrap());
+        assert!(
+            fake.calls.lock().unwrap().iter().any(|c| c == "stop:main"),
+            "full teardown of a pending direct destination must invoke stop:main"
+        );
+        assert_eq!(state.committed_url(), Some(home.clone()));
+        assert_eq!(state.last_remote_origin_snapshot(), None);
+
+        // Even if a late commit for B races after dev-b is removed while a
+        // pending ticket still pointed to B, commit treats B as off_list,
+        // refuses to promote target_last_remote_origin, and sends main home.
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+        let _late_staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                departure_tx: Some(late_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = crate::close_preflight::apply_commit_navigation_core(&state, &page_b, None);
+        assert!(res.off_list, "removed direct destination must be off_list");
+        assert!(!late_rx.await.unwrap());
+        assert_ne!(
+            state.last_remote_origin_snapshot(),
+            Some((origin_b.into(), "direct-b".into()))
+        );
+
+        // Drive the full commit_navigation wrapper so send_main_home runs.
+        state.set_defer_mock_commit_for_test(false);
+        let _late_staged2 = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::commit_navigation(app.handle(), &state, &page_b, None);
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(state.committed_url(), Some(home));
+        assert_eq!(state.last_remote_origin_snapshot(), None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_in_place_keeps_committed_direct_origin_parked_and_commits_reconnect() {
+        let (dir, state) = test_state();
+        proved_launcher(&dir, &state).await;
+        let conn = direct_conn(DEVSERVER, "tok-1").unwrap();
+        state.devservers.set("tail".into(), conn);
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        // Reconnect teardown (stop_wireguard_page = false) removes the live
+        // connection while keeping committed parked on (DEVSERVER, "tail").
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "tail", false)
+            .await;
+        assert!(!state.devservers.is_connected("tail"));
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
+
+        // Even before devservers is repopulated, a pending reload/reconnect
+        // targeting the already-parked (DEVSERVER, "tail") is allowed in place.
+        let (dep_tx, dep_rx) = tokio::sync::oneshot::channel();
+        let _staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            url(DEVSERVER_PAGE),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((DEVSERVER.into(), "tail".into())),
+                departure_tx: Some(dep_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = crate::close_preflight::apply_commit_navigation_core(
+            &state,
+            &url(DEVSERVER_PAGE),
+            None,
+        );
+        assert!(res.committed && !res.off_list);
+        assert!(dep_rx.await.unwrap());
+        assert_eq!(state.committed_url(), Some(url(DEVSERVER_PAGE)));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
+
+        // Re-registering the fresh connection and navigating in place succeeds.
+        let fresh = direct_conn(DEVSERVER, "tok-2").unwrap();
+        state.devservers.set("tail".into(), fresh.clone());
+        crate::wireguard::navigate(
+            app.handle(),
+            &state,
+            "tail",
+            &fresh,
+            main.clone(),
+            url(DEVSERVER_PAGE),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
     }
 }

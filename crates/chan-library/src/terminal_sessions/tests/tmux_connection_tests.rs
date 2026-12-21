@@ -68,8 +68,12 @@ impl Rig {
 
     /// Connected to a tmux that gives its version as `version`.
     fn connected_to(version: &str) -> Self {
+        Self::connected_as(version, "test-session")
+    }
+
+    fn connected_as(version: &str, id: &str) -> Self {
         let registry = Registry::new(test_config(1 << 16, 4, 10));
-        let (control, commands) = test_session_with_commands(1 << 16);
+        let (control, commands) = test_agent_session(1 << 16, id, None, None, None, &[]);
         register_session(&registry, &control);
         *control
             .tmux_foreground
@@ -1141,6 +1145,311 @@ fn attached_with_hook() -> (Rig, Arc<Session>, Arc<Mutex<Vec<String>>>) {
     (rig, pane, hook)
 }
 
+/// Reuse the control PTY and pane number while the old mirrors still await
+/// their registry drain. Both connections allocate their first pane as %0.
+fn reconnect_before_cleanup(rig: &mut Rig) {
+    let old = rig.control.tmux_connection_id().unwrap();
+    rig.feed(b"%exit\r\n\x1b\\");
+    let held = rig.control.take_tmux_work();
+    connect_one_window(rig);
+    assert_ne!(rig.control.tmux_connection_id().unwrap(), old);
+    rig.control.tmux_work.lock().unwrap().extend(held);
+}
+
+fn connect_one_window(rig: &mut Rig) {
+    rig.feed(&[MARKER, ENTRY].concat());
+    rig.inputs();
+    rig.feed(VERSION_REPLY);
+    rig.feed(&start_replies(&rig.inputs()));
+    rig.feed(ONE_WINDOW);
+    rig.work();
+    rig.inputs();
+}
+
+#[test]
+fn retired_pane_cannot_detach_a_reconnected_client() {
+    let (mut rig, old, _) = attached_with_hook();
+    reconnect_before_cleanup(&mut rig);
+    let new = rig.pane(0);
+    assert_ne!(old.id, new.id);
+    assert!(rig.registry.attach(&old.id, None).is_some());
+    let result = rig.registry.try_tmux_request(&old.id, TmuxRequest::Detach);
+    assert_eq!(
+        (result, rig.inputs()),
+        (Err(TmuxRequestError::NotFound), vec![])
+    );
+    assert_eq!(rig.registry.tmux_connection_for_session(&old.id), None);
+    assert_eq!(
+        rig.registry.try_tmux_request(&new.id, TmuxRequest::Detach),
+        Ok(())
+    );
+    assert_eq!(rig.inputs(), vec![b"detach-client\n".to_vec()]);
+}
+
+#[test]
+fn retired_control_handle_cannot_end_a_reconnected_client() {
+    let mut rig = Rig::connected();
+    let hook = RecordingHook::install_recording(&rig.registry);
+    rig.feed(ONE_WINDOW);
+    rig.work();
+    let old = hook.control.lock().unwrap().clone().unwrap();
+    reconnect_before_cleanup(&mut rig);
+    let result = old.try_request(TmuxRequest::End);
+    assert_eq!(
+        (result, rig.inputs()),
+        (Err(TmuxRequestError::NotFound), vec![])
+    );
+    let current = hook.control.lock().unwrap().clone().unwrap();
+    assert_eq!(current.try_request(TmuxRequest::Detach), Ok(()));
+    assert_eq!(rig.inputs(), vec![b"detach-client\n".to_vec()]);
+}
+
+#[test]
+fn retired_control_attachment_cannot_detach_a_reconnected_client() {
+    let (mut rig, _, _) = attached_with_hook();
+    let old = rig.registry.attach(&rig.control.id, None).unwrap();
+    reconnect_before_cleanup(&mut rig);
+    old.tmux_request(TmuxRequest::Detach);
+    assert_eq!(rig.inputs(), Vec::<Vec<u8>>::new());
+    let current = rig.registry.attach(&rig.control.id, None).unwrap();
+    current.tmux_request(TmuxRequest::Detach);
+    assert_eq!(rig.inputs(), vec![b"detach-client\n".to_vec()]);
+}
+
+#[test]
+fn replayed_attachment_keeps_the_first_client_started_after_attach() {
+    let mut rig = Rig::connected();
+    rig.feed(b"%exit\r\n\x1b\\");
+    rig.work();
+    let early = rig.registry.attach(&rig.control.id, None).unwrap();
+    connect_one_window(&mut rig);
+    early.tmux_request(TmuxRequest::NewWindow);
+    assert_eq!(
+        rig.inputs(),
+        vec![b"new-window -PF '#{window_id}'\n".to_vec()],
+        "first client did not accept the attachment"
+    );
+
+    reconnect_before_cleanup(&mut rig);
+    let replay = early.replay_from(early.seq);
+    replay.tmux_request(TmuxRequest::Detach);
+    assert!(
+        rig.inputs().is_empty(),
+        "replay adopted a replacement client"
+    );
+}
+
+#[test]
+fn closed_pane_cannot_detach_while_tmux_still_lists_it() {
+    let (rig, pane, _) = attached_with_hook();
+    let old = pane.tmux_pane.unwrap();
+    assert!(rig.registry.close(&pane.id, CloseReason::Explicit));
+    assert_eq!(
+        rig.wait_input(|bytes| bytes.starts_with(b"kill-pane")),
+        b"kill-pane -t %0\n"
+    );
+    let result = rig.registry.try_tmux_request_for(&old, TmuxRequest::Detach);
+    assert_eq!(
+        (result, rig.inputs()),
+        (Err(TmuxRequestError::NotFound), vec![])
+    );
+}
+
+/// Force a second incarnation of %0 without leaving this connection.
+fn replace_first_pane(rig: &mut Rig) {
+    for id in [1, 0] {
+        let layout = layout_with_checksum(&format!("80x24,0,0,{id}"));
+        rig.feed(format!("%layout-change @0 {layout} {layout} *\r\n").as_bytes());
+    }
+    rig.work();
+    rig.inputs();
+}
+
+#[test]
+fn retired_pane_reference_cannot_control_a_reused_pane_number() {
+    let (mut rig, old, _) = attached_with_hook();
+    let handle = rig.registry.attach(&old.id, None).unwrap();
+    replace_first_pane(&mut rig);
+    let new = rig.pane(0);
+    assert_ne!(old.id, new.id);
+    let result = rig
+        .registry
+        .try_tmux_request_for(&handle.tmux_pane().unwrap(), TmuxRequest::NewWindow);
+    assert_eq!(
+        (result, rig.inputs()),
+        (Err(TmuxRequestError::NotFound), vec![])
+    );
+    assert_eq!(
+        rig.registry
+            .try_tmux_request(&new.id, TmuxRequest::NewWindow),
+        Ok(())
+    );
+    assert_eq!(
+        rig.inputs(),
+        vec![b"new-window -PF '#{window_id}'\n".to_vec()]
+    );
+}
+
+fn close_after_gate_release(id: &str, end: impl FnOnce(&Session)) {
+    let mut rig = Rig::connected_as("3.8", id);
+    let hook = RecordingHook::install(&rig.registry);
+    rig.feed(ONE_WINDOW);
+    rig.work();
+    rig.work();
+    let pane = rig.pane(0);
+    let window = pane.window_id().unwrap();
+    calls(&hook);
+    let registry = Arc::new(rig.registry);
+    let closing = Arc::clone(&registry);
+    let control_id = rig.control.id.clone();
+    arm_attach_seam(id, AttachSeam::TmuxGateReleased, move || {
+        assert!(closing.close(&control_id, CloseReason::Explicit));
+    });
+    end(&rig.control);
+    registry.drain_writes();
+    registry.drain_writes();
+    assert!(registry.attach(id, None).is_none());
+    assert!(
+        registry.attach(&pane.id, None).is_none(),
+        "mirror survived final drain"
+    );
+    let cleanup = calls(&hook);
+    assert_eq!(
+        cleanup
+            .iter()
+            .filter(|c| **c == format!("remove {window}"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        cleanup.iter().filter(|c| c.starts_with("ended ")).count(),
+        1
+    );
+}
+
+#[test]
+fn explicit_close_drains_cleanup_from_tmux_exit_marker() {
+    close_after_gate_release("exit-marker-control", |control| {
+        control.record_output(b"%exit\r\n")
+    });
+}
+
+#[test]
+fn explicit_close_drains_cleanup_from_control_process_exit() {
+    close_after_gate_release("process-exit-control", |control| {
+        control.record_exit(TerminalExit::Unknown, None)
+    });
+}
+
+#[test]
+fn late_capture_cannot_seed_a_replacement_mirror() {
+    let (mut rig, _) = attached();
+    replace_first_pane(&mut rig);
+    let new = rig.pane(0);
+    let stale = rig.capture(0, 0, 24, &[b"old"]);
+    rig.feed(&stale);
+    rig.feed(b"%output %0 early\r\n");
+    assert!(
+        rig.ring(&new).is_empty(),
+        "old capture admitted to new mirror"
+    );
+    let current = rig.capture(0, 0, 24, &[b"current"]);
+    rig.feed(&current);
+    rig.feed(b"%output %0 live\r\n");
+    assert!(rig.ring(&new).ends_with(b"live"));
+}
+
+#[test]
+fn late_capture_refusal_cannot_retire_a_replacement_mirror() {
+    let (mut rig, _) = attached();
+    replace_first_pane(&mut rig);
+    let new = rig.pane(0);
+    // The decoder recognizes a capture terminator only after exactly
+    // the promised number of rows, including for an error.
+    let state = rig.reply(&[b"%0 0 0 0 0 0 0 80 1 0"]);
+    rig.feed(&state);
+    let refusal = rig.refuse(&[b"can't find pane"]);
+    rig.feed(&refusal);
+    rig.work();
+    assert!(
+        rig.registry.attach(&new.id, None).is_some(),
+        "old capture retired new mirror"
+    );
+    let current = rig.capture(0, 0, 24, &[b"current"]);
+    rig.feed(&current);
+    rig.feed(b"%output %0 live\r\n");
+    assert!(rig.ring(&new).ends_with(b"live"));
+}
+
+#[test]
+fn a_deferred_open_retries_the_initial_capture_when_two_slots_fit() {
+    let mut rig = Rig::connected();
+    let rows: Vec<Vec<u8>> = (0..10)
+        .map(|i| format!("@{i} b25d,80x24,0,0,{i} b25d,80x24,0,0,{i} - w{i}").into_bytes())
+        .collect();
+    let list = rig.reply(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    rig.feed(&list);
+    rig.answer(&(0..8).map(|i| (format!("@{i}"), Ok(Vec::new()))).collect());
+    let fill = |rig: &Rig, n: usize| {
+        for _ in 0..n {
+            assert_eq!(
+                rig.registry
+                    .try_tmux_request(&rig.control.id, TmuxRequest::NewWindow),
+                Ok(())
+            );
+        }
+        assert_eq!(rig.inputs().len(), n);
+    };
+    let drain = |rig: &mut Rig, n: usize| {
+        for _ in 0..n {
+            let reply = rig.reply(&[]);
+            rig.feed(&reply);
+        }
+    };
+
+    fill(&rig, 256);
+    assert_eq!(
+        rig.registry.try_tmux_request(
+            &rig.control.id,
+            TmuxRequest::OpenWindow {
+                window: "@9".into()
+            }
+        ),
+        Ok(())
+    );
+    rig.work();
+    assert!(rig.inputs().is_empty());
+    drain(&mut rig, 1);
+    let list = rig.inputs();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].starts_with(b"list-panes -t @9 "));
+    drain(&mut rig, 255);
+    fill(&rig, 255);
+    let panes = rig.reply(&[b"%9 1"]);
+    rig.feed(&panes);
+    rig.work();
+    let pane = rig.pane(9);
+    assert!(rig.inputs().is_empty(), "one slot cannot fit the capture");
+    drain(&mut rig, 1);
+    let capture = rig.inputs();
+    drain(&mut rig, 254);
+    rig.work();
+    assert_eq!(capture.len(), 1, "missing capture after two slots freed");
+    assert!(capture[0].starts_with(b"display-message -p -t %9 "));
+    assert!(
+        rig.inputs().is_empty(),
+        "capture retried after successful submission"
+    );
+    let reply = rig.capture(9, 0, 24, &[b"restored"]);
+    rig.feed(&reply);
+    rig.feed(b"%output %9 live\r\n");
+    let replay = String::from_utf8(rig.ring(&pane)).unwrap();
+    assert!(
+        replay.contains("restored") && replay.ends_with("live"),
+        "{replay:?}"
+    );
+}
+
 #[test]
 fn a_requested_window_gets_a_chan_window_of_its_own_and_its_list() {
     let (mut rig, pane, hook) = attached_with_hook();
@@ -1178,8 +1487,8 @@ fn a_requested_window_gets_a_chan_window_of_its_own_and_its_list() {
     // An unknown connection reaches nothing.
     assert!(!rig.registry.tmux_request_for(
         &TmuxPaneRef {
-            connection: TmuxConnectionId(999),
-            pane: chan_tmux::PaneId(0),
+            connection: TmuxConnectionId(0),
+            ..pane.tmux_pane.unwrap()
         },
         TmuxRequest::Detach,
     ));
@@ -1353,6 +1662,131 @@ fn a_pane_moved_to_another_window_keeps_its_name_in_the_session_it_gets_there() 
     assert_eq!(after.window_id().as_deref(), Some("w-2"));
     assert_eq!(tab_name(&after), "top");
     assert_eq!(rig.shown_name(&after), "top");
+}
+
+#[test]
+fn a_moved_pane_retires_old_mirror_without_killing_live_pane_and_live_close_still_kills() {
+    let drain_inputs_for = |rig: &Rig, wait: Duration| -> Vec<String> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rig
+                .commands
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(PtyCommand::Input(bytes)) => {
+                    out.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        out
+    };
+
+    // Case 1: moving %1 from @0 to @1 within one connection retires the old
+    // mirror locally and emits zero kill-pane over a full gateway drain window.
+    {
+        let (mut rig, _first, hook) = attached_with_hook();
+        let split = layout_with_checksum("80x24,0,0{40x24,0,0,0,39x24,41,0,1}");
+        rig.feed(format!("%layout-change @0 {split} {split} *\r\n").as_bytes());
+        rig.work();
+        let before = rig.pane(1);
+        let capture = rig.capture(1, 0, 24, &[b"$ "]);
+        rig.feed(&capture);
+        rig.work();
+        rig.inputs();
+        calls(&hook);
+        add_unnamed_window(&mut rig, &hook);
+        rig.work();
+
+        let left = layout_with_checksum("80x24,0,0,0");
+        let joined = layout_with_checksum("80x24,0,0[80x12,0,0,5,80x11,0,13,1]");
+        rig.feed(format!("%layout-change @0 {left} {left} -\r\n").as_bytes());
+        rig.feed(format!("%layout-change @1 {joined} {joined} *\r\n").as_bytes());
+        rig.work();
+        rig.work();
+        let after = rig.pane(1);
+        assert_ne!(after.id, before.id);
+        assert!(rig.registry.attach(&before.id, None).is_none());
+        assert_eq!(after.window_id().as_deref(), Some("w-2"));
+
+        let drained = drain_inputs_for(&rig, Duration::from_millis(250));
+        assert!(
+            !drained.iter().any(|line| line.contains("kill-pane")),
+            "moving %1 between windows must not emit kill-pane: {drained:?}"
+        );
+
+        // Intentional user close of the moved live pane still kills %1.
+        assert!(rig.registry.close(&after.id, CloseReason::Explicit));
+        let kill = rig.wait_input(|b| b.starts_with(b"kill-pane"));
+        assert_eq!(kill, b"kill-pane -t %1\n");
+    }
+
+    // Case 2: even when an explicit close hits the stale pre-move mirror BEFORE
+    // EndPane drains (so PtyCommand::Kill travels over the SAME active
+    // connection's gateway), the pane-incarnation guard rejects it under the
+    // gate lock and spares the live %1 pane in @1.
+    {
+        let (mut rig, _first, hook) = attached_with_hook();
+        let split = layout_with_checksum("80x24,0,0{40x24,0,0,0,39x24,41,0,1}");
+        rig.feed(format!("%layout-change @0 {split} {split} *\r\n").as_bytes());
+        rig.work();
+        let before = rig.pane(1);
+        let capture = rig.capture(1, 0, 24, &[b"$ "]);
+        rig.feed(&capture);
+        rig.work();
+        rig.inputs();
+        calls(&hook);
+        add_unnamed_window(&mut rig, &hook);
+        rig.work();
+
+        let left = layout_with_checksum("80x24,0,0,0");
+        let joined = layout_with_checksum("80x24,0,0[80x12,0,0,5,80x11,0,13,1]");
+        rig.feed(format!("%layout-change @0 {left} {left} -\r\n").as_bytes());
+        rig.feed(format!("%layout-change @1 {joined} {joined} *\r\n").as_bytes());
+
+        // Hold back EndPane so `before` stays registered while `after`
+        // materializes with a newer pane incarnation on the same connection.
+        let mut stashed_end = Vec::new();
+        {
+            let mut queue = rig.control.tmux_work.lock().unwrap();
+            let mut kept = VecDeque::with_capacity(queue.len());
+            while let Some(item) = queue.pop_front() {
+                if matches!(item, tmux_connection::TmuxWork::EndPane { .. }) {
+                    stashed_end.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *queue = kept;
+        }
+        rig.work();
+        rig.work();
+        let after = rig.pane(1);
+        assert_ne!(after.id, before.id);
+        rig.inputs();
+
+        // Explicit close on the stale mirror emits PtyCommand::Kill with the
+        // older incarnation; the active connection must reject it.
+        assert!(rig.registry.close(&before.id, CloseReason::Explicit));
+        let drained = drain_inputs_for(&rig, Duration::from_millis(250));
+        assert!(
+            !drained.iter().any(|line| line.contains("kill-pane")),
+            "explicit close of stale pre-move mirror must not kill moved %1: {drained:?}"
+        );
+        drop(stashed_end);
+
+        // Intentional user close of the live moved mirror still kills %1.
+        assert!(rig.registry.close(&after.id, CloseReason::Explicit));
+        let kill = rig.wait_input(|b| b.starts_with(b"kill-pane"));
+        assert_eq!(kill, b"kill-pane -t %1\n");
+    }
 }
 
 /// A window past the cap has no pane sessions, and tmux names its panes all

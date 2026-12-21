@@ -45,6 +45,11 @@ permissions = [
   "allow-set-titlebar-tabs-preference",
   "allow-titlebar-window-control",
   "allow-titlebar-menu-popup",
+  "allow-close-preflight-register",
+  "allow-close-preflight-ack",
+  "allow-close-preflight-report",
+  "allow-close-preflight-finalized",
+  "allow-request-tmux-detach",
 ]
 
 # The gateway-window set is workspace-window without allow-probe-url. The
@@ -97,6 +102,11 @@ permissions = [
   "allow-set-titlebar-tabs-preference",
   "allow-titlebar-window-control",
   "allow-titlebar-menu-popup",
+  "allow-close-preflight-register",
+  "allow-close-preflight-ack",
+  "allow-close-preflight-report",
+  "allow-close-preflight-finalized",
+  "allow-request-tmux-detach",
 ]
 
 # IN both sets: every window kind shows terminal tabs, which paint with the
@@ -408,3 +418,31 @@ commands.allow = ["answer_window_close"]
 identifier = "allow-native-terminal-state"
 description = "Reads the invoking native terminal's retained exit state."
 commands.allow = ["native_terminal_state"]
+
+# IN both sets: every workspace SPA window registers its document bridge and
+# answers host close-preflight requests scoped strictly to its own invoking
+# window label, and tmux detach resolves the caller's own connection.
+[[permission]]
+identifier = "allow-close-preflight-register"
+description = "Registers the invoking window's mounted document for close preflight."
+commands.allow = ["close_preflight_register"]
+
+[[permission]]
+identifier = "allow-close-preflight-ack"
+description = "Acknowledges a close-preflight event for the invoking window."
+commands.allow = ["close_preflight_ack"]
+
+[[permission]]
+identifier = "allow-close-preflight-report"
+description = "Reports unconfirmed-edit and recovery-copy status for the invoking window."
+commands.allow = ["close_preflight_report"]
+
+[[permission]]
+identifier = "allow-close-preflight-finalized"
+description = "Reports freeze, discard, lease-renewal, or resume results for the invoking window."
+commands.allow = ["close_preflight_finalized"]
+
+[[permission]]
+identifier = "allow-request-tmux-detach"
+description = "Preflights live tmux sibling windows before detaching a tmux connection."
+commands.allow = ["request_tmux_detach"]

@@ -20,7 +20,7 @@
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gateway_registry::GatewayEntry;
-use crate::host::LauncherWorkspace;
+use crate::host::{ExpectedControlTenant, LauncherWorkspace};
 use crate::window_titles::SharedWindowTitles;
 
 /// Which kind of window `cs window new` spawns. The control socket fills
@@ -79,6 +79,30 @@ pub enum WireguardKeyOutcome {
     NotOffered,
 }
 
+/// Policy governing a [`DesktopWindowOp::Close`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOpPolicy {
+    /// Check live terminals before discarding and refuse or prompt when
+    /// running shells would be killed.
+    InteractiveCheckTerminals,
+    /// Allow discarding even when live terminal sessions are running.
+    InteractiveAllowTerminals,
+    /// Drain and close the native window after authoritative state has
+    /// already been discarded.
+    ForceDrainOnly,
+}
+
+/// Outcome of a [`DesktopWindowOp::Close`] request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// The window was removed from authoritative state and torn down.
+    Removed,
+    /// A live native window was closed without removing a durable record.
+    Closed,
+    /// No live or durable window matched the requested id.
+    NotFound,
+}
+
 /// A window-management request the control socket hands to the desktop.
 /// Each carries a `oneshot` the desktop completes with `Ok(..)`/`Err(msg)`.
 #[derive(Debug)]
@@ -113,13 +137,15 @@ pub enum DesktopWindowOp {
         request: crate::terminal_sessions::TmuxRequest,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Destroy a window after the caller has applied its own live-terminal
-    /// guard or confirmation, and let the server drop its saved layout. The
-    /// reply is `Ok(true)` when a live window was destroyed, `Ok(false)` when
-    /// none was found, or an error when destruction failed.
+    /// Close or discard a window according to `policy` and report the outcome.
+    /// For control-terminal windows, `expected_control_tenant` binds the op to
+    /// the control-tenant prefix captured at admission so a queued close cannot
+    /// reap a replacement tenant.
     Close {
         id: String,
-        reply: oneshot::Sender<Result<bool, String>>,
+        policy: CloseOpPolicy,
+        expected_control_tenant: ExpectedControlTenant,
+        reply: oneshot::Sender<Result<CloseOutcome, String>>,
     },
     /// Bury (hide) a window -- the OS close-button behaviour.
     Hide {
@@ -144,6 +170,14 @@ pub enum DesktopWindowOp {
     DisconnectDevserver {
         id: String,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Tear down any live connection and remove a registered devserver by id.
+    /// Replies `Ok(true)` when a row was removed and `Ok(false)` when none
+    /// existed. Inert without a desktop attached; the route then answers
+    /// [`NO_DESKTOP`].
+    RemoveDevserver {
+        id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
     /// Persist native-IPC consent for one current shared gateway roster row.
     /// The desktop validates the synthesized id against its authenticated
@@ -223,6 +257,14 @@ pub enum DesktopWindowOp {
     DisconnectGateway {
         id: String,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Tear down any live connection and remove a configured gateway by id.
+    /// Replies `Ok(true)` when a row was removed and `Ok(false)` when none
+    /// existed. Inert without a desktop attached; the route then answers
+    /// [`NO_DESKTOP`].
+    RemoveGateway {
+        id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
     /// Generate a WireGuard key pair for a configured gateway by id: discover
     /// the gateway, refuse when its discovery offers no enrollment, keep the

@@ -5,9 +5,7 @@
 //! mounted workspace still gets its own `AppState`, watcher, indexer,
 //! MCP bridge, control socket, terminal registry, and route prefix.
 
-#[cfg(target_os = "linux")]
-use std::collections::HashSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -35,7 +33,8 @@ use crate::tenant::{
     EDITOR_PAGES_EXIT_BOUND,
 };
 use crate::terminal_sessions::{
-    CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxWindowHook,
+    CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxRequestError,
+    TmuxWindowHook,
 };
 #[cfg(target_os = "linux")]
 use crate::terminal_sessions::{
@@ -218,6 +217,94 @@ pub enum WorkspaceLifecycleOutcome {
     Completed,
     NotFound,
     Refused { active_terminals: usize },
+}
+
+/// Policy for discarding a window through [`WorkspaceHost::discard_window_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardPolicy {
+    /// Refuse the discard when any live terminal session belongs to the window.
+    RequireNoLiveTerminals,
+    /// Discard the window even when live terminal sessions are running.
+    AllowLiveTerminals,
+}
+
+/// Outcome of [`WorkspaceHost::discard_window_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardWindowOutcome {
+    /// The window row was removed, closed against concurrent spawns, and reaped.
+    Discarded,
+    /// No local window row matched the requested id.
+    NotFound,
+    /// The discard was refused under [`DiscardPolicy::RequireNoLiveTerminals`]
+    /// because this many live terminal sessions belong to the window.
+    HasLiveTerminals(usize),
+}
+
+/// Whether `label` names a reserved unmanaged desktop window (`about`, `main`,
+/// or `terminal-exec`) that `cs window` lifecycle verbs must never close, hide,
+/// or delete saved layouts for.
+pub fn is_unmanaged_window_label(label: &str) -> bool {
+    matches!(label, "about" | "main" | "terminal-exec")
+}
+
+/// Control-tenant mapping precondition for
+/// [`WorkspaceHost::reap_control_window_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedControlTenant {
+    /// Reap regardless of which control tenant prefix (if any) is mapped.
+    Any,
+    /// Reap only when no control tenant prefix is currently mapped; if a
+    /// tenant is mapped, answer [`ReapControlWindowOutcome::Replaced`].
+    Absent,
+    /// Reap only when the mapped control tenant prefix equals this prefix.
+    Exact(String),
+}
+
+/// Outcome of [`WorkspaceHost::reap_control_window_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReapControlWindowOutcome {
+    /// The control-tenant mapping and/or window row were atomically removed
+    /// and any detached control tenant was torn down.
+    Reaped {
+        /// Whether a window-registry row existed and was removed.
+        row_removed: bool,
+    },
+    /// No matching control-tenant mapping or window row existed.
+    NotFound,
+    /// Another control tenant now owns the window id relative to the caller's
+    /// [`ExpectedControlTenant`] precondition; state was left untouched.
+    Replaced,
+    /// Reaping was refused under [`DiscardPolicy::RequireNoLiveTerminals`]
+    /// because this many live terminal sessions belong to the window.
+    HasLiveTerminals(usize),
+}
+
+/// Async shutdown future returned when a detached control-terminal tenant must
+/// be closed and drained off the caller's synchronous lock path.
+pub type ControlShutdownFut =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
+/// Which authority owns a window resolved by [`WorkspaceHost::resolve_window_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowOwner {
+    /// A non-control window owned by this host's local library.
+    Local,
+    /// A non-control window owned by a connected remote devserver with this `library_id`.
+    Devserver(String),
+    /// A local control-terminal window for the devserver with this id suffix.
+    ControlTerminal(String),
+}
+
+/// Authoritative resolution of a user-supplied window identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWindowTarget {
+    /// Owner of the resolved window.
+    pub owner: WindowOwner,
+    /// Bare `window_id` stored in the owning library's window registry.
+    pub bare_id: String,
+    /// Canonical native window label (`{library_id}::{window_id}`, or
+    /// `control-terminal-{devserver_id}` for a control terminal).
+    pub label: String,
 }
 
 /// Result of [`WorkspaceHost::drain_terminal_sessions`]. `lingering` pids
@@ -589,13 +676,17 @@ pub struct WorkspaceHost {
     /// minting one per file, since the first window is still opening when the
     /// second call arrives.
     last_routed_standalone: Mutex<Option<String>>,
-    /// Control-terminal window_id → its LOCAL `/control-N` tenant prefix. A
+    /// Control-terminal window_id -> its LOCAL `/control-N` tenant prefix. A
     /// devserver control row runs on its OWN command tenant (not the shared
     /// terminal tenant), so [`control_window_live`](Self::control_window_live)
     /// resolves its `(prefix, token, connected)` through this map. Populated by
     /// [`mint_control_window`](Self::mint_control_window), cleared by
-    /// [`reap_control_window`](Self::reap_control_window). In-memory only (the
-    /// control row is per-connection).
+    /// [`reap_control_window_with_policy`](Self::reap_control_window_with_policy).
+    /// In-memory only (the control row is per-connection).
+    ///
+    /// Lock order: `workspaces` -> `control_tenants` -> `window_lifecycle`
+    /// (ascending pointer order) -> (`WindowRegistry` | `sessions` -> leaf
+    /// locks). Never acquire `workspaces` while holding `control_tenants`.
     control_tenants: RwLock<HashMap<String, String>>,
     /// Fires on any change that affects the window set -- registry mint/discard,
     /// `WindowPresence` connect/disconnect, tenant on/off -- so the watch feed
@@ -1833,17 +1924,67 @@ impl WorkspaceHost {
         records
     }
 
+    /// Whether this host owns a live local tmux control-mode connection with
+    /// session id `connection`.
+    pub fn has_local_tmux_control(&self, connection: &str) -> bool {
+        self.tmux_controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(connection)
+    }
+
     /// A client's request of the live tmux connection `connection` (a
-    /// control session's id). `false` when no such connection is live, and
-    /// nothing was asked.
-    pub fn tmux_request(&self, connection: &str, request: TmuxRequest) -> bool {
+    /// control session's id), propagating lookup and submission refusals.
+    pub fn try_tmux_request(
+        &self,
+        connection: &str,
+        request: TmuxRequest,
+    ) -> Result<(), TmuxRequestError> {
         let control = self
             .tmux_controls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(connection)
             .cloned();
-        control.is_some_and(|control| control.request(request))
+        match control {
+            Some(control) => control.try_request(request),
+            None => Err(TmuxRequestError::NotFound),
+        }
+    }
+
+    /// A client's request of the live tmux connection `connection` (a
+    /// control session's id). `false` when no such connection is live or the
+    /// command could not be submitted.
+    pub fn tmux_request(&self, connection: &str, request: TmuxRequest) -> bool {
+        self.try_tmux_request(connection, request).is_ok()
+    }
+
+    /// Resolve a local terminal session id (tmux pane or control session) across
+    /// all mounted tenant terminal registries, confirming the resolved
+    /// connection is still live in this library's window registry.
+    pub fn tmux_connection_for_session(&self, session_id: &str) -> Option<String> {
+        let registries: Vec<Arc<crate::terminal_sessions::Registry>> = {
+            let tenants = self.workspaces.read().ok()?;
+            tenants
+                .values()
+                .map(|runtime| Arc::clone(&runtime.artifacts.terminal_sessions))
+                .collect()
+        };
+        let mut resolved = None;
+        for registry in &registries {
+            if let Some(connection) = registry.tmux_connection_for_session(session_id) {
+                resolved = Some(connection);
+                break;
+            }
+        }
+        let connection = resolved?;
+        let library_id = self.library_id();
+        let is_live = self
+            .window_registry()?
+            .tmux_connections()
+            .into_iter()
+            .any(|rec| rec.library_id == library_id && rec.connection == connection);
+        is_live.then_some(connection)
     }
 
     /// Install this library's persisted workspace on/off overlay. Idempotent
@@ -4055,10 +4196,14 @@ impl WorkspaceHost {
         let registry = self
             .window_registry()
             .ok_or_else(|| Error::Config("window registry not installed".into()))?;
-        let row = registry.create_control(window_id.clone(), devserver_library_id.clone());
-        if let Ok(mut map) = self.control_tenants.write() {
+        let row = {
+            let mut map = self
+                .control_tenants
+                .write()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
             map.insert(window_id.clone(), control_tenant_prefix);
-        }
+            registry.create_control(window_id.clone(), devserver_library_id.clone())
+        };
         self.notify_window_change();
         let WindowLive {
             prefix,
@@ -4124,27 +4269,216 @@ impl WorkspaceHost {
         Ok(matched)
     }
 
-    /// Reap a control terminal: drop its registry row, forget its tenant
-    /// mapping, and tear down its LOCAL command tenant (kills the connect-script
-    /// PTY). The registry remove + `close_terminal_tenant` each fire the change
-    /// notify, so the feed drops the row. Returns whether a row existed. Called
-    /// on control PTY exit (the server-side reap) and on explicit
-    /// disconnect/forget; idempotent.
-    pub async fn reap_control_window(&self, window_id: &str) -> bool {
-        let prefix = self
-            .control_tenants
-            .write()
-            .ok()
-            .and_then(|mut map| map.remove(window_id));
-        let removed = self
-            .window_registry()
-            .map(|registry| registry.remove(window_id))
-            .unwrap_or(false);
-        if let Some(prefix) = prefix {
-            // Best-effort: an already-unmounted tenant returns Ok(false).
-            let _ = self.close_terminal_tenant(&prefix).await;
+    /// Return the currently mapped control-tenant prefix for `window_id`, if
+    /// one is mounted.
+    pub fn control_tenant_prefix(&self, window_id: &str) -> Option<String> {
+        self.control_tenants.read().ok()?.get(window_id).cloned()
+    }
+
+    /// Synchronously validate `expected`, `policy`, and `before_mutate` under
+    /// the host's workspace and lifecycle locks, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, and detach the control tenant from
+    /// `workspaces` without awaiting runtime shutdown.
+    ///
+    /// `before_mutate` runs after acquiring `workspaces`, `control_tenants`,
+    /// and `window_lifecycle` locks and verifying `expected`, `row_exists`,
+    /// and live-terminal counts, immediately before marking any tenant closed
+    /// or removing any map or registry entry. Returning `Err(refused)` aborts
+    /// without mutating state and returns `Ok(Err(refused))`.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    #[allow(clippy::type_complexity)]
+    pub fn detach_control_window_with_policy_checked<E>(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+        before_mutate: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(ReapControlWindowOutcome, Option<ControlShutdownFut>), E>, Error> {
+        let registry = self.window_registry();
+        let (outcome, detached_runtime) = {
+            let mut workspaces = self
+                .workspaces
+                .write()
+                .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
+            let mut control_tenants = self
+                .control_tenants
+                .write()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
+            let current_prefix = control_tenants.get(window_id).cloned();
+
+            match &expected {
+                ExpectedControlTenant::Exact(expected_prefix) => {
+                    if current_prefix.as_deref() != Some(expected_prefix.as_str()) {
+                        return Ok(Ok((
+                            if current_prefix.is_some() {
+                                ReapControlWindowOutcome::Replaced
+                            } else {
+                                ReapControlWindowOutcome::NotFound
+                            },
+                            None,
+                        )));
+                    }
+                }
+                ExpectedControlTenant::Absent => {
+                    if current_prefix.is_some() {
+                        return Ok(Ok((ReapControlWindowOutcome::Replaced, None)));
+                    }
+                }
+                ExpectedControlTenant::Any => {}
+            }
+
+            let registries: Vec<(bool, Arc<crate::terminal_sessions::Registry>)> =
+                sorted_unique_terminal_registries(&workspaces, current_prefix.as_deref())
+                    .into_iter()
+                    .map(|(is_control, sessions)| (is_control, Arc::clone(sessions)))
+                    .collect();
+            let guards: Vec<(bool, crate::terminal_sessions::WindowLifecycleLock<'_>)> = registries
+                .iter()
+                .map(|(is_control, sessions)| (*is_control, sessions.lock_window_lifecycle()))
+                .collect();
+
+            let row_exists = registry
+                .is_some_and(|reg| reg.snapshot().iter().any(|row| row.window_id == window_id));
+            if current_prefix.is_none() && !row_exists {
+                return Ok(Ok((ReapControlWindowOutcome::NotFound, None)));
+            }
+
+            if policy == DiscardPolicy::RequireNoLiveTerminals {
+                let live: usize = guards
+                    .iter()
+                    .map(|(is_control, guard)| {
+                        if *is_control {
+                            guard.live_count_all()
+                        } else {
+                            guard.live_count_for_window(window_id)
+                        }
+                    })
+                    .sum();
+                if live > 0 {
+                    return Ok(Ok((ReapControlWindowOutcome::HasLiveTerminals(live), None)));
+                }
+            }
+
+            if let Err(refused) = before_mutate() {
+                return Ok(Err(refused));
+            }
+
+            for (is_control, guard) in &guards {
+                if *is_control {
+                    guard.mark_tenant_closed();
+                }
+            }
+            let removed_prefix = control_tenants.remove(window_id);
+            let row_removed = registry.is_some_and(|reg| reg.remove(window_id));
+            let runtime = removed_prefix.as_deref().and_then(|prefix| {
+                workspaces.remove(prefix).or_else(|| {
+                    sanitize_prefix(prefix)
+                        .ok()
+                        .and_then(|sanitized| workspaces.remove(&sanitized))
+                })
+            });
+            (ReapControlWindowOutcome::Reaped { row_removed }, runtime)
+        };
+
+        let row_removed = matches!(
+            outcome,
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        );
+        if row_removed {
+            self.emit_window_teardown(window_id, "window_discarded");
         }
-        removed
+        self.notify_window_change();
+
+        let window_id_owned = window_id.to_string();
+        let shutdown = detached_runtime.map(|runtime| {
+            let fut: ControlShutdownFut = Box::pin(async move {
+                if row_removed {
+                    if let Some(frame) =
+                        window_command_frame(&window_id_owned, "window_discarded", None)
+                    {
+                        let _ = runtime.artifacts.events_tx.send(frame);
+                    }
+                }
+                runtime
+                    .artifacts
+                    .terminal_sessions
+                    .close_all(CloseReason::Shutdown);
+                runtime.shutdown().await;
+            });
+            fut
+        });
+        Ok(Ok((outcome, shutdown)))
+    }
+
+    /// Synchronously validate `expected` and `policy`, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, and detach the control tenant from
+    /// `workspaces` without awaiting runtime shutdown.
+    ///
+    /// Returns the reap outcome alongside an optional async shutdown future
+    /// that closes the detached tenant's terminal sessions and awaits
+    /// `runtime.shutdown()`. Splitting synchronous detachment from slow
+    /// runtime shutdown lets desktop UI callers finalize window teardown on
+    /// the main thread without blocking it on runtime drain, while retaining a
+    /// cleanup owner responsible for completing shutdown.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    #[allow(clippy::type_complexity)]
+    pub fn detach_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<(ReapControlWindowOutcome, Option<ControlShutdownFut>), Error> {
+        match self.detach_control_window_with_policy_checked(window_id, expected, policy, || {
+            Ok::<(), std::convert::Infallible>(())
+        })? {
+            Ok(outcome) => Ok(outcome),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Atomically validate `expected` and `policy`, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, detach the control tenant from `workspaces`,
+    /// and shut down that tenant after releasing all host locks.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    pub async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error> {
+        let (outcome, shutdown) =
+            self.detach_control_window_with_policy(window_id, expected, policy)?;
+        if let Some(shutdown) = shutdown {
+            shutdown.await;
+        }
+        Ok(outcome)
+    }
+
+    /// Reap a control terminal unconditionally: drop its registry row, forget
+    /// its tenant mapping, and tear down its LOCAL command tenant (kills the
+    /// connect-script PTY). Returns whether a registry row existed. Idempotent.
+    pub async fn reap_control_window(&self, window_id: &str) -> bool {
+        matches!(
+            self.reap_control_window_with_policy(
+                window_id,
+                ExpectedControlTenant::Any,
+                DiscardPolicy::AllowLiveTerminals,
+            )
+            .await,
+            Ok(ReapControlWindowOutcome::Reaped { row_removed: true })
+        )
     }
 
     /// The library's first-open rule: mint EXACTLY ONE Terminal window the very
@@ -4639,6 +4973,7 @@ impl WorkspaceHost {
             return Ok(false);
         };
         let unavailable = || Error::Config("window serving tenant unavailable".into());
+        let workspaces = self.workspaces.read().map_err(|_| unavailable())?;
         let control_prefix = if row.control && row.tmux.is_none() {
             Some(
                 self.control_tenants
@@ -4651,7 +4986,6 @@ impl WorkspaceHost {
         } else {
             None
         };
-        let workspaces = self.workspaces.read().map_err(|_| unavailable())?;
         let owner = if let Some(prefix) = control_prefix.as_deref() {
             workspaces
                 .get_key_value(prefix)
@@ -4678,17 +5012,64 @@ impl WorkspaceHost {
         Ok(owner == tenant_prefix)
     }
 
-    /// Discard a window: drop its registry row, reap its terminal sessions, and
-    /// fire the watch. Returns whether a row existed (a `DELETE` handler maps
-    /// `false` to 404). Reaping on discard frees the fds a busy detached session
-    /// would otherwise keep alive. A terminal window's sessions reap when the
-    /// terminal tenant is wired; without it the reap is a no-op for terminal
-    /// windows.
-    pub fn discard_window(&self, window_id: &str) -> Result<bool, Error> {
+    /// Authoritatively discard `window_id` under `policy`.
+    ///
+    /// Acquires all mounted tenants' `window_lifecycle` locks in ascending
+    /// pointer order across the live-terminal check, registry removal, and
+    /// closed-window tombstoning (with `sessions` unlocked) so concurrent
+    /// terminal spawns cannot race the close and survive its reap.
+    pub fn discard_window_with_policy(
+        &self,
+        window_id: &str,
+        policy: DiscardPolicy,
+    ) -> Result<DiscardWindowOutcome, Error> {
         let registry = self
             .window_registry()
             .ok_or_else(|| Error::Config("window registry not installed".into()))?;
-        let removed = registry.remove(window_id);
+        let removed = {
+            let tenants = self
+                .workspaces
+                .read()
+                .map_err(|_| Error::Config("workspace routing map poisoned".into()))?;
+            let control_tenants = self
+                .control_tenants
+                .read()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
+            let control_prefix = control_tenants.get(window_id).cloned();
+            let guards: Vec<(bool, crate::terminal_sessions::WindowLifecycleLock<'_>)> =
+                sorted_unique_terminal_registries(&tenants, control_prefix.as_deref())
+                    .into_iter()
+                    .map(|(is_control, sessions)| (is_control, sessions.lock_window_lifecycle()))
+                    .collect();
+            if policy == DiscardPolicy::RequireNoLiveTerminals {
+                let live: usize = guards
+                    .iter()
+                    .map(|(is_control, guard)| {
+                        if *is_control {
+                            guard.live_count_all()
+                        } else {
+                            guard.live_count_for_window(window_id)
+                        }
+                    })
+                    .sum();
+                if live > 0 {
+                    return Ok(DiscardWindowOutcome::HasLiveTerminals(live));
+                }
+            }
+            let removed = registry.remove(window_id);
+            if removed {
+                let is_control_window =
+                    control_prefix.is_some() || window_id.starts_with("control-terminal-");
+                for (is_control, guard) in &guards {
+                    if *is_control {
+                        guard.mark_tenant_closed();
+                    } else if !is_control_window {
+                        guard.mark_window_closed(window_id);
+                    }
+                }
+            }
+            removed
+        };
         if removed {
             self.reap_discarded_window_state(window_id);
             // The record is gone but the window's `/ws` socket outlives it, so
@@ -4696,8 +5077,156 @@ impl WorkspaceHost {
             // the leader-close overlay; a native window is reconciled away).
             self.emit_window_teardown(window_id, "window_discarded");
             self.notify_window_change();
+            Ok(DiscardWindowOutcome::Discarded)
+        } else {
+            Ok(DiscardWindowOutcome::NotFound)
         }
-        Ok(removed)
+    }
+
+    /// Discard a window: drop its registry row, reap its terminal sessions, and
+    /// fire the watch. Returns whether a row existed (a `DELETE` handler maps
+    /// `false` to 404). Reaping on discard frees the fds a busy detached session
+    /// would otherwise keep alive. A terminal window's sessions reap when the
+    /// terminal tenant is wired; without it the reap is a no-op for terminal
+    /// windows.
+    pub fn discard_window(&self, window_id: &str) -> Result<bool, Error> {
+        Ok(matches!(
+            self.discard_window_with_policy(window_id, DiscardPolicy::AllowLiveTerminals)?,
+            DiscardWindowOutcome::Discarded
+        ))
+    }
+
+    /// Resolve a user-supplied window identifier (bare id,
+    /// `{library_id}::{window_id}`, or `control-terminal-{devserver_id}`)
+    /// against this host's local window registry, control tenants, and
+    /// connected devserver feed.
+    pub fn resolve_window_target(&self, id: &str) -> Result<Option<ResolvedWindowTarget>, Error> {
+        if id.is_empty() {
+            return Err(Error::BadRequest("window id must not be empty".into()));
+        }
+        if let Some(suffix) = id.strip_prefix("control-terminal-") {
+            if suffix.is_empty() || suffix.contains("::") {
+                return Err(Error::BadRequest(format!(
+                    "invalid control terminal window id: {id}"
+                )));
+            }
+            let in_registry = self.window_registry().is_some_and(|registry| {
+                registry
+                    .snapshot()
+                    .iter()
+                    .any(|row| row.control && row.tmux.is_none() && row.window_id == id)
+            });
+            let in_tenants = self
+                .control_tenants
+                .read()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?
+                .contains_key(id);
+            if in_registry || in_tenants {
+                return Ok(Some(ResolvedWindowTarget {
+                    owner: WindowOwner::ControlTerminal(suffix.to_owned()),
+                    bare_id: id.to_owned(),
+                    label: id.to_owned(),
+                }));
+            }
+            return Ok(None);
+        }
+        if let Some((lib_prefix, bare)) = id.split_once("::") {
+            if lib_prefix.is_empty()
+                || bare.is_empty()
+                || bare.contains("::")
+                || bare.starts_with("control-terminal-")
+            {
+                return Err(Error::BadRequest(format!("invalid window id: {id}")));
+            }
+            if is_unmanaged_window_label(bare) {
+                return Err(Error::BadRequest(format!(
+                    "window {id} is not a managed window"
+                )));
+            }
+            let local_library_id = self.library_id();
+            if lib_prefix == local_library_id {
+                let local_found = self.window_registry().is_some_and(|registry| {
+                    registry
+                        .snapshot()
+                        .iter()
+                        .any(|row| row.window_id == bare && !(row.control && row.tmux.is_none()))
+                });
+                if local_found {
+                    return Ok(Some(ResolvedWindowTarget {
+                        owner: WindowOwner::Local,
+                        bare_id: bare.to_owned(),
+                        label: format!("{local_library_id}::{bare}"),
+                    }));
+                }
+                let in_feed = self.devserver_feed().is_some_and(|feed| {
+                    feed.windows().iter().any(|record| record.window_id == bare)
+                });
+                if in_feed {
+                    return Err(Error::BadRequest(format!(
+                        "window {id} does not belong to library {lib_prefix}"
+                    )));
+                }
+                return Ok(None);
+            }
+            let remote_found = self.devserver_feed().is_some_and(|feed| {
+                feed.windows().iter().any(|record| {
+                    record.library_id == lib_prefix && record.window_id == bare && !record.control
+                })
+            });
+            if remote_found {
+                return Ok(Some(ResolvedWindowTarget {
+                    owner: WindowOwner::Devserver(lib_prefix.to_owned()),
+                    bare_id: bare.to_owned(),
+                    label: format!("{lib_prefix}::{bare}"),
+                }));
+            }
+            return Err(Error::BadRequest(format!(
+                "window {id} does not belong to library {lib_prefix}"
+            )));
+        }
+        if is_unmanaged_window_label(id) {
+            return Err(Error::BadRequest(format!(
+                "window {id} is not a managed window"
+            )));
+        }
+        let mut matches: Vec<ResolvedWindowTarget> = Vec::new();
+        let local_library_id = self.library_id();
+        if let Some(registry) = self.window_registry() {
+            if registry
+                .snapshot()
+                .iter()
+                .any(|row| row.window_id == id && !(row.control && row.tmux.is_none()))
+            {
+                matches.push(ResolvedWindowTarget {
+                    owner: WindowOwner::Local,
+                    bare_id: id.to_owned(),
+                    label: format!("{local_library_id}::{id}"),
+                });
+            }
+        }
+        if let Some(feed) = self.devserver_feed() {
+            let mut seen_remote: HashSet<String> = HashSet::new();
+            for record in feed.windows() {
+                if record.window_id == id
+                    && !record.control
+                    && seen_remote.insert(record.library_id.clone())
+                {
+                    let label = format!("{}::{}", record.library_id, record.window_id);
+                    matches.push(ResolvedWindowTarget {
+                        owner: WindowOwner::Devserver(record.library_id),
+                        bare_id: record.window_id,
+                        label,
+                    });
+                }
+            }
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.into_iter().next()),
+            _ => Err(Error::BadRequest(
+                "ambiguous window id; pass {library_id}::{window_id}".into(),
+            )),
+        }
     }
 
     /// Broadcast a targeted teardown frame for `window_id`. See
@@ -4809,22 +5338,32 @@ impl WorkspaceHost {
     }
 
     /// Total LIVE terminal sessions owned by `window_id` across this host's
-    /// mounted tenants. The read-only basis for the `cs window rm` `--force`
-    /// guard; mirrors the tenant iteration in `reap_discarded_window_state`
-    /// but counts instead of reaping.
+    /// mounted tenants. Includes all live sessions in a control window's own
+    /// control tenant (whose connect-script session may lack a window id).
     pub fn live_terminal_count(&self, window_id: &str) -> usize {
-        let registries: Vec<_> = {
+        let registries: Vec<(bool, Arc<crate::terminal_sessions::Registry>)> = {
             let Ok(tenants) = self.workspaces.read() else {
                 return 0;
             };
-            tenants
-                .values()
-                .map(|runtime| runtime.artifacts.terminal_sessions.clone())
+            let control_prefix = self
+                .control_tenants
+                .read()
+                .ok()
+                .and_then(|map| map.get(window_id).cloned());
+            sorted_unique_terminal_registries(&tenants, control_prefix.as_deref())
+                .into_iter()
+                .map(|(is_control, sessions)| (is_control, Arc::clone(sessions)))
                 .collect()
         };
         registries
             .iter()
-            .map(|sessions| sessions.count_for_window(window_id))
+            .map(|(is_control, sessions)| {
+                if *is_control {
+                    sessions.live_count()
+                } else {
+                    sessions.count_for_window(window_id)
+                }
+            })
             .sum()
     }
 
@@ -4856,6 +5395,9 @@ impl WorkspaceHost {
     /// tenant). The default when the mapping or tenant is gone (e.g.
     /// mid-reap).
     fn control_window_live(&self, window_id: &str) -> WindowLive {
+        let Ok(workspaces) = self.workspaces.read() else {
+            return WindowLive::default();
+        };
         let Some(prefix) = self
             .control_tenants
             .read()
@@ -4864,10 +5406,8 @@ impl WorkspaceHost {
         else {
             return WindowLive::default();
         };
-        if let Ok(workspaces) = self.workspaces.read() {
-            if let Some(runtime) = workspaces.get(&prefix) {
-                return window_live_on(runtime, window_id);
-            }
+        if let Some(runtime) = workspaces.get(&prefix) {
+            return window_live_on(runtime, window_id);
         }
         WindowLive::default()
     }
@@ -6195,6 +6735,27 @@ impl WorkspaceHost {
             .unwrap_or_else(|error| error.into_inner()) = Some(budget);
     }
 
+    /// Mount a connected fake tmux control session in the mounted `/terminal`
+    /// tenant and return its connection id plus emitted PTY command bytes.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn test_connect_tmux_control(
+        &self,
+        id: &str,
+    ) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let sessions = {
+            let guard = self.workspaces.read().expect("workspaces lock poisoned");
+            Arc::clone(
+                &guard
+                    .get("/terminal")
+                    .expect("mounted /terminal tenant")
+                    .artifacts
+                    .terminal_sessions,
+            )
+        };
+        sessions.connect_tmux_control_for_test(id)
+    }
+
     /// The teardown permits of a workspace runtime a close has taken out of
     /// the map, one under each of `keys`, the keys the runtime went by, with
     /// what its hop needs to end the retry state when it returns.
@@ -7139,6 +7700,32 @@ impl HostControl for WorkspaceHost {
         self.discard_window(window_id)
     }
 
+    fn discard_window_with_policy(
+        &self,
+        window_id: &str,
+        policy: DiscardPolicy,
+    ) -> Result<DiscardWindowOutcome, Error> {
+        self.discard_window_with_policy(window_id, policy)
+    }
+
+    async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error> {
+        self.reap_control_window_with_policy(window_id, expected, policy)
+            .await
+    }
+
+    fn control_tenant_prefix(&self, window_id: &str) -> Option<String> {
+        self.control_tenant_prefix(window_id)
+    }
+
+    fn resolve_window_target(&self, id: &str) -> Result<Option<ResolvedWindowTarget>, Error> {
+        self.resolve_window_target(id)
+    }
+
     fn live_terminal_count(&self, window_id: &str) -> usize {
         self.live_terminal_count(window_id)
     }
@@ -7161,6 +7748,38 @@ impl HostControl for WorkspaceHost {
     fn tunnel_registry(&self) -> Arc<chan_revtunnel::server::TunnelRegistry> {
         self.tunnel_registry()
     }
+}
+
+/// Collect each mounted tenant's terminal registry once, sorted ascending by
+/// pointer address so callers locking multiple registries never deadlock,
+/// preserving whether any tenant sharing that pointer is `control_prefix`.
+fn sorted_unique_terminal_registries<'a>(
+    tenants: &'a HashMap<String, HostedWorkspaceRuntime>,
+    control_prefix: Option<&str>,
+) -> Vec<(bool, &'a Arc<crate::terminal_sessions::Registry>)> {
+    let mut entries: Vec<(usize, bool, &'a Arc<crate::terminal_sessions::Registry>)> = tenants
+        .iter()
+        .map(|(prefix, runtime)| {
+            let is_control = control_prefix == Some(prefix.as_str());
+            let ptr = Arc::as_ptr(&runtime.artifacts.terminal_sessions) as usize;
+            (ptr, is_control, &runtime.artifacts.terminal_sessions)
+        })
+        .collect();
+    entries.sort_by_key(|(ptr, _, _)| *ptr);
+    let mut unique: Vec<(bool, &'a Arc<crate::terminal_sessions::Registry>)> =
+        Vec::with_capacity(entries.len());
+    let mut last_ptr: Option<usize> = None;
+    for (ptr, is_control, sessions) in entries {
+        if last_ptr == Some(ptr) {
+            if let Some((prev_control, _)) = unique.last_mut() {
+                *prev_control |= is_control;
+            }
+        } else {
+            last_ptr = Some(ptr);
+            unique.push((is_control, sessions));
+        }
+    }
+    unique
 }
 
 /// What a router of the host hands its dispatch: the host, and the lease
@@ -8364,7 +8983,7 @@ mod tmux_window_hook_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tenant::WorkspaceCellHandle;
     use crate::terminal_sessions::CreateOptions;
@@ -9029,7 +9648,7 @@ mod tests {
         );
     }
 
-    fn serve_config(prefix: &str) -> ServeConfig {
+    pub(crate) fn serve_config(prefix: &str) -> ServeConfig {
         ServeConfig {
             addr: ([127, 0, 0, 1], 0).into(),
             no_token: true,
@@ -9063,8 +9682,22 @@ mod tests {
         release: Arc<tokio::sync::Semaphore>,
     }
 
-    fn fake_builder() -> Arc<dyn TenantBuilder> {
+    pub(crate) fn fake_builder() -> Arc<dyn TenantBuilder> {
         Arc::new(FakeBuilder)
+    }
+
+    pub(crate) fn terminal_sessions_for(
+        host: &WorkspaceHost,
+        prefix: &str,
+    ) -> Arc<crate::terminal_sessions::Registry> {
+        let tenants = host.workspaces.read().expect("workspace map");
+        Arc::clone(
+            &tenants
+                .get(prefix)
+                .expect("mounted tenant")
+                .artifacts
+                .terminal_sessions,
+        )
     }
 
     #[cfg(unix)]
@@ -20897,5 +21530,825 @@ mod tests {
             refused
         );
         assert_eq!(holds(&seen), (0, 0, None), "(taken, held, held at clear)");
+    }
+
+    #[tokio::test]
+    async fn discard_window_with_policy_guards_live_terminals_and_blocks_late_spawns() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        host.open_terminal_session(serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant");
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        let win = host
+            .mint_window(WindowKind::Terminal, None)
+            .expect("mint terminal window");
+        let term_sessions = {
+            let tenants = host.workspaces.read().unwrap();
+            Arc::clone(
+                &tenants
+                    .get("/terminal")
+                    .expect("terminal tenant")
+                    .artifacts
+                    .terminal_sessions,
+            )
+        };
+        let opts_for = |window_id: Option<&str>| CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: window_id.map(str::to_owned),
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        };
+
+        let _handle = term_sessions
+            .create(opts_for(Some(&win.window_id)))
+            .expect("spawn windowed terminal");
+        assert_eq!(host.live_terminal_count(&win.window_id), 1);
+
+        // RequireNoLiveTerminals refuses without removing the row.
+        assert_eq!(
+            host.discard_window_with_policy(&win.window_id, DiscardPolicy::RequireNoLiveTerminals)
+                .expect("policy discard"),
+            DiscardWindowOutcome::HasLiveTerminals(1)
+        );
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == win.window_id));
+
+        // AllowLiveTerminals removes the row, reaps the session, and tombstones the id.
+        assert_eq!(
+            host.discard_window_with_policy(&win.window_id, DiscardPolicy::AllowLiveTerminals)
+                .expect("force discard"),
+            DiscardWindowOutcome::Discarded
+        );
+        assert_eq!(host.live_terminal_count(&win.window_id), 0);
+        assert_eq!(
+            host.discard_window_with_policy(&win.window_id, DiscardPolicy::RequireNoLiveTerminals)
+                .expect("re-discard"),
+            DiscardWindowOutcome::NotFound
+        );
+
+        // A late or concurrent spawn targeting the discarded window is rejected.
+        let late = term_sessions.create(opts_for(Some(&win.window_id)));
+        assert!(matches!(
+            late,
+            Err(crate::terminal_sessions::CreateError::Closed)
+        ));
+
+        // Control tenant: a connect-script session lacking window_id still counts
+        // toward both live_terminal_count and RequireNoLiveTerminals.
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount control tenant");
+        let control = host
+            .mint_control_window(
+                "control-terminal-ds1".into(),
+                "lib-remote".into(),
+                "/control-0".into(),
+            )
+            .expect("mint control window");
+        let control_sessions = {
+            let tenants = host.workspaces.read().unwrap();
+            Arc::clone(
+                &tenants
+                    .get("/control-0")
+                    .expect("control tenant")
+                    .artifacts
+                    .terminal_sessions,
+            )
+        };
+        let _control_pty = control_sessions
+            .create(opts_for(None))
+            .expect("spawn windowless control session");
+        assert_eq!(host.live_terminal_count(&control.window_id), 1);
+        assert_eq!(
+            host.discard_window_with_policy(
+                &control.window_id,
+                DiscardPolicy::RequireNoLiveTerminals
+            )
+            .expect("control policy discard"),
+            DiscardWindowOutcome::HasLiveTerminals(1)
+        );
+        assert_eq!(
+            host.discard_window_with_policy(&control.window_id, DiscardPolicy::AllowLiveTerminals)
+                .expect("control force discard"),
+            DiscardWindowOutcome::Discarded
+        );
+
+        control_sessions.close_all(CloseReason::Shutdown);
+        term_sessions.close_all(CloseReason::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn resolve_window_target_covers_local_remote_control_ambiguous_and_rejected_ids() {
+        struct StaticWindowFeed(Vec<WindowRecord>);
+        impl DevserverFeedSource for StaticWindowFeed {
+            fn windows(&self) -> Vec<WindowRecord> {
+                self.0.clone()
+            }
+            fn tmux_connections(&self) -> Vec<TmuxConnectionRecord> {
+                Vec::new()
+            }
+            fn workspaces(&self) -> Vec<LauncherWorkspace> {
+                Vec::new()
+            }
+            fn pane_color(&self, _library_id: &str) -> Option<String> {
+                None
+            }
+        }
+
+        let remote_record = |library_id: &str, window_id: &str, control: bool| WindowRecord {
+            window_id: window_id.to_owned(),
+            library_id: library_id.to_owned(),
+            kind: WindowKind::Terminal,
+            title: "Terminal Window 1".into(),
+            ordinal: 1,
+            label: String::new(),
+            workspace_path: None,
+            prefix: "/terminal".into(),
+            token: String::new(),
+            persisted: !control,
+            connected: false,
+            holders: Some(Vec::new()),
+            active_transfer: false,
+            control,
+            tmux: None,
+            hidden: false,
+            origin: WindowOrigin::Native,
+            start_terminal: false,
+            native_terminal: None,
+        };
+
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = WorkspaceHost::new(lib, fake_builder());
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(Arc::clone(&registry), "local".into());
+
+        let local_only = host
+            .mint_window(WindowKind::Terminal, None)
+            .expect("mint local only");
+        let shared_local_remote = host
+            .mint_window(WindowKind::Terminal, None)
+            .expect("mint shared id");
+        let tmux_control =
+            registry.create_tmux_control_window(WindowKind::Terminal, None, "conn-1", "tmux -CC");
+
+        host.open_terminal_session_with_command(
+            serve_config("/control-0"),
+            Some("sleep 30".into()),
+            None,
+        )
+        .await
+        .expect("mount control tenant");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-a".into(),
+            "/control-0".into(),
+        )
+        .expect("mint control");
+        host.control_tenants
+            .write()
+            .unwrap()
+            .insert("control-terminal-tenant-only".into(), "/control-0".into());
+
+        host.install_devserver_feed(Arc::new(StaticWindowFeed(vec![
+            remote_record("lib-a", "w-remote-a", false),
+            remote_record("lib-a", "w-dup", false),
+            remote_record("lib-b", "w-dup", false),
+            remote_record("lib-a", &shared_local_remote.window_id, false),
+            remote_record("lib-a", "w-remote-ctrl", true),
+        ])));
+
+        // Control terminals: registry-backed, control_tenants-backed, absent, and malformed.
+        assert_eq!(
+            host.resolve_window_target("control-terminal-ds1").unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::ControlTerminal("ds1".into()),
+                bare_id: "control-terminal-ds1".into(),
+                label: "control-terminal-ds1".into(),
+            })
+        );
+        assert_eq!(
+            host.resolve_window_target("control-terminal-tenant-only")
+                .unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::ControlTerminal("tenant-only".into()),
+                bare_id: "control-terminal-tenant-only".into(),
+                label: "control-terminal-tenant-only".into(),
+            })
+        );
+        assert_eq!(
+            host.resolve_window_target("control-terminal-missing")
+                .unwrap(),
+            None
+        );
+        for bad in ["control-terminal-", "control-terminal-a::b"] {
+            assert!(
+                matches!(host.resolve_window_target(bad), Err(Error::BadRequest(_))),
+                "expected BadRequest for {bad:?}"
+            );
+        }
+
+        // Composite ids: valid local/remote, local missing, cross-library mismatch, malformed.
+        assert_eq!(
+            host.resolve_window_target(&format!("local::{}", local_only.window_id))
+                .unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Local,
+                bare_id: local_only.window_id.clone(),
+                label: format!("local::{}", local_only.window_id),
+            })
+        );
+        assert_eq!(
+            host.resolve_window_target(&format!("local::{}", tmux_control.window_id))
+                .unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Local,
+                bare_id: tmux_control.window_id.clone(),
+                label: format!("local::{}", tmux_control.window_id),
+            })
+        );
+        assert_eq!(host.resolve_window_target("local::w-absent").unwrap(), None);
+        assert!(matches!(
+            host.resolve_window_target("local::w-remote-a"),
+            Err(Error::BadRequest(msg)) if msg.contains("does not belong to library local")
+        ));
+        assert_eq!(
+            host.resolve_window_target("lib-a::w-remote-a").unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Devserver("lib-a".into()),
+                bare_id: "w-remote-a".into(),
+                label: "lib-a::w-remote-a".into(),
+            })
+        );
+        assert_eq!(
+            host.resolve_window_target("lib-b::w-dup").unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Devserver("lib-b".into()),
+                bare_id: "w-dup".into(),
+                label: "lib-b::w-dup".into(),
+            })
+        );
+        for mismatch in [
+            "lib-b::w-remote-a",
+            "lib-a::w-remote-ctrl",
+            "lib-missing::w-absent",
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_window_target(mismatch),
+                    Err(Error::BadRequest(_))
+                ),
+                "expected BadRequest for {mismatch:?}"
+            );
+        }
+        for bad in [
+            "",
+            "::w",
+            "local::",
+            "local::a::b",
+            "local::control-terminal-ds1",
+            "lib-a::control-terminal-ds1",
+        ] {
+            assert!(
+                matches!(host.resolve_window_target(bad), Err(Error::BadRequest(_))),
+                "expected BadRequest for {bad:?}"
+            );
+        }
+
+        // Bare and composite unmanaged ids must all be refused.
+        for unmanaged in [
+            "about",
+            "main",
+            "terminal-exec",
+            "local::about",
+            "local::main",
+            "local::terminal-exec",
+            "lib-a::about",
+            "lib-a::main",
+            "lib-a::terminal-exec",
+        ] {
+            assert!(
+                matches!(
+                    host.resolve_window_target(unmanaged),
+                    Err(Error::BadRequest(msg)) if msg.contains("is not a managed window")
+                ),
+                "expected BadRequest for unmanaged {unmanaged:?}"
+            );
+        }
+        assert_eq!(
+            host.resolve_window_target(&local_only.window_id).unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Local,
+                bare_id: local_only.window_id.clone(),
+                label: format!("local::{}", local_only.window_id),
+            })
+        );
+        assert_eq!(
+            host.resolve_window_target("w-remote-a").unwrap(),
+            Some(ResolvedWindowTarget {
+                owner: WindowOwner::Devserver("lib-a".into()),
+                bare_id: "w-remote-a".into(),
+                label: "lib-a::w-remote-a".into(),
+            })
+        );
+        assert_eq!(host.resolve_window_target("w-none").unwrap(), None);
+        for ambiguous in ["w-dup", shared_local_remote.window_id.as_str()] {
+            assert!(
+                matches!(
+                    host.resolve_window_target(ambiguous),
+                    Err(Error::BadRequest(msg)) if msg.contains("ambiguous window id")
+                ),
+                "expected ambiguous BadRequest for {ambiguous:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_control_window_with_policy_validates_expected_tenant_and_live_terminals() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        let opts_none = || CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        };
+
+        // Mount /control-0 then replace the control-terminal-ds1 mapping with live /control-1.
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+
+        host.open_terminal_session_with_command(serve_config("/control-1"), None, None)
+            .await
+            .expect("mount /control-1");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-1".into(),
+        )
+        .expect("replace with /control-1");
+
+        let control1_sessions = terminal_sessions_for(&host, "/control-1");
+        let _live_pty = control1_sessions
+            .create(opts_none())
+            .expect("spawn live control session in /control-1");
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+
+        // Stale caller expecting /control-0 sees Replaced and leaves /control-1 intact.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-0".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("exact stale reap"),
+            ReapControlWindowOutcome::Replaced
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+        assert!(host.workspaces.read().unwrap().contains_key("/control-1"));
+
+        // Exact(/control-1) under RequireNoLiveTerminals sees HasLiveTerminals(1) and keeps /control-1.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("exact live reap"),
+            ReapControlWindowOutcome::HasLiveTerminals(1)
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+        assert!(host.workspaces.read().unwrap().contains_key("/control-1"));
+
+        // Absent sees Replaced while /control-1 owns control-terminal-ds1.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Absent,
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("absent while mapped"),
+            ReapControlWindowOutcome::Replaced
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+
+        // Force-reaping Exact(/control-1) tears down /control-1 and removes the row.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::AllowLiveTerminals,
+            )
+            .await
+            .expect("forced exact reap"),
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        );
+        assert!(!host.workspaces.read().unwrap().contains_key("/control-1"));
+        assert!(!host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Once gone, Exact and Absent report NotFound.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("missing exact reap"),
+            ReapControlWindowOutcome::NotFound
+        );
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Absent,
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("missing absent reap"),
+            ReapControlWindowOutcome::NotFound
+        );
+
+        let _ = host.close_terminal_tenant("/control-0").await;
+    }
+
+    #[tokio::test]
+    async fn control_tenant_close_blocks_late_windowless_spawns_without_tombstoning_other_tenants()
+    {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+        host.open_terminal_session(serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant");
+        let shared_sessions = terminal_sessions_for(&host, "/terminal");
+
+        let opts_for = |window_id: Option<&str>| CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: window_id.map(str::to_owned),
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        };
+
+        // Path 1: reap_control_window_with_policy closes idle /control-0.
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+        let control0_sessions = terminal_sessions_for(&host, "/control-0");
+
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-0".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("reap idle /control-0"),
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        );
+        assert!(matches!(
+            control0_sessions.create(opts_for(None)),
+            Err(crate::terminal_sessions::CreateError::Closed)
+        ));
+
+        // Path 2: discard_window_with_policy closes idle /control-2 without
+        // tombstoning the reusable control-terminal-* label on non-control tenants.
+        host.open_terminal_session_with_command(serve_config("/control-2"), None, None)
+            .await
+            .expect("mount /control-2");
+        host.mint_control_window(
+            "control-terminal-ds2".into(),
+            "lib-remote".into(),
+            "/control-2".into(),
+        )
+        .expect("mint /control-2");
+        let control2_sessions = terminal_sessions_for(&host, "/control-2");
+
+        assert_eq!(
+            host.discard_window_with_policy(
+                "control-terminal-ds2",
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("discard idle /control-2"),
+            DiscardWindowOutcome::Discarded
+        );
+        assert!(matches!(
+            control2_sessions.create(opts_for(None)),
+            Err(crate::terminal_sessions::CreateError::Closed)
+        ));
+        let shared_spawn = shared_sessions.create(opts_for(Some("control-terminal-ds2")));
+        assert!(
+            shared_spawn.is_ok(),
+            "non-control tenants must not tombstone reusable control-terminal labels"
+        );
+
+        shared_sessions.close_all(CloseReason::Shutdown);
+        let _ = host.close_terminal_tenant("/control-2").await;
+    }
+
+    #[tokio::test]
+    async fn tmux_connection_for_session_validates_live_window_registry_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = Library::open_at(dir.path().join("config.toml")).expect("library");
+        let host = WorkspaceHost::new(library, fake_builder());
+        let win_reg = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        host.install_window_registry(Arc::clone(&win_reg), "local".into());
+
+        host.open_terminal_session(serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant");
+        let sessions = terminal_sessions_for(&host, "/terminal");
+        let control = sessions
+            .create(crate::terminal_sessions::CreateOptions {
+                size: portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: Some("ctrl".into()),
+                tab_group: None,
+                window_id: Some("w-ctrl".into()),
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("create control session");
+        let control_id = control.id().to_owned();
+
+        // Register a live tmux control mapping and pane session in the shared
+        // terminal tenant without yet registering the connection in the window
+        // registry: host lookup must stay None until the registry lists it.
+        let pane_handle = sessions
+            .create_tmux_pane_for_test(
+                42,
+                3,
+                portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            )
+            .expect("create pane");
+        let pane_id = pane_handle.id().to_owned();
+        drop(pane_handle);
+
+        // Attach the live control session under TmuxConnectionId(42).
+        sessions.register_tmux_control_for_test(42, &control_id);
+        assert_eq!(host.tmux_connection_for_session(&pane_id), None);
+        assert_eq!(host.tmux_connection_for_session(&control_id), None);
+
+        // Foreign library id does not validate a local session.
+        let mut foreign = TmuxConnectionRecord::new(
+            &control_id,
+            "lib-other",
+            "w-ctrl",
+            crate::terminal_sessions::TmuxConnectionStatus {
+                origin: crate::terminal_sessions::TmuxOrigin {
+                    program: "tmux".into(),
+                    command: None,
+                    local: true,
+                },
+                version: "3.4".into(),
+                session: None,
+                windows: Vec::new(),
+                window_cap: 8,
+                errors: Vec::new(),
+            },
+        );
+        win_reg.set_tmux_connection(foreign.clone());
+        assert_eq!(host.tmux_connection_for_session(&pane_id), None);
+
+        foreign.library_id = "local".into();
+        win_reg.set_tmux_connection(foreign);
+        assert_eq!(
+            host.tmux_connection_for_session(&pane_id).as_deref(),
+            Some(control_id.as_str())
+        );
+        assert_eq!(
+            host.tmux_connection_for_session(&control_id).as_deref(),
+            Some(control_id.as_str())
+        );
+
+        sessions.close_all(CloseReason::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn detach_control_window_with_policy_checked_refuses_under_lock_without_mutating_state() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+
+        // Case 1: caller retires while detach waits on `workspaces.write()`.
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let host_holder = Arc::clone(&host);
+        let retired_holder = Arc::clone(&retired);
+        let holder = std::thread::spawn(move || {
+            let guard = host_holder.workspaces.write().expect("workspaces write");
+            locked_tx.send(()).expect("signal locked");
+            calling_rx.recv().expect("wait for caller");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            retired_holder.store(true, std::sync::atomic::Ordering::Release);
+            drop(guard);
+        });
+
+        locked_rx.recv().expect("wait for holder lock");
+        calling_tx.send(()).expect("signal calling");
+        let retired_res = host.detach_control_window_with_policy_checked(
+            "control-terminal-ds1",
+            ExpectedControlTenant::Exact("/control-0".into()),
+            DiscardPolicy::RequireNoLiveTerminals,
+            || {
+                if retired.load(std::sync::atomic::Ordering::Acquire) {
+                    Err("retired")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        holder.join().expect("join retirement holder");
+
+        assert!(
+            matches!(retired_res, Ok(Err("retired"))),
+            "expected Ok(Err(\"retired\")), got {}",
+            match &retired_res {
+                Ok(Ok((outcome, _))) => format!("Ok(Ok({outcome:?}))"),
+                Ok(Err(e)) => format!("Ok(Err({e:?}))"),
+                Err(e) => format!("Err({e})"),
+            }
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-0")
+        );
+        assert!(host.workspaces.read().unwrap().contains_key("/control-0"));
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Case 2: deadline expires while detach waits on `workspaces.write()`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (calling_tx, calling_rx) = std::sync::mpsc::channel();
+        let host_holder = Arc::clone(&host);
+        let holder = std::thread::spawn(move || {
+            let guard = host_holder.workspaces.write().expect("workspaces write");
+            locked_tx.send(()).expect("signal locked");
+            calling_rx.recv().expect("wait for caller");
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+
+        locked_rx.recv().expect("wait for holder lock");
+        calling_tx.send(()).expect("signal calling");
+        let deadline_res = host.detach_control_window_with_policy_checked(
+            "control-terminal-ds1",
+            ExpectedControlTenant::Exact("/control-0".into()),
+            DiscardPolicy::RequireNoLiveTerminals,
+            || {
+                if std::time::Instant::now() >= deadline {
+                    Err("deadline expired")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        holder.join().expect("join deadline holder");
+
+        assert!(
+            matches!(deadline_res, Ok(Err("deadline expired"))),
+            "expected Ok(Err(\"deadline expired\")), got {}",
+            match &deadline_res {
+                Ok(Ok((outcome, _))) => format!("Ok(Ok({outcome:?}))"),
+                Ok(Err(e)) => format!("Ok(Err({e:?}))"),
+                Err(e) => format!("Err({e})"),
+            }
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-0")
+        );
+        assert!(host.workspaces.read().unwrap().contains_key("/control-0"));
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Confirm the refused detach did not mark the control tenant closed.
+        let control0_sessions = terminal_sessions_for(&host, "/control-0");
+        let spawned = control0_sessions.create(CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        });
+        assert!(
+            spawned.is_ok(),
+            "refused detach must leave control tenant open"
+        );
+        control0_sessions.close_all(CloseReason::Shutdown);
+        let _ = host.close_terminal_tenant("/control-0").await;
     }
 }

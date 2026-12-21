@@ -25,6 +25,10 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::desktop_window_ops::DesktopBridge;
+use crate::host::{
+    DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant, ReapControlWindowOutcome,
+    ResolvedWindowTarget,
+};
 use crate::session_presence::SessionRegistry;
 use crate::terminal_sessions::{Registry as TerminalRegistry, TenantProgram};
 use crate::window_presence::WindowPresence;
@@ -318,6 +322,36 @@ pub trait HostControl: Send + Sync {
     /// behind `cs window rm`, reached through the host weak so an offline/dead
     /// row is removable even with no desktop attached.
     fn discard_window(&self, window_id: &str) -> Result<bool, Error>;
+
+    /// Authoritatively discard window `window_id` under `policy`, serializing
+    /// live-terminal counting, registry removal, and closed-window tombstoning
+    /// against concurrent terminal spawns.
+    fn discard_window_with_policy(
+        &self,
+        window_id: &str,
+        policy: DiscardPolicy,
+    ) -> Result<DiscardWindowOutcome, Error>;
+
+    /// Atomically reap control window `window_id` under `expected` and
+    /// `policy`, serializing live-terminal counting, control-tenant map
+    /// validation/removal, registry removal, and `tenant_closed` marking
+    /// before tearing down the detached control tenant.
+    async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error>;
+
+    /// Return the currently mapped control-tenant prefix for `window_id`, if
+    /// one is mounted.
+    fn control_tenant_prefix(&self, _window_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Resolve a user-supplied window identifier against this host's local
+    /// window registry, control tenants, and connected devserver feed.
+    fn resolve_window_target(&self, id: &str) -> Result<Option<ResolvedWindowTarget>, Error>;
 
     /// How many LIVE terminal sessions window `window_id` owns across this host's
     /// tenants -- the read-only count behind the `cs window rm` `--force` guard, so

@@ -99,8 +99,8 @@ pub use config_watch::ServerConfigHook;
 // route layer names them through `crate::`.
 pub use chan_library::connection_reading;
 pub use chan_library::desktop_window_ops::{
-    DesktopBridge, DesktopWindowOp, DesktopWindowSender, NewWindowKind, SetWorkspaceOnOutcome,
-    WireguardKeyOutcome, NO_DESKTOP,
+    CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DesktopWindowSender,
+    NewWindowKind, SetWorkspaceOnOutcome, WireguardKeyOutcome, NO_DESKTOP,
 };
 pub use chan_library::terminal_sessions::TerminalExit;
 /// AppImage environment policy for CLI and desktop child commands: host
@@ -111,7 +111,7 @@ pub use chan_library::terminal_sessions::{
     CLI_REEXEC_MARKER, GUI_STACK_REEXEC_LIBRARY, GUI_STACK_REEXEC_MARKER, GUI_STACK_REEXEC_MARKERS,
 };
 pub use chan_library::terminal_sessions::{
-    TmuxOrigin, TmuxRequest, TmuxSessionStatus, TmuxWindowStatus,
+    TmuxOrigin, TmuxRequest, TmuxRequestError, TmuxSessionStatus, TmuxWindowStatus,
 };
 /// Re-export the single-sourced shell resolver so the desktop (which deps
 /// chan-server, not chan-library directly) can call `chan_server::user_shell()`
@@ -128,9 +128,11 @@ pub(crate) use chan_library::{
     desktop_window_ops, session_presence, window_presence, window_titles, window_transfers,
 };
 pub use chan_library::{
-    ConnectionFace, ConnectionHealth, DevserverEntry, DevserverFeedSource, DevserverInput,
-    DevserverRegistry, DevserverStatus, GatewayEntry, GatewayInput, GatewayRegistry, GatewayStatus,
-    HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore, PersistedWorkspace,
+    is_unmanaged_window_label, ConnectionFace, ConnectionHealth, DevserverEntry,
+    DevserverFeedSource, DevserverInput, DevserverRegistry, DevserverStatus, DiscardPolicy,
+    DiscardWindowOutcome, ExpectedControlTenant, GatewayEntry, GatewayInput, GatewayRegistry,
+    GatewayStatus, HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore,
+    PersistedWorkspace, ReapControlWindowOutcome, ResolvedWindowTarget, WindowOwner,
     WireguardIngressStatus, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceOverlay,
     WorkspaceStatus, CONNECTION_SAMPLE_CAP, WIREGUARD_NOT_OFFERED,
 };

@@ -116,6 +116,26 @@ fn open_reverse_tunnel_view() -> &'static str {
     "stub-tunnel-view"
 }
 
+#[tauri::command]
+fn close_preflight_register() -> &'static str {
+    "stub-close-preflight-register"
+}
+
+#[tauri::command]
+fn close_preflight_ack() -> &'static str {
+    "stub-close-preflight-ack"
+}
+
+#[tauri::command]
+fn close_preflight_report() -> &'static str {
+    "stub-close-preflight-report"
+}
+
+#[tauri::command]
+fn close_preflight_finalized() -> &'static str {
+    "stub-close-preflight-finalized"
+}
+
 pub fn mock_app_with_context_and_handler<F>(handler: F) -> tauri::App<tauri::test::MockRuntime>
 where
     F: Fn(tauri::ipc::Invoke<tauri::test::MockRuntime>) -> bool + Send + Sync + 'static,
@@ -154,6 +174,10 @@ pub fn mock_ios_app() -> tauri::App<tauri::test::MockRuntime> {
         open_reverse_tunnel,
         list_reverse_tunnels,
         open_reverse_tunnel_view,
+        close_preflight_register,
+        close_preflight_ack,
+        close_preflight_report,
+        close_preflight_finalized,
     ])
 }
 

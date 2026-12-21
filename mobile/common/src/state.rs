@@ -9,14 +9,331 @@
 //! updater state has no mobile counterpart (single webview, OS-owned
 //! lifecycle) and is not carried here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::config::{ConfigStore, DevserverRemoveHook, GatewayRemoveHook};
 use crate::devserver::DevserverConns;
 use crate::embedded::EmbeddedServer;
 use crate::gateway::GatewayManager;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Snapshot of the committed document generation and navigation epoch used to
+/// fence user-initiated leaves without preempting active connections before
+/// confirmation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NavigationTicket {
+    pub page_generation: u64,
+    pub navigation_epoch: u64,
+}
+
+/// Admission rule for a `"main"` WebView navigation dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NavigationClaim {
+    /// Proceed only while committed generation and navigation epoch still match.
+    Exact(NavigationTicket),
+    /// Unconditional security, auth, trust, or off-list eviction.
+    Force,
+}
+
+/// Target transport identity for a remote page shown in `"main"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageTransportTarget {
+    Gateway { gateway_id: String },
+    Direct { devserver_id: String },
+}
+
+/// Transport baseline staged on a pending navigation and promoted into
+/// `AppState::main_transport_state` only when replacement commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageTransportSeed {
+    pub origin: String,
+    pub target: PageTransportTarget,
+    pub proxy_generation: u64,
+    pub ingress_instance: Option<u64>,
+}
+
+/// Monotonic transport replacement state bound to the currently committed
+/// remote document on `"main"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageTransportState {
+    pub committed_gen: u64,
+    pub navigation_epoch: u64,
+    pub origin: String,
+    pub target: PageTransportTarget,
+    pub proxy_generation: u64,
+    pub ingress_instance: Option<u64>,
+    pub ready_replacement_generation: u64,
+    pub acknowledged_generation: u64,
+    pub latest_ready_sequence: Option<(u64, u64)>,
+    pub js_listener_ready: bool,
+    pub pending_ready_clear: bool,
+}
+
+/// WireGuard selection inputs staged before dispatch so the stamped
+/// `dispatch_id` and promoted `committed_gen` bind stop guards to the exact
+/// navigation that owns the selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StagedWireguardSelection {
+    pub id: String,
+    pub origin: String,
+    pub generation: u64,
+}
+
+/// Staged metadata for one dispatched navigation of `"main"`, promoted into
+/// `CommittedDocumentState` only when the WebView proves replacement.
+#[derive(Default)]
+pub(crate) struct StagedNavigationMeta {
+    pub target_selected_wireguard: Option<StagedWireguardSelection>,
+    pub target_last_remote_origin: Option<(String, String)>,
+    pub target_computers_error_page: bool,
+    pub target_transport_seed: Option<PageTransportSeed>,
+    pub pending_show_card: Option<Option<String>>,
+    pub prepared_commit: Option<crate::close_preflight::PreparedMobileCommit>,
+    pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+/// Prepared close-preflight operation attached to a dispatched navigation so
+/// post-commit navigation failure can restore a frozen or fenced outgoing page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingRecoveryOp {
+    pub dispatch_id: u64,
+    pub from_committed_gen: u64,
+    pub operation_id: String,
+    pub request_id: String,
+    pub document_id: String,
+}
+
+/// Boot IPC event observed on Android between unproven `onPageStarted` and
+/// proven commit (`onPageCommitVisible` / `onPageFinished`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BootIpcEvent {
+    NativeVocabulary {
+        preflight_protocol: Option<u32>,
+    },
+    ClosePreflightRegister {
+        document_id: String,
+        protocol_version: u32,
+        recovery_listener_ready: bool,
+        acknowledged_replacement_generation: Option<u64>,
+    },
+}
+
+/// Boot IPC events buffered while an Android load has started but has not yet
+/// proved replacement of the outgoing document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BufferedBootIpc {
+    pub started_url: url::Url,
+    pub load_seq: u64,
+    /// Multiple unproven starts have the same callback URL.
+    pub ambiguous_error: bool,
+    pub events: Vec<BootIpcEvent>,
+}
+
+/// Lifecycle phase of an in-flight navigation dispatch before commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingNavPhase {
+    Dispatched,
+    AndroidStartedUnproven {
+        load_seq: u64,
+        started_url: url::Url,
+    },
+}
+
+/// Transient per-dispatch navigation state staged until the WebView proves
+/// document replacement.
+pub(crate) struct PendingNavigationTicket {
+    pub dispatch_id: u64,
+    pub from_committed_gen: u64,
+    pub target_url: url::Url,
+    pub launcher_dispatch_marker: Option<String>,
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    pub active_load_seq_at_dispatch: Option<u64>,
+    pub target_selected_wireguard: Option<crate::wireguard::Selected>,
+    pub target_last_remote_origin: Option<(String, String)>,
+    pub target_computers_error_page: bool,
+    pub target_transport_seed: Option<PageTransportSeed>,
+    pub pending_show_card_written: bool,
+    pub recovery_ops: Vec<PendingRecoveryOp>,
+    pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+    pub left_listening_launcher: bool,
+    pub phase: PendingNavPhase,
+    pub target_revoked: bool,
+    pub expired: bool,
+}
+
+/// Committed document state for `"main"`, mutated only at boot or on proven
+/// replacement so uncommitted navigation failures leave the surviving page
+/// intact.
+pub(crate) struct CommittedDocumentState {
+    pub committed_gen: u64,
+    pub url: Option<url::Url>,
+    pub selected_wireguard: Option<crate::wireguard::Selected>,
+    pub last_remote_origin: Option<(String, String)>,
+    pub computers_error_page: bool,
+    pub document_support: crate::close_preflight::DocumentSupport,
+    pub support_notify: Arc<tokio::sync::Notify>,
+    pub launcher_listening: bool,
+    pub last_committed_android_load_seq: Option<u64>,
+    pub last_committed_dispatch_id: Option<u64>,
+}
+
+impl Default for CommittedDocumentState {
+    fn default() -> Self {
+        Self {
+            committed_gen: 0,
+            url: None,
+            selected_wireguard: None,
+            last_remote_origin: None,
+            computers_error_page: false,
+            document_support: crate::close_preflight::DocumentSupport::Unregistered,
+            support_notify: Arc::new(tokio::sync::Notify::new()),
+            launcher_listening: false,
+            last_committed_android_load_seq: None,
+            last_committed_dispatch_id: None,
+        }
+    }
+}
+
+const MAX_TRACKED_ANDROID_LOAD_FENCES: usize = 64;
+
+/// Active non-parking reload guard bound to the mounted document ticket and
+/// foreground lifecycle generation so a superseded foreground resume cannot
+/// strip reload protection from a newer editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonParkingReloadState {
+    pub id: u64,
+    pub ticket: NavigationTicket,
+    pub suspend_epoch: u64,
+    pub fabric_ticket: Option<u64>,
+}
+
+/// Active `stop_webview_loading` attempt for an expiring dispatch so callbacks
+/// arriving synchronously during the stop call can be discarded on stop proof
+/// or reconciled when stop fails.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingStopAttempt {
+    pub dispatch_id: u64,
+    pub associated_seq: Option<u64>,
+    pub observed_terminal_error: bool,
+    pub observed_commit: Option<(u64, url::Url)>,
+}
+
+/// Unified navigation state protected by `AppState::navigation_lock`.
+pub(crate) struct NavigationState {
+    pub committed: CommittedDocumentState,
+    pub pending: Option<PendingNavigationTicket>,
+    /// Committed generation still owed eviction if a spared navigation fails.
+    pub deferred_retirement: Option<u64>,
+    pub android_active_load: Option<BufferedBootIpc>,
+    pub fenced_android_load_seqs: VecDeque<u64>,
+    pub errored_android_load_seqs: VecDeque<u64>,
+    pub fenced_launcher_dispatch_markers: VecDeque<String>,
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    pub stopping_dispatch: Option<PendingStopAttempt>,
+    pub non_parking_reload: Option<NonParkingReloadState>,
+    pub next_non_parking_reload_id: u64,
+    pub navigation_epoch: u64,
+    pub next_dispatch_id: u64,
+    pub native_incarnation: u64,
+}
+
+impl NavigationState {
+    /// Retirement clears the parked owner. Only a fresh approved dispatch
+    /// restores ownership across a same-origin document replacement.
+    pub(crate) fn matches_retired_page(&self, generation: u64, origin: &str) -> bool {
+        self.committed.committed_gen == generation
+            || (self.committed.last_remote_origin.is_none()
+                && self
+                    .committed
+                    .url
+                    .as_ref()
+                    .and_then(crate::navigation::http_origin)
+                    .as_deref()
+                    == Some(origin))
+    }
+
+    /// A new dispatch can supersede this one without replacing the retired
+    /// document. Keep the obligation on the mounted generation through both.
+    pub(crate) fn defer_retirement_for_successor(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|p| !p.target_revoked) {
+            self.deferred_retirement = Some(self.committed.committed_gen);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn fence_android_load_seq(&mut self, seq: u64) {
+        if seq == 0 || self.fenced_android_load_seqs.contains(&seq) {
+            return;
+        }
+        if self.fenced_android_load_seqs.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.fenced_android_load_seqs.pop_front();
+        }
+        self.fenced_android_load_seqs.push_back(seq);
+    }
+
+    pub(crate) fn is_android_seq_fenced(&self, seq: u64) -> bool {
+        self.fenced_android_load_seqs.contains(&seq)
+    }
+
+    pub(crate) fn record_errored_android_load_seq(&mut self, seq: u64) {
+        if seq == 0 || self.errored_android_load_seqs.contains(&seq) {
+            return;
+        }
+        if self.errored_android_load_seqs.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.errored_android_load_seqs.pop_front();
+        }
+        self.errored_android_load_seqs.push_back(seq);
+    }
+
+    pub(crate) fn is_android_seq_errored(&self, seq: u64) -> bool {
+        self.errored_android_load_seqs.contains(&seq)
+    }
+
+    pub(crate) fn fence_launcher_dispatch_marker(&mut self, marker: String) {
+        if marker.is_empty() || self.fenced_launcher_dispatch_markers.contains(&marker) {
+            return;
+        }
+        if self.fenced_launcher_dispatch_markers.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.fenced_launcher_dispatch_markers.pop_front();
+        }
+        self.fenced_launcher_dispatch_markers.push_back(marker);
+    }
+
+    pub(crate) fn is_launcher_dispatch_marker_fenced(&self, marker: &str) -> bool {
+        self.fenced_launcher_dispatch_markers
+            .iter()
+            .any(|existing| existing == marker)
+    }
+}
+
+impl Default for NavigationState {
+    fn default() -> Self {
+        Self {
+            committed: CommittedDocumentState::default(),
+            pending: None,
+            deferred_retirement: None,
+            android_active_load: None,
+            fenced_android_load_seqs: VecDeque::new(),
+            errored_android_load_seqs: VecDeque::new(),
+            fenced_launcher_dispatch_markers: VecDeque::new(),
+            #[cfg(any(target_os = "ios", target_os = "android", test))]
+            stopping_dispatch: None,
+            non_parking_reload: None,
+            next_non_parking_reload_id: 0,
+            navigation_epoch: 0,
+            next_dispatch_id: 0,
+            native_incarnation: 1,
+        }
+    }
+}
 
 /// Reconnect hook for a rostered row whose registration moved proxy
 /// nodes: fires the normal connect flow for one synthesized row id.
@@ -34,12 +351,27 @@ pub type DevserverTokenRejectedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// background runtime owners need the same state handle.
 pub struct AppState {
     pub(crate) platform: OnceLock<Arc<dyn crate::MobilePlatform>>,
-    pub(crate) selected_wireguard: Mutex<Option<crate::wireguard::Selected>>,
-    pub(crate) navigation_epoch: AtomicU64,
-    /// Last requested navigation or finished load URL for the single main
-    /// WebView. Back handlers may run on Android's Java UI thread and must
-    /// not call the blocking URL getter.
-    pub(crate) main_url: Mutex<Option<url::Url>>,
+    /// Unified committed and pending navigation state for `"main"`.
+    ///
+    /// Lock order: `pending_notices -> navigation_lock -> { close_preflight,
+    /// pending_show_card }` and `recovery_event_lock -> { navigation_lock ->
+    /// { close_preflight, pending_show_card }, main_transport_state }`. Never
+    /// held across `.await`, `window.navigate`, `window.eval`, or native
+    /// dialogs.
+    pub(crate) navigation_lock: Mutex<NavigationState>,
+    /// Active close-preflight and finalize waiter registry for `"main"`.
+    pub(crate) close_preflight: crate::close_preflight::ClosePreflightState,
+    /// In-flight `request_close_window` departure and post-departure discard
+    /// marker used to coalesce server-pushed `window_discarded` echoes.
+    pub(crate) active_close_window: Mutex<Option<crate::close_preflight::ActiveCloseWindow>>,
+    /// Single-flight state machine for native platform Back / swipe gestures.
+    pub(crate) back_request: Mutex<crate::close_preflight::BackRequestState>,
+    /// Monotonic transport replacement tracking for the currently committed
+    /// remote document, acquired under `recovery_event_lock -> main_transport_state`.
+    pub(crate) main_transport_state: Mutex<Option<PageTransportState>>,
+    /// Last reported server version string per remote devserver origin, used
+    /// strictly as a boot-evidence wait hint.
+    pub(crate) remote_origin_versions: Mutex<HashMap<String, String>>,
     /// Shared config handle. An `Arc<Mutex<...>>` (not a bare `Mutex`)
     /// so the launcher's config registries, installed into the embedded
     /// host, write the SAME config the app's own commands read: every
@@ -150,21 +482,6 @@ pub struct AppState {
     /// emitted once the next launcher page on `"main"` proves its listener,
     /// at most one per source and the newest [`crate::PENDING_NOTICES_MAX`].
     pub(crate) pending_notices: Mutex<Vec<crate::gateway::LauncherNotice>>,
-    /// Counts the pages `"main"` has started: bumped by every native
-    /// navigation as it is dispatched ([`crate::navigate_main`]) and at every
-    /// page-load start, so a page that is being replaced stops counting as
-    /// current before its successor loads.
-    pub(crate) main_page_generation: AtomicU64,
-    /// The generation the last page-load start of `"main"` set. A load that
-    /// finishes while a native navigation has bumped past it belongs to the
-    /// page being replaced.
-    pub(crate) main_started_generation: AtomicU64,
-    /// The page generation whose launcher proved its notice listener by
-    /// running the delivery script, if any. Written under
-    /// [`Self::pending_notices`]'s lock, so a delivery and a queued notice
-    /// cannot cross; [`crate::emit_to_launcher`] and [`crate::navigate_main`]
-    /// read it without that lock, as neither queues anything.
-    pub(crate) launcher_listening: Mutex<Option<u64>>,
     /// The generations the launcher's delivery script was evaluated with, in
     /// order, for tests to drive the delivery the page would make.
     #[cfg(test)]
@@ -173,20 +490,26 @@ pub struct AppState {
     /// failure before it committed; none keeps the watch off.
     #[cfg(test)]
     pub(crate) uncommitted_check_every_for_test: Mutex<Option<std::time::Duration>>,
+    /// Simulate a synchronous WebView URL read blocked on the UI thread.
+    #[cfg(test)]
+    pub(crate) uncommitted_url_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Override for the 150 s uncommitted departure bound in tests.
+    #[cfg(test)]
+    pub(crate) uncommitted_bound_for_test: Mutex<Option<std::time::Duration>>,
+    /// When true in tests, `navigate_main_on_ui_thread` keeps the navigation
+    /// in `PendingNavigationTicket` instead of committing immediately in
+    /// `MockRuntime`.
+    #[cfg(test)]
+    pub(crate) defer_mock_commit: std::sync::atomic::AtomicBool,
+    /// Signaled whenever a navigation stages a `PendingNavigationTicket` in
+    /// tests so async harnesses can synchronize without sleeps.
+    #[cfg(test)]
+    pub(crate) pending_dispatch_notify: tokio::sync::Notify,
     /// Receives every recovery state, emitted or held back, for tests that
     /// read the workers' progress whatever page `"main"` shows.
     #[cfg(test)]
     pub(crate) recovery_event_tap:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>,
-    /// Last authenticated remote `(exact_origin, devserver_id)` navigated on
-    /// `"main"`, cleared when returning to the loopback launcher. Keeps
-    /// recovery commands working if the feed forgets the row before the user
-    /// taps Reconnect, Abandon, or Show in Computers.
-    pub(crate) last_remote_origin: Mutex<Option<(String, String)>>,
-    /// The page generation a native navigation that left a listening
-    /// launcher was dispatched at. Until a load starts and moves the
-    /// generation on, the next native navigation has left that launcher too.
-    pub(crate) launcher_left_at: Mutex<Option<u64>>,
     /// The `cs tunnel` listeners open on the phone's loopback.
     pub(crate) tunnels: crate::revtunnel::Tunnels,
     /// Immediate wake signal for connected rostered-devserver poll loops on
@@ -216,7 +539,6 @@ pub struct AppState {
     /// Proxy and embedded restart throttles are independent.
     pub(crate) last_listener_restart:
         Mutex<(Option<std::time::Instant>, Option<std::time::Instant>)>,
-    pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     pub(crate) listeners_proved: std::sync::atomic::AtomicBool,
     pub(crate) listener_proof_epoch: Mutex<u64>,
     /// Lifecycle generation for suspend/resume fencing: even in foreground,
@@ -252,6 +574,16 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
     #[cfg(test)]
+    pub(crate) navigate_guarded_timeout_for_test: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) main_thread_dispatch_hook: Mutex<
+        Option<Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> + Send + Sync>>,
+    >,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) after_ui_running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     pub(crate) connect_before_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Lets a direct connect reach a plain-http devserver on this machine, the
@@ -281,9 +613,12 @@ impl AppState {
     pub(crate) fn with_store(store: Arc<Mutex<ConfigStore>>) -> Self {
         Self {
             platform: OnceLock::new(),
-            selected_wireguard: Mutex::new(None),
-            navigation_epoch: AtomicU64::new(0),
-            main_url: Mutex::new(None),
+            navigation_lock: Mutex::new(NavigationState::default()),
+            close_preflight: crate::close_preflight::ClosePreflightState::default(),
+            active_close_window: Mutex::new(None),
+            back_request: Mutex::new(crate::close_preflight::BackRequestState::default()),
+            main_transport_state: Mutex::new(None),
+            remote_origin_versions: Mutex::new(HashMap::new()),
             store,
             embedded: OnceLock::new(),
             devservers: Arc::new(DevserverConns::default()),
@@ -306,17 +641,20 @@ impl AppState {
             terminal_background_opacity: Mutex::new(None),
             pending_show_card: Mutex::new(None),
             pending_notices: Mutex::new(Vec::new()),
-            main_page_generation: AtomicU64::new(0),
-            main_started_generation: AtomicU64::new(0),
-            launcher_listening: Mutex::new(None),
             #[cfg(test)]
             delivery_evals: Mutex::new(Vec::new()),
             #[cfg(test)]
             uncommitted_check_every_for_test: Mutex::new(None),
             #[cfg(test)]
+            uncommitted_url_hook: Mutex::new(None),
+            #[cfg(test)]
+            uncommitted_bound_for_test: Mutex::new(None),
+            #[cfg(test)]
+            defer_mock_commit: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            pending_dispatch_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
             recovery_event_tap: Mutex::new(None),
-            last_remote_origin: Mutex::new(None),
-            launcher_left_at: Mutex::new(None),
             tunnels: Default::default(),
             devserver_poll_resync: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -335,7 +673,6 @@ impl AppState {
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
             last_listener_restart: Mutex::new((None, None)),
-            computers_error_page: std::sync::atomic::AtomicBool::new(false),
             listeners_proved: std::sync::atomic::AtomicBool::new(false),
             listener_proof_epoch: Mutex::new(0),
             suspend_epoch: AtomicU64::new(0),
@@ -360,6 +697,12 @@ impl AppState {
             #[cfg(test)]
             reconnect_timeout_for_test: Mutex::new(None),
             #[cfg(test)]
+            navigate_guarded_timeout_for_test: Mutex::new(None),
+            #[cfg(test)]
+            main_thread_dispatch_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_ui_running_hook: Mutex::new(None),
+            #[cfg(test)]
             connect_before_commit: Mutex::new(None),
             #[cfg(test)]
             admit_loopback_direct_for_test: std::sync::atomic::AtomicBool::new(false),
@@ -371,6 +714,452 @@ impl AppState {
             abandon_teardown: Mutex::new(None),
             devserver_cancels: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Snapshot the committed document URL of `"main"`.
+    pub(crate) fn committed_url(&self) -> Option<url::Url> {
+        lock_or_recover(&self.navigation_lock).committed.url.clone()
+    }
+
+    /// Current committed document generation of `"main"`.
+    pub(crate) fn committed_gen(&self) -> u64 {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .committed_gen
+    }
+
+    /// Current monotonic navigation epoch of `"main"`.
+    pub(crate) fn navigation_epoch(&self) -> u64 {
+        lock_or_recover(&self.navigation_lock).navigation_epoch
+    }
+
+    /// Current native WebView incarnation of `"main"`.
+    pub(crate) fn native_incarnation(&self) -> u64 {
+        lock_or_recover(&self.navigation_lock).native_incarnation
+    }
+
+    /// Capture `(committed_gen, navigation_epoch)` without bumping either
+    /// counter so cancelling preflight preserves active WireGuard stop guards.
+    pub(crate) fn capture_navigation_ticket(&self) -> NavigationTicket {
+        let nav = lock_or_recover(&self.navigation_lock);
+        NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        }
+    }
+
+    /// Atomically snapshot `(committed.url, NavigationTicket)` under a single
+    /// `navigation_lock` acquisition before slow async fetches or preflight.
+    pub(crate) fn capture_committed_url_and_ticket(&self) -> (Option<url::Url>, NavigationTicket) {
+        let nav = lock_or_recover(&self.navigation_lock);
+        (
+            nav.committed.url.clone(),
+            NavigationTicket {
+                page_generation: nav.committed.committed_gen,
+                navigation_epoch: nav.navigation_epoch,
+            },
+        )
+    }
+
+    /// Whether `(committed_gen, navigation_epoch)` still match `ticket`.
+    pub(crate) fn navigation_ticket_matches(&self, ticket: NavigationTicket) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.committed.committed_gen == ticket.page_generation
+            && nav.navigation_epoch == ticket.navigation_epoch
+    }
+
+    /// Arm non-parking listener recovery for the currently mounted page and
+    /// foreground lifecycle generation so retries and joined recovery runs keep
+    /// an unfrozen editor mounted until a new navigation, matching foreground
+    /// operation, or successful listener proof supersedes it.
+    pub(crate) fn arm_non_parking_reload(
+        &self,
+        ticket: NavigationTicket,
+        suspend_epoch: u64,
+        fabric_ticket: Option<u64>,
+    ) -> bool {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        if self
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != suspend_epoch
+            || self
+                .gateway_manager
+                .fabric
+                .get()
+                .map(|fabric| fabric.resume_ticket())
+                != fabric_ticket
+        {
+            return false;
+        }
+        if nav.committed.committed_gen == ticket.page_generation
+            && nav.navigation_epoch == ticket.navigation_epoch
+        {
+            nav.next_non_parking_reload_id = nav.next_non_parking_reload_id.saturating_add(1);
+            let id = nav.next_non_parking_reload_id;
+            nav.non_parking_reload = Some(NonParkingReloadState {
+                id,
+                ticket,
+                suspend_epoch,
+                fabric_ticket,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snapshot the latest monotonic non-parking reload guard identifier.
+    pub(crate) fn current_non_parking_reload_id(&self) -> u64 {
+        lock_or_recover(&self.navigation_lock).next_non_parking_reload_id
+    }
+
+    /// Clear any active reload non-parking mode unconditionally.
+    pub(crate) fn clear_non_parking_reload(&self) {
+        lock_or_recover(&self.navigation_lock).non_parking_reload = None;
+    }
+
+    /// Atomically clear `non_parking_reload` only when it belongs to an older
+    /// or matching foreground operation, preserving protection armed by a newer
+    /// reload or newer foreground generation.
+    pub(crate) fn clear_non_parking_reload_for_operation(
+        &self,
+        expected_suspend_epoch: u64,
+        expected_fabric_ticket: Option<u64>,
+        max_reload_id: Option<u64>,
+        expected_nav_ticket: Option<NavigationTicket>,
+    ) {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        let Some(guard) = nav.non_parking_reload else {
+            return;
+        };
+        let current_suspend_epoch = self
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let current_fabric_ticket = self
+            .gateway_manager
+            .fabric
+            .get()
+            .map(|fabric| fabric.resume_ticket());
+        let guard_is_stale = guard.ticket.page_generation != nav.committed.committed_gen
+            || guard.ticket.navigation_epoch != nav.navigation_epoch
+            || guard.suspend_epoch != current_suspend_epoch
+            || guard.fabric_ticket != current_fabric_ticket;
+        let matches_operation = guard.suspend_epoch == expected_suspend_epoch
+            && guard.fabric_ticket == expected_fabric_ticket
+            && max_reload_id.is_none_or(|max_id| guard.id <= max_id)
+            && expected_nav_ticket.is_none_or(|ticket| guard.ticket == ticket);
+        if guard_is_stale || matches_operation {
+            nav.non_parking_reload = None;
+        }
+    }
+
+    /// Whether a reload non-parking guard still matches the currently
+    /// committed page generation, navigation epoch, and foreground lifecycle.
+    pub(crate) fn is_non_parking_reload_active(&self) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.non_parking_reload.is_some_and(|guard| {
+            guard.ticket.page_generation == nav.committed.committed_gen
+                && guard.ticket.navigation_epoch == nav.navigation_epoch
+                && !self
+                    .mobile_suspended
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .suspend_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == guard.suspend_epoch
+                && self
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .map(|fabric| fabric.resume_ticket())
+                    == guard.fabric_ticket
+        })
+    }
+
+    /// Claim `navigation_epoch` ahead of an async leave only while
+    /// `(committed_gen, navigation_epoch)` still match `expected`, retiring
+    /// report waiters without disturbing active finalize operations.
+    pub(crate) fn claim_async_leave_ticket_for(
+        &self,
+        expected: NavigationTicket,
+    ) -> Result<NavigationTicket, String> {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        if nav.committed.committed_gen != expected.page_generation
+            || nav.navigation_epoch != expected.navigation_epoch
+        {
+            return Err("navigation was superseded".to_string());
+        }
+        nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        nav.non_parking_reload = None;
+        self.close_preflight.retire_reports_only();
+        Ok(NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        })
+    }
+
+    /// Claim `navigation_epoch` ahead of an async leave and retire active
+    /// report waiters so superseded reconnects cannot land.
+    #[cfg(test)]
+    pub(crate) fn claim_async_leave_ticket(&self) -> NavigationTicket {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        nav.non_parking_reload = None;
+        self.close_preflight.retire_reports_only();
+        NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        }
+    }
+
+    /// Whether the committed page on `"main"` is a launcher that proved its
+    /// notice listener and has no navigation pending.
+    pub(crate) fn launcher_is_listening(&self) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.committed.launcher_listening && nav.pending.is_none()
+    }
+
+    /// Mark the committed launcher page as listening if `generation` still
+    /// matches `committed_gen` and no navigation is pending.
+    pub(crate) fn mark_launcher_listening(&self, generation: u64) -> bool {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        if nav.committed.committed_gen == generation && nav.pending.is_none() {
+            nav.committed.launcher_listening = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snapshot the committed WireGuard selection, if any.
+    pub(crate) fn selected_wireguard_snapshot(&self) -> Option<crate::wireguard::Selected> {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .selected_wireguard
+            .clone()
+    }
+
+    /// Whether either the committed page or a pending navigation targets a
+    /// WireGuard selection for `id`.
+    pub(crate) fn has_selected_wireguard_for(&self, id: &str) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id)
+    }
+
+    /// Remove and return all WireGuard selections matching `id` across pending
+    /// and committed state so `wireguard::stop_selected` can stop both
+    /// in-flight navigations and a surviving committed page if a pending reload
+    /// rolls back before the queued stop runs.
+    ///
+    /// Also revokes any matching pending navigation and clears matching
+    /// committed `last_remote_origin` so a same-origin reload or organic commit
+    /// arriving before `stop_selected` executes on the UI thread is rejected as
+    /// off-list rather than kept via the parked-origin reconnect exception.
+    pub(crate) fn take_selected_wireguard_for(
+        &self,
+        id: &str,
+    ) -> Option<crate::wireguard::TakenWireguardSelections> {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        let pending_match = nav.pending.as_mut().and_then(|pending| {
+            if pending
+                .target_selected_wireguard
+                .as_ref()
+                .is_some_and(|selected| selected.id == id)
+            {
+                pending.target_last_remote_origin = None;
+                pending.target_revoked = true;
+                pending.target_selected_wireguard.take()
+            } else {
+                None
+            }
+        });
+        let committed_match = if nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+        {
+            nav.committed.selected_wireguard.take()
+        } else {
+            None
+        };
+        if pending_match.is_none() && committed_match.is_none() {
+            return None;
+        }
+        for selected in pending_match.iter().chain(committed_match.iter()) {
+            let revoked_origin = selected.origin().to_string();
+            if let Some(pending) = nav.pending.as_mut() {
+                let targets_revoked = crate::navigation::http_origin(&pending.target_url)
+                    .as_deref()
+                    == Some(revoked_origin.as_str())
+                    || pending
+                        .target_last_remote_origin
+                        .as_ref()
+                        .is_some_and(|(o, held)| held == id || o == &revoked_origin);
+                if targets_revoked {
+                    pending.target_last_remote_origin = None;
+                    pending.target_revoked = true;
+                }
+            }
+            if nav
+                .committed
+                .last_remote_origin
+                .as_ref()
+                .is_some_and(|(o, held)| held == id || o == &revoked_origin)
+            {
+                nav.committed.last_remote_origin = None;
+            }
+        }
+        Some(crate::wireguard::TakenWireguardSelections {
+            pending: pending_match,
+            committed: committed_match,
+        })
+    }
+
+    /// Snapshot the committed `(exact_origin, devserver_id)` remote origin.
+    pub(crate) fn last_remote_origin_snapshot(&self) -> Option<(String, String)> {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .last_remote_origin
+            .clone()
+    }
+
+    /// Atomically snapshot both the parked remote origin and committed URL
+    /// origin for navigation filtering.
+    pub(crate) fn parked_and_committed_origins(&self) -> (Option<String>, Option<String>) {
+        let nav = lock_or_recover(&self.navigation_lock);
+        let parked = nav
+            .committed
+            .last_remote_origin
+            .as_ref()
+            .map(|(origin, _)| origin.clone());
+        let shown = nav
+            .committed
+            .url
+            .as_ref()
+            .and_then(crate::navigation::http_origin);
+        (parked, shown)
+    }
+
+    /// Update the committed `last_remote_origin` entry directly (used by boot
+    /// and recovery helpers when no navigation is in flight).
+    #[cfg(test)]
+    pub(crate) fn set_committed_last_remote_origin(&self, origin: Option<(String, String)>) {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .last_remote_origin = origin;
+    }
+
+    /// Whether the committed page on `"main"` is the native Computers error
+    /// page.
+    pub(crate) fn is_computers_error_page(&self) -> bool {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .computers_error_page
+    }
+
+    /// Record whether the committed page is the native Computers error page.
+    pub(crate) fn set_committed_computers_error_page(&self, value: bool) {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .computers_error_page = value;
+    }
+
+    /// Initialize `"main"`'s committed document state at boot right after
+    /// building the WebView.
+    pub(crate) fn init_boot_committed_document(&self, url: url::Url, computers_error_page: bool) {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        nav.committed.url = Some(url);
+        nav.committed.computers_error_page = computers_error_page;
+    }
+
+    /// Snapshot `(committed_gen, document_support)` for the current committed
+    /// document.
+    #[cfg(test)]
+    pub(crate) fn document_support_snapshot(
+        &self,
+    ) -> (u64, crate::close_preflight::DocumentSupport) {
+        let nav = lock_or_recover(&self.navigation_lock);
+        (
+            nav.committed.committed_gen,
+            nav.committed.document_support.clone(),
+        )
+    }
+
+    /// Whether a dispatched navigation is currently awaiting commit.
+    #[cfg(test)]
+    pub(crate) fn has_pending_navigation(&self) -> bool {
+        lock_or_recover(&self.navigation_lock).pending.is_some()
+    }
+
+    /// Record the remote server version reported for `origin` as a boot-wait
+    /// hint.
+    pub(crate) fn record_remote_origin_version(&self, origin: String, version: String) {
+        lock_or_recover(&self.remote_origin_versions).insert(origin, version);
+    }
+
+    /// Read the cached remote server version hint for `origin`.
+    pub(crate) fn remote_origin_version(&self, origin: &str) -> Option<String> {
+        lock_or_recover(&self.remote_origin_versions)
+            .get(origin)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_committed_url_for_test(&self, url: Option<url::Url>) {
+        lock_or_recover(&self.navigation_lock).committed.url = url;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_selected_wireguard_for_test(
+        &self,
+        selected: Option<crate::wireguard::Selected>,
+    ) {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .selected_wireguard = selected;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_selected_wireguard_for_test(&self) {
+        lock_or_recover(&self.navigation_lock)
+            .committed
+            .selected_wireguard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_defer_mock_commit_for_test(&self, defer: bool) {
+        self.defer_mock_commit
+            .store(defer, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn defer_mock_commit(&self) -> bool {
+        self.defer_mock_commit
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_uncommitted_bound_for_test(&self, bound: Option<std::time::Duration>) {
+        *lock_or_recover(&self.uncommitted_bound_for_test) = bound;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uncommitted_bound(&self) -> std::time::Duration {
+        lock_or_recover(&self.uncommitted_bound_for_test)
+            .unwrap_or(crate::close_preflight::UNCOMMITTED_DEPARTURE_BOUND)
     }
 
     pub(crate) fn replace_devserver_cancel(&self, id: &str) -> tokio_util::sync::CancellationToken {

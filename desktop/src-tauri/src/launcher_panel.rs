@@ -50,6 +50,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -160,9 +161,120 @@ static SYNC_HOOKED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// One transition per host at a time: a second toggle while one runs is
 /// dropped, so the stages can never interleave on a page.
 static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// The hosts whose launcher document has finished loading since its last load
+/// started. The transition stages answer in any document, the one still
+/// loading too, so only a finished load says the launcher page's own scripts
+/// finished evaluating.
+static READY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Events that a launcher document must subscribe to under the same document
+/// token before checked update-abort replay delivery can proceed.
+const UPDATE_REPLAY_REQUIRED_EVENTS: [&str; 2] = [
+    crate::DESKTOP_UPDATE_READY_EVENT,
+    crate::gateway::LAUNCHER_NOTICE,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateReplayListeners {
+    doc_token: String,
+    subscribed: HashSet<&'static str>,
+}
+
+impl UpdateReplayListeners {
+    fn is_ready(&self) -> bool {
+        UPDATE_REPLAY_REQUIRED_EVENTS
+            .iter()
+            .all(|&event| self.subscribed.contains(event))
+    }
+}
+
+/// Live update-replay listener subscriptions per host launcher. Ready only once
+/// every event in `UPDATE_REPLAY_REQUIRED_EVENTS` is subscribed under the same
+/// document token. Cleared on navigation start, panel rebuild, matching
+/// unsubscribe, and close.
+static UPDATE_LISTENER: OnceLock<Mutex<HashMap<String, UpdateReplayListeners>>> = OnceLock::new();
 
 fn set(cell: &'static OnceLock<Mutex<HashSet<String>>>) -> &'static Mutex<HashSet<String>> {
     cell.get_or_init(Default::default)
+}
+
+fn update_listeners() -> &'static Mutex<HashMap<String, UpdateReplayListeners>> {
+    UPDATE_LISTENER.get_or_init(Default::default)
+}
+
+fn tracked_update_replay_event(event: &str) -> Option<&'static str> {
+    UPDATE_REPLAY_REQUIRED_EVENTS
+        .iter()
+        .copied()
+        .find(|&tracked| tracked == event)
+}
+
+/// The active document token for `host` once every required update-replay event
+/// is subscribed under the same document. Any thread.
+fn update_listener_token(host: &str) -> Option<String> {
+    update_listeners()
+        .lock()
+        .unwrap()
+        .get(host)
+        .filter(|entry| entry.is_ready())
+        .map(|entry| entry.doc_token.clone())
+}
+
+fn clear_update_listener(host: &str) {
+    update_listeners().lock().unwrap().remove(host);
+}
+
+fn register_update_listener_event(host: &str, doc_token: &str, event: &str) -> bool {
+    if doc_token.is_empty() {
+        return false;
+    }
+    let Some(tracked) = tracked_update_replay_event(event) else {
+        return false;
+    };
+    let mut map = update_listeners().lock().unwrap();
+    let entry = map
+        .entry(host.to_string())
+        .or_insert_with(|| UpdateReplayListeners {
+            doc_token: doc_token.to_string(),
+            subscribed: HashSet::with_capacity(UPDATE_REPLAY_REQUIRED_EVENTS.len()),
+        });
+    if entry.doc_token != doc_token {
+        entry.doc_token.clear();
+        entry.doc_token.push_str(doc_token);
+        entry.subscribed.clear();
+    }
+    entry.subscribed.insert(tracked);
+    true
+}
+
+fn unregister_update_listener_event(host: &str, doc_token: &str, event: &str) -> bool {
+    if doc_token.is_empty() {
+        return false;
+    }
+    let Some(tracked) = tracked_update_replay_event(event) else {
+        return false;
+    };
+    let mut map = update_listeners().lock().unwrap();
+    let (removed, empty) = {
+        let Some(entry) = map.get_mut(host) else {
+            return false;
+        };
+        if entry.doc_token != doc_token {
+            return false;
+        }
+        let removed = entry.subscribed.remove(tracked);
+        (removed, entry.subscribed.is_empty())
+    };
+    if empty {
+        map.remove(host);
+    }
+    removed
+}
+
+#[cfg(test)]
+fn register_update_listener(host: &str, doc_token: &str) -> bool {
+    UPDATE_REPLAY_REQUIRED_EVENTS
+        .iter()
+        .all(|event| register_update_listener_event(host, doc_token, event))
 }
 
 /// The windows that host a launcher: every window that shows the SPA, which
@@ -174,6 +286,71 @@ pub(crate) fn can_host_panel(label: &str) -> bool {
 
 pub(crate) fn panel_is_visible(host: &str) -> bool {
     set(&VISIBLE).lock().unwrap().contains(host)
+}
+
+/// Whether `host`'s launcher document has finished loading. Any thread.
+fn document_ready(host: &str) -> bool {
+    set(&READY).lock().unwrap().contains(host)
+}
+
+/// Whether a transition, or another holder of the host's guard, has `host`.
+fn transition_running(host: &str) -> bool {
+    set(&IN_FLIGHT).lock().unwrap().contains(host)
+}
+
+/// Whether `host`'s launcher is visible, loaded, actively subscribed to every
+/// required update-replay event under one document, and not running a
+/// transition. Any thread.
+fn launcher_ready_for_update(host: &str) -> bool {
+    panel_is_visible(host)
+        && document_ready(host)
+        && update_listener_token(host).is_some()
+        && !transition_running(host)
+}
+
+/// Record that `host`'s launcher page started loading a document, or finished
+/// loading it. Answers, for a finished load, whether its launcher shows with
+/// no transition running. A navigation start also clears any prior update
+/// listener token so stale tokens from an outgoing document cannot match.
+/// Any thread.
+fn launcher_page_load(host: &str, finished: bool) -> bool {
+    {
+        let mut ready = set(&READY).lock().unwrap();
+        if !finished {
+            ready.remove(host);
+            drop(ready);
+            clear_update_listener(host);
+            return false;
+        }
+        ready.insert(host.to_string());
+    }
+    panel_is_visible(host) && !transition_running(host)
+}
+
+/// A launcher page load event on `steps`' host, on the main thread where page
+/// loads land. A finished load under a launcher that shows with no transition
+/// running and an active update listener hands a latched update notice to the
+/// page now listening, in this turn. One that finishes while another holds the
+/// host's guard leaves the notice to that holder, which hands it over once it
+/// lets the host go. Answers whether a finished load's launcher shows settled.
+fn launcher_load_event(steps: &impl HostSteps, finished: bool) -> bool {
+    let settled = launcher_page_load(steps.host(), finished);
+    if settled && update_listener_token(steps.host()).is_some() {
+        let _ = steps.replay_update_ui();
+    }
+    settled
+}
+
+/// Hand a latched update notice to `steps`' launcher when it shows with no
+/// transition running, its document has loaded, and its required update-replay
+/// listeners are registered, answering whether delivery succeeded (or no replay
+/// was pending while ready). Main thread.
+#[cfg_attr(not(test), allow(dead_code))]
+fn hand_over_update_ui(steps: &impl HostSteps) -> bool {
+    if !launcher_ready_for_update(steps.host()) {
+        return false;
+    }
+    steps.replay_update_ui()
 }
 
 /// What the toggle does for the focused window.
@@ -194,6 +371,156 @@ pub(crate) fn toggle_target(focused: Option<&str>) -> ToggleTarget {
 
 #[cfg(test)]
 struct TestLauncherSink(Arc<dyn Fn(&str) + Send + Sync>);
+
+#[cfg(test)]
+type UpdateDeliverySinkFn = dyn Fn(&str, &str) -> Result<bool, String> + Send + Sync;
+
+#[cfg(test)]
+struct TestUpdateDeliverySink(Arc<UpdateDeliverySinkFn>);
+
+/// Bounded wait for the launcher webview's `deliver(...)` acknowledgment.
+const UPDATE_DELIVERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn checked_update_replay_js(doc_token: &str, update_json: &str, notice_json: &str) -> String {
+    let encoded_token = serde_json::to_string(doc_token).unwrap_or_else(|_| "\"\"".to_string());
+    let update_event = serde_json::json!(crate::DESKTOP_UPDATE_READY_EVENT);
+    let notice_event = serde_json::json!(crate::gateway::LAUNCHER_NOTICE);
+    format!(
+        "Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver({encoded_token},[{{\"event\":{update_event},\"payload\":{update_json}}},{{\"event\":{notice_event},\"payload\":{notice_json}}}]))"
+    )
+}
+
+fn emit_update_replay_on_tauri_bus<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    update_json: String,
+    notice_json: String,
+) {
+    let _ = app.emit_str(crate::DESKTOP_UPDATE_READY_EVENT, update_json);
+    let _ = app.emit_str(crate::gateway::LAUNCHER_NOTICE, notice_json);
+}
+
+enum CheckedDeliveryStart {
+    NotDelivered,
+    Delivered,
+    Pending(tokio::sync::oneshot::Receiver<bool>),
+}
+
+/// Start checked delivery of any latched update-abort replay to `host`'s
+/// launcher on the main thread.
+///
+/// The latch is acknowledged and cleared ONLY after `window.__chanLauncherHost.deliver`
+/// confirms matching `docToken` and at least one live handler for every event
+/// in the replay batch. Any readiness, borrow, evaluation, timeout, or
+/// zero-subscriber failure drops `PendingUpdateDelivery` and retains the exact
+/// replay.
+fn start_checked_update_delivery_on_main<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    host: &str,
+) -> CheckedDeliveryStart {
+    if !launcher_ready_for_update(host) {
+        return CheckedDeliveryStart::NotDelivered;
+    }
+    let Some(doc_token) = update_listener_token(host) else {
+        return CheckedDeliveryStart::NotDelivered;
+    };
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return CheckedDeliveryStart::NotDelivered;
+    };
+    if !state.has_pending_update_ui_replay() {
+        return CheckedDeliveryStart::Delivered;
+    }
+    let Some(delivery) = crate::PendingUpdateDelivery::begin(state.inner()) else {
+        return CheckedDeliveryStart::NotDelivered;
+    };
+    #[derive(serde::Serialize)]
+    struct UpdateReadyPayload<'a> {
+        version: &'a str,
+        installed: bool,
+    }
+    let update_json = match serde_json::to_string(&UpdateReadyPayload {
+        version: &delivery.replay().version,
+        installed: delivery.replay().installed,
+    }) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(host, error = %err, "serializing update-ready replay failed");
+            return CheckedDeliveryStart::NotDelivered;
+        }
+    };
+    let notice_json = match crate::gateway::build_notice_json(
+        "warning",
+        "desktop",
+        "desktop",
+        "chan-desktop",
+        &delivery.replay().notice_title,
+        &delivery.replay().notice_body,
+    ) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(host, error = %err, "serializing update-postponed notice failed");
+            return CheckedDeliveryStart::NotDelivered;
+        }
+    };
+    let js = checked_update_replay_js(&doc_token, &update_json, &notice_json);
+
+    LAUNCHERS.with(|launchers| {
+        let Ok(launchers) = launchers.try_borrow() else {
+            tracing::warn!(host, "launcher map busy; retaining pending update replay");
+            return CheckedDeliveryStart::NotDelivered;
+        };
+
+        #[cfg(test)]
+        if let Some(sink) = app.try_state::<TestUpdateDeliverySink>() {
+            return match (sink.0)(host, &js) {
+                Ok(true) => {
+                    delivery.ack();
+                    emit_update_replay_on_tauri_bus(app, update_json, notice_json);
+                    CheckedDeliveryStart::Delivered
+                }
+                Ok(false) => CheckedDeliveryStart::NotDelivered,
+                Err(err) => {
+                    tracing::warn!(host, error = %err, "launcher update replay sink failed");
+                    CheckedDeliveryStart::NotDelivered
+                }
+            };
+        }
+
+        let Some(webview) = launchers.get(host) else {
+            return CheckedDeliveryStart::NotDelivered;
+        };
+        let (eval_tx, eval_rx) = tokio::sync::oneshot::channel::<String>();
+        let eval_tx = Mutex::new(Some(eval_tx));
+        if let Err(err) = webview.evaluate_script_with_callback(&js, move |val| {
+            if let Some(tx) = eval_tx.lock().unwrap().take() {
+                let _ = tx.send(val);
+            }
+        }) {
+            tracing::warn!(host, error = %err, "evaluating launcher update replay script failed");
+            return CheckedDeliveryStart::NotDelivered;
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+        let app_for_wait = app.clone();
+        let host_for_wait = host.to_string();
+        tauri::async_runtime::spawn(async move {
+            let acknowledged = matches!(
+                tokio::time::timeout(UPDATE_DELIVERY_TIMEOUT, eval_rx).await,
+                Ok(Ok(val)) if val.trim() == "true"
+            );
+            if acknowledged {
+                delivery.ack();
+                emit_update_replay_on_tauri_bus(&app_for_wait, update_json, notice_json);
+            } else {
+                tracing::warn!(
+                    host = %host_for_wait,
+                    "launcher update replay was not acknowledged; retaining pending replay"
+                );
+                drop(delivery);
+            }
+            let _ = done_tx.send(acknowledged);
+        });
+        CheckedDeliveryStart::Pending(done_rx)
+    })
+}
 
 fn forwarded_event_js(event: &str, payload_json: &str) -> String {
     let payload = match payload_json.trim() {
@@ -249,6 +576,9 @@ pub(crate) fn emit_event<R: tauri::Runtime, S: serde::Serialize + ?Sized>(
 /// popped up for (`invoked_for`), where the launcher holds the keyboard and no
 /// window reports the focus, else for the focused window, as from a menubar.
 pub(crate) fn toggle_for_menu(app: &AppHandle, invoked_for: Option<&str>) {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return;
+    }
     let focused = app
         .webview_windows()
         .into_iter()
@@ -276,35 +606,161 @@ pub(crate) async fn toggle_launcher_panel(
 }
 
 /// Show the launcher where the user is looking, on the focused host, else on
-/// the first visible one, and return once it is shown, so an event sent next
-/// reaches a page that has loaded and subscribed. `false` when no window can
-/// host it. A toggle already running on that host is left to finish. Only the
-/// update-ready notice calls it, so it is absent where no updater runs.
+/// the first visible one, and return once it is shown, reporting whether an
+/// event sent next reaches a page that has loaded and subscribed
+/// ([`crate::LauncherPresentation::Listening`]). A toggle already running on
+/// that host is left to finish and reported as contention. Only the update
+/// notices call it, so it is absent where no updater runs.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) async fn show_for_attention(app: &AppHandle) -> bool {
-    let hosts: Vec<WebviewWindow> = app
+pub(crate) async fn show_for_attention<R: LauncherRuntime>(
+    app: &AppHandle<R>,
+) -> crate::LauncherPresentation {
+    let hosts: Vec<WebviewWindow<R>> = app
         .webview_windows()
         .into_values()
         .filter(|w| can_host_panel(w.label()) && w.is_visible().unwrap_or(false))
         .collect();
-    let Some(host) = hosts
+    let host = hosts
         .iter()
         .find(|w| w.is_focused().unwrap_or(false))
         .or_else(|| hosts.first())
-        .map(|w| w.label().to_string())
-    else {
-        return false;
+        .map(|w| w.label().to_string());
+    let Some(host) = host else {
+        return crate::LauncherPresentation::NoHost;
     };
-    if panel_is_visible(&host) {
-        return true;
-    }
-    let Some(_guard) = TransitionGuard::take(&host) else {
-        return true;
+    let steps = TauriHost {
+        app: app.clone(),
+        host,
     };
-    if let Err(e) = show_async(app, &host).await {
-        tracing::warn!(host = %host, error = %e, "showing the launcher for attention failed");
+    attend(claim_attention_host(&steps.host), &steps).await
+}
+
+/// Show a launcher for attention through `steps` from its host's claim
+/// `start`, and answer what that established. A non-listening result
+/// (`Contended`, `NotReady`, `NotShown`, `ShowFailed`) returns immediately
+/// without running `hand_over`, retaining any latched update replay. Only a
+/// `Listening` result runs `hand_over`, returning `Listening` iff delivery was
+/// acknowledged (or no replay was pending while settled and listening).
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+async fn attend(start: AttentionStart, steps: &impl HostSteps) -> crate::LauncherPresentation {
+    let (guard, presentation) = match start {
+        AttentionStart::Contended => return crate::LauncherPresentation::Contended,
+        AttentionStart::NotReady => return crate::LauncherPresentation::NotShown,
+        AttentionStart::Shown(guard) => (guard, crate::LauncherPresentation::Listening),
+        AttentionStart::Show(guard) => {
+            let shown = steps.show().await;
+            if let Err(e) = &shown {
+                tracing::warn!(host = %steps.host(), error = %e, "showing the launcher for attention failed");
+            }
+            let presentation = match shown {
+                Ok(ShowEnd::AwaitingListener)
+                    if panel_is_visible(steps.host())
+                        && document_ready(steps.host())
+                        && update_listener_token(steps.host()).is_some() =>
+                {
+                    crate::LauncherPresentation::Listening
+                }
+                other => presentation_after_show(other),
+            };
+            (guard, presentation)
+        }
+    };
+    drop(guard);
+    if presentation != crate::LauncherPresentation::Listening {
+        return presentation;
     }
-    true
+    if steps.hand_over().await {
+        crate::LauncherPresentation::Listening
+    } else {
+        crate::LauncherPresentation::NotShown
+    }
+}
+
+/// Where a show for attention stands before it shows anything.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+enum AttentionStart {
+    /// Another transition holds the host.
+    Contended,
+    /// The host's launcher is already visible, but its document has not
+    /// finished loading or its update listener has not subscribed yet. Holds
+    /// no transition guard so the load/subscription event delivers directly.
+    NotReady,
+    /// The host's launcher shows with no transition running and its document
+    /// and update listener are ready, claimed under its transition guard.
+    Shown(TransitionGuard),
+    /// The host's launcher is hidden, claimed for the show under its
+    /// transition guard.
+    Show(TransitionGuard),
+}
+
+/// Claim `host` for a show for attention. Another transition on it is
+/// contention, whatever the launcher's visibility mid-move. A visible launcher
+/// whose document has not finished loading or whose update listener has not
+/// subscribed returns `NotReady` without holding the transition guard so the
+/// pending load/subscription event delivers directly when it arrives.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn claim_attention_host(host: &str) -> AttentionStart {
+    let Some(guard) = TransitionGuard::take(host) else {
+        return AttentionStart::Contended;
+    };
+    if panel_is_visible(host) {
+        if document_ready(host) && update_listener_token(host).is_some() {
+            return AttentionStart::Shown(guard);
+        }
+        drop(guard);
+        // Re-check after releasing the guard: if load and subscription both
+        // finished while `IN_FLIGHT` was briefly held, their callbacks saw
+        // `transition_running(host)` and deferred delivery.
+        if panel_is_visible(host) && document_ready(host) && update_listener_token(host).is_some() {
+            return match TransitionGuard::take(host) {
+                Some(guard) => AttentionStart::Shown(guard),
+                None => AttentionStart::Contended,
+            };
+        }
+        return AttentionStart::NotReady;
+    }
+    AttentionStart::Show(guard)
+}
+
+/// How a show ended on a host that could take the launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShowEnd {
+    /// The launcher took the keyboard, its page answered the shown stage, its
+    /// document finished loading, and its update listener subscribed.
+    Answered,
+    /// The launcher took the keyboard and its page answered the shown stage,
+    /// but its document had not finished loading or its update listener had
+    /// not subscribed yet.
+    AwaitingListener,
+    /// The launcher took the keyboard, but its page did not answer the shown
+    /// stage within its bound.
+    NotAnswered,
+    /// No launcher took the keyboard.
+    NotTaken,
+}
+
+/// What a show for attention established, from how the show ended.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn presentation_after_show(shown: Result<ShowEnd, String>) -> crate::LauncherPresentation {
+    match shown {
+        Ok(ShowEnd::Answered) => crate::LauncherPresentation::Listening,
+        Ok(ShowEnd::AwaitingListener) | Ok(ShowEnd::NotAnswered) | Ok(ShowEnd::NotTaken) => {
+            crate::LauncherPresentation::NotShown
+        }
+        Err(_) => crate::LauncherPresentation::ShowFailed,
+    }
 }
 
 /// Show `host`'s launcher, or keep it shown, and bring the card of the
@@ -319,8 +775,20 @@ pub(crate) async fn show_card(
     host: &str,
     devserver_id: Option<&str>,
 ) -> Result<(), String> {
+    let steps = TauriHost {
+        app: app.clone(),
+        host: host.to_string(),
+    };
+    show_card_with(&steps, devserver_id).await
+}
+
+/// [`show_card`] through `steps`. A load that finished, or a notice latched
+/// by a show that found the host contended, while the card held the host was
+/// left to it, so it hands a latched notice over once it lets the host go.
+async fn show_card_with(steps: &impl HostSteps, devserver_id: Option<&str>) -> Result<(), String> {
+    let host = steps.host();
     let deadline = tokio::time::Instant::now() + CARD_SHOW_WAIT;
-    let _guard = loop {
+    let guard = loop {
         if let Some(guard) = TransitionGuard::take(host) {
             break guard;
         }
@@ -329,21 +797,26 @@ pub(crate) async fn show_card(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let brought = bring_card_forward(steps, devserver_id).await;
+    drop(guard);
+    steps.hand_over().await;
+    brought
+}
+
+/// Show `steps`' launcher if it is hidden, then bring the card forward in it.
+/// Runs under the host's transition guard.
+async fn bring_card_forward(
+    steps: &impl HostSteps,
+    devserver_id: Option<&str>,
+) -> Result<(), String> {
+    let host = steps.host();
     if !panel_is_visible(host) {
-        show_async(app, host).await?;
+        steps.show().await?;
         if !panel_is_visible(host) {
             return Err("the Computers screen did not show over this window".into());
         }
     }
-    let script = show_card_js(devserver_id);
-    let host = host.to_string();
-    // A screen that was already shown may have lost the keyboard to its
-    // host page; the card's focus is only the launcher page's own.
-    window_ops::on_main(app, move || {
-        reclaim_keyboard(&host);
-        evaluate_in_launcher(&host, &script);
-    })
-    .await
+    steps.bring_card(show_card_js(devserver_id)).await
 }
 
 /// The script that hands a launcher page [`SHOW_CARD_EVENT`], naming the
@@ -364,10 +837,35 @@ pub(crate) fn hide(app: &AppHandle, host: &str) {
     spawn_transition(app, host, false);
 }
 
+/// Immediately hide `host`'s launcher on the main thread if it is currently
+/// showing, without waiting for an animated slide transition.
+pub(crate) fn hide_for_host_on_main(app: &AppHandle, host: &str) {
+    if !panel_is_visible(host) {
+        return;
+    }
+    let host_window = app.get_webview_window(host);
+    hide_now(app, host, host_window.as_ref());
+}
+
+/// Immediately hide any covering launcher panel on `host` so an in-page close
+/// prompt or raised window is not occluded by the Computers overlay.
+pub(crate) fn hide_for_host(app: &AppHandle, host: &str) {
+    if !panel_is_visible(host) {
+        return;
+    }
+    let app_for_main = app.clone();
+    let host = host.to_string();
+    let _ = app.run_on_main_thread(move || {
+        hide_for_host_on_main(&app_for_main, &host);
+    });
+}
+
 /// Drop a host's launcher, giving the host its own webview back first. Runs
 /// where the host is hidden in place, so a host shown again shows itself.
 pub(crate) fn close_for_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) {
     let was_visible = set(&VISIBLE).lock().unwrap().remove(host);
+    set(&READY).lock().unwrap().remove(host);
+    clear_update_listener(host);
     let host = host.to_string();
     let app_for_main = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -399,6 +897,39 @@ pub(crate) fn close_for_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) 
     });
 }
 
+/// Close every live launcher panel from the main thread by delegating to
+/// [`close_for_host`] so title bar and visibility bookkeeping stay in sync.
+/// On Windows, defensively registers every live launcher WebView2 instance
+/// under the launcher User Data Folder first so flush verification tracks its
+/// browser process.
+pub(crate) fn close_all_on_main<R: tauri::Runtime>(app: &AppHandle<R>) {
+    #[cfg(windows)]
+    {
+        let tracker = Arc::clone(&app.state::<Arc<AppState>>().close_preflight.webview2);
+        LAUNCHERS.with(|launchers| {
+            if let Ok(launchers) = launchers.try_borrow() {
+                for webview in launchers.values() {
+                    crate::close_preflight::webview2_windows::register_wry_webview(
+                        &tracker,
+                        crate::close_preflight::WebView2Udf::Launcher,
+                        webview,
+                    );
+                }
+            }
+        });
+    }
+    let mut hosts: HashSet<String> = LAUNCHERS.with(|launchers| {
+        launchers
+            .try_borrow()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    });
+    hosts.extend(set(&VISIBLE).lock().unwrap().iter().cloned());
+    for host in hosts {
+        close_for_host(app, &host);
+    }
+}
+
 /// Forget a destroyed host: its launcher goes with it, and a later window that
 /// reuses the label hooks its own events afresh.
 pub(crate) fn forget_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) {
@@ -424,22 +955,27 @@ impl Drop for TransitionGuard {
     }
 }
 
-fn spawn_transition(app: &AppHandle, host: &str, show: bool) {
+fn spawn_transition<R: LauncherRuntime>(app: &AppHandle<R>, host: &str, show: bool) {
     let Some(guard) = TransitionGuard::take(host) else {
         tracing::debug!(host, "launcher toggle dropped: a transition is running");
         return;
     };
-    let app = app.clone();
-    let host = host.to_string();
+    let steps = TauriHost {
+        app: app.clone(),
+        host: host.to_string(),
+    };
     tauri::async_runtime::spawn(async move {
-        let _guard = guard;
         let result = if show {
-            show_async(&app, &host).await
+            steps.show().await.map(|_| ())
         } else {
-            hide_async(&app, &host).await
+            R::hide(&steps.app, &steps.host).await
         };
+        // A load that finished, or a notice latched by a show that found the
+        // host contended, during the toggle was left to it.
+        drop(guard);
+        steps.hand_over().await;
         if let Err(e) = result {
-            tracing::warn!(host = %host, show, error = %e, "launcher toggle failed");
+            tracing::warn!(host = %steps.host, show, error = %e, "launcher toggle failed");
         }
     });
 }
@@ -580,42 +1116,263 @@ async fn slide_together(app: &AppHandle, host: &WebviewWindow, show: bool) {
     tokio::time::sleep_until(deadline).await;
 }
 
-async fn show_async(app: &AppHandle, host: &str) -> Result<(), String> {
+async fn show_async(app: &AppHandle, host: &str) -> Result<ShowEnd, String> {
     let host_window = app
         .get_webview_window(host)
         .ok_or_else(|| format!("{host} isn't open"))?;
-    ensure_panel(app, &host_window).await?;
-    sync_focus_color(app, &host_window).await;
-    eval_launcher(app, host, "launcherSuspended", 0).await;
-    let motion = eval_launcher(app, host, "motionEnabled", 0)
+    show_with(&TauriShow { app, host_window }).await
+}
+
+/// The platform's share of one launcher show on its host: the webviews'
+/// stages and the main-thread show. [`show_with`] owns their order and what
+/// the show answers, so a test stands in for the webviews.
+trait ShowSteps {
+    /// The host's label.
+    fn host(&self) -> &str;
+    /// Build the host's launcher if it has none, waiting a bounded while on
+    /// a first build's page load.
+    async fn ensure_panel(&self) -> Result<(), String>;
+    /// Give the launcher the host page's focus colour.
+    async fn sync_focus_color(&self);
+    /// Run a transition stage in the launcher page and wait, bounded, for its
+    /// answer.
+    async fn launcher_stage(&self, stage: &str) -> Option<String>;
+    /// Run a transition stage in the host page and wait, bounded, for its
+    /// answer.
+    async fn host_stage(&self, stage: &str) -> Option<String>;
+    /// Show the launcher over the host and give it the keyboard; `false` when
+    /// the host has no launcher to show.
+    async fn show_now(&self) -> Result<bool, String>;
+    /// Slide the host out and the launcher in together.
+    async fn slide_in(&self);
+}
+
+/// The platform's share of what holds a host's transition guard, and of what
+/// a launcher page load reports: the show, a card brought forward, and the
+/// hand-over of a latched update notice. [`attend`], [`show_card_with`] and
+/// [`launcher_load_event`] own the guard and the order, so a test stands in
+/// for the webviews.
+trait HostSteps {
+    /// The host's label.
+    fn host(&self) -> &str;
+    /// Show the host's launcher through [`show_with`].
+    async fn show(&self) -> Result<ShowEnd, String>;
+    /// Give the shown launcher the keyboard and evaluate `script` in it.
+    async fn bring_card(&self, script: String) -> Result<(), String>;
+    /// Run [`hand_over_update_ui`] for the host on the main thread and
+    /// answer what it answered; `false` when it could not run there.
+    async fn hand_over(&self) -> bool;
+    /// Take the latched update notice and emit it to the launchers,
+    /// answering whether one was latched. Main thread.
+    fn replay_update_ui(&self) -> bool;
+}
+
+/// What a host's launcher needs from its runtime beyond Tauri's own surface:
+/// the launcher webview a show builds and moves, a hide puts away and a card
+/// is evaluated in. The rest of a host's steps is generic over the runtime,
+/// so tests run the hand-over of an update notice on the mock runtime.
+pub(crate) trait LauncherRuntime: tauri::Runtime {
+    /// Show `host`'s launcher through [`show_with`].
+    fn show(
+        app: &AppHandle<Self>,
+        host: &str,
+    ) -> impl Future<Output = Result<ShowEnd, String>> + Send;
+
+    /// Hide `host`'s launcher.
+    fn hide(app: &AppHandle<Self>, host: &str) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Give `host`'s shown launcher the keyboard and evaluate `script` in it.
+    fn bring_card(
+        app: &AppHandle<Self>,
+        host: &str,
+        script: String,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl LauncherRuntime for tauri::Wry {
+    fn show(app: &AppHandle, host: &str) -> impl Future<Output = Result<ShowEnd, String>> + Send {
+        show_async(app, host)
+    }
+
+    fn hide(app: &AppHandle, host: &str) -> impl Future<Output = Result<(), String>> + Send {
+        hide_async(app, host)
+    }
+
+    fn bring_card(
+        app: &AppHandle,
+        host: &str,
+        script: String,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let host = host.to_string();
+        // A screen that was already shown may have lost the keyboard to its
+        // host page; the card's focus is only the launcher page's own.
+        window_ops::on_main(app, move || {
+            reclaim_keyboard(&host);
+            evaluate_in_launcher(&host, &script);
+        })
+    }
+}
+
+/// The mock runtime builds no launcher webview, so nothing shows, hides or
+/// takes a card on it.
+#[cfg(test)]
+impl LauncherRuntime for tauri::test::MockRuntime {
+    async fn show(_app: &AppHandle<Self>, _host: &str) -> Result<ShowEnd, String> {
+        Err("the mock runtime shows no launcher".to_string())
+    }
+
+    async fn hide(_app: &AppHandle<Self>, _host: &str) -> Result<(), String> {
+        Err("the mock runtime hides no launcher".to_string())
+    }
+
+    async fn bring_card(
+        _app: &AppHandle<Self>,
+        _host: &str,
+        _script: String,
+    ) -> Result<(), String> {
+        Err("the mock runtime has no launcher for a card".to_string())
+    }
+}
+
+/// [`HostSteps`] on a Tauri host window's launcher.
+struct TauriHost<R: tauri::Runtime> {
+    app: AppHandle<R>,
+    host: String,
+}
+
+impl<R: tauri::Runtime> Clone for TauriHost<R> {
+    fn clone(&self) -> Self {
+        Self {
+            app: self.app.clone(),
+            host: self.host.clone(),
+        }
+    }
+}
+
+impl<R: LauncherRuntime> HostSteps for TauriHost<R> {
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    async fn show(&self) -> Result<ShowEnd, String> {
+        R::show(&self.app, &self.host).await
+    }
+
+    async fn bring_card(&self, script: String) -> Result<(), String> {
+        R::bring_card(&self.app, &self.host, script).await
+    }
+
+    async fn hand_over(&self) -> bool {
+        let app = self.app.clone();
+        let host = self.host.clone();
+        match window_ops::on_main(&self.app, move || {
+            start_checked_update_delivery_on_main(&app, &host)
+        })
         .await
-        .as_deref()
-        == Some("true");
+        {
+            Ok(CheckedDeliveryStart::Delivered) => true,
+            Ok(CheckedDeliveryStart::NotDelivered) => false,
+            Ok(CheckedDeliveryStart::Pending(rx)) => rx.await.unwrap_or(false),
+            Err(e) => {
+                tracing::debug!(host = %self.host, error = %e, "handing the update notice to the launcher failed");
+                false
+            }
+        }
+    }
+
+    fn replay_update_ui(&self) -> bool {
+        !matches!(
+            start_checked_update_delivery_on_main(&self.app, &self.host),
+            CheckedDeliveryStart::NotDelivered
+        )
+    }
+}
+
+/// [`ShowSteps`] on a Tauri host window and its launcher webview.
+struct TauriShow<'a> {
+    app: &'a AppHandle,
+    host_window: WebviewWindow,
+}
+
+impl ShowSteps for TauriShow<'_> {
+    fn host(&self) -> &str {
+        self.host_window.label()
+    }
+
+    async fn ensure_panel(&self) -> Result<(), String> {
+        ensure_panel(self.app, &self.host_window).await
+    }
+
+    async fn sync_focus_color(&self) {
+        sync_focus_color(self.app, &self.host_window).await;
+    }
+
+    async fn launcher_stage(&self, stage: &str) -> Option<String> {
+        eval_launcher(self.app, self.host(), stage, 0).await
+    }
+
+    async fn host_stage(&self, stage: &str) -> Option<String> {
+        eval_host(&self.host_window, stage, 0).await
+    }
+
+    async fn show_now(&self) -> Result<bool, String> {
+        let app = self.app.clone();
+        let host_window = self.host_window.clone();
+        window_ops::on_main(self.app, move || show_now(&app, &host_window)).await
+    }
+
+    async fn slide_in(&self) {
+        slide_together(self.app, &self.host_window, true).await;
+    }
+}
+
+/// One launcher show on its host through `steps`, and how it ended.
+async fn show_with(steps: &impl ShowSteps) -> Result<ShowEnd, String> {
+    steps.ensure_panel().await?;
+    steps.sync_focus_color().await;
+    steps.launcher_stage("launcherSuspended").await;
+    let motion = steps.launcher_stage("motionEnabled").await.as_deref() == Some("true");
     if motion {
         tokio::join!(
-            eval_host(&host_window, "hostPrimeOut", 0),
-            eval_launcher(app, host, "launcherPrimeIn", 0),
+            steps.host_stage("hostPrimeOut"),
+            steps.launcher_stage("launcherPrimeIn"),
         );
     }
     // Marked before the launcher takes the keyboard, so a host resume between
     // the two cannot hand it back.
-    eval_host(&host_window, "hostCovered", 0).await;
-    let app_for_main = app.clone();
-    let host_for_main = host_window.clone();
-    let shown = window_ops::on_main(app, move || show_now(&app_for_main, &host_for_main)).await;
+    steps.host_stage("hostCovered").await;
+    let shown = steps.show_now().await;
     if !matches!(shown, Ok(true)) {
-        // No launcher took the keyboard, so nothing covers the host.
-        eval_host(&host_window, "hostUncovered", 0).await;
+        // No launcher took the keyboard, so nothing covers the host. Priming
+        // took the host's pointer, which only the resets give back.
+        steps.host_stage("hostUncovered").await;
+        if motion {
+            steps.launcher_stage("launcherReset").await;
+            steps.host_stage("hostReset").await;
+        }
+        return shown.map(|_| ShowEnd::NotTaken);
     }
-    shown?;
     if motion {
-        slide_together(app, &host_window, true).await;
+        steps.slide_in().await;
         // Make the launcher opaque before restoring the covered host.
-        eval_launcher(app, host, "launcherReset", 0).await;
-        eval_host(&host_window, "hostReset", 0).await;
+        steps.launcher_stage("launcherReset").await;
+        steps.host_stage("hostReset").await;
     }
-    eval_launcher(app, host, "launcherShown", 0).await;
-    Ok(())
+    let answered = steps.launcher_stage("launcherShown").await.is_some();
+    if !answered {
+        return Ok(ShowEnd::NotAnswered);
+    }
+    // Read after the answer, so a load and listener subscription that finished
+    // during the show count. A latched notice goes from the show's holder once
+    // it lets the host go.
+    if panel_is_visible(steps.host())
+        && document_ready(steps.host())
+        && update_listener_token(steps.host()).is_some()
+    {
+        Ok(ShowEnd::Answered)
+    } else {
+        Ok(ShowEnd::AwaitingListener)
+    }
 }
 
 async fn hide_async(app: &AppHandle, host: &str) -> Result<(), String> {
@@ -655,9 +1412,32 @@ async fn hide_async(app: &AppHandle, host: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Apply visibility to `host`'s launcher webview, focusing only when
+/// `set_visible` succeeds. On failure, logs a warning and invokes `revert`
+/// (restoring GTK overlay visibility on Linux/FreeBSD), leaving `VISIBLE`
+/// unchanged when `show_now` returns `false`.
+fn apply_show_visibility<E: std::fmt::Display>(
+    host: &str,
+    set_visible: impl FnOnce() -> Result<(), E>,
+    revert: impl FnOnce(),
+    focus: impl FnOnce(),
+) -> bool {
+    if let Err(err) = set_visible() {
+        tracing::warn!(host, error = %err, "showing the launcher webview failed");
+        revert();
+        return false;
+    }
+    focus();
+    true
+}
+
 /// Show a host's launcher over its content and give it the keyboard; `false`
-/// when the host has no launcher to show. Main thread.
+/// when the host has no launcher to show or showing its webview fails. Main
+/// thread.
 fn show_now(app: &AppHandle, host: &WebviewWindow) -> bool {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return false;
+    }
     let label = host.label().to_string();
     let shown = LAUNCHERS.with(|launchers| {
         let Ok(launchers) = launchers.try_borrow() else {
@@ -670,9 +1450,17 @@ fn show_now(app: &AppHandle, host: &WebviewWindow) -> bool {
         fit(host, webview);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         swap_gtk(host, webview, true);
-        let _ = webview.set_visible(true);
-        let _ = webview.focus();
-        true
+        apply_show_visibility(
+            &label,
+            || webview.set_visible(true),
+            || {
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                swap_gtk(host, webview, false);
+            },
+            || {
+                let _ = webview.focus();
+            },
+        )
     });
     if !shown {
         return false;
@@ -954,11 +1742,19 @@ pub(crate) fn reclaim_keyboard(host: &str) {
 /// keyboard back. Any thread.
 pub(crate) fn host_page_loaded(webview: &tauri::Webview) {
     let host = webview.label().to_string();
-    if !can_host_panel(&host) || !panel_is_visible(&host) {
+    if !can_host_panel(&host) {
+        return;
+    }
+    let app = webview.app_handle().clone();
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        if state.has_pending_update_ui_replay() {
+            crate::trigger_pending_update_ui_on_visible_host(&app, state.inner());
+        }
+    }
+    if !panel_is_visible(&host) {
         return;
     }
     let _ = webview.eval(stage_js("hostCovered", 0));
-    let app = webview.app_handle().clone();
     let _ = app.run_on_main_thread(move || reclaim_keyboard(&host));
 }
 
@@ -975,7 +1771,8 @@ fn launcher_target(app: &AppHandle) -> Result<(String, String), String> {
 
 /// Build the host's launcher if it has none, waiting on the first build for
 /// the page to finish loading (bounded by `FIRST_LOAD_TIMEOUT`) so the show
-/// never paints an empty webview.
+/// never paints an empty webview. A build that times out shows anyway; whether
+/// a document has loaded is [`document_ready`]'s answer, not this wait's.
 async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<(), String> {
     let (url, origin) = launcher_target(app)?;
     let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1030,6 +1827,9 @@ fn build_panel(
     origin: String,
     loaded_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 ) -> Result<bool, String> {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return Err("chan-desktop is shutting down".to_string());
+    }
     let label = host.label().to_string();
     let exists = LAUNCHERS.with(|launchers| {
         launchers
@@ -1040,6 +1840,10 @@ fn build_panel(
     if exists {
         return Ok(false);
     }
+    // A label reused by a new host starts with no loaded launcher document or
+    // active update listener.
+    set(&READY).lock().unwrap().remove(&label);
+    clear_update_listener(&label);
     let page_origin = format!("{origin}/");
     let app_for_ipc = app.clone();
     let host_for_ipc = label.clone();
@@ -1049,6 +1853,10 @@ fn build_panel(
     let app_for_new = app.clone();
     let app_for_load = app.clone();
     let host_for_load = label.clone();
+    let steps_for_load = TauriHost {
+        app: app.clone(),
+        host: label.clone(),
+    };
     // The launcher takes the WireGuard proxy every window takes: on Windows
     // the first webview's proxy is the process's, so every webview must
     // agree, and on Linux the proxy carries the loopback launcher page too.
@@ -1086,15 +1894,16 @@ fn build_panel(
             wry::NewWindowResponse::Deny
         })
         .with_on_page_load_handler(move |event, _url| {
-            if matches!(event, wry::PageLoadEvent::Finished) {
+            // Page load events arrive on the main thread.
+            let finished = matches!(event, wry::PageLoadEvent::Finished);
+            let settled = launcher_load_event(&steps_for_load, finished);
+            if finished {
                 if let Some(tx) = loaded_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 // A reload of an already settled panel must resume its wave.
                 // During a toggle, show_async owns that handoff instead.
-                if panel_is_visible(&host_for_load)
-                    && !set(&IN_FLIGHT).lock().unwrap().contains(&host_for_load)
-                {
+                if settled {
                     let app = app_for_load.clone();
                     let host = host_for_load.clone();
                     tauri::async_runtime::spawn(async move {
@@ -1134,6 +1943,12 @@ fn build_panel(
         park(host, &webview);
         #[cfg(windows)]
         report_focus(app, &label, &webview);
+        #[cfg(windows)]
+        crate::close_preflight::webview2_windows::register_wry_webview(
+            &app.state::<Arc<AppState>>().close_preflight.webview2,
+            crate::close_preflight::WebView2Udf::Launcher,
+            &webview,
+        );
         webview
     };
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1283,8 +2098,115 @@ impl LauncherCommand {
 
 #[derive(Deserialize)]
 struct IpcMessage {
+    #[serde(default)]
     id: u64,
+    #[serde(default, rename = "docToken")]
+    doc_token: String,
     cmd: String,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+fn settle_ipc_js(doc_token: &str, id: u64, ok: bool, value_json: &str) -> String {
+    let encoded_token = serde_json::to_string(doc_token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "window.__chanLauncherHost&&window.__chanLauncherHost.settle({encoded_token},{id},{ok},{value_json});"
+    )
+}
+
+fn deliver_settle_on_main<R: tauri::Runtime>(app: &AppHandle<R>, host: &str, js: &str) {
+    #[cfg(test)]
+    if let Some(sink) = app.try_state::<TestLauncherSink>() {
+        (sink.0)(js);
+    }
+    #[cfg(not(test))]
+    let _ = app;
+    LAUNCHERS.with(|launchers| {
+        if let Ok(launchers) = launchers.try_borrow() {
+            if let Some(webview) = launchers.get(host) {
+                let _ = webview.evaluate_script(js);
+            }
+        }
+    });
+}
+
+/// Guarantees an asynchronous launcher RPC settles exact-once on its originating
+/// document token, defaulting to `cancelled` if the task drops or unwinds early.
+struct LauncherReplyGuard<R: tauri::Runtime = tauri::Wry> {
+    app: AppHandle<R>,
+    host_label: String,
+    doc_token: String,
+    id: u64,
+    settled: bool,
+}
+
+impl<R: tauri::Runtime> LauncherReplyGuard<R> {
+    fn new(app: AppHandle<R>, host_label: String, doc_token: String, id: u64) -> Self {
+        Self {
+            app,
+            host_label,
+            doc_token,
+            id,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self, outcome: crate::close_preflight::UpdateRestartOutcome) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let value_json = serde_json::to_string(&outcome)
+            .unwrap_or_else(|_| "{\"outcome\":\"cancelled\"}".to_string());
+        let js = settle_ipc_js(&self.doc_token, self.id, true, &value_json);
+        let app_for_main = self.app.clone();
+        let host_label = self.host_label.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            deliver_settle_on_main(&app_for_main, &host_label, &js);
+        });
+    }
+}
+
+impl<R: tauri::Runtime> Drop for LauncherReplyGuard<R> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(crate::close_preflight::UpdateRestartOutcome::Cancelled);
+        }
+    }
+}
+
+/// Check synchronous preconditions before spawning the async update-restart
+/// shutdown preflight, leaving any staged Windows update untouched until
+/// shutdown commits.
+fn check_update_restart_preconditions(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(message) =
+            crate::windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
+        {
+            return Err(message);
+        }
+        let state = app.state::<Arc<AppState>>();
+        if state.pending_update.lock().unwrap().is_none() {
+            return Err(
+                "no downloaded update is staged; relaunch chan-desktop to check again".to_string(),
+            );
+        }
+        Ok(())
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = app;
+        Err(format!(
+            "desktop self-upgrade is not supported on {}",
+            std::env::consts::OS
+        ))
+    }
 }
 
 fn zoom_panel(host: &str, action: ZoomAction) -> Result<(), String> {
@@ -1305,12 +2227,44 @@ fn zoom_panel(host: &str, action: ZoomAction) -> Result<(), String> {
     })
 }
 
+/// Handle launcher event-listener lifecycle notifications sent by
+/// `launcher_ipc.js` before command dispatch. Returns `true` when `message`
+/// was a subscription control message (which carries `id: 0` and expects no
+/// `settle` reply). Main thread.
+fn handle_event_subscription_ipc<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    host: &str,
+    message: &IpcMessage,
+) -> bool {
+    match message.cmd.as_str() {
+        "__chan_launcher_event_subscribed" => {
+            if message.event.as_deref().is_some_and(|event| {
+                register_update_listener_event(host, &message.doc_token, event)
+            }) && launcher_ready_for_update(host)
+            {
+                let _ = start_checked_update_delivery_on_main(app, host);
+            }
+            true
+        }
+        "__chan_launcher_event_unsubscribed" => {
+            if let Some(event) = message.event.as_deref() {
+                unregister_update_listener_event(host, &message.doc_token, event);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Answer one launcher invoke. Main thread (wry calls the IPC handler there).
 fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
     let Ok(message) = serde_json::from_str::<IpcMessage>(body) else {
         tracing::warn!(host, "unreadable launcher IPC message");
         return;
     };
+    if handle_event_subscription_ipc(app, host, &message) {
+        return;
+    }
     let result = match LauncherCommand::parse(&message.cmd) {
         Some(LauncherCommand::PrivacySettings) => {
             let state = app.state::<std::sync::Arc<crate::AppState>>();
@@ -1319,17 +2273,8 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
                 Ok(settings) => (true, serde_json::json!(settings)),
                 Err(error) => (false, serde_json::json!(error)),
             };
-            let js = format!(
-                "window.__chanLauncherHost&&window.__chanLauncherHost.settle({},{ok},{value});",
-                message.id
-            );
-            LAUNCHERS.with(|launchers| {
-                if let Ok(launchers) = launchers.try_borrow() {
-                    if let Some(webview) = launchers.get(host) {
-                        let _ = webview.evaluate_script(&js);
-                    }
-                }
-            });
+            let js = settle_ipc_js(&message.doc_token, message.id, ok, &value.to_string());
+            deliver_settle_on_main(app, host, &js);
             return;
         }
         Some(LauncherCommand::RequestAppQuit) => {
@@ -1337,7 +2282,27 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
             Ok(())
         }
         Some(LauncherCommand::RestartAfterUpdate) => {
-            crate::restart_desktop_after_update(app.clone())
+            if let Err(error) = check_update_restart_preconditions(app) {
+                Err(error)
+            } else {
+                let mut guard = LauncherReplyGuard::new(
+                    app.clone(),
+                    host.to_string(),
+                    message.doc_token,
+                    message.id,
+                );
+                let app_for_restart = app.clone();
+                let (reply_tx, reply_rx) =
+                    tokio::sync::oneshot::channel::<crate::close_preflight::UpdateRestartOutcome>();
+                tauri::async_runtime::spawn(async move {
+                    crate::request_update_restart_from_launcher(app_for_restart, reply_tx);
+                    let outcome = reply_rx
+                        .await
+                        .unwrap_or(crate::close_preflight::UpdateRestartOutcome::Cancelled);
+                    guard.settle(outcome);
+                });
+                return;
+            }
         }
         Some(LauncherCommand::TogglePanel) => {
             hide(app, host);
@@ -1372,17 +2337,8 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
         Ok(()) => (true, serde_json::Value::Null),
         Err(e) => (false, serde_json::Value::String(e)),
     };
-    let js = format!(
-        "window.__chanLauncherHost&&window.__chanLauncherHost.settle({},{ok},{value});",
-        message.id
-    );
-    LAUNCHERS.with(|launchers| {
-        if let Ok(launchers) = launchers.try_borrow() {
-            if let Some(webview) = launchers.get(host) {
-                let _ = webview.evaluate_script(&js);
-            }
-        }
-    });
+    let js = settle_ipc_js(&message.doc_token, message.id, ok, &value.to_string());
+    deliver_settle_on_main(app, host, &js);
 }
 
 #[cfg(test)]
@@ -1561,7 +2517,7 @@ mod tests {
         assert!(hide.contains("eval_host(host_window, \"hostUncovered\", 0)"));
         let close = body("\npub(crate) fn close_for_host<");
         assert!(close.contains("stage_js(\"hostUncovered\", 0)"));
-        let show = body("\nasync fn show_async(");
+        let show = body("\nasync fn show_with(");
         let covered = show
             .find("\"hostCovered\"")
             .expect("the show marks the host");
@@ -1992,30 +2948,51 @@ mod tests {
         let (production, _) = SOURCE
             .split_once("\n#[cfg(test)]\nmod tests {")
             .expect("the test module separates the production code");
-        let (_, rest) = production
-            .split_once("\npub(crate) async fn show_card(")
-            .expect("the function exists");
-        let show = rest
-            .split_once("\n}\n")
-            .expect("it ends at a column-0 brace")
-            .0;
-        let guard = show
+        let body = |head: &str| {
+            let (_, rest) = production.split_once(head).expect("the function exists");
+            rest.split_once("\n}\n")
+                .expect("it ends at a column-0 brace")
+                .0
+        };
+        let card = body("\nasync fn show_card_with(");
+        let guard = card
             .find("TransitionGuard::take(host)")
             .expect("the card waits for the host's transition guard");
+        let forward = card
+            .find("bring_card_forward(steps, devserver_id).await")
+            .expect("the card comes forward under the guard");
+        assert!(guard < forward);
+        let show = body("\nasync fn bring_card_forward(");
         let shown = show
-            .find("show_async(app, host).await?;")
+            .find("steps.show().await?;")
             .expect("a hidden screen is shown first");
         let checked = show
             .find("if !panel_is_visible(host) {\n            return Err(")
             .expect("a show that did not happen is refused");
-        let keyboard = show
+        let brought = show
+            .find("steps.bring_card(")
+            .expect("the card goes to the shown screen");
+        assert!(shown < checked && checked < brought);
+        let (_, tauri) = production
+            .split_once("\nimpl LauncherRuntime for tauri::Wry {")
+            .expect("the Tauri steps exist");
+        let (_, bring) = tauri
+            .split_once("fn bring_card(")
+            .expect("the Tauri steps bring the card");
+        let bring = bring
+            .split_once("\n    }\n")
+            .expect("it ends at its impl's brace")
+            .0;
+        let keyboard = bring
             .find("reclaim_keyboard(&host);")
             .expect("the shown launcher holds the keyboard");
-        let card = show
+        let script = bring
             .find("evaluate_in_launcher(&host, &script);")
             .expect("the card goes to this host's launcher");
-        assert!(guard < shown && shown < checked && checked < keyboard && keyboard < card);
-        assert!(!show.contains("emit("), "the card is not broadcast");
+        assert!(keyboard < script);
+        for section in [card, show, bring] {
+            assert!(!section.contains("emit("), "the card is not broadcast");
+        }
     }
 
     #[test]
@@ -2027,7 +3004,7 @@ mod tests {
         );
         assert!(LAUNCHER_IPC_JS.contains("handler({ event, payload });"));
         assert!(LAUNCHER_IPC_JS.contains("window.ipc.postMessage("));
-        assert!(LAUNCHER_IPC_JS.contains("    settle(id, ok, value) {"));
+        assert!(LAUNCHER_IPC_JS.contains("    settle(token, id, ok, value) {"));
     }
 
     #[test]
@@ -2339,5 +3316,1790 @@ mod tests {
             !main_prod.contains("devserver-abandon"),
             "main.rs production code must not retain dead devserver-abandon event"
         );
+    }
+
+    #[test]
+    fn settle_ipc_js_json_encodes_doc_token_and_guards_against_injection() {
+        let token = "tok-\"1\";alert(1)\\\n";
+        let js = settle_ipc_js(token, 7, true, "{\"outcome\":\"proceeding\"}");
+        let expected_token = serde_json::to_string(token).unwrap();
+        assert_eq!(
+            js,
+            format!(
+                "window.__chanLauncherHost&&window.__chanLauncherHost.settle({expected_token},7,true,{{\"outcome\":\"proceeding\"}});"
+            )
+        );
+
+        let with_token: IpcMessage = serde_json::from_str(
+            r#"{"id":3,"docToken":"doc-abc","cmd":"restart_desktop_after_update"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_token.id, 3);
+        assert_eq!(with_token.doc_token, "doc-abc");
+        assert_eq!(with_token.cmd, "restart_desktop_after_update");
+
+        let without_token: IpcMessage =
+            serde_json::from_str(r#"{"id":4,"cmd":"request_app_quit"}"#).unwrap();
+        assert_eq!(without_token.id, 4);
+        assert_eq!(without_token.doc_token, "");
+    }
+
+    #[test]
+    fn launcher_reply_guard_settles_exact_once_and_defaults_to_cancelled_on_drop() {
+        let app = tauri::test::mock_app();
+        let (sink_tx, sink_rx) = std::sync::mpsc::channel::<String>();
+        let sink_tx = Mutex::new(sink_tx);
+        app.manage(TestLauncherSink(Arc::new(move |js| {
+            let _ = sink_tx.lock().unwrap().send(js.to_string());
+        })));
+
+        {
+            let mut guard = LauncherReplyGuard::new(
+                app.handle().clone(),
+                "local::w-1".to_string(),
+                "doc-1".to_string(),
+                11,
+            );
+            guard.settle(crate::close_preflight::UpdateRestartOutcome::Busy);
+            // A second settle and the subsequent drop must both be no-ops.
+            guard.settle(crate::close_preflight::UpdateRestartOutcome::Proceeding);
+        }
+        assert_eq!(
+            sink_rx.try_recv(),
+            Ok(settle_ipc_js("doc-1", 11, true, r#"{"outcome":"busy"}"#))
+        );
+        assert!(sink_rx.try_recv().is_err());
+
+        {
+            let _dropped = LauncherReplyGuard::new(
+                app.handle().clone(),
+                "local::w-1".to_string(),
+                "doc-2".to_string(),
+                12,
+            );
+        }
+        assert_eq!(
+            sink_rx.try_recv(),
+            Ok(settle_ipc_js(
+                "doc-2",
+                12,
+                true,
+                r#"{"outcome":"cancelled"}"#
+            ))
+        );
+        assert!(sink_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_show_for_attention_counts_only_a_launcher_that_answered_after_taking_the_keyboard() {
+        use super::{presentation_after_show, ShowEnd};
+        use crate::LauncherPresentation;
+
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::Answered)),
+            LauncherPresentation::Listening
+        );
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::AwaitingListener)),
+            LauncherPresentation::NotShown,
+            "a launcher still waiting for load or listener subscription is not listening yet"
+        );
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::NotTaken)),
+            LauncherPresentation::NotShown,
+            "a show no launcher took found nobody listening"
+        );
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::NotAnswered)),
+            LauncherPresentation::NotShown,
+            "a launcher whose page never answered may not have subscribed"
+        );
+        assert_eq!(
+            presentation_after_show(Err("building the launcher failed".into())),
+            LauncherPresentation::ShowFailed
+        );
+    }
+
+    #[test]
+    fn a_show_for_attention_leaves_a_moving_launcher_alone_and_takes_a_settled_one_as_listening() {
+        use super::{
+            claim_attention_host, clear_update_listener, launcher_page_load,
+            register_update_listener, set, AttentionStart, TransitionGuard, READY, VISIBLE,
+        };
+
+        // Another transition moves the host, shown or not: the show for
+        // attention is contention, never a listening launcher.
+        let host = "local::attention-moving";
+        let moving = TransitionGuard::take(host).expect("the host is idle");
+        assert!(matches!(
+            claim_attention_host(host),
+            AttentionStart::Contended
+        ));
+        let visible = set(&VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        assert!(matches!(
+            claim_attention_host(host),
+            AttentionStart::Contended
+        ));
+        drop(moving);
+
+        // Settled and shown, with its document still loading: returns NotReady
+        // without holding the transition guard.
+        assert!(matches!(
+            claim_attention_host(host),
+            AttentionStart::NotReady
+        ));
+        assert!(
+            TransitionGuard::take(host).is_some(),
+            "NotReady must not hold the host's transition guard"
+        );
+
+        // Loaded document without an active update listener is still NotReady.
+        launcher_page_load(host, true);
+        assert!(matches!(
+            claim_attention_host(host),
+            AttentionStart::NotReady
+        ));
+        assert!(
+            TransitionGuard::take(host).is_some(),
+            "NotReady without update listener must not hold the host's transition guard"
+        );
+
+        // Settled and shown, with its document loaded and update listener
+        // registered: it listens under the transition guard, and no show runs.
+        assert!(register_update_listener(host, "doc-moving-ready"));
+        match claim_attention_host(host) {
+            AttentionStart::Shown(_guard) => assert!(
+                TransitionGuard::take(host).is_none(),
+                "the claim holds the host's transition guard"
+            ),
+            _ => panic!("a settled loaded subscribed launcher did not listen"),
+        }
+        visible.lock().unwrap().remove(host);
+        set(&READY).lock().unwrap().remove(host);
+        clear_update_listener(host);
+
+        // Idle and hidden: the show runs under the host's guard.
+        match claim_attention_host(host) {
+            AttentionStart::Show(_guard) => {
+                assert!(
+                    TransitionGuard::take(host).is_none(),
+                    "the show holds the host's transition guard"
+                );
+            }
+            _ => panic!("an idle hidden host was not claimed for a show"),
+        }
+        assert!(
+            TransitionGuard::take(host).is_some(),
+            "the guard ends with the show"
+        );
+    }
+
+    /// [`super::ShowSteps`] and [`super::HostSteps`] scripted for one host:
+    /// what each step answers, and the steps a show or a card ran, in order.
+    /// The launcher's first load runs past its bound, so a build leaves its
+    /// document still loading.
+    struct ScriptedShow {
+        host: String,
+        motion: bool,
+        takes: bool,
+        /// Whether the page answers the shown stage within its bound.
+        shown_answers: bool,
+        /// Whether `finish_load` also registers a live update listener token.
+        subscribe_on_load: bool,
+        /// Optional error returned directly from `HostSteps::show`.
+        show_error: Mutex<Option<String>>,
+        /// Finish the launcher's document load while the show runs its shown
+        /// stage, the transition guard still held.
+        load_during_show: bool,
+        /// Finish it once the show has read the load at its end, before the
+        /// show's holder lets the host go.
+        load_after_show: bool,
+        /// Finish it while a card comes forward on the host.
+        load_during_card: bool,
+        /// Run a show for attention while a card comes forward on the host,
+        /// and record whether it delivered.
+        attend_during_card: bool,
+        /// Start a reload of the launcher's document on the main thread just
+        /// ahead of a hand-over.
+        reload_before_hand_over: bool,
+        /// The version of a second notice latched, with a reload starting,
+        /// right after the first hand-over's turn.
+        notice_and_reload_after_hand_over: Mutex<Option<String>>,
+        notice: Option<(
+            crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+            Arc<crate::AppState>,
+        )>,
+        steps: Mutex<Vec<String>>,
+        hand_over_calls: std::sync::atomic::AtomicUsize,
+        /// What the load's own hand-over answered when it finished.
+        handed_over: Mutex<Option<bool>>,
+        /// Whether the show for attention run during a card delivered.
+        attended: Mutex<Option<bool>>,
+    }
+
+    impl ScriptedShow {
+        fn new(host: &str, motion: bool, takes: bool) -> Self {
+            Self {
+                host: host.to_string(),
+                motion,
+                takes,
+                shown_answers: true,
+                subscribe_on_load: true,
+                show_error: Mutex::new(None),
+                load_during_show: false,
+                load_after_show: false,
+                load_during_card: false,
+                attend_during_card: false,
+                reload_before_hand_over: false,
+                notice_and_reload_after_hand_over: Mutex::new(None),
+                notice: None,
+                steps: Mutex::new(Vec::new()),
+                hand_over_calls: std::sync::atomic::AtomicUsize::new(0),
+                handed_over: Mutex::new(None),
+                attended: Mutex::new(None),
+            }
+        }
+
+        fn delivering_to(
+            mut self,
+            driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+            state: &Arc<crate::AppState>,
+        ) -> Self {
+            self.notice = Some((driver.clone(), Arc::clone(state)));
+            self
+        }
+
+        fn step(&self, step: &str) {
+            self.steps.lock().unwrap().push(step.to_string());
+        }
+
+        fn steps(&self) -> Vec<String> {
+            self.steps.lock().unwrap().clone()
+        }
+
+        fn hand_over_calls(&self) -> usize {
+            self.hand_over_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The launcher's document finishes loading (and subscribes its update
+        /// listener when `subscribe_on_load` is set), through the page load
+        /// event's own hand-over.
+        fn finish_load(&self) {
+            if self.subscribe_on_load {
+                super::register_update_listener(&self.host, "scripted-doc-token");
+            }
+            let handed = super::launcher_load_event(self, true);
+            *self.handed_over.lock().unwrap() = Some(handed);
+        }
+
+        fn handed_over(&self) -> Option<bool> {
+            *self.handed_over.lock().unwrap()
+        }
+    }
+
+    impl super::ShowSteps for ScriptedShow {
+        fn host(&self) -> &str {
+            &self.host
+        }
+
+        async fn ensure_panel(&self) -> Result<(), String> {
+            self.step("ensure_panel");
+            Ok(())
+        }
+
+        async fn sync_focus_color(&self) {
+            self.step("sync_focus_color");
+        }
+
+        async fn launcher_stage(&self, stage: &str) -> Option<String> {
+            self.step(stage);
+            match stage {
+                "motionEnabled" => Some(self.motion.to_string()),
+                "launcherShown" => {
+                    if self.load_during_show {
+                        self.finish_load();
+                    }
+                    // The stage script answers in any document, unless the
+                    // page is too busy to answer within the bound.
+                    self.shown_answers.then(|| "true".to_string())
+                }
+                _ => Some("null".to_string()),
+            }
+        }
+
+        async fn host_stage(&self, stage: &str) -> Option<String> {
+            self.step(stage);
+            Some("null".to_string())
+        }
+
+        async fn show_now(&self) -> Result<bool, String> {
+            self.step("show_now");
+            if self.takes {
+                let visible = super::set(&super::VISIBLE);
+                visible.lock().unwrap().insert(self.host.clone());
+            }
+            Ok(self.takes)
+        }
+
+        async fn slide_in(&self) {
+            self.step("slide_in");
+        }
+    }
+
+    impl super::HostSteps for ScriptedShow {
+        fn host(&self) -> &str {
+            &self.host
+        }
+
+        async fn show(&self) -> Result<super::ShowEnd, String> {
+            if let Some(err) = self.show_error.lock().unwrap().clone() {
+                return Err(err);
+            }
+            let end = super::show_with(self).await;
+            if self.load_after_show {
+                self.finish_load();
+            }
+            end
+        }
+
+        async fn bring_card(&self, _script: String) -> Result<(), String> {
+            self.step("bring_card");
+            if self.load_during_card {
+                self.finish_load();
+            }
+            if self.attend_during_card {
+                if let Some((driver, state)) = &self.notice {
+                    let delivered = crate::deliver_pending_update_ui(driver, state, false).await;
+                    *self.attended.lock().unwrap() = Some(delivered);
+                }
+            }
+            Ok(())
+        }
+
+        async fn hand_over(&self) -> bool {
+            self.hand_over_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The test's thread stands in for the main thread, where a
+            // reload's start can land ahead of the hand-over.
+            if self.reload_before_hand_over {
+                super::launcher_load_event(self, false);
+            }
+            let settled = super::hand_over_update_ui(self);
+            // Both land after the hand-over's turn and before its answer
+            // reaches the presenter's thread.
+            let second = self
+                .notice_and_reload_after_hand_over
+                .lock()
+                .unwrap()
+                .take();
+            if let (Some(version), Some((_, state))) = (second, &self.notice) {
+                state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+                    version,
+                    installed: false,
+                    notice_title: "Update postponed".to_string(),
+                    notice_body: "The update was postponed.".to_string(),
+                });
+                super::launcher_load_event(self, false);
+            }
+            settled
+        }
+
+        fn replay_update_ui(&self) -> bool {
+            self.notice.as_ref().is_some_and(|(driver, state)| {
+                if !state.has_pending_update_ui_replay() {
+                    return true;
+                }
+                crate::replay_pending_update_ui_on_launcher_shown(state, |replay| {
+                    driver.emit_update_ui_replay(state, replay);
+                    true
+                })
+            })
+        }
+    }
+
+    const NOTICE_VERSION: &str = "0.160.0";
+
+    /// A desktop with an update notice latched and its launcher presented
+    /// for attention through `show`, with no window open.
+    fn notice_desk() -> (
+        crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+        Arc<crate::AppState>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+            version: NOTICE_VERSION.to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "The update was postponed.".to_string(),
+        });
+        let driver =
+            crate::preflight_driver::test_driver::ScriptedDesktopDriver::new(Arc::clone(&state));
+        (driver, state, dir)
+    }
+
+    fn attend_through(
+        driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+        show: &Arc<ScriptedShow>,
+    ) {
+        let show = Arc::clone(show);
+        driver.set_attention(move || {
+            let show = Arc::clone(&show);
+            Box::pin(
+                async move { super::attend(super::claim_attention_host(&show.host), &*show).await },
+            )
+        });
+    }
+
+    /// Drop what the statics hold for `host`.
+    fn forget_launcher(host: &str) {
+        use super::{clear_update_listener, set, READY, VISIBLE};
+        let visible = set(&VISIBLE);
+        visible.lock().unwrap().remove(host);
+        set(&READY).lock().unwrap().remove(host);
+        clear_update_listener(host);
+    }
+
+    /// The update notice's restore schedule: no host is visible as its
+    /// presenter starts, the boot window's page load triggers while the
+    /// presenter waits for it, and the launcher's first load runs past its
+    /// bound. Neither the first show nor the trigger's rerun finds the
+    /// launcher's document loaded, so the notice stays latched; the load's
+    /// own hand-over delivers it when it finishes, and only then, once.
+    #[tokio::test]
+    async fn an_update_notice_waits_for_the_launcher_document_and_is_delivered_once_it_loads() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-slow::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let show = Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+        attend_through(&driver, &show);
+
+        let presenter = tokio::spawn({
+            let driver = driver.clone();
+            let state = Arc::clone(&state);
+            async move { crate::deliver_pending_update_ui(&driver, &state, true).await }
+        });
+        tokio::task::yield_now().await;
+        driver.add_window(ScriptedWindow::new(host, "Boot"));
+        assert!(
+            !crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "the boot window's trigger presented beside the running presenter"
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(10), presenter)
+            .await
+            .expect("the presenter ends")
+            .expect("the presenter joins");
+
+        assert!(
+            !delivered,
+            "a launcher whose document had not loaded took the notice"
+        );
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "the notice was consumed before the launcher's document loaded"
+        );
+        assert!(driver.emitted_update_versions().is_empty());
+        assert_eq!(
+            driver.presentation_calls(),
+            2,
+            "fixture: the trigger's rerun pass did not run"
+        );
+        assert!(
+            super::panel_is_visible(host),
+            "fixture: the launcher was not shown"
+        );
+
+        // The document finishes loading under the settled launcher, and its
+        // load event hands the notice over.
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the finished load of a settled launcher did not hand the notice over"
+        );
+        assert_eq!(show.handed_over(), Some(true));
+        assert!(!state.has_pending_update_ui_replay());
+        assert!(!crate::deliver_pending_update_ui(&driver, &state, false).await);
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the notice goes once, when the document has loaded"
+        );
+        forget_launcher(host);
+    }
+
+    /// A trigger that lands while a shown launcher reloads finds its new
+    /// document still loading: the notice stays latched until the reload
+    /// finishes, and that load hands it over once.
+    #[tokio::test]
+    async fn an_update_notice_triggered_during_a_launcher_reload_waits_for_the_reloaded_document() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-reload::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let show = Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+        attend_through(&driver, &show);
+        // Shown, loaded, and subscribed, then reloading.
+        settle_launcher(host);
+        assert!(!super::launcher_page_load(host, false));
+
+        assert!(
+            !crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "a launcher in the middle of a reload took the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+        assert!(driver.emitted_update_versions().is_empty());
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the reloaded document's load did not hand the notice over"
+        );
+        assert_eq!(show.handed_over(), Some(true));
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A claim reads a shown, loaded launcher as listening, and the launcher
+    /// starts a reload on the main thread before the claim's hand-over runs
+    /// there. Nobody listens in a document still loading, so the hand-over
+    /// leaves the notice latched, the presentation reports no listening
+    /// launcher, and the reload's finished load delivers it, once.
+    #[tokio::test]
+    async fn a_launcher_that_starts_reloading_ahead_of_the_hand_over_keeps_the_notice_for_its_load()
+    {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-reload-race::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.reload_before_hand_over = true;
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+        settle_launcher(host);
+        assert!(
+            matches!(
+                super::claim_attention_host(host),
+                super::AttentionStart::Shown(_)
+            ),
+            "fixture: the claim did not read a listening launcher"
+        );
+
+        assert!(
+            !crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "a launcher that had started reloading read as listening"
+        );
+        assert!(state.has_pending_update_ui_replay());
+        assert!(driver.emitted_update_versions().is_empty());
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the reloaded document's load did not hand the notice over"
+        );
+        assert_eq!(show.handed_over(), Some(true));
+        assert!(!state.has_pending_update_ui_replay());
+        show.finish_load();
+        assert_eq!(driver.emitted_update_versions().len(), 1);
+        forget_launcher(host);
+    }
+
+    /// A hand-over gives a settled launcher the latched notice. Before its
+    /// answer reaches the presenter's thread, a second notice is latched and
+    /// the launcher starts reloading. The presenter takes nothing, so nothing
+    /// is sent into the document still loading: the second notice stays
+    /// latched and the reload's finished load delivers it, once.
+    #[tokio::test]
+    async fn a_notice_latched_as_a_handed_over_launcher_reloads_waits_for_the_reloaded_document() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        const SECOND_VERSION: &str = "0.161.0";
+        let host = "lib-attention-second-notice::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        *show.notice_and_reload_after_hand_over.lock().unwrap() = Some(SECOND_VERSION.to_string());
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+        settle_launcher(host);
+
+        assert!(
+            crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "fixture: the hand-over did not find a settled launcher"
+        );
+        assert!(
+            !super::document_ready(host),
+            "fixture: the launcher did not start reloading"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the hand-over gives the first notice, and nothing follows it into the loading document"
+        );
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "the presenter took the second notice while its launcher was reloading"
+        );
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string(), SECOND_VERSION.to_string()],
+            "the reloaded document's load did not hand the second notice over"
+        );
+        assert_eq!(show.handed_over(), Some(true));
+        assert!(!state.has_pending_update_ui_replay());
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions().len(),
+            2,
+            "the second notice goes once"
+        );
+        forget_launcher(host);
+    }
+
+    /// A mock desktop with an update notice latched, and the scripts its
+    /// launchers were handed.
+    struct MockNoticeDesk {
+        app: tauri::App<tauri::test::MockRuntime>,
+        state: Arc<crate::AppState>,
+        handed: Arc<Mutex<Vec<String>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn mock_notice_desk() -> MockNoticeDesk {
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+            version: NOTICE_VERSION.to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "The update was postponed.".to_string(),
+        });
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
+        let handed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&handed);
+        app.manage(TestLauncherSink(Arc::new(move |js| {
+            sink.lock().unwrap().push(js.to_string());
+        })));
+        let update_sink = Arc::clone(&handed);
+        app.manage(TestUpdateDeliverySink(Arc::new(move |_host, js| {
+            update_sink.lock().unwrap().push(js.to_string());
+            Ok(true)
+        })));
+        MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir: dir,
+        }
+    }
+
+    /// How many times the launchers were handed the update-ready event.
+    fn update_ready_events(handed: &Mutex<Vec<String>>) -> usize {
+        let event = serde_json::json!(crate::DESKTOP_UPDATE_READY_EVENT).to_string();
+        handed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|js| js.contains(&event) && js.contains(NOTICE_VERSION))
+            .count()
+    }
+
+    fn settle_launcher(host: &str) {
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        super::launcher_page_load(host, true);
+        super::register_update_listener(host, "settled-doc-token");
+    }
+
+    /// A host's own hand-over reaches its launcher on the app's main thread:
+    /// a settled launcher is handed the latched notice once, and a hidden one
+    /// leaves it latched.
+    #[tokio::test]
+    async fn a_hosts_hand_over_gives_its_settled_launcher_the_latched_notice() {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::hand-over-glue";
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+
+        assert!(!steps.hand_over().await, "a hidden launcher read settled");
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        settle_launcher(host);
+        assert!(steps.hand_over().await, "a settled launcher read unsettled");
+        assert_eq!(
+            update_ready_events(&handed),
+            1,
+            "the settled launcher was not handed the notice"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        assert!(steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 1, "the notice went twice");
+        forget_launcher(host);
+    }
+
+    /// A launcher page's finished load, as its webview reports it, hands the
+    /// latched notice to the page now listening.
+    #[test]
+    fn a_hosts_finished_page_load_gives_its_shown_launcher_the_latched_notice() {
+        use super::TauriHost;
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::page-load-glue";
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+
+        assert!(!super::launcher_load_event(&steps, false));
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(super::register_update_listener(host, "page-load-doc"));
+        assert!(super::launcher_load_event(&steps, true));
+        assert_eq!(
+            update_ready_events(&handed),
+            1,
+            "the finished load did not hand the notice over"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A toggle that ends, whichever way, hands a notice latched meanwhile
+    /// to its host's settled launcher once it lets the host go.
+    #[tokio::test]
+    async fn a_toggle_hands_the_latched_notice_over_once_it_lets_its_host_go() {
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::toggle-glue";
+        settle_launcher(host);
+
+        // The mock runtime hides nothing, so the launcher still shows when
+        // the toggle ends.
+        super::spawn_transition(app.handle(), host, false);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while update_ready_events(&handed) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the toggle did not hand the notice over"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+        assert!(
+            super::TransitionGuard::take(host).is_some(),
+            "the toggle kept its host"
+        );
+        forget_launcher(host);
+    }
+
+    /// With no window that can host a launcher, a show for attention finds
+    /// no host; with one, it goes on to the show.
+    #[tokio::test]
+    async fn a_show_for_attention_finds_no_host_without_a_window_to_show_on() {
+        use crate::LauncherPresentation;
+
+        let MockNoticeDesk { app, _dir, .. } = mock_notice_desk();
+        assert_eq!(
+            super::show_for_attention(app.handle()).await,
+            LauncherPresentation::NoHost
+        );
+
+        let host = "local::attention-no-host";
+        tauri::WebviewWindowBuilder::new(&app, host, tauri::WebviewUrl::App("index.html".into()))
+            .build()
+            .expect("mock webview window");
+        assert_eq!(
+            super::show_for_attention(app.handle()).await,
+            LauncherPresentation::ShowFailed,
+            "a visible host window was not shown on"
+        );
+        forget_launcher(host);
+    }
+
+    /// A first load that runs past its bound and finishes while the show
+    /// still holds the host's transition guard leaves its hand-over to the
+    /// show, whose holder delivers the notice once it lets the host go.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_during_its_show_is_handed_the_notice_by_that_show() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-late::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_during_show = true;
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+
+        crate::deliver_pending_update_ui(&driver, &state, false).await;
+
+        assert_eq!(
+            show.handed_over(),
+            Some(false),
+            "fixture: the load did not finish under the running show"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the show did not hand over the notice its load left to it"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A load that finishes after the show read it at its end, while the
+    /// show still holds the host's guard, is handed the notice once the show
+    /// lets the host go, and only once.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_as_its_show_ends_is_handed_the_notice_once_the_show_lets_go(
+    ) {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+        use crate::LauncherPresentation;
+
+        let host = "lib-attention-show-end::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_after_show = true;
+        let show = Arc::new(show);
+
+        let presentation = super::attend(super::claim_attention_host(host), &*show).await;
+
+        assert_eq!(
+            show.handed_over(),
+            Some(false),
+            "fixture: the load did not finish under the show's guard"
+        );
+        assert_eq!(
+            presentation,
+            LauncherPresentation::Listening,
+            "an AwaitingListener show that finishes loading and subscribing before guard drop upgrades to Listening"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "a load that finished as the show ended was left with the notice latched"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        assert!(!crate::deliver_pending_update_ui(&driver, &state, false).await);
+        assert_eq!(driver.emitted_update_versions().len(), 1);
+        forget_launcher(host);
+    }
+
+    /// A show for attention that finds a visible launcher still loading
+    /// returns `NotReady` without holding the host's transition guard, so the
+    /// load and listener subscription hand the notice over immediately while
+    /// `attend(NotReady)` returns `NotShown` without running `hand_over`.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_while_a_show_for_attention_claims_it_is_handed_the_notice_once_the_claim_lets_go(
+    ) {
+        use crate::LauncherPresentation;
+
+        let host = "lib-attention-claim::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let show = Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+
+        let start = super::claim_attention_host(host);
+        assert!(
+            matches!(start, super::AttentionStart::NotReady),
+            "fixture: the claim did not read a shown launcher still loading as NotReady"
+        );
+        show.finish_load();
+        assert_eq!(
+            show.handed_over(),
+            Some(true),
+            "NotReady holds no transition guard so finish_load delivers immediately"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+
+        let presentation = super::attend(start, &*show).await;
+
+        assert_eq!(presentation, LauncherPresentation::NotShown);
+        assert_eq!(show.hand_over_calls(), 0);
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "a load after a NotReady claim must deliver the notice once"
+        );
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A load that finishes while a card comes forward on a shown launcher,
+    /// the card holding the host's guard, is handed the notice once the card
+    /// lets the host go.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_while_a_card_comes_forward_is_handed_the_notice_once_the_card_lets_go(
+    ) {
+        let host = "lib-attention-card::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_during_card = true;
+        let show = Arc::new(show);
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+
+        super::show_card_with(&*show, Some("ds-1"))
+            .await
+            .expect("the card comes forward");
+
+        assert_eq!(
+            show.steps(),
+            vec!["bring_card".to_string()],
+            "fixture: the card did not come forward on the shown screen"
+        );
+        assert_eq!(
+            show.handed_over(),
+            Some(false),
+            "fixture: the load finished outside the card's guard"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "a load that finished under the card was left with the notice latched"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A notice latched while a card holds a shown, loaded launcher finds the
+    /// host contended, and the card hands it over once it lets the host go.
+    #[tokio::test]
+    async fn a_notice_that_finds_a_card_holding_a_loaded_launcher_is_handed_over_once_the_card_lets_go(
+    ) {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-card-latch::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.attend_during_card = true;
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+        settle_launcher(host);
+
+        super::show_card_with(&*show, None)
+            .await
+            .expect("the card comes forward");
+
+        assert_eq!(
+            *show.attended.lock().unwrap(),
+            Some(false),
+            "fixture: the show for attention under the card delivered"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "a notice that found the card holding the host was left latched"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A show over a launcher whose page does not answer its shown stage
+    /// within its bound returns `NotShown` without running `hand_over`,
+    /// retaining the latched update replay until a ready presentation delivers
+    /// it.
+    #[tokio::test]
+    async fn a_loaded_launcher_that_answers_its_shown_stage_too_late_is_still_handed_the_notice() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+        use crate::LauncherPresentation;
+
+        for load_during_show in [false, true] {
+            let host = format!("lib-attention-mute-{load_during_show}::w-1");
+            let (driver, state, _dir) = notice_desk();
+            driver.add_window(ScriptedWindow::new(&host, "Host"));
+            let mut show = ScriptedShow::new(&host, false, true).delivering_to(&driver, &state);
+            show.shown_answers = false;
+            show.load_during_show = load_during_show;
+            let show = Arc::new(show);
+            if !load_during_show {
+                assert!(!super::launcher_page_load(&host, true));
+                assert!(super::register_update_listener(&host, "doc-mute-preloaded"));
+            }
+
+            let presentation = super::attend(super::claim_attention_host(&host), &*show).await;
+
+            assert!(
+                show.steps().iter().any(|step| step == "launcherShown"),
+                "fixture: load_during_show={load_during_show}: the show did not reach its shown stage"
+            );
+            assert_eq!(
+                presentation,
+                LauncherPresentation::NotShown,
+                "fixture: load_during_show={load_during_show}: the page answered"
+            );
+            assert_eq!(
+                show.hand_over_calls(),
+                0,
+                "load_during_show={load_during_show}: NotShown must not run hand_over"
+            );
+            assert!(
+                state.has_pending_update_ui_replay(),
+                "load_during_show={load_during_show}: NotShown must retain pending update replay"
+            );
+            assert!(
+                driver.emitted_update_versions().is_empty(),
+                "load_during_show={load_during_show}: NotShown must not consume or emit replay"
+            );
+            forget_launcher(&host);
+        }
+    }
+
+    /// A show that no launcher takes uncovers the host. A host primed for the
+    /// slide gets its pointer back through both resets; with no motion
+    /// nothing was primed.
+    #[tokio::test]
+    async fn a_show_no_launcher_takes_resets_a_primed_host() {
+        for motion in [true, false] {
+            let show = ScriptedShow::new(
+                &format!("lib-attention-untaken-{motion}::w-1"),
+                motion,
+                false,
+            );
+            assert_eq!(super::show_with(&show).await, Ok(super::ShowEnd::NotTaken));
+            let steps = show.steps();
+            let shown = steps
+                .iter()
+                .position(|step| step == "show_now")
+                .expect("the show tried to show the launcher");
+            let expected: &[&str] = if motion {
+                &["hostUncovered", "launcherReset", "hostReset"]
+            } else {
+                &["hostUncovered"]
+            };
+            assert_eq!(&steps[shown + 1..], expected, "motion={motion}");
+            assert!(!super::panel_is_visible(&show.host));
+        }
+    }
+
+    /// A hide keeps the launcher's webview, and with it a document that has
+    /// loaded, while the launcher no longer shows. A hand-over then finds no
+    /// shown launcher, so nobody sees the notice there: it stays latched, and
+    /// the launcher takes it once it shows again.
+    #[tokio::test]
+    async fn a_hidden_launcher_whose_document_loaded_is_not_handed_the_notice() {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::hand-over-hidden-loaded";
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        settle_launcher(host);
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().remove(host);
+
+        assert!(
+            !steps.hand_over().await,
+            "a hidden launcher with its document loaded read settled"
+        );
+        assert_eq!(
+            update_ready_events(&handed),
+            0,
+            "a hidden launcher was handed the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+
+        visible.lock().unwrap().insert(host.to_string());
+        assert!(steps.hand_over().await, "the shown launcher read unsettled");
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A transition can take the host between a holder letting it go and that
+    /// holder's hand-over reaching the main thread. The hand-over then finds a
+    /// launcher another transition is moving and leaves the notice latched;
+    /// the transition hands it over once it lets the host go.
+    #[tokio::test]
+    async fn a_hand_over_leaves_the_notice_to_a_transition_that_holds_the_host() {
+        use super::{HostSteps, TauriHost, TransitionGuard};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::hand-over-moving";
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        settle_launcher(host);
+        let moving = TransitionGuard::take(host).expect("the host is idle");
+
+        assert!(
+            !steps.hand_over().await,
+            "a launcher another transition moves read settled"
+        );
+        assert_eq!(
+            update_ready_events(&handed),
+            0,
+            "a launcher another transition moves was handed the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+
+        drop(moving);
+        assert!(
+            steps.hand_over().await,
+            "the launcher read unsettled once the transition let the host go"
+        );
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A first load that finishes while the show waits for the page's answer
+    /// to its shown stage counts for that show: the show reads the document
+    /// once the page has answered, so a show for attention reports a
+    /// listening launcher, and its hand-over delivers the notice.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_before_the_page_answers_counts_for_its_show() {
+        use crate::LauncherPresentation;
+
+        let host = "lib-attention-load-before-answer::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_during_show = true;
+        let show = Arc::new(show);
+
+        let presentation = super::attend(super::claim_attention_host(host), &*show).await;
+
+        assert_eq!(
+            show.handed_over(),
+            Some(false),
+            "fixture: the load did not finish under the running show"
+        );
+        assert_eq!(
+            presentation,
+            LauncherPresentation::Listening,
+            "a load that finished before the page answered did not count for the show"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()]
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    #[tokio::test]
+    async fn failed_visibility_does_not_record_visible_or_consume_pending_update_replay() {
+        use crate::LauncherPresentation;
+
+        let host = "local::visibility-fail";
+        forget_launcher(host);
+        let mut reverted = false;
+        let mut focused = false;
+        let shown = super::apply_show_visibility(
+            host,
+            || Err("set_visible failed"),
+            || reverted = true,
+            || focused = true,
+        );
+        assert!(!shown, "failed set_visible must return false");
+        assert!(reverted, "failed set_visible must invoke revert hook");
+        assert!(!focused, "failed set_visible must not focus webview");
+        assert!(
+            !super::panel_is_visible(host),
+            "failed set_visible must not record host in VISIBLE"
+        );
+
+        let (driver, state, _dir) = notice_desk();
+        let show = Arc::new(ScriptedShow::new(host, false, false).delivering_to(&driver, &state));
+        let presentation = super::attend(super::claim_attention_host(host), &*show).await;
+        assert_eq!(presentation, LauncherPresentation::NotShown);
+        assert_eq!(show.hand_over_calls(), 0);
+        assert!(!super::panel_is_visible(host));
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "failed visibility must retain pending update replay"
+        );
+        assert!(driver.emitted_update_versions().is_empty());
+        forget_launcher(host);
+    }
+
+    #[tokio::test]
+    async fn not_shown_presentation_does_not_run_hand_over_or_consume_update_replay() {
+        use crate::LauncherPresentation;
+
+        // 1. NotAnswered even when loaded and subscribed.
+        {
+            let host = "local::not-shown-unanswered";
+            let (driver, state, _dir) = notice_desk();
+            let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+            show.shown_answers = false;
+            super::launcher_page_load(host, true);
+            super::register_update_listener(host, "doc-unanswered");
+            let show = Arc::new(show);
+
+            let res = super::attend(super::claim_attention_host(host), &*show).await;
+            assert_eq!(res, LauncherPresentation::NotShown);
+            assert_eq!(show.hand_over_calls(), 0);
+            assert!(state.has_pending_update_ui_replay());
+            assert!(driver.emitted_update_versions().is_empty());
+            forget_launcher(host);
+        }
+
+        // 2. AwaitingListener still unready when guard drops.
+        {
+            let host = "local::not-shown-awaiting";
+            let (driver, state, _dir) = notice_desk();
+            let show =
+                Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+
+            let res = super::attend(super::claim_attention_host(host), &*show).await;
+            assert_eq!(res, LauncherPresentation::NotShown);
+            assert_eq!(show.hand_over_calls(), 0);
+            assert!(state.has_pending_update_ui_replay());
+            assert!(driver.emitted_update_versions().is_empty());
+            forget_launcher(host);
+        }
+
+        // 3. ShowFailed (error from show).
+        {
+            let host = "local::not-shown-failed";
+            let (driver, state, _dir) = notice_desk();
+            let show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+            *show.show_error.lock().unwrap() = Some("build failed".to_string());
+            let show = Arc::new(show);
+
+            let res = super::attend(super::claim_attention_host(host), &*show).await;
+            assert_eq!(res, LauncherPresentation::ShowFailed);
+            assert_eq!(show.hand_over_calls(), 0);
+            assert!(state.has_pending_update_ui_replay());
+            assert!(driver.emitted_update_versions().is_empty());
+            forget_launcher(host);
+        }
+
+        // 4. AttentionStart::NotReady on visible but unready host.
+        {
+            let host = "local::not-shown-not-ready";
+            let (driver, state, _dir) = notice_desk();
+            let show =
+                Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+            super::set(&super::VISIBLE)
+                .lock()
+                .unwrap()
+                .insert(host.to_string());
+
+            let start = super::claim_attention_host(host);
+            assert!(matches!(start, super::AttentionStart::NotReady));
+            let res = super::attend(start, &*show).await;
+            assert_eq!(res, LauncherPresentation::NotShown);
+            assert_eq!(show.hand_over_calls(), 0);
+            assert!(state.has_pending_update_ui_replay());
+            assert!(driver.emitted_update_versions().is_empty());
+            forget_launcher(host);
+        }
+    }
+
+    #[tokio::test]
+    async fn loaded_launcher_document_without_update_listener_retains_pending_update_replay() {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::loaded-no-listener";
+        forget_launcher(host);
+        super::set(&super::VISIBLE)
+            .lock()
+            .unwrap()
+            .insert(host.to_string());
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+
+        // Page finished loading, but no `desktop-update-ready` listener has
+        // subscribed yet.
+        assert!(super::launcher_load_event(&steps, true));
+        assert!(!super::launcher_ready_for_update(host));
+        assert!(matches!(
+            super::claim_attention_host(host),
+            super::AttentionStart::NotReady
+        ));
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "loaded document without update listener must retain pending replay"
+        );
+
+        // Unrelated event or empty docToken does not register a listener.
+        let ignored_event: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-1","cmd":"__chan_launcher_event_subscribed","event":"auth-changed"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ignored_event
+        ));
+        let empty_token: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"","cmd":"__chan_launcher_event_subscribed","event":"desktop-update-ready"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &empty_token
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(state.has_pending_update_ui_replay());
+
+        // Subscribing only desktop-update-ready is not enough until
+        // launcher-notice subscribes under the same docToken.
+        let sub_update: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_subscribed","event":"desktop-update-ready"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &sub_update
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // Subscribing launcher-notice under the same docToken completes
+        // readiness and triggers checked delivery.
+        let sub_notice: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_subscribed","event":"launcher-notice"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &sub_notice
+        ));
+        assert_eq!(
+            super::update_listener_token(host).as_deref(),
+            Some("doc-live")
+        );
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+
+        // Unsubscribe with mismatched token keeps the live token; matching
+        // token drops readiness.
+        let wrong_unsub: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-stale","cmd":"__chan_launcher_event_unsubscribed","event":"desktop-update-ready"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &wrong_unsub
+        ));
+        assert_eq!(
+            super::update_listener_token(host).as_deref(),
+            Some("doc-live")
+        );
+        let match_unsub: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_unsubscribed","event":"desktop-update-ready"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &match_unsub
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        let match_notice_unsub: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_unsubscribed","event":"launcher-notice"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &match_notice_unsub
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        forget_launcher(host);
+    }
+
+    #[tokio::test]
+    async fn borrowed_launcher_map_eval_failure_and_zero_subscribers_retain_exact_pending_replay() {
+        use super::{HostSteps, TauriHost};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let expected_replay = crate::PendingUpdateUiReplay {
+            version: "0.165.0".to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "Exact retained body for 0.165.0.".to_string(),
+        };
+        state.latch_pending_update_ui_replay(expected_replay.clone());
+
+        let app = tauri::test::mock_app();
+        app.manage(Arc::clone(&state));
+        let outcomes = Arc::new(Mutex::new(VecDeque::from([
+            Err("simulated webview eval failure".to_string()),
+            Ok(false),
+            Ok(true),
+        ])));
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let seen_scripts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let outcomes_sink = Arc::clone(&outcomes);
+        let calls_sink = Arc::clone(&sink_calls);
+        let scripts_sink = Arc::clone(&seen_scripts);
+        app.manage(TestUpdateDeliverySink(Arc::new(move |host, js| {
+            calls_sink.fetch_add(1, Ordering::SeqCst);
+            scripts_sink
+                .lock()
+                .unwrap()
+                .push((host.to_string(), js.to_string()));
+            outcomes_sink
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(false))
+        })));
+
+        let bus_updates = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bus_updates_cb = Arc::clone(&bus_updates);
+        app.listen_any(crate::DESKTOP_UPDATE_READY_EVENT, move |event| {
+            bus_updates_cb
+                .lock()
+                .unwrap()
+                .push(event.payload().to_string());
+        });
+        let bus_notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bus_notices_cb = Arc::clone(&bus_notices);
+        app.listen_any(crate::gateway::LAUNCHER_NOTICE, move |event| {
+            bus_notices_cb
+                .lock()
+                .unwrap()
+                .push(event.payload().to_string());
+        });
+
+        let host = "local::checked-delivery-failures";
+        forget_launcher(host);
+        super::set(&super::VISIBLE)
+            .lock()
+            .unwrap()
+            .insert(host.to_string());
+        super::launcher_page_load(host, true);
+        super::register_update_listener(host, "doc-exact");
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+
+        // 1. Borrowed LAUNCHERS map must fail before reaching the sink and
+        // retain the exact pending replay.
+        let borrow_start = super::LAUNCHERS.with(|launchers| {
+            let _held = launchers.borrow_mut();
+            super::start_checked_update_delivery_on_main(app.handle(), host)
+        });
+        assert!(matches!(
+            borrow_start,
+            super::CheckedDeliveryStart::NotDelivered
+        ));
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 0);
+        assert!(state.has_pending_update_ui_replay());
+        assert!(bus_updates.lock().unwrap().is_empty());
+
+        // 2. Eval failure retains the exact pending replay and clears in_flight.
+        assert!(!steps.hand_over().await);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+        assert!(state.has_pending_update_ui_replay());
+        assert!(bus_updates.lock().unwrap().is_empty());
+
+        // 3. Zero subscribers (`deliver` returned `false`) retains the exact
+        // pending replay and clears in_flight.
+        assert!(!steps.hand_over().await);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 2);
+        assert!(state.has_pending_update_ui_replay());
+        assert!(bus_updates.lock().unwrap().is_empty());
+
+        // Verify the retained payload is still byte-for-byte identical.
+        let (peek_id, peek_replay) = state
+            .begin_pending_update_ui_replay()
+            .expect("retained replay must remain available");
+        assert_eq!(peek_replay, expected_replay);
+        state.fail_pending_update_ui_replay(peek_id);
+
+        // 4. Subsequent acknowledged delivery consumes the exact replay and
+        // mirrors both events onto the Tauri bus.
+        assert!(steps.hand_over().await);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 3);
+        assert!(!state.has_pending_update_ui_replay());
+        let recorded = seen_scripts.lock().unwrap();
+        let (delivered_host, delivered_js) = recorded.last().expect("delivered script");
+        assert_eq!(delivered_host, host);
+        assert!(delivered_js.contains("window.__chanLauncherHost.deliver(\"doc-exact\",["));
+        assert!(delivered_js.contains("0.165.0"));
+        assert!(delivered_js.contains("Exact retained body for 0.165.0."));
+        assert_eq!(bus_updates.lock().unwrap().len(), 1);
+        assert_eq!(bus_notices.lock().unwrap().len(), 1);
+        forget_launcher(host);
+    }
+
+    #[test]
+    fn launcher_ipc_js_delivery_and_subscription_contract_pin() {
+        assert!(LAUNCHER_IPC_JS.contains(
+            "const TRACKED_EVENTS = new Set([\"desktop-update-ready\", \"launcher-notice\"]);"
+        ));
+        assert!(LAUNCHER_IPC_JS.contains("deliver(expectedToken, events) {"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (!Boolean(expectedToken && expectedToken === docToken)) return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (!Array.isArray(events) || events.length === 0) return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (!item || typeof item.event !== \"string\") return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if ((listeners.get(item.event)?.size ?? 0) === 0) return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (window.__chanLauncherHost.emit(item.event, item.payload) <= 0) {"));
+        assert!(LAUNCHER_IPC_JS.contains("return delivered;"));
+        assert!(LAUNCHER_IPC_JS.contains("TRACKED_EVENTS.has(event)"));
+        assert!(LAUNCHER_IPC_JS.contains("cmd: \"__chan_launcher_event_subscribed\""));
+        assert!(LAUNCHER_IPC_JS.contains("cmd: \"__chan_launcher_event_unsubscribed\""));
+
+        let js = super::checked_update_replay_js(
+            "tok-\"1\"",
+            r#"{"version":"0.165.0","installed":false}"#,
+            r#"{"id":"ntc-0001","kind":"warning"}"#,
+        );
+        assert_eq!(
+            js,
+            r#"Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver("tok-\"1\"",[{"event":"desktop-update-ready","payload":{"version":"0.165.0","installed":false}},{"event":"launcher-notice","payload":{"id":"ntc-0001","kind":"warning"}}]))"#
+        );
+    }
+
+    #[tokio::test]
+    async fn launcher_update_replay_requires_both_update_and_notice_listeners_under_same_doc_token()
+    {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::dual-listener-token-match";
+        forget_launcher(host);
+        super::set(&super::VISIBLE)
+            .lock()
+            .unwrap()
+            .insert(host.to_string());
+        assert!(super::launcher_page_load(host, true));
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        let ipc_msg = |doc_token: &str, cmd: &str, event: &str| IpcMessage {
+            id: 0,
+            doc_token: doc_token.to_string(),
+            cmd: cmd.to_string(),
+            event: Some(event.to_string()),
+        };
+
+        // 1. Subscribing only desktop-update-ready under doc-a leaves the host
+        // unready and retains the latched replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-a",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(!super::launcher_ready_for_update(host));
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 2. Subscribing launcher-notice under doc-b replaces doc-a instead of
+        // merging across document tokens, so the host stays unready.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(!super::launcher_ready_for_update(host));
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 3. Subscribing desktop-update-ready under doc-b completes the pair
+        // under one document token, delivering once and clearing the replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+
+        // 4. Unsubscribing launcher-notice under stale doc-a is ignored.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-a",
+                "__chan_launcher_event_unsubscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+
+        // 5. Unsubscribing launcher-notice under doc-b drops readiness so a
+        // re-latched replay is retained.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_unsubscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+            version: NOTICE_VERSION.to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "Re-latched update notice.".to_string(),
+        });
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 6. Re-subscribing launcher-notice under doc-b restores readiness and
+        // delivers the re-latched replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+        assert_eq!(update_ready_events(&handed), 2);
+        assert!(!state.has_pending_update_ui_replay());
+
+        // 7. Navigation start and host close each clear both tracked
+        // subscriptions so re-subscribing only one event cannot become ready.
+        assert!(!super::launcher_page_load(host, false));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::launcher_page_load(host, true));
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+
+        super::close_for_host(app.handle(), host);
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+
+        forget_launcher(host);
     }
 }

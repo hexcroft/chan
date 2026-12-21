@@ -108,3 +108,23 @@ commands.allow = ["request_close_window"]
 identifier = "allow-mobile-deliver-pending-show-card"
 description = "Enables the loopback-only mobile_deliver_pending_show_card command, which emits the pending notices and show-computers card after the launcher listener attaches."
 commands.allow = ["mobile_deliver_pending_show_card"]
+
+[[permission]]
+identifier = "allow-close-preflight-register"
+description = "Registers the invoking window's mounted document for close preflight."
+commands.allow = ["close_preflight_register"]
+
+[[permission]]
+identifier = "allow-close-preflight-ack"
+description = "Acknowledges a close-preflight event for the invoking window."
+commands.allow = ["close_preflight_ack"]
+
+[[permission]]
+identifier = "allow-close-preflight-report"
+description = "Reports unconfirmed-edit and recovery-copy status for the invoking window."
+commands.allow = ["close_preflight_report"]
+
+[[permission]]
+identifier = "allow-close-preflight-finalized"
+description = "Reports freeze, discard, lease-renewal, or resume results for the invoking window."
+commands.allow = ["close_preflight_finalized"]

@@ -1135,9 +1135,10 @@ mod tests {
         assert_eq!(
             calls,
             BTreeMap::from([
-                ("main.rs".to_string(), 6),
+                ("main.rs".to_string(), 7),
                 ("serve.rs".to_string(), 2),
                 ("single_instance.rs".to_string(), 1),
+                ("terminal_mode.rs".to_string(), 1),
             ])
         );
     }

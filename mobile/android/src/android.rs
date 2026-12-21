@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chan_mobile::{AccessGuard, GatewayAttempt, MobileAuthOutcome, MobilePlatform, StoredPat};
 use jni::objects::{JClass, JString, JValue};
-use jni::sys::{jboolean, jlong, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tokio::sync::watch;
 
@@ -284,6 +284,51 @@ impl MobilePlatform for AndroidPlatform {
             }
         })
     }
+
+    fn show_back_confirm(&self, request_id: u64, title: &str, message: &str) -> Result<(), String> {
+        let native = Arc::clone(&self.native);
+        let app = self.app.clone();
+        let title = title.to_string();
+        let message = message.to_string();
+        self.native.post(move |env| {
+            let shown = (|| -> Result<(), String> {
+                let title = env
+                    .new_string(title)
+                    .map_err(|_| "Cannot encode confirm title")?;
+                let message = env
+                    .new_string(message)
+                    .map_err(|_| "Cannot encode confirm message")?;
+                native.bridge(
+                    env,
+                    "showBackConfirm",
+                    "(JLjava/lang/String;Ljava/lang/String;)V",
+                    &[
+                        JValue::Long(request_id as i64),
+                        (&title).into(),
+                        (&message).into(),
+                    ],
+                )?;
+                Ok(())
+            })();
+            // Settle false when UI-looper encoding or bridge invocation fails
+            // after post() succeeded so the back state machine never wedges.
+            if shown.is_err() {
+                chan_mobile::settle_back_confirm(&app, request_id, false);
+            }
+        })
+    }
+
+    fn dismiss_back_confirm(&self, request_id: u64) {
+        let native = Arc::clone(&self.native);
+        let _ = self.native.post(move |env| {
+            let _ = native.bridge(
+                env,
+                "dismissBackConfirm",
+                "(J)V",
+                &[JValue::Long(request_id as i64)],
+            );
+        });
+    }
 }
 
 #[no_mangle]
@@ -411,24 +456,136 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeBack(
     _: JNIEnv<'_>,
     _: JClass<'_>,
 ) -> jboolean {
-    let Some(platform) = PLATFORM.get() else {
-        return JNI_FALSE;
-    };
-    match chan_mobile::main_is_launcher(&platform.app) {
-        Ok(true) => {
-            tracing::info!("Android nativeBack: background launcher");
-            JNI_TRUE
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(platform) = PLATFORM.get() else {
+            return JNI_FALSE;
+        };
+        match chan_mobile::main_is_launcher(&platform.app) {
+            Ok(true) => {
+                tracing::info!("Android nativeBack: background launcher");
+                JNI_TRUE
+            }
+            Ok(false) => {
+                tracing::info!("Android nativeBack: request leave to launcher");
+                chan_mobile::request_back_to_computers(&platform.app);
+                JNI_FALSE
+            }
+            Err(_) => {
+                tracing::warn!("Android Back has no committed main page");
+                JNI_FALSE
+            }
         }
-        Ok(false) => {
-            tracing::info!("Android nativeBack: navigate to launcher");
-            chan_mobile::back_to_computers(&platform.app);
-            JNI_FALSE
+    }))
+    .unwrap_or(JNI_FALSE)
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeBackConfirmSettled(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    request_id: jlong,
+    proceed: jboolean,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            chan_mobile::settle_back_confirm(&platform.app, request_id as u64, proceed != 0);
         }
-        Err(_) => {
-            tracing::warn!("Android Back has no committed main page");
-            JNI_FALSE
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeWebViewAttached(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            chan_mobile::on_android_webview_attached(&platform.app);
         }
-    }
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeActivityDestroyed(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            chan_mobile::on_android_activity_destroyed(&platform.app);
+        }
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainPageStarted(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    load_seq: jlong,
+    url: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            if let Ok(Some(url)) = crate::native::string(&mut env, url.into()) {
+                chan_mobile::on_android_page_started(&platform.app, load_seq as u64, &url);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainPageCommitVisible(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    load_seq: jlong,
+    url: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            if let Ok(Some(url)) = crate::native::string(&mut env, url.into()) {
+                chan_mobile::on_android_commit_visible(&platform.app, load_seq as u64, &url);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainPageFinished(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    load_seq: jlong,
+    url: JString<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            if let Ok(Some(url)) = crate::native::string(&mut env, url.into()) {
+                chan_mobile::on_android_page_finished(&platform.app, load_seq as u64, &url);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainFrameError(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    load_seq: jlong,
+    url: JString<'_>,
+    error_code: jint,
+    retrying: jboolean,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(platform) = PLATFORM.get() {
+            let url_opt = crate::native::string(&mut env, url.into()).ok().flatten();
+            chan_mobile::on_android_main_frame_error(
+                &platform.app,
+                load_seq as u64,
+                url_opt.as_deref(),
+                error_code,
+                retrying != 0,
+            );
+        }
+    }));
 }
 
 /// Asks `answer` about a URL from Java. Chromium's request thread calls in too,

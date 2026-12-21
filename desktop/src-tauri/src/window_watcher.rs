@@ -28,6 +28,8 @@ pub enum WatchLoopStop {
     CloseWindows,
     /// Keep ordinary windows for reconnect, closing live tmux windows.
     KeepWindows,
+    /// Stop reconciling and retire pending launches without closing open windows.
+    StopOnly,
 }
 
 /// The composite native-window key. `window_id` is unique only within its minting
@@ -234,6 +236,9 @@ pub(crate) struct PendingHideState {
     inner: Mutex<PendingHideInner>,
     persist_path: Option<PathBuf>,
     persist_lock: Mutex<()>,
+    /// Runs as each write of the unanswered hides to disk starts.
+    #[cfg(test)]
+    persist_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl PendingHideState {
@@ -279,7 +284,15 @@ impl PendingHideState {
             }),
             persist_path: Some(path),
             persist_lock: Mutex::new(()),
+            #[cfg(test)]
+            persist_hook: Mutex::new(None),
         }
+    }
+
+    /// Run `hook` as each write of the unanswered hides to disk starts.
+    #[cfg(test)]
+    pub(crate) fn set_persist_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.persist_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn queue(&self, devserver_id: &str, label: &str, window_id: &str) {
@@ -398,27 +411,43 @@ impl PendingHideState {
         self.inner.lock().unwrap().entries.contains_key(label)
     }
 
+    /// Settle and write to disk in one step, as a caller that holds no lock
+    /// may.
+    #[cfg(test)]
     pub fn settle_snapshot(&self, devserver_id: &str, records: &[WindowRecord]) {
+        if self.settle_snapshot_in_memory(devserver_id, records) {
+            self.persist_unanswered();
+        }
+    }
+
+    /// Drop each hide of `devserver_id` that its snapshot `records` no longer
+    /// shows, without the write to disk: the feed settles under a lock no
+    /// disk write may run under. Answers whether an unanswered hide went: the
+    /// caller then owes [`Self::persist_unanswered`] once it has let that
+    /// lock go. The write reads the hides as they are when it runs, so
+    /// settles that cross each other still leave on disk what the last of
+    /// them left in memory.
+    #[must_use = "a settle that dropped an unanswered hide owes its write to disk"]
+    pub(crate) fn settle_snapshot_in_memory(
+        &self,
+        devserver_id: &str,
+        records: &[WindowRecord],
+    ) -> bool {
         let visible: HashSet<_> = records
             .iter()
             .filter(|record| !record.hidden)
             .map(native_label)
             .collect();
-        let removed_unanswered = {
-            let mut inner = self.inner.lock().unwrap();
-            let mut dropped = false;
-            inner.entries.retain(|_, entry| {
-                let keep = entry.devserver_id != devserver_id || visible.contains(&entry.label);
-                if !keep && !entry.answered {
-                    dropped = true;
-                }
-                keep
-            });
-            dropped
-        };
-        if removed_unanswered {
-            self.persist_unanswered();
-        }
+        let mut inner = self.inner.lock().unwrap();
+        let mut dropped = false;
+        inner.entries.retain(|_, entry| {
+            let keep = entry.devserver_id != devserver_id || visible.contains(&entry.label);
+            if !keep && !entry.answered {
+                dropped = true;
+            }
+            keep
+        });
+        dropped
     }
 
     /// Claim the active retry slot for an unanswered pending hide, returning
@@ -479,10 +508,16 @@ impl PendingHideState {
             .collect()
     }
 
-    fn persist_unanswered(&self) {
+    /// Write the unanswered hides, as they are now, to the file a restart
+    /// reads. It syncs the file, so no caller holds a contended lock over it.
+    pub(crate) fn persist_unanswered(&self) {
         let Some(path) = &self.persist_path else {
             return;
         };
+        #[cfg(test)]
+        if let Some(hook) = self.persist_hook.lock().unwrap().as_ref() {
+            hook();
+        }
         // Lock order is strictly persist_lock -> inner so concurrent updates
         // cannot overwrite a newer state with an older snapshot.
         let _guard = self.persist_lock.lock().unwrap();
@@ -553,6 +588,98 @@ fn begin_pending_delete(entry: &mut PendingDelete) -> Option<PendingDeleteAttemp
     })
 }
 
+/// Expected native window identity and commit deadline bound to a
+/// user-requested Reload handoff so the watcher ignores a stale or expired
+/// handoff if the window was replaced, navigated, or outlived its lease
+/// before the watcher dispatches navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReloadTargetIdentity {
+    pub native_incarnation: u64,
+    pub started_gen: u64,
+    pub commit_deadline: Option<std::time::Instant>,
+}
+
+/// Terminal disposition of a tracked watcher Reload handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadDispatchOutcome {
+    /// Actual navigation or in-page reload was dispatched on the verified target.
+    Navigated,
+    /// The reload did not dispatch (stopped, sealed, rejected, stale, expired, or failed).
+    Rejected,
+}
+
+/// Single-use acknowledgment handle carried by a queued Reload request until
+/// actual UI navigation dispatch succeeds.
+///
+/// Dropping this handle without calling [`Self::ack_navigated`] automatically
+/// signals [`ReloadDispatchOutcome::Rejected`] so awaiting preflight restores
+/// any frozen page and releases its claim.
+pub(crate) struct ReloadDispatchHandle {
+    tx: Option<tokio::sync::oneshot::Sender<ReloadDispatchOutcome>>,
+}
+
+impl std::fmt::Debug for ReloadDispatchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadDispatchHandle")
+            .field("armed", &self.tx.is_some())
+            .finish()
+    }
+}
+
+impl ReloadDispatchHandle {
+    pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<ReloadDispatchOutcome>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self { tx: Some(tx) }, rx)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+    }
+
+    pub(crate) fn ack_navigated(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ReloadDispatchOutcome::Navigated);
+        }
+    }
+}
+
+impl Drop for ReloadDispatchHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ReloadDispatchOutcome::Rejected);
+        }
+    }
+}
+
+/// Queued Reload handoff pairing optional target identity with optional
+/// dispatch acknowledgment ownership.
+#[derive(Debug)]
+pub(crate) struct ReloadRequest {
+    pub target: Option<ReloadTargetIdentity>,
+    pub ack: Option<ReloadDispatchHandle>,
+}
+
+impl ReloadRequest {
+    pub(crate) fn untracked(target: Option<ReloadTargetIdentity>) -> Self {
+        Self { target, ack: None }
+    }
+
+    pub(crate) fn tracked(
+        target: Option<ReloadTargetIdentity>,
+    ) -> (Self, tokio::sync::oneshot::Receiver<ReloadDispatchOutcome>) {
+        let (handle, rx) = ReloadDispatchHandle::channel();
+        (
+            Self {
+                target,
+                ack: Some(handle),
+            },
+            rx,
+        )
+    }
+}
+
 /// The native window surface a reconcile drives. Abstracted behind a trait so the
 /// reconcile is unit-testable without a live Tauri app (the production impl wraps
 /// the `AppHandle` + the renamed `remote_*` window builder).
@@ -568,6 +695,12 @@ pub trait NativeSurface {
     /// retarget when the authoritative record's launch data changes. `reload`
     /// requests immediate admission even for an unchanged target.
     fn refresh(&self, _record: &WindowRecord, _reload: bool) {}
+    /// Synchronize a native window that already exists for `record`, taking
+    /// ownership of any queued Reload handoff. Dropping `reload` without
+    /// acknowledging its handle rejects any awaiting reload preflight.
+    fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
+        self.refresh(record, reload.is_some());
+    }
     /// Close the native window labelled `label`.
     fn close(&self, label: &str);
     /// Drop attempts outside the desired native surface.
@@ -632,14 +765,14 @@ pub fn reconcile(
     buried: &HashSet<String>,
     surface: &impl NativeSurface,
 ) {
-    reconcile_with_reloads(library_id, snapshot, buried, &HashSet::new(), true, surface);
+    reconcile_with_reloads(library_id, snapshot, buried, HashMap::new(), true, surface);
 }
 
 fn reconcile_with_reloads(
     library_id: &str,
     snapshot: &[WindowRecord],
     buried: &HashSet<String>,
-    reloads: &HashSet<String>,
+    mut reloads: HashMap<String, ReloadRequest>,
     open_missing: bool,
     surface: &impl NativeSurface,
 ) {
@@ -663,8 +796,8 @@ fn reconcile_with_reloads(
     for record in snapshot.iter().filter(|r| should_show(r, buried)) {
         let label = native_label(record);
         if actual.contains(&label) {
-            surface.refresh(record, reloads.contains(&label));
-        } else if open_missing && !reloads.contains(&label) {
+            surface.refresh_with_reload_target(record, reloads.remove(&label));
+        } else if open_missing && !reloads.contains_key(&label) {
             // A Reload only addresses the existing native window. A later
             // authoritative reconcile may still open this desired record.
             surface.open(record);
@@ -674,6 +807,9 @@ fn reconcile_with_reloads(
     for label in actual.difference(&desired) {
         surface.close(label);
     }
+    // Any remaining unconsumed reload requests drop here, rejecting their
+    // dispatch handles so awaiting preflight restores and releases claims.
+    drop(reloads);
 }
 
 /// A library's window-set feed: the current snapshot plus the change signal the
@@ -706,15 +842,19 @@ pub struct WatcherViewState {
     pending_deletes: Arc<PendingDeleteState>,
     pending_hides: Arc<PendingHideState>,
     devserver_id: OnceLock<String>,
+    watcher_gen: OnceLock<u64>,
     changed: Notify,
     requests: Mutex<ViewRequests>,
 }
 
 #[derive(Default)]
 struct ViewRequests {
-    labels: HashSet<String>,
+    labels: HashMap<String, ReloadRequest>,
     stopped: bool,
+    retirement: Option<(u64, WatchLoopStop)>,
     reconcile: bool,
+    #[cfg(test)]
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for WatcherViewState {
@@ -725,12 +865,35 @@ impl Default for WatcherViewState {
 
 impl WatcherViewState {
     pub(crate) fn wake(&self) {
-        self.requests.lock().unwrap().reconcile = true;
+        #[cfg(test)]
+        let on_wake = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.reconcile = true;
+            requests.on_wake.clone()
+        };
+        #[cfg(not(test))]
+        {
+            self.requests.lock().unwrap().reconcile = true;
+        }
         self.changed.notify_one();
+        #[cfg(test)]
+        if let Some(cb) = on_wake {
+            cb();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_wake_for_tests(&self, cb: impl Fn() + Send + Sync + 'static) {
+        self.requests.lock().unwrap().on_wake = Some(Arc::new(cb));
     }
 
     fn take_reconcile_request(&self) -> bool {
         std::mem::take(&mut self.requests.lock().unwrap().reconcile)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_reconcile_request(&self) -> bool {
+        self.requests.lock().unwrap().reconcile
     }
 
     pub(crate) fn with_pending_deletes(pending_deletes: Arc<PendingDeleteState>) -> Self {
@@ -746,6 +909,7 @@ impl WatcherViewState {
             pending_deletes,
             pending_hides,
             devserver_id: OnceLock::new(),
+            watcher_gen: OnceLock::new(),
             changed: Notify::new(),
             requests: Mutex::new(ViewRequests::default()),
         }
@@ -758,27 +922,122 @@ impl WatcherViewState {
         let _ = self.devserver_id.set(devserver_id);
     }
 
+    pub(crate) fn devserver_id(&self) -> Option<&str> {
+        self.devserver_id.get().map(String::as_str)
+    }
+
+    /// Stamp this view with its monotonic watcher generation so a delayed
+    /// retirement of an older watcher cannot revoke a newer successor's
+    /// retiring authority.
+    pub(crate) fn set_watcher_gen(&self, generation: u64) {
+        let _ = self.watcher_gen.set(generation);
+    }
+
+    pub(crate) fn watcher_gen(&self) -> Option<u64> {
+        self.watcher_gen.get().copied()
+    }
+
+    pub(crate) fn get_or_init_watcher_gen(&self, init: impl FnOnce() -> u64) -> u64 {
+        *self.watcher_gen.get_or_init(init)
+    }
+
     /// Queue a user-requested retarget for this watcher's next pass. The loop
     /// checks its fresh snapshot and native presence before dispatching it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn request_reload(&self, label: &str) -> bool {
+        self.request_reload_for_target(label, None)
+    }
+
+    /// Queue a user-requested retarget bound to `expected` native identity.
+    pub(crate) fn request_reload_for_target(
+        &self,
+        label: &str,
+        expected: Option<ReloadTargetIdentity>,
+    ) -> bool {
+        self.request_reload_with_request(label, ReloadRequest::untracked(expected))
+    }
+
+    /// Queue a user-requested retarget carrying both target identity and an
+    /// optional dispatch acknowledgment handle.
+    pub(crate) fn request_reload_with_request(&self, label: &str, request: ReloadRequest) -> bool {
         let mut requests = self.requests.lock().unwrap();
         if requests.stopped {
             return false;
         }
-        requests.labels.insert(label.to_string());
+        requests.labels.insert(label.to_string(), request);
         self.changed.notify_one();
         true
     }
 
-    pub(crate) fn take_reload_requests(&self) -> HashSet<String> {
+    pub(crate) fn take_reload_requests_with_targets(&self) -> HashMap<String, ReloadRequest> {
         std::mem::take(&mut self.requests.lock().unwrap().labels)
     }
 
-    /// Refuse every later Reload and drop the queued ones.
+    #[cfg(test)]
+    pub(crate) fn has_reload_request(&self, label: &str) -> bool {
+        self.requests.lock().unwrap().labels.contains_key(label)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_reload_requests(&self) -> HashSet<String> {
+        self.take_reload_requests_with_targets()
+            .into_keys()
+            .collect()
+    }
+
+    /// Bound this watcher's final close pass before a successor can publish.
+    /// The feed can already have lost rows for still-live native windows.
+    pub(crate) fn retire_through(&self, incarnation: u64, stop: WatchLoopStop) {
+        self.stop_with(Some((incarnation, stop)));
+    }
+
+    /// An ordinary build already queued for a kept connection can land.
+    /// A disconnect or a retired tmux feed cannot install a late window.
+    pub(crate) fn accepts_build(&self, tmux: bool) -> bool {
+        let requests = self.requests.lock().unwrap();
+        !requests.stopped
+            || (!tmux && matches!(requests.retirement, Some((_, WatchLoopStop::KeepWindows))))
+    }
+
+    pub(crate) fn owns_incarnation(&self, incarnation: u64) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .retirement
+            .is_none_or(|(last, _)| incarnation <= last)
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.requests.lock().unwrap().stopped
+    }
+
+    /// Refuse every later Reload and drop the queued ones, which rejects any
+    /// preflight waiting on their dispatch.
     pub(crate) fn stop(&self) {
-        let mut requests = self.requests.lock().unwrap();
-        requests.stopped = true;
-        requests.labels.clear();
+        self.stop_with(None);
+    }
+
+    /// Stop the view with `stop` when no earlier retirement watermark is set.
+    pub(crate) fn stop_with_kind(&self, stop: WatchLoopStop) {
+        let dropped = {
+            let mut requests = self.requests.lock().unwrap();
+            if requests.retirement.is_none() {
+                requests.retirement = Some((u64::MAX, stop));
+            }
+            requests.stopped = true;
+            std::mem::take(&mut requests.labels)
+        };
+        drop(dropped);
+    }
+
+    fn stop_with(&self, retirement: Option<(u64, WatchLoopStop)>) {
+        let dropped = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.retirement = retirement.or(requests.retirement);
+            requests.stopped = true;
+            std::mem::take(&mut requests.labels)
+        };
+        drop(dropped);
     }
 
     /// Bury a native window (the standalone-terminal close button): the next
@@ -798,7 +1057,7 @@ impl WatcherViewState {
         self.buried.lock().unwrap().clone()
     }
 
-    fn suppressed_snapshot(&self) -> HashSet<String> {
+    pub(crate) fn suppressed_snapshot(&self) -> HashSet<String> {
         let mut suppressed = self.buried_snapshot();
         suppressed.extend(self.pending_deletes.labels_snapshot());
         match self.devserver_id.get() {
@@ -884,7 +1143,7 @@ pub async fn watch_loop<F, S, C>(
         tokio::pin!(view_changed);
         view_changed.as_mut().enable();
 
-        let reloads = view.take_reload_requests();
+        let reloads = view.take_reload_requests_with_targets();
         // A buffered Reload notification can outlive consumption of its
         // labels. Only an authoritative or ordinary view wake may open windows.
         let view_reconcile = view.take_reconcile_request();
@@ -897,10 +1156,14 @@ pub async fn watch_loop<F, S, C>(
                 library_id,
                 &snapshot,
                 &view.suppressed_snapshot(),
-                &reloads,
+                reloads,
                 open_missing || view_reconcile,
                 &surface,
             );
+        } else {
+            // No window of an unknown library can take a Reload, so each
+            // request reports now rather than at the next wake.
+            drop(reloads);
         }
 
         // Ask after the whole pass so record order cannot round a later
@@ -916,20 +1179,26 @@ pub async fn watch_loop<F, S, C>(
         tokio::select! {
             biased;
             stop = &mut cancel => {
-                view.stop();
-                if stop == WatchLoopStop::KeepWindows {
-                    for record in snapshot.iter().filter(|record| record.tmux.is_some()) {
-                        surface.close(&native_label(record));
+                view.stop_with_kind(stop);
+                match stop {
+                    WatchLoopStop::KeepWindows => {
+                        for record in snapshot.iter().filter(|record| record.tmux.is_some()) {
+                            surface.close(&native_label(record));
+                        }
+                        surface.retire(stop);
                     }
-                }
-                surface.retire(stop);
-                if stop == WatchLoopStop::CloseWindows {
-                    // Disconnect: reconcile to empty so the library's native
-                    // windows close (detach, NOT reap -- the library keeps its set
-                    // server-side, so a reconnect restores them). A no-op if
-                    // nothing was opened.
-                    if let Some(library_id) = &library_id {
-                        reconcile(library_id, &[], &view.suppressed_snapshot(), &surface);
+                    WatchLoopStop::CloseWindows => {
+                        surface.retire(stop);
+                        // Disconnect: reconcile to empty so the library's native
+                        // windows close (detach, NOT reap: the library keeps its set
+                        // server-side, so a reconnect restores them). A no-op if
+                        // nothing was opened.
+                        if let Some(library_id) = &library_id {
+                            reconcile(library_id, &[], &view.suppressed_snapshot(), &surface);
+                        }
+                    }
+                    WatchLoopStop::StopOnly => {
+                        surface.retire(stop);
                     }
                 }
                 break;
@@ -1462,6 +1731,7 @@ mod tests {
                 token: "test-token".into(),
                 name: "test".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         let pending = &state.pending_window_deletes;
@@ -1588,6 +1858,95 @@ mod tests {
         );
         assert_eq!(*still_open.closed.borrow(), vec![label]);
         assert!(pending.begin_for_devserver(devserver_id).is_empty());
+    }
+
+    /// An owning close with no way to reach its devserver never left, so
+    /// nothing is unknown about it; one the devserver answered with a failure
+    /// did leave.
+    #[tokio::test]
+    async fn a_remote_close_that_never_left_is_unsent_and_a_failed_answer_is_unknown() {
+        use crate::native_close::{close_remote_window_outcome, RemoteClose};
+
+        let record = rec("lib-remote", "w-closed", WindowKind::Workspace);
+        let label = native_label(&record);
+        let claim = chan_server::NativeTerminalClaim {
+            native_window: "native-surface".into(),
+            active: None,
+            pending: Some(chan_server::NativeTerminalExit {
+                session: "exited-shell".into(),
+                generation: 7,
+            }),
+            kept: false,
+        };
+        for case in ["no connection", "refused connection", "failed answer"] {
+            for terminal_exit in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = crate::AppState::with_store(Arc::new(Mutex::new(
+                    crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+                )));
+                let (port, server, _refusing) = if case == "failed answer" {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let router = axum::Router::new().fallback(axum::routing::any(|| async {
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }));
+                    let server =
+                        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                    (port, Some(server), None)
+                } else {
+                    // A port that is bound and never listened on refuses
+                    // every connection, and stays taken until the socket
+                    // drops, so nothing else can come to answer on it.
+                    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+                    refusing
+                        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .unwrap();
+                    let port = refusing.local_addr().unwrap().port();
+                    (port, None, Some(refusing))
+                };
+                if case != "no connection" {
+                    state.devservers.set(
+                        "devserver-1".into(),
+                        crate::devserver::DevserverConn {
+                            host: "127.0.0.1".into(),
+                            port,
+                            token: "test-token".into(),
+                            name: "test".into(),
+                            gateway: None,
+                            devserver_version: None,
+                        },
+                    );
+                }
+
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    close_remote_window_outcome(
+                        &state,
+                        "devserver-1",
+                        &record,
+                        terminal_exit.then_some(&claim),
+                    ),
+                )
+                .await
+                .expect("the remote close answers");
+                if let Some(server) = server {
+                    server.abort();
+                }
+
+                let left = case == "failed answer";
+                assert_eq!(
+                    matches!(outcome, RemoteClose::Ambiguous(_)),
+                    left,
+                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                );
+                assert_eq!(
+                    matches!(outcome, RemoteClose::Unsent(_)),
+                    !left,
+                    "{case}, terminal exit {terminal_exit}: {outcome:?}"
+                );
+                assert!(!state.pending_window_deletes.contains(&label), "{case}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1955,6 +2314,90 @@ mod tests {
             surface.closed.lock().unwrap().is_empty(),
             "the keep-windows stop must not close windows",
         );
+    }
+
+    #[tokio::test]
+    async fn watch_loop_stop_only_exits_without_closing_ordinary_or_tmux_windows() {
+        #[derive(Default)]
+        struct RecordSurface {
+            open_now: std::sync::Mutex<HashSet<String>>,
+            closed: std::sync::Mutex<Vec<String>>,
+            retired: std::sync::Mutex<Vec<WatchLoopStop>>,
+        }
+        impl NativeSurface for Arc<RecordSurface> {
+            fn open_labels(&self, _library_id: &str) -> HashSet<String> {
+                self.open_now.lock().unwrap().clone()
+            }
+            fn open(&self, record: &WindowRecord) {
+                self.open_now.lock().unwrap().insert(native_label(record));
+            }
+            fn close(&self, label: &str) {
+                self.open_now.lock().unwrap().remove(label);
+                self.closed.lock().unwrap().push(label.to_string());
+            }
+            fn retire(&self, stop: WatchLoopStop) {
+                self.retired.lock().unwrap().push(stop);
+            }
+        }
+
+        struct StaticFeed {
+            records: Vec<WindowRecord>,
+            notify: Arc<Notify>,
+        }
+        impl WindowFeed for StaticFeed {
+            fn snapshot(&self) -> Vec<WindowRecord> {
+                self.records.clone()
+            }
+            fn change_notify(&self) -> Arc<Notify> {
+                self.notify.clone()
+            }
+        }
+
+        let ordinary = rec("lib-ds", "w-1", WindowKind::Workspace);
+        let mut tmux = rec("lib-ds", "w-2", WindowKind::Terminal);
+        tmux.tmux = Some(chan_server::TmuxWindowMark {
+            connection: "conn-1".into(),
+            control: false,
+            user_label: false,
+        });
+        let notify = Arc::new(Notify::new());
+        let feed = StaticFeed {
+            records: vec![ordinary, tmux],
+            notify: Arc::clone(&notify),
+        };
+        let surface = Arc::new(RecordSurface::default());
+        let view = Arc::new(WatcherViewState::default());
+        let cancel = Arc::new(Notify::new());
+
+        let surface_in = Arc::clone(&surface);
+        let cancel_in = Arc::clone(&cancel);
+        let task = tokio::spawn(async move {
+            watch_loop(Some("lib-ds"), feed, surface_in, view, async move {
+                cancel_in.notified().await;
+                WatchLoopStop::StopOnly
+            })
+            .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut opened: Vec<_> = surface.open_now.lock().unwrap().iter().cloned().collect();
+        opened.sort();
+        assert_eq!(opened, vec!["lib-ds::w-1", "lib-ds::w-2"]);
+
+        cancel.notify_waiters();
+        let _ = task.await;
+
+        assert_eq!(
+            *surface.retired.lock().unwrap(),
+            vec![WatchLoopStop::StopOnly]
+        );
+        assert!(
+            surface.closed.lock().unwrap().is_empty(),
+            "stop-only must not close ordinary or tmux windows"
+        );
+        let mut remaining: Vec<_> = surface.open_now.lock().unwrap().iter().cloned().collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["lib-ds::w-1", "lib-ds::w-2"]);
     }
 
     #[tokio::test(start_paused = true)]

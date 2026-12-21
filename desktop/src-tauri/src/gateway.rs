@@ -496,6 +496,64 @@ pub fn synthesized_row_id(gateway_id: &str, owner: &str, devserver_id: &str) -> 
     format!("gw:{gw_hex}:{owner}:{devserver_id}")
 }
 
+fn belongs_to_gateway(devserver_id: &str, gateway_id: &str) -> bool {
+    parse_synthesized_id(devserver_id).is_some_and(|(gw_id, _, _)| gw_id == gateway_id)
+}
+
+fn collect_runtime_synth_ids(
+    state: &AppState,
+    gateway_id: &str,
+    ids: &mut std::collections::BTreeSet<String>,
+) {
+    for key in state.devservers.ids() {
+        if belongs_to_gateway(&key, gateway_id) {
+            ids.insert(key);
+        }
+    }
+    for key in state.devserver_feed.devserver_ids() {
+        if belongs_to_gateway(&key, gateway_id) {
+            ids.insert(key);
+        }
+    }
+    for key in state.devserver_connecting.lock().unwrap().iter() {
+        if belongs_to_gateway(key, gateway_id) {
+            ids.insert(key.clone());
+        }
+    }
+    for key in state.devserver_watchers.lock().unwrap().keys() {
+        if belongs_to_gateway(key, gateway_id) {
+            ids.insert(key.clone());
+        }
+    }
+    for key in state.devserver_watcher_views.lock().unwrap().keys() {
+        if belongs_to_gateway(key, gateway_id) {
+            ids.insert(key.clone());
+        }
+    }
+    for key in state.devserver_watcher_tasks.lock().unwrap().keys() {
+        if belongs_to_gateway(key, gateway_id) {
+            ids.insert(key.clone());
+        }
+    }
+}
+
+/// List all synthesized devserver ids currently associated with `gateway_id`
+/// across its live roster, in-flight connects, and watcher tables for
+/// disconnect and removal preflight inventory.
+pub(crate) fn synthesized_devserver_ids_for_gateway(
+    state: &AppState,
+    gateway_id: &str,
+) -> Vec<String> {
+    let mut ids: std::collections::BTreeSet<String> = state
+        .gateway_manager
+        .roster(gateway_id)
+        .into_iter()
+        .map(|row| synthesized_row_id(gateway_id, &row.owner, &row.devserver_id))
+        .collect();
+    collect_runtime_synth_ids(state, gateway_id, &mut ids);
+    ids.into_iter().collect()
+}
+
 /// Difference between two roster snapshots, keyed by (owner, id).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RosterDiff {
@@ -648,7 +706,12 @@ async fn apply_roster_policy_diff(state: &Arc<AppState>, gateway_id: &str, diff:
         state.bump_native_policy_generation(&id);
         let was_connected = state.devservers.is_connected(&id);
         await_devserver_teardown(state, &id).await;
-        if was_connected {
+        if was_connected
+            && !state
+                .close_preflight
+                .connection_admission
+                .is_entity_sealed(Some(&id), Some(gateway_id))
+        {
             if let Some(reconnect) = state.devserver_reconnect_hook.get() {
                 reconnect(&id);
             }
@@ -762,18 +825,15 @@ pub async fn fetch_roster(roster_url: &str, pat_secret: &str, etag: Option<&str>
     }
 }
 
-/// Emit a launcher-notice bubble. Fire-and-forget: the launcher's notice
-/// store keeps what it receives; nothing is replayed to a launcher that
-/// was not yet listening.
-pub fn emit_notice<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+/// Serialize a launcher-notice payload using the launcher notice schema.
+pub(crate) fn build_notice_json(
     kind: &str,
     source_type: &str,
     source_id: &str,
     source_label: &str,
     title: &str,
     message: &str,
-) {
+) -> Result<String, serde_json::Error> {
     #[derive(Serialize)]
     struct Source<'a> {
         r#type: &'a str,
@@ -794,22 +854,38 @@ pub fn emit_notice<R: tauri::Runtime>(
         Ok(()) => format!("ntc-{:02x}{:02x}", buf[0], buf[1]),
         Err(_) => format!("ntc-{:04x}", config::now_millis() as u16),
     };
-    let _ = crate::launcher_panel::emit_event(
-        app,
-        LAUNCHER_NOTICE,
-        &Notice {
-            id,
-            kind,
-            source: Source {
-                r#type: source_type,
-                id: source_id,
-                label: source_label,
-            },
-            title,
-            message,
-            at: config::now_millis(),
+    serde_json::to_string(&Notice {
+        id,
+        kind,
+        source: Source {
+            r#type: source_type,
+            id: source_id,
+            label: source_label,
         },
-    );
+        title,
+        message,
+        at: config::now_millis(),
+    })
+}
+
+/// Emit a launcher-notice bubble. Fire-and-forget: the launcher's notice
+/// store keeps what it receives; nothing is replayed to a launcher that
+/// was not yet listening.
+pub fn emit_notice<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    kind: &str,
+    source_type: &str,
+    source_id: &str,
+    source_label: &str,
+    title: &str,
+    message: &str,
+) {
+    if let Ok(json) = build_notice_json(kind, source_type, source_id, source_label, title, message)
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) {
+            let _ = crate::launcher_panel::emit_event(app, LAUNCHER_NOTICE, &value);
+        }
+    }
 }
 
 /// Push the launcher a fresh devserver/gateway list (the feed re-lists
@@ -867,7 +943,11 @@ struct StartedConnect {
     replaced: Option<Arc<GatewayAttempt>>,
 }
 
-fn begin_connect(state: &AppState, gateway_id: &str) -> Result<Option<StartedConnect>, String> {
+fn begin_connect_with_epoch(
+    state: &AppState,
+    gateway_id: &str,
+    gw_epoch: u64,
+) -> Result<Option<StartedConnect>, String> {
     let mut store = state.store.lock().unwrap();
     if !store
         .get()
@@ -879,6 +959,16 @@ fn begin_connect(state: &AppState, gateway_id: &str) -> Result<Option<StartedCon
         return Err(format!("no gateway {gateway_id}"));
     }
     let mut live = state.gateway_manager.state.lock().unwrap();
+    // Lock order: `store -> gateway_manager.state -> connection_admission`.
+    // Reject stale or sealed connects before persisting `enabled = true` or
+    // publishing a new `GatewayAttempt`.
+    if !state
+        .close_preflight
+        .connection_admission
+        .is_gateway_epoch_current(gateway_id, gw_epoch)
+    {
+        return Ok(None);
+    }
     let pending = live
         .runtimes
         .get(gateway_id)
@@ -916,10 +1006,26 @@ fn begin_connect(state: &AppState, gateway_id: &str) -> Result<Option<StartedCon
     }))
 }
 
+#[cfg(test)]
+fn begin_connect(state: &AppState, gateway_id: &str) -> Result<Option<StartedConnect>, String> {
+    let gw_epoch = state
+        .close_preflight
+        .connection_admission
+        .begin_gateway_connect(gateway_id)?;
+    begin_connect_with_epoch(state, gateway_id, gw_epoch)
+}
+
+#[derive(Debug)]
+enum AdoptWireguardOutcome {
+    Adopted,
+    StaleOrSealed,
+    Refused(Box<Gateway>, String),
+}
+
 /// Adopt `gateway_id`'s WireGuard source before it connects: every stored
 /// enrolled ingress or the one manual file. A refused source fixed in
 /// place can come up without a save; unchanged running tunnels are kept.
-/// Each ingress's host map rides the adopt. `Some` with the reason
+/// Each ingress's host map rides the adopt. `Refused` carries the reason
 /// when the source or the fabric cannot carry the row: a connect that ran
 /// anyway would reach the gateway the wrong way or not at all, so the row
 /// says what to fix instead.
@@ -927,11 +1033,14 @@ fn begin_connect(state: &AppState, gateway_id: &str) -> Result<Option<StartedCon
 /// The adopt runs under the store's lock, as the registry's saves adopt,
 /// so a save naming another file and this connect take the fabric in the
 /// order they read the row, and the older file's tunnel is never the one
-/// left routed.
-fn adopt_wireguard(
+/// left routed. Re-verifying `gw_epoch` under `store -> connection_admission`
+/// ensures a connect paused across a disconnect cannot re-adopt a retired
+/// tunnel.
+fn adopt_wireguard_with_epoch(
     state: &AppState,
     gateway_id: &str,
-) -> Result<Option<(Gateway, String)>, String> {
+    gw_epoch: u64,
+) -> Result<AdoptWireguardOutcome, String> {
     let store = state.store.lock().unwrap();
     let gateway = store
         .get()
@@ -940,16 +1049,42 @@ fn adopt_wireguard(
         .into_iter()
         .find(|g| g.id == gateway_id)
         .ok_or_else(|| format!("no gateway {gateway_id}"))?;
+    // Lock order: `store -> connection_admission`.
+    if !state
+        .close_preflight
+        .connection_admission
+        .is_gateway_epoch_current(gateway_id, gw_epoch)
+    {
+        return Ok(AdoptWireguardOutcome::StaleOrSealed);
+    }
     let Some(fabric) = state.gateway_manager.wireguard() else {
-        return Ok(None);
+        return Ok(AdoptWireguardOutcome::Adopted);
     };
     let Some(adopted) = fabric.adopt_gateway(&gateway) else {
-        return Ok(None);
+        return Ok(AdoptWireguardOutcome::Adopted);
     };
     drop(store);
     match adopted {
-        Ok(_) => Ok(None),
-        Err(reason) => Ok(Some((gateway, reason))),
+        Ok(_) => Ok(AdoptWireguardOutcome::Adopted),
+        Err(reason) => Ok(AdoptWireguardOutcome::Refused(Box::new(gateway), reason)),
+    }
+}
+
+#[cfg(test)]
+fn adopt_wireguard(
+    state: &AppState,
+    gateway_id: &str,
+) -> Result<Option<(Gateway, String)>, String> {
+    let gw_epoch = state
+        .close_preflight
+        .connection_admission
+        .begin_gateway_connect(gateway_id)?;
+    match adopt_wireguard_with_epoch(state, gateway_id, gw_epoch)? {
+        AdoptWireguardOutcome::Adopted => Ok(None),
+        AdoptWireguardOutcome::Refused(gateway, reason) => Ok(Some((*gateway, reason))),
+        AdoptWireguardOutcome::StaleOrSealed => {
+            Err(format!("gateway {gateway_id} is closing or disconnecting"))
+        }
     }
 }
 
@@ -970,28 +1105,36 @@ pub async fn connect_gateway<R: tauri::Runtime>(
     gateway_id: String,
     interactive: bool,
 ) -> Result<(), String> {
-    if let Some((gateway, reason)) = adopt_wireguard(&state, &gateway_id)? {
-        {
-            let mut live = state.gateway_manager.state.lock().unwrap();
-            if let Some(rt) = live.runtimes.get_mut(&gateway_id) {
-                rt.status = GatewayStatus::Disconnected;
-                rt.pending_signin = false;
-                rt.last_error = Some(reason.clone());
+    let gw_epoch = state
+        .close_preflight
+        .connection_admission
+        .begin_gateway_connect(&gateway_id)?;
+    match adopt_wireguard_with_epoch(&state, &gateway_id, gw_epoch)? {
+        AdoptWireguardOutcome::Adopted => {}
+        AdoptWireguardOutcome::StaleOrSealed => return Ok(()),
+        AdoptWireguardOutcome::Refused(gateway, reason) => {
+            {
+                let mut live = state.gateway_manager.state.lock().unwrap();
+                if let Some(rt) = live.runtimes.get_mut(&gateway_id) {
+                    rt.status = GatewayStatus::Disconnected;
+                    rt.pending_signin = false;
+                    rt.last_error = Some(reason.clone());
+                }
             }
+            emit_notice(
+                &app,
+                "error",
+                "gateway",
+                &gateway_id,
+                &display_label(&gateway),
+                "Gateway WireGuard",
+                &reason,
+            );
+            signal_rows_changed(&app, &state);
+            return Err(reason);
         }
-        emit_notice(
-            &app,
-            "error",
-            "gateway",
-            &gateway_id,
-            &display_label(&gateway),
-            "Gateway WireGuard",
-            &reason,
-        );
-        signal_rows_changed(&app, &state);
-        return Err(reason);
     }
-    let Some(started) = begin_connect(&state, &gateway_id)? else {
+    let Some(started) = begin_connect_with_epoch(&state, &gateway_id, gw_epoch)? else {
         return Ok(());
     };
     let StartedConnect {
@@ -2027,6 +2170,37 @@ fn invalidate_gateway(
     let previous = live
         .teardowns
         .insert(gateway_id.into(), Arc::clone(&finished));
+    let mut synth_ids: std::collections::BTreeSet<String> = runtime
+        .as_ref()
+        .map(|rt| {
+            rt.roster
+                .iter()
+                .map(|row| synthesized_row_id(gateway_id, &row.owner, &row.devserver_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    collect_runtime_synth_ids(state, gateway_id, &mut synth_ids);
+    let synth_vec: Vec<String> = synth_ids.iter().cloned().collect();
+    // Lock order: `store -> gateway_manager.state -> connection_admission ->
+    // { devservers.inner, devserver_connecting, devserver_watchers, ... }`.
+    // Atomically bumps gateway and synthesized devserver epochs, clears
+    // connecting tokens, removes live synthesized connections, and drains
+    // `devserver_connecting` so a stale connect cannot publish after teardown.
+    state
+        .close_preflight
+        .connection_admission
+        .invalidate_gateway_with(gateway_id, &synth_vec, |_| {
+            let mut extra = std::collections::BTreeSet::new();
+            collect_runtime_synth_ids(state, gateway_id, &mut extra);
+            for synth_id in synth_ids.union(&extra) {
+                state.devservers.remove(synth_id);
+            }
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .retain(|id| !belongs_to_gateway(id, gateway_id));
+        });
     GatewayTeardown {
         attempt,
         runtime,
@@ -2035,13 +2209,14 @@ fn invalidate_gateway(
     }
 }
 
-/// Invalidate work and intent together before waiting for policy or teardown.
-/// Successors can start, but wait for the ordered teardown before discovery.
-pub async fn cascade_disconnect<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+/// Invalidate work and intent together before waiting for policy or teardown,
+/// parameterized on the UI row-change notifier so both production Tauri callers
+/// and scripted host tests exercise the exact same cascade implementation.
+pub(crate) async fn cascade_disconnect_with_notify(
     state: &Arc<AppState>,
     gateway_id: &str,
     reason: CascadeReason,
+    notify_rows_changed: impl FnOnce(),
 ) {
     let GatewayTeardown {
         attempt,
@@ -2056,7 +2231,7 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
                 parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == gateway_id)
             });
     }
-    signal_rows_changed(app, state);
+    notify_rows_changed();
     if let Some(previous) = previous {
         previous.cancelled().await;
     }
@@ -2092,6 +2267,20 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
         live.teardowns.remove(gateway_id);
     }
     finished.cancel();
+}
+
+/// Invalidate work and intent together before waiting for policy or teardown.
+/// Successors can start, but wait for the ordered teardown before discovery.
+pub async fn cascade_disconnect<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    gateway_id: &str,
+    reason: CascadeReason,
+) {
+    cascade_disconnect_with_notify(state, gateway_id, reason, || {
+        signal_rows_changed(app, state);
+    })
+    .await;
 }
 
 /// Startup autoconnect: every enabled gateway connects non-interactively
@@ -5071,6 +5260,7 @@ pub(crate) mod tests {
                     "https://bob--d.p1.proxy.chan.app".into(),
                     "pat".into(),
                 ))),
+                devserver_version: None,
             },
         );
         let torn_down = Arc::new(Mutex::new(Vec::new()));
@@ -9188,5 +9378,167 @@ pub(crate) mod tests {
             "the roster poll is running"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn paused_gateway_connect_across_invalidation_adopts_zero_wireguard_tunnels() {
+        let dir = tempfile::tempdir().unwrap();
+        let far =
+            crate::wireguard::tests::peer(dir.path(), "far.conf", "10.7.0.1", "10.7.0.2").await;
+        let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        {
+            let mut cfg = config::Config::default();
+            cfg.gateways.push(Gateway {
+                id: "gw-fenced".into(),
+                url: "https://gw-fenced.test".into(),
+                label: String::new(),
+                enabled: true,
+                added_at: 0,
+                native_trust: Vec::new(),
+                wireguard: Some(far.conf.clone()),
+                wireguard_public_key: None,
+                wireguard_enrolled_key: None,
+                wireguard_enrollment: None,
+                wireguard_cleanup: None,
+                wireguard_hosts: Vec::new(),
+            });
+            store.lock().unwrap().save(&cfg).unwrap();
+        }
+        let state = crate::AppState::with_store(store);
+        let fabric = Arc::new(crate::wireguard::start(&[]).await);
+        state
+            .gateway_manager
+            .set_wireguard(Arc::clone(&fabric))
+            .unwrap();
+
+        // Capture gateway epoch before a zero-target disconnect seal + invalidation
+        // completes and unseals.
+        let gw_epoch = state
+            .close_preflight
+            .connection_admission
+            .begin_gateway_connect("gw-fenced")
+            .expect("unsealed gateway connect begins");
+        {
+            let _seal = state
+                .close_preflight
+                .connection_admission
+                .seal_entities(Vec::new(), vec!["gw-fenced".into()]);
+            assert!(
+                state
+                    .close_preflight
+                    .connection_admission
+                    .begin_gateway_connect("gw-fenced")
+                    .is_err(),
+                "sealed gateway rejects new connect attempts"
+            );
+            let teardown = invalidate_gateway(&state, "gw-fenced", CascadeReason::UserDisconnect);
+            teardown.finished.cancel();
+        }
+
+        // The paused connect wakes up after the seal has already dropped:
+        // stale `gw_epoch` must refuse WireGuard adoption and `begin_connect`.
+        let adopt = adopt_wireguard_with_epoch(&state, "gw-fenced", gw_epoch).unwrap();
+        assert!(matches!(adopt, AdoptWireguardOutcome::StaleOrSealed));
+        assert_eq!(
+            fabric.tunnels(),
+            0,
+            "stale paused connect must not adopt a retired WireGuard tunnel"
+        );
+        assert!(
+            begin_connect_with_epoch(&state, "gw-fenced", gw_epoch)
+                .unwrap()
+                .is_none(),
+            "stale paused connect must not insert a GatewayAttempt or re-enable the row"
+        );
+        assert!(!gateway_row(&state, "gw-fenced").unwrap().enabled);
+    }
+
+    #[test]
+    fn invalidate_gateway_atomically_clears_synthesized_devservers_and_inventory_lists_them() {
+        let (_dir, state) = pat_load_test_state("http://127.0.0.1:9");
+        let synth_roster = synthesized_row_id("gw-keychain", "alice", "dev1");
+        let synth_connecting = synthesized_row_id("gw-keychain", "bob", "dev2");
+        let other_gw = synthesized_row_id("gw-other123", "carol", "dev3");
+
+        let rt = runtime_with(vec![row("alice", "dev1", true)]);
+        state
+            .gateway_manager
+            .state
+            .lock()
+            .unwrap()
+            .runtimes
+            .insert("gw-keychain".into(), rt);
+        state
+            .devserver_connecting
+            .lock()
+            .unwrap()
+            .insert(synth_connecting.clone());
+        state
+            .devserver_connecting
+            .lock()
+            .unwrap()
+            .insert(other_gw.clone());
+
+        let inventory = synthesized_devserver_ids_for_gateway(&state, "gw-keychain");
+        assert_eq!(
+            inventory,
+            vec![synth_roster.clone(), synth_connecting.clone()]
+        );
+
+        let fence_roster = state
+            .close_preflight
+            .connection_admission
+            .begin_devserver_connect(&synth_roster, Some("gw-keychain"))
+            .unwrap();
+        let fence_other = state
+            .close_preflight
+            .connection_admission
+            .begin_devserver_connect(&other_gw, Some("gw-other123"))
+            .unwrap();
+        state.devservers.set(
+            synth_roster.clone(),
+            devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: 8787,
+                token: String::new(),
+                name: "dev1".into(),
+                gateway: None,
+                devserver_version: None,
+            },
+        );
+
+        let teardown = invalidate_gateway(&state, "gw-keychain", CascadeReason::UserDisconnect);
+        teardown.finished.cancel();
+
+        assert!(
+            !state.devservers.is_connected(&synth_roster),
+            "invalidate_gateway must remove live synthesized devserver connections"
+        );
+        assert!(
+            !state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .contains(&synth_connecting),
+            "invalidate_gateway must clear synthesized devserver_connecting entries"
+        );
+        assert!(
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .contains(&other_gw),
+            "unrelated gateway entries must stay untouched"
+        );
+        assert!(!state
+            .close_preflight
+            .connection_admission
+            .is_devserver_fence_current(&synth_roster, Some("gw-keychain"), fence_roster));
+        assert!(state
+            .close_preflight
+            .connection_admission
+            .is_devserver_fence_current(&other_gw, Some("gw-other123"), fence_other));
     }
 }

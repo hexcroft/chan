@@ -322,11 +322,13 @@ impl Request {
     }
 
     /// How long a one-shot client waits for this request's reply once the
-    /// connection is up. The devserver-registry verbs answer from memory and
-    /// keep the 3 s window. A local close or forget allows the tenant-task
-    /// grace, the workspace release wait, the removal hop's budget once for a
-    /// close and twice for a forget, and 3 s for dispatch and the reply: 18 s
-    /// and 23 s.
+    /// connection is up. The read-only and fire-and-return devserver-registry
+    /// verbs keep the 3 s window, while `DisconnectDevserver` and
+    /// `ForgetDevserver` allow 10 s so a live disconnect can finish its
+    /// bounded drain and recovery flush. A local close or forget allows the
+    /// tenant-task grace, the workspace release wait, the removal hop's budget
+    /// once for a close and twice for a forget, and 3 s for dispatch and the
+    /// reply: 18 s and 23 s.
     /// The remote workspace arms wait on a devserver
     /// round-trip (a mount can take up to the server's own 60 s mount timeout,
     /// an unmount drains terminals with a bounded wait), so their budget sits
@@ -344,6 +346,9 @@ impl Request {
                     + chan_library::host::WORKSPACE_SHUTDOWN_RELEASE_TIMEOUT
                     + chan_library::host::REMOVAL_HOP_TIMEOUT * hops
                     + Duration::from_secs(3)
+            }
+            Request::DisconnectDevserver { .. } | Request::ForgetDevserver { .. } => {
+                Duration::from_secs(10)
             }
             Request::ServeRemoteWorkspace { .. } => Duration::from_secs(75),
             Request::CloseRemoteWorkspace { .. } | Request::ForgetRemoteWorkspace { .. } => {
@@ -1217,6 +1222,40 @@ where
     start_claimed_listener(claim_endpoint_at(&socket_path)?, handler).map_err(Into::into)
 }
 
+/// Cancellation signal observing whether a handoff client dropped its
+/// connection before the server wrote a reply.
+///
+/// Handlers check [`CallerRetired::is_retired`] or await
+/// [`CallerRetired::retired`] so they can cancel waiting prompts while still
+/// running cleanup to completion.
+#[derive(Clone, Debug)]
+pub struct CallerRetired(tokio::sync::watch::Receiver<bool>);
+
+impl CallerRetired {
+    pub fn is_retired(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn retired(&mut self) {
+        // `wait_for` returns `Err` only when the sender dropped while the value
+        // remained `false` (for example [`CallerRetired::never`]); stay pending
+        // so a non-cancellable caller never spuriously retires.
+        if self.0.wait_for(|&r| r).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    pub fn never() -> Self {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        Self(rx)
+    }
+
+    /// Construct a cancellation signal backed by an external watch receiver.
+    pub fn from_receiver(rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self(rx)
+    }
+}
+
 /// [`start_listener`] on an endpoint this process already claimed.
 #[cfg(unix)]
 pub fn start_claimed_listener<F, Fut>(
@@ -1230,6 +1269,20 @@ where
     start_listener_with_peer_uid(claim, handler, |stream| Ok(stream.peer_cred()?.uid()))
 }
 
+/// [`start_claimed_listener`] whose handler also receives a [`CallerRetired`]
+/// signal observing client disconnect before a reply is written.
+#[cfg(unix)]
+pub fn start_claimed_listener_with_cancel<F, Fut>(
+    claim: EndpointClaim,
+    handler: F,
+) -> Result<ListenerHandle, ListenerStartError>
+where
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    start_listener_with_peer_uid_and_cancel(claim, handler, |stream| Ok(stream.peer_cred()?.uid()))
+}
+
 /// Unix listener with an injectable peer-uid resolver so the refusal boundary
 /// can be tested without requiring a second account on the host.
 #[cfg(unix)]
@@ -1240,6 +1293,21 @@ fn start_listener_with_peer_uid<F, Fut, U>(
 ) -> Result<ListenerHandle, ListenerStartError>
 where
     F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+    U: Fn(&tokio::net::UnixStream) -> std::io::Result<u32> + Send + Sync + 'static,
+{
+    start_listener_with_peer_uid_and_cancel(claim, move |req, _| handler(req), peer_uid)
+}
+
+/// Cancel-aware Unix listener with an injectable peer-uid resolver.
+#[cfg(unix)]
+fn start_listener_with_peer_uid_and_cancel<F, Fut, U>(
+    claim: EndpointClaim,
+    handler: F,
+    peer_uid: U,
+) -> Result<ListenerHandle, ListenerStartError>
+where
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response> + Send + 'static,
     U: Fn(&tokio::net::UnixStream) -> std::io::Result<u32> + Send + Sync + 'static,
 {
@@ -1299,7 +1367,7 @@ where
             let handler = handler.clone();
             connections.spawn(async move {
                 let (read, write) = stream.into_split();
-                serve_connection(read, write, handler.as_ref()).await;
+                serve_connection_with_cancel(read, write, handler.as_ref()).await;
             });
         }
         // Closing the listener refuses new peers while accepted ones finish.
@@ -1345,16 +1413,53 @@ where
     })
 }
 
+/// [`start_claimed_listener`] whose handler also receives a [`CallerRetired`]
+/// signal observing client disconnect before a reply is written.
+#[cfg(windows)]
+pub fn start_claimed_listener_with_cancel<F, Fut>(
+    claim: EndpointClaim,
+    handler: F,
+) -> Result<ListenerHandle, ListenerStartError>
+where
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    start_listener_with_instances_and_cancel(claim, handler, |pipe_name| {
+        chan_winpipe::create_owner_only(
+            &tokio::net::windows::named_pipe::ServerOptions::new(),
+            pipe_name,
+        )
+    })
+}
+
 /// Windows listener with an injectable source of the instances that follow
 /// the first, so a failed re-arm can be tested without exhausting the system.
 #[cfg(windows)]
 fn start_listener_with_instances<F, Fut, N>(
     claim: EndpointClaim,
     handler: F,
-    mut next_instance: N,
+    next_instance: N,
 ) -> Result<ListenerHandle, ListenerStartError>
 where
     F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+    N: FnMut(&std::ffi::OsStr) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer>
+        + Send
+        + 'static,
+{
+    start_listener_with_instances_and_cancel(claim, move |req, _| handler(req), next_instance)
+}
+
+/// Cancel-aware Windows listener with an injectable source of the instances
+/// that follow the first.
+#[cfg(windows)]
+fn start_listener_with_instances_and_cancel<F, Fut, N>(
+    claim: EndpointClaim,
+    handler: F,
+    mut next_instance: N,
+) -> Result<ListenerHandle, ListenerStartError>
+where
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response> + Send + 'static,
     N: FnMut(&std::ffi::OsStr) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer>
         + Send
@@ -1409,7 +1514,7 @@ where
             let handler = handler.clone();
             connections.spawn(async move {
                 let (read, write) = tokio::io::split(connected);
-                serve_connection(read, write, handler.as_ref()).await;
+                serve_connection_with_cancel(read, write, handler.as_ref()).await;
             });
         }
         // Closing the idle instance refuses new clients while accepted ones
@@ -1456,16 +1561,45 @@ where
     })
 }
 
+#[cfg(not(any(unix, windows)))]
+pub fn start_claimed_listener_with_cancel<F, Fut>(
+    claim: EndpointClaim,
+    _handler: F,
+) -> Result<ListenerHandle, ListenerStartError>
+where
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    Err(ListenerStartError {
+        claim,
+        error: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "handoff listener requires unix-domain sockets or windows named pipes",
+        ),
+    })
+}
+
 // Leave room for paths, URLs, labels and an optional connect script.
 #[cfg(any(unix, windows))]
 const MAX_HANDOFF_REQUEST_BYTES: u64 = 1024 * 1024;
 
-#[cfg(any(unix, windows))]
-async fn serve_connection<R, W, F, Fut>(read: R, mut write: W, handler: &F)
+#[cfg(all(test, any(unix, windows)))]
+async fn serve_connection<R, W, F, Fut>(read: R, write: W, handler: &F)
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
     F: Fn(Request) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Response> + Send,
+{
+    serve_connection_with_cancel(read, write, &|req, _| handler(req)).await;
+}
+
+#[cfg(any(unix, windows))]
+async fn serve_connection_with_cancel<R, W, F, Fut>(read: R, mut write: W, handler: &F)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+    F: Fn(Request, CallerRetired) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Response> + Send,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1476,6 +1610,7 @@ where
     else {
         return;
     };
+    let mut read = reader.into_inner().into_inner();
     let response = match read_result {
         Ok(0) => Response::Error {
             message: "empty handoff request".into(),
@@ -1484,7 +1619,29 @@ where
             message: "invalid handoff request: line is not newline-terminated".into(),
         },
         Ok(_) => match serde_json::from_str::<Request>(&line) {
-            Ok(req) => dispatch(req, handler).await,
+            Ok(req) => {
+                let (retired_tx, retired_rx) = tokio::sync::watch::channel(false);
+                let eof_monitor = async {
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = retired_tx.send(true);
+                    // Stay pending after signaling so `select!` never cancels
+                    // `dispatch_with_cancel` before cleanup finishes.
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    biased;
+                    _ = eof_monitor => unreachable!("eof_monitor stays pending after EOF"),
+                    response = dispatch_with_cancel(req, handler, CallerRetired(retired_rx)) => {
+                        response
+                    }
+                }
+            }
             Err(e) => Response::Error {
                 message: format!("invalid handoff request: {e}"),
             },
@@ -1499,13 +1656,14 @@ where
     }
 }
 
-/// Apply the protocol-version gate, then call the desktop's async `handler`.
-/// A skew short-circuits to `VersionSkew` and the handler never runs (so the
-/// desktop never acts on a request it can't fully understand).
+/// Apply the protocol-version gate, then call the desktop's async `handler`
+/// with a cancellation handle observing client disconnect. A skew
+/// short-circuits to `VersionSkew` and the handler never runs (so the desktop
+/// never acts on a request it can't fully understand).
 #[cfg(any(unix, windows))]
-async fn dispatch<F, Fut>(req: Request, handler: &F) -> Response
+async fn dispatch_with_cancel<F, Fut>(req: Request, handler: &F, retired: CallerRetired) -> Response
 where
-    F: Fn(Request) -> Fut,
+    F: Fn(Request, CallerRetired) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
     if req.protocol() != PROTOCOL_VERSION {
@@ -1519,7 +1677,16 @@ where
             desktop_protocol: PROTOCOL_VERSION,
         };
     }
-    handler(req).await
+    handler(req, retired).await
+}
+
+#[cfg(all(test, unix))]
+async fn dispatch<F, Fut>(req: Request, handler: &F) -> Response
+where
+    F: Fn(Request) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    dispatch_with_cancel(req, &|req, _| handler(req), CallerRetired::never()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -5006,6 +5173,216 @@ mod tests {
             .reply_budget(),
             Duration::from_secs(30)
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn disconnect_and_forget_devserver_reply_budgets_allow_drain_within_listener_cap() {
+        let disconnect = Request::DisconnectDevserver {
+            protocol: PROTOCOL_VERSION,
+            cli_version: "9.9.9".into(),
+            target: "lab".into(),
+        };
+        assert_eq!(disconnect.reply_budget(), Duration::from_secs(10));
+        assert!(disconnect.reply_budget() <= CONNECTION_DRAIN_TIMEOUT);
+
+        for force in [false, true] {
+            let forget = Request::ForgetDevserver {
+                protocol: PROTOCOL_VERSION,
+                cli_version: "9.9.9".into(),
+                target: "lab".into(),
+                force,
+            };
+            assert_eq!(forget.reply_budget(), Duration::from_secs(10));
+            assert!(forget.reply_budget() <= CONNECTION_DRAIN_TIMEOUT);
+        }
+    }
+
+    #[tokio::test]
+    async fn caller_retired_never_stays_unretired_and_pending() {
+        let mut retired = CallerRetired::never();
+        assert!(!retired.is_retired());
+        let mut waiting = std::pin::pin!(retired.retired());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn serve_connection_with_cancel_signals_eof_without_dropping_handler() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, peer) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(peer);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (retired_seen_tx, retired_seen_rx) = tokio::sync::oneshot::channel();
+        let (allow_cleanup_tx, allow_cleanup_rx) = tokio::sync::oneshot::channel();
+        let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let retired_seen_tx = Arc::new(Mutex::new(Some(retired_seen_tx)));
+        let allow_cleanup_rx = Arc::new(Mutex::new(Some(allow_cleanup_rx)));
+        let cleanup_done_tx = Arc::new(Mutex::new(Some(cleanup_done_tx)));
+
+        let handler = move |_req, mut retired: CallerRetired| {
+            let entered_tx = entered_tx.clone();
+            let retired_seen_tx = retired_seen_tx.clone();
+            let allow_cleanup_rx = allow_cleanup_rx.clone();
+            let cleanup_done_tx = cleanup_done_tx.clone();
+            async move {
+                assert!(!retired.is_retired());
+                let tx = entered_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                retired.retired().await;
+                assert!(retired.is_retired());
+                let gate = allow_cleanup_rx.lock().unwrap().take().unwrap();
+                let tx = retired_seen_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                let _ = gate.await;
+                let tx = cleanup_done_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                Response::Error {
+                    message: "caller retired".into(),
+                }
+            }
+        };
+
+        let server = tokio::spawn(async move {
+            serve_connection_with_cancel(read, write, &handler).await;
+        });
+
+        let req = Request::DisconnectDevserver {
+            protocol: PROTOCOL_VERSION,
+            cli_version: CHAN_VERSION.into(),
+            target: "lab".into(),
+        };
+        let mut payload = serde_json::to_vec(&req).unwrap();
+        payload.push(b'\n');
+        client.write_all(&payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("handler entered within timeout")
+            .unwrap();
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), retired_seen_rx)
+            .await
+            .expect("retired().await woke on EOF")
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !allow_cleanup_tx.is_closed(),
+            "handler future must not be dropped on EOF"
+        );
+        allow_cleanup_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cleanup_done_rx)
+            .await
+            .expect("cleanup completed after EOF")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve_connection_with_cancel finished")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_claimed_listener_with_cancel_signals_eof_and_lets_cleanup_finish() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let dir = tempfile::Builder::new().prefix("ho-c-").tempdir().unwrap();
+        let sock = dir.path().join("hand.sock");
+        let claim = claim_endpoint_at(&sock).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (retired_seen_tx, retired_seen_rx) = tokio::sync::oneshot::channel();
+        let (allow_cleanup_tx, allow_cleanup_rx) = tokio::sync::oneshot::channel();
+        let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let retired_seen_tx = Arc::new(Mutex::new(Some(retired_seen_tx)));
+        let allow_cleanup_rx = Arc::new(Mutex::new(Some(allow_cleanup_rx)));
+        let cleanup_done_tx = Arc::new(Mutex::new(Some(cleanup_done_tx)));
+
+        let handle = start_claimed_listener_with_cancel(claim, move |_req, mut retired| {
+            let entered_tx = entered_tx.clone();
+            let retired_seen_tx = retired_seen_tx.clone();
+            let allow_cleanup_rx = allow_cleanup_rx.clone();
+            let cleanup_done_tx = cleanup_done_tx.clone();
+            async move {
+                assert!(
+                    !retired.is_retired(),
+                    "caller is still connected when handler starts"
+                );
+                let tx = entered_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                retired.retired().await;
+                assert!(
+                    retired.is_retired(),
+                    "is_retired flips true once client drops"
+                );
+                let gate = allow_cleanup_rx.lock().unwrap().take().unwrap();
+                let tx = retired_seen_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                // Keep awaiting after EOF to prove the handler future is not
+                // dropped mid-cleanup before finishing teardown/unseal.
+                let _ = gate.await;
+                let tx = cleanup_done_tx.lock().unwrap().take();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                Response::Error {
+                    message: "caller retired".into(),
+                }
+            }
+        })
+        .unwrap();
+
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let req = Request::DisconnectDevserver {
+            protocol: PROTOCOL_VERSION,
+            cli_version: CHAN_VERSION.into(),
+            target: "lab".into(),
+        };
+        let mut payload = serde_json::to_vec(&req).unwrap();
+        payload.push(b'\n');
+        client.write_all(&payload).await.unwrap();
+        client.flush().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("handler entered within timeout")
+            .unwrap();
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), retired_seen_rx)
+            .await
+            .expect("retired().await woke on EOF")
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            !allow_cleanup_tx.is_closed(),
+            "handler future must not be dropped on EOF"
+        );
+        allow_cleanup_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cleanup_done_rx)
+            .await
+            .expect("handler ran cleanup to completion after client EOF")
+            .unwrap();
+
+        handle.shutdown().await;
     }
 
     /// A forget handed to the desktop waits for the removal's two hops that

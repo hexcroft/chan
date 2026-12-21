@@ -26,19 +26,94 @@ use tokio::sync::{watch, Notify};
 use crate::devserver::{ConnectionRows, DevserverConn};
 use crate::window_watcher::{
     native_label, watch_loop, NativeSurface, PendingDeleteAttempt, PendingDeleteState, PendingHide,
-    PendingHideState, WatchLoopStop, WatcherViewState, WindowFeed,
+    PendingHideState, ReloadDispatchHandle, ReloadRequest, ReloadTargetIdentity, WatchLoopStop,
+    WatcherViewState, WindowFeed,
 };
 use crate::{serve, AppState};
 
 /// Library id of the embedded local-disk library.
 const LOCAL_LIBRARY_ID: &str = "local";
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn request_devserver_reload(
     label: &str,
     connected: bool,
     view: Option<&WatcherViewState>,
 ) -> bool {
-    connected && view.is_some_and(|view| view.request_reload(label))
+    request_devserver_reload_for_target(label, connected, view, None)
+}
+
+pub(crate) fn request_devserver_reload_for_target(
+    label: &str,
+    connected: bool,
+    view: Option<&WatcherViewState>,
+    expected: Option<ReloadTargetIdentity>,
+) -> bool {
+    request_devserver_reload_with_request(
+        label,
+        connected,
+        view,
+        ReloadRequest::untracked(expected),
+    )
+}
+
+pub(crate) fn request_devserver_reload_with_request(
+    label: &str,
+    connected: bool,
+    view: Option<&WatcherViewState>,
+    request: ReloadRequest,
+) -> bool {
+    connected && view.is_some_and(|view| view.request_reload_with_request(label, request))
+}
+
+/// Verify that `label` still holds the `(native_incarnation, started_gen)`
+/// captured at reload approval time and has not passed `commit_deadline`,
+/// rejecting stale or expired watcher handoffs after a replacement,
+/// intervening navigation, or backstop lease expiry.
+pub(crate) fn reload_target_matches(
+    state: &AppState,
+    label: &str,
+    expected: Option<ReloadTargetIdentity>,
+) -> bool {
+    reload_target_matches_at(state, label, expected, std::time::Instant::now())
+}
+
+pub(crate) fn reload_target_matches_at(
+    state: &AppState,
+    label: &str,
+    expected: Option<ReloadTargetIdentity>,
+    now: std::time::Instant,
+) -> bool {
+    if expected.is_none() {
+        return true;
+    }
+    let current = state
+        .close_preflight
+        .registry
+        .snapshot_window(label)
+        .map(|snap| (snap.native_incarnation, snap.started_gen));
+    reload_identity_matches(expected, current, now)
+}
+
+/// Whether a window whose current `(native_incarnation, started_gen)` is
+/// `current` may still take a Reload approved for `expected` at `now`. An
+/// expected incarnation of zero approved a window with no registered page.
+fn reload_identity_matches(
+    expected: Option<ReloadTargetIdentity>,
+    current: Option<(u64, u64)>,
+    now: std::time::Instant,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    if expected.commit_deadline.is_some_and(|limit| now >= limit) {
+        return false;
+    }
+    if expected.native_incarnation > 0 {
+        current == Some((expected.native_incarnation, expected.started_gen))
+    } else {
+        current.is_none()
+    }
 }
 
 async fn prepare_remote_navigation(
@@ -52,12 +127,15 @@ async fn prepare_remote_navigation(
 
 /// How a devserver watcher should stop. Disconnect closes that devserver's
 /// native windows; the control-exit path preserves ordinary windows for
-/// reconnect and closes tmux windows, whose feed connection is gone.
+/// reconnect and closes tmux windows, whose feed connection is gone;
+/// post-commit teardown stops reconciling without touching windows whose
+/// graceful close is already underway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevserverWatcherStop {
     Running,
     RetireKeepWindows,
     CloseWindows,
+    StopOnly,
 }
 
 impl DevserverWatcherStop {
@@ -65,11 +143,12 @@ impl DevserverWatcherStop {
         self != Self::Running
     }
 
-    fn watch_loop_stop(self) -> Option<WatchLoopStop> {
+    pub(crate) fn watch_loop_stop(self) -> Option<WatchLoopStop> {
         match self {
             Self::Running => None,
             Self::RetireKeepWindows => Some(WatchLoopStop::KeepWindows),
             Self::CloseWindows => Some(WatchLoopStop::CloseWindows),
+            Self::StopOnly => Some(WatchLoopStop::StopOnly),
         }
     }
 }
@@ -155,6 +234,20 @@ impl WindowFeed for LocalWindowFeed {
 
 const RETRY_NUDGE: Duration = Duration::from_secs(15);
 
+/// Outcome reported by the main-thread window builder through
+/// [`serve::WindowBuildCompletion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BuildOutcome {
+    /// The native window was created and installed on the main thread.
+    Built,
+    /// Admission was sealed before the builder constructed the window; drop the
+    /// in-flight build marker cleanly without entering the 15 s failure retry
+    /// backoff so an unseal wake reconciles immediately.
+    Sealed,
+    /// Window creation failed with an error and should enter retry backoff.
+    Failed(String),
+}
+
 type BuildCompletion = serve::WindowBuildCompletion;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,10 +284,40 @@ struct RemoteLaunch {
     loaded: Option<RemoteLaunchKey>,
     attempted_at: tokio::time::Instant,
     phase: LaunchPhase,
+    /// Active retarget ticket while `phase == LaunchPhase::InFlight`.
+    ticket: Option<serve::RetargetTicket>,
+    /// True when a canceled attempt is due immediately on the next unsealed
+    /// pass rather than waiting for `RETRY_NUDGE`.
+    retry_now: bool,
+    /// Native window incarnation bound to this launch entry. `None` only while
+    /// no incarnation has been reserved yet; adopted on first sight and never
+    /// cleared in `wait`.
+    incarnation: Option<u64>,
+    /// True once `navigate_in_place` committed `Navigated` under
+    /// `RetargetTickets.0`, so a subsequent ticket cancellation settles to
+    /// `loaded = Some(key), Applied` instead of rolling back.
+    dispatched: bool,
+    /// Phase held immediately before entering `InFlight`, so canceling a retry
+    /// restores `Waiting` rather than falsely claiming `Applied`.
+    prior_phase: LaunchPhase,
+    /// Monotonic token minted by `WindowBuilds::begin` to scope cancellation
+    /// and sealed-build cleanup to one build attempt.
+    build_token: u64,
+    /// Approved reload target identity of an untracked Reload, retained across
+    /// `InFlight` and `Waiting` retries so a `NotReady` -> `Retry` keeps its
+    /// `(deadline, native_incarnation, started_gen)` and retires once stale. A
+    /// tracked Reload refused as `NotReady` retires at once instead.
+    approved_reload: Option<ReloadTargetIdentity>,
+    /// Optional preflight handoff acknowledgment carried until actual UI
+    /// navigation dispatch succeeds or the attempt aborts/retires.
+    reload_ack: Option<ReloadDispatchHandle>,
 }
 
 impl RemoteLaunch {
     fn retry_deadline(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if self.phase == LaunchPhase::Waiting && self.retry_now {
+            return Some(now);
+        }
         let deadline = self.attempted_at + RETRY_NUDGE;
         match self.phase {
             LaunchPhase::Applied => None,
@@ -212,7 +335,7 @@ impl RemoteLaunch {
         if self.key != *next {
             Some(Retarget::Changed)
         } else if self.phase == LaunchPhase::Waiting
-            && tokio::time::Instant::now() >= self.attempted_at + RETRY_NUDGE
+            && (self.retry_now || tokio::time::Instant::now() >= self.attempted_at + RETRY_NUDGE)
         {
             Some(Retarget::Retry)
         } else {
@@ -226,6 +349,7 @@ struct Launches {
     entries: HashMap<String, RemoteLaunch>,
     retired: Option<WatchLoopStop>,
     kept_builds: HashSet<String>,
+    next_build_token: u64,
 }
 
 impl Launches {
@@ -249,6 +373,60 @@ impl Launches {
         }
         self.entries.clear();
     }
+
+    /// Settle an in-flight attempt whose dispatch was canceled or sealed.
+    fn settle_aborted(&mut self, label: &str) {
+        let Some(entry) = self.entries.get_mut(label) else {
+            return;
+        };
+        entry.ticket = None;
+        if entry.dispatched {
+            entry.loaded = Some(entry.key.clone());
+            entry.phase = LaunchPhase::Applied;
+            entry.retry_now = false;
+            entry.dispatched = false;
+            entry.approved_reload = None;
+        } else if entry.reload_ack.is_some() {
+            // A later unsealed retry would navigate with no preflight holding
+            // the page, so a canceled preflight Reload ends here.
+            self.retire_reload_attempt(label);
+        } else if entry.prior_phase == LaunchPhase::Waiting {
+            entry.phase = LaunchPhase::Waiting;
+            entry.retry_now = true;
+        } else if let Some(loaded_key) = entry.loaded.clone() {
+            entry.key = loaded_key;
+            entry.phase = LaunchPhase::Applied;
+            entry.retry_now = false;
+            entry.approved_reload = None;
+        } else {
+            entry.phase = LaunchPhase::Waiting;
+            entry.retry_now = true;
+        }
+    }
+
+    /// Drop a reload attempt back to what the webview last loaded. Its
+    /// dispatch handle drops here, which reports the reload as rejected. With
+    /// no known loaded key the entry goes, and the watcher treats the window
+    /// as it would one it never retargeted.
+    fn retire_reload_attempt(&mut self, label: &str) {
+        let Some(entry) = self.entries.get_mut(label) else {
+            return;
+        };
+        drop(entry.reload_ack.take());
+        entry.ticket = None;
+        entry.dispatched = false;
+        entry.retry_now = false;
+        entry.approved_reload = None;
+        match entry.loaded.clone() {
+            Some(loaded_key) => {
+                entry.key = loaded_key;
+                entry.phase = LaunchPhase::Applied;
+            }
+            None => {
+                self.entries.remove(label);
+            }
+        }
+    }
 }
 
 /// Tracks native builds and retains failed attempts until their retry deadline.
@@ -268,7 +446,7 @@ impl WindowBuilds {
         }
     }
 
-    fn begin(&self, record: &WindowRecord, gateway: bool) -> bool {
+    fn begin(&self, record: &WindowRecord, gateway: bool) -> Option<u64> {
         let label = native_label(record);
         let key = RemoteLaunchKey::from_record(record, gateway);
         let mut pending = self.pending.lock().unwrap();
@@ -278,8 +456,10 @@ impl WindowBuilds {
                 .get(&label)
                 .is_some_and(|entry| !entry.should_retry(&key))
         {
-            return false;
+            return None;
         }
+        pending.next_build_token = pending.next_build_token.saturating_add(1);
+        let build_token = pending.next_build_token;
         pending.entries.insert(
             label,
             RemoteLaunch {
@@ -287,13 +467,51 @@ impl WindowBuilds {
                 loaded: None,
                 attempted_at: tokio::time::Instant::now(),
                 phase: LaunchPhase::InFlight,
+                ticket: None,
+                retry_now: false,
+                incarnation: None,
+                dispatched: false,
+                prior_phase: LaunchPhase::InFlight,
+                build_token,
+                approved_reload: None,
+                reload_ack: None,
             },
         );
-        true
+        Some(build_token)
     }
 
+    fn current_token(&self, label: &str) -> Option<u64> {
+        self.pending
+            .lock()
+            .unwrap()
+            .entries
+            .get(label)
+            .map(|entry| entry.build_token)
+    }
+
+    #[cfg(test)]
     fn remove(&self, label: &str) {
         self.pending.lock().unwrap().entries.remove(label);
+    }
+
+    /// Remove `label`'s build marker only when its minted token still matches
+    /// `expected_token`, preventing stale close or sealed-open cleanup from
+    /// removing a newer build attempt.
+    fn remove_if_token(&self, label: &str, expected_token: Option<u64>) -> bool {
+        let Some(expected) = expected_token else {
+            return false;
+        };
+        let mut pending = self.pending.lock().unwrap();
+        if pending
+            .entries
+            .get(label)
+            .is_some_and(|entry| entry.build_token == expected)
+        {
+            pending.entries.remove(label);
+            true
+        } else {
+            false
+        }
     }
 
     fn contains(&self, label: &str) -> bool {
@@ -324,15 +542,37 @@ impl WindowBuilds {
         self.view.wake();
     }
 
-    fn complete(&self, label: &str, result: Result<(), String>) {
+    /// Drop a sealed build marker without transitioning to `LaunchPhase::Waiting`
+    /// or arming the 15 s retry timer.
+    fn drop_sealed(&self, label: &str, build_token: Option<u64>) {
+        let mut pending = self.pending.lock().unwrap();
+        let matches = match (pending.entries.get(label), build_token) {
+            (Some(entry), Some(expected)) => entry.build_token == expected,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            pending.entries.remove(label);
+        }
+    }
+
+    fn complete(&self, label: &str, result: BuildOutcome) {
+        self.complete_with_token(label, None, result);
+    }
+
+    fn complete_with_token(&self, label: &str, build_token: Option<u64>, result: BuildOutcome) {
         let error = match result {
             // Only a devserver watcher retires, and its builds settle through
             // `remote_completion`, which acts on what landing answers.
-            Ok(()) => {
-                self.land(label);
+            BuildOutcome::Built => {
+                self.land_with_token(label, build_token, || {});
                 return;
             }
-            Err(error) => error,
+            BuildOutcome::Sealed => {
+                self.drop_sealed(label, build_token);
+                return;
+            }
+            BuildOutcome::Failed(error) => error,
         };
         let mut pending = self.pending.lock().unwrap();
         if pending.retired.is_some() {
@@ -341,6 +581,9 @@ impl WindowBuilds {
         let Some(attempt) = pending.entries.get_mut(label) else {
             return;
         };
+        if build_token.is_some_and(|expected| attempt.build_token != expected) {
+            return;
+        }
         attempt.phase = LaunchPhase::Waiting;
         drop(pending);
         tracing::warn!(window = %label, %error, "window watcher: opening a window failed");
@@ -351,39 +594,73 @@ impl WindowBuilds {
     /// longer wants that window: a disconnect retired it first, and its
     /// sweep closed the windows before this one existed. Ordinary windows
     /// can survive a keep-windows stop; tmux windows require a live feed.
-    fn land(&self, label: &str) -> bool {
+    /// Runs `before_nudge` once the build is confirmed wanted and before
+    /// notifying waiters so incarnation stamping is visible to the first
+    /// post-build reconcile.
+    fn land_with_token(
+        &self,
+        label: &str,
+        build_token: Option<u64>,
+        before_nudge: impl FnOnce(),
+    ) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if pending.retired.is_some() {
-            return pending.kept_builds.remove(label);
+            return self.view.accepts_build(false) && pending.kept_builds.remove(label);
         }
-        let wanted = pending.entries.remove(label).is_some();
+        let wanted = match (pending.entries.get(label), build_token) {
+            (Some(entry), Some(expected)) => {
+                entry.build_token == expected && self.view.accepts_build(entry.key.tmux)
+            }
+            (Some(entry), None) => self.view.accepts_build(entry.key.tmux),
+            (None, _) => false,
+        };
+        if wanted {
+            pending.entries.remove(label);
+        }
         drop(pending);
+        if wanted {
+            before_nudge();
+        }
         self.nudge.notify_waiters();
         wanted
     }
 
+    #[cfg(test)]
     fn completion(&self, label: String) -> BuildCompletion {
+        self.completion_with_token(label, None)
+    }
+
+    fn completion_with_token(&self, label: String, build_token: Option<u64>) -> BuildCompletion {
         let builds = self.clone();
-        Box::new(move |result| builds.complete(&label, result))
+        Box::new(move |result| builds.complete_with_token(&label, build_token, result))
     }
 
     /// The completion of a remote build. It runs on the main thread once the
-    /// builder installed the window or failed; `destroy` removes an installed
-    /// window the watcher no longer wants.
+    /// builder installed the window, dropped it under seal, or failed;
+    /// `on_built` stamps the live incarnation before the nudge fires,
+    /// `on_sealed` clears unbuilt launch state without arming failure backoff,
+    /// and `destroy` removes an installed window the watcher no longer wants.
     fn remote_completion(
         &self,
         label: String,
+        build_token: Option<u64>,
         fail: impl FnOnce(String) + Send + 'static,
+        on_built: impl FnOnce() + Send + 'static,
+        on_sealed: impl FnOnce() + Send + 'static,
         destroy: impl FnOnce() + Send + 'static,
     ) -> BuildCompletion {
         let builds = self.clone();
         Box::new(move |result| match result {
-            Ok(()) => {
-                if !builds.land(&label) {
+            BuildOutcome::Built => {
+                if !builds.land_with_token(&label, build_token, on_built) {
                     destroy();
                 }
             }
-            Err(error) => fail(error),
+            BuildOutcome::Sealed => {
+                builds.drop_sealed(&label, build_token);
+                on_sealed();
+            }
+            BuildOutcome::Failed(error) => fail(error),
         })
     }
 }
@@ -399,6 +676,31 @@ fn holds_window(record: &WindowRecord, tag: Option<&str>) -> bool {
         (Some(holders), Some(tag)) => holders.iter().any(|holder| holder.as_str() == tag),
         _ => record.connected,
     }
+}
+
+/// Snapshot the prior loaded key and phase before overwriting an entry in
+/// `begin_remote`, carrying forward `prior_phase` across superseded `InFlight`
+/// attempts and promoting already-dispatched attempts to `Applied`.
+fn prior_launch_snapshot(prior: Option<&RemoteLaunch>) -> (Option<RemoteLaunchKey>, LaunchPhase) {
+    match prior {
+        Some(entry) if entry.phase == LaunchPhase::InFlight && entry.dispatched => {
+            (Some(entry.key.clone()), LaunchPhase::Applied)
+        }
+        Some(entry) if entry.phase == LaunchPhase::InFlight => {
+            (entry.loaded.clone(), entry.prior_phase)
+        }
+        Some(entry) => (entry.loaded.clone(), entry.phase),
+        None => (None, LaunchPhase::Waiting),
+    }
+}
+
+/// A refresh the launch table admitted for dispatch: why it navigates, the
+/// Reload identity the navigation must still match, and the handle that
+/// reports the dispatch to a waiting preflight.
+struct AdmittedRefresh {
+    retarget: Retarget,
+    expected_reload_target: Option<ReloadTargetIdentity>,
+    reload_ack: Option<ReloadDispatchHandle>,
 }
 
 impl RemoteLaunches {
@@ -428,6 +730,7 @@ impl RemoteLaunches {
     /// loaded with the attempt's key and its tag is among the record's live
     /// holders. A feed without a list or a desktop without a tag falls back
     /// to `connected`. Another client's socket alone cannot end this retry.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn admit(
         &self,
         record: &WindowRecord,
@@ -435,6 +738,19 @@ impl RemoteLaunches {
         reload: bool,
         present: bool,
     ) -> Option<Retarget> {
+        self.admit_for_target(record, gateway, reload, present, None, |_| true)
+            .map(|(retarget, _)| retarget)
+    }
+
+    fn admit_for_target(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        reload: bool,
+        present: bool,
+        incoming_reload_target: Option<ReloadTargetIdentity>,
+        mut reload_matches: impl FnMut(ReloadTargetIdentity) -> bool,
+    ) -> Option<(Retarget, Option<ReloadTargetIdentity>)> {
         if !present {
             return None;
         }
@@ -445,7 +761,98 @@ impl RemoteLaunches {
         {
             return None;
         }
-        Some(retarget)
+        match retarget {
+            Retarget::Requested => Some((Retarget::Requested, incoming_reload_target)),
+            Retarget::Changed => Some((
+                Retarget::Changed,
+                if reload { incoming_reload_target } else { None },
+            )),
+            Retarget::Retry => {
+                let label = native_label(record);
+                // Read any stored reload identity before checking `reload_matches`
+                // so `RemoteLaunches.0` never nests with the preflight registry.
+                let stored = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .get(&label)
+                    .and_then(|entry| entry.approved_reload);
+                if let Some(expected) = stored {
+                    if !reload_matches(expected) {
+                        self.retire_stale_reload(&label, expected);
+                        return None;
+                    }
+                    Some((Retarget::Retry, Some(expected)))
+                } else {
+                    Some((Retarget::Retry, None))
+                }
+            }
+        }
+    }
+
+    /// Admit one refresh of a live window together with the user Reload it
+    /// may carry. `reload_matches` says whether a window may still take a
+    /// Reload approved for an identity. A Reload that no longer matches is
+    /// dropped here, and its dispatch handle with it, so a preflight waiting
+    /// on it restores its page.
+    fn admit_refresh(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        present: bool,
+        reload: Option<ReloadRequest>,
+        mut reload_matches: impl FnMut(Option<ReloadTargetIdentity>) -> bool,
+    ) -> Option<AdmittedRefresh> {
+        let (reload_admitted, incoming_target, reload_ack) = match reload {
+            Some(ReloadRequest { target, ack }) if reload_matches(target) => (true, target, ack),
+            Some(_) => {
+                tracing::debug!(
+                    window = %native_label(record),
+                    "window watcher: ignoring stale remote Reload handoff"
+                );
+                (false, None, None)
+            }
+            None => (false, None, None),
+        };
+        let (retarget, expected_reload_target) = self.admit_for_target(
+            record,
+            gateway,
+            reload_admitted,
+            present,
+            incoming_target,
+            |expected| reload_matches(Some(expected)),
+        )?;
+        Some(AdmittedRefresh {
+            retarget,
+            expected_reload_target,
+            reload_ack,
+        })
+    }
+
+    /// Retire a waiting reload attempt whose approved target identity or
+    /// commit deadline no longer matches so it never navigates a replacement
+    /// document or runs past its deadline.
+    fn retire_stale_reload(&self, label: &str, stale: ReloadTargetIdentity) {
+        let mut state = self.0.lock().unwrap();
+        if state.entries.get(label).is_some_and(|entry| {
+            entry.phase == LaunchPhase::Waiting && entry.approved_reload == Some(stale)
+        }) {
+            state.retire_reload_attempt(label);
+        }
+    }
+
+    /// Retire an in-flight attempt whose dispatch was refused as stale or
+    /// expired while its ticket remained current.
+    fn retire_rejected_reload(&self, label: &str) {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .entries
+            .get(label)
+            .is_some_and(|entry| entry.phase == LaunchPhase::InFlight)
+        {
+            state.retire_reload_attempt(label);
+        }
     }
 
     /// End a waiting attempt only if this webview was loaded with its key.
@@ -457,34 +864,168 @@ impl RemoteLaunches {
                 && attempt.phase == LaunchPhase::Waiting
                 && attempt.loaded.as_ref() == Some(&next)
             {
+                drop(attempt.reload_ack.take());
+                attempt.approved_reload = None;
                 attempt.phase = LaunchPhase::Applied;
+                attempt.retry_now = false;
                 return true;
             }
         }
         false
     }
 
+    /// Record the live native incarnation on `label`'s launch entry once the
+    /// window build lands, before the watch loop is nudged.
+    fn stamp_incarnation(&self, label: &str, incarnation: Option<u64>) {
+        let Some(incarnation) = incarnation else {
+            return;
+        };
+        let mut state = self.0.lock().unwrap();
+        if let Some(attempt) = state.entries.get_mut(label) {
+            attempt.incarnation = Some(incarnation);
+        }
+    }
+
+    fn may_dispatch(&self, label: &str, ticket: &serve::RetargetTicket) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get(label)
+            .is_some_and(|attempt| {
+                attempt.phase == LaunchPhase::InFlight
+                    && attempt.ticket.as_ref() == Some(ticket)
+                    && attempt
+                        .reload_ack
+                        .as_ref()
+                        .is_none_or(|ack| !ack.is_closed())
+            })
+    }
+
+    /// Mark an in-flight retarget attempt as having dispatched navigation on
+    /// the webview. Invoked inside `RetargetTickets::with_current` so
+    /// `RetargetTickets.0 -> RemoteLaunches.0` lock order holds and a later
+    /// cancellation settles the attempt to `loaded = Some(key), Applied`.
+    fn mark_dispatched(&self, label: &str, ticket: serve::RetargetTicket) {
+        let ack = {
+            let mut state = self.0.lock().unwrap();
+            let Some(attempt) = state.entries.get_mut(label) else {
+                return;
+            };
+            if attempt.phase == LaunchPhase::InFlight && attempt.ticket.as_ref() == Some(&ticket) {
+                attempt.dispatched = true;
+                attempt.approved_reload = None;
+                attempt.reload_ack.take()
+            } else {
+                None
+            }
+        };
+        if let Some(ack) = ack {
+            ack.ack_navigated();
+        }
+    }
+
+    fn settle_sealed(&self, label: &str) {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .entries
+            .get(label)
+            .is_some_and(|entry| entry.phase == LaunchPhase::InFlight)
+        {
+            state.settle_aborted(label);
+        }
+    }
+
+    /// Settle every `InFlight` attempt whose ticket is no longer current.
+    /// Acquires `RetargetTickets.0 -> RemoteLaunches.0` to match the lock
+    /// order of `begin_remote`, `fail`, and `finish_retarget`.
+    fn settle_canceled(&self, tickets: &serve::RetargetTickets) {
+        tickets.with_lock(|is_current| {
+            let mut state = self.0.lock().unwrap();
+            let canceled: Vec<String> = state
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.phase == LaunchPhase::InFlight
+                        && entry
+                            .ticket
+                            .as_ref()
+                            .is_some_and(|ticket| !is_current(ticket))
+                })
+                .map(|(label, _)| label.clone())
+                .collect();
+            for label in canceled {
+                state.settle_aborted(&label);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn begin_remote(
         &self,
         record: &WindowRecord,
         gateway: bool,
         retarget: bool,
         tickets: &serve::RetargetTickets,
-    ) -> Option<serve::RetargetTicket> {
+        is_sealed: impl Fn() -> bool,
+        live_incarnation: impl Fn() -> Option<u64>,
+        build_token: Option<u64>,
+        builds: &WindowBuilds,
+    ) -> Option<Option<serve::RetargetTicket>> {
+        self.begin_remote_with_reload(
+            record,
+            gateway,
+            retarget,
+            tickets,
+            is_sealed,
+            live_incarnation,
+            build_token,
+            builds,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_remote_with_reload(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        retarget: bool,
+        tickets: &serve::RetargetTickets,
+        is_sealed: impl Fn() -> bool,
+        live_incarnation: impl Fn() -> Option<u64>,
+        build_token: Option<u64>,
+        builds: &WindowBuilds,
+        approved_reload: Option<ReloadTargetIdentity>,
+        reload_ack: Option<ReloadDispatchHandle>,
+    ) -> Option<Option<serve::RetargetTicket>> {
         let label = native_label(record);
-        let ticket = retarget.then(|| tickets.begin(&label));
+        let ticket = if retarget {
+            Some(tickets.begin_for_view(&label, Some(Arc::clone(&builds.view)))?)
+        } else {
+            None
+        };
         // Reserve the deadline before URL resolution so completion order cannot
         // move an attempt's next eligible dispatch behind another window's.
         let remember = || {
+            // Check entity seal under `RetargetTickets.0 -> connection_admission`
+            // so a pre-seal refresh cannot race ticket cancellation and leave
+            // an admitted `InFlight` entry behind.
+            if is_sealed() {
+                return false;
+            }
+            let current_incarnation = live_incarnation();
             let mut state = self.0.lock().unwrap();
             if state.retired.is_some() {
-                return;
+                return false;
             }
             let key = RemoteLaunchKey::from_record(record, gateway);
-            let loaded = state
-                .entries
-                .get(&label)
-                .and_then(|entry| entry.loaded.clone());
+            let prior = state.entries.get(&label);
+            let (loaded, prior_phase) = prior_launch_snapshot(prior);
+            let incarnation =
+                current_incarnation.or_else(|| prior.and_then(|entry| entry.incarnation));
             state.entries.insert(
                 label.clone(),
                 RemoteLaunch {
@@ -496,15 +1037,32 @@ impl RemoteLaunches {
                     } else {
                         LaunchPhase::Applied
                     },
+                    ticket: ticket.clone(),
+                    retry_now: false,
+                    incarnation,
+                    dispatched: false,
+                    prior_phase,
+                    build_token: build_token.unwrap_or(0),
+                    approved_reload: if retarget { approved_reload } else { None },
+                    reload_ack: if retarget { reload_ack } else { None },
                 },
             );
+            true
         };
-        if let Some(ticket) = &ticket {
-            tickets.with_current(ticket, remember);
+        let admitted = if let Some(ticket) = &ticket {
+            tickets.with_current(ticket, remember)
         } else {
-            remember();
+            Some(remember())
+        };
+        if admitted != Some(true) {
+            if let Some(ticket) = &ticket {
+                tickets.cancel_if_current(ticket);
+            } else {
+                builds.remove_if_token(&label, build_token);
+            }
+            return None;
         }
-        ticket
+        Some(ticket)
     }
 
     fn forget(&self, label: &str) {
@@ -517,8 +1075,30 @@ impl RemoteLaunches {
             return;
         };
         attempt.phase = LaunchPhase::Waiting;
+        attempt.ticket = None;
+        attempt.retry_now = false;
+        attempt.dispatched = false;
         drop(state);
         builds.retry();
+    }
+
+    /// Settle a refused attempt. A user Reload that a preflight is waiting on
+    /// retires at once so the frozen page is restored now: the next timer try
+    /// would come at or after its commit deadline. Any other attempt waits
+    /// for that try and keeps its approved reload identity for it.
+    fn wait_or_retire_tracked_reload(&self, label: &str, builds: &WindowBuilds) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state
+                .entries
+                .get(label)
+                .is_some_and(|entry| entry.reload_ack.is_some())
+            {
+                state.retire_reload_attempt(label);
+                return;
+            }
+        }
+        self.wait(label, builds);
     }
 
     fn fail(
@@ -534,10 +1114,10 @@ impl RemoteLaunches {
             if retarget {
                 // A retarget does not own a concurrent open's marker.
                 tracing::warn!(window = %label, %error, "window watcher: retargeting a window failed");
-                self.wait(label, builds);
+                self.wait_or_retire_tracked_reload(label, builds);
             } else {
                 self.forget(label);
-                builds.complete(label, Err(error));
+                builds.complete(label, BuildOutcome::Failed(error));
             }
         };
         if let Some(ticket) = ticket {
@@ -572,6 +1152,12 @@ impl RemoteLaunches {
                     };
                     attempt.loaded = Some(attempt.key.clone());
                     attempt.phase = LaunchPhase::Applied;
+                    attempt.ticket = None;
+                    attempt.retry_now = false;
+                    attempt.dispatched = false;
+                    attempt.approved_reload = None;
+                    // Only the navigation turn may acknowledge a Reload.
+                    drop(attempt.reload_ack.take());
                     drop(state);
                     builds.retry();
                 });
@@ -579,10 +1165,19 @@ impl RemoteLaunches {
             Ok(serve::RetargetOutcome::NotReady) => {
                 tickets.with_current(ticket, || {
                     tracing::debug!(window = %label, "window watcher: target is not ready");
-                    self.wait(label, builds);
+                    self.wait_or_retire_tracked_reload(label, builds);
                 });
             }
-            Ok(serve::RetargetOutcome::Superseded) => {}
+            Ok(serve::RetargetOutcome::Superseded) => {
+                tickets.with_current(ticket, || {
+                    self.retire_rejected_reload(label);
+                });
+            }
+            Ok(serve::RetargetOutcome::Sealed) => {
+                tickets.with_current(ticket, || {
+                    self.settle_sealed(label);
+                });
+            }
             Err(e) => self.fail(label, true, tickets, Some(ticket), builds, e),
         }
     }
@@ -614,12 +1209,40 @@ impl RemoteLaunches {
         builds: &WindowBuilds,
         desired: &HashSet<String>,
         actual: &HashSet<String>,
+        mut live_incarnation: impl FnMut(&str) -> Option<u64>,
     ) {
-        self.0
-            .lock()
-            .unwrap()
-            .entries
-            .retain(|label, _| desired.contains(label) && actual.contains(label));
+        // Snapshot live incarnations before locking `self.0` so the registry
+        // and launch-table mutexes never nest.
+        let present_labels: Vec<String> = {
+            let state = self.0.lock().unwrap();
+            state
+                .entries
+                .keys()
+                .filter(|label| actual.contains(*label))
+                .cloned()
+                .collect()
+        };
+        let incarnations: HashMap<String, Option<u64>> = present_labels
+            .into_iter()
+            .map(|label| {
+                let inc = live_incarnation(&label);
+                (label, inc)
+            })
+            .collect();
+        self.0.lock().unwrap().entries.retain(|label, entry| {
+            if !actual.contains(label) {
+                return false;
+            }
+            let current = incarnations.get(label).copied().flatten();
+            match (entry.incarnation, current) {
+                (None, Some(inc)) => {
+                    entry.incarnation = Some(inc);
+                    true
+                }
+                (Some(recorded), Some(inc)) => recorded == inc,
+                (_, None) => true,
+            }
+        });
         builds
             .pending
             .lock()
@@ -642,11 +1265,15 @@ impl RemoteLaunches {
     /// Hand a resolved open to the native builder. A close or a retirement
     /// during the resolution removed the in-flight marker, and building then
     /// would bring back a window the user just closed.
+    #[allow(clippy::too_many_arguments)]
     fn build_resolved(
         &self,
         label: &str,
+        build_token: Option<u64>,
         builds: &WindowBuilds,
         fail: impl FnOnce(String) + Clone + Send + 'static,
+        on_built: impl FnOnce() + Send + 'static,
+        on_sealed: impl FnOnce() + Send + 'static,
         destroy: impl FnOnce() + Send + 'static,
         build: impl FnOnce(BuildCompletion) -> Result<(), String>,
     ) {
@@ -654,11 +1281,47 @@ impl RemoteLaunches {
             self.forget(label);
             return;
         }
-        let completion = builds.remote_completion(label.to_string(), fail.clone(), destroy);
+        if build_token.is_some_and(|expected| builds.current_token(label) != Some(expected)) {
+            return;
+        }
+        let completion = builds.remote_completion(
+            label.to_string(),
+            build_token,
+            fail.clone(),
+            on_built,
+            on_sealed,
+            destroy,
+        );
         if let Err(error) = build(completion) {
             fail(error);
         }
     }
+}
+
+/// A successor (under the same devserver id or another devserver id serving
+/// the same library) can adopt an existing native surface in place.
+pub(crate) fn watcher_replaced_for_library(
+    state: &AppState,
+    view: &Arc<WatcherViewState>,
+    library_id: Option<&str>,
+) -> bool {
+    let library_owners = library_id
+        .filter(|lib| !lib.is_empty())
+        .map(|lib| state.devserver_feed.devserver_ids_for_library(lib))
+        .unwrap_or_default();
+    let views = state
+        .devserver_watcher_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let replaced_by_id = view
+        .devserver_id()
+        .and_then(|id| views.get(id))
+        .is_some_and(|current| !Arc::ptr_eq(current, view));
+    let replaced_by_library = library_owners
+        .iter()
+        .filter_map(|id| views.get(id))
+        .any(|current| !Arc::ptr_eq(current, view));
+    replaced_by_id || replaced_by_library
 }
 
 /// The Tauri native-window surface: opens windows via the shared SPA builder,
@@ -667,6 +1330,8 @@ impl RemoteLaunches {
 struct TauriNativeSurface {
     app: AppHandle,
     opener: WindowOpener,
+    devserver_id: Option<String>,
+    gateway_id: Option<String>,
     builds: WindowBuilds,
     /// Last launch-only state used for remote devserver windows. A devserver
     /// restart keeps the same `{library_id}::{window_id}` label but rotates the
@@ -683,6 +1348,15 @@ struct TauriNativeSurface {
 }
 
 impl TauriNativeSurface {
+    fn is_sealed(&self) -> bool {
+        let state = self.app.state::<Arc<AppState>>();
+        is_entity_sealed(
+            &state,
+            self.devserver_id.as_deref(),
+            self.gateway_id.as_deref(),
+        )
+    }
+
     /// Open or retarget a remote window off the reconcile path. Resolve the raw
     /// tenant URL or gateway URL, reusing a fresh gateway session or refreshing
     /// a stale one, then install that session before building or navigating.
@@ -697,7 +1371,13 @@ impl TauriNativeSurface {
     /// A vanished retarget never builds a window: authoritative
     /// reconciliation owns reopening, subject to the current visibility and
     /// pending-delete state.
-    fn navigate_remote(&self, record: &WindowRecord, retarget: Option<Retarget>) {
+    fn navigate_remote(
+        &self,
+        record: &WindowRecord,
+        retarget: Option<Retarget>,
+        expected_reload_target: Option<ReloadTargetIdentity>,
+        reload_ack: Option<ReloadDispatchHandle>,
+    ) {
         let WindowOpener::Remote { conn } = &self.opener else {
             return;
         };
@@ -710,9 +1390,24 @@ impl TauriNativeSurface {
         let builds = self.builds.clone();
         let remote_launches = Arc::clone(&self.remote_launches);
         let label = native_label(&record);
+        let build_token = (!retarget).then(|| builds.current_token(&label)).flatten();
+        let devserver_id = self.devserver_id.clone();
+        let gateway_id = self.gateway_id.clone();
         let state = Arc::clone(self.app.state::<Arc<AppState>>().inner());
-        let ticket =
-            remote_launches.begin_remote(&record, gateway, retarget, &state.retarget_tickets);
+        let Some(ticket) = remote_launches.begin_remote_with_reload(
+            &record,
+            gateway,
+            retarget,
+            &state.retarget_tickets,
+            || is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()),
+            || state.close_preflight.registry.current_incarnation(&label),
+            build_token,
+            &builds,
+            expected_reload_target,
+            reload_ack,
+        ) else {
+            return;
+        };
         tauri::async_runtime::spawn(async move {
             let fail = {
                 let remote_launches = Arc::clone(&remote_launches);
@@ -731,6 +1426,28 @@ impl TauriNativeSurface {
                     );
                 }
             };
+            if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) {
+                if let Some(ticket) = ticket.as_ref() {
+                    remote_launches.finish_retarget(
+                        &label,
+                        &state.retarget_tickets,
+                        ticket,
+                        &builds,
+                        Ok(serve::RetargetOutcome::Sealed),
+                    );
+                } else {
+                    builds.drop_sealed(&label, build_token);
+                    if state
+                        .close_preflight
+                        .registry
+                        .current_incarnation(&label)
+                        .is_none()
+                    {
+                        remote_launches.forget(&label);
+                    }
+                }
+                return;
+            }
             if crate::native_close::eligible_terminal(&record) {
                 let snapshot = match state.devserver_feed.native_terminal_snapshot(&record) {
                     Ok(snapshot) => snapshot,
@@ -767,6 +1484,22 @@ impl TauriNativeSurface {
             );
             if let Some(reason) = reason {
                 let ticket = ticket.as_ref().expect("retarget ticket");
+                if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) {
+                    remote_launches.finish_retarget(
+                        &label,
+                        &state.retarget_tickets,
+                        ticket,
+                        &builds,
+                        Ok(serve::RetargetOutcome::Sealed),
+                    );
+                    return;
+                }
+                let launches_for_mark = Arc::clone(&remote_launches);
+                let label_for_mark = label.clone();
+                let ticket_for_mark = ticket.clone();
+                let state_for_nav = Arc::clone(&state);
+                let ds_for_nav = devserver_id.clone();
+                let gw_for_nav = gateway_id.clone();
                 remote_launches
                     .run_retarget(
                         &label,
@@ -779,8 +1512,30 @@ impl TauriNativeSurface {
                             let app = &app;
                             let record = &record;
                             async move {
+                                if is_entity_sealed(
+                                    &state_for_nav,
+                                    ds_for_nav.as_deref(),
+                                    gw_for_nav.as_deref(),
+                                ) {
+                                    return Ok(serve::RetargetOutcome::Sealed);
+                                }
+                                let pending = Arc::clone(&launches_for_mark);
+                                let ready = move |label: &str, ticket: &serve::RetargetTicket| {
+                                    pending.may_dispatch(label, ticket)
+                                };
+                                let mark = move || {
+                                    launches_for_mark
+                                        .mark_dispatched(&label_for_mark, ticket_for_mark);
+                                };
                                 serve::retarget_watched_remote_window(
-                                    app, &url, record, ticket, raise,
+                                    app,
+                                    &url,
+                                    record,
+                                    ticket,
+                                    raise,
+                                    expected_reload_target,
+                                    ready,
+                                    mark,
                                 )
                                 .await
                             }
@@ -793,6 +1548,44 @@ impl TauriNativeSurface {
                 Ok(url) => url,
                 Err(e) => return fail(e),
             };
+            if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) {
+                builds.drop_sealed(&label, build_token);
+                if state
+                    .close_preflight
+                    .registry
+                    .current_incarnation(&label)
+                    .is_none()
+                {
+                    remote_launches.forget(&label);
+                }
+                return;
+            }
+            // Stamp the newly built incarnation before `builds.land` nudges so
+            // the first post-build reconcile retains this launch entry.
+            let on_built = {
+                let remote_launches = Arc::clone(&remote_launches);
+                let state = Arc::clone(&state);
+                let label = label.clone();
+                move || {
+                    let inc = state.close_preflight.registry.current_incarnation(&label);
+                    remote_launches.stamp_incarnation(&label, inc);
+                }
+            };
+            let on_sealed = {
+                let remote_launches = Arc::clone(&remote_launches);
+                let state = Arc::clone(&state);
+                let label = label.clone();
+                move || {
+                    if state
+                        .close_preflight
+                        .registry
+                        .current_incarnation(&label)
+                        .is_none()
+                    {
+                        remote_launches.forget(&label);
+                    }
+                }
+            };
             // The completion runs on the main thread, where the window it
             // destroys was just built.
             let destroy = {
@@ -804,9 +1597,25 @@ impl TauriNativeSurface {
                     }
                 }
             };
-            remote_launches.build_resolved(&label, &builds, fail, destroy, |completion| {
-                serve::open_watched_remote_window(&app, &url, &conn.name, &record, completion)
-            });
+            remote_launches.build_resolved(
+                &label,
+                build_token,
+                &builds,
+                fail,
+                on_built,
+                on_sealed,
+                destroy,
+                |completion| {
+                    serve::open_watched_remote_window(
+                        &app,
+                        &url,
+                        &conn.name,
+                        &record,
+                        Arc::clone(&builds.view),
+                        completion,
+                    )
+                },
+            );
         });
     }
 
@@ -818,6 +1627,9 @@ impl TauriNativeSurface {
     /// Open section (which reads the live title). Idempotent: it compares before
     /// writing, so the common reconcile -- nothing changed -- touches nothing.
     fn sync_title(&self, record: &WindowRecord) {
+        if self.is_sealed() {
+            return;
+        }
         let label = native_label(record);
         let devserver_name = match &self.opener {
             WindowOpener::Remote { conn } => Some(conn.name.clone()),
@@ -830,12 +1642,17 @@ impl TauriNativeSurface {
         let kind = serve::watched_window_kind(record).unwrap_or("workspace");
         let app = self.app.clone();
         let applied_titles = Arc::clone(&self.applied_titles);
+        let devserver_id = self.devserver_id.clone();
+        let gateway_id = self.gateway_id.clone();
         // Tauri window mutation (and `title()`) must run on the main thread.
         let _ = self.app.clone().run_on_main_thread(move || {
+            let state = app.state::<Arc<AppState>>();
+            if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) {
+                return;
+            }
             let Some(window) = app.get_webview_window(&label) else {
                 return;
             };
-            let state = app.state::<Arc<AppState>>();
             // Already correct -- the build path composed it. Record that so the
             // next reconcile skips this round trip.
             let visible_title = crate::privacy::window_title(&state, &label, &desired);
@@ -873,16 +1690,40 @@ impl TauriNativeSurface {
 
 impl NativeSurface for TauriNativeSurface {
     fn retain_attempts(&self, desired: &HashSet<String>, actual: &HashSet<String>) {
-        self.remote_launches
-            .retain_attempts(&self.builds, desired, actual);
+        let state = self.app.state::<Arc<AppState>>();
+        let sealed = is_entity_sealed(
+            &state,
+            self.devserver_id.as_deref(),
+            self.gateway_id.as_deref(),
+        );
+        retain_surface_attempts(
+            sealed,
+            &self.remote_launches,
+            &self.builds,
+            &state.retarget_tickets,
+            desired,
+            actual,
+            |label| state.close_preflight.registry.current_incarnation(label),
+        );
     }
 
     fn retry_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.is_sealed() {
+            return None;
+        }
+        let state = self.app.state::<Arc<AppState>>();
+        self.remote_launches
+            .settle_canceled(&state.retarget_tickets);
         self.remote_launches.retry_deadline(&self.builds)
     }
 
     fn retire(&self, stop: WatchLoopStop) {
-        self.remote_launches.retire(&self.builds, stop);
+        // The stopped view invalidates all its tickets. Let any dispatch
+        // already inside the lock settle before dropping the waiters.
+        let state = self.app.state::<Arc<AppState>>();
+        state
+            .retarget_tickets
+            .with_lock(|_| self.remote_launches.retire(&self.builds, stop));
     }
 
     fn open_labels(&self, library_id: &str) -> HashSet<String> {
@@ -897,12 +1738,15 @@ impl NativeSurface for TauriNativeSurface {
     }
 
     fn open(&self, record: &WindowRecord) {
+        if self.is_sealed() {
+            return;
+        }
         // Mark the label in-flight BEFORE dispatching the (async) build, so a
         // reconcile that runs before the build lands won't re-open it.
         let label = native_label(record);
-        if !self.builds.begin(record, self.opener.is_gateway()) {
+        let Some(build_token) = self.builds.begin(record, self.opener.is_gateway()) else {
             return;
-        }
+        };
         let state = self.app.state::<Arc<AppState>>();
         let identity = state.native_closes.identity(&label);
         let mut record = record.clone();
@@ -916,7 +1760,11 @@ impl NativeSurface for TauriNativeSurface {
             match claim {
                 Ok(claim) => record.native_terminal = Some(claim),
                 Err(error) => {
-                    self.builds.complete(&label, Err(error));
+                    self.builds.complete_with_token(
+                        &label,
+                        Some(build_token),
+                        BuildOutcome::Failed(error),
+                    );
                     return;
                 }
             }
@@ -925,21 +1773,37 @@ impl NativeSurface for TauriNativeSurface {
             // The local builder dispatches to the Tauri main thread
             // internally, so this returns promptly.
             WindowOpener::Local { addr } => {
-                let completion = self.builds.completion(label.clone());
+                let completion = self
+                    .builds
+                    .completion_with_token(label.clone(), Some(build_token));
                 if let Err(error) =
                     serve::open_watched_local_window(&self.app, *addr, &record, completion)
                 {
-                    self.builds.complete(&label, Err(error));
+                    self.builds.complete_with_token(
+                        &label,
+                        Some(build_token),
+                        BuildOutcome::Failed(error),
+                    );
                 }
             }
             // Remote builds resolve their navigation URL asynchronously
             // first (a gateway mint is an HTTP round trip); the in-flight
             // marker covers the whole gap.
-            WindowOpener::Remote { .. } => self.navigate_remote(&record, None),
+            WindowOpener::Remote { .. } => self.navigate_remote(&record, None, None, None),
         }
     }
 
     fn refresh(&self, record: &WindowRecord, reload: bool) {
+        self.refresh_with_reload_target(record, reload.then(|| ReloadRequest::untracked(None)));
+    }
+
+    fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
+        if self.is_sealed() {
+            return;
+        }
+        let state = self.app.state::<Arc<AppState>>();
+        self.remote_launches
+            .settle_canceled(&state.retarget_tickets);
         // The caption is editable while the window is open, so every reconcile
         // reconciles the OS title too -- for local windows as well, which are
         // otherwise refreshed only for a Reload.
@@ -951,46 +1815,248 @@ impl NativeSurface for TauriNativeSurface {
         {
             let label = native_label(record);
             let app = self.app.clone();
+            let devserver_id = self.devserver_id.clone();
+            let gateway_id = self.gateway_id.clone();
             let _ = self.app.run_on_main_thread(move || {
+                let state = app.state::<Arc<AppState>>();
+                if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) {
+                    return;
+                }
                 if let Some(window) = app.get_webview_window(&label) {
                     let _ = window.eval("window.dispatchEvent(new Event('chan:terminal-exit'))");
                 }
             });
         }
         if let WindowOpener::Local { addr } = &self.opener {
-            refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log);
+            refresh_local_window_for_target(
+                &self.app,
+                *addr,
+                record,
+                reload,
+                reload_in_page_or_log,
+            );
             return;
         }
         let label = native_label(record);
         let present = self.app.get_webview_window(&label).is_some();
-        if let Some(retarget) =
-            self.remote_launches
-                .admit(record, self.opener.is_gateway(), reload, present)
-        {
-            self.navigate_remote(record, Some(retarget));
+        if let Some(admitted) = self.remote_launches.admit_refresh(
+            record,
+            self.opener.is_gateway(),
+            present,
+            reload,
+            |expected| reload_target_matches(&state, &label, expected),
+        ) {
+            self.navigate_remote(
+                record,
+                Some(admitted.retarget),
+                admitted.expected_reload_target,
+                admitted.reload_ack,
+            );
         }
     }
 
     fn close(&self, label: &str) {
-        // No longer in-flight (also covers a close before the build landed).
-        self.builds.remove(label);
-        self.remote_launches.forget(label);
-        // A rebuilt window at this label starts from whatever the build path
-        // composes, so a remembered title must not outlive the window.
-        self.applied_titles.lock().unwrap().remove(label);
-        // Destroying a window must run on the Tauri main thread.
+        let state = self.app.state::<Arc<AppState>>();
+        let sealed = is_entity_sealed(
+            &state,
+            self.devserver_id.as_deref(),
+            self.gateway_id.as_deref(),
+        );
+        let current_incarnation = state.close_preflight.registry.current_incarnation(label);
+        let Some((expected_incarnation, expected_build_token)) = begin_surface_close(
+            sealed,
+            label,
+            current_incarnation,
+            &self.builds,
+            &self.remote_launches,
+            &self.applied_titles,
+        ) else {
+            return;
+        };
+        // Destroying a live window must run on the Tauri main thread; defer
+        // launch-table cleanup until destroy passes seal and incarnation checks
+        // so a pre-seal close suppressed at destroy never drops loaded keys.
         let app = self.app.clone();
         let dispatch = self.app.clone();
         let label_owned = label.to_string();
+        let builds = self.builds.clone();
+        let remote_launches = Arc::clone(&self.remote_launches);
+        let applied_titles = Arc::clone(&self.applied_titles);
+        let devserver_id = self.devserver_id.clone();
+        let gateway_id = self.gateway_id.clone();
         let result = dispatch.run_on_main_thread(move || {
-            if let Some(window) = app.get_webview_window(&label_owned) {
-                let _ = window.destroy();
+            let state = app.state::<Arc<AppState>>();
+            let sealed = is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref());
+            let current_incarnation = state
+                .close_preflight
+                .registry
+                .current_incarnation(&label_owned);
+            let window = app.get_webview_window(&label_owned);
+            let window_present = window.is_some();
+            let library_id = label_owned.split_once("::").map(|(lib, _)| lib);
+            if watcher_replaced_for_library(&state, &builds.view, library_id) {
+                return;
             }
+            finish_surface_close_on_main(
+                sealed,
+                &label_owned,
+                expected_incarnation,
+                expected_build_token,
+                current_incarnation,
+                window_present,
+                &builds,
+                &remote_launches,
+                &applied_titles,
+                || window.is_some_and(|w| destroy_watched_window(&w)),
+            );
         });
         if let Err(e) = result {
-            tracing::warn!(window = %label, error = %e, "window watcher: closing a local window failed");
+            tracing::warn!(window = %label, error = %e, "window watcher: closing a window failed");
         }
     }
+}
+
+/// A graceful close owns the window until its destruction barrier settles.
+/// The watcher can wake both before and after CloseRequested is consumed.
+/// Kept-inert surfaces also close gracefully so their recovery copies flush
+/// before teardown.
+fn destroy_watched_window<R: Runtime>(window: &WebviewWindow<R>) -> bool {
+    let state = window.state::<Arc<AppState>>();
+    destroy_watched_window_with(
+        &state.close_preflight,
+        window.label(),
+        || window.close(),
+        || window.destroy().is_ok(),
+    )
+}
+
+pub(crate) fn destroy_watched_window_with<E>(
+    close_preflight: &crate::close_preflight::ClosePreflightState,
+    label: &str,
+    close_graceful: impl FnOnce() -> Result<(), E>,
+    destroy: impl FnOnce() -> bool,
+) -> bool {
+    if close_preflight.graceful_close_pending(label) {
+        return false;
+    }
+    if let Some((native_incarnation, started_gen)) =
+        close_preflight.claim_kept_inert_graceful_close(label)
+    {
+        close_preflight.mark_unprevented_close(label);
+        if close_graceful().is_ok() {
+            return true;
+        }
+        close_preflight.take_unprevented_close(label);
+        let destroyed = destroy();
+        if destroyed {
+            close_preflight.clear_kept_inert_surface(label, Some(native_incarnation));
+        } else {
+            close_preflight.reset_kept_inert_graceful_close(label, native_incarnation, started_gen);
+        }
+        return destroyed;
+    }
+    destroy()
+}
+
+/// Whether watcher admission is sealed by whole-app shutdown or an active
+/// per-devserver/per-gateway teardown seal.
+fn is_entity_sealed(
+    state: &AppState,
+    devserver_id: Option<&str>,
+    gateway_id: Option<&str>,
+) -> bool {
+    state.close_preflight.is_shutdown_admission_sealed()
+        || state
+            .close_preflight
+            .connection_admission
+            .is_entity_sealed(devserver_id, gateway_id)
+}
+
+/// Reconcile-time attempt retention shared by `TauriNativeSurface::retain_attempts`
+/// and tests.
+///
+/// No-ops while the surface's entity is sealed so a transient `!desired` or
+/// `!actual` observation during teardown preflight never drops loaded keys or
+/// in-flight retries.
+fn retain_surface_attempts(
+    sealed: bool,
+    remote_launches: &RemoteLaunches,
+    builds: &WindowBuilds,
+    tickets: &serve::RetargetTickets,
+    desired: &HashSet<String>,
+    actual: &HashSet<String>,
+    live_incarnation: impl FnMut(&str) -> Option<u64>,
+) {
+    if sealed {
+        return;
+    }
+    remote_launches.settle_canceled(tickets);
+    remote_launches.retain_attempts(builds, desired, actual, live_incarnation);
+}
+
+/// Entry-side close admission shared by `TauriNativeSurface::close` and tests.
+///
+/// Returns `None` while sealed (no-op) or when `current_incarnation` is `None`
+/// (not-yet-built window), in which case synchronous cleanup drops the build
+/// marker and remembered state immediately so `build_resolved` off the main
+/// thread never builds a closed window. Returns `Some((expected_incarnation,
+/// expected_build_token))` when a live window must defer cleanup to the main
+/// thread.
+fn begin_surface_close(
+    sealed: bool,
+    label: &str,
+    current_incarnation: Option<u64>,
+    builds: &WindowBuilds,
+    remote_launches: &RemoteLaunches,
+    applied_titles: &Mutex<HashMap<String, String>>,
+) -> Option<(u64, Option<u64>)> {
+    if sealed {
+        return None;
+    }
+    let expected_build_token = builds.current_token(label);
+    let Some(expected_incarnation) = current_incarnation else {
+        builds.remove_if_token(label, expected_build_token);
+        remote_launches.forget(label);
+        applied_titles.lock().unwrap().remove(label);
+        return None;
+    };
+    Some((expected_incarnation, expected_build_token))
+}
+
+/// Main-thread close admission and cleanup shared by
+/// `TauriNativeSurface::close` and tests.
+///
+/// Re-checks the entity seal and incarnation before destroying. Forgets
+/// launch, build, and title state only once `destroy` succeeds or the window is
+/// already absent with no newer incarnation.
+#[allow(clippy::too_many_arguments)]
+fn finish_surface_close_on_main(
+    sealed: bool,
+    label: &str,
+    expected_incarnation: u64,
+    expected_build_token: Option<u64>,
+    current_incarnation: Option<u64>,
+    window_present: bool,
+    builds: &WindowBuilds,
+    remote_launches: &RemoteLaunches,
+    applied_titles: &Mutex<HashMap<String, String>>,
+    destroy: impl FnOnce() -> bool,
+) -> bool {
+    if sealed || !builds.view.owns_incarnation(expected_incarnation) {
+        return false;
+    }
+    let matches_incarnation = current_incarnation == Some(expected_incarnation);
+    let already_gone_unreplaced = !window_present && current_incarnation.is_none();
+    if !matches_incarnation && !already_gone_unreplaced {
+        return false;
+    }
+    let should_forget = if window_present { destroy() } else { true };
+    if should_forget {
+        builds.remove_if_token(label, expected_build_token);
+        remote_launches.forget(label);
+        applied_titles.lock().unwrap().remove(label);
+    }
+    should_forget
 }
 
 /// A local window's share of a watcher pass beyond its title: it is navigated
@@ -1001,6 +2067,7 @@ impl NativeSurface for TauriNativeSurface {
 /// navigated (no target can be composed, or the navigation is refused) reloads
 /// the window with `in_page` instead. Generic over the runtime so that the
 /// mock runtime can drive it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn refresh_local_window<R: Runtime>(
     app: &AppHandle<R>,
     addr: SocketAddr,
@@ -1008,38 +2075,114 @@ fn refresh_local_window<R: Runtime>(
     reload: bool,
     in_page: impl FnOnce(&WebviewWindow<R>),
 ) {
-    if !reload {
+    refresh_local_window_on_main(
+        app,
+        addr,
+        record,
+        reload.then(|| ReloadRequest::untracked(None)),
+        |window| {
+            in_page(window);
+            true
+        },
+    );
+}
+
+fn refresh_local_window_for_target<R: Runtime>(
+    app: &AppHandle<R>,
+    addr: SocketAddr,
+    record: &WindowRecord,
+    reload: Option<ReloadRequest>,
+    in_page: impl FnOnce(&WebviewWindow<R>) -> bool + Send + 'static,
+) {
+    if reload.is_none() {
         return;
     }
-    let label = native_label(record);
-    match serve::reload_watched_local_window(app, addr, record) {
-        Ok(serve::RetargetOutcome::Navigated) => {}
-        Ok(outcome) => tracing::debug!(
-            window = %label,
-            ?outcome,
-            "window watcher: a local Reload navigated nothing"
-        ),
-        Err(error) => {
-            tracing::warn!(
-                window = %label,
-                %error,
-                "window watcher: navigating a local window for its Reload failed; reloading it in page"
-            );
-            if let Some(window) = app.get_webview_window(&label) {
-                in_page(&window);
-            }
-        }
+    let handle = app.clone();
+    let record = record.clone();
+    if let Err(error) = serve::queue_navigation(app, move || {
+        refresh_local_window_on_main(&handle, addr, &record, reload, in_page);
+    }) {
+        tracing::warn!(%error, "window watcher: scheduling a local Reload failed");
     }
 }
 
-/// The in-page reload a local window's Reload falls back to.
-fn reload_in_page_or_log<R: Runtime>(window: &WebviewWindow<R>) {
-    if let Err(error) = crate::reload_in_page(window) {
-        tracing::warn!(
-            window = %window.label(),
-            %error,
-            "window watcher: reloading a local window in page failed"
+fn refresh_local_window_on_main<R: Runtime>(
+    app: &AppHandle<R>,
+    addr: SocketAddr,
+    record: &WindowRecord,
+    reload: Option<ReloadRequest>,
+    in_page: impl FnOnce(&WebviewWindow<R>) -> bool,
+) {
+    let Some(ReloadRequest {
+        target: expected_target,
+        ack,
+    }) = reload
+    else {
+        return;
+    };
+    let label = native_label(record);
+    let state = app.state::<Arc<AppState>>();
+    if !reload_target_matches(&state, &label, expected_target) {
+        tracing::debug!(
+            window = %label,
+            "window watcher: ignoring stale local Reload handoff"
         );
+        return;
+    }
+    // The deadline check, the navigation and its acknowledgment share the
+    // retarget lock, which a preflight takes once it stops waiting, so a
+    // navigation it no longer waits for cannot start.
+    state.retarget_tickets.with_lock(|_| {
+        if ack.as_ref().is_some_and(ReloadDispatchHandle::is_closed) {
+            return;
+        }
+        match serve::reload_watched_local_window(app, addr, record, expected_target) {
+            Ok(serve::RetargetOutcome::Navigated) => {
+                if let Some(ack) = ack {
+                    ack.ack_navigated();
+                }
+            }
+            Ok(outcome) => tracing::debug!(
+                window = %label,
+                ?outcome,
+                "window watcher: a local Reload navigated nothing"
+            ),
+            Err(error) => {
+                if state.is_shutdown_admission_sealed()
+                    || state.close_preflight.is_draining_or_exiting()
+                    || !reload_target_matches(&state, &label, expected_target)
+                {
+                    return;
+                }
+                tracing::warn!(
+                    window = %label,
+                    %error,
+                    "window watcher: navigating a local window for its Reload failed; reloading it in page"
+                );
+                if let Some(window) = app.get_webview_window(&label) {
+                    if in_page(&window) {
+                        if let Some(ack) = ack {
+                            ack.ack_navigated();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The in-page reload a local window's Reload falls back to.
+fn reload_in_page_or_log<R: Runtime>(window: &WebviewWindow<R>) -> bool {
+    match crate::reload_in_page(window) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                window = %window.label(),
+                %error,
+                "window watcher: reloading a local window in page failed"
+            );
+            false
+        }
     }
 }
 
@@ -1060,6 +2203,8 @@ pub(crate) fn spawn_local_window_watcher(app: AppHandle, state: Arc<AppState>) {
     let surface = TauriNativeSurface {
         app,
         opener: WindowOpener::Local { addr },
+        devserver_id: None,
+        gateway_id: None,
         builds: WindowBuilds::new(Arc::clone(&change), Arc::clone(&view)),
         remote_launches: Arc::new(RemoteLaunches::default()),
         applied_titles: Arc::new(Mutex::new(HashMap::new())),
@@ -1097,12 +2242,25 @@ struct DevserverWindowFeed {
 /// One watcher's snapshot, shared with the launcher. Retired tasks retain
 /// only their own Arc, so a late frame cannot repopulate a disconnected feed,
 /// nor a late pong the reading of a later connection.
-#[derive(Default)]
 pub(crate) struct DevserverWindowSnapshot {
     pub windows: Vec<WindowRecord>,
     pub tmux_connections: Vec<chan_server::TmuxConnectionRecord>,
     /// The connection's health, read from the pongs of its feed sockets.
     pub health: ConnectionReading,
+    /// Whether this snapshot's tmux inventory has been hydrated from an
+    /// initial list fetch or live watch frame since the latest round started.
+    pub tmux_inventory_known: bool,
+}
+
+impl Default for DevserverWindowSnapshot {
+    fn default() -> Self {
+        Self {
+            windows: Vec::new(),
+            tmux_connections: Vec::new(),
+            health: ConnectionReading::default(),
+            tmux_inventory_known: true,
+        }
+    }
 }
 
 impl From<Vec<WindowRecord>> for DevserverWindowSnapshot {
@@ -1125,6 +2283,7 @@ impl DevserverWindowFeed {
         let mut set = self.snapshot.lock().unwrap();
         set.windows = windows;
         set.tmux_connections = tmux_connections;
+        set.tmux_inventory_known = true;
         self.live.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1134,6 +2293,7 @@ impl DevserverWindowFeed {
         let mut set = self.snapshot.lock().unwrap();
         set.windows.retain(|record| record.tmux.is_none());
         set.tmux_connections.clear();
+        set.tmux_inventory_known = false;
         self.live.store(false, std::sync::atomic::Ordering::Relaxed);
         drop(set);
         self.change.notify_one();
@@ -1493,6 +2653,29 @@ impl FeedRounds {
     }
 }
 
+/// Run `write`, a background task's write into `id`'s launcher state, only
+/// while the task still belongs to the connection it was started for: its
+/// `stop` not sent and `conn_gen` still `id`'s published generation.
+/// Retirement sends the stop and drops the generation under the admission
+/// lock, so the check and the write share that lock. `None`, writing nothing,
+/// once that connection is gone, whatever replaced it.
+fn write_for_generation<T>(
+    state: &AppState,
+    id: &str,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
+    write: impl FnOnce() -> T,
+) -> Option<T> {
+    state
+        .close_preflight
+        .connection_admission
+        .with_admission_locked(|| {
+            let current =
+                !(*stop.borrow()).is_stopped() && state.devservers.is_generation(id, conn_gen);
+            current.then(write)
+        })
+}
+
 /// Stream a devserver's window-set feed into `snapshot` + wake `change` on every
 /// push, reconnecting on a dropped socket until `cancel` fires. The server
 /// pushes a full snapshot on connect, so a drop self-heals on the next reconcile.
@@ -1510,6 +2693,7 @@ async fn run_devserver_window_feed(
     id: String,
     app: AppHandle,
     conn: DevserverConn,
+    conn_gen: u64,
     feed: DevserverWindowFeed,
     state: Arc<AppState>,
     mut cancel: watch::Receiver<DevserverWatcherStop>,
@@ -1522,6 +2706,7 @@ async fn run_devserver_window_feed(
     const WARN_EVERY: Duration = Duration::from_secs(5 * 60);
     let mut last_warn: Option<std::time::Instant> = None;
     let mut rounds = FeedRounds::default();
+    let stop = cancel.clone();
     loop {
         // A `watch` (not a `Notify`) so the cancel PERSISTS: a disconnect that
         // flips it while we are between selects is still seen here, not missed.
@@ -1531,20 +2716,25 @@ async fn run_devserver_window_feed(
         let saw_frame = AtomicBool::new(false);
         tokio::select! {
             _ = cancel.changed() => return,
-            result = stream_window_feed(&id, &app, &conn, &feed, &state, &saw_frame) => {
+            result = stream_window_feed(&id, &app, &conn, conn_gen, &stop, &feed, &state, &saw_frame) => {
                 let round = feed_round(saw_frame.load(Ordering::Relaxed), result.as_ref().err());
                 // Persistent feed failure while the connection record still
                 // exists: a green machine icon would lie (the 5s workspace poll heals
                 // on fresh TCP). Mark Unreachable + raise attention on the
                 // real flip; entry_from_devserver renders the red icon off the
                 // flag, and it clears on the next frame inside the stream, or
-                // here on a round the devserver declined.
-                let flipped = rounds.settle(
-                    round,
-                    std::time::Instant::now(),
-                    state.devservers.is_connected(&id),
-                    |unreachable| state.devserver_feed.set_unreachable(&id, unreachable),
-                );
+                // here on a round the devserver declined. The flag is keyed by
+                // id, so a round that outlived this connection writes nothing
+                // over a replacement's, and the feed ends; a current
+                // generation is a connection record that exists.
+                let now = std::time::Instant::now();
+                let Some(flipped) = write_for_generation(&state, &id, conn_gen, &stop, || {
+                    rounds.settle(round, now, true, |unreachable| {
+                        state.devserver_feed.set_unreachable(&id, unreachable)
+                    })
+                }) else {
+                    return;
+                };
                 if let Some(event) = flipped {
                     let _ = crate::launcher_panel::emit_event(&app, event, &id);
                     if let Some(embedded) = state.embedded() {
@@ -1940,19 +3130,31 @@ fn pending_delete_attempts_for_feed_snapshot(
     }
 }
 
-/// Settle hides, then retry each unanswered hide on a round's first frame.
+/// What a feed frame made of a devserver's pending hides.
+struct FeedHides {
+    /// The unanswered hides to post again.
+    posts: Vec<PendingHide>,
+    /// Whether the settle dropped an unanswered hide, whose write to disk
+    /// the caller owes once the admission lock is free.
+    unpersisted: bool,
+}
+
+/// Settle hides in memory, then retry each unanswered hide on a round's
+/// first frame. The frame runs under the admission lock, so the settle
+/// leaves its write to disk to the caller.
 fn pending_hide_posts_for_feed_snapshot(
     pending: &PendingHideState,
     devserver_id: &str,
     windows: &[WindowRecord],
     first_snapshot: bool,
-) -> Vec<PendingHide> {
-    pending.settle_snapshot(devserver_id, windows);
-    if first_snapshot {
+) -> FeedHides {
+    let unpersisted = pending.settle_snapshot_in_memory(devserver_id, windows);
+    let posts = if first_snapshot {
         pending.retry_for_devserver(devserver_id)
     } else {
         Vec::new()
-    }
+    };
+    FeedHides { posts, unpersisted }
 }
 
 /// One connection's lifetime: open the `/watch` WS, then push the rows this
@@ -1966,10 +3168,17 @@ fn pending_hide_posts_for_feed_snapshot(
 /// and each reply that ends a wait of 1 s or more, to the launcher. `saw_frame` is set on the first window set so the caller can
 /// tell a healthy round from a never-connected one; the first set also clears
 /// any `Unreachable` state (recovery) and announces it.
-async fn stream_window_feed(
+///
+/// A frame writes state keyed by `id` or by its library only while the stream
+/// still belongs to the connection `conn_gen` ([`write_for_generation`]), so
+/// a frame that outlived it touches none of a replacement's.
+#[allow(clippy::too_many_arguments)]
+async fn stream_window_feed<R: tauri::Runtime>(
     id: &str,
-    app: &AppHandle,
+    app: &AppHandle<R>,
     conn: &DevserverConn,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
     feed: &DevserverWindowFeed,
     state: &Arc<AppState>,
     saw_frame: &std::sync::atomic::AtomicBool,
@@ -2001,9 +3210,13 @@ async fn stream_window_feed(
         |text| {
             // Any inbound data frame means the feed is live. Mark it, and on the FIRST
             // such frame clear any Unreachable state so the launcher's red icon clears
-            // the instant the feed reconnects, not at the next drop.
+            // the instant the feed reconnects, not at the next drop. The flag is
+            // keyed by id, so a frame that outlived this connection clears none
+            // of a replacement's.
             if !saw_frame.swap(true, Ordering::Relaxed)
-                && state.devserver_feed.set_unreachable(id, false)
+                && write_for_generation(state, id, conn_gen, stop, || {
+                    state.devserver_feed.set_unreachable(id, false)
+                }) == Some(true)
             {
                 let _ = crate::launcher_panel::emit_event(
                     app,
@@ -2023,41 +3236,60 @@ async fn stream_window_feed(
                 // the feed.
                 let first_snapshot = !saw_snapshot;
                 saw_snapshot = true;
-                let pending_attempts = pending_delete_attempts_for_feed_snapshot(
-                    &state.pending_window_deletes,
-                    id,
-                    &windows,
-                    first_snapshot,
-                );
-                for attempt in pending_attempts {
-                    crate::spawn_pending_window_delete_attempt(
-                        app.clone(),
-                        Arc::clone(state),
-                        conn.clone(),
-                        attempt,
+                // The close and hide intents and the transfer cache are keyed
+                // by id and library: a frame that outlived this connection
+                // settles, posts and refreshes none of them, and its rows go
+                // nowhere.
+                let current = write_for_generation(state, id, conn_gen, stop, || {
+                    let pending_attempts = pending_delete_attempts_for_feed_snapshot(
+                        &state.pending_window_deletes,
+                        id,
+                        &windows,
+                        first_snapshot,
                     );
-                }
-                let pending_hides = pending_hide_posts_for_feed_snapshot(
-                    &state.pending_window_hides,
-                    id,
-                    &windows,
-                    first_snapshot,
-                );
-                for hide in pending_hides {
-                    crate::spawn_pending_window_hide_post(Arc::clone(state), conn.clone(), hide);
-                }
-                // Refresh this library's active-transfer cache so the desktop
-                // close guard can see a remote window's in-flight transfer (the
-                // desktop sees no remote `/ws`; the feed bit is its only signal).
-                // The library_id is constant per devserver; an empty snapshot
-                // carries none, but then there are no windows to guard either.
-                if let Some(library_id) = windows.first().map(|r| r.library_id.clone()) {
-                    let active: Vec<String> = windows
-                        .iter()
-                        .filter(|r| r.active_transfer)
-                        .map(native_label)
-                        .collect();
-                    state.refresh_devserver_active_transfers(&library_id, &active);
+                    for attempt in pending_attempts {
+                        crate::spawn_pending_window_delete_attempt(
+                            app.clone(),
+                            Arc::clone(state),
+                            conn.clone(),
+                            attempt,
+                        );
+                    }
+                    let pending_hides = pending_hide_posts_for_feed_snapshot(
+                        &state.pending_window_hides,
+                        id,
+                        &windows,
+                        first_snapshot,
+                    );
+                    for hide in pending_hides.posts {
+                        crate::spawn_pending_window_hide_post(
+                            Arc::clone(state),
+                            conn.clone(),
+                            hide,
+                        );
+                    }
+                    // Refresh this library's active-transfer cache so the desktop
+                    // close guard can see a remote window's in-flight transfer (the
+                    // desktop sees no remote `/ws`; the feed bit is its only signal).
+                    // The library_id is constant per devserver; an empty snapshot
+                    // carries none, but then there are no windows to guard either.
+                    if let Some(library_id) = windows.first().map(|r| r.library_id.clone()) {
+                        let active: Vec<String> = windows
+                            .iter()
+                            .filter(|r| r.active_transfer)
+                            .map(native_label)
+                            .collect();
+                        state.refresh_devserver_active_transfers(&library_id, &active);
+                    }
+                    pending_hides.unpersisted
+                });
+                let Some(hides_unpersisted) = current else {
+                    return;
+                };
+                // The write syncs a file: every connect, retirement and seal
+                // check would wait for the disk if it ran under their lock.
+                if hides_unpersisted {
+                    state.pending_window_hides.persist_unanswered();
                 }
                 feed.write_frame(windows, set.tmux_connections);
                 // Re-push the launcher feed: a devserver window change
@@ -2086,9 +3318,11 @@ pub(crate) fn spawn_devserver_color_watch(
     state: Arc<AppState>,
     id: String,
     conn: DevserverConn,
+    conn_gen: u64,
     mut cancel: watch::Receiver<DevserverWatcherStop>,
-) {
+) -> tauri::async_runtime::JoinHandle<()> {
     const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+    let stop = cancel.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             if (*cancel.borrow_and_update()).is_stopped() {
@@ -2096,7 +3330,7 @@ pub(crate) fn spawn_devserver_color_watch(
             }
             tokio::select! {
                 _ = cancel.changed() => return,
-                result = stream_color_feed(&state, &id, &conn) => {
+                result = stream_color_feed(&state, &id, &conn, conn_gen, &stop) => {
                     if let Err(e) = result {
                         tracing::debug!(
                             devserver = %id,
@@ -2114,7 +3348,7 @@ pub(crate) fn spawn_devserver_color_watch(
                 _ = tokio::time::sleep(RECONNECT_BACKOFF) => {}
             }
         }
-    });
+    })
 }
 
 /// One `{ color }` frame of the devserver colour watch.
@@ -2126,11 +3360,15 @@ struct LocalColorFrame {
 /// One connection's lifetime on the devserver colour watch: raw devservers auth
 /// with bearer; gateway devservers auth with the devserver-gate cookie. Each
 /// `{ color }` frame refreshes the per-devserver colour cache, re-pushing the
-/// launcher feed only on a real change.
+/// launcher feed only on a real change. The cache is keyed by id, so a frame
+/// that outlived the connection `conn_gen` writes nothing over a
+/// replacement's colour.
 async fn stream_color_feed(
     state: &Arc<AppState>,
     id: &str,
     conn: &DevserverConn,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
 ) -> Result<(), String> {
     let mut ws = if conn.gateway.is_some() {
         connect_gateway_ws(conn, "/api/library/local-color/watch").await?
@@ -2149,7 +3387,10 @@ async fn stream_color_feed(
     // NOT drive the Unreachable flag (the window feed owns it -- one writer).
     keepalive_pump(&mut ws, FEED_PING_INTERVAL, FEED_MAX_MISSED, |text| {
         if let Ok(frame) = serde_json::from_str::<LocalColorFrame>(text) {
-            if state.devserver_feed.set_color(id.to_string(), frame.color) {
+            let changed = write_for_generation(state, id, conn_gen, stop, || {
+                state.devserver_feed.set_color(id.to_string(), frame.color)
+            });
+            if changed == Some(true) {
                 if let Some(embedded) = state.embedded() {
                     embedded.signal_library_change();
                 }
@@ -2159,41 +3400,85 @@ async fn stream_color_feed(
     .await
 }
 
-/// Spawn a connected devserver's window watcher: one [`watch_loop`] driven by the
-/// devserver's `/api/library/windows/watch` feed, opening windows as remote SPA
-/// webviews. Returns the `cancel` (a `watch::Sender`) -- send
-/// [`DevserverWatcherStop::CloseWindows`] on disconnect, or
-/// [`DevserverWatcherStop::RetireKeepWindows`] from
-/// `mark_devserver_control_exited` when the control process exits.
+/// Seeded devserver watcher inputs prepared asynchronously with zero
+/// background tasks spawned. Handed to [`activate_devserver_window_watcher`]
+/// under `connection_admission` so a stale connect spawns nothing and leaves
+/// zero map entries behind.
+pub(crate) struct PreparedDevserverWatcher {
+    pub(crate) id: String,
+    pub(crate) app: AppHandle,
+    pub(crate) conn: DevserverConn,
+    pub(crate) initial_records: Vec<WindowRecord>,
+    pub(crate) initial_fetch_ok: bool,
+}
+
+/// Live handles returned by [`activate_devserver_window_watcher`] for atomic
+/// registration into `AppState` while holding `connection_admission`.
+pub(crate) struct ActivatedDevserverWatcher {
+    pub(crate) cancel_tx: watch::Sender<DevserverWatcherStop>,
+    pub(crate) snapshot: Arc<Mutex<DevserverWindowSnapshot>>,
+    pub(crate) view: Arc<WatcherViewState>,
+    pub(crate) loop_task: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// Prepare a connected devserver's window watcher by fetching its best-effort
+/// initial window seed without spawning any background tasks.
 ///
 /// The `library_id` (`lib-<hex>`) is NOT needed up front: an EMPTY feed is valid
 /// (a devserver with no windows, or one the user emptied before disconnecting),
 /// so the watcher learns the id LAZILY from the first record (`watch_loop`). The
 /// initial seed is best-effort -- an empty or failed fetch is fine; the `/watch`
 /// WS pushes the authoritative snapshot on connect.
-pub(crate) async fn spawn_devserver_window_watcher(
+pub(crate) async fn prepare_devserver_window_watcher(
     id: String,
     app: AppHandle,
     conn: DevserverConn,
-) -> Result<
-    (
-        watch::Sender<DevserverWatcherStop>,
-        Arc<Mutex<DevserverWindowSnapshot>>,
-        Arc<WatcherViewState>,
-    ),
-    String,
-> {
-    let seed = crate::devserver::fetch_library_windows(&id, &conn)
-        .await
-        .unwrap_or_else(|error| {
+) -> PreparedDevserverWatcher {
+    let (initial_records, initial_fetch_ok) = match crate::devserver::fetch_library_windows(
+        &id, &conn,
+    )
+    .await
+    {
+        Ok(records) => (records, true),
+        Err(error) => {
             tracing::warn!(
                 devserver = %id,
                 %error,
                 "devserver window list failed; seeding no windows until the watch feed's first snapshot"
             );
-            Vec::new()
-        });
-    let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::from(seed)));
+            (Vec::new(), false)
+        }
+    };
+    PreparedDevserverWatcher {
+        id,
+        app,
+        conn,
+        initial_records,
+        initial_fetch_ok,
+    }
+}
+
+/// Synchronously activate a prepared devserver window watcher: spawns the
+/// `/api/library/windows/watch` feed, gateway session refresh, and
+/// [`watch_loop`] tasks with zero `.await` points so callers can invoke it
+/// inside `connection_admission`. Send [`DevserverWatcherStop::CloseWindows`]
+/// on disconnect, [`DevserverWatcherStop::RetireKeepWindows`] when the control
+/// process exits, or [`DevserverWatcherStop::StopOnly`] for post-commit
+/// teardown after windows are already closing.
+pub(crate) fn activate_devserver_window_watcher(
+    prepared: PreparedDevserverWatcher,
+    conn_gen: u64,
+) -> ActivatedDevserverWatcher {
+    let PreparedDevserverWatcher {
+        id,
+        app,
+        conn,
+        initial_records,
+        initial_fetch_ok,
+    } = prepared;
+    let mut initial_snapshot = DevserverWindowSnapshot::from(initial_records);
+    initial_snapshot.tmux_inventory_known = initial_fetch_ok;
+    let snapshot = Arc::new(Mutex::new(initial_snapshot));
     // A handle on the snapshot for the caller's launcher feed: the same
     // Arc the feed task mutates, so the launcher reads this devserver's live windows.
     let snapshot_handle = Arc::clone(&snapshot);
@@ -2214,10 +3499,12 @@ pub(crate) async fn spawn_devserver_window_watcher(
         change: Arc::clone(&change),
     };
     let devserver_id = id.clone();
+    let gateway_id = crate::gateway::parse_synthesized_id(&devserver_id).map(|(gw, _, _)| gw);
     tauri::async_runtime::spawn(run_devserver_window_feed(
         id,
         app.clone(),
         conn.clone(),
+        conn_gen,
         feed.clone(),
         state,
         cancel_rx.clone(),
@@ -2230,10 +3517,12 @@ pub(crate) async fn spawn_devserver_window_watcher(
         pending_deletes,
         pending_hides,
     ));
-    view.set_devserver_id(devserver_id);
+    view.set_devserver_id(devserver_id.clone());
     let surface = TauriNativeSurface {
         app,
         opener: WindowOpener::Remote { conn },
+        devserver_id: Some(devserver_id),
+        gateway_id,
         builds: WindowBuilds::new(Arc::clone(&change), Arc::clone(&view)),
         remote_launches: Arc::new(RemoteLaunches::default()),
         applied_titles: Arc::new(Mutex::new(HashMap::new())),
@@ -2244,18 +3533,24 @@ pub(crate) async fn spawn_devserver_window_watcher(
     // reflects hidden -- unlike a bare `window.hide()`, which keeps the `/ws` live.
     let view_handle = Arc::clone(&view);
     let mut cancel_loop = cancel_rx;
-    tauri::async_runtime::spawn(watch_loop(None, feed, surface, view, async move {
-        loop {
-            let stop = *cancel_loop.borrow_and_update();
-            if let Some(stop) = stop.watch_loop_stop() {
-                return stop;
+    let loop_task =
+        tauri::async_runtime::spawn(watch_loop(None, feed, surface, view, async move {
+            loop {
+                let stop = *cancel_loop.borrow_and_update();
+                if let Some(stop) = stop.watch_loop_stop() {
+                    return stop;
+                }
+                if cancel_loop.changed().await.is_err() {
+                    return WatchLoopStop::CloseWindows;
+                }
             }
-            if cancel_loop.changed().await.is_err() {
-                return WatchLoopStop::CloseWindows;
-            }
-        }
-    }));
-    Ok((cancel_tx, snapshot_handle, view_handle))
+        }));
+    ActivatedDevserverWatcher {
+        cancel_tx,
+        snapshot: snapshot_handle,
+        view: view_handle,
+        loop_task,
+    }
 }
 
 #[cfg(test)]
@@ -2320,6 +3615,255 @@ mod tests {
     const LOCAL_ADDR: &str = "127.0.0.1:1234";
     const LOADED: &str = "http://127.0.0.1:1234/terminal/index.html?w=w-1&transparent=1";
 
+    #[test]
+    fn watcher_yields_until_the_graceful_close_barrier_settles() {
+        let dir = tempfile::tempdir().expect("config dir");
+        for record in [local_record(), rec()] {
+            let label = native_label(&record);
+            let app = local_window_app(
+                &dir.path().join("config.json"),
+                &record,
+                &LOADED.parse().unwrap(),
+            );
+            let state = app.state::<Arc<AppState>>();
+            let close = &state.close_preflight;
+            close.reserve_window(&label);
+            let window = app.get_webview_window(&label).unwrap();
+            let view = WatcherViewState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            view.set_on_wake_for_tests(move || tx.send(destroy_watched_window(&window)).unwrap());
+
+            let barrier = close.register_destroy_barrier([label.clone()]);
+            view.bury(&label);
+            assert!(
+                !rx.try_recv().unwrap(),
+                "watcher destroyed a window awaiting its graceful close"
+            );
+            close.mark_unprevented_close(&label);
+            assert!(close.take_unprevented_close(&label));
+            view.wake();
+            assert!(
+                !rx.try_recv().unwrap(),
+                "watcher raced the accepted graceful close"
+            );
+            drop(barrier);
+            view.wake();
+            assert!(rx.try_recv().unwrap(), "unowned window must still close");
+        }
+    }
+
+    #[test]
+    fn watcher_tears_down_kept_inert_surface_gracefully_and_destroys_replacement() {
+        let prepare_kept_inert =
+            |close: &crate::close_preflight::ClosePreflightState, label: &str, doc_id: &str| {
+                let inc = close.reserve_window(label);
+                let started_gen = close
+                    .on_page_load_started(label, inc)
+                    .expect("page load started");
+                close
+                    .registry
+                    .register_page(
+                        label,
+                        doc_id.to_string(),
+                        crate::close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                    )
+                    .expect("register page");
+                close
+                    .registry
+                    .settle_inert(&crate::close_preflight::PreparedTarget {
+                        label: label.to_string(),
+                        native_incarnation: inc,
+                        started_gen,
+                        operation_id: format!("op-{doc_id}"),
+                        document_id: doc_id.to_string(),
+                        intent: crate::close_preflight::FinalizeIntent::KeepOnDevice,
+                        short_lease_disarmed: true,
+                        status: crate::close_preflight::FinalizeStatus::FrozenOk,
+                        verified_targets: Vec::new(),
+                        needs_abort_restore: false,
+                    });
+                close.record_kept_inert_surface(label, inc, started_gen);
+                inc
+            };
+
+        // 1. A kept-inert surface marks unprevented_close before graceful close,
+        // keeps graceful_close_pending true after the bypass marker is consumed,
+        // and clears once destroyed with the matching incarnation.
+        let close = crate::close_preflight::ClosePreflightState::default();
+        let label = "lib-test::w-1";
+        let inc = prepare_kept_inert(&close, label, "doc-1");
+        let mut close_calls = 0usize;
+        let mut destroy_calls = 0usize;
+        let mut unprevented_before_close = false;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                close_calls += 1;
+                unprevented_before_close = close.has_unprevented_close(label);
+                Ok(())
+            },
+            || {
+                destroy_calls += 1;
+                true
+            },
+        ));
+        assert!(unprevented_before_close);
+        assert_eq!(close_calls, 1);
+        assert_eq!(destroy_calls, 0);
+        assert!(close.take_unprevented_close(label));
+        assert!(close.graceful_close_pending(label));
+        assert!(!destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                close_calls += 1;
+                Ok(())
+            },
+            || {
+                destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(close_calls, 1);
+        assert_eq!(destroy_calls, 0);
+        assert!(close.on_window_destroyed(label, Some(inc)));
+        assert!(!close.graceful_close_pending(label));
+        assert!(close.claim_kept_inert_graceful_close(label).is_none());
+
+        // 2. When graceful close fails, unprevented_close clears before fallback
+        // destroy; failed destroy resets pending so the next pass retries
+        // graceful close, and successful destroy clears the kept-inert entry.
+        let _ = prepare_kept_inert(&close, label, "doc-err");
+        let mut err_close_calls = 0usize;
+        let mut err_destroy_calls = 0usize;
+        let mut unprevented_before_destroy = true;
+        assert!(!destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                err_close_calls += 1;
+                Err(())
+            },
+            || {
+                err_destroy_calls += 1;
+                unprevented_before_destroy = close.has_unprevented_close(label);
+                false
+            },
+        ));
+        assert_eq!(err_close_calls, 1);
+        assert_eq!(err_destroy_calls, 1);
+        assert!(!unprevented_before_destroy);
+        assert!(!close.has_unprevented_close(label));
+        assert!(!close.graceful_close_pending(label));
+
+        unprevented_before_destroy = true;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                err_close_calls += 1;
+                Err(())
+            },
+            || {
+                err_destroy_calls += 1;
+                unprevented_before_destroy = close.has_unprevented_close(label);
+                true
+            },
+        ));
+        assert_eq!(err_close_calls, 2);
+        assert_eq!(err_destroy_calls, 2);
+        assert!(!unprevented_before_destroy);
+        assert!(!close.graceful_close_pending(label));
+        assert!(close.claim_kept_inert_graceful_close(label).is_none());
+
+        // 3. Fresh navigation on the same label clears kept-inert state and
+        // routes watcher teardown directly to destroy.
+        let nav_inc = prepare_kept_inert(&close, label, "doc-nav");
+        assert!(close.on_page_load_started(label, nav_inc).is_some());
+        let mut nav_close_calls = 0usize;
+        let mut nav_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                nav_close_calls += 1;
+                Ok(())
+            },
+            || {
+                nav_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(nav_close_calls, 0);
+        assert_eq!(nav_destroy_calls, 1);
+
+        // 4. A replacement native incarnation clears kept-inert state and routes
+        // straight to destroy, and a stale destroy for the old incarnation never
+        // clears the newer incarnation's kept-inert entry.
+        let old_inc = prepare_kept_inert(&close, label, "doc-old");
+        let replacement_inc = close.reserve_window(label);
+        assert_ne!(replacement_inc, old_inc);
+        let mut repl_close_calls = 0usize;
+        let mut repl_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                repl_close_calls += 1;
+                Ok(())
+            },
+            || {
+                repl_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(repl_close_calls, 0);
+        assert_eq!(repl_destroy_calls, 1);
+
+        let new_inc = prepare_kept_inert(&close, label, "doc-new");
+        assert_ne!(new_inc, old_inc);
+        assert!(!close.on_window_destroyed(label, Some(old_inc)));
+        let mut stale_close_calls = 0usize;
+        let mut stale_destroy_calls = 0usize;
+        assert!(destroy_watched_window_with(
+            &close,
+            label,
+            || -> Result<(), ()> {
+                stale_close_calls += 1;
+                Ok(())
+            },
+            || {
+                stale_destroy_calls += 1;
+                true
+            },
+        ));
+        assert_eq!(stale_close_calls, 1);
+        assert_eq!(stale_destroy_calls, 0);
+        assert!(close.on_window_destroyed(label, Some(new_inc)));
+
+        // 5. The real MockRuntime destroy_watched_window path marks
+        // unprevented_close on a kept-inert surface and keeps yielding after
+        // the one-shot bypass marker is consumed.
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let mock_label = native_label(&record);
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let mock_close = &state.close_preflight;
+        let _ = prepare_kept_inert(mock_close, &mock_label, "doc-mock");
+        let window = app.get_webview_window(&mock_label).unwrap();
+        assert!(destroy_watched_window(&window));
+        assert!(mock_close.has_unprevented_close(&mock_label));
+        assert!(mock_close.take_unprevented_close(&mock_label));
+        assert!(mock_close.graceful_close_pending(&mock_label));
+        assert!(!destroy_watched_window(&window));
+    }
+
     /// A local window is navigated by a Reload and by nothing else: a pass
     /// without one leaves its page alone, a Reload navigates it once to the
     /// URL its record's token rides on, and the passes after it leave it
@@ -2370,6 +3914,68 @@ mod tests {
             in_page.get(),
             0,
             "a navigated Reload is not reloaded in page too"
+        );
+    }
+
+    /// A local Reload's deadline check, navigation and acknowledgment share
+    /// the retarget lock with the preflight waiting on it. While a preflight
+    /// whose wait has run out holds that lock, the watcher's pass neither
+    /// navigates nor acknowledges; once the lock is free, past the deadline,
+    /// it navigates nothing and its Reload reports rejected, as the
+    /// preflight read it.
+    #[test]
+    fn a_local_reload_waits_for_a_preflight_holding_the_retarget_lock_and_then_navigates_nothing() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = local_record();
+        let loaded: tauri::Url = LOADED.parse().expect("the loaded URL");
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        let addr: SocketAddr = LOCAL_ADDR.parse().expect("address");
+        let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let (request, ack_rx) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+            native_incarnation: 0,
+            started_gen: 0,
+            commit_deadline: Some(deadline),
+        }));
+
+        // The preflight takes the lock before the deadline and reads the
+        // acknowledgment, still holding it, once the deadline has passed.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let preflight_state = Arc::clone(&state);
+        let preflight = std::thread::spawn(move || {
+            let mut ack_rx = ack_rx;
+            let read = preflight_state.retarget_tickets.with_lock(|_| {
+                locked_tx.send(()).expect("the test waits for the lock");
+                std::thread::sleep(
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                        + Duration::from_millis(100),
+                );
+                ack_rx.try_recv()
+            });
+            (read, ack_rx)
+        });
+        locked_rx
+            .recv()
+            .expect("the preflight holds the retarget lock");
+        refresh_local_window_for_target(app.handle(), addr, &record, Some(request), |_| true);
+        let (read, mut ack_rx) = preflight.join().expect("the preflight thread");
+
+        assert_eq!(
+            read,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+            "the watcher acknowledged a Reload while the preflight held the retarget lock"
+        );
+        let window = app
+            .get_webview_window(&native_label(&record))
+            .expect("the window");
+        assert_eq!(
+            window.url().expect("url"),
+            loaded,
+            "a Reload past its deadline navigated"
+        );
+        assert_eq!(
+            ack_rx.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected)
         );
     }
 
@@ -2570,7 +4176,7 @@ mod tests {
         }
         fn open(&self, record: &WindowRecord) {
             let label = native_label(record);
-            if !self.builds.begin(record, false) {
+            if self.builds.begin(record, false).is_none() {
                 return;
             }
             self.opens.set(self.opens.get() + 1);
@@ -2604,7 +4210,9 @@ mod tests {
         reconcile();
         reconcile();
         assert_eq!(surface.opens.get(), 1, "a pending build is not duplicated");
-        surface.completion.borrow_mut().take().unwrap()(Err("native builder failed".into()));
+        surface.completion.borrow_mut().take().unwrap()(BuildOutcome::Failed(
+            "native builder failed".into(),
+        ));
         assert!(
             !surface.builds.contains(&label),
             "a failed native build must release the pending label"
@@ -2619,7 +4227,7 @@ mod tests {
         reconcile();
         assert_eq!(surface.opens.get(), 2, "the desired window must be retried");
         // A successful retry leaves only the observed native window in the set.
-        surface.completion.borrow_mut().take().unwrap()(Ok(()));
+        surface.completion.borrow_mut().take().unwrap()(BuildOutcome::Built);
         assert!(!surface.builds.contains(&label));
         assert_eq!(
             surface
@@ -2670,13 +4278,25 @@ mod tests {
         builds: WindowBuilds,
         tickets: serve::RetargetTickets,
         live: Mutex<HashSet<String>>,
+        incarnations: Mutex<HashMap<String, u64>>,
+        // Page loads started in each window, for Reload identity checks.
+        started_gens: Mutex<HashMap<String, u64>>,
+        next_incarnation: std::sync::atomic::AtomicU64,
+        sealed: std::sync::atomic::AtomicBool,
+        // When true, live-window closes enqueue into `pending_closes` instead
+        // of executing immediately so tests can seal before main-thread destroy.
+        defer_live_closes: std::sync::atomic::AtomicBool,
+        pending_closes: Mutex<Vec<(String, u64, Option<u64>)>>,
+        applied_titles: Mutex<HashMap<String, String>>,
         attempts: Mutex<Vec<(String, tokio::time::Instant)>>,
+        // The Reload identity each retarget dispatch must still match.
+        reload_targets: Mutex<Vec<(String, Option<ReloadTargetIdentity>)>>,
         held: Mutex<Vec<(String, serve::RetargetTicket)>>,
         hold: std::sync::atomic::AtomicBool,
         // Opens held by the test: first while their URL resolves, then as
         // builds queued on the main thread.
         hold_opens: bool,
-        resolving: Mutex<Vec<String>>,
+        resolving: Mutex<Vec<(String, Option<u64>)>>,
         queued: Mutex<Vec<(String, BuildCompletion)>>,
         // Whether each retarget dispatch raises its window, in order.
         raises: Mutex<Vec<(String, bool)>>,
@@ -2685,11 +4305,67 @@ mod tests {
     }
 
     impl RetrySurface {
+        fn current_incarnation(&self, label: &str) -> Option<u64> {
+            self.incarnations.lock().unwrap().get(label).copied()
+        }
+
+        /// The `(native_incarnation, started_gen)` a Reload identity is
+        /// checked against.
+        fn identity(&self, label: &str) -> Option<(u64, u64)> {
+            let started_gen = self
+                .started_gens
+                .lock()
+                .unwrap()
+                .get(label)
+                .copied()
+                .unwrap_or(0);
+            self.current_incarnation(label)
+                .map(|incarnation| (incarnation, started_gen))
+        }
+
+        fn reserve_incarnation(&self, label: &str) -> u64 {
+            let inc = self
+                .next_incarnation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.incarnations
+                .lock()
+                .unwrap()
+                .insert(label.to_string(), inc);
+            inc
+        }
+
+        fn drain_pending_closes(&self) {
+            let queued = std::mem::take(&mut *self.pending_closes.lock().unwrap());
+            for (label, expected_inc, expected_tok) in queued {
+                let sealed = self.sealed.load(std::sync::atomic::Ordering::SeqCst);
+                let current_inc = self.current_incarnation(&label);
+                let present = self.live.lock().unwrap().contains(&label);
+                finish_surface_close_on_main(
+                    sealed,
+                    &label,
+                    expected_inc,
+                    expected_tok,
+                    current_inc,
+                    present,
+                    &self.builds,
+                    &self.launches,
+                    &self.applied_titles,
+                    || {
+                        self.live.lock().unwrap().remove(&label);
+                        self.incarnations.lock().unwrap().remove(&label);
+                        self.tickets.cancel(&label);
+                        true
+                    },
+                );
+            }
+        }
+
         /// Finish every held open's URL resolution through the production
         /// marker check, queueing its build.
         fn resolve_opens(self: &Arc<Self>) {
             let labels = std::mem::take(&mut *self.resolving.lock().unwrap());
-            for label in labels {
+            for (label, build_token) in labels {
                 let fail = {
                     let surface = Arc::clone(self);
                     let label = label.clone();
@@ -2704,41 +4380,80 @@ mod tests {
                         )
                     }
                 };
+                let on_built = {
+                    let surface = Arc::clone(self);
+                    let label = label.clone();
+                    move || {
+                        let inc = surface.current_incarnation(&label);
+                        surface.launches.stamp_incarnation(&label, inc);
+                    }
+                };
+                let on_sealed = {
+                    let surface = Arc::clone(self);
+                    let label = label.clone();
+                    move || {
+                        if surface.current_incarnation(&label).is_none() {
+                            surface.launches.forget(&label);
+                        }
+                    }
+                };
                 let destroy = {
                     let surface = Arc::clone(self);
                     let label = label.clone();
                     move || {
                         surface.live.lock().unwrap().remove(&label);
+                        surface.incarnations.lock().unwrap().remove(&label);
                     }
                 };
-                self.launches
-                    .build_resolved(&label, &self.builds, fail, destroy, |completion| {
+                self.launches.build_resolved(
+                    &label,
+                    build_token,
+                    &self.builds,
+                    fail,
+                    on_built,
+                    on_sealed,
+                    destroy,
+                    |completion| {
                         self.queued
                             .lock()
                             .unwrap()
                             .push((label.clone(), completion));
                         Ok(())
-                    });
+                    },
+                );
             }
         }
 
-        /// Run every queued build on the main thread: the window exists
-        /// before its completion runs.
+        /// Run every queued build on the main thread: the window exists and
+        /// holds a reserved incarnation before its completion runs.
         fn land_builds(&self) {
             let queued = std::mem::take(&mut *self.queued.lock().unwrap());
             for (label, completion) in queued {
+                self.reserve_incarnation(&label);
                 self.live.lock().unwrap().insert(label);
-                completion(Ok(()));
+                completion(BuildOutcome::Built);
             }
         }
     }
 
     impl NativeSurface for Arc<RetrySurface> {
         fn retain_attempts(&self, desired: &HashSet<String>, actual: &HashSet<String>) {
-            self.launches.retain_attempts(&self.builds, desired, actual);
+            retain_surface_attempts(
+                self.sealed.load(std::sync::atomic::Ordering::SeqCst),
+                &self.launches,
+                &self.builds,
+                &self.tickets,
+                desired,
+                actual,
+                |label| self.current_incarnation(label),
+            );
         }
 
         fn retry_deadline(&self) -> Option<tokio::time::Instant> {
+            if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            self.launches.settle_canceled(&self.tickets);
             self.launches.retry_deadline(&self.builds)
         }
 
@@ -2753,41 +4468,94 @@ mod tests {
             )
         }
         fn open(&self, record: &WindowRecord) {
-            let label = native_label(record);
-            if !self.builds.begin(record, self.gateway) {
+            if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            let label = native_label(record);
+            let Some(build_token) = self.builds.begin(record, self.gateway) else {
+                return;
+            };
             self.attempts
                 .lock()
                 .unwrap()
                 .push((label.clone(), tokio::time::Instant::now()));
             if self.hold_opens {
-                self.launches
-                    .begin_remote(record, self.gateway, false, &self.tickets);
-                self.resolving.lock().unwrap().push(label);
+                if self
+                    .launches
+                    .begin_remote(
+                        record,
+                        self.gateway,
+                        false,
+                        &self.tickets,
+                        || self.sealed.load(std::sync::atomic::Ordering::SeqCst),
+                        || self.current_incarnation(&label),
+                        Some(build_token),
+                        &self.builds,
+                    )
+                    .is_some()
+                {
+                    self.resolving
+                        .lock()
+                        .unwrap()
+                        .push((label, Some(build_token)));
+                }
                 return;
             }
-            self.builds
-                .complete(&label, Err("native build refused".into()));
+            self.builds.complete_with_token(
+                &label,
+                Some(build_token),
+                BuildOutcome::Failed("native build refused".into()),
+            );
         }
         fn refresh(&self, record: &WindowRecord, reload: bool) {
+            self.refresh_with_reload_target(record, reload.then(|| ReloadRequest::untracked(None)));
+        }
+        fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
+            if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.launches.settle_canceled(&self.tickets);
             let label = native_label(record);
             let present = self.live.lock().unwrap().contains(&label);
-            let Some(retarget) = self.launches.admit(record, self.gateway, reload, present) else {
+            let Some(admitted) =
+                self.launches
+                    .admit_refresh(record, self.gateway, present, reload, |expected| {
+                        reload_identity_matches(
+                            expected,
+                            self.identity(&label),
+                            std::time::Instant::now(),
+                        )
+                    })
+            else {
                 return;
             };
             self.raises
                 .lock()
                 .unwrap()
-                .push((label.clone(), retarget.raises()));
-            let ticket = self
-                .launches
-                .begin_remote(record, self.gateway, true, &self.tickets)
-                .unwrap();
+                .push((label.clone(), admitted.retarget.raises()));
+            let expected_reload_target = admitted.expected_reload_target;
+            let Some(Some(ticket)) = self.launches.begin_remote_with_reload(
+                record,
+                self.gateway,
+                true,
+                &self.tickets,
+                || self.sealed.load(std::sync::atomic::Ordering::SeqCst),
+                || self.current_incarnation(&label),
+                None,
+                &self.builds,
+                admitted.expected_reload_target,
+                admitted.reload_ack,
+            ) else {
+                return;
+            };
             self.attempts
                 .lock()
                 .unwrap()
                 .push((label.clone(), tokio::time::Instant::now()));
+            self.reload_targets
+                .lock()
+                .unwrap()
+                .push((label.clone(), expected_reload_target));
             if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
                 self.held.lock().unwrap().push((label, ticket));
             } else {
@@ -2801,10 +4569,51 @@ mod tests {
             }
         }
         fn close(&self, label: &str) {
-            self.builds.remove(label);
-            self.launches.forget(label);
-            self.live.lock().unwrap().remove(label);
-            self.tickets.cancel(label);
+            if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let Some((expected_inc, expected_tok)) = begin_surface_close(
+                false,
+                label,
+                self.current_incarnation(label),
+                &self.builds,
+                &self.launches,
+                &self.applied_titles,
+            ) else {
+                self.live.lock().unwrap().remove(label);
+                self.tickets.cancel(label);
+                return;
+            };
+            if self
+                .defer_live_closes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.pending_closes.lock().unwrap().push((
+                    label.to_string(),
+                    expected_inc,
+                    expected_tok,
+                ));
+                return;
+            }
+            let current_inc = self.current_incarnation(label);
+            let present = self.live.lock().unwrap().contains(label);
+            finish_surface_close_on_main(
+                false,
+                label,
+                expected_inc,
+                expected_tok,
+                current_inc,
+                present,
+                &self.builds,
+                &self.launches,
+                &self.applied_titles,
+                || {
+                    self.live.lock().unwrap().remove(label);
+                    self.incarnations.lock().unwrap().remove(label);
+                    self.tickets.cancel(label);
+                    true
+                },
+            );
         }
     }
 
@@ -2863,16 +4672,34 @@ mod tests {
             let view = Arc::new(WatcherViewState::with_pending_deletes(Arc::clone(
                 &pending_deletes,
             )));
+            let (live_labels, initial_incarnations, initial_count) = if build {
+                (HashSet::new(), HashMap::new(), 0u64)
+            } else {
+                let mut live = HashSet::new();
+                let mut incarnations = HashMap::new();
+                let mut next = 0u64;
+                for record in &records {
+                    let label = native_label(record);
+                    next += 1;
+                    live.insert(label.clone());
+                    incarnations.insert(label, next);
+                }
+                (live, incarnations, next)
+            };
             let surface = Arc::new(RetrySurface {
                 launches: RemoteLaunches::default(),
                 builds: WindowBuilds::new(nudge, Arc::clone(&view)),
                 tickets: serve::RetargetTickets::default(),
-                live: Mutex::new(if build {
-                    HashSet::new()
-                } else {
-                    records.iter().map(native_label).collect()
-                }),
+                live: Mutex::new(live_labels),
+                incarnations: Mutex::new(initial_incarnations),
+                started_gens: Mutex::new(HashMap::new()),
+                next_incarnation: std::sync::atomic::AtomicU64::new(initial_count),
+                sealed: std::sync::atomic::AtomicBool::new(false),
+                defer_live_closes: std::sync::atomic::AtomicBool::new(false),
+                pending_closes: Mutex::new(Vec::new()),
+                applied_titles: Mutex::new(HashMap::new()),
                 attempts: Mutex::new(Vec::new()),
+                reload_targets: Mutex::new(Vec::new()),
                 held: Mutex::new(Vec::new()),
                 hold: std::sync::atomic::AtomicBool::new(hold),
                 hold_opens,
@@ -3159,6 +4986,850 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reload_before_feed_new_completion_first() {
         reload_race(true, true).await;
+    }
+
+    impl RetryHarness {
+        /// The record's live window settles its first retarget as navigated
+        /// at t=0, and a Reload carrying `request` arrives at t=5.
+        async fn reload_at_five(&self, record: &WindowRecord, request: ReloadRequest) {
+            let (_, initial) = self.surface.held.lock().unwrap().pop().unwrap();
+            self.finish_requested(record, &initial, Ok(serve::RetargetOutcome::Navigated));
+            self.drain().await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert!(request_devserver_reload_with_request(
+                &native_label(record),
+                true,
+                Some(&self.view),
+                request,
+            ));
+            self.drain().await;
+        }
+
+        /// The Reload identity the record's window carries now, valid for a
+        /// minute of wall time.
+        fn approved_identity(&self, record: &WindowRecord) -> ReloadTargetIdentity {
+            let (native_incarnation, started_gen) = self
+                .surface
+                .identity(&native_label(record))
+                .expect("a live window");
+            ReloadTargetIdentity {
+                native_incarnation,
+                started_gen,
+                commit_deadline: Some(std::time::Instant::now() + Duration::from_secs(60)),
+            }
+        }
+
+        fn reload_targets(&self, record: &WindowRecord) -> Vec<Option<ReloadTargetIdentity>> {
+            let label = native_label(record);
+            self.surface
+                .reload_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(window, _)| *window == label)
+                .map(|(_, target)| *target)
+                .collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waited_on_reload_refused_as_not_ready_or_sealed_is_rejected_at_once_and_not_retried()
+    {
+        for outcome in [
+            serve::RetargetOutcome::NotReady,
+            serve::RetargetOutcome::Sealed,
+        ] {
+            let record = retry_record(&format!("tracked-{outcome:?}").to_lowercase(), 0);
+            let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+            let approved = harness.approved_identity(&record);
+            let (request, mut ack) = ReloadRequest::tracked(Some(approved));
+            harness.reload_at_five(&record, request).await;
+            let (_, ticket) = harness
+                .surface
+                .held
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("the Reload dispatched");
+            assert_eq!(
+                harness.reload_targets(&record).last().copied().flatten(),
+                Some(approved),
+                "the Reload dispatches under its approved identity"
+            );
+            assert_eq!(
+                ack.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                "a dispatching Reload keeps its acknowledgment ({outcome:?})"
+            );
+
+            harness.finish_requested(&record, &ticket, Ok(outcome));
+            assert_eq!(
+                ack.try_recv(),
+                Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected),
+                "the waiting preflight learns of the refusal at once ({outcome:?})"
+            );
+            tokio::time::advance(RETRY_NUDGE).await;
+            harness.drain().await;
+            assert_eq!(
+                harness.times(&record),
+                vec![0, 5],
+                "a refused Reload a preflight waited on is not retried ({outcome:?})"
+            );
+            assert!(harness.applied(&record));
+            harness.stop(WatchLoopStop::KeepWindows).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_retiring_watcher_spares_a_new_editor_in_the_same_library() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-same";
+        let registry = &state.close_preflight.registry;
+        let first = registry.reserve_incarnation(&label);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        assert_eq!(harness.surface.current_incarnation(&label), Some(first));
+        state
+            .devservers
+            .set(id.into(), StreamedFeed::conn(9991, "A"));
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&harness.view));
+        let (tx, mut stopped) = watch::channel(DevserverWatcherStop::Running);
+        state
+            .devserver_watchers
+            .lock()
+            .unwrap()
+            .insert(id.into(), tx);
+
+        // The retiring watcher cannot consume CloseWindows until the
+        // replacement has occupied the same label.
+        let retired = crate::retire_devserver_generation(&state, id, None).unwrap();
+        stopped.changed().await.unwrap();
+        let stop = (*stopped.borrow()).watch_loop_stop().unwrap();
+        assert_eq!(stop, WatchLoopStop::CloseWindows);
+        state
+            .devservers
+            .set(id.into(), StreamedFeed::conn(9992, "B"));
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::default());
+        let second = registry.reserve_incarnation(&label);
+        assert_eq!(harness.surface.reserve_incarnation(&label), second);
+        let surface = harness.stop(stop).await;
+        drop(retired);
+        assert!(
+            surface.live.lock().unwrap().contains(&label),
+            "the retiring watcher closed the new connection's editor"
+        );
+        assert_eq!(surface.current_incarnation(&label), Some(second));
+    }
+
+    #[test]
+    fn a_stopped_watcher_never_recovers_an_editor_kept_by_its_successor() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let label = native_label(&record);
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let inc = state.close_preflight.reserve_window(&label);
+        let id = "ds-adopted";
+        let stop = |view: Arc<WatcherViewState>, reason| {
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), view);
+            crate::stop_devserver_watcher(&state, id, reason);
+        };
+        let first = Arc::new(WatcherViewState::default());
+        stop(Arc::clone(&first), DevserverWatcherStop::CloseWindows);
+        // The second connection adopted the same editor, then its
+        // transport failed before the first watcher's UI turn ran.
+        stop(Arc::default(), DevserverWatcherStop::RetireKeepWindows);
+        let window = app.get_webview_window(&label).unwrap();
+        let destroyed = finish_surface_close_on_main(
+            false,
+            &label,
+            inc,
+            None,
+            state.close_preflight.registry.current_incarnation(&label),
+            true,
+            &WindowBuilds::new(Arc::default(), first),
+            &RemoteLaunches::default(),
+            &Mutex::default(),
+            || window.destroy().is_ok(),
+        );
+        assert!(!destroyed, "an earlier watcher closed the adopted editor");
+    }
+
+    #[test]
+    fn a_queued_remote_build_cannot_replace_an_occupied_label() {
+        let record = rec();
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-queued";
+        let view = Arc::new(WatcherViewState::default());
+        view.set_devserver_id(id.into());
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&view));
+        crate::stop_devserver_watcher(&state, id, DevserverWatcherStop::RetireKeepWindows);
+
+        // Even a kept build must leave an occupied label alone on the exact
+        // main-thread build guard `build_workspace_window_with_completion` runs.
+        for occupied in [true, false] {
+            let mut candidate = record.clone();
+            if !occupied {
+                candidate.window_id = "w-2".into();
+            }
+            let candidate_label = native_label(&candidate);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let completion: serve::WindowBuildCompletion =
+                Box::new(move |outcome| tx.send(outcome).unwrap());
+            let admitted = serve::admit_remote_watcher_build(
+                app.handle(),
+                state.inner(),
+                &candidate_label,
+                &candidate.library_id,
+                &view,
+                candidate.tmux.is_some(),
+                completion,
+            );
+            if let Some(completion) = admitted {
+                completion(BuildOutcome::Built);
+            }
+            let expected = if occupied {
+                BuildOutcome::Sealed
+            } else {
+                BuildOutcome::Built
+            };
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                expected,
+                "queued builder would replace a live editor"
+            );
+        }
+
+        // Verify the guard sits directly inside `build_workspace_window_with_completion`'s
+        // single main-thread closure ahead of `old.destroy()`, with no outer
+        // `run_on_main_thread` wrapper in `navigate_remote`.
+        const SERVE_RS: &str = include_str!("serve.rs");
+        let build_fn = SERVE_RS
+            .split_once("\nfn build_workspace_window_with_completion(")
+            .expect("build_workspace_window_with_completion exists")
+            .1
+            .split_once("\n}\n")
+            .expect("build_workspace_window_with_completion ends")
+            .0;
+        let guard_pos = build_fn
+            .find("admit_remote_watcher_build(")
+            .expect("remote build guard inside build_workspace_window_with_completion");
+        let destroy_pos = build_fn
+            .find("if let Some(old) = app_owned.get_webview_window(&label_owned)")
+            .expect("collision destroy inside build_workspace_window_with_completion");
+        assert!(
+            guard_pos < destroy_pos,
+            "remote build guard must run before collision destroy on the same UI turn"
+        );
+    }
+
+    #[test]
+    fn a_kept_build_from_keep_windows_is_revoked_after_a_later_stop() {
+        let record = rec();
+        let label = native_label(&record);
+        let view = Arc::new(WatcherViewState::default());
+        let builds = WindowBuilds::new(Arc::default(), Arc::clone(&view));
+        let token = builds.begin(&record, false).expect("begin build");
+        view.retire_through(10, WatchLoopStop::KeepWindows);
+        builds
+            .pending
+            .lock()
+            .unwrap()
+            .retire(WatchLoopStop::KeepWindows);
+        // A later stop revokes the earlier KeepWindows build permission.
+        view.retire_through(0, WatchLoopStop::StopOnly);
+        assert!(
+            !builds.land_with_token(&label, Some(token), || {}),
+            "a later stop must revoke kept builds from an earlier KeepWindows retirement"
+        );
+    }
+
+    #[test]
+    fn cross_devserver_id_same_library_adoption_blocks_stale_watcher_close_and_build() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let inc = state.close_preflight.reserve_window(&label);
+
+        let old_id = "ds-direct";
+        let new_id = "ds-gateway";
+        let old_view = Arc::new(WatcherViewState::default());
+        old_view.set_devserver_id(old_id.into());
+        state
+            .devserver_feed
+            .seed_library_id(old_id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(old_id.into(), Arc::clone(&old_view));
+        crate::stop_devserver_watcher(&state, old_id, DevserverWatcherStop::RetireKeepWindows);
+
+        // A different devserver_id connects for the SAME library_id and adopts
+        // the live surface.
+        let new_view = Arc::new(WatcherViewState::default());
+        new_view.set_devserver_id(new_id.into());
+        state
+            .devserver_feed
+            .seed_library_id(new_id.into(), record.library_id.clone());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(new_id.into(), Arc::clone(&new_view));
+
+        assert!(
+            watcher_replaced_for_library(state.inner(), &old_view, Some(&record.library_id)),
+            "cross-devserver_id adoption for the same library_id was not detected"
+        );
+
+        // A queued remote build for an unoccupied label from old_view must be
+        // sealed once new_id owns the library.
+        let mut free_record = record.clone();
+        free_record.window_id = "w-free".into();
+        let free_label = native_label(&free_record);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let admitted = serve::admit_remote_watcher_build(
+            app.handle(),
+            state.inner(),
+            &free_label,
+            &free_record.library_id,
+            &old_view,
+            false,
+            Box::new(move |outcome| tx.send(outcome).unwrap()),
+        );
+        assert!(
+            admitted.is_none(),
+            "stale watcher build admitted despite cross-devserver_id adoption"
+        );
+        assert_eq!(rx.try_recv().unwrap(), BuildOutcome::Sealed);
+
+        // Stopping the new connection must revoke old_view's retiring ownership
+        // across the shared library_id as well.
+        crate::stop_devserver_watcher(&state, new_id, DevserverWatcherStop::RetireKeepWindows);
+        assert!(
+            !old_view.owns_incarnation(inc),
+            "stopping successor under a different devserver_id failed to revoke earlier watcher for the same library"
+        );
+        assert!(
+            !old_view.accepts_build(false),
+            "revoked earlier watcher must not retain KeepWindows build permission"
+        );
+    }
+
+    #[test]
+    fn delayed_stop_only_and_older_gen_retire_preserve_successor_keep_windows_build() {
+        for delayed_stop in [
+            DevserverWatcherStop::StopOnly,
+            DevserverWatcherStop::CloseWindows,
+        ] {
+            let record = rec();
+            let label = native_label(&record);
+            let dir = tempfile::tempdir().expect("config dir");
+            let app = local_window_app(
+                &dir.path().join("config.json"),
+                &record,
+                &LOADED.parse().unwrap(),
+            );
+            let state = app.state::<Arc<AppState>>();
+            let inc = state.close_preflight.reserve_window(&label);
+
+            let old_id = "ds-old";
+            let new_id = "ds-new";
+
+            let old_view = Arc::new(WatcherViewState::default());
+            old_view.set_devserver_id(old_id.into());
+            old_view.set_watcher_gen(state.devserver_feed.next_watcher_gen());
+            state
+                .devserver_feed
+                .seed_library_id(old_id.into(), record.library_id.clone());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(old_id.into(), Arc::clone(&old_view));
+
+            let new_view = Arc::new(WatcherViewState::default());
+            new_view.set_devserver_id(new_id.into());
+            new_view.set_watcher_gen(state.devserver_feed.next_watcher_gen());
+            state
+                .devserver_feed
+                .seed_library_id(new_id.into(), record.library_id.clone());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(new_id.into(), Arc::clone(&new_view));
+
+            assert_eq!(old_view.watcher_gen(), Some(1));
+            assert_eq!(new_view.watcher_gen(), Some(2));
+
+            let mut free_record = record.clone();
+            free_record.window_id = "w-free".into();
+            let free_label = native_label(&free_record);
+            let new_builds = WindowBuilds::new(Arc::default(), Arc::clone(&new_view));
+            let token = new_builds
+                .begin(&free_record, false)
+                .expect("begin queued build on successor");
+
+            crate::stop_devserver_watcher(&state, new_id, DevserverWatcherStop::RetireKeepWindows);
+            new_builds
+                .pending
+                .lock()
+                .unwrap()
+                .retire(WatchLoopStop::KeepWindows);
+            assert!(new_view.accepts_build(false));
+
+            crate::stop_devserver_watcher(&state, old_id, delayed_stop);
+
+            assert!(
+                old_view.is_stopped(),
+                "{delayed_stop:?}: delayed older watcher must be stopped"
+            );
+            assert!(
+                !old_view.owns_incarnation(inc),
+                "{delayed_stop:?}: delayed older watcher must own no incarnations"
+            );
+            assert!(
+                !old_view.accepts_build(false),
+                "{delayed_stop:?}: delayed older watcher must accept no builds"
+            );
+
+            assert!(
+                new_view.accepts_build(false),
+                "{delayed_stop:?}: delayed older stop revoked newer successor's KeepWindows build permission"
+            );
+            assert!(
+                new_view.owns_incarnation(inc),
+                "{delayed_stop:?}: delayed older stop revoked newer successor's incarnation ownership"
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let admitted = serve::admit_remote_watcher_build(
+                app.handle(),
+                state.inner(),
+                &free_label,
+                &free_record.library_id,
+                &new_view,
+                false,
+                Box::new(move |outcome| tx.send(outcome).unwrap()),
+            );
+            assert!(
+                admitted.is_some(),
+                "{delayed_stop:?}: delayed older stop blocked admit_remote_watcher_build for newer successor"
+            );
+            if let Some(completion) = admitted {
+                completion(BuildOutcome::Built);
+            }
+            assert_eq!(rx.try_recv().unwrap(), BuildOutcome::Built);
+            assert!(
+                new_builds.land_with_token(&free_label, Some(token), || {}),
+                "{delayed_stop:?}: delayed older stop blocked land_with_token for newer successor"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_issued_between_cancellation_and_stop_cannot_dispatch_after_restore() {
+        let record = rec();
+        let label = native_label(&record);
+        let dir = tempfile::tempdir().expect("config dir");
+        let app = local_window_app(
+            &dir.path().join("config.json"),
+            &record,
+            &LOADED.parse().unwrap(),
+        );
+        let state = app.state::<Arc<AppState>>();
+        let id = "ds-retiring";
+        state
+            .devserver_feed
+            .seed_library_id(id.into(), record.library_id.clone());
+        let view = Arc::new(WatcherViewState::default());
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap()
+            .insert(id.into(), Arc::clone(&view));
+        let builds = WindowBuilds::new(Arc::default(), Arc::clone(&view));
+        let launches = RemoteLaunches::default();
+        let tickets = &state.retarget_tickets;
+        let (request, mut ack) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+            native_incarnation: state.close_preflight.registry.reserve_incarnation(&label),
+            started_gen: 0,
+            commit_deadline: None,
+        }));
+        assert!(view.request_reload_with_request(&label, request));
+        let request = view
+            .take_reload_requests_with_targets()
+            .remove(&label)
+            .unwrap();
+        crate::cancel_devserver_retargets(&state, id);
+        let ticket = launches
+            .begin_remote_with_reload(
+                &record,
+                false,
+                true,
+                tickets,
+                || false,
+                || state.close_preflight.registry.current_incarnation(&label),
+                None,
+                &builds,
+                request.target,
+                request.ack,
+            )
+            .flatten()
+            .unwrap();
+        assert!(tickets.with_current(&ticket, || ()).is_some());
+        crate::stop_devserver_watcher(&state, id, DevserverWatcherStop::RetireKeepWindows);
+        launches.retire(&builds, WatchLoopStop::KeepWindows);
+        assert_eq!(
+            ack.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected)
+        );
+        let window = app.get_webview_window(&label).unwrap();
+        tickets.with_current(&ticket, || {
+            window
+                .navigate("http://127.0.0.1/late".parse().unwrap())
+                .unwrap()
+        });
+        assert_eq!(
+            window.url().unwrap().as_str(),
+            LOADED,
+            "a rejected Reload navigated after restore"
+        );
+
+        let successor = tickets.begin(&label);
+        assert!(launches
+            .begin_remote(
+                &record,
+                false,
+                true,
+                tickets,
+                || false,
+                || None,
+                None,
+                &builds
+            )
+            .is_none());
+        assert!(
+            tickets.with_current(&successor, || ()).is_some(),
+            "a stopped watcher displaced the successor's ticket"
+        );
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WhileQueued {
+        Replaced,
+        Canceled,
+        Sealed,
+        Unchanged,
+    }
+
+    #[test]
+    fn local_reload_waits_for_ui_and_rechecks_the_document_before_acknowledging() {
+        use crate::window_watcher::ReloadDispatchOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        use WhileQueued::*;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = local_record();
+        let label = native_label(&record);
+        let loaded = LOADED.parse().unwrap();
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        app.manage(serve::HeldNavigationQueue::default());
+        let state = app.state::<Arc<AppState>>();
+        let registry = &state.close_preflight.registry;
+        let window = app.get_webview_window(&label).unwrap();
+        for change in [Replaced, Canceled, Sealed, Unchanged] {
+            let incarnation = registry.reserve_incarnation(&label);
+            let (request, mut ack) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+                native_incarnation: incarnation,
+                started_gen: 0,
+                commit_deadline: None,
+            }));
+            refresh_local_window_for_target(
+                app.handle(),
+                LOCAL_ADDR.parse().unwrap(),
+                &record,
+                Some(request),
+                |_| panic!("unexpected fallback"),
+            );
+            assert_eq!(
+                ack.try_recv(),
+                Err(TryRecvError::Empty),
+                "local Reload settled ahead of the UI"
+            );
+            assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 0);
+            assert_eq!(window.url().unwrap(), loaded);
+            match change {
+                Replaced => {
+                    registry.on_page_load_started(&label, incarnation);
+                }
+                Canceled => ack.close(),
+                Sealed => state.close_preflight.seal_shutdown_admission(),
+                Unchanged => {}
+            }
+            let before = registry.snapshot_window(&label).unwrap().dispatch_gen;
+            let turn = app
+                .state::<serve::HeldNavigationQueue>()
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap();
+            turn();
+            if change == Unchanged {
+                assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Navigated));
+                assert_ne!(window.url().unwrap(), loaded);
+                assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 1);
+            } else {
+                if change != Canceled {
+                    assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Rejected));
+                }
+                assert_eq!(window.url().unwrap(), loaded, "refused local navigation");
+                assert_eq!(
+                    registry.snapshot_window(&label).unwrap().dispatch_gen,
+                    before
+                );
+                state.close_preflight.unseal_shutdown_admission();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_reload_waits_for_ui_and_settles_a_superseded_document() {
+        use crate::window_watcher::ReloadDispatchOutcome;
+        use tokio::sync::oneshot::error::TryRecvError;
+        use WhileQueued::*;
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = rec();
+        let label = native_label(&record);
+        let loaded = LOADED.parse().unwrap();
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        app.manage(serve::HeldNavigationQueue::default());
+        let state = app.state::<Arc<AppState>>();
+        let registry = &state.close_preflight.registry;
+        let tickets = &state.retarget_tickets;
+        let builds = WindowBuilds::new(Arc::default(), Arc::default());
+        let id = "ds-queue";
+        builds.view.set_devserver_id(id.to_string());
+        let launches = Arc::new(RemoteLaunches::default());
+        let window = app.get_webview_window(&label).unwrap();
+        for change in [Replaced, Canceled, Sealed, Unchanged] {
+            let incarnation = registry.reserve_incarnation(&label);
+            let target = Some(ReloadTargetIdentity {
+                native_incarnation: incarnation,
+                started_gen: 0,
+                commit_deadline: None,
+            });
+            let (request, mut ack) = ReloadRequest::tracked(target);
+            let ticket = launches
+                .begin_remote_with_reload(
+                    &record,
+                    false,
+                    true,
+                    tickets,
+                    || false,
+                    || Some(incarnation),
+                    None,
+                    &builds,
+                    target,
+                    request.ack,
+                )
+                .flatten()
+                .unwrap();
+            let mark = Arc::clone(&launches);
+            let mark_label = label.clone();
+            let mark_ticket = ticket.clone();
+            let pending = Arc::clone(&launches);
+            let dispatch = serve::retarget_with_probe(
+                app.handle(),
+                "http://127.0.0.1:1234/terminal/index.html?t=fresh",
+                &record,
+                &ticket,
+                false,
+                target,
+                move |label, ticket| pending.may_dispatch(label, ticket),
+                move || mark.mark_dispatched(&mark_label, mark_ticket),
+                || {
+                    std::future::ready(crate::ProbeResult {
+                        reachable: true,
+                        status: Some(200),
+                        detail: String::new(),
+                        tunnel: None,
+                    })
+                },
+            );
+            tokio::pin!(dispatch);
+            let first = futures::poll!(&mut dispatch);
+            assert_eq!(
+                ack.try_recv(),
+                Err(TryRecvError::Empty),
+                "remote Reload settled ahead of the UI"
+            );
+            assert!(first.is_pending());
+            assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 0);
+            assert_eq!(window.url().unwrap(), loaded);
+            if change == Replaced {
+                registry.on_page_load_started(&label, incarnation);
+            }
+            if change == Canceled {
+                ack.close();
+            }
+            let _seal = (change == Sealed).then(|| {
+                state
+                    .close_preflight
+                    .connection_admission
+                    .seal_entities(vec![id.to_string()], vec![])
+            });
+            let before = registry.snapshot_window(&label).unwrap().dispatch_gen;
+            let turn = app
+                .state::<serve::HeldNavigationQueue>()
+                .0
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap();
+            turn();
+            if change == Unchanged {
+                assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Navigated));
+                assert_eq!(registry.snapshot_window(&label).unwrap().dispatch_gen, 1);
+                assert_ne!(window.url().unwrap(), loaded);
+            }
+            let outcome = dispatch.await;
+            launches.finish_retarget(&label, tickets, &ticket, &builds, outcome);
+            if change != Unchanged {
+                assert_eq!(window.url().unwrap(), loaded, "refused remote navigation");
+                assert_eq!(
+                    registry.snapshot_window(&label).unwrap().dispatch_gen,
+                    before
+                );
+                if change != Canceled {
+                    assert_eq!(ack.try_recv(), Ok(ReloadDispatchOutcome::Rejected));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_past_its_commit_deadline_is_rejected_without_a_dispatch() {
+        let record = retry_record("expired-reload", 0);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        let expired = ReloadTargetIdentity {
+            commit_deadline: Some(std::time::Instant::now()),
+            ..harness.approved_identity(&record)
+        };
+        let (request, mut ack) = ReloadRequest::tracked(Some(expired));
+        harness.reload_at_five(&record, request).await;
+        assert_eq!(
+            ack.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected),
+            "a Reload past its commit deadline is refused"
+        );
+        assert_eq!(harness.times(&record), vec![0], "and never dispatched");
+        harness.stop(WatchLoopStop::KeepWindows).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_retry_after_not_ready_carries_its_approved_identity_and_retires_once_stale() {
+        for stale in [false, true] {
+            let record = retry_record(
+                if stale {
+                    "approved-retry-stale"
+                } else {
+                    "approved-retry"
+                },
+                0,
+            );
+            let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+            let approved = ReloadTargetIdentity {
+                commit_deadline: None,
+                ..harness.approved_identity(&record)
+            };
+            harness
+                .reload_at_five(&record, ReloadRequest::untracked(Some(approved)))
+                .await;
+            let (_, ticket) = harness.surface.held.lock().unwrap().pop().unwrap();
+            harness.finish_requested(&record, &ticket, Ok(serve::RetargetOutcome::NotReady));
+            harness.drain().await;
+            harness.waiting_since(&record, 5);
+            if stale {
+                // The window starts loading another page before the retry.
+                harness
+                    .surface
+                    .started_gens
+                    .lock()
+                    .unwrap()
+                    .insert(native_label(&record), approved.started_gen + 1);
+            }
+            tokio::time::advance(RETRY_NUDGE).await;
+            harness.drain().await;
+            if stale {
+                assert_eq!(
+                    harness.times(&record),
+                    vec![0, 5],
+                    "a retry whose window changed page does not navigate"
+                );
+                assert!(harness.applied(&record), "the stale retry retires");
+            } else {
+                assert_eq!(harness.times(&record), vec![0, 5, 20]);
+                assert_eq!(
+                    harness.reload_targets(&record)[1..],
+                    [Some(approved), Some(approved)],
+                    "the retry navigates under the Reload's approved identity"
+                );
+            }
+            harness.stop(WatchLoopStop::KeepWindows).await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3458,7 +6129,7 @@ mod tests {
             harness
                 .surface
                 .builds
-                .complete("lib-unused::w-other", Ok(()));
+                .complete("lib-unused::w-other", BuildOutcome::Built);
             harness.after_pass(previous).await;
             for (record, offset) in records
                 .iter()
@@ -3810,9 +6481,28 @@ mod tests {
         let launches = RemoteLaunches::default();
         let tickets = serve::RetargetTickets::default();
         let builds = WindowBuilds::new(Arc::default(), Arc::default());
-        launches.begin_remote(&record, false, false, &tickets);
+        launches.begin_remote(
+            &record,
+            false,
+            false,
+            &tickets,
+            || false,
+            || None,
+            None,
+            &builds,
+        );
         let ticket = launches
-            .begin_remote(&record, false, true, &tickets)
+            .begin_remote(
+                &record,
+                false,
+                true,
+                &tickets,
+                || false,
+                || None,
+                None,
+                &builds,
+            )
+            .unwrap()
             .unwrap();
         launches.finish_retarget(
             &label,
@@ -3842,14 +6532,43 @@ mod tests {
         let launches = RemoteLaunches::default();
         let tickets = serve::RetargetTickets::default();
         let builds = WindowBuilds::new(Arc::default(), Arc::default());
-        launches.begin_remote(&record, false, false, &tickets);
+        launches.begin_remote(
+            &record,
+            false,
+            false,
+            &tickets,
+            || false,
+            || None,
+            None,
+            &builds,
+        );
         record.token = "intermediate-token".into();
         let older = launches
-            .begin_remote(&record, false, true, &tickets)
+            .begin_remote(
+                &record,
+                false,
+                true,
+                &tickets,
+                || false,
+                || None,
+                None,
+                &builds,
+            )
+            .unwrap()
             .unwrap();
         record.token = "newest-token".into();
         let _current = launches
-            .begin_remote(&record, false, true, &tickets)
+            .begin_remote(
+                &record,
+                false,
+                true,
+                &tickets,
+                || false,
+                || None,
+                None,
+                &builds,
+            )
+            .unwrap()
             .unwrap();
         // A native navigation can finish before its settlement loses currency.
         launches.finish_retarget(
@@ -4160,7 +6879,17 @@ mod tests {
             );
             let record = rec();
             let ticket = launches
-                .begin_remote(&record, false, true, &tickets)
+                .begin_remote(
+                    &record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || None,
+                    None,
+                    &builds,
+                )
+                .unwrap()
                 .unwrap();
             let raised = std::cell::Cell::new(None);
             launches
@@ -4332,6 +7061,780 @@ mod tests {
     }
 
     #[test]
+    fn stop_only_maps_to_watch_loop_stop_only() {
+        assert!(DevserverWatcherStop::StopOnly.is_stopped());
+        assert_eq!(
+            DevserverWatcherStop::StopOnly.watch_loop_stop(),
+            Some(WatchLoopStop::StopOnly)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_open_landing_stamps_incarnation_and_survives_reconciles_without_retarget() {
+        let record = retry_record("incarnation-open", 0);
+        let label = native_label(&record);
+        let harness = RetryHarness::start_with(vec![record.clone()], true, true, true).await;
+        assert_eq!(
+            harness.times(&record),
+            vec![0],
+            "initial pass dispatches the open"
+        );
+        assert_eq!(harness.surface.current_incarnation(&label), None);
+
+        harness.surface.resolve_opens();
+        let reads = harness.feed.reads.load(std::sync::atomic::Ordering::SeqCst);
+        harness.surface.land_builds();
+
+        let live_inc = harness
+            .surface
+            .current_incarnation(&label)
+            .expect("landed window holds a live incarnation");
+        assert_eq!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .get(&label)
+                .and_then(|entry| entry.incarnation),
+            Some(live_inc),
+            "remote_completion must stamp the live incarnation before nudging reconcile"
+        );
+
+        harness.after_pass(reads).await;
+
+        // Run a second reconcile pass after the post-build pass and assert no
+        // spurious retargets are dispatched.
+        harness.feed_wake().await;
+        assert_eq!(
+            harness.times(&record),
+            vec![0],
+            "two reconciles after open landing must dispatch zero retargets"
+        );
+        assert!(harness.surface.held.lock().unwrap().is_empty());
+
+        // `wait` must never clear `incarnation`.
+        harness
+            .surface
+            .launches
+            .wait(&label, &harness.surface.builds);
+        assert_eq!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .get(&label)
+                .and_then(|entry| entry.incarnation),
+            Some(live_inc),
+            "wait must preserve the recorded incarnation"
+        );
+
+        // `retain_attempts` adopts `None` on first sight and drops only when
+        // `Some(recorded) != Some(live)`.
+        let desired = HashSet::from([label.clone()]);
+        let actual = HashSet::from([label.clone()]);
+        harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(&label)
+            .unwrap()
+            .incarnation = None;
+        harness.surface.launches.retain_attempts(
+            &harness.surface.builds,
+            &desired,
+            &actual,
+            |_| Some(live_inc),
+        );
+        assert_eq!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .get(&label)
+                .and_then(|entry| entry.incarnation),
+            Some(live_inc),
+            "retain_attempts must adopt the live incarnation on first sight"
+        );
+
+        harness.surface.launches.retain_attempts(
+            &harness.surface.builds,
+            &desired,
+            &actual,
+            |_| Some(live_inc + 1),
+        );
+        assert!(
+            !harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&label),
+            "retain_attempts must drop an entry when its incarnation was replaced"
+        );
+
+        harness.stop(WatchLoopStop::StopOnly).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_transient_absence_preserves_loaded_key_across_unseal() {
+        let record = retry_record("sealed-absent", 0);
+        let label = native_label(&record);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        harness.navigate_first(&record).await;
+        assert_eq!(harness.times(&record), vec![0]);
+
+        harness
+            .surface
+            .sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Transient `!desired` while sealed must not drop `RemoteLaunches` or
+        // close the live window.
+        harness.feed.records.lock().unwrap().windows.clear();
+        harness.feed_wake().await;
+        assert!(harness.surface.live.lock().unwrap().contains(&label));
+        assert!(harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&label));
+        assert_eq!(harness.surface.retry_deadline(), None);
+        // A transient `!actual` observation while sealed must also preserve
+        // `RemoteLaunches` until unseal.
+        harness
+            .surface
+            .retain_attempts(&HashSet::new(), &HashSet::new());
+        assert!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&label),
+            "retain_attempts while sealed must preserve loaded launch entries"
+        );
+
+        // Restore desired and unseal; abort wake must dispatch zero navigations.
+        harness.feed.records.lock().unwrap().windows = vec![record.clone()];
+        harness
+            .surface
+            .sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        harness.feed_wake().await;
+        assert_eq!(
+            harness.times(&record),
+            vec![0],
+            "unseal wake after transient absence must dispatch zero navigations"
+        );
+        assert!(harness.surface.held.lock().unwrap().is_empty());
+
+        harness.stop(WatchLoopStop::StopOnly).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_seal_close_suppressed_on_main_thread_preserves_loaded_key_across_unseal() {
+        let record = retry_record("pre-seal-close", 0);
+        let label = native_label(&record);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        harness.navigate_first(&record).await;
+        let inc = harness
+            .surface
+            .current_incarnation(&label)
+            .expect("live incarnation");
+
+        harness
+            .surface
+            .defer_live_closes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Trigger a live close before sealing: entry must defer launch cleanup
+        // until the main-thread destroy passes seal admission.
+        harness.feed.records.lock().unwrap().windows.clear();
+        harness.feed_wake().await;
+        assert_eq!(harness.surface.pending_closes.lock().unwrap().len(), 1);
+        assert!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&label),
+            "pre-seal close must not synchronously forget RemoteLaunches"
+        );
+
+        // Seal before the queued main-thread destroy executes.
+        harness
+            .surface
+            .sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        harness.surface.drain_pending_closes();
+        assert!(harness.surface.live.lock().unwrap().contains(&label));
+        assert!(harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&label));
+
+        // Abort and unseal: window stays open with zero navigations dispatched.
+        harness.feed.records.lock().unwrap().windows = vec![record.clone()];
+        harness
+            .surface
+            .sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        harness.feed_wake().await;
+        assert_eq!(
+            harness.times(&record),
+            vec![0],
+            "abort wake after suppressed pre-seal close must dispatch zero navigations"
+        );
+        assert!(harness.surface.held.lock().unwrap().is_empty());
+
+        // Unsealed failed destroy or replaced incarnation must keep launch state;
+        // unsealed succeeding destroy forgets it.
+        let kept = finish_surface_close_on_main(
+            false,
+            &label,
+            inc,
+            None,
+            Some(inc),
+            true,
+            &harness.surface.builds,
+            &harness.surface.launches,
+            &harness.surface.applied_titles,
+            || false,
+        );
+        assert!(!kept);
+        assert!(harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&label));
+
+        let stale_inc = finish_surface_close_on_main(
+            false,
+            &label,
+            inc,
+            None,
+            Some(inc + 1),
+            true,
+            &harness.surface.builds,
+            &harness.surface.launches,
+            &harness.surface.applied_titles,
+            || true,
+        );
+        assert!(!stale_inc);
+        assert!(harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&label));
+
+        let destroyed = finish_surface_close_on_main(
+            false,
+            &label,
+            inc,
+            None,
+            Some(inc),
+            true,
+            &harness.surface.builds,
+            &harness.surface.launches,
+            &harness.surface.applied_titles,
+            || true,
+        );
+        assert!(destroyed);
+        assert!(!harness
+            .surface
+            .launches
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&label));
+
+        harness.stop(WatchLoopStop::StopOnly).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_canceled_restores_changed_unchanged_dispatched_and_waiting_entries() {
+        let k1_record = retry_record("settle-canceled", 0);
+        let mut k2_record = k1_record.clone();
+        k2_record.token = "tok-2".into();
+        let label = native_label(&k1_record);
+        let k1 = RemoteLaunchKey::from_record(&k1_record, false);
+        let k2 = RemoteLaunchKey::from_record(&k2_record, false);
+
+        // 1. Changed key (K1 -> K2) canceled before dispatch restores K1/Applied
+        // so desired K2 admits `Changed` immediately.
+        {
+            let launches = RemoteLaunches::default();
+            let tickets = serve::RetargetTickets::default();
+            let builds = WindowBuilds::new(Arc::default(), Arc::default());
+            assert!(launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    false,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .is_some());
+            let _t2 = launches
+                .begin_remote(
+                    &k2_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            tickets.cancel(&label);
+            launches.settle_canceled(&tickets);
+            {
+                let state = launches.0.lock().unwrap();
+                let entry = &state.entries[&label];
+                assert_eq!(entry.key, k1);
+                assert_eq!(entry.loaded.as_ref(), Some(&k1));
+                assert!(entry.phase == LaunchPhase::Applied);
+                assert!(entry.ticket.is_none());
+                assert!(!entry.retry_now);
+            }
+            assert_eq!(
+                launches.admit(&k2_record, false, false, true),
+                Some(Retarget::Changed),
+                "changed key must progress immediately after settle_canceled"
+            );
+        }
+
+        // 2. Unchanged key (K1 reload) canceled before dispatch restores
+        // K1/Applied and stays put with zero navigations.
+        {
+            let launches = RemoteLaunches::default();
+            let tickets = serve::RetargetTickets::default();
+            let builds = WindowBuilds::new(Arc::default(), Arc::default());
+            assert!(launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    false,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .is_some());
+            let _t1 = launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            tickets.cancel(&label);
+            launches.settle_canceled(&tickets);
+            assert_eq!(
+                launches.admit(&k1_record, false, false, true),
+                None,
+                "unchanged key must stay put with zero navigations"
+            );
+        }
+
+        // 3. Already-dispatched attempt (K1 -> K2) settles to loaded = K2,
+        // Applied so wake dispatches zero duplicate navigations.
+        {
+            let launches = RemoteLaunches::default();
+            let tickets = serve::RetargetTickets::default();
+            let builds = WindowBuilds::new(Arc::default(), Arc::default());
+            assert!(launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    false,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .is_some());
+            let t2 = launches
+                .begin_remote(
+                    &k2_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            launches.mark_dispatched(&label, t2);
+            tickets.cancel(&label);
+            launches.settle_canceled(&tickets);
+            {
+                let state = launches.0.lock().unwrap();
+                let entry = &state.entries[&label];
+                assert_eq!(entry.key, k2);
+                assert_eq!(entry.loaded.as_ref(), Some(&k2));
+                assert!(entry.phase == LaunchPhase::Applied);
+                assert!(!entry.retry_now);
+            }
+            assert_eq!(
+                launches.admit(&k2_record, false, false, true),
+                None,
+                "already-dispatched target must not navigate again"
+            );
+        }
+
+        // 4. Canceled retry whose prior phase was Waiting restores Waiting +
+        // retry_now while keeping loaded intact.
+        {
+            let launches = RemoteLaunches::default();
+            let tickets = serve::RetargetTickets::default();
+            let builds = WindowBuilds::new(Arc::default(), Arc::default());
+            assert!(launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    false,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .is_some());
+            let first_reload = launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            launches.finish_retarget(
+                &label,
+                &tickets,
+                &first_reload,
+                &builds,
+                Ok(serve::RetargetOutcome::NotReady),
+            );
+            let _retry_ticket = launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            tickets.cancel(&label);
+            launches.settle_canceled(&tickets);
+            {
+                let state = launches.0.lock().unwrap();
+                let entry = &state.entries[&label];
+                assert!(entry.phase == LaunchPhase::Waiting);
+                assert!(entry.retry_now);
+                assert_eq!(entry.loaded.as_ref(), Some(&k1));
+                assert!(entry.ticket.is_none());
+            }
+            assert_eq!(
+                launches.retry_deadline(&builds),
+                Some(tokio::time::Instant::now()),
+                "retry_now waiting attempt must be immediately due"
+            );
+            assert_eq!(
+                launches.admit(&k1_record, false, false, true),
+                Some(Retarget::Retry),
+                "canceled waiting retry must admit Retry immediately"
+            );
+        }
+
+        // 5. Kept window with unknown loaded key (`loaded == None`) restores
+        // Waiting + retry_now so it retries immediately without waiting 15 s.
+        {
+            let launches = RemoteLaunches::default();
+            let tickets = serve::RetargetTickets::default();
+            let builds = WindowBuilds::new(Arc::default(), Arc::default());
+            let _kept_ticket = launches
+                .begin_remote(
+                    &k1_record,
+                    false,
+                    true,
+                    &tickets,
+                    || false,
+                    || Some(1),
+                    None,
+                    &builds,
+                )
+                .unwrap()
+                .unwrap();
+            tickets.cancel(&label);
+            launches.settle_canceled(&tickets);
+            {
+                let state = launches.0.lock().unwrap();
+                let entry = &state.entries[&label];
+                assert!(entry.phase == LaunchPhase::Waiting);
+                assert!(entry.retry_now);
+                assert!(entry.loaded.is_none());
+            }
+            assert_eq!(
+                launches.admit(&k1_record, false, false, true),
+                Some(Retarget::Retry),
+                "canceled kept-window attempt must retry immediately"
+            );
+        }
+
+        // 6. End-to-end watch_loop abort wake: changed key progresses while
+        // unchanged key dispatches zero navigations.
+        let harness = RetryHarness::start(vec![k1_record.clone()], false, true).await;
+        harness.navigate_first(&k1_record).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        harness.feed.records.lock().unwrap().windows = vec![k2_record.clone()];
+        harness.feed_wake().await;
+        assert_eq!(harness.times(&k1_record), vec![0, 5]);
+        harness
+            .surface
+            .sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        harness.surface.tickets.cancel(&label);
+        harness.surface.held.lock().unwrap().clear();
+        harness
+            .surface
+            .sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        harness.feed_wake().await;
+        assert_eq!(
+            harness.times(&k1_record),
+            vec![0, 5, 5],
+            "abort wake with changed key must re-dispatch immediately"
+        );
+        // Settle K2, then trigger an unchanged-key reload that gets canceled
+        // under seal; unseal wake must dispatch zero extra navigations.
+        let (_, k2_ticket) = harness.surface.held.lock().unwrap().pop().unwrap();
+        harness.finish_requested(
+            &k2_record,
+            &k2_ticket,
+            Ok(serve::RetargetOutcome::Navigated),
+        );
+        harness.drain().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(harness.request_reload(&k2_record, true, Some(&harness.view)));
+        harness.drain().await;
+        assert_eq!(harness.times(&k2_record), vec![0, 5, 5, 10]);
+        harness
+            .surface
+            .sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        harness.surface.tickets.cancel(&label);
+        harness.surface.held.lock().unwrap().clear();
+        harness
+            .surface
+            .sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        harness.feed_wake().await;
+        assert_eq!(
+            harness.times(&k2_record),
+            vec![0, 5, 5, 10],
+            "abort wake with unchanged key must stay put with zero navigations"
+        );
+        harness.stop(WatchLoopStop::StopOnly).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn begin_remote_while_sealed_cancels_ticket_and_clears_open_build_marker() {
+        let record = retry_record("begin-sealed", 0);
+        let label = native_label(&record);
+        let launches = RemoteLaunches::default();
+        let tickets = serve::RetargetTickets::default();
+        let builds = WindowBuilds::new(Arc::default(), Arc::default());
+
+        // Retarget path while sealed returns None, cancels the freshly minted
+        // ticket, and inserts zero RemoteLaunches entries.
+        let retarget_res = launches.begin_remote(
+            &record,
+            false,
+            true,
+            &tickets,
+            || true,
+            || Some(1),
+            None,
+            &builds,
+        );
+        assert!(retarget_res.is_none());
+        assert!(
+            !tickets.contains(&label),
+            "sealed begin_remote must cancel the minted ticket after releasing with_current"
+        );
+        assert!(launches.0.lock().unwrap().entries.is_empty());
+
+        // Open path while sealed returns None, clears the open build marker,
+        // and inserts zero RemoteLaunches entries.
+        let build_token = builds.begin(&record, false).expect("build begins");
+        assert!(builds.contains(&label));
+        let open_res = launches.begin_remote(
+            &record,
+            false,
+            false,
+            &tickets,
+            || true,
+            || None,
+            Some(build_token),
+            &builds,
+        );
+        assert!(open_res.is_none());
+        assert!(!builds.contains(&label));
+        assert!(builds.pending.lock().unwrap().entries.is_empty());
+        assert!(launches.0.lock().unwrap().entries.is_empty());
+        assert_eq!(launches.retry_deadline(&builds), None);
+
+        // `BuildOutcome::Sealed` drops the pending build marker without
+        // entering `LaunchPhase::Waiting` or arming `RETRY_NUDGE`.
+        let tok2 = builds.begin(&record, false).expect("second build begins");
+        builds.complete_with_token(&label, Some(tok2), BuildOutcome::Sealed);
+        assert!(!builds.contains(&label));
+        assert!(builds.pending.lock().unwrap().entries.is_empty());
+        assert_eq!(launches.retry_deadline(&builds), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_unbuilt_window_synchronously_clears_build_before_build_resolved() {
+        let record = retry_record("close-unbuilt", 0);
+        let label = native_label(&record);
+        let launches = RemoteLaunches::default();
+        let tickets = serve::RetargetTickets::default();
+        let builds = WindowBuilds::new(Arc::default(), Arc::default());
+        let applied_titles = Mutex::new(HashMap::from([(label.clone(), "Title".to_string())]));
+
+        let tok = builds.begin(&record, false).expect("build begins");
+        assert!(launches
+            .begin_remote(
+                &record,
+                false,
+                false,
+                &tickets,
+                || false,
+                || None,
+                Some(tok),
+                &builds,
+            )
+            .is_some());
+
+        // Closing a not-yet-built window (`current_incarnation == None`) runs
+        // synchronously at close entry so `build_resolved` never builds it.
+        let deferred =
+            begin_surface_close(false, &label, None, &builds, &launches, &applied_titles);
+        assert!(deferred.is_none());
+        assert!(!builds.contains(&label));
+        assert!(!launches.0.lock().unwrap().entries.contains_key(&label));
+        assert!(!applied_titles.lock().unwrap().contains_key(&label));
+
+        let built = std::cell::Cell::new(false);
+        launches.build_resolved(
+            &label,
+            Some(tok),
+            &builds,
+            |_| {},
+            || {},
+            || {},
+            || {},
+            |_| {
+                built.set(true);
+                Ok(())
+            },
+        );
+        assert!(
+            !built.get(),
+            "build_resolved must not construct a window closed before landing"
+        );
+
+        // A stale open resolving after a newer build began must neither build
+        // nor erase the newer build's state.
+        let tok2 = builds.begin(&record, false).expect("replacement build");
+        assert_ne!(tok2, tok);
+        assert!(launches
+            .begin_remote(
+                &record,
+                false,
+                false,
+                &tickets,
+                || false,
+                || None,
+                Some(tok2),
+                &builds,
+            )
+            .is_some());
+        launches.build_resolved(
+            &label,
+            Some(tok),
+            &builds,
+            |_| {},
+            || {},
+            || {},
+            || {},
+            |_| {
+                built.set(true);
+                Ok(())
+            },
+        );
+        assert!(!built.get());
+        assert_eq!(builds.current_token(&label), Some(tok2));
+        assert!(launches.0.lock().unwrap().entries.contains_key(&label));
+    }
+
+    #[test]
     fn native_gateway_websocket_uses_the_exact_proxy_origin() {
         let conn = DevserverConn {
             host: "alice--0123456789ab.p1.proxy.chan.app".into(),
@@ -4344,6 +7847,7 @@ mod tests {
                 "https://alice--0123456789ab.p1.proxy.chan.app".into(),
                 "pat".into(),
             ))),
+            devserver_version: None,
         };
         assert_eq!(
             gateway_ws_origin(&conn).unwrap(),
@@ -4359,6 +7863,7 @@ mod tests {
             token: "tok-raw".into(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         for path in [
             "/api/library/windows/watch",
@@ -4420,6 +7925,351 @@ mod tests {
         );
     }
 
+    /// A colour frame that arrives on a connection after it was retired and a
+    /// reconnect published a replacement writes nothing over the
+    /// replacement's colour, though the retired watch has not yet seen its
+    /// stop; a frame on the live connection does write.
+    #[tokio::test]
+    async fn a_colour_frame_that_outlives_its_connection_leaves_the_replacements_colour() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (colour_tx, mut colour_rx) = tokio::sync::mpsc::unbounded_channel::<&str>();
+        let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let devserver = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(colour) = colour_rx.recv().await {
+                let frame = serde_json::json!({ "color": colour }).to_string();
+                ws.send(Message::Text(frame.into())).await.unwrap();
+                // The watch reads frames in order, so its pong to a ping sent
+                // after the frame says it has handled the frame.
+                ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Pong(_))) => break,
+                        Some(Ok(_)) => continue,
+                        other => panic!("the colour watch went away: {other:?}"),
+                    }
+                }
+                let _ = read_tx.send(());
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let id = "dev-colour";
+        let conn = |name: &str| DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: "tok".into(),
+            name: name.into(),
+            gateway: None,
+            devserver_version: None,
+        };
+        let colour =
+            |state: &AppState| state.devserver_feed.colors.lock().unwrap().get(id).cloned();
+        let gen_a = state
+            .devservers
+            .set_returning_gen(id.to_string(), conn("box-a"));
+        let (stop_a, watch_a) = watch::channel(DevserverWatcherStop::Running);
+        let watch = spawn_devserver_color_watch(
+            Arc::clone(&state),
+            id.to_string(),
+            conn("box-a"),
+            gen_a,
+            watch_a,
+        );
+
+        colour_tx.send("#111111").unwrap();
+        read_rx
+            .recv()
+            .await
+            .expect("the watch read the first frame");
+        assert_eq!(
+            colour(&state).as_deref(),
+            Some("#111111"),
+            "fixture: a frame on the live connection set no colour"
+        );
+
+        // A retires and a reconnect publishes B with its own colour; A's stop
+        // has not reached its watch.
+        let gen_b = state
+            .close_preflight
+            .connection_admission
+            .with_admission_locked(|| {
+                state.devservers.remove(id);
+                state
+                    .devservers
+                    .set_returning_gen(id.to_string(), conn("box-b"))
+            });
+        assert_ne!(gen_a, gen_b);
+        state
+            .devserver_feed
+            .set_color(id.to_string(), Some("#222222".into()));
+
+        colour_tx.send("#333333").unwrap();
+        read_rx.recv().await.expect("the watch read the late frame");
+        assert_eq!(
+            colour(&state).as_deref(),
+            Some("#222222"),
+            "a frame from the retired connection overwrote the replacement's colour"
+        );
+
+        drop(stop_a);
+        watch.abort();
+        devserver.abort();
+    }
+
+    /// Connection A's window feed of a devserver, streaming from a mock
+    /// devserver that sends the frames a test hands it.
+    struct StreamedFeed {
+        state: Arc<AppState>,
+        port: u16,
+        gen_a: u64,
+        stop_a: watch::Sender<DevserverWatcherStop>,
+        frame_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        read_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+        stream: tokio::task::JoinHandle<Result<(), FeedError>>,
+        devserver: tokio::task::JoinHandle<()>,
+        dir: tempfile::TempDir,
+        _app: tauri::App<tauri::test::MockRuntime>,
+    }
+
+    impl StreamedFeed {
+        const ID: &'static str = "dev-frame";
+
+        fn conn(port: u16, name: &str) -> DevserverConn {
+            DevserverConn {
+                host: "127.0.0.1".into(),
+                port,
+                token: "tok".into(),
+                name: name.into(),
+                gateway: None,
+                devserver_version: None,
+            }
+        }
+
+        /// Connect A's feed, with the devserver reading down as dead rounds
+        /// left it.
+        async fn start() -> Self {
+            use futures::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+            let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (read_tx, read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let devserver = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let _ = accepted_tx.send(());
+                while let Some(frame) = frame_rx.recv().await {
+                    ws.send(Message::Text(frame.into())).await.unwrap();
+                    // The feed reads frames in order, so its pong to a ping
+                    // sent after the frame says it has handled the frame.
+                    ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+                    loop {
+                        match ws.next().await {
+                            Some(Ok(Message::Pong(_))) => break,
+                            Some(Ok(_)) => continue,
+                            other => panic!("the window feed went away: {other:?}"),
+                        }
+                    }
+                    let _ = read_tx.send(());
+                }
+            });
+
+            let dir = tempfile::tempdir().expect("config dir");
+            let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let state = Arc::new(AppState::with_store(store));
+            let gen_a = state
+                .devservers
+                .set_returning_gen(Self::ID.to_string(), Self::conn(port, "box-a"));
+            let (stop_a, watch_a) = watch::channel(DevserverWatcherStop::Running);
+            state.devserver_feed.set_unreachable(Self::ID, true);
+            let app = tauri::test::mock_app();
+            let stream = tokio::spawn({
+                let state = Arc::clone(&state);
+                let app = app.handle().clone();
+                let conn_a = Self::conn(port, "box-a");
+                async move {
+                    let feed = DevserverWindowFeed {
+                        snapshot: Arc::default(),
+                        live: Arc::default(),
+                        change: Arc::default(),
+                    };
+                    let saw_frame = std::sync::atomic::AtomicBool::new(false);
+                    stream_window_feed(
+                        Self::ID,
+                        &app,
+                        &conn_a,
+                        gen_a,
+                        &watch_a,
+                        &feed,
+                        &state,
+                        &saw_frame,
+                    )
+                    .await
+                }
+            });
+            accepted_rx.await.expect("A's feed connected");
+            Self {
+                state,
+                port,
+                gen_a,
+                stop_a,
+                frame_tx,
+                read_rx,
+                stream,
+                devserver,
+                dir,
+                _app: app,
+            }
+        }
+
+        /// Retire A and have a reconnect publish B, still reading down; A's
+        /// stop has not reached its feed.
+        fn replace(&self) {
+            let gen_b = self
+                .state
+                .close_preflight
+                .connection_admission
+                .with_admission_locked(|| {
+                    self.state.devservers.remove(Self::ID);
+                    self.state
+                        .devservers
+                        .set_returning_gen(Self::ID.to_string(), Self::conn(self.port, "box-b"))
+                });
+            assert_ne!(self.gen_a, gen_b);
+        }
+
+        /// Send a frame listing `windows` on A's feed and wait until the feed
+        /// has handled it.
+        async fn frame(&mut self, windows: &[WindowRecord]) {
+            self.frame_tx
+                .send(serde_json::json!({ "windows": windows }).to_string())
+                .unwrap();
+            self.read_rx.recv().await.expect("A's feed read the frame");
+        }
+    }
+
+    impl Drop for StreamedFeed {
+        fn drop(&mut self) {
+            self.stream.abort();
+            self.devserver.abort();
+        }
+    }
+
+    /// A first window frame that arrives on a connection after it was retired
+    /// and a reconnect published a replacement, or after its watcher was told
+    /// to stop, clears no unreachable mark and refreshes no transfer cache,
+    /// though the feed has not yet seen its stop; the same frame on the live
+    /// connection does both.
+    #[tokio::test]
+    async fn a_window_frame_that_outlives_its_connection_leaves_the_replacements_state() {
+        let mut record = rec();
+        record.active_transfer = true;
+        let label = native_label(&record);
+        for case in ["live", "replaced", "stopped"] {
+            let mut feed = StreamedFeed::start().await;
+            match case {
+                "replaced" => feed.replace(),
+                "stopped" => feed
+                    .stop_a
+                    .send(DevserverWatcherStop::StopOnly)
+                    .expect("A's feed holds its stop"),
+                _ => {}
+            }
+
+            feed.frame(std::slice::from_ref(&record)).await;
+
+            let cleared = !feed.state.devserver_feed.is_unreachable(StreamedFeed::ID);
+            let refreshed = feed.state.devserver_window_has_active_transfer(&label);
+            if case == "live" {
+                assert!(
+                    cleared && refreshed,
+                    "fixture: a first frame on the live connection wrote nothing \
+                     (cleared={cleared}, refreshed={refreshed})"
+                );
+            } else {
+                assert!(
+                    !cleared,
+                    "{case}: a first frame from the ended connection cleared the unreachable mark"
+                );
+                assert!(
+                    !refreshed,
+                    "{case}: a frame from the ended connection refreshed the transfer cache"
+                );
+            }
+        }
+    }
+
+    /// A frame that settles an unanswered hide takes it out of the file a
+    /// restart reads, and writes that file only once the admission lock is
+    /// free again: no connect, retirement or seal check waits for the disk.
+    #[tokio::test]
+    async fn a_frame_that_settles_a_hide_writes_it_to_disk_with_the_admission_lock_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut feed = StreamedFeed::start().await;
+        let record = rec();
+        let label = native_label(&record);
+        // The user hid the window and the devserver has not answered yet, so
+        // a restart would send the hide again.
+        feed.state
+            .pending_window_hides
+            .queue(StreamedFeed::ID, &label, &record.window_id);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_under_lock = Arc::new(AtomicUsize::new(0));
+        feed.state.pending_window_hides.set_persist_hook({
+            let admission = Arc::clone(&feed.state.close_preflight.connection_admission);
+            let writes = Arc::clone(&writes);
+            let writes_under_lock = Arc::clone(&writes_under_lock);
+            move || {
+                writes.fetch_add(1, Ordering::SeqCst);
+                if admission.is_admission_locked() {
+                    writes_under_lock.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        // The devserver lists the window hidden: the hide landed.
+        let mut hidden = record.clone();
+        hidden.hidden = true;
+        feed.frame(&[hidden]).await;
+
+        assert!(
+            !feed.state.pending_window_hides.contains(&label),
+            "fixture: the frame did not settle the hide"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "the settled hide was not written to disk"
+        );
+        assert_eq!(
+            writes_under_lock.load(Ordering::SeqCst),
+            0,
+            "the hide file was written under the admission lock"
+        );
+        let restarted = AppState::with_store(Arc::new(Mutex::new(
+            crate::config::ConfigStore::at_path(feed.dir.path().join("config.json")),
+        )));
+        assert!(
+            !restarted.pending_window_hides.contains(&label),
+            "a restart would send the settled hide again"
+        );
+    }
+
     /// A mock feed endpoint that takes `answers.len()` connections in turn:
     /// `Some(status)` answers the request with that status line and no body,
     /// `None` drops the connection unanswered. Answers its port.
@@ -4460,6 +8310,7 @@ mod tests {
             token: "tok".into(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         let dial = tokio::time::timeout(
             Duration::from_secs(10),
@@ -4859,7 +8710,8 @@ mod tests {
             "devserver-1",
             std::slice::from_ref(&record),
             true,
-        );
+        )
+        .posts;
         assert_eq!(
             first,
             vec![PendingHide {
@@ -4875,6 +8727,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 false,
             )
+            .posts
             .is_empty(),
             "a later frame retried the hide"
         );
@@ -4886,6 +8739,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "a hidden frame retried the hide"
         );
@@ -4902,6 +8756,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "another devserver retried the hide"
         );
@@ -4925,6 +8780,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .is_empty(),
             "an answered hide was posted again after another client showed it"
         );
@@ -4942,6 +8798,7 @@ mod tests {
                 std::slice::from_ref(&record),
                 true,
             )
+            .posts
             .len(),
             1,
             "an unanswered hide did not retry"

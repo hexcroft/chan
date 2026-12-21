@@ -294,18 +294,28 @@ pub enum ControlRequest {
         id: String,
     },
     // `cs window rm`: truly DESTROY a window (unlike the OS close button,
-    // which buries it) and delete its saved layout. The local host refuses a
-    // window it owns when live terminal shells exist unless `force` is set. A
-    // connected devserver's window is removed without that local check.
+    // which buries it) and delete its saved layout. Unforced removal refuses
+    // live terminal shells (locally and on connected devservers) and may
+    // confirm unconfirmed edits interactively; `force` skips the interactive
+    // prompt with a bounded drain and recovery-copy flush while keeping the
+    // desktop's last-window guard. Setting `cancel_on_eof` lets EOF on the
+    // open client write half cancel a waiting confirmation.
     WindowClose {
         id: String,
         #[serde(default)]
         force: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cancel_on_eof: bool,
     },
     // `cs window hide`: replicate the OS close button -- bury (hide) the
-    // window, keeping its terminals and layout warm and reopenable.
+    // window, keeping its terminals and layout warm and reopenable, and
+    // confirming unconfirmed edits interactively when needed. Setting
+    // `cancel_on_eof` lets EOF on the open client write half cancel a waiting
+    // confirmation.
     WindowHide {
         id: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cancel_on_eof: bool,
     },
     // `cs session list`: clients and their live connections, as JSON
     // in `Ok.message` for the CLI to render (like WindowList). Works on both
@@ -1412,31 +1422,49 @@ mod survey_wire_tests {
 
     #[test]
     fn window_close_request_tag_id_and_force() {
-        // `cs window rm`: wire tag `window_close`, `force` defaults false
-        // and is omitted when false (matches the PaneOp force convention).
+        // `cs window rm`: wire tag `window_close`, `force` defaults false, and
+        // `cancel_on_eof` is omitted when false.
         let req = ControlRequest::WindowClose {
             id: "terminal-win-2".into(),
             force: false,
+            cancel_on_eof: false,
         };
         let v: serde_json::Value = serde_json::to_value(&req).unwrap();
         assert_eq!(v["type"], "window_close");
         assert_eq!(v["id"], "terminal-win-2");
         assert_eq!(v["force"], false);
+        assert!(v.get("cancel_on_eof").is_none());
+
         let forced = ControlRequest::WindowClose {
             id: "terminal-win-2".into(),
             force: true,
+            cancel_on_eof: true,
         };
-        // Tolerates a missing `force` on decode (server-side default).
+        let forced_v: serde_json::Value = serde_json::to_value(&forced).unwrap();
+        assert_eq!(forced_v["type"], "window_close");
+        assert_eq!(forced_v["id"], "terminal-win-2");
+        assert_eq!(forced_v["force"], true);
+        assert_eq!(forced_v["cancel_on_eof"], true);
+
+        // Tolerates missing `force` and `cancel_on_eof` on decode (legacy callers).
         let back: ControlRequest =
             serde_json::from_str(r#"{"type":"window_close","id":"terminal-win-2"}"#).unwrap();
         assert!(matches!(
             back,
-            ControlRequest::WindowClose { force: false, .. }
+            ControlRequest::WindowClose {
+                force: false,
+                cancel_on_eof: false,
+                ..
+            }
         ));
         assert!(matches!(
             serde_json::from_str::<ControlRequest>(&serde_json::to_string(&forced).unwrap())
                 .unwrap(),
-            ControlRequest::WindowClose { force: true, .. }
+            ControlRequest::WindowClose {
+                force: true,
+                cancel_on_eof: true,
+                ..
+            }
         ));
     }
 
@@ -1444,13 +1472,41 @@ mod survey_wire_tests {
     fn window_hide_request_tag_and_id() {
         let req = ControlRequest::WindowHide {
             id: "workspace-aa-0".into(),
+            cancel_on_eof: false,
         };
         let v: serde_json::Value = serde_json::to_value(&req).unwrap();
         assert_eq!(v["type"], "window_hide");
         assert_eq!(v["id"], "workspace-aa-0");
+        assert!(v.get("cancel_on_eof").is_none());
+
+        // Tolerates missing `cancel_on_eof` on decode (legacy callers).
         let back: ControlRequest =
-            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
-        assert!(matches!(back, ControlRequest::WindowHide { .. }));
+            serde_json::from_str(r#"{"type":"window_hide","id":"workspace-aa-0"}"#).unwrap();
+        assert!(matches!(
+            back,
+            ControlRequest::WindowHide {
+                cancel_on_eof: false,
+                ..
+            }
+        ));
+
+        let cancelable = ControlRequest::WindowHide {
+            id: "workspace-aa-0".into(),
+            cancel_on_eof: true,
+        };
+        let cancelable_v: serde_json::Value = serde_json::to_value(&cancelable).unwrap();
+        assert_eq!(cancelable_v["type"], "window_hide");
+        assert_eq!(cancelable_v["id"], "workspace-aa-0");
+        assert_eq!(cancelable_v["cancel_on_eof"], true);
+        let back: ControlRequest =
+            serde_json::from_str(&serde_json::to_string(&cancelable).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ControlRequest::WindowHide {
+                cancel_on_eof: true,
+                ..
+            }
+        ));
     }
 
     #[test]

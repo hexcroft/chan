@@ -54,8 +54,10 @@ pub use gateway_registry::{
     WIREGUARD_NOT_OFFERED,
 };
 pub use host::{
-    DevserverFeedSource, HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore,
-    WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus, WORKSPACE_STILL_RELEASING,
+    is_unmanaged_window_label, DevserverFeedSource, DiscardPolicy, DiscardWindowOutcome,
+    ExpectedControlTenant, HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore,
+    ReapControlWindowOutcome, ResolvedWindowTarget, WindowOwner, WorkspaceHost,
+    WorkspaceLifecycleOutcome, WorkspaceStatus, WORKSPACE_STILL_RELEASING,
 };
 
 /// The root check a mount runs after its tenant build, under the root's
@@ -81,5 +83,5 @@ pub use terminal_sessions::shell_profiles::{ProfileSource, ShellKind, ShellProfi
 /// Re-exported at the crate root so callers say `chan_library::user_shell()`.
 #[cfg(unix)]
 pub use terminal_sessions::user_shell;
-pub use terminal_sessions::TenantProgram;
+pub use terminal_sessions::{TenantProgram, TmuxRequestError};
 pub use workspace_persist::{FileLocalColor, PersistedWorkspace, WorkspaceOverlay};

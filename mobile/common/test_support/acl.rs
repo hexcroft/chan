@@ -53,6 +53,7 @@ const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "read_dropped_file",
     "read_dropped_paths",
     "read_primary_selection",
+    "request_tmux_detach",
     "set_titlebar_tabs",
     "set_titlebar_tabs_preference",
     "titlebar_chrome",
@@ -354,6 +355,10 @@ pub fn assert_generated_context_acl(
     }
     for denied in [
         "gateway_csrf_token",
+        "close_preflight_register",
+        "close_preflight_ack",
+        "close_preflight_report",
+        "close_preflight_finalized",
         "close_window_refusal",
         "request_close_window",
         "focus_library_window",

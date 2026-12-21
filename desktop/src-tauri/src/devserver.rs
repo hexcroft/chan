@@ -16,6 +16,7 @@
 //! port and avoids the devserver needing to know how it is reached.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,9 @@ use serde::{Deserialize, Serialize};
 /// Per-request cap so an unreachable devserver cannot hang the launcher's
 /// workspace poll, matching `probe_url`'s connect timeout.
 const HTTP_TIMEOUT_SECS: u64 = 5;
+/// Bound on the best-effort gateway `/api/build-info` version probe so it
+/// never delays window opens or preflight hints.
+const BUILD_INFO_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Older proxies may omit cookie lifetime attributes. Refresh those sessions
 /// conservatively instead of caching them until the process exits.
 const GATE_SESSION_FALLBACK_TTL_SECS: u64 = 5 * 60;
@@ -55,6 +59,10 @@ pub struct DevserverConn {
     /// ordinary loopback connection. Keep it behind one pointer so connection
     /// values remain cheap to move through the watcher operation enum.
     pub gateway: Option<Box<GatewayConn>>,
+    /// Remote devserver package version reported by `/api/devserver/info` or
+    /// probed via `{tenant_prefix}/api/build-info` over a gateway. Used only as
+    /// a boot-wait hint for older SPAs, never as a security bypass.
+    pub devserver_version: Option<String>,
 }
 
 impl std::fmt::Debug for DevserverConn {
@@ -65,6 +73,7 @@ impl std::fmt::Debug for DevserverConn {
             .field("token", &"[REDACTED]")
             .field("name", &self.name)
             .field("gateway", &self.gateway)
+            .field("devserver_version", &self.devserver_version)
             .finish()
     }
 }
@@ -190,7 +199,8 @@ impl std::fmt::Debug for GatewaySession {
 /// rotation) re-stamps it: the rotation is a fresh registration.
 #[derive(Default)]
 pub struct DevserverConns {
-    inner: Mutex<HashMap<String, (DevserverConn, Instant)>>,
+    next_gen: AtomicU64,
+    inner: Mutex<HashMap<String, (DevserverConn, Instant, u64)>>,
 }
 
 impl DevserverConns {
@@ -199,18 +209,56 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .get(id)
-            .map(|(conn, _)| conn.clone())
+            .map(|(conn, _, _)| conn.clone())
     }
 
-    pub fn set(&self, id: String, conn: DevserverConn) {
+    /// Look up the live connection together with its monotonic registration
+    /// generation so close and tmux-detach callers can verify the connection
+    /// was not replaced across an async prompt or preflight.
+    pub fn get_with_gen(&self, id: &str) -> Option<(DevserverConn, u64)> {
         self.inner
             .lock()
             .unwrap()
-            .insert(id, (conn, Instant::now()));
+            .get(id)
+            .map(|(conn, _, generation)| (conn.clone(), *generation))
+    }
+
+    /// Whether the live connection under `id` is the one registered as
+    /// `generation`.
+    pub fn is_generation(&self, id: &str, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|(_, _, current)| *current == generation)
+    }
+
+    /// Snapshot all devserver ids currently holding a live connection.
+    pub fn ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn set(&self, id: String, conn: DevserverConn) {
+        let _ = self.set_returning_gen(id, conn);
+    }
+
+    /// Register `conn` under `id` and return its newly assigned monotonic
+    /// generation.
+    pub fn set_returning_gen(&self, id: String, conn: DevserverConn) -> u64 {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(id, (conn, Instant::now(), generation));
+        generation
     }
 
     pub fn remove(&self, id: &str) -> Option<DevserverConn> {
-        self.inner.lock().unwrap().remove(id).map(|(conn, _)| conn)
+        self.inner
+            .lock()
+            .unwrap()
+            .remove(id)
+            .map(|(conn, _, _)| conn)
     }
 
     pub fn is_connected(&self, id: &str) -> bool {
@@ -224,7 +272,27 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .get(id)
-            .map(|(_, registered)| registered.elapsed())
+            .map(|(_, registered, _)| registered.elapsed())
+    }
+
+    /// Stamp `version` on the live connection `id` only while its base origin
+    /// still matches `expected_origin`, preventing a slow probe from tagging a
+    /// replaced connection.
+    pub(crate) fn set_devserver_version_if_origin(
+        &self,
+        id: &str,
+        expected_origin: &str,
+        version: String,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((conn, _, _)) = inner.get_mut(id) else {
+            return false;
+        };
+        if conn_base_origin(conn) != expected_origin {
+            return false;
+        }
+        conn.devserver_version = Some(version);
+        true
     }
 }
 
@@ -1664,6 +1732,40 @@ fn gateway_request_builder<T: Serialize + ?Sized>(
     Ok(apply_gateway_session(builder, method, session))
 }
 
+/// Why a devserver request brought back no usable answer, split by whether
+/// the devserver can have received it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    /// Nothing reached the devserver: no HTTP client, no gateway session, or
+    /// a connection that was never made.
+    Unsent(String),
+    /// The request left, so the devserver may have acted on it whatever came
+    /// back.
+    Sent(String),
+}
+
+impl RequestError {
+    /// A `send` that failed. Building the request and connecting both end
+    /// before any byte of it is written; every later failure can follow a
+    /// request the devserver already read.
+    fn from_send(context: impl std::fmt::Display, error: reqwest::Error) -> Self {
+        let message = format!("{context}: {error}");
+        if error.is_builder() || error.is_connect() {
+            Self::Unsent(message)
+        } else {
+            Self::Sent(message)
+        }
+    }
+}
+
+impl From<RequestError> for String {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Unsent(message) | RequestError::Sent(message) => message,
+        }
+    }
+}
+
 async fn gateway_request<T: Serialize + ?Sized>(
     gw: &GatewayConn,
     method: reqwest::Method,
@@ -1671,20 +1773,41 @@ async fn gateway_request<T: Serialize + ?Sized>(
     body: Option<&T>,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Response, String> {
+    gateway_request_tracked(gw, method, path, body, timeout)
+        .await
+        .map_err(String::from)
+}
+
+/// [`gateway_request`], telling a request that never left from one that did.
+async fn gateway_request_tracked<T: Serialize + ?Sized>(
+    gw: &GatewayConn,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&T>,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, RequestError> {
     let timeout = timeout.unwrap_or(Duration::from_secs(HTTP_TIMEOUT_SECS));
-    let session = gateway_session(gw).await?;
-    let resp = gateway_request_builder(gw, &method, path, body, timeout, &session)?
+    let session = gateway_session(gw).await.map_err(RequestError::Unsent)?;
+    let resp = gateway_request_builder(gw, &method, path, body, timeout, &session)
+        .map_err(RequestError::Unsent)?
         .send()
         .await
-        .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))?;
+        .map_err(|e| {
+            RequestError::from_send(format_args!("gateway {} {path}", method.as_str()), e)
+        })?;
     if !gateway_auth_shaped(resp.status()) {
         return Ok(resp);
     }
-    let session = refresh_gateway_session_after(gw, &session.cookie_header).await?;
-    gateway_request_builder(gw, &method, path, body, timeout, &session)?
+    // The first attempt was answered, so the request has left whatever the
+    // retry under a fresh session comes to.
+    let session = refresh_gateway_session_after(gw, &session.cookie_header)
+        .await
+        .map_err(RequestError::Sent)?;
+    gateway_request_builder(gw, &method, path, body, timeout, &session)
+        .map_err(RequestError::Sent)?
         .send()
         .await
-        .map_err(|e| format!("gateway {} {path}: {e}", method.as_str()))
+        .map_err(|e| RequestError::Sent(format!("gateway {} {path}: {e}", method.as_str())))
 }
 
 async fn raw_devserver_request<T: Serialize + ?Sized>(
@@ -1695,7 +1818,25 @@ async fn raw_devserver_request<T: Serialize + ?Sized>(
     timeout: Option<Duration>,
     transport_label: &str,
 ) -> Result<reqwest::Response, String> {
-    let builder = http_client()?.request(method, url).bearer_auth(&conn.token);
+    raw_devserver_request_tracked(conn, method, url, body, timeout, transport_label)
+        .await
+        .map_err(String::from)
+}
+
+/// [`raw_devserver_request`], telling a request that never left from one
+/// that did.
+async fn raw_devserver_request_tracked<T: Serialize + ?Sized>(
+    conn: &DevserverConn,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&T>,
+    timeout: Option<Duration>,
+    transport_label: &str,
+) -> Result<reqwest::Response, RequestError> {
+    let builder = http_client()
+        .map_err(RequestError::Unsent)?
+        .request(method, url)
+        .bearer_auth(&conn.token);
     let builder = match body {
         Some(body) => builder.json(body),
         None => builder,
@@ -1707,7 +1848,7 @@ async fn raw_devserver_request<T: Serialize + ?Sized>(
     builder
         .send()
         .await
-        .map_err(|e| format!("{transport_label}: {e}"))
+        .map_err(|e| RequestError::from_send(transport_label, e))
 }
 
 async fn devserver_request<T: Serialize + ?Sized>(
@@ -1717,11 +1858,25 @@ async fn devserver_request<T: Serialize + ?Sized>(
     body: Option<&T>,
     raw_transport_label: &str,
 ) -> Result<reqwest::Response, String> {
+    devserver_request_tracked(conn, method, path, body, raw_transport_label)
+        .await
+        .map_err(String::from)
+}
+
+/// [`devserver_request`], telling a request that never left from one that
+/// did.
+async fn devserver_request_tracked<T: Serialize + ?Sized>(
+    conn: &DevserverConn,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&T>,
+    raw_transport_label: &str,
+) -> Result<reqwest::Response, RequestError> {
     if let Some(gw) = &conn.gateway {
-        gateway_request(gw, method, path, body, None).await
+        gateway_request_tracked(gw, method, path, body, None).await
     } else {
         let url = format!("{}{}", base_origin(&conn.host, conn.port), path);
-        raw_devserver_request(conn, method, &url, body, None, raw_transport_label).await
+        raw_devserver_request_tracked(conn, method, &url, body, None, raw_transport_label).await
     }
 }
 
@@ -1969,6 +2124,51 @@ pub async fn fetch_gateway_host_os(conn: &DevserverConn) -> Result<String, Strin
         .map_err(|e| format!("reading gateway launcher shell: {e}"))?;
     parse_host_os_meta(&html)
         .ok_or_else(|| "the launcher shell carries no host-os descriptor".to_string())
+}
+
+#[derive(Deserialize)]
+struct BuildInfoVersion {
+    version: String,
+}
+
+/// Best-effort bounded probe of `GET {tenant_prefix}/api/build-info` over a
+/// gateway connection to learn the remote devserver's version string. Returns
+/// `None` on non-gateway connections, timeouts, HTTP errors, or unreadable
+/// payloads so callers never block or fail on the hint.
+pub(crate) async fn fetch_gateway_build_info_version(
+    conn: &DevserverConn,
+    tenant_prefix: &str,
+) -> Option<String> {
+    let gw = conn.gateway.as_ref()?;
+    let trimmed = tenant_prefix.trim().trim_end_matches('/');
+    let path = if trimmed.is_empty() {
+        "/api/build-info".to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{trimmed}/api/build-info")
+    } else {
+        format!("/{trimmed}/api/build-info")
+    };
+    let probe = async {
+        let resp = gateway_request(
+            gw,
+            reqwest::Method::GET,
+            &path,
+            None::<&()>,
+            Some(BUILD_INFO_PROBE_TIMEOUT),
+        )
+        .await
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info = resp.json::<BuildInfoVersion>().await.ok()?;
+        let version = info.version.trim();
+        (!version.is_empty()).then(|| version.to_owned())
+    };
+    tokio::time::timeout(BUILD_INFO_PROBE_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Pull the host-os meta's content out of a launcher shell. Scans whole
@@ -2319,15 +2519,131 @@ pub async fn mint_library_window_with_start(
         .map_err(|e| format!("decoding {}: {e}", decode_label.for_conn(conn)))
 }
 
-/// `DELETE /api/library/windows/{window_id}`: discard a devserver window's
-/// registry record. The server drops the row, PERSISTS the removal
-/// (`save_best_effort`), and fires the watch so every client's reconcile closes
-/// the window. The devserver analog of the local `embedded.discard_window` -- a
-/// closed devserver window must DELETE its record, else it survives server-side
-/// and reopens (empty) on restart. A 404 (already gone) is success.
-pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
-    let path = format!("/api/library/windows/{window_id}");
-    let resp = devserver_request(
+#[derive(Deserialize)]
+struct LibraryWindowLiveTerminals {
+    count: Option<usize>,
+}
+
+/// Extract a sanitized conflict refusal message for an unforced window discard.
+async fn discard_conflict_error(
+    conn: &DevserverConn,
+    window_id: &str,
+    resp: reqwest::Response,
+    label: PerArmLabel<'_>,
+) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+    if let Some(message) = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(peer_message)
+        .filter(|message| has_visible_content(message) && !is_bare_discriminator(message))
+    {
+        return message;
+    }
+    if let Some(live) = parsed
+        .as_ref()
+        .and_then(|value| value.get("active_terminals"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+    {
+        return format!(
+            "window {window_id} has {live} live terminal session(s); \
+             re-run with --force to remove them"
+        );
+    }
+    let fallback = format!("HTTP {status}");
+    format!(
+        "{} returned {}",
+        label.for_conn(conn),
+        refusal_message(status, &body, &fallback)
+    )
+}
+
+/// Discard a remote devserver window under `policy`.
+///
+/// For [`chan_server::CloseOpPolicy::InteractiveCheckTerminals`], preflights
+/// `GET /api/library/windows/{window_id}/live-terminals` so older devservers
+/// that ignore unknown query parameters still refuse live terminals, then
+/// issues `DELETE /api/library/windows/{window_id}?if_no_live_terminals=true`
+/// for atomic server-side enforcement. Other policies issue a bare `DELETE`.
+pub(crate) async fn discard_library_window_with_policy(
+    conn: &DevserverConn,
+    window_id: &str,
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, String> {
+    discard_library_window_tracked(conn, window_id, policy)
+        .await
+        .map_err(String::from)
+}
+
+/// [`discard_library_window_with_policy`], telling a discard whose `DELETE`
+/// never left from one the devserver may have applied. Every refusal ahead of
+/// the `DELETE`, the live-terminal preflight included, is unsent.
+async fn discard_library_window_tracked(
+    conn: &DevserverConn,
+    window_id: &str,
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, RequestError> {
+    let discard_label = PerArmLabel {
+        gateway: "gateway library window discard",
+        raw: "library window discard",
+    };
+    let path = match policy {
+        chan_server::CloseOpPolicy::InteractiveCheckTerminals => {
+            let live_path = format!("/api/library/windows/{window_id}/live-terminals");
+            let live_label = PerArmLabel {
+                gateway: "gateway library window live terminals",
+                raw: "library window live terminals",
+            };
+            let live_resp = devserver_request(
+                conn,
+                reqwest::Method::GET,
+                &live_path,
+                None::<&()>,
+                "checking library window live terminals",
+            )
+            .await
+            .map_err(RequestError::Unsent)?;
+            if live_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(chan_server::CloseOutcome::NotFound);
+            }
+            if !live_resp.status().is_success() {
+                return Err(RequestError::Unsent(
+                    devserver_status_error(conn, live_resp, live_label).await,
+                ));
+            }
+            let live = live_resp
+                .json::<LibraryWindowLiveTerminals>()
+                .await
+                .map_err(|e| {
+                    RequestError::Unsent(format!("decoding {}: {e}", live_label.for_conn(conn)))
+                })?;
+            match live.count {
+                Some(0) => format!("/api/library/windows/{window_id}?if_no_live_terminals=true"),
+                Some(active) => {
+                    return Err(RequestError::Unsent(format!(
+                        "window {window_id} has {active} live terminal session(s); \
+                         re-run with --force to remove them"
+                    )));
+                }
+                None => {
+                    return Err(RequestError::Unsent(format!(
+                        "cannot verify live terminal sessions for window {window_id}; \
+                         re-run with --force to remove it"
+                    )));
+                }
+            }
+        }
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals
+        | chan_server::CloseOpPolicy::ForceDrainOnly => {
+            format!("/api/library/windows/{window_id}")
+        }
+    };
+
+    let resp = devserver_request_tracked(
         conn,
         reqwest::Method::DELETE,
         &path,
@@ -2335,18 +2651,47 @@ pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Re
         "discarding library window",
     )
     .await?;
-    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-        return Err(devserver_status_error(
-            conn,
-            resp,
-            PerArmLabel {
-                gateway: "gateway library window discard",
-                raw: "library window discard",
-            },
-        )
-        .await);
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(chan_server::CloseOutcome::NotFound);
     }
-    Ok(())
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Err(RequestError::Sent(
+            discard_conflict_error(conn, window_id, resp, discard_label).await,
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(RequestError::Sent(
+            devserver_status_error(conn, resp, discard_label).await,
+        ));
+    }
+    Ok(chan_server::CloseOutcome::Removed)
+}
+
+/// `DELETE /api/library/windows/{window_id}`: discard a devserver window's
+/// registry record. The server drops the row, PERSISTS the removal
+/// (`save_best_effort`), and fires the watch so every client's reconcile closes
+/// the window. The devserver analog of the local `embedded.discard_window`: a
+/// closed devserver window must DELETE its record, else it survives server-side
+/// and reopens (empty) on restart. A 404 (already gone) is success.
+pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
+    discard_library_window_sent(conn, window_id)
+        .await
+        .map_err(String::from)
+}
+
+/// [`discard_library_window`], telling a `DELETE` that never left from one
+/// the devserver may have applied.
+pub(crate) async fn discard_library_window_sent(
+    conn: &DevserverConn,
+    window_id: &str,
+) -> Result<(), RequestError> {
+    discard_library_window_tracked(
+        conn,
+        window_id,
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The existing move-out DELETE runs only after native close admission. Raw
@@ -2390,6 +2735,61 @@ pub async fn prepare_window_move_close(
         .await);
     }
     Ok(())
+}
+
+/// One terminal session row returned by `GET {prefix}/api/terminals/roster`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RemoteTerminalRosterEntry {
+    pub id: String,
+    #[serde(default)]
+    pub tmux_name: Option<String>,
+    #[serde(default)]
+    pub window_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteTerminalRosterResponse {
+    #[serde(default)]
+    sessions: Vec<RemoteTerminalRosterEntry>,
+}
+
+/// Fetch the live terminal roster of `record`'s tenant so a remote page's
+/// `request_tmux_detach({ terminalSessionId })` can resolve a tmux pane session
+/// id to its owning window and tmux connection. Raw tenants use their own
+/// bearer; a gateway keeps its established cookie authority.
+pub(crate) async fn fetch_terminal_roster(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+) -> Result<Vec<RemoteTerminalRosterEntry>, String> {
+    let mut tenant = conn.clone();
+    if tenant.gateway.is_none() {
+        tenant.token.clone_from(&record.token);
+    }
+    let path = format!("{}/api/terminals/roster", record.prefix);
+    let response = devserver_request(
+        &tenant,
+        reqwest::Method::GET,
+        &path,
+        None::<&()>,
+        "fetching remote terminal roster",
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(devserver_status_error(
+            conn,
+            response,
+            PerArmLabel {
+                gateway: "gateway terminal roster",
+                raw: "terminal roster",
+            },
+        )
+        .await);
+    }
+    response
+        .json::<RemoteTerminalRosterResponse>()
+        .await
+        .map(|body| body.sessions)
+        .map_err(|error| format!("decoding remote terminal roster: {error}"))
 }
 
 /// Older hosts do not know this optional native exit protocol. Only an
@@ -2437,9 +2837,22 @@ pub async fn answer_native_terminal_exit(
     claim: &chan_server::NativeTerminalClaim,
     keep: bool,
 ) -> Result<bool, String> {
+    answer_native_terminal_exit_sent(conn, record, claim, keep)
+        .await
+        .map_err(String::from)
+}
+
+/// [`answer_native_terminal_exit`], telling an answer that never left from
+/// one the devserver may have applied.
+pub(crate) async fn answer_native_terminal_exit_sent(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+    claim: &chan_server::NativeTerminalClaim,
+    keep: bool,
+) -> Result<bool, RequestError> {
     let path = format!("/api/library/windows/{}/terminal-exit", record.window_id);
     let body = serde_json::json!({ "library_id": record.library_id, "claim": claim, "keep": keep });
-    let response = devserver_request(
+    let response = devserver_request_tracked(
         conn,
         reqwest::Method::POST,
         &path,
@@ -2451,15 +2864,17 @@ pub async fn answer_native_terminal_exit(
         return Ok(false);
     }
     if !response.status().is_success() {
-        return Err(devserver_status_error(
-            conn,
-            response,
-            PerArmLabel {
-                gateway: "gateway native terminal exit",
-                raw: "native terminal exit",
-            },
-        )
-        .await);
+        return Err(RequestError::Sent(
+            devserver_status_error(
+                conn,
+                response,
+                PerArmLabel {
+                    gateway: "gateway native terminal exit",
+                    raw: "native terminal exit",
+                },
+            )
+            .await,
+        ));
     }
     Ok(true)
 }
@@ -3133,6 +3548,7 @@ mod tests {
             token: "sentinel-devserver-token".into(),
             name: "test".into(),
             gateway: Some(Box::new(gw)),
+            devserver_version: None,
         };
         let debug = format!("{response:?} {conn:?}");
         for secret in [
@@ -3917,6 +4333,7 @@ mod tests {
             token: "dt".into(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         // Off (registered-but-unmounted): token:"" ⇒ empty URL.
         let off = WorkspaceEntry {
@@ -3962,6 +4379,7 @@ mod tests {
                 "https://alice--aaaaaaaaaaaa.p1.proxy.chan.app".into(),
                 "pat".into(),
             ))),
+            devserver_version: None,
         };
         let row = row_from_launcher(
             &conn,
@@ -4033,6 +4451,7 @@ mod tests {
             token: String::new(),
             name: "alice".into(),
             gateway: Some(Box::new(gateway)),
+            devserver_version: None,
         }
     }
 
@@ -4165,6 +4584,7 @@ mod tests {
                 token: "raw-token".into(),
                 name: "raw".into(),
                 gateway: None,
+                devserver_version: None,
             }
         }
 
@@ -6092,6 +6512,7 @@ mod tests {
             token: "raw-token".into(),
             name: "raw".into(),
             gateway: None,
+            devserver_version: None,
         };
 
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -6323,6 +6744,7 @@ mod tests {
             token: "test".into(),
             name: "test".into(),
             gateway: None,
+            devserver_version: None,
         };
         let mut gateway = direct.clone();
         gateway.gateway = Some(Box::new(GatewayConn::new(
@@ -6649,6 +7071,7 @@ mod tests {
             token: "t".into(),
             name: "local".into(),
             gateway: None,
+            devserver_version: None,
         };
         assert_eq!(gateway_session_refresh_delay(&loopback), None);
         assert_eq!(cached_gateway_cookie_header(&loopback), None);
@@ -6891,6 +7314,7 @@ mod tests {
             token: String::new(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         let record = window_row("w-1", "/notes-1a2b3c", "tok_tenant");
         let url = window_navigation_url(&conn, &record)
@@ -6995,6 +7419,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         assert!(conns.is_connected("ds1"));
@@ -7018,6 +7443,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         let age = conns.registered_elapsed("ds1").expect("registered");
@@ -7090,5 +7516,253 @@ mod tests {
                 "expected non-loopback gateway host: {host:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discard_library_window_with_policy_enforces_preflight_and_query_vs_bare_delete() {
+        use axum::http::{Method, StatusCode};
+        use chan_server::{CloseOpPolicy, CloseOutcome};
+
+        // InteractiveCheckTerminals: live-terminals preflight blocks on >0 and null,
+        // maps 404 to NotFound without sending DELETE, and passes ?if_no_live_terminals=true
+        // on DELETE handling 409, 204, and 404.
+        let server = MockManagementServer::start(vec![
+            mock_response(StatusCode::OK, r#"{"count":2}"#),
+            mock_response(StatusCode::OK, r#"{"count":null}"#),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(
+                StatusCode::CONFLICT,
+                r#"{"error":"window w-1 has 1 live terminal session(s); re-run with --force to remove them","code":"live_terminals","active_terminals":1}"#,
+            ),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(StatusCode::NO_CONTENT, ""),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            // ForceDrainOnly: bare DELETE -> 204 and 404.
+            mock_response(StatusCode::NO_CONTENT, ""),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            // InteractiveAllowTerminals: bare DELETE -> 204.
+            mock_response(StatusCode::NO_CONTENT, ""),
+        ])
+        .await;
+        let conn = server.raw_conn();
+
+        let err_live = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_live.contains("2 live terminal") && err_live.contains("--force"),
+            "unexpected live error: {err_live}"
+        );
+
+        let err_null = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_null.contains("--force"),
+            "unexpected null count error: {err_null}"
+        );
+
+        let missing_preflight = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("404 preflight maps to NotFound");
+        assert_eq!(missing_preflight, CloseOutcome::NotFound);
+
+        let err_conflict = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_conflict.contains("1 live terminal") && err_conflict.contains("--force"),
+            "unexpected 409 error: {err_conflict}"
+        );
+
+        let removed = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("204 maps to Removed");
+        assert_eq!(removed, CloseOutcome::Removed);
+
+        let missing_delete = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("404 DELETE maps to NotFound");
+        assert_eq!(missing_delete, CloseOutcome::NotFound);
+
+        let forced_removed =
+            discard_library_window_with_policy(&conn, "w-1", CloseOpPolicy::ForceDrainOnly)
+                .await
+                .expect("force 204");
+        assert_eq!(forced_removed, CloseOutcome::Removed);
+
+        let forced_missing =
+            discard_library_window_with_policy(&conn, "w-1", CloseOpPolicy::ForceDrainOnly)
+                .await
+                .expect("force 404");
+        assert_eq!(forced_missing, CloseOutcome::NotFound);
+
+        let allowed_removed = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveAllowTerminals,
+        )
+        .await
+        .expect("allow-terminals 204");
+        assert_eq!(allowed_removed, CloseOutcome::Removed);
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 12);
+        assert_raw_request(
+            &requests[0],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[1],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[2],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[3],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[4],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[5],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[6],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[7],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[8],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[9],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        assert_raw_request(
+            &requests[10],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        assert_raw_request(
+            &requests[11],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        server.assert_responses_drained();
+    }
+
+    #[tokio::test]
+    async fn fetch_gateway_build_info_version_reads_version_and_fails_softly() {
+        use axum::http::{Method, StatusCode};
+
+        let server = MockManagementServer::start(vec![
+            mock_response(StatusCode::OK, r#"{"version":"0.139.0","build":"git-abc"}"#),
+            mock_response(StatusCode::INTERNAL_SERVER_ERROR, "boom"),
+            mock_response(StatusCode::OK, "not json"),
+        ])
+        .await;
+        let gw_conn = server.gateway_conn();
+        let raw_conn = server.raw_conn();
+
+        assert_eq!(
+            fetch_gateway_build_info_version(&raw_conn, "/terminal").await,
+            None,
+            "direct connections do not probe gateway build-info"
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/terminal")
+                .await
+                .as_deref(),
+            Some("0.139.0")
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "workspace-1").await,
+            None
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/terminal/").await,
+            None
+        );
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, Method::GET);
+        assert_eq!(requests[0].path, "/terminal/api/build-info");
+        assert_eq!(requests[1].path, "/workspace-1/api/build-info");
+        assert_eq!(requests[2].path, "/terminal/api/build-info");
+        server.assert_responses_drained();
+
+        let conns = DevserverConns::default();
+        let origin = conn_base_origin(&gw_conn);
+        conns.set("gw-ds".into(), gw_conn);
+        assert!(!conns.set_devserver_version_if_origin(
+            "gw-ds",
+            "https://other.example",
+            "0.139.0".into(),
+        ));
+        assert_eq!(conns.get("gw-ds").unwrap().devserver_version, None);
+        assert!(conns.set_devserver_version_if_origin("gw-ds", &origin, "0.139.0".into(),));
+        assert_eq!(
+            conns.get("gw-ds").unwrap().devserver_version.as_deref(),
+            Some("0.139.0")
+        );
     }
 }
