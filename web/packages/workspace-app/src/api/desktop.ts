@@ -24,7 +24,7 @@ import {
   setMobileRecoveryEventBridge,
   type MobileRecoveryStatePayload,
 } from "./mobileRecovery";
-import { hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
+import { closePreflightSupport, hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
 import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 import { isWindowDiscarded } from "./windowDiscard";
@@ -178,7 +178,7 @@ export function blockedWindowMessage(browserMessage: string): string {
 // reader, so their cookie path never pays even the one-time hydration turn.
 setGatewayCsrfTokenReader(isTauriDesktop() ? readGatewayCsrfToken : null);
 setMobileRecoveryEventBridge((handler) =>
-  onTauriEvent<MobileRecoveryStatePayload>("mobile-recovery-state", handler),
+  listenTauriEventStrict<MobileRecoveryStatePayload>("mobile-recovery-state", handler),
 );
 
 /// Read clipboard text without tripping WebKit's DOM-paste "Paste" button.
@@ -337,6 +337,13 @@ export function ownWebviewWindowTarget(): TauriEventTarget | null {
   return label ? { kind: "WebviewWindow", label } : null;
 }
 
+/// Whether this page has Tauri's global event API to listen with. A browser
+/// tab has none, and both subscribes then install nothing, so a caller that
+/// must vouch for a live listener asks this first.
+export function hasTauriEventBridge(): boolean {
+  return typeof (window as TauriWindow).__TAURI__?.event?.listen === "function";
+}
+
 /// Subscribe to an event chan-desktop emits to its windows, delivering each
 /// payload to `handler`. Without `target` the listener hears the event
 /// whichever window it was sent to; an event the desktop sends one window
@@ -359,6 +366,24 @@ export async function onTauriEvent<T>(
     console.warn(`onTauriEvent(${event}) failed:`, err);
     return () => {};
   }
+}
+
+/// `onTauriEvent` for a listener the page vouches for to the host, such as
+/// the transport recovery listener whose readiness the page reports when it
+/// registers: it rejects when the host refuses the listener, since a listener
+/// that was never installed must not pass for a live one. A page with no
+/// event bridge at all (`hasTauriEventBridge`) resolves null, never a no-op
+/// unlisten: nothing was installed, and a caller that kept a no-op as its
+/// listener would never listen once the bridge is there.
+export async function listenTauriEventStrict<T>(
+  event: string,
+  handler: (payload: T) => void,
+  target?: TauriEventTarget,
+): Promise<UnlistenFn | null> {
+  const api = (window as TauriWindow).__TAURI__?.event;
+  if (!api?.listen) return null;
+  const deliver = (e: { payload: T }) => handler(e.payload);
+  return await (target ? api.listen<T>(event, deliver, { target }) : api.listen<T>(event, deliver));
 }
 
 /// The desktop's own `terminal.background_opacity`, in percent. It is
@@ -431,22 +456,51 @@ export interface MobileRecoverResult {
   outcome: "recovered" | "tooSoon";
 }
 
-/// Reload the chan window. On mobile shells advertising
-/// `mobile_recover_connection`, flushes non-destructive editor recovery buffers,
-/// invokes core recovery first, and propagates any explicit rejection without
-/// running departure hooks or falling through to a doomed
+/// Reload the chan window.
+///
+/// A page registered for the close preflight leaves the reload to the host:
+/// it invokes `reload_window` and nothing else. The host asks the page
+/// through the preflight before it reloads, and the page's departure hooks
+/// run inside that question's finalize, so none runs here first; and once
+/// the host kept the page (a stay) or the invoke failed, the page stays, so
+/// there is no browser reload after it. A page whose standing is unknown
+/// does not reload at all: it reports why and asks its controller to try the
+/// registration again.
+///
+/// A page that never registered goes by the app's vocabulary, read here
+/// when no read has succeeded yet. On mobile shells advertising
+/// `mobile_recover_connection`, flushes non-destructive editor recovery
+/// buffers, invokes core recovery first, and propagates any explicit
+/// rejection without running departure hooks or falling through to a doomed
 /// `window.location.reload()`. Any resolved recovery result (`recovered` or
 /// `tooSoon`) proceeds to the reload boundary, running departure hooks (editor
 /// flush, layout hash, and any registered session exit hooks) before invoking
 /// `reload_window` IPC with whether the page still holds its token in session
-/// storage, falling back to `window.location.reload()` on web or IPC failure.
+/// storage. An app whose vocabulary lacks the preflight is older than it, and
+/// a failed IPC there falls back to `window.location.reload()`. An app with
+/// the preflight asks the page before it reloads, so its refusal keeps the
+/// page, which rejects with the reason, and a stay resolves; neither is
+/// followed by a browser reload. A vocabulary that cannot be read says
+/// neither, so the page is treated as one whose standing is unknown: nothing
+/// runs and the reload rejects with why, and the next reload reads the
+/// vocabulary again. A browser runs the departure hooks and reloads itself.
 export async function reloadWindow(): Promise<void> {
   if (isWindowDiscarded()) return;
   if (isTauriDesktop()) {
-    const vocab =
-      peekHostVocabulary() ??
-      (isTauriMobileMainWebview() || isMobileUserAgent() ? await hostVocabulary() : null);
+    if (preflightStanding === "indeterminate") throw unconfirmedReload();
+    if (preflightStanding === "registered") {
+      try {
+        await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
+      } catch (err) {
+        if (isWindowDiscarded()) return;
+        throw err instanceof Error ? err : new Error(errorText(err));
+      }
+      return;
+    }
+    const vocab = peekHostVocabulary() ?? (await hostVocabulary());
     if (isWindowDiscarded()) return;
+    const support = closePreflightSupport(vocab);
+    if (support === "unknown") throw unconfirmedReload();
     if (vocab?.has("mobile_recover_connection")) {
       runPreRecoveryFlushHooks();
       try {
@@ -464,6 +518,11 @@ export async function reloadWindow(): Promise<void> {
       return;
     } catch (err) {
       if (isWindowDiscarded()) return;
+      // An app with the preflight that refused the reload has kept the page,
+      // and a browser reload would leave it without asking.
+      if (support === "supported") {
+        throw err instanceof Error ? err : new Error(errorText(err));
+      }
       console.warn(
         "reloadWindow: reload_window IPC failed, falling back",
         err,
@@ -544,28 +603,88 @@ export type NativeVocabulary = {
   commands: string[];
 };
 
+/// The close preflight protocol this page speaks. Every vocabulary read
+/// declares it and every registration names it.
+export const CLOSE_PREFLIGHT_PROTOCOL = 1;
+
 /// Query the installed app's advertised vocabulary. Throws off-desktop and on
 /// an app old enough to lack the query itself; `hostVocabulary` in
 /// nativeVocabulary.ts owns turning that absence into "interpret the refusal
 /// instead".
+///
+/// Every read, a retry included, declares the close preflight protocol: an
+/// app that has the preflight stops trusting a page whose read omits it after
+/// that page declared or registered, and an older app ignores the argument.
 export async function readNativeVocabulary(): Promise<NativeVocabulary> {
   if (!isTauriDesktop()) throw new Error("not running under Tauri");
-  return await tauriInvoke<NativeVocabulary>("native_vocabulary");
+  return await tauriInvoke<NativeVocabulary>("native_vocabulary", {
+    preflightProtocol: CLOSE_PREFLIGHT_PROTOCOL,
+  });
 }
 
-/// Return the single-webview mobile host to Computers when the running Tauri
-/// shell advertises `mobile_back_to_computers` (chan-ios). No-op on multi-window
-/// desktop builds and plain browsers.
-export async function returnMobileToComputersIfSupported(): Promise<boolean> {
-  if (!isTauriDesktop()) return false;
-  const vocab = await hostVocabulary();
-  if (!vocab?.has("mobile_back_to_computers")) return false;
-  try {
-    await tauriInvoke("mobile_back_to_computers");
-    return true;
-  } catch {
-    return false;
+/// What a phone app answers a command that leaves the page (Close, a switch
+/// to Computers or another window, a reconnect or abandon, a reload): the
+/// page went, or the app kept it and says why. The app asks the page about
+/// unconfirmed edits first, so a kept page is an ordinary answer (the user
+/// chose to keep editing, or the app was busy), never a failure to work
+/// around. The commands with no answer for their caller (`openNewWindow`,
+/// `createNativeLibraryWindow`, `focusNativeLibraryWindow`,
+/// `toggleLauncherPanel`, `showComputersForWindow`,
+/// `reconnectDevserverForWindow`, `abandonDevserverForWindow`) resolve on
+/// either outcome and run nothing after it.
+export type MobileLeaveOutcome =
+  | { outcome: "navigated" }
+  | { outcome: "stayed_on_page"; reason: string };
+
+/// Read a leave command's answer. `null` is the unit answer of the desktop
+/// and of an app that predates the outcome. An answer of any other shape
+/// keeps the page: nothing here may take it for a departure.
+function decodeLeaveOutcome(answer: unknown): MobileLeaveOutcome | null {
+  if (answer === null || answer === undefined) return null;
+  const tagged = answer as { outcome?: unknown; reason?: unknown };
+  if (tagged.outcome === "navigated") return { outcome: "navigated" };
+  if (tagged.outcome === "stayed_on_page") {
+    return { outcome: "stayed_on_page", reason: typeof tagged.reason === "string" ? tagged.reason : "" };
   }
+  return { outcome: "stayed_on_page", reason: "unreadable answer" };
+}
+
+/// Why the server sent this page to Computers without asking it: the window
+/// was discarded or hidden elsewhere.
+export type ForcedComputersReturn = {
+  reason: "window_discarded" | "window_hidden";
+  windowId: string;
+};
+
+/// Ask the single-webview mobile host to return to Computers. Keep the
+/// reason for a stay so Hide can explain it without trying another command.
+///
+/// Without `forced` the return is the user's, and the app asks the page about
+/// unconfirmed edits first, so the page can stay. `forced` names the
+/// server's own discard or hide of this window, which the app does not ask
+/// about; only that push, or its session write's refusal, passes it.
+export async function requestMobileReturnToComputers(
+  forced?: ForcedComputersReturn,
+): Promise<MobileLeaveOutcome | null> {
+  const vocab = await hostVocabulary();
+  if (!vocab?.has("mobile_back_to_computers")) {
+    return { outcome: "stayed_on_page", reason: "Back to Computers is unavailable" };
+  }
+  try {
+    const answer = await tauriInvoke(
+      "mobile_back_to_computers",
+      forced ? { reason: forced.reason, windowId: forced.windowId } : undefined,
+    );
+    return decodeLeaveOutcome(answer);
+  } catch (err) {
+    return { outcome: "stayed_on_page", reason: errorText(err).trim() };
+  }
+}
+
+/// A forced return or an older app's leave needs only whether the page went.
+export async function returnMobileToComputersIfSupported(forced?: ForcedComputersReturn): Promise<boolean> {
+  const result = await requestMobileReturnToComputers(forced);
+  return result === null || result.outcome === "navigated";
 }
 
 /// Upper bound on best-effort library discard during the legacy mobile close
@@ -575,21 +694,31 @@ const MOBILE_FALLBACK_CLOSE_TIMEOUT_MS = 1500;
 /// Close the current workspace window and return focus to the
 /// launcher (the native-desktop workspace list, or Computers on chan-ios).
 /// Called when the last tab or last pane is closed. Reports failure off-desktop,
-/// where the browser owns its window/tab lifecycle. An older mobile shell that
-/// withholds `request_close_window` discards the library record (bounded so an
-/// unresponsive server cannot stall navigation) and returns to Computers. Every
-/// failure is returned so callers can resume saving; no error is thrown into
-/// the keymap.
-export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; reason: string }> {
+/// where the browser owns its window/tab lifecycle. Every failure is returned
+/// so callers can resume saving; no error is thrown into the keymap.
+///
+/// The desktop answers nothing. A phone app answers a leave outcome: it asks
+/// the page about unconfirmed edits first and deletes the window's record
+/// itself once the page has gone, so a kept page (`stayed`) is the user's or
+/// the app's answer and nothing else is tried. Only an app known to be older
+/// than that question (its vocabulary was read and has no preflight), which
+/// withholds `request_close_window`, gets the old fallback: the page discards
+/// the library record (bounded so an unresponsive server cannot stall
+/// navigation) and returns to Computers. An app whose vocabulary could not be
+/// read gets nothing destructive.
+export async function requestCloseWindow(): Promise<
+  { ok: true } | { ok: false; reason: string; stayed?: true }
+> {
   if (!isTauriDesktop()) return { ok: false, reason: "The browser owns this window's lifecycle" };
   try {
-    await tauriInvoke("request_close_window");
-    return { ok: true };
+    const outcome = decodeLeaveOutcome(await tauriInvoke("request_close_window"));
+    if (outcome === null || outcome.outcome === "navigated") return { ok: true };
+    return { ok: false, reason: outcome.reason || "The app kept this window open", stayed: true };
   } catch (err) {
     let reason = errorText(err).trim();
     if (isAclRefusal("request_close_window", errorText(err))) {
       const vocab = await hostVocabulary();
-      if (vocab?.has("mobile_back_to_computers")) {
+      if (vocab?.has("mobile_back_to_computers") && closePreflightSupport(vocab) === "legacy") {
         try {
           await closeCurrentLibraryWindow({ timeoutMs: MOBILE_FALLBACK_CLOSE_TIMEOUT_MS });
           await tauriInvoke("mobile_back_to_computers");
@@ -604,12 +733,70 @@ export async function requestCloseWindow(): Promise<{ ok: true } | { ok: false; 
   }
 }
 
+/// What hiding this window would really do, as the desktop judged it when it
+/// prepared the decision: leave it open (no view to bury), hide it with its
+/// page alive, bury it (the page departs), or detach the last tmux window.
+export type NativeHideConsequence = "kept_open" | "hidden_live" | "departing" | "detach_tmux";
+
+const HIDE_CONSEQUENCES: readonly NativeHideConsequence[] = ["kept_open", "hidden_live", "departing", "detach_tmux"];
+
+/// A prepared close decision. `close_redirects_to_host` (a control terminal,
+/// whose Close the desktop asks about for every window it ends) and
+/// `hide_consequence` come only from a desktop that has the close preflight;
+/// `closeDecisionJoined` says whether this one carries both.
 export type NativeCloseDecision = {
   id: string;
   last_shown: boolean;
   other_sessions: number;
   terminal_exit: boolean;
+  close_redirects_to_host?: boolean;
+  hide_consequence?: NativeHideConsequence;
 };
+
+/// A decision from a desktop that has the close preflight, which states both
+/// where a Close goes and what a Hide does.
+export type JoinedNativeCloseDecision = NativeCloseDecision & {
+  close_redirects_to_host: boolean;
+  hide_consequence: NativeHideConsequence;
+};
+
+/// Whether `decision` came from a desktop that has the close preflight. One
+/// that lacks either field is a desktop without it, whatever else it says.
+export function closeDecisionJoined(decision: NativeCloseDecision): decision is JoinedNativeCloseDecision {
+  return typeof decision.close_redirects_to_host === "boolean" && decision.hide_consequence !== undefined;
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/// Read `prepare_window_close`'s answer: no decision, or a whole one the page
+/// can answer. A decision missing a field every desktop sends rejects rather
+/// than read a default: a missing `last_shown` read as false would skip the
+/// question a last window asks. A preflight field of the wrong shape is
+/// dropped, so the decision reads as one from a desktop without the preflight.
+function decodeCloseDecision(answer: unknown): NativeCloseDecision | null {
+  if (answer === null || answer === undefined) return null;
+  if (!isRecord(answer)) throw new Error("chan-desktop answered an unreadable close decision");
+  const { id, last_shown, other_sessions, terminal_exit } = answer;
+  if (
+    typeof id !== "string" ||
+    id === "" ||
+    typeof last_shown !== "boolean" ||
+    !isCount(other_sessions) ||
+    typeof terminal_exit !== "boolean"
+  ) {
+    throw new Error("chan-desktop answered an unreadable close decision");
+  }
+  const { close_redirects_to_host, hide_consequence } = answer;
+  const decision: NativeCloseDecision = { id, last_shown, other_sessions, terminal_exit };
+  if (typeof close_redirects_to_host === "boolean") decision.close_redirects_to_host = close_redirects_to_host;
+  if (HIDE_CONSEQUENCES.includes(hide_consequence as NativeHideConsequence)) {
+    decision.hide_consequence = hide_consequence as NativeHideConsequence;
+  }
+  return decision;
+}
+
 export type NativeTerminalClaim = {
   native_window: string;
   pending?: { session: string; generation: number };
@@ -630,18 +817,90 @@ export async function supportsNativeWindowClose(): Promise<boolean> {
   return (await hostVocabulary())?.has("prepare_window_close") ?? false;
 }
 
-export async function prepareNativeWindowClose(occupancy: string, terminalExit = false): Promise<NativeCloseDecision | null> {
+/// What the page states when it asks for a close decision. The desktop
+/// answers the close later only while all of it still holds.
+export type NativeClosePrepare = {
+  occupancy: string;
+  terminalExit: boolean;
+  documentEditRevision?: number;
+};
+
+/// Ask the desktop for a close decision, or `null` where this surface or the
+/// installed desktop has no decision protocol. The positional form states no
+/// edit revision.
+export function prepareNativeWindowClose(request: NativeClosePrepare): Promise<NativeCloseDecision | null>;
+export function prepareNativeWindowClose(occupancy: string, terminalExit?: boolean): Promise<NativeCloseDecision | null>;
+export async function prepareNativeWindowClose(
+  request: NativeClosePrepare | string,
+  terminalExit = false,
+): Promise<NativeCloseDecision | null> {
   if (!(await supportsNativeWindowClose())) return null;
-  return tauriInvoke<NativeCloseDecision | null>("prepare_window_close", { occupancy, terminalExit });
+  const args =
+    typeof request === "string"
+      ? { occupancy: request, terminalExit }
+      : {
+          occupancy: request.occupancy,
+          terminalExit: request.terminalExit,
+          ...(request.documentEditRevision === undefined ? {} : { documentEditRevision: request.documentEditRevision }),
+        };
+  return decodeCloseDecision(await tauriInvoke("prepare_window_close", args));
 }
 
-export async function answerNativeWindowClose(
+/// The desktop's answer to a close. `closed` is a committed departure;
+/// `kept`, `stale` and a rejection before the commit leave the page; and
+/// `indeterminate` means a remote delete whose outcome nobody knows, which
+/// the page must take as possibly gone.
+export type NativeCloseAnswer = "closed" | "kept" | "stale" | "indeterminate";
+
+const CLOSE_ANSWERS: readonly NativeCloseAnswer[] = ["closed", "kept", "stale", "indeterminate"];
+
+/// An answer to a prepared decision. `finalize` hands the desktop what the
+/// page agreed to discard or keep, so the desktop drives that against this
+/// page only after it has claimed and reserved the close.
+export type NativeCloseAnswerRequest = {
+  decision: string;
+  occupancy: string;
+  close: boolean;
+  moved?: MovedNativeTerminal | null;
+  documentEditRevision?: number;
+  finalize?: LocalFinalizeArgs;
+};
+
+/// Answer a prepared decision. Rejects with the desktop's error, which the
+/// caller judges by whether the desktop had begun to finish the close on the
+/// page. An answer the page cannot read says no more than that: to an answer
+/// that carried `finalize`, after which the desktop may have committed the
+/// close, it reads as `indeterminate`, so the page stays inert as for any
+/// outcome nobody knows; to one without `finalize` it rejects, a survival
+/// like the desktop's error before a commit.
+export function answerNativeWindowClose(request: NativeCloseAnswerRequest): Promise<NativeCloseAnswer>;
+export function answerNativeWindowClose(
   decision: string,
   occupancy: string,
   close: boolean,
+  moved?: MovedNativeTerminal | null,
+): Promise<NativeCloseAnswer>;
+export async function answerNativeWindowClose(
+  request: NativeCloseAnswerRequest | string,
+  occupancy?: string,
+  close?: boolean,
   moved: MovedNativeTerminal | null = null,
-): Promise<"closed" | "kept" | "stale"> {
-  return tauriInvoke("answer_window_close", { decision, occupancy, close, moved });
+): Promise<NativeCloseAnswer> {
+  const args =
+    typeof request === "string"
+      ? { decision: request, occupancy, close, moved }
+      : {
+          decision: request.decision,
+          occupancy: request.occupancy,
+          close: request.close,
+          ...(request.moved === undefined ? {} : { moved: request.moved }),
+          ...(request.documentEditRevision === undefined ? {} : { documentEditRevision: request.documentEditRevision }),
+          ...(request.finalize === undefined ? {} : { finalize: localFinalizeWire(request.finalize) }),
+        };
+  const answer = await tauriInvoke("answer_window_close", args);
+  if (CLOSE_ANSWERS.includes(answer as NativeCloseAnswer)) return answer as NativeCloseAnswer;
+  if (typeof request !== "string" && request.finalize !== undefined) return "indeterminate";
+  throw new Error("chan-desktop answered an unreadable close answer");
 }
 
 /// Read the owning host before restoring terminal tabs. An unavailable owner
@@ -651,23 +910,555 @@ export async function nativeTerminalState(): Promise<NativeTerminalClaim | null>
   return tauriInvoke<NativeTerminalClaim | null>("native_terminal_state");
 }
 
+/// What a Hide did, as the desktop answers it: left the window open, hid it
+/// with its page alive, buried it (the page departs), refused because what a
+/// hide would do changed since the decision (`stale`), or ended when the
+/// aggregate question was cancelled.
+export type NativeHideAnswer = "kept_open" | "hidden_live" | "departing" | "stale" | "cancelled";
+
+/// A Hide's answer as the page reads it: the desktop's, or `indeterminate`
+/// for a burial's answer the page cannot read, after which the burial may
+/// have gone ahead. The desktop itself never answers `indeterminate`.
+export type NativeHideOutcome = NativeHideAnswer | "indeterminate";
+
+const HIDE_ANSWERS: readonly NativeHideAnswer[] = ["kept_open", "hidden_live", "departing", "stale", "cancelled"];
+
+/// What a Hide states. A supplied decision is consumed as a Close's is, so it
+/// admits one hide; `expectedConsequence` makes the desktop answer `stale`
+/// rather than hide when the consequence moved; `finalize` is a burial's
+/// agreed keep.
+export type NativeHideRequest = {
+  decision?: string;
+  occupancy?: string;
+  documentEditRevision?: number;
+  expectedConsequence?: NativeHideConsequence;
+  finalize?: LocalFinalizeArgs;
+};
+
+/// A Hide's result: the answer the page read, the desktop's refusal (the
+/// last shown window guard's sentence, a withheld command, or another error,
+/// which the caller of a burial judges by whether the desktop had begun to
+/// finish it on the page), or `null` for the unit answer of a desktop without
+/// the close preflight, which cannot tell a page hidden alive from one
+/// buried. An answer the page cannot read is `indeterminate` for a burial
+/// (a Hide with `finalize`), a unit answer included, and a refusal for any
+/// other Hide, which asked for nothing that cannot be undone.
+export type NativeHideResult = { answer: NativeHideOutcome } | { refusal: string } | null;
+
 /// Bury (hide, don't destroy) THIS workspace window: the Hide answer to the
 /// desktop close-confirm overlay. The OS red-dot already fired and the host
 /// prevented the close and asked the SPA; picking Hide invokes the
 /// `hide_window_from_close_confirm` command, which buries the window (its
 /// sessions stay warm, reopenable from the Window menu) instead of destroying
-/// it. No-op off-desktop (the overlay is desktop-only by construction).
-/// Resolves with why the window stayed shown when the desktop did not hide it
-/// (its last shown window guard refused, or the ACL withholds the command),
-/// and with `null` once the hide went ahead; it never throws into the overlay.
-export async function hideWindowFromCloseConfirm(): Promise<string | null> {
-  if (!canHideNativeWindow()) return null;
-  try {
-    await tauriInvoke("hide_window_from_close_confirm");
-    return null;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
+/// it. It never throws into the overlay.
+///
+/// With a request it states the decision it answers and resolves with a
+/// `NativeHideResult`. Without one it is the overlay's plain Hide:
+/// a no-op off-desktop (the overlay is desktop-only by construction), and it
+/// resolves with why the window stayed shown when the desktop did not hide it
+/// (its last shown window guard refused, the ACL withholds the command, or a
+/// tmux detach it led to was cancelled), and with `null` once the hide went
+/// ahead. A desktop with the close preflight answers a cancelled detach as
+/// `cancelled` where an older one rejected with that word, so both read the
+/// same here.
+export function hideWindowFromCloseConfirm(request: NativeHideRequest): Promise<NativeHideResult>;
+export function hideWindowFromCloseConfirm(): Promise<string | null>;
+export async function hideWindowFromCloseConfirm(
+  request?: NativeHideRequest,
+): Promise<string | null | NativeHideResult> {
+  if (request === undefined) {
+    if (!canHideNativeWindow()) return null;
+    try {
+      const answer = await tauriInvoke("hide_window_from_close_confirm");
+      return answer === "cancelled" || answer === "stale" ? answer : null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
   }
+  const args = {
+    ...(request.decision === undefined ? {} : { decision: request.decision }),
+    ...(request.occupancy === undefined ? {} : { occupancy: request.occupancy }),
+    ...(request.documentEditRevision === undefined ? {} : { documentEditRevision: request.documentEditRevision }),
+    ...(request.expectedConsequence === undefined ? {} : { expectedConsequence: request.expectedConsequence }),
+    ...(request.finalize === undefined ? {} : { finalize: localFinalizeWire(request.finalize) }),
+  };
+  let answer: unknown;
+  try {
+    answer = await tauriInvoke("hide_window_from_close_confirm", args);
+  } catch (err) {
+    return { refusal: err instanceof Error ? err.message : String(err) };
+  }
+  if (HIDE_ANSWERS.includes(answer as NativeHideAnswer)) return { answer: answer as NativeHideAnswer };
+  // A burial goes only to a desktop with the close preflight, which never
+  // answers unit, so any other answer to one is unreadable.
+  if (request.finalize !== undefined) return { answer: "indeterminate" };
+  if (answer === null || answer === undefined) return null;
+  return { refusal: "chan-desktop answered an unreadable hide answer" };
+}
+
+/// Hand THIS window's tmux connection to the desktop to detach, which asks
+/// every window it ends about their unconfirmed edits first. Resolves with
+/// whether it detached; rejects with the desktop's error, and on an answer of
+/// any other shape, which says neither.
+export async function requestTmuxDetach(request: {
+  terminalSessionId: string;
+}): Promise<{ outcome: "detached" } | { outcome: "cancelled" }> {
+  const answer = (await tauriInvoke("request_tmux_detach", {
+    terminalSessionId: request.terminalSessionId,
+  })) as { outcome?: unknown } | null;
+  if (answer?.outcome === "detached") return { outcome: "detached" };
+  if (answer?.outcome === "cancelled") return { outcome: "cancelled" };
+  throw new Error("chan-desktop answered an unreadable tmux detach outcome");
+}
+
+/// The window events chan-desktop and the phone apps dispatch on this page for
+/// the close preflight: a request to report on the page's unconfirmed edits,
+/// and each step of finishing an agreed close.
+export const CLOSE_PREFLIGHT_EVENT = "chan:close-preflight";
+export const CLOSE_PREFLIGHT_FINALIZE_EVENT = "chan:close-preflight-finalize";
+
+export type ClosePreflightAction =
+  | "hide"
+  | "close"
+  | "quit"
+  | "restart_update"
+  | "detach"
+  | "disconnect"
+  | "switch_computers"
+  | "switch_window"
+  | "reload";
+export type ClosePreflightMode = "interactive" | "report_only" | "drain_only";
+export type ClosePreflightTransfer = "none" | "local" | "remote";
+
+const PREFLIGHT_ACTIONS: readonly ClosePreflightAction[] = [
+  "hide",
+  "close",
+  "quit",
+  "restart_update",
+  "detach",
+  "disconnect",
+  "switch_computers",
+  "switch_window",
+  "reload",
+];
+const PREFLIGHT_MODES: readonly ClosePreflightMode[] = ["interactive", "report_only", "drain_only"];
+const PREFLIGHT_TRANSFERS: readonly ClosePreflightTransfer[] = ["none", "local", "remote"];
+
+/// A host's request for the page's report. `documentId` is null when the host
+/// knows only that the page declared the protocol.
+export type ClosePreflightRequest = {
+  requestId: string;
+  documentId: string | null;
+  action: ClosePreflightAction;
+  mode: ClosePreflightMode;
+  drainMs: number;
+  activeTransfer: ClosePreflightTransfer;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/// Read a `chan:close-preflight` event's detail, or `null` for one of any
+/// other shape: a request the page cannot read is never answered as though
+/// it said something.
+export function parseClosePreflightRequest(detail: unknown): ClosePreflightRequest | null {
+  if (!isRecord(detail)) return null;
+  const { requestId, documentId, action, mode, drainMs, activeTransfer } = detail;
+  if (typeof requestId !== "string" || requestId === "") return null;
+  if (documentId !== null && typeof documentId !== "string") return null;
+  if (!PREFLIGHT_ACTIONS.includes(action as ClosePreflightAction)) return null;
+  if (!PREFLIGHT_MODES.includes(mode as ClosePreflightMode)) return null;
+  if (!isCount(drainMs)) return null;
+  if (!PREFLIGHT_TRANSFERS.includes(activeTransfer as ClosePreflightTransfer)) return null;
+  return {
+    requestId,
+    documentId,
+    action: action as ClosePreflightAction,
+    mode: mode as ClosePreflightMode,
+    drainMs,
+    activeTransfer: activeTransfer as ClosePreflightTransfer,
+  };
+}
+
+export type ClosePreflightFinalizeAction =
+  | "freeze_and_verify"
+  | "commit_discard"
+  | "renew_lease"
+  | "commit_point"
+  | "resume"
+  | "resume_and_restore";
+export type ClosePreflightIntent = "keep_on_device" | "discard";
+
+/// One tab the page reported, as the host names it back when it finishes a
+/// close: no `needsCopy`, and every field present.
+export type VerifiedTarget = {
+  tabId: string;
+  tabLifetimeId: string;
+  localEditRevision: number;
+  copyId: string | null;
+  storageKey: string | null;
+  revision: number;
+};
+
+/// A target as the page may build it: the copy fields default to `null`,
+/// `null` and 0 on the wire.
+export type VerifiedTargetInput = Omit<VerifiedTarget, "copyId" | "storageKey" | "revision"> & {
+  copyId?: string | null;
+  storageKey?: string | null;
+  revision?: number;
+};
+
+/// What every finalize step names: its operation, its own request (the one a
+/// reply echoes) and the document.
+export type ClosePreflightFinalizeIdentity = {
+  operationId: string;
+  requestId: string;
+  documentId: string;
+};
+
+/// One step of finishing a close, with every field its action carries. A
+/// freeze's `reportRequestId` (the report it answers, or a local gate's
+/// decision id) is the one field that may be absent: a desktop that never
+/// sends it still has its freeze read, so the page can answer it `stale`. No
+/// other step carries a report id, and none is read from one.
+export type ClosePreflightFinalize =
+  | (ClosePreflightFinalizeIdentity & {
+      action: "freeze_and_verify";
+      reportRequestId?: string;
+      intent: ClosePreflightIntent;
+      disarmShortLease: boolean;
+      leaseMs: number;
+      deadHostBackstopMs: number;
+      expectedDocumentEditRevision: number;
+      expectedProtectedTabLifetimeIds: string[];
+      targets: VerifiedTarget[];
+    })
+  | (ClosePreflightFinalizeIdentity & {
+      action: "commit_discard";
+      disarmShortLease: boolean;
+      deadHostBackstopMs: number;
+      expectedDocumentEditRevision: number;
+      targets: VerifiedTarget[];
+    })
+  | (ClosePreflightFinalizeIdentity & { action: "renew_lease"; leaseMs: number })
+  | (ClosePreflightFinalizeIdentity & { action: "commit_point"; deadHostBackstopMs: number })
+  | (ClosePreflightFinalizeIdentity & { action: "resume" | "resume_and_restore" });
+
+function parseVerifiedTarget(value: unknown): VerifiedTarget | null {
+  if (!isRecord(value)) return null;
+  const { tabId, tabLifetimeId, localEditRevision } = value;
+  const copyId = value.copyId ?? null;
+  const storageKey = value.storageKey ?? null;
+  const revision = value.revision ?? 0;
+  if (typeof tabId !== "string" || typeof tabLifetimeId !== "string" || !isCount(localEditRevision)) return null;
+  if (copyId !== null && typeof copyId !== "string") return null;
+  if (storageKey !== null && typeof storageKey !== "string") return null;
+  if (!isCount(revision)) return null;
+  return { tabId, tabLifetimeId, localEditRevision, copyId, storageKey, revision };
+}
+
+/// How each field a step can carry is read: its value, or `undefined` when it
+/// has the wrong shape.
+const FINALIZE_READERS = {
+  reportRequestId: (value: unknown) => (typeof value === "string" && value !== "" ? value : undefined),
+  intent: (value: unknown) => (value === "keep_on_device" || value === "discard" ? value : undefined),
+  disarmShortLease: (value: unknown) => (typeof value === "boolean" ? value : undefined),
+  leaseMs: (value: unknown) => (isCount(value) ? value : undefined),
+  deadHostBackstopMs: (value: unknown) => (isCount(value) ? value : undefined),
+  expectedDocumentEditRevision: (value: unknown) => (isCount(value) ? value : undefined),
+  expectedProtectedTabLifetimeIds: (value: unknown) =>
+    Array.isArray(value) && value.every((id) => typeof id === "string") ? [...value] : undefined,
+  targets: (value: unknown) => {
+    if (!Array.isArray(value)) return undefined;
+    const targets = value.map(parseVerifiedTarget);
+    return targets.every((t) => t !== null) ? (targets as VerifiedTarget[]) : undefined;
+  },
+} as const;
+
+type FinalizeField = keyof typeof FINALIZE_READERS;
+
+/// The fields each action carries, every one required but a freeze's report id.
+const FINALIZE_FIELDS: Record<ClosePreflightFinalizeAction, readonly FinalizeField[]> = {
+  freeze_and_verify: [
+    "reportRequestId",
+    "intent",
+    "disarmShortLease",
+    "leaseMs",
+    "deadHostBackstopMs",
+    "expectedDocumentEditRevision",
+    "expectedProtectedTabLifetimeIds",
+    "targets",
+  ],
+  commit_discard: ["disarmShortLease", "deadHostBackstopMs", "expectedDocumentEditRevision", "targets"],
+  renew_lease: ["leaseMs"],
+  commit_point: ["deadHostBackstopMs"],
+  resume: [],
+  resume_and_restore: [],
+};
+
+/// Read a `chan:close-preflight-finalize` event's detail, or `null` for one
+/// that lacks its identity, lacks a field its action carries, or carries one
+/// of the wrong shape: a step missing its targets is never read as one with
+/// none. A field the action does not carry is ignored, so a step is read only
+/// with what its action means.
+export function parseClosePreflightFinalize(detail: unknown): ClosePreflightFinalize | null {
+  if (!isRecord(detail)) return null;
+  const { operationId, requestId, documentId, action } = detail;
+  if (typeof operationId !== "string" || operationId === "") return null;
+  if (typeof requestId !== "string" || requestId === "") return null;
+  if (typeof documentId !== "string") return null;
+  if (typeof action !== "string" || !Object.hasOwn(FINALIZE_FIELDS, action)) return null;
+  const step: Record<string, unknown> = { operationId, requestId, documentId, action };
+  for (const field of FINALIZE_FIELDS[action as ClosePreflightFinalizeAction]) {
+    if (detail[field] === undefined) {
+      if (field === "reportRequestId") continue;
+      return null;
+    }
+    const value = FINALIZE_READERS[field](detail[field]);
+    if (value === undefined) return null;
+    step[field] = value;
+  }
+  return step as ClosePreflightFinalize;
+}
+
+/// What a local close agrees to, handed to the desktop with its answer so it
+/// can drive the finish against this page once it holds the close.
+export type LocalFinalizeArgs = {
+  documentId: string;
+  intent: ClosePreflightIntent;
+  expectedDocumentEditRevision: number;
+  expectedProtectedTabLifetimeIds: string[];
+  targets: VerifiedTargetInput[];
+};
+
+/// A target as it goes on the wire: its six fields, the copy ones `null` and 0
+/// when unknown, and nothing else (a report token's `needsCopy` stays behind).
+export function verifiedTargetWire(target: VerifiedTargetInput): VerifiedTarget {
+  return {
+    tabId: target.tabId,
+    tabLifetimeId: target.tabLifetimeId,
+    localEditRevision: target.localEditRevision,
+    copyId: target.copyId ?? null,
+    storageKey: target.storageKey ?? null,
+    revision: target.revision ?? 0,
+  };
+}
+
+function localFinalizeWire(finalize: LocalFinalizeArgs): LocalFinalizeArgs {
+  return {
+    documentId: finalize.documentId,
+    intent: finalize.intent,
+    expectedDocumentEditRevision: finalize.expectedDocumentEditRevision,
+    expectedProtectedTabLifetimeIds: [...finalize.expectedProtectedTabLifetimeIds],
+    targets: finalize.targets.map(verifiedTargetWire),
+  };
+}
+
+/// One file tab in a report.
+export type ClosePreflightTabToken = VerifiedTarget & { needsCopy: boolean };
+
+/// A tab token as the page may build it: the copy fields default to `null`,
+/// `null` and 0 on the wire.
+export type ClosePreflightTabTokenInput = VerifiedTargetInput & { needsCopy: boolean };
+
+/// A report's answer to an interactive request; `null` while asking, and in
+/// every other mode.
+export type ClosePreflightDecision = "clean" | "keep_on_device" | "discard" | "cancel";
+
+/// The page's report on a request, as it goes on the wire: every array
+/// present and the decision explicit.
+export type ClosePreflightReport = {
+  requestId: string;
+  documentId: string;
+  phase: "asking" | "done";
+  windowTitle: string;
+  unconfirmedCount: number;
+  allCopiesStored: boolean;
+  documentEditRevision: number;
+  copyFailureReasons: string[];
+  tabNames: string[];
+  tabs: ClosePreflightTabToken[];
+  decision: ClosePreflightDecision | null;
+};
+
+/// A report as the page may build it: an absent list is empty and an absent
+/// decision is `null` on the wire.
+export type ClosePreflightReportInput = Omit<
+  ClosePreflightReport,
+  "copyFailureReasons" | "tabNames" | "tabs" | "decision"
+> & {
+  copyFailureReasons?: string[];
+  tabNames?: string[];
+  tabs?: ClosePreflightTabTokenInput[];
+  decision?: ClosePreflightDecision | null;
+};
+
+/// The wire form of a report: the contract's fields and nothing else.
+export function closePreflightReportWire(report: ClosePreflightReportInput): ClosePreflightReport {
+  return {
+    requestId: report.requestId,
+    documentId: report.documentId,
+    phase: report.phase,
+    windowTitle: report.windowTitle,
+    unconfirmedCount: report.unconfirmedCount,
+    allCopiesStored: report.allCopiesStored,
+    documentEditRevision: report.documentEditRevision,
+    copyFailureReasons: [...(report.copyFailureReasons ?? [])],
+    tabNames: [...(report.tabNames ?? [])],
+    tabs: (report.tabs ?? []).map((tab) => ({ ...verifiedTargetWire(tab), needsCopy: tab.needsCopy })),
+    decision: report.decision ?? null,
+  };
+}
+
+export type ClosePreflightFinalizeStatus =
+  | "frozen_ok"
+  | "discarded_ok"
+  | "lease_renewed"
+  | "resumed_ok"
+  | "stale"
+  | "newly_protected"
+  | "copy_unavailable"
+  | "remove_failed"
+  | "error";
+
+/// The page's reply to a finalize step, as it goes on the wire: every field
+/// present. `requestId` is the step's own.
+export type ClosePreflightFinalized = {
+  operationId: string;
+  requestId: string;
+  documentId: string;
+  status: ClosePreflightFinalizeStatus;
+  shortLeaseDisarmed: boolean;
+  verifiedTargets: VerifiedTarget[];
+  updatedReport: ClosePreflightReport | null;
+  reasons: string[];
+};
+
+/// A reply as the page may build it: an absent flag is false, an absent list
+/// empty and an absent report `null` on the wire.
+export type ClosePreflightFinalizedInput = Pick<
+  ClosePreflightFinalized,
+  "operationId" | "requestId" | "documentId" | "status"
+> & {
+  shortLeaseDisarmed?: boolean;
+  verifiedTargets?: VerifiedTargetInput[];
+  updatedReport?: ClosePreflightReportInput | null;
+  reasons?: string[];
+};
+
+/// Where this page stands with the host's close preflight:
+/// - `undeclared`: the page has not taken part (a browser, an app older than
+///   the preflight, or before its controller started), and keeps the older
+///   paths;
+/// - `registered`: the host accepted its registration;
+/// - `indeterminate`: the page could not learn whether the host has the
+///   preflight (its vocabulary or its registration failed), and takes no
+///   destructive step on its own until it learns.
+export type ClosePreflightStanding = "undeclared" | "registered" | "indeterminate";
+
+let preflightStanding: ClosePreflightStanding = "undeclared";
+let preflightRetry: (() => void) | null = null;
+
+/// What a reload says while the page's standing is unknown.
+const UNCONFIRMED_RELOAD =
+  "the app has not confirmed this window yet, so it was not reloaded; try again in a moment";
+
+/// The refusal of a reload while the page's standing is unknown, after
+/// asking the page's controller, when it left a way, to try again.
+function unconfirmedReload(): Error {
+  preflightRetry?.();
+  return new Error(UNCONFIRMED_RELOAD);
+}
+
+export function closePreflightStanding(): ClosePreflightStanding {
+  return preflightStanding;
+}
+
+/// Record the page's standing. `retry`, kept while the standing is
+/// `indeterminate`, is how a refused step asks the page's controller to try
+/// again. A successful registration records `registered` itself.
+export function setClosePreflightStanding(
+  standing: ClosePreflightStanding,
+  retry: (() => void) | null = null,
+): void {
+  preflightStanding = standing;
+  preflightRetry = standing === "indeterminate" ? retry : null;
+}
+
+/// What a registration answers: the host's replacement generation for the
+/// page's transport (`null` when it names none) and the last recovery
+/// sequence it reported ready.
+export type ClosePreflightRegistration = {
+  replacementGeneration: number | null;
+  latestReadySequence: number | null;
+};
+
+/// Register this document for the close preflight. The page installs both of
+/// its event listeners before it calls this, and `recoveryListenerReady`
+/// says its strict transport recovery listener is installed. An
+/// acknowledged generation goes on the wire only when there is one. Records
+/// the standing `registered` on success. Rejects on the host's refusal and
+/// on an answer it cannot read; the standing then becomes `indeterminate`
+/// unless the page is already registered, which a later refusal does not
+/// undo.
+export async function registerClosePreflight(request: {
+  documentId: string;
+  recoveryListenerReady: boolean;
+  acknowledgedReplacementGeneration?: number | null;
+}): Promise<ClosePreflightRegistration> {
+  try {
+    const answer = await tauriInvoke("close_preflight_register", {
+      documentId: request.documentId,
+      protocolVersion: CLOSE_PREFLIGHT_PROTOCOL,
+      recoveryListenerReady: request.recoveryListenerReady,
+      ...(typeof request.acknowledgedReplacementGeneration === "number"
+        ? { acknowledgedReplacementGeneration: request.acknowledgedReplacementGeneration }
+        : {}),
+    });
+    const registration = decodeRegistration(answer);
+    preflightStanding = "registered";
+    return registration;
+  } catch (err) {
+    if (preflightStanding !== "registered") preflightStanding = "indeterminate";
+    throw err instanceof Error ? err : new Error(errorText(err));
+  }
+}
+
+function decodeRegistration(answer: unknown): ClosePreflightRegistration {
+  if (!isRecord(answer)) throw new Error("chan-desktop answered an unreadable registration");
+  const generation = answer.replacementGeneration ?? null;
+  const sequence = answer.latestReadySequence ?? null;
+  if ((generation !== null && !isCount(generation)) || (sequence !== null && !isCount(sequence))) {
+    throw new Error("chan-desktop answered an unreadable registration");
+  }
+  return { replacementGeneration: generation, latestReadySequence: sequence };
+}
+
+/// Acknowledge a preflight request, in the event's own task and before the
+/// report. `documentId` is this page's own, also when the request named none.
+export async function ackClosePreflight(request: { requestId: string; documentId: string }): Promise<void> {
+  await tauriInvoke("close_preflight_ack", { requestId: request.requestId, documentId: request.documentId });
+}
+
+/// Send the page's report on a request. Rejects when the host refuses it.
+export async function reportClosePreflight(report: ClosePreflightReportInput): Promise<void> {
+  await tauriInvoke("close_preflight_report", { report: closePreflightReportWire(report) });
+}
+
+/// Reply to a finalize step that expects one. Rejects when the host refuses it.
+export async function replyClosePreflightFinalized(reply: ClosePreflightFinalizedInput): Promise<void> {
+  const wire: ClosePreflightFinalized = {
+    operationId: reply.operationId,
+    requestId: reply.requestId,
+    documentId: reply.documentId,
+    status: reply.status,
+    shortLeaseDisarmed: reply.shortLeaseDisarmed ?? false,
+    verifiedTargets: (reply.verifiedTargets ?? []).map(verifiedTargetWire),
+    updatedReport: reply.updatedReport ? closePreflightReportWire(reply.updatedReport) : null,
+    reasons: [...(reply.reasons ?? [])],
+  };
+  await tauriInvoke("close_preflight_finalized", { reply: wire });
 }
 
 /// Ask the desktop whether it would refuse to close THIS window: the

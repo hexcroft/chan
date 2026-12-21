@@ -41,3 +41,27 @@ registerBeforeReloadHook(() => {
   if (discardedByLibrary()) return;
   flushSessionSaveOnExit();
 });
+
+/// The departure steps of a reload the host asked this page about: the
+/// layout hash written for the reload and the session's save, and never an
+/// edit's send, since the page is frozen for the host's operation and what
+/// leaves with its edits is that operation's to decide. The close
+/// controller runs them once, inside the host's freeze for that reload,
+/// after its checks have passed and before it answers. A page registered
+/// with the host runs nothing before `reload_window` itself
+/// (`reloadWindow` in `api/desktop.ts`), so these are its only departure
+/// steps. Each step runs on its own: a throw in one is logged and cannot
+/// skip the next or the answer.
+export function runReloadDepartureSteps(): void {
+  if (discardedByLibrary()) return;
+  try {
+    persistLayoutToHash({ exiting: true });
+  } catch (err) {
+    console.error("[chan] reload departure: writing the layout hash failed", err);
+  }
+  try {
+    flushSessionSaveOnExit();
+  } catch (err) {
+    console.error("[chan] reload departure: saving the session failed", err);
+  }
+}

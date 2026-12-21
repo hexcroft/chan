@@ -9,6 +9,12 @@ vi.mock("../api/desktop", async (original) => ({
   prepareNativeWindowClose: vi.fn(async () => ({ id: "exit", last_shown: true, other_sessions: 0, terminal_exit: true })),
   answerNativeWindowClose: vi.fn(async (_id: string, _occupancy: string, close: boolean) => close ? "closed" : "kept"),
 }));
+// A desktop older than the close preflight: the native decision flow below
+// is the page's own.
+vi.mock("../state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("../state/closePreflightRegistration")>()),
+  closeHostMode: () => "legacy" as const,
+}));
 
 import { answerNativeWindowClose, prepareNativeWindowClose } from "../api/desktop";
 import { api } from "../api/client";

@@ -8,7 +8,10 @@
 // stops them from reaching anything else in the page. Off macOS the key
 // bridge claims Ctrl+Shift+P on the window's capture phase, before any page
 // listener, so the launcher opens behind a cover there too, while the page
-// still cancels every chord that reaches it.
+// still cancels every chord that reaches it. The buttons of a surface that
+// paints over the raised covers keep Enter and Space: the close prompt's,
+// and Copy text and Download on the recovery notice of a close nobody knows
+// the end of, which must work while the window is reconnecting.
 //
 // jsdom has no menubar, so "the menubar gets it" reads as the keydown's
 // default not being cancelled; "nothing in the app acts on it" reads as the
@@ -24,9 +27,17 @@ vi.mock("./api/desktop", async (importOriginal) => ({
   isTauriDesktop: () => host.desktop,
 }));
 
+// The desktop in this fixture predates the close preflight.
+vi.mock("./state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./state/closePreflightRegistration")>()),
+  closeHostMode: () => (host.desktop ? "legacy" : "browser"),
+  mayMutateServerBeforeHost: () => true,
+}));
+
 import { mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { resolveCloseConfirm, uiCloseConfirm } from "./state/closeConfirm.svelte";
+import { closeView } from "./state/closePreflight.svelte";
 import { MAC_MENUBAR_WINDOW_CHORDS } from "./state/menubarChords";
 import { closePaneTree, openPaneTree } from "./state/paneTree.svelte";
 import { COVER_ROOT_ATTR, FULL_WINDOW_COVERS, launcherPanel, promptState, resolvePrompt, setCoverBlocking, uiPrompt, type FullWindowCover } from "./state/store.svelte";
@@ -315,6 +326,48 @@ describe("the close prompt over a cover", () => {
       lock.remove();
       resolveCloseConfirm("cancel");
       __resetWindowLifecycle();
+      await settle();
+    }
+  });
+});
+
+describe("the close's recovery notice over the reconnect cover", () => {
+  test("Enter and Space on Copy text and Download keep their activation, and under the screen lock do not", async () => {
+    // The close controller's view of a close nobody knows the end of.
+    closeView.phase = "inert";
+    closeView.recovery = [{ tabId: "a-file", name: "README.md" }];
+    await settle();
+    const band = document.querySelector<HTMLElement>(".close-notices");
+    expect(band?.classList.contains("recovery"), "the notice's band rises with the notice in it").toBe(true);
+    // jsdom applies no stylesheet: the layers the stylesheets set go inline.
+    band!.style.zIndex = "30002";
+    const cover = coverRoot("reconnect", 30000);
+    const under = document.body.appendChild(document.createElement("button"));
+    let lock: HTMLElement | null = null;
+    try {
+      const buttons = [...band!.querySelectorAll<HTMLButtonElement>(".inert-notice button")];
+      expect(buttons.map((button) => button.textContent?.trim())).toEqual(["Copy text", "Download"]);
+      const overCover = keysOn(buttons);
+      const blocked = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      under.dispatchEvent(blocked);
+      lock = coverRoot("screensaver", 39000);
+      const underLock = keysOn(buttons);
+
+      expect({
+        overCover: overCover.map(([, cancelled]) => cancelled),
+        underTheCover: blocked.defaultPrevented,
+        underLock: underLock.map(([, cancelled]) => cancelled),
+      }).toEqual({
+        overCover: [false, false, false, false],
+        underTheCover: true,
+        underLock: [true, true, true, true],
+      });
+    } finally {
+      lock?.remove();
+      cover.remove();
+      under.remove();
+      closeView.phase = "idle";
+      closeView.recovery = [];
       await settle();
     }
   });

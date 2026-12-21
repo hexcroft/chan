@@ -64,14 +64,6 @@ function written(write: ReturnType<typeof stubWrites>): string[][] {
   return write.mock.calls.map((call) => [call[0], call[1] as string]);
 }
 
-/// Every turn a close's save queued has run: a close that is going to ask
-/// has asked by then. That holds while every step between the conflict
-/// opening its dialog and a close asking is a microtask; an await that
-/// takes a timer there would let a question arrive after the read.
-async function settled(): Promise<void> {
-  for (let i = 0; i < 3; i += 1) await new Promise((r) => setTimeout(r, 0));
-}
-
 describe("the close of a drawing whose save is refused", () => {
   test("an unanswered live push keeps a clean-looking buffer open until the user decides", async () => {
     const tab = fileTab({
@@ -196,8 +188,9 @@ describe("the close of a drawing whose save is refused", () => {
     await close;
   });
 
-  test("a tab still dirty after a conflict is not asked about and stays open", async () => {
-    // The conflict dialog is what speaks for this tab.
+  test("a tab still dirty after a conflict opens no conflict dialog: the close asks, naming the conflict, and Keep editing keeps it", async () => {
+    // A close's own save opens no conflict dialog; the close's question is
+    // what speaks for this tab.
     const typed = '{ "type": "excalidraw", "elements": [1] }';
     const pane = resetLayout([drawingTab("notes/board.excalidraw", typed)]);
     vi.spyOn(api, "write").mockRejectedValue(
@@ -210,15 +203,19 @@ describe("the close of a drawing whose save is refused", () => {
     );
 
     const close = closeTab(pane.id, "board-1");
-    await vi.waitFor(() => expect(conflictDialog.open).toBe(true));
-    await settled();
-
-    expect({ asked: confirmState.open, open: readTab("board-1") !== undefined }).toEqual({ asked: false, open: true });
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = { dialog: conflictDialog.open, message: confirmState.message };
     resolveConfirm(false);
     await close;
+
+    expect({ ...asked, open: readTab("board-1") !== undefined }).toEqual({
+      dialog: false,
+      message: "board.excalidraw was not saved because the save request failed (the file changed on disk since this tab read it). Its changes will be lost.",
+      open: true,
+    });
   });
 
-  test("a drawing fixed after a refusal whose save meets a conflict is not asked about", async () => {
+  test("a drawing fixed after a refusal whose save meets a conflict opens no conflict dialog: the close asks, naming the conflict", async () => {
     const pane = resetLayout([drawingTab("notes/board.excalidraw")]);
     stubWrites();
     vi.useFakeTimers();
@@ -236,12 +233,16 @@ describe("the close of a drawing whose save is refused", () => {
     );
 
     const close = closeTab(pane.id, "board-1");
-    await vi.waitFor(() => expect(conflictDialog.open).toBe(true));
-    await settled();
-
-    expect({ asked: confirmState.open, open: readTab("board-1") !== undefined }).toEqual({ asked: false, open: true });
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = { dialog: conflictDialog.open, message: confirmState.message };
     resolveConfirm(false);
     await close;
+
+    expect({ ...asked, open: readTab("board-1") !== undefined }).toEqual({
+      dialog: false,
+      message: "board.excalidraw was not saved because the save request failed (the file changed on disk since this tab read it). Its changes will be lost.",
+      open: true,
+    });
   });
 });
 

@@ -13,11 +13,14 @@
   import {
     createValueSync,
     createViewInputWatch,
+    dispatchAfterInput,
     findField,
+    frozenEditFilter,
     isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
   } from "./base";
+  import { cmInputPending, newInputWatch } from "../state/replica/cmInput";
   import { chanMarkdown } from "./markdown/grammar";
   import { chanDecorations } from "./decorations";
   import { tagDecorations } from "./widgets/tag";
@@ -110,6 +113,7 @@
     onWikiClick = () => {},
     onImageClick = () => {},
     onMentionClick = () => {},
+    frozen = () => false,
   }: {
     value: string;
     readonly?: boolean;
@@ -158,6 +162,12 @@
     onWikiClick?: (args: WikiLinkClickArgs) => void;
     onImageClick?: (args: ImageClickArgs) => void;
     onMentionClick?: (args: MentionClickArgs) => void;
+    /// Whether a close holds this editor's tab frozen. While it answers true
+    /// the person's own edits are dropped (`frozenEditFilter`) and the state
+    /// is read only, so a widget's write asks `isWidgetWritable` and is
+    /// refused. The host asks for its own tab only, so a close of another
+    /// pane's tab never freezes this editor.
+    frozen?: () => boolean;
   } = $props();
 
   /// One-shot snapshot of the persisted caret captured at mount time.
@@ -208,12 +218,21 @@
     if (!ran) focusFrames.add(handle);
   }
 
-  const sync = createValueSync();
+  const sync = createValueSync(drainFrozenInput);
   // Seed the theme with the surface's current light/dark; the $effect below
   // keeps it in sync on theme flips, and `surface` itself is fixed per mount.
   // svelte-ignore state_referenced_locally
   const theme = makeThemeCompartment(effectiveHybridSurfaceTheme(surface));
   const editableCompartment = new Compartment();
+  /// The read-only state the close barrier sets while it holds this editor's
+  /// tab, and whether it is set now. The facet takes its first value, so it
+  /// is set first, and only while frozen: a host's own lock (a locked Rich
+  /// Prompt) is left to decide the rest of the time.
+  const frozenCompartment = new Compartment();
+  let frozenApplied = false;
+  function frozenReadOnly(on: boolean): Extension {
+    return on ? Prec.highest(EditorState.readOnly.of(true)) : [];
+  }
   const extraExtensionsCompartment = new Compartment();
   const trailingWhitespace = new Compartment();
   /// Compartment for the write-side bundle (bubble listener / bubble
@@ -420,7 +439,7 @@
 
   /// Find-on-page adapter (same shape as Source.svelte's; FileEditorTab
   /// passes whichever editor is mounted to FindBar).
-  export const findAdapter: FindAdapter = makeFindAdapter(() => view);
+  export const findAdapter: FindAdapter = makeFindAdapter(() => view, drainFrozenInput);
 
   /// Style-toolbar contract. Each method routes to the corresponding
   /// commands/format function with the live view ref.
@@ -455,18 +474,31 @@
   export function drainInput(): boolean {
     const v = view;
     if (!v) return false;
-    return untrack(() => inputWatch.drain(v));
+    return untrack(() => inputWatch.drain(v, frozen()));
   }
-  /// Every view update throws away the DOM input CodeMirror has not read
-  /// yet, so a reconfigure, which nothing typed asked for, has the view read
-  /// it first.
+  // A search or external fill can update a read-only view without a
+  // caret move. Preserve the close's record of unread input there too.
+  function drainFrozenInput(): void {
+    if (untrack(() => frozen())) drainInput();
+  }
+
+  /// Whether input waits in the DOM or was blocked while the view was
+  /// frozen. The watch it reads by is one whose timed window is open:
+  /// where an internal the reading needs is missing nothing here can tell,
+  /// and the answer is that input may be held.
+  export function inputPending(): boolean {
+    const v = view;
+    if (!v) return false;
+    if (inputWatch.blocked) return true;
+    const now = Date.now();
+    return cmInputPending(v, { ...newInputWatch(), endedAt: now }, now);
+  }
   function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
-    if (!view) return;
-    drainInput();
-    view.dispatch({ effects });
+    if (view) dispatchAfterInput(view, drainInput, () => ({ effects }));
   }
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
+    drainInput();
     return toggleCodeBlocks(view);
   }
   export function isActive(name: string): boolean {
@@ -563,16 +595,16 @@
   /// of what came back.
   export function focusEnd(): void {
     if (!view) return;
-    const end = view.state.doc.length;
-    focusAt(end);
+    dispatchAfterInput(view, drainInput, (doc) => ({ selection: { anchor: doc.length } }));
+    view.focus();
   }
 
   /// Place caret at a specific document offset and focus.
   export function focusAt(pos: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const anchor = Math.min(Math.max(0, pos), lim);
-    view.dispatch({ selection: { anchor } });
+    dispatchAfterInput(view, drainInput, (doc) => ({
+      selection: { anchor: Math.min(Math.max(0, pos), doc.length) },
+    }));
     view.focus();
   }
 
@@ -586,12 +618,10 @@
   /// still comes from `maybeRestoreCaret` once content lands.
   export function resetCaret(from: number, to: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const f = Math.min(Math.max(0, from), lim);
-    const t = Math.min(Math.max(0, to), lim);
-    view.dispatch({
-      selection: { anchor: f, head: t },
-      effects: EditorView.scrollIntoView(f, { y: "nearest" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, from), doc.length);
+      const head = Math.min(Math.max(0, to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "nearest" }) };
     });
     if (autoFocus) {
       focusNextFrame();
@@ -600,6 +630,7 @@
 
   onMount(() => {
     if (!host) return;
+    frozenApplied = frozen();
     const state = EditorState.create({
       doc: value,
       selection: valueSync ? undefined : seedSelection(value),
@@ -679,6 +710,8 @@
         // tears them down without rebuilding the editor.
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
+        frozenCompartment.of(frozenReadOnly(frozenApplied)),
+        frozenEditFilter(() => frozen(), inputWatch.block),
         EditorView.updateListener.of((u) => {
           inputWatch.note(u.view);
           if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
@@ -821,8 +854,9 @@
       // A seeded state already holds its caret, so the view opens on it.
       scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
     });
+    inputWatch.bind(view, () => untrack(() => frozen()));
     overlayLifetime = new EditorOverlayLifetime(view.dom, () => shown);
-    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) dispatchAfterInput(view, drainInput, () => ({ selection: { anchor: 0 } }));
     if (autoFocus) view.focus();
     // Force a viewport re-measure after mount. The editor frequently
     // mounts while the pane is still animating in (Hybrid Nav exit,
@@ -857,23 +891,21 @@
   /// offset.
   function maybeRestoreCaret(): void {
     if (caretRestored || !view) return;
-    const lim = view.state.doc.length;
-    if (lim === 0) return;
+    if (view.state.doc.length === 0) return;
     // No persisted caret (a plain open via the File Browser / `cs open`):
     // default to document start so the editor still places a caret AND
     // re-claims focus once content lands, mirroring the Draft path that
     // passes initialSelection. Without this an opener that omits a caret
     // leaves the note unfocused (caret unusable until the user clicks in).
     const target = caretPending ?? { from: 0, to: 0 };
-    const from = Math.min(Math.max(0, target.from), lim);
-    const to = Math.min(Math.max(0, target.to), lim);
     // A mount's first caret goes to the middle of the view, as a seeded
     // mount's does. The least scroll that shows it would put a caret below
     // the first screen on the bottom edge, where a line above that grows
     // once the text has drawn pushes it out of view.
-    view.dispatch({
-      selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "center" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, target.from), doc.length);
+      const head = Math.min(Math.max(0, target.to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) };
     });
     caretRestored = true;
     caretPending = null;
@@ -947,6 +979,15 @@
     reconfigure(editableCompartment.reconfigure(EditorView.editable.of(!readonly)));
   });
 
+  // Follow the close barrier over this editor's tab, as the readonly prop is
+  // followed above.
+  $effect(() => {
+    const isFrozen = frozen();
+    if (!view || isFrozen === frozenApplied) return;
+    frozenApplied = isFrozen;
+    reconfigure(frozenCompartment.reconfigure(frozenReadOnly(isFrozen)));
+  });
+
   $effect(() => {
     if (!view) return;
     reconfigure(extraExtensionsCompartment.reconfigure(extraExtensions));
@@ -1015,12 +1056,9 @@
   /// Scroll to a zero-based source line selected in the outline.
   export function scrollToLine(line: number): void {
     if (!view) return;
-    const total = view.state.doc.lines;
-    const target = Math.min(Math.max(0, line), Math.max(0, total - 1));
-    const pos = view.state.doc.line(target + 1).from;
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: "start" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const pos = doc.line(Math.min(Math.max(0, line), doc.lines - 1) + 1).from;
+      return { selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "start" }) };
     });
     view.focus();
   }

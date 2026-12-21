@@ -632,6 +632,9 @@ export function probeDeadlineMs(rttMs: number | null): number {
 /// The disposer detaches every WS event handler before calling
 /// `close()`, so its queued `onclose` cannot schedule a redial.
 ///
+/// A replacement of the transport backing the page (`onMobileTransportReplaced`)
+/// retires the socket in whatever state it is and dials again at once.
+///
 /// Every ping and pong is reported to `connectionProbe`, which times them. A caller that
 /// follows the connection, as the window's outage does, passes its own probe and
 /// reads it; the watcher reads the same probe to pick its cadence and its probe
@@ -665,6 +668,7 @@ export function openWatch(
   let lastProbeAt = Number.NEGATIVE_INFINITY;
   let nudgeOnClose = false;
   let disposeWakeGap: (() => void) | null = null;
+  let disposeTransportReplaced: (() => void) | null = null;
   // The open socket's ping cadence: fast in front of the user after this
   // probe has received a pong. Only a remote socket gets the fast deadline.
   let fast = false;
@@ -923,6 +927,8 @@ export function openWatch(
     nudgeOnClose = false;
     disposeWakeGap?.();
     disposeWakeGap = null;
+    disposeTransportReplaced?.();
+    disposeTransportReplaced = null;
     window.removeEventListener("focus", onFrontChange);
     window.removeEventListener("blur", onFrontChange);
     document.removeEventListener("visibilitychange", onFrontChange);
@@ -963,6 +969,34 @@ export function openWatch(
     }
   };
 
+  // The transport backing this page was replaced: a socket on it, open or
+  // still dialing, may never hear the server again. It is retired now and
+  // dialed again at once, and the open of the new one subscribes its scopes
+  // again (`onOpen`).
+  const retireOnReplacedTransport = () => {
+    if (closed || clientDetached() || isWindowDiscarded()) return;
+    const stale = ws;
+    const drop: WatchDrop | undefined = stale !== null
+      ? { reason: "closed", lastFrameAt: connectionProbe.lastFrameAt }
+      : undefined;
+    ws = null;
+    clearLiveness();
+    if (stale !== null) {
+      stale.onopen = null;
+      stale.onclose = null;
+      stale.onerror = null;
+      stale.onmessage = null;
+      try {
+        stale.close();
+      } catch {
+        // Already closed; the redial below replaces it either way.
+      }
+    }
+    backoff = WS_RECONNECT_BACKOFF_MIN_MS;
+    nudgeOnClose = true;
+    scheduleReconnect(drop);
+  };
+
   connect();
   // One wake-gap detector for the watcher lifetime. An answering socket keeps
   // the same subscription; a silent one closes into redial. A ping in flight
@@ -972,6 +1006,7 @@ export function openWatch(
     connectionProbe.forgetTimings();
     probe();
   });
+  disposeTransportReplaced = onMobileTransportReplaced(retireOnReplacedTransport);
   window.addEventListener("focus", onFrontChange);
   window.addEventListener("blur", onFrontChange);
   document.addEventListener("visibilitychange", onFrontChange);

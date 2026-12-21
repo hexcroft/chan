@@ -825,10 +825,12 @@ describe("a tab that carries the unsaved mark of a session that ended, taken by 
     const { tab, target, app, s0, write } = await heldOnWriteError();
     const closing = closeTab(PANE_A, tab.id);
     await settle(2);
-    // The close's save is held for the same reason, so the close asks.
+    // The close's save is held for the same reason, and the text stays at
+    // risk through the close's drain, which waits out its bound on the live
+    // session before the close asks.
     s0.frame({ type: "flush", dirty: true, error: "disk full" });
     await settle();
-    expect(confirmState.open).toBe(true);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true), { timeout: 5_000, interval: 20 });
     resolveConfirm(true);
     await closing;
     unmount(app);

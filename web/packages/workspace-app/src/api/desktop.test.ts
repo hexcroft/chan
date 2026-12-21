@@ -354,11 +354,28 @@ describe("dropped files", () => {
   });
 });
 
+// The desktop cases here run on a desktop older than the close preflight:
+// its vocabulary is read and lacks the registration, so the page keeps the
+// older path, with its browser reload after a failed IPC.
 describe("reloadWindow dispatch", () => {
   let reloadSpy: ReturnType<typeof vi.fn>;
   let originalLocation: Location;
 
+  /// A desktop older than the close preflight, whose `reload_window`
+  /// answers `reload()`.
+  function olderDesktop(reload: () => Promise<unknown>): ReturnType<typeof vi.fn> {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { version: "0.139.0", build: "t", commands: ["native_vocabulary", "reload_window"] };
+      if (cmd === "reload_window") return reload();
+      return undefined;
+    });
+    setTauriInternals(invoke);
+    return invoke;
+  }
+
   beforeEach(() => {
+    clearTauriGlobals();
+    resetHostVocabularyForTests();
     reloadSpy = vi.fn();
     originalLocation = window.location;
     // jsdom's `window.location.reload` is non-configurable, so swap
@@ -372,6 +389,7 @@ describe("reloadWindow dispatch", () => {
 
   afterEach(() => {
     clearTauriGlobals();
+    resetHostVocabularyForTests();
     Object.defineProperty(window, "location", {
       value: originalLocation,
       configurable: true,
@@ -385,16 +403,16 @@ describe("reloadWindow dispatch", () => {
   });
 
   test("invokes reload_window IPC on chan-desktop", async () => {
-    const invokeSpy = vi.fn().mockResolvedValue(undefined);
-    setTauriInternals(invokeSpy);
-    await reloadWindow();
+    const invokeSpy = olderDesktop(async () => undefined);
+    await expect(reloadWindow()).resolves.toBeUndefined();
     expect(invokeSpy).toHaveBeenCalledWith("reload_window", { tokenStored: false });
     expect(reloadSpy).not.toHaveBeenCalled();
   });
 
   test("falls back to window.location.reload() when reload_window IPC throws", async () => {
-    const invokeSpy = vi.fn().mockRejectedValue(new Error("ipc fail"));
-    setTauriInternals(invokeSpy);
+    const invokeSpy = olderDesktop(async () => {
+      throw new Error("ipc fail");
+    });
     const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await reloadWindow();
     expect(invokeSpy).toHaveBeenCalledWith("reload_window", { tokenStored: false });
@@ -469,8 +487,21 @@ describe("reloadWindow dispatch", () => {
 // storage was lost is navigated to its tokened URL instead. The page loads
 // fresh here, so its transport takes the token from the URL into session
 // storage itself, and the reading follows that storage, not the copy the
-// page keeps in memory.
+// page keeps in memory. The desktop is one older than the close preflight,
+// whose vocabulary the page reads before its first reload.
 describe("reloadWindow reports whether the page still holds its token", () => {
+  function olderDesktop(): ReturnType<typeof vi.fn> {
+    const invoke = vi.fn(async (cmd: string) =>
+      cmd === "native_vocabulary" ? { version: "0.139.0", build: "t", commands: ["native_vocabulary", "reload_window"] } : undefined,
+    );
+    setTauriInternals(invoke);
+    return invoke;
+  }
+
+  function reloads(invoke: ReturnType<typeof vi.fn>): unknown[] {
+    return invoke.mock.calls.filter(([cmd]) => cmd === "reload_window").map(([, args]) => args);
+  }
+
   afterEach(() => {
     clearTauriGlobals();
     sessionStorage.clear();
@@ -482,16 +513,14 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     vi.resetModules();
     const page = await import("./desktop");
     expect(window.location.search, "fixture: the page took its token out of the URL").toBe("");
-    const invoke = vi.fn().mockResolvedValue(undefined);
-    setTauriInternals(invoke);
+    const invoke = olderDesktop();
 
     await page.reloadWindow();
-    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: true });
+    expect(reloads(invoke)).toEqual([{ tokenStored: true }]);
 
     sessionStorage.clear();
     await page.reloadWindow();
-    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(reloads(invoke)).toEqual([{ tokenStored: true }, { tokenStored: false }]);
   });
 
   // The page runs on after the loss and writes other keys, such as its layout
@@ -500,26 +529,22 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     window.history.replaceState({}, "", "/?t=tok-1");
     vi.resetModules();
     const page = await import("./desktop");
-    const invoke = vi.fn().mockResolvedValue(undefined);
-    setTauriInternals(invoke);
+    const invoke = olderDesktop();
 
     sessionStorage.clear();
     sessionStorage.setItem("chan.layout.reload:w-1", "{}");
     await page.reloadWindow();
-    expect(invoke).toHaveBeenCalledExactlyOnceWith("reload_window", { tokenStored: false });
+    expect(reloads(invoke)).toEqual([{ tokenStored: false }]);
   });
 
   test("gone when session storage cannot be read", async () => {
     window.history.replaceState({}, "", "/?t=tok-1");
     vi.resetModules();
     const page = await import("./desktop");
-    const invoke = vi.fn().mockResolvedValue(undefined);
-    setTauriInternals(invoke);
+    const invoke = olderDesktop();
 
     await page.reloadWindow();
-    expect(invoke, "fixture: the page holds its token").toHaveBeenLastCalledWith("reload_window", {
-      tokenStored: true,
-    });
+    expect(reloads(invoke), "fixture: the page holds its token").toEqual([{ tokenStored: true }]);
 
     const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("The operation is insecure.", "SecurityError");
@@ -529,8 +554,7 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     } finally {
       read.mockRestore();
     }
-    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(reloads(invoke)).toEqual([{ tokenStored: true }, { tokenStored: false }]);
   });
 
   // An engine that blocks storage throws from the getter itself, before any
@@ -539,13 +563,10 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     window.history.replaceState({}, "", "/?t=tok-1");
     vi.resetModules();
     const page = await import("./desktop");
-    const invoke = vi.fn().mockResolvedValue(undefined);
-    setTauriInternals(invoke);
+    const invoke = olderDesktop();
 
     await page.reloadWindow();
-    expect(invoke, "fixture: the page holds its token").toHaveBeenLastCalledWith("reload_window", {
-      tokenStored: true,
-    });
+    expect(reloads(invoke), "fixture: the page holds its token").toEqual([{ tokenStored: true }]);
 
     const reach = vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
       throw new DOMException("The operation is insecure.", "SecurityError");
@@ -555,8 +576,7 @@ describe("reloadWindow reports whether the page still holds its token", () => {
     } finally {
       reach.mockRestore();
     }
-    expect(invoke).toHaveBeenLastCalledWith("reload_window", { tokenStored: false });
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(reloads(invoke)).toEqual([{ tokenStored: true }, { tokenStored: false }]);
   });
 });
 

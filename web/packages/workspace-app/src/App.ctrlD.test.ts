@@ -7,14 +7,16 @@
 // modal, the window-wide survey or pane mode owns the keyboard, in a terminal
 // (the shell reads it as EOF) and on a canvas board (its duplicate chord).
 // Behind a full-window cover it swallows the key. On an empty pane it closes
-// the pane, or flips a Hybrid pane to its other side.
+// the pane, or flips a Hybrid pane to its other side. A tab's close drains
+// and takes the page's close slot before it removes the tab, so each press
+// is read once a close it started has had its turns.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./terminal/backend", async (importOriginal) =>
   (await import("./__tests__/ghosttyTab")).ghosttyBackendModule(importOriginal));
 
-import { mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
+import { closesSettled, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { boardLoaded } from "./__tests__/excalidraw";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
@@ -95,7 +97,7 @@ describe("Ctrl+D on a tab", () => {
     await seed(fileTab({ id: "doc", path: "README.md", content: "hello", saved: "hello" }));
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(true);
     expect(tabIds()).toEqual([]);
@@ -106,13 +108,13 @@ describe("Ctrl+D on a tab", () => {
     openBrowserInActivePane();
     await settle();
     press(CTRL_D);
-    await settle();
+    await closesSettled();
     expect(tabIds()).toEqual([]);
 
     openGraphInActivePane();
     await settle();
     press(CTRL_D);
-    await settle();
+    await closesSettled();
     expect(tabIds()).toEqual([]);
   });
 
@@ -122,7 +124,7 @@ describe("Ctrl+D on a tab", () => {
     await settle();
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual([]);
   });
@@ -135,7 +137,7 @@ describe("Ctrl+D on a tab", () => {
     inner.addEventListener("keydown", innerKeydown);
 
     inner.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...CTRL_D }));
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual([]);
     expect(innerKeydown).not.toHaveBeenCalled();
@@ -151,7 +153,7 @@ describe("Ctrl+D is left alone", () => {
     await seed(fileTab({ id: "doc", path: "README.md", content: "hello", saved: "hello" }));
 
     press({ ...CTRL_D, ...extra });
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual(["doc"]);
   });
@@ -161,11 +163,11 @@ describe("Ctrl+D is left alone", () => {
     assignOverride("app.tab.close", "Ctrl+Alt+J", "web");
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
     expect(tabIds()).toEqual(["doc"]);
 
     press({ key: "j", code: "KeyJ", ctrlKey: true, altKey: true });
-    await settle();
+    await closesSettled();
     expect(tabIds()).toEqual([]);
   });
 
@@ -189,7 +191,7 @@ describe("Ctrl+D is left alone", () => {
     await settle();
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(false);
     expect(tabIds()).toEqual(["doc"]);
@@ -201,7 +203,7 @@ describe("Ctrl+D is left alone", () => {
     await settle();
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual(["doc"]);
   });
@@ -211,7 +213,7 @@ describe("Ctrl+D is left alone", () => {
     await seatedGhostty();
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(false);
     expect(tabIds()).toEqual(["term"]);
@@ -222,7 +224,7 @@ describe("Ctrl+D is left alone", () => {
     await boardLoaded();
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(false);
     expect(tabIds()).toEqual(["board"]);
@@ -235,7 +237,7 @@ describe("Ctrl+D behind a full-window cover", () => {
     setCoverBlocking("screensaver", true);
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(true);
     expect(tabIds()).toEqual(["doc"]);
@@ -250,7 +252,7 @@ describe("Ctrl+D on an empty pane", () => {
     expect(layout.activePaneId).toBe(emptyPane);
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(true);
     expect(layout.nodes[emptyPane!]).toBeUndefined();
@@ -265,7 +267,7 @@ describe("Ctrl+D on an empty pane", () => {
     await settle();
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(true);
     expect(activePane().side).toBe("b");
@@ -275,7 +277,7 @@ describe("Ctrl+D on an empty pane", () => {
     await seed();
 
     const event = press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(event.defaultPrevented).toBe(false);
     expect(layout.nodes["pane-test"]).toBeDefined();

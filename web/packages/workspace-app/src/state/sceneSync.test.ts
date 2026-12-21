@@ -1900,6 +1900,7 @@ describe("a drawing whose server says it could not write a stroke it took, or cl
   /// The close of the tab: whether it asks, and what it wrote before.
   async function closeAsks(f: ReturnType<typeof taken>, write: ReturnType<typeof vi.spyOn>) {
     const closing = closeTab("pane-scene-test", f.id);
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(SCENE_FLUSH_TIMEOUT_MS + SCENE_FALLBACK_SETTLE_MS + 1);
     const asked = confirmState.open;
     if (asked) resolveConfirm(false);
@@ -1922,7 +1923,7 @@ describe("a drawing whose server says it could not write a stroke it took, or cl
       before: { unsaved: false, mark: false, line: null, state: "attached" },
       after: { unsaved: true, mark: true, line: errorLine("disk full"), state: "attached" },
       board: { seeded: 1, updates: 0 },
-      close: { asked: true, open: true, writes: 1 },
+      close: { asked: true, open: true, writes: 0 },
     });
   });
 
@@ -1938,6 +1939,32 @@ describe("a drawing whose server says it could not write a stroke it took, or cl
       after: { unsaved: true, mark: true, line: errorLine(CLOSED_UNWRITTEN), state: "off", board: { seeded: 1, updates: 0 }, redials: 0 },
       wrote: STROKE,
       saved: { unsaved: false, mark: false, line: null, state: "off" },
+    });
+  });
+
+  test("a files route save that lands after the server closed its session over a stroke it took leaves the session nothing at risk, and the close asks nothing", async () => {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = taken();
+    f.sock.frame({ type: "closed", reason: "shutdown" });
+    await saveTab(f.tab);
+    const r = sceneSessionFor(f.id)!.closeReading();
+
+    expect({ saved: reads(f.id), reading: { ownPushUnflushed: r.ownPushUnflushed, atRisk: r.atRisk }, close: await closeAsks(f, write) }).toEqual({
+      saved: { unsaved: false, mark: false, line: null, state: "off" },
+      reading: { ownPushUnflushed: false, atRisk: false },
+      close: { asked: false, open: false, writes: 1 },
+    });
+  });
+
+  test("a stopped session let go after the files route saved past its stop hands no stroke of its own on: the close asks nothing", async () => {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000000000" });
+    const f = taken();
+    f.sock.frame({ type: "closed", reason: "shutdown" });
+    await saveTab(f.tab);
+    releaseSceneSession(f.id, { immediate: true });
+
+    expect({ session: sceneSessionFor(f.id) !== undefined, local: isLocalUnflushed(f.id), close: await closeAsks(f, write) }).toEqual({
+      session: false, local: false, close: { asked: false, open: false, writes: 1 },
     });
   });
 
@@ -4871,7 +4898,7 @@ describe("the classic PUT during an outage", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
-  test("a save held by the outage says nothing on the save line and marks nothing, and a close is refused with no question", async () => {
+  test("a save held by the outage says nothing on the save line and marks nothing, and a close asks, Keep editing leaving the tab open", async () => {
     // A document session's hold writes its reason and marks the tab
     // unsaved; a drawing's outage pause is the silent one it has been.
     vi.useFakeTimers();
@@ -4889,11 +4916,16 @@ describe("the classic PUT during an outage", () => {
     await saveTab(tab);
     await flushMicro();
     const held = { line: tab.saveError ?? null, mark: tab.unresolvedLiveSave === true, push: tab.unresolvedLivePush === true };
-    await closeTab("pane-scene-test", tab.id);
+    // The drawing the outage keeps from the file is at risk: the close asks.
+    const closing = closeTab("pane-scene-test", tab.id);
+    await vi.dynamicImportSettled();
     await flushMicro();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
 
-    expect({ writes: write.mock.calls.length, ...held, asked: confirmState.open, open: readTab(tab.id) !== undefined }).toEqual({
-      writes: 0, line: null, mark: false, push: false, asked: false, open: true,
+    expect({ writes: write.mock.calls.length, ...held, asked, open: readTab(tab.id) !== undefined }).toEqual({
+      writes: 0, line: null, mark: false, push: false, asked: true, open: true,
     });
   });
 
@@ -5469,6 +5501,16 @@ describe("a drawing released with a push of its own acked and not yet written", 
   });
   const KEPT = { local: true, needed: true, line: null, marked: false };
 
+  /// A close of the tab the person goes through with: the change the
+  /// authority may hold unwritten keeps the tab at risk, so the close asks,
+  /// and Close without saving is the answer.
+  async function closedWhenAsked(close: () => Promise<unknown>): Promise<void> {
+    const closing = close();
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await closing;
+  }
+
   test("a board that leaves for Source keeps the tab protected while its socket waits for the flush, which ends it", () => {
     const { tab, sock } = ackedStroke();
     releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
@@ -5577,8 +5619,8 @@ describe("a drawing released with a push of its own acked and not yet written", 
         await reloadTabFromDisk(tab.id);
       },
     ],
-    ["it closes", (tab: FileTab) => closeTab("pane-scene-test", tab.id)],
-    ["its pane closes", async () => void (await closePane("pane-scene-test"))],
+    ["it closes", (tab: FileTab) => closedWhenAsked(() => closeTab("pane-scene-test", tab.id))],
+    ["its pane closes", () => closedWhenAsked(() => closePane("pane-scene-test"))],
   ])("released with no wait, the tab stays protected with nothing on its save line until %s", async (_end, end) => {
     const { tab } = ackedStroke();
     releaseSceneSession(tab.id, { immediate: true });
@@ -5618,11 +5660,13 @@ describe("a drawing released with a push of its own acked and not yet written", 
     expect(kept(tab)).toEqual({ local: false, needed: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, marked: true });
   });
 
-  test("a release that lingers past its pane's close keeps nothing for the closed tab", async () => {
+  test("a release that lingers into its pane's close keeps nothing for the closed tab", async () => {
     vi.useFakeTimers();
     const { tab } = ackedStroke();
     releaseSceneSession(tab.id);
-    await closePane("pane-scene-test");
+    // The close waits on the lingering session, whose acked push keeps the
+    // tab at risk, then asks.
+    await closedWhenAsked(() => closePane("pane-scene-test"));
     vi.advanceTimersByTime(1000);
 
     expect({ session: sceneSessionFor(tab.id) ?? null, local: isLocalUnflushed(tab.id) }).toEqual({ session: null, local: false });
@@ -5762,7 +5806,15 @@ describe("a drawing released with a push of its own acked and not yet written", 
     vi.useFakeTimers();
     const { tab, sock } = pushedStroke();
     releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
-    await closeTab("pane-scene-test", tab.id);
+    // The close waits its drain's bound on the push on the wire, which keeps
+    // the tab at risk, then asks; the bound is well inside the wait's.
+    const started = Date.now();
+    const closing = closeTab("pane-scene-test", tab.id);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await closing;
     const reopenedNow = reopenClosedTab();
     const back = readTab(tab.id)!;
     const state = () => ({ ...kept(back), held: back.unresolvedLivePush === true });
@@ -5770,7 +5822,8 @@ describe("a drawing released with a push of its own acked and not yet written", 
     vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
 
     const inDoubt = { local: false, needed: true, line: null, marked: false, held: true };
-    expect({ reopenedNow, reopened, ended: state() }).toEqual({
+    expect({ asked, reopenedNow, reopened, ended: state() }).toEqual({
+      asked: true,
       reopenedNow: true,
       reopened: { ...inDoubt, closed: true },
       ended: inDoubt,

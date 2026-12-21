@@ -9,25 +9,39 @@
 // a hub brought into the view.
 
 import { ChangeSet, Transaction, type Extension } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import { flushSync, mount, tick, unmount, type Component } from "svelte";
 // @ts-expect-error Svelte publishes no type for the reactive prop proxy used by its rune transform.
 import { proxy } from "svelte/internal/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { installEditorDom } from "../__tests__/wysiwyg";
+import { installEditorDom, settle } from "../__tests__/wysiwyg";
 import { createMirror, mirrored, type Mirror } from "../state/replica/mirror";
 import { loadReplica } from "../state/replica/replica";
 import { externalValue, sessionChange } from "./base";
+import type { FindAdapter } from "./find";
 import Source from "./Source.svelte";
 import Wysiwyg from "./Wysiwyg.svelte";
 
 installEditorDom();
 
-type Editor = { drainInput(): boolean };
+type Editor = {
+  findAdapter: FindAdapter;
+  drainInput(): boolean;
+  inputPending(): boolean;
+  focusAt(pos: number): void;
+  focusEnd(): void;
+  resetCaret(from: number, to: number): void;
+  scrollToLine(line: number): void;
+  toggleCodeBlocksInEditor(): boolean;
+};
 type Props = {
   value: string;
+  path?: string;
   autoFocus: boolean;
+  readonly?: boolean;
+  initialCaret?: { from: number; to: number };
   valueSync?: boolean;
+  frozen?: () => boolean;
   extraExtensions?: Extension[];
   onLocalEdit?: () => void;
 };
@@ -101,7 +115,207 @@ function hubOver(text: string): Mirror {
 }
 
 describe.each(EDITORS)("%s", (_name, component) => {
+  test.each(["highlightAll", "clearHighlights", "placeCursor", "scrollIntoView"] as const)(
+    "Find's %s remembers unread input in a frozen editor",
+    async (action) => {
+      const { editor, view } = await open(component, { readonly: true, frozen: () => true });
+      const { findAdapter } = editor;
+      const matches = findAdapter.scan("b", { caseSensitive: true });
+      expect(matches).toEqual([{ from: 1, to: 2 }]);
+      if (action !== "highlightAll") findAdapter.highlightAll(matches, 0);
+      expect(view.state.readOnly).toBe(true);
+      expect(editor.inputPending()).toBe(false);
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      expect(view.contentDOM.textContent).toBe("abcX");
+
+      const before = view.state;
+      if (action === "highlightAll") findAdapter.highlightAll(matches, 0);
+      else if (action === "clearHighlights") findAdapter.clearHighlights();
+      else findAdapter[action](0);
+      expect(view.state).not.toBe(before);
+      expect(findAdapter.painted()).toEqual(action === "clearHighlights" ? [] : matches);
+      if (action === "placeCursor") expect(view.state.selection.main.head).toBe(1);
+      expect({ doc: view.state.doc.toString(), shown: view.contentDOM.textContent,
+        pending: editor.inputPending(), drained: editor.drainInput() }).toEqual({
+        doc: "abc", shown: "abc", pending: true, drained: true,
+      });
+    },
+  );
+
+  test("the first external fill remembers input already waiting in a frozen editor", async () => {
+    const { editor, view, props } = await open(component, { value: "", readonly: true, frozen: () => true });
+    expect(view.state.readOnly).toBe(true);
+    expect(editor.inputPending()).toBe(false);
+    view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+    expect(view.contentDOM.textContent).toBe("X");
+    // Apply the deferred load before the browser delivers the mutation.
+    props.value = "abc";
+    flushSync();
+
+    expect({ doc: view.state.doc.toString(), shown: view.contentDOM.textContent,
+      pending: editor.inputPending(), drained: editor.drainInput() }).toEqual({
+      doc: "abc", shown: "abc", pending: true, drained: true,
+    });
+  });
+
+  test.each([
+    ["frozen", true, "abc"],
+    ["unfrozen", false, "abcX"],
+  ] as const)("toggleCodeBlocksInEditor drains unread DOM input while %s", async (_mode, frozen, expected) => {
+    const block = "\n```\ncode\n```";
+    const { editor, view } = await open(component, {
+      value: "abc" + block, path: "note.md", readonly: frozen, frozen: () => frozen,
+    });
+    expect(editor.inputPending()).toBe(false);
+    view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+
+    expect(editor.toggleCodeBlocksInEditor()).toBe(true);
+    expect({ doc: view.state.doc.toString(), pending: editor.inputPending(), drained: editor.drainInput() }).toEqual({
+      doc: expected + block, pending: frozen, drained: frozen,
+    });
+  });
+
+  describe.each(["widget SVG", "line attribute"] as const)("frozen %s update", (change) => {
+    test.each(["observer", "drainInput", "inputPending"] as const)(
+      "leaves no pending input when %s reads the mutation first",
+      async (first) => {
+        const diagram = document.createElement("span");
+        class Diagram extends WidgetType {
+          toDOM(): HTMLElement { return diagram; }
+        }
+        const widget = Decoration.widget({ widget: new Diagram(), side: 1 }).range(3);
+        const { editor, view } = await open(component, {
+          readonly: true, frozen: () => true,
+          extraExtensions: change === "widget SVG" ? [EditorView.decorations.of(Decoration.set(widget))] : [],
+        });
+        expect(editor.inputPending()).toBe(false);
+        if (change === "widget SVG") {
+          expect(view.contentDOM.contains(diagram)).toBe(true);
+          diagram.innerHTML = "<svg><rect width='10' height='10'/></svg>";
+        } else {
+          view.contentDOM.querySelector(".cm-line")!.setAttribute("data-rendered", "true");
+        }
+
+        if (first === "observer") await settle(2);
+        else expect(editor[first]()).toBe(false);
+        expect({ pending: editor.inputPending(), drained: editor.drainInput(), doc: view.state.doc.toString() }).toEqual({
+          pending: false, drained: false, doc: "abc",
+        });
+      },
+    );
+  });
+
+  describe("caret moves with unread DOM input", () => {
+    test("focusEnd places the caret after an unread unfrozen insertion", async () => {
+      const { editor, view } = await open(component);
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      editor.focusEnd();
+
+      expect(view.state.doc.toString()).toBe("abcX");
+      expect(view.state.selection.main).toMatchObject({ anchor: 4, head: 4 });
+      expect(view.hasFocus).toBe(true);
+      expect(editor.inputPending()).toBe(false);
+    });
+
+    test.each([
+      ["focusAt", (editor: Editor) => editor.focusAt(2), 2, 2],
+      ["resetCaret", (editor: Editor) => editor.resetCaret(1, 3), 1, 3],
+      ["scrollToLine", (editor: Editor) => editor.scrollToLine(1), 4, 4],
+    ] as const)("%s remembers input blocked while frozen", async (_name, move, anchor, head) => {
+      const { editor, view } = await open(component, { value: "abc\ndef", readonly: true, frozen: () => true });
+      expect(editor.inputPending()).toBe(false);
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      move(editor);
+      expect(view.state.selection.main).toMatchObject({ anchor, head });
+      expect(view.contentDOM.querySelector(".cm-line")!.textContent).toBe("abc");
+
+      expect({ pending: editor.inputPending(), drained: editor.drainInput(), text: view.state.doc.toString() }).toEqual({
+        pending: true, drained: true, text: "abc\ndef",
+      });
+    });
+
+    test("restoring the first caret remembers input blocked as the frozen document fills", async () => {
+      // Deliver the DOM change between the external fill and its caret restore.
+      const onFill = EditorView.updateListener.of((update) => {
+        if (update.docChanged) update.view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      });
+      const { editor, view, props } = await open(component, {
+        value: "", readonly: true, frozen: () => true, initialCaret: { from: 1, to: 2 }, extraExtensions: [onFill],
+      });
+      expect(editor.inputPending()).toBe(false);
+      props.value = "abc";
+      flushSync();
+      expect(view.state.selection.main).toMatchObject({ anchor: 1, head: 2 });
+      expect(view.contentDOM.querySelector(".cm-line")!.textContent).toBe("abc");
+
+      expect({ pending: editor.inputPending(), drained: editor.drainInput(), text: view.state.doc.toString() }).toEqual({
+        pending: true, drained: true, text: "abc",
+      });
+    });
+
+    test("resetCaret clamps to the shorter document after reading an unfrozen deletion", async () => {
+      const { editor, view } = await open(component);
+      view.contentDOM.querySelector(".cm-line")!.textContent = "a";
+      editor.resetCaret(3, 3);
+      await tick();
+
+      expect(view.state.doc.toString()).toBe("a");
+      expect(view.state.selection.main).toMatchObject({ anchor: 1, head: 1 });
+      expect(editor.inputPending()).toBe(false);
+    });
+  });
+
   describe("drainInput()", () => {
+    test("unmount restores all the observer's inherited methods", async () => {
+      const { view } = await open(component);
+      const watcher = observer(view);
+      const methods = ["processRecords", "clearDelayedAndroidKey", "flush"];
+      expect(methods.map((name) => Object.hasOwn(watcher, name))).toEqual([true, true, true]);
+      await unmount(mounted.pop()!);
+      expect(methods.map((name) => Object.hasOwn(watcher, name))).toEqual([false, false, false]);
+    });
+
+    test("a frozen drain retains a scheduled flush even without a content range", async () => {
+      const { editor, view } = await open(component, { readonly: true, frozen: () => true });
+      const watcher = observer(view);
+      (watcher as unknown as { flushSoon(): void }).flushSoon();
+      expect(watcher.delayedFlush).not.toBe(-1);
+      expect(editor.drainInput()).toBe(true);
+      expect(watcher.delayedFlush).toBe(-1);
+      expect(editor.inputPending()).toBe(true);
+    });
+
+    test("a frozen drain retains unread input if the view cannot flush it", async () => {
+      const { editor, view } = await open(component, { readonly: true, frozen: () => true });
+      const watcher = observer(view);
+      watcher.forceFlush = undefined;
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      expect(editor.drainInput()).toBe(true);
+      delete watcher.forceFlush;
+      // Even if the underlying queue disappears, the failed read still counts.
+      (watcher as unknown as { pendingRecords(): unknown[] }).pendingRecords().length = 0;
+      cancelAnimationFrame(watcher.delayedFlush as number);
+      watcher.delayedFlush = -1;
+      expect(editor.inputPending()).toBe(true);
+    });
+
+    test("reports a DOM edit blocked during reconfiguration until the view thaws", async () => {
+      let frozen = false;
+      const { editor, view, props } = await open(component, { frozen: () => frozen });
+      frozen = true;
+      view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+      props.extraExtensions = [];
+      flushSync();
+      const pending = editor.inputPending();
+      const drained = editor.drainInput();
+      const text = view.state.doc.toString();
+      frozen = false;
+
+      expect({ pending, drained, text, retry: editor.drainInput(), after: editor.inputPending() }).toEqual({
+        pending: true, drained: true, text: "abc", retry: false, after: false,
+      });
+    });
+
     test("reads false while CodeMirror holds nothing unread", async () => {
       const { editor } = await open(component);
       expect(editor.drainInput()).toBe(false);

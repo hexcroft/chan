@@ -37,6 +37,8 @@ import {
   type ScopedLibrarySnapshot,
   type ScopedLibraryWindow,
 } from "./libraryCommand";
+import { flushAndCloseWindow, flushAndHideWindow } from "../state/closeConfirm.svelte";
+import { mayMutateServerBeforeHost } from "../state/closePreflightRegistration";
 
 /// The two actions that bring a new library window into being.
 export type CreateLibraryWindowAction =
@@ -383,6 +385,21 @@ export async function openLibraryWindow(
   await openBrowserLibraryWindow(bridge, window, false);
 }
 
+/// Hide or close the window showing this page through the app's close
+/// preflight, with no change to the server first: on a phone the app's own
+/// Close (`request_close_window`, which removes the record once the page
+/// left) or its Back to Computers, both of which ask the page; on the
+/// desktop the window's own explicit close or its own hide, the ones the
+/// close and hide commands start, so the window's tmux session, a terminal
+/// moved out of it and its emptiness reach the question, and a hide with
+/// nothing at risk goes ahead unasked. A stay, a veto or an error keeps the
+/// page and tries nothing else. While the app has not confirmed the page
+/// nothing happens but a status line.
+async function closeShownWindow(close: boolean): Promise<void> {
+  if (close) await flushAndCloseWindow();
+  else await flushAndHideWindow();
+}
+
 /// Hide a library window, or close it outright.
 export async function buryLibraryWindow(
   bridge: LibraryWindowBridge,
@@ -393,6 +410,9 @@ export async function buryLibraryWindow(
     ? { action: "close_window", window_id: window.window_id }
     : { action: "set_window_visibility", window_id: window.window_id, hidden: true };
   if (isTauriDesktop()) {
+    // The window showing this page goes only once the app has asked the page
+    // about its edits, so nothing changes on the server first.
+    if (window.window_id === sessionWindowId() && !mayMutateServerBeforeHost()) return closeShownWindow(close);
     // On chan-desktop, both mutations make the record fail the watcher's show
     // test and reconcile closes the OS window; on chan-ios's single webview,
     // burying or closing the currently shown window returns to Computers.

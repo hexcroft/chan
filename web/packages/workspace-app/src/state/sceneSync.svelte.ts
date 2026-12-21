@@ -255,6 +255,50 @@ export type ScenePeerCursor = {
   selected?: string[];
 };
 
+/// What a close reads of a drawing session: each term that keeps its tab at
+/// risk, beside the tab's own (text that differs from its saved text, a
+/// missing or gone file, a save in flight or failed, input not yet
+/// captured), which the tab answers and this reading leaves out. A drawing
+/// has no proof short of the file: only a clean flush or a snapshot that
+/// says nothing is unwritten ends its own push's term. Another writer's
+/// change alone, and a push that changed nothing, add none. The tab's marks
+/// of a push in doubt and of text not known written are read here while a
+/// session lives, since its frames are what end them; with no live session
+/// the tab reads them itself.
+export type SceneCloseReading = {
+  /// A push of this window's on the wire.
+  pushInFlight: boolean;
+  /// A push of this window's whose outcome is not known, the session's or
+  /// the tab's mark of one.
+  unresolved: boolean;
+  /// The tab's unsaved mark (`unresolvedLiveSave`) stands.
+  unsavedMark: boolean;
+  /// A push queued behind the one on the wire.
+  queued: boolean;
+  /// Elements or files handed back with no board bound to offer them.
+  unboundClaims: boolean;
+  /// AppState keys this window picked that no authority confirmed.
+  appStateClaim: boolean;
+  /// A push of this window's that changed the scene and is not known written.
+  ownPushUnflushed: boolean;
+  /// A change the attached board holds and has not offered.
+  pendingCanvas: boolean;
+  /// A release's wait for its push's answer or flush that speaks for the tab.
+  releasedAnswerWait: boolean;
+  /// A push an ended session of the tab left not known written.
+  unflushedHandoff: boolean;
+  atRisk: boolean;
+};
+
+/// How a wait on a session's close reading ended: nothing left at risk, a
+/// transport with no socket up or dialing, the absolute deadline, or the
+/// caller's signal.
+export type SceneSettleOutcome = "settled" | "down" | "deadline" | "aborted";
+
+type SceneSettleWaiter = {
+  finish: (outcome: SceneSettleOutcome) => void;
+};
+
 /// The save line of a save refused for want of a board: the authority has
 /// not said the file holds the scene, whether the save's wait ran out or the
 /// session cannot ask, and no canvas is bound to save it from. It follows
@@ -762,6 +806,13 @@ export class SceneSession {
   }[] = [];
   private disposeWake: (() => void) | null = null;
   private disposeTransportReplaced: (() => void) | null = null;
+  /// Waits on the close reading (`whenSettled`), each answered at most once.
+  private settleWaiters: SceneSettleWaiter[] = [];
+  /// Above zero while a frame is being taken. The session between two of its
+  /// steps is no state a wait may end on (a first snapshot is mirrored before
+  /// the board offers what it holds), so the waits are read once the frame is
+  /// done.
+  private settleCheckDepth = 0;
 
   constructor(tab: FileTab) {
     this.tabId = tab.id;
@@ -787,25 +838,28 @@ export class SceneSession {
     this.dial();
   }
 
-  /// On mobile, when the native core reports that a listener or tunnel backing
-  /// this page was actually replaced, redial once if already OPEN, synced, and
-  /// idle with nothing in flight or unresolved (or expedite backoff), without
-  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
-  /// Never close a socket whose stroke/push is in flight or unresolved: the ack
-  /// or the socket's own close ends it.
+  /// The native core replaced a listener or tunnel backing this page. A socket
+  /// that rode it, open, still dialing or carrying a stroke, may never hear
+  /// the server again, so it is retired with its timers now and the session
+  /// dials again, as a redial in backoff does at once. A push on the retired
+  /// socket is left unanswered and nothing that socket says later reaches
+  /// the session. The new socket's first snapshot reconciles before anything
+  /// goes out again: what was on the wire or queued goes back to the board
+  /// (`releaseUnaccepted`), which offers again only what that snapshot lacks,
+  /// over the scene's appState as that snapshot holds it, a peer's change
+  /// included (`replayToBinding`). A session with no socket and no redial
+  /// waiting has nothing to retire. A released session that waits on its
+  /// socket for its push's answer or flush ends that wait now, as at the
+  /// socket's close: no answer is coming on it.
   private recoverAfterTransportReplacement(): void {
+    if (this.answerWait !== null) {
+      this.endAnswerWait();
+      return;
+    }
     if (this.closedByUs || this.retryStopped || serverSupportsSceneSync === false || clientDetached()) {
       return;
     }
-    if (this.reconnectTimer !== null && this.ws === null) {
-      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-      this.dial();
-      return;
-    }
-    if (this.ws?.readyState !== WebSocket.OPEN || !this.haveSnapshot) return;
-    // Every in-flight, unacked, queued, or unbound-replay stroke sets
-    // pushOutcomeUnresolved; never close until answered or dropped.
-    if (this.pushOutcomeUnresolved) return;
+    if (this.ws === null && this.reconnectTimer === null) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     if (this.status === "attached") this.setStatus("reconnecting");
     this.dial();
@@ -975,6 +1029,98 @@ export class SceneSession {
     unflushedAfterRelease.delete(this.tabId);
   }
 
+  /// What a close reads of this session (`SceneCloseReading`): the terms
+  /// `localUnflushed` answers from, one by one, the tab's marks its frames
+  /// end, with the tab's released wait and the push an ended session handed
+  /// on. A released session speaks for its tab only through those two, as
+  /// the tab's own answer reads it: its wait while that speaks for the tab,
+  /// then what its end handed on.
+  closeReading(): SceneCloseReading {
+    const live = !this.closedByUs;
+    const pushInFlight = live && this.pushInFlight;
+    const unresolved = live && (this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true);
+    const unsavedMark = live && this.tab.unresolvedLiveSave === true;
+    const queued = live && this.queued !== null;
+    const unboundClaims = live && this.unboundClaims !== null;
+    const appStateClaim = live && this.appStateClaim !== null;
+    const ownPushUnflushed = live && this.ownPushUnflushed;
+    const pendingCanvas = live && this.haveSnapshot && this.status === "attached" &&
+      (this.binding?.hasPendingLocal() ?? false);
+    const releasedAnswerWait = releasedAwaitingAnswer.get(this.tabId)?.waitProtectsTab() === true;
+    const unflushedHandoff = unflushedAfterRelease.has(this.tabId);
+    return {
+      pushInFlight,
+      unresolved,
+      unsavedMark,
+      queued,
+      unboundClaims,
+      appStateClaim,
+      ownPushUnflushed,
+      pendingCanvas,
+      releasedAnswerWait,
+      unflushedHandoff,
+      atRisk: pushInFlight || unresolved || unsavedMark || queued || unboundClaims || appStateClaim ||
+        ownPushUnflushed || pendingCanvas || releasedAnswerWait || unflushedHandoff,
+    };
+  }
+
+  /// The answer to a wait on the close reading where none needs to wait:
+  /// "settled" with nothing left at risk, "down" with no socket up or
+  /// dialing to bring an answer (a redial waiting out its backoff, a session
+  /// that stopped, or one released with no wait for its push), and null while
+  /// an answer can still come. A released session whose wait has ended hears
+  /// nothing more, and its reading no longer covers the tab's mark of a push
+  /// left in doubt: it is settled only where that mark is down too.
+  settledNow(): "settled" | "down" | null {
+    const atRisk = this.closeReading().atRisk;
+    if (this.closedByUs && this.answerWait === null) {
+      const pushInDoubt = liveFileTabById(this.tabId)?.unresolvedLivePush === true;
+      return atRisk || pushInDoubt ? "down" : "settled";
+    }
+    if (!atRisk) return "settled";
+    if (this.retryStopped || this.ws === null) return "down";
+    return null;
+  }
+
+  /// Wait until the close reading has nothing at risk, the transport is
+  /// down, the absolute `deadline` (epoch milliseconds) passes, or `signal`
+  /// aborts. The reading is taken again at every frame, settlement, socket
+  /// loss and replacement. Where `settledNow` answers, or the deadline or the
+  /// signal has passed already, the promise is resolved with no timer set;
+  /// otherwise its timer and listener go with its answer. A save's `flush`
+  /// is another wait and keeps its own meaning.
+  whenSettled(deadline: number, signal?: AbortSignal): Promise<SceneSettleOutcome> {
+    const now = this.settledNow();
+    if (now !== null) return Promise.resolve(now);
+    if (signal?.aborted === true) return Promise.resolve("aborted");
+    const left = deadline - Date.now();
+    if (left <= 0) return Promise.resolve("deadline");
+    return new Promise<SceneSettleOutcome>((resolve) => {
+      const onAbort = () => waiter.finish("aborted");
+      const timer = setTimeout(() => waiter.finish("deadline"), left);
+      const waiter: SceneSettleWaiter = {
+        finish: (outcome) => {
+          const i = this.settleWaiters.indexOf(waiter);
+          if (i === -1) return;
+          this.settleWaiters.splice(i, 1);
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        },
+      };
+      this.settleWaiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /// Answer every wait on the close reading that can be answered now.
+  private checkSettleWaiters(): void {
+    if (this.settleWaiters.length === 0 || this.settleCheckDepth > 0) return;
+    const outcome = this.settledNow();
+    if (outcome === null) return;
+    for (const w of [...this.settleWaiters]) w.finish(outcome);
+  }
+
   /// The tab's text this released session's push was made over is written
   /// or replaced (`forgetReleasedPush`): its wait protects nothing from
   /// here, and an answer that comes later leaves nothing of the push
@@ -995,6 +1141,17 @@ export class SceneSession {
   /// the tab, and the text its push was made over is still the tab's.
   waitProtectsTab(): boolean {
     return this.answerWait !== null && !this.answerWait.forgotten && this.speaksForTab();
+  }
+
+  /// A save over the files route, or a resolution's answer, landed for the
+  /// tab. The file then holds the tab's buffer, which carries the changes of
+  /// this window's pushes, made by the board and mirrored into it, or the
+  /// authority's scene, which took them: a push of its own not known written
+  /// ends here, so neither the close reading nor a release keeps the tab at
+  /// risk for it. A session that stopped retrying hears no flush or snapshot
+  /// that would end it otherwise.
+  filesRouteSaved(): void {
+    this.endOwnPushUnflushed();
   }
 
   /// A classic PUT for this tab just landed on disk while the session was
@@ -1168,6 +1325,8 @@ export class SceneSession {
         this.tab.content === this.tab.saved) {
       clearUnresolvedLiveSave(this.tab);
     }
+    // The board's mirror can end the tab's marks with no frame behind it.
+    this.checkSettleWaiters();
   }
 
   /// Outbound presence: trailing-edge throttle on pointer moves.
@@ -1819,7 +1978,13 @@ export class SceneSession {
       } else {
         this.clearAttachTimer();
       }
-      this.onFrame(frame);
+      this.settleCheckDepth += 1;
+      try {
+        this.onFrame(frame);
+      } finally {
+        this.settleCheckDepth -= 1;
+      }
+      this.checkSettleWaiters();
     };
     ws.onclose = () => this.onSocketClosed();
     ws.onerror = () => {
@@ -1844,6 +2009,7 @@ export class SceneSession {
     this.releaseUnaccepted();
     this.clearPushInFlight("unresolved");
     this.queued = null;
+    this.checkSettleWaiters();
     if (this.closedByUs || this.retryStopped) return;
     // Capability probe: the first scene-ws connect that closes before
     // any frame means an old server; latch module-wide and go quiet.
@@ -2287,6 +2453,7 @@ export class SceneSession {
 
   private mirror(): void {
     setTabDocState(this.tab, { state: this.status, peers: this.peers() });
+    this.checkSettleWaiters();
   }
 
   /// Nothing of this window's is queued, waits for a canvas or stands as an
@@ -2310,6 +2477,7 @@ export class SceneSession {
   }
 
   private checkFlushWaiters(): void {
+    this.checkSettleWaiters();
     if (this.flushWaiters.length === 0) return;
     if (!this.ownsSaves()) {
       // Degraded/off mid-wait: resolve false so the save falls back to
@@ -2357,8 +2525,9 @@ export class SceneSession {
     this.closedByUs = true;
     this.disposeWake?.();
     this.disposeWake = null;
-    this.disposeTransportReplaced?.();
-    this.disposeTransportReplaced = null;
+    // A socket kept for its push's answer still hears that the transport it
+    // rides was replaced (`endAnswerWait` lets go of it).
+    if (!awaitAnswer) this.stopHearingReplacement();
     if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
     this.releaseTimer = null;
     this.clearReconnectTimer();
@@ -2383,6 +2552,7 @@ export class SceneSession {
     registry.delete(this.tabId);
     registryRevision = ++registryMoves;
     setTabDocState(this.tab, null);
+    this.checkSettleWaiters();
   }
 
   /// A push of this window's that changed the scene and that the authority
@@ -2527,21 +2697,29 @@ export class SceneSession {
     const speaks = !superseded && this.speaksForTab();
     this.answerWait = null;
     clearTimeout(wait.timer);
+    this.stopHearingReplacement();
     this.closeSocket();
     if (releasedAwaitingAnswer.get(this.tabId) === this) {
       releasedAwaitingAnswer.delete(this.tabId);
       registryRevision = ++registryMoves;
     }
     const tab = liveFileTabById(this.tabId);
-    if (!speaks || tab === null) return;
-    const backWithText = sourceTextUnwritten.has(this.tabId);
-    const rebased = tab.authorityVersion !== wait.version || tab.savedMtimeNs !== wait.mtimeNs;
-    if (wait.answered || backWithText || rebased) liftReleaseHold(tab);
-    else withholdUnresolvedLiveSave(tab);
-    // A wait that ends with no flush of the push's change, by its bound, a
-    // write error or the socket's end, leaves that change where it was.
-    this.handOnOwnPush();
-    if (backWithText) writeSourceText(this.tabId);
+    if (speaks && tab !== null) {
+      const backWithText = sourceTextUnwritten.has(this.tabId);
+      const rebased = tab.authorityVersion !== wait.version || tab.savedMtimeNs !== wait.mtimeNs;
+      if (wait.answered || backWithText || rebased) liftReleaseHold(tab);
+      else withholdUnresolvedLiveSave(tab);
+      // A wait that ends with no flush of the push's change, by its bound, a
+      // write error or the socket's end, leaves that change where it was.
+      this.handOnOwnPush();
+      if (backWithText) writeSourceText(this.tabId);
+    }
+    this.checkSettleWaiters();
+  }
+
+  private stopHearingReplacement(): void {
+    this.disposeTransportReplaced?.();
+    this.disposeTransportReplaced = null;
   }
 
   private clearReconnectTimer(): void {
@@ -2607,6 +2785,16 @@ export function releaseSceneSession(
 
 export function sceneSessionFor(tabId: string): SceneSession | undefined {
   return registry.get(tabId);
+}
+
+/// The session a close reads and waits on for `tabId`: the live one, else
+/// one released with its push on the wire whose wait still speaks for the
+/// tab (`awaitAnswerAfterRelease`).
+export function sceneSessionForClose(tabId: string): SceneSession | undefined {
+  const live = registry.get(tabId);
+  if (live !== undefined) return live;
+  const released = releasedAwaitingAnswer.get(tabId);
+  return released?.waitProtectsTab() === true ? released : undefined;
 }
 
 /// Roster hook: after a `session_roster` snapshot applies, repaint every
@@ -2693,7 +2881,9 @@ registerLiveSessionKind({
   // A classic write of the tab's text, or a resolution's answer, which ends
   // here too, puts the tab's text in the file.
   fallbackSaved(tabId: string) {
-    registry.get(tabId)?.healAfterFallbackSave();
+    const session = registry.get(tabId);
+    session?.filesRouteSaved();
+    session?.healAfterFallbackSave();
     forgetReleasedPush(tabId);
   },
   tookDisk(tabId: string) {

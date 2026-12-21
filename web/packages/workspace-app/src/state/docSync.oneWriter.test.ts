@@ -1288,14 +1288,18 @@ describe("text the server holds unwritten, heard of in a resume's answer or at a
     await f.observerSocket.drain();
     await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
     const held = kept();
+    const started = Date.now();
     const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
     await turns();
     await redial(f);
     await turns();
     const read = { open: readTab("writer") !== undefined, asked: confirmState.open };
     f.authority.failing = "disk full";
     f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
-    await turns();
+    // The failed write leaves the text at risk, so the close waits out its
+    // drain's bound before it asks.
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     const asked = confirmState.open;
     if (asked) resolveConfirm(false);
     await closing;
@@ -1758,13 +1762,14 @@ describe("every caller of a save, while the session keeps it", () => {
     });
   });
 
-  test("a close's save writes nothing, and the close asks", async () => {
+  test("a close starts no save of its own, writes nothing and asks", async () => {
     await keeping();
     const closing = closeTab("pane-test", "writer");
     await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + SETTLE_MS);
-    expect({ writes, asked: confirmState.open, title: confirmState.title,
-      names: confirmState.message.includes(SENTENCES.timedOut) }).toEqual({
-      writes: [], asked: true, title: "Close without saving?", names: true,
+    expect({ writes, asked: confirmState.open, title: confirmState.title, message: confirmState.message, ...kept() }).toEqual({
+      writes: [], asked: true, title: "Close without saving?",
+      message: "a.md holds edits that are not confirmed saved. They will be lost.",
+      line: null, unsaved: true, pushUnanswered: false, held: true,
     });
     resolveConfirm(false);
     await closing;
@@ -2857,11 +2862,15 @@ describe("a session that ends while a held save's text is not known to be in the
 
   test("a tab closed over the held save asks first, and Close without saving is the person's answer", async () => {
     const f = await heldUnwritten();
+    const started = Date.now();
     const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
     await micro();
     f.authority.flush();
     await f.socket.drain(); await f.observerSocket.drain();
-    await turns();
+    // The close waits on the session for its drain's bound, and the write
+    // error leaves the text at risk through it.
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     expect({ asked: confirmState.open, names: confirmState.message.includes("the server could not write it (disk full)") }).toEqual({
       asked: true, names: true,
     });
@@ -2869,6 +2878,84 @@ describe("a session that ends while a held save's text is not known to be in the
     await closing;
     expect({ writes, open: readTab("writer") !== undefined, session: docSessionFor("writer") !== undefined }).toEqual({
       writes: [], open: false, session: false,
+    });
+  });
+
+  /// The close of the writer, read once its drain's bound has passed: whether
+  /// it asked, the person then keeping the tab, and whether the tab stayed.
+  async function closeOutcome() {
+    const started = Date.now();
+    const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    return { asked, open: readTab("writer") !== undefined };
+  }
+  /// What the stopped session's close reading keeps against the tab.
+  function stoppedReading() {
+    const r = docSessionFor("writer")!.closeReading();
+    return { unechoed: r.unechoed, writeError: r.writeError, diskOnly: r.diskOnly, atRisk: r.atRisk };
+  }
+  const NOTHING_AT_RISK = { unechoed: false, writeError: false, diskOnly: false, atRisk: false };
+
+  test("a files route save that lands after the session stopped over a write error leaves the session nothing at risk, and the close asks nothing", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    await autosave();
+    expect({ disk: f.authority.disk, ...left(), reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      disk: "helloY", writes: ["helloY"], line: null, unsaved: false, mark: false, held: false,
+      reading: NOTHING_AT_RISK, close: { asked: false, open: false },
+    });
+  });
+
+  test("an edit typed after the session stopped, once the files route wrote it, leaves the close nothing to ask", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    append(f.view, "Z"); await micro();
+    await autosave();
+    expect({ disk: f.authority.disk, ...left(), reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      disk: "helloYZ", writes: ["helloYZ"], line: null, unsaved: false, mark: false, held: false,
+      reading: NOTHING_AT_RISK, close: { asked: false, open: false },
+    });
+  });
+
+  test("a stopped session let go after the files route saved past its stop hands no push of its own on: the close asks nothing", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    await autosave();
+    releaseDocSession("writer", { immediate: true });
+    expect({ session: docSessionFor("writer") !== undefined, ...left(), close: await closeOutcome() }).toEqual({
+      session: false, writes: ["helloY"], line: null, unsaved: false, mark: false, held: false,
+      close: { asked: false, open: false },
+    });
+  });
+
+  test("a stopped session's edit the files route has not written yet still keeps the tab at risk, and the close asks", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    append(f.view, "Z"); await micro();
+    expect({ reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      reading: { unechoed: true, writeError: true, diskOnly: true, atRisk: true }, close: { asked: true, open: true },
+    });
+  });
+
+  test("a disk conflict the session stopped over, once a files route save lands, leaves the session nothing at risk, and the close asks nothing", async () => {
+    const f = await setup();
+    f.authority.disk = "from another program";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    await saveTab(writer());
+    await closedByServer(f);
+    await autosave();
+    const r = docSessionFor("writer")!.closeReading();
+    expect({ disk: f.authority.disk, ...left(), reading: { conflict: r.conflict, atRisk: r.atRisk }, close: await closeOutcome() }).toEqual({
+      disk: "hello", writes: ["hello"], line: null, unsaved: false, mark: false, held: false,
+      reading: { conflict: false, atRisk: false }, close: { asked: false, open: false },
     });
   });
 
@@ -8761,6 +8848,22 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     await micro();
   }
 
+  test("Overwrite disk over a live session leaves its close reading its own: an edit typed after the answer is unechoed until its echo", async () => {
+    const f = await setup();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteDisk();
+    await f.socket.drain(); await f.observerSocket.drain();
+    append(f.view, "Z"); await micro();
+    const typed = f.session.closeReading();
+    f.authority.process(f.socket);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect({ live: f.session.ownsSaves(), disk: f.authority.disk, typed: typed.unechoed, echoed: f.session.closeReading().unechoed })
+      .toEqual({ live: true, disk: "hello", typed: true, echoed: false });
+  });
+
   test("a push its released session left in doubt, the tab taken live again and Overwrite disk before the new socket's first snapshot, then the push landing after that snapshot: the push stays in doubt and is never sent twice", async () => {
     const f = await setup();
     append(f.view, "Y"); await micro();
@@ -9227,7 +9330,7 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
       .toEqual({ asked: true, resolved: 1, reads: 0, tab: "hello" });
   });
 
-  test("Z typed while the mode is up and the session is degraded, then the tab's close: the session holds the close's save and says why, the close asks, and kept open, the tab and its editor keep Z after Escape, with nothing written", async () => {
+  test("Z typed while the mode is up and the session is degraded, then the tab's close: no save is started, the close asks, and kept open, the tab and its editor keep Z after Escape, with nothing written", async () => {
     const f = await setup();
     await typedWhileDegraded(f);
     const notice = vi.spyOn(notifications, "notify");
@@ -9240,12 +9343,12 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      closing: { asked: "a.md holds edits that are not confirmed saved. They will be lost.", open: true, said: [] },
       tab: "helloZ", editor: "helloZ", writes: [],
     });
   });
 
-  test("a tab that opened empty, text typed while the mode is up and the session is degraded, then the tab's close: no delete is sent, the session holds the close's save and the close asks, and kept open, the tab keeps the text after Escape", async () => {
+  test("a tab that opened empty, text typed while the mode is up and the session is degraded, then the tab's close: no delete is sent, no save is started and the close asks, and kept open, the tab keeps the text after Escape", async () => {
     const f = await setup("");
     writer().openedEmpty = true;
     await typedWhileDegraded(f, "important notes");
@@ -9261,7 +9364,7 @@ describe("text typed under Hybrid Nav wherever the tab's text is judged", () => 
     cancelPaneMode();
     if (readTab("writer") !== undefined) { handedTheShownCopy(f.view); await micro(); }
     expect({ closing, tab: readTab("writer")?.content ?? null, editor: text(f.view), writes }).toEqual({
-      closing: { removes: 0, asked: `a.md: ${SENTENCES.disconnected} Its changes will be lost.`, open: true, said: [] },
+      closing: { removes: 0, asked: "a.md holds edits that are not confirmed saved. They will be lost.", open: true, said: [] },
       tab: "important notes", editor: "important notes", writes: [],
     });
   });

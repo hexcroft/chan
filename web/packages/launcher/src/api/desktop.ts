@@ -158,10 +158,20 @@ export async function reloadLauncher(): Promise<void> {
   window.location.reload();
 }
 
+/// How chan-desktop answered a restart after an update: it is restarting, the
+/// user kept a window's unconfirmed edits when it asked about them, or a
+/// restart or quit is already under way.
+export type DesktopRestartOutcome = "proceeding" | "cancelled" | "busy";
+
 /// Restart chan-desktop after an updater install. The narrow app command is
 /// granted through `launcher-update.json`, not through the broad process plugin.
-export async function restartDesktopAfterUpdate(): Promise<void> {
-  await tauriInvoke("restart_desktop_after_update");
+/// The desktop asks its windows about unconfirmed edits before it restarts, so
+/// it can answer that it will not. An app that predates the answer resolves
+/// with nothing, which is a restart under way.
+export async function restartDesktopAfterUpdate(): Promise<{ outcome: DesktopRestartOutcome }> {
+  const answer = await tauriInvoke<{ outcome?: unknown } | null | undefined>("restart_desktop_after_update");
+  const outcome = answer?.outcome;
+  return { outcome: outcome === "cancelled" || outcome === "busy" ? outcome : "proceeding" };
 }
 
 /// Ask chan-desktop to run its normal confirm-then-quit path. Exposed only to

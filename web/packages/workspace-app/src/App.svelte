@@ -19,6 +19,8 @@
     uiCloseConfirm,
     requestNativeWindowClose,
   } from "./state/closeConfirm.svelte";
+  import { startClosePreflight } from "./state/closePreflight.svelte";
+  import { mayMutateServerBeforeHost } from "./state/closePreflightRegistration";
   import DraftCloseModal from "./components/DraftCloseModal.svelte";
   import WorkspaceWarningsModal from "./components/WorkspaceWarningsModal.svelte";
   import TeamDialog from "./components/TeamDialog.svelte";
@@ -114,6 +116,7 @@
     activeTerminalTab,
     allPaneTabs,
     cancelPaneMode,
+    classicWriteSuspended,
     closeFind,
     closePane,
     confirmPaneClose,
@@ -188,11 +191,11 @@
     isManagedNativeCloseSurface,
     isTauriDesktop,
     isTauriMobileShell,
-    reloadWindow,
     supportsNativeWindowClose,
     toggleLauncherPanel,
   } from "./api/desktop";
   import { isMenubarWindowChord } from "./state/menubarChords";
+  import { reloadWindowFromMenu } from "./state/menuReload";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
     currentOS,
@@ -326,7 +329,9 @@
         // buffer against the saved text alone: a session that ended
         // before the server confirmed its text was written leaves the
         // tab marked unsaved with the two equal, and this save takes it.
-        if (bootstrapped && isDirty(t) && !isDocSavePaused(t)) {
+        // A close that holds the tab's classic writes arms nothing for it;
+        // the read is reactive, so its end re-arms a pending change here.
+        if (bootstrapped && isDirty(t) && !isDocSavePaused(t) && !classicWriteSuspended(t.tabLifetimeId)) {
           scheduleAutosave(node.id, t.id);
         }
       }
@@ -530,6 +535,11 @@
         applyLocalTheme(theme);
       });
     }
+    // The close controller registers this page with the desktop's close
+    // preflight. It starts once the root watches are open: a transport
+    // replacement the desktop replays with the registration's answer is
+    // delivered to the consumers subscribed by then.
+    stopTrackers.push(startClosePreflight());
     // Match the focus-colour menu's checkmark to the library colour this
     // window opened with: if `?pane=` is one of the named preset hexes, select
     // that preset so `focusColorForWindow()` agrees with the colour shown. A
@@ -906,8 +916,9 @@
     // Cancel app keys behind a cover. Preserve text insertion and native
     // Enter/Space activation on the raised cover's own controls, and native
     // activation on the buttons of an owner that paints over every raised
-    // cover and so holds the keyboard over it (the close prompt); cancelling
-    // a button's keydown also cancels the browser's synthesized click.
+    // cover and so holds the keyboard over it (the close prompt, and the
+    // recovery notice of a close that went or may have gone); cancelling a
+    // button's keydown also cancels the browser's synthesized click.
     if (appInputBlocked()) {
       // Let cmd+` through to the native window cycler: the overlay must not trap
       // the macOS window-switch chord, so the user can leave a disconnected
@@ -1345,14 +1356,15 @@
     // from the shell. Branch per-OS (the desktop bridge and
     // shouldEscapeTerminal apply the same Cmd-vs-Ctrl+Shift rule).
     // preventDefault suppresses the browser default (soft reload via
-    // reloadWindow / the desktop IPC).
+    // reloadWindow / the desktop IPC). A reload the app refuses says why on
+    // the status bar.
     const reloadChord =
       currentOS() === "mac"
         ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && shortcutLetter(e) === "R"
         : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && shortcutLetter(e) === "R";
     if (reloadChord) {
       e.preventDefault();
-      void reloadWindow();
+      void reloadWindowFromMenu();
       return;
     }
     // Hide window (registry app.window.hide = native Mod+Shift+H): the
@@ -1482,6 +1494,15 @@
     if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
+        // With the close preflight the last pane's close is the window's
+        // close alone, asked as the title bar's close asks (the window's
+        // choices, and the edits at risk): no pane question comes before or
+        // after it. Only an older desktop asks about the pane first.
+        if (!isTauriMobileShell() && !mayMutateServerBeforeHost()) {
+          refused = true;
+          await uiCloseConfirm();
+          return;
+        }
         if (isManagedNativeCloseSurface() && await supportsNativeWindowClose()) {
           const occupancy = nativeCloseOccupancy();
           if (!(await confirmPaneClose(paneId, opts))) {
@@ -1542,7 +1563,7 @@
     lastPaneCloseInFlight += 1;
     try {
       const moved = peekLastMovedOutSession();
-      if (isManagedNativeCloseSurface() && await requestNativeWindowClose({ moved: moved ? { session: moved.session ?? null } : null })) return;
+      if (await requestNativeWindowClose({ moved: moved ? { session: moved.session ?? null } : null })) return;
       const refusal = await closeWindowRefusal();
       if (refusal) {
         setTransientStatus(refusal);
@@ -1720,7 +1741,7 @@
         openSettings();
         return;
       case "app.window.reload":
-        void reloadWindow();
+        void reloadWindowFromMenu();
         return;
       case "app.pane.mode":
         enterPaneMode();
@@ -1850,8 +1871,15 @@
         if (!requestTmuxWindow()) setTransientStatus("not a tmux window");
         return;
       // Native admission includes empty and covered windows. Older hosts
-      // retain their immediate empty/disconnected close.
+      // retain their immediate empty/disconnected close. A desktop with the
+      // close preflight owns the close, including a standalone terminal.
+      // The phone offers Hide or Close first unless empty or covered.
       case "app.window.confirmClose":
+        if (!mayMutateServerBeforeHost()) {
+          if (isTauriMobileShell() && (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen))) void flushAndCloseWindow();
+          else void uiCloseConfirm();
+          return;
+        }
         flushEditsBeforeLeave();
         void (async () => {
           if (!(await supportsNativeWindowClose()) &&

@@ -58,6 +58,32 @@ export function peekHostVocabulary(): ReadonlySet<string> | null {
   return cached;
 }
 
+/// What the installed app's vocabulary says about the close preflight:
+/// - `none`: there is no app (a browser), so the page's own paths apply;
+/// - `supported`: it was read and lists `close_preflight_register`;
+/// - `legacy`: it was read and does not, so the app predates the preflight;
+/// - `unknown`: it was not read, or could not be (an app too old for the
+///   query, or a read that failed and may succeed later).
+///
+/// Only `legacy` lets a page take an older app's path, whose destructive steps
+/// run without asking the app: a page that cannot read the vocabulary assumes
+/// neither app.
+export type ClosePreflightSupport = "none" | "supported" | "legacy" | "unknown";
+
+export function closePreflightSupport(
+  vocabulary: ReadonlySet<string> | null = peekHostVocabulary(),
+): ClosePreflightSupport {
+  if (!isTauriDesktop()) return "none";
+  if (!vocabulary) return "unknown";
+  return vocabulary.has("close_preflight_register") ? "supported" : "legacy";
+}
+
+/// `closePreflightSupport` after reading the vocabulary, which reads it again
+/// when no read has succeeded yet.
+export async function readClosePreflightSupport(): Promise<ClosePreflightSupport> {
+  return closePreflightSupport(await hostVocabulary());
+}
+
 /// A native file transfer the page can hand to the app: a file of the
 /// server, picked files, or bytes the page made (a PDF export).
 export type NativeTransfer = "download_file_native" | "upload_files_native" | "begin_generated_download";

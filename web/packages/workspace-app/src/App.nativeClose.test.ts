@@ -12,6 +12,13 @@ vi.mock("./api/desktop", async (original) => ({
   answerNativeWindowClose: vi.fn(async () => "kept" as const),
   requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
 }));
+// A desktop older than the close preflight: the native decision flow below
+// is the page's own.
+vi.mock("./state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./state/closePreflightRegistration")>()),
+  closeHostMode: () => "legacy" as const,
+  mayMutateServerBeforeHost: () => true,
+}));
 vi.mock("./state/store.svelte", async (original) => ({
   ...(await original<typeof import("./state/store.svelte")>()),
   discardWindowSession: vi.fn(),
@@ -164,6 +171,9 @@ test("closing the sole workspace tab via app.tab.close after a cold boot asks an
   await vi.waitFor(() => expect(resolveSupport).toBeDefined());
   resolveSupport!(true);
   await booting;
+  // The boot ends by asking the desktop whether a terminal exit is pending:
+  // that question is the boot's, not the close's below.
+  await vi.waitFor(() => expect(prepareNativeWindowClose).toHaveBeenCalledWith(expect.any(String), true));
   resetLayout([fileTab({ path: "README.md", content: "hello", saved: "hello" })]);
   await settle();
   vi.clearAllMocks();

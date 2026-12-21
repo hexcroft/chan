@@ -537,4 +537,31 @@ describe("launcher update dialog", () => {
     expect(target!.querySelector(".update-error")).toBeNull();
     expect(restart.disabled).toBe(true);
   });
+
+  it.each(["cancelled", "busy"])("a restart the desktop answers %s leaves the dialog as it was, silently", async (outcome) => {
+    stubTauri(() => Promise.resolve({ outcome }));
+    await mountWithUpdate({ version: "0.95.0", installed: false });
+    const restart = target!.querySelector(".update-actions button.primary") as HTMLButtonElement;
+    const later = target!.querySelector(".update-actions button.secondary") as HTMLButtonElement;
+    restart.click();
+    await settle();
+    flushSync();
+    expect(target!.querySelector(".update-error")).toBeNull();
+    expect(restart.disabled).toBe(false);
+    expect(later.disabled).toBe(false);
+    expect(restart.textContent).toContain("Restart");
+    expect(restart.textContent).not.toContain("Restarting...");
+  });
+
+  it("a restart under way keeps the dialog waiting", async () => {
+    stubTauri(() => Promise.resolve({ outcome: "proceeding" }));
+    await mountWithUpdate({ version: "0.95.0", installed: false });
+    const restart = target!.querySelector(".update-actions button.primary") as HTMLButtonElement;
+    restart.click();
+    await settle();
+    flushSync();
+    expect(target!.querySelector(".update-error")).toBeNull();
+    expect(restart.disabled).toBe(true);
+    expect(restart.textContent).toContain("Restarting...");
+  });
 });

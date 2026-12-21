@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
 import { fileTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import { sessionWindowId } from "../api/client";
+import { hostVocabulary } from "../api/nativeVocabulary";
 import { __testResetSessionDiscarded, __testResetSessionWrites, __testSetBootstrapHydrated, __testSetSessionLoad, closeEmptiedWindow, discardWindowSession, discardWindowSessionLocal, installSessionFlushHook, onWatchEvent, scheduleSessionSave, stopSessionSyncRefetch, ui } from "./store.svelte";
 import { closeTab, consumeLastMovedOutSession, isTerminalMoving, layout, markTerminalMovingOut, peekLastMovedOutSession, serializeLayout } from "./tabs.svelte";
 
@@ -14,7 +15,7 @@ let holdPut: (() => void) | null;
 let delayDelete: boolean;
 let delayPut: boolean;
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers();
   __testResetSessionDiscarded();
   __testResetSessionWrites();
@@ -28,8 +29,12 @@ beforeEach(() => {
   delayPut = false;
   Object.defineProperty(window, "__TAURI_INTERNALS__", {
     configurable: true,
-    value: { invoke: async () => { throw "  destroy failed  "; } },
+    value: { invoke: async (cmd: string) => {
+      if (cmd === "native_vocabulary") return { commands: ["request_close_window"] };
+      throw "  destroy failed  ";
+    } },
   });
+  await hostVocabulary();
   requests = recordRequests((request) => {
     if (request.path !== "/api/session") return json([]);
     if (request.method === "GET") return json(stored);

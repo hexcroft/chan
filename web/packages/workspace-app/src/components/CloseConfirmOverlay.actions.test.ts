@@ -28,6 +28,7 @@ vi.mock("../api/client", async (importOriginal) => {
 });
 
 import { closeWindowRefusal, hideWindowFromCloseConfirm, requestCloseWindow } from "../api/desktop";
+import { hostVocabulary } from "../api/nativeVocabulary";
 import { resolveCloseConfirm, uiCloseConfirm } from "../state/closeConfirm.svelte";
 import { discardWindowSession, ui } from "../state/store.svelte";
 import { connectionHealth, resetConnectionHealthForTests, setConnectionWatchStatus } from "../state/connectionHealth.svelte";
@@ -43,7 +44,8 @@ beforeEach(async () => {
   resetConnectionHealthForTests();
   ui.disconnectBlocking = false;
   setConnectionWatchStatus("open");
-  (window as TauriWindow).__TAURI_INTERNALS__ = { invoke: async () => {} };
+  (window as TauriWindow).__TAURI_INTERNALS__ = { invoke: async () => ({ commands: ["request_close_window", "hide_window_from_close_confirm"] }) };
+  await hostVocabulary();
   ui.ws = "open";
   target = document.createElement("div");
   document.body.append(target);
@@ -64,7 +66,7 @@ afterEach(() => {
 });
 
 /// Raise the prompt and let it draw; answers the pending choice.
-async function ask(): Promise<{ answer: Promise<string> }> {
+async function ask(): Promise<{ answer: Promise<string | null> }> {
   const answer = uiCloseConfirm();
   await tick();
   await Promise.resolve();

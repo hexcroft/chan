@@ -68,7 +68,7 @@ import * as mediaOpen from "./mediaOpen";
 import { fileTab } from "../__tests__/tabs";
 import { disposeUploadRequests, uploadRequestState } from "./uploadRequest.svelte";
 import { draftPath } from "../__tests__/drafts";
-import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
+import { hostVocabulary, resetHostVocabularyForTests } from "../api/nativeVocabulary";
 
 describe("command upload activation", () => {
   afterEach(() => {
@@ -403,18 +403,21 @@ describe("session persistence bootstrap guard", () => {
   describe("closing a desktop window that emptied", () => {
     let events: string[];
     afterEach(() => {
+      resetHostVocabularyForTests();
       delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
       __testResetSessionDiscarded();
       vi.restoreAllMocks();
     });
-    beforeEach(() => {
+    beforeEach(async () => {
       events = [];
       (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
         invoke: (cmd: string) => {
+          if (cmd === "native_vocabulary") return Promise.resolve({ commands: ["request_close_window"] });
           events.push(cmd);
           return Promise.resolve();
         },
       };
+      await hostVocabulary();
       __testSetBootstrapHydrated(true);
       setTerminalLayout({ terminalSessionId: "term_live" });
     });

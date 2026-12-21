@@ -42,6 +42,13 @@ vi.mock("./api/desktop", async (importOriginal) => ({
   reloadWindow: vi.fn(async () => {}),
 }));
 
+// The desktop in this fixture predates the close preflight.
+vi.mock("./state/closePreflightRegistration", async (original) => ({
+  ...(await original<typeof import("./state/closePreflightRegistration")>()),
+  closeHostMode: () => (host.desktop ? "legacy" : "browser"),
+  mayMutateServerBeforeHost: () => true,
+}));
+
 vi.mock("./api/libraryCommand", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api/libraryCommand")>()),
   closeCurrentLibraryWindow: vi.fn(async () => {}),

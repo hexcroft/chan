@@ -90,6 +90,8 @@
     forceReloadFromDisk,
     isDocAttached,
     isClassicSaveRunning,
+    activeClassicWriteHold,
+    notePersonWrite,
     isDirty,
     holdsGoneDraftText,
     holdsMissingFileText,
@@ -193,6 +195,7 @@
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
+  import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -342,7 +345,7 @@
     | {
         focusCanvas: () => void;
         flushPendingEdits: () => void;
-        holdPendingEdits: () => void;
+        holdPendingEdits: () => boolean;
         restoreOverScene: (json: string) => "not-live" | "applied" | "nothing-newer" | "unreadable";
       }
     | undefined = $state();
@@ -351,23 +354,38 @@
   // down after it has copied the tab. A hold takes the same input into the
   // tab with nothing sent, for a recovery copy written while the page
   // hides, and says whether an editor still holds input it could not read.
+  //
+  // A frozen editor drops local edits as it reads them. Both a recovery
+  // hold and a close checking its earlier capture must ask without draining.
+  const textInputPending = () => wysiwygRef?.inputPending() === true || sourceRef?.inputPending() === true;
   $effect(() =>
     registerPendingEditFlush(tab.id, {
+      pending: textInputPending,
       send: () => {
         canvasRef?.flushPendingEdits();
+        if (editorsFrozen()) return;
         wysiwygRef?.drainInput();
         sourceRef?.drainInput();
       },
       hold: () => {
-        canvasRef?.holdPendingEdits();
+        const canvasUncaptured = canvasRef?.holdPendingEdits() === true;
+        if (editorsFrozen()) return canvasUncaptured || textInputPending();
         const wysiwygUnread = wysiwygRef?.drainInput() === true;
         const sourceUnread = sourceRef?.drainInput() === true;
-        return wysiwygUnread || sourceUnread;
+        return canvasUncaptured || wysiwygUnread || sourceUnread;
       },
     }),
   );
-  // The person's own edit in an editor or a board of this tab.
-  const countLocalEdit = () => bumpLocalEdit(tab.tabLifetimeId);
+  // The person's own edit in an editor or a board of this tab. It also ends
+  // the wait of a close the host reported and never froze, which holds this
+  // tab's autosave until then: the person went on with the tab.
+  const countLocalEdit = () => {
+    bumpLocalEdit(tab.tabLifetimeId);
+    notePersonWrite(tab.tabLifetimeId);
+  };
+  // Whether a close holds this tab's editors frozen. Each editor asks for
+  // this tab alone, so a close of another pane's tab leaves them writable.
+  const editorsFrozen = () => isLifetimeFrozen(tab.tabLifetimeId);
 
   let ExcalidrawCanvas =
     $state<typeof import("../editor/ExcalidrawCanvas.svelte").default | null>(null);
@@ -616,6 +634,8 @@
   /// does, so an appState pick made before Restore claims nothing over the
   /// scene the authority sends after it.
   function applyOfferText(text: string): boolean {
+    // A close that has captured this tab's text keeps or discards that text.
+    if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] })) return false;
     const taken = canvasRef?.restoreOverScene(text) ?? "not-live";
     if (taken === "unreadable" || taken === "nothing-newer") {
       restoreNote =
@@ -685,9 +705,10 @@
   /// (no user-write bit) is reflected through `tab.fsWritable`
   /// and overrides the lamp so the user can't try to write.
   /// Per-tab so multi-pane layouts can mix read/write without
-  /// a global signal fighting between panes.
+  /// a global signal fighting between panes. A close that holds the tab
+  /// frozen makes it read only until the close lets it go.
   const readOnly = $derived(
-    tab.loading || tab.readMode || !tab.fsWritable || slidePreviewOpen,
+    tab.loading || tab.readMode || !tab.fsWritable || slidePreviewOpen || editorsFrozen(),
   );
   const loadingText = $derived(
     tab.loadProgress?.totalBytes
@@ -1491,6 +1512,9 @@
   /// its own. An emptied tab has none to show, whatever it holds unsaved.
   const missingShowsText = $derived(missingHoldsText || goneDraftText);
   let savingAsNewDraft = $state(false);
+  /// Save as new draft writes the tab's text, so it is not offered while a
+  /// close holds the tab's writes or has frozen its editors.
+  const newDraftRefused = $derived(activeClassicWriteHold(tab.tabLifetimeId) || isLifetimeFrozen(tab.tabLifetimeId));
 
   async function doSaveAsNewDraft(): Promise<void> {
     if (savingAsNewDraft) return;
@@ -2026,7 +2050,7 @@
       {/if}
       <div class="missing-actions">
         {#if goneDraftText}
-          <button type="button" disabled={savingAsNewDraft} onclick={doSaveAsNewDraft}>
+          <button type="button" disabled={savingAsNewDraft || newDraftRefused} onclick={doSaveAsNewDraft}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save as new draft</span>
           </button>
@@ -2091,7 +2115,7 @@
           </button>
         {/if}
         {#if goneDraftText}
-          <button type="button" disabled={savingAsNewDraft} onclick={doSaveAsNewDraft}>
+          <button type="button" disabled={savingAsNewDraft || newDraftRefused} onclick={doSaveAsNewDraft}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save as new draft</span>
           </button>
@@ -2188,6 +2212,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={hubExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
@@ -2206,6 +2231,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={docExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
@@ -2288,6 +2314,7 @@
             onLocalEdit={countLocalEdit}
             session={sceneSession}
             readonly={readOnly}
+            frozen={editorsFrozen}
             loaded={!tab.loading}
           />
         {/if}
@@ -2316,6 +2343,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={hubExtensions}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
@@ -2330,6 +2358,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={docExtensions}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}

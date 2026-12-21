@@ -196,6 +196,17 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 10; i += 1) await tick();
 }
 
+/// Let a close Ctrl+D started run to its end: a tab's close drains and takes
+/// the page's close slot before it removes the tab, in continuations that
+/// set no timer and all run before the next task. The baseline and the
+/// covers read the tabs after the same wait, so a cover's "closes nothing"
+/// is not read before a close it let through could have ended.
+async function closesSettled(): Promise<void> {
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await settle();
+}
+
 /// Raise the reconnect overlay's block.
 ///
 /// Its own visibility is driven by the watcher status, and this harness's demo
@@ -250,7 +261,7 @@ describe("a chord behind a full-window cover", () => {
     await mountApp();
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual([]);
   });
@@ -261,7 +272,7 @@ describe("a chord behind a full-window cover", () => {
     await tick();
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual(["cover-file"]);
   });
@@ -286,7 +297,7 @@ describe("a chord behind a full-window cover", () => {
       expect(document.body.querySelector(cover.selector)).not.toBeNull();
 
       press(CTRL_D);
-      await settle();
+      await closesSettled();
 
       expect(tabIds()).toEqual(["cover-file"]);
     });
@@ -350,7 +361,7 @@ describe("a chord behind a full-window cover", () => {
     expect(coverRoot("preflight"), "the preflight cover marks its root").not.toBeNull();
 
     press(CTRL_D);
-    await settle();
+    await closesSettled();
 
     expect(tabIds()).toEqual(["cover-file"]);
   });

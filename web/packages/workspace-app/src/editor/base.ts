@@ -8,11 +8,14 @@
 import {
   Annotation,
   Compartment,
+  EditorState,
   RangeSetBuilder,
   StateEffect,
   StateField,
   Transaction,
   type Extension,
+  type Text,
+  type TransactionSpec,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -29,11 +32,13 @@ import {
 } from "./find";
 import {
   cmDrainInput,
+  cmInputDeferred,
   cmInputPending,
   fallbackCounting,
   newInputWatch,
   noteComposing,
   noteFrame,
+  watchFrozenInput,
 } from "../state/replica/cmInput";
 import { mirrored } from "../state/replica/mirror";
 
@@ -178,7 +183,7 @@ export const findField = StateField.define<FindFieldState>({
 /// Build a FindAdapter against an EditorView accessor. The accessor pattern
 /// (rather than a direct view ref) lets Svelte components hand in their
 /// ref-bound view without a stale closure when the editor remounts.
-export function makeFindAdapter(getView: () => EditorView | undefined): FindAdapter {
+export function makeFindAdapter(getView: () => EditorView | undefined, drainFrozenInput?: () => void): FindAdapter {
   return {
     scan(query: string, opts: FindOptions): FindRange[] {
       const view = getView();
@@ -188,16 +193,16 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
     highlightAll(matches: FindRange[], currentIndex: number): void {
       const view = getView();
       if (!view) return;
-      view.dispatch({
+      dispatchAfterInput(view, drainFrozenInput, () => ({
         effects: setFindEffect.of({ ranges: matches, currentIndex }),
-      });
+      }));
     },
     clearHighlights(): void {
       const view = getView();
       if (!view) return;
-      view.dispatch({
+      dispatchAfterInput(view, drainFrozenInput, () => ({
         effects: setFindEffect.of({ ranges: [], currentIndex: -1 }),
-      });
+      }));
     },
     scrollIntoView(currentIndex: number): void {
       const view = getView();
@@ -206,9 +211,9 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
       if (!f) return;
       const r = f.ranges[currentIndex];
       if (!r) return;
-      view.dispatch({
+      dispatchAfterInput(view, drainFrozenInput, () => ({
         effects: EditorView.scrollIntoView(r.from, { y: "center" }),
-      });
+      }));
     },
     placeCursor(currentIndex: number): void {
       const view = getView();
@@ -221,9 +226,9 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
       // `view.focus()` keeps the FindBar input focused so the user
       // can step through more matches; Esc later returns focus to
       // the editor and the caret is already on the match.
-      view.dispatch({
+      dispatchAfterInput(view, drainFrozenInput, () => ({
         selection: { anchor: r.from, head: r.from },
-      });
+      }));
     },
     painted(): FindRange[] {
       const view = getView();
@@ -269,25 +274,46 @@ export function isLocalEdit(tr: Transaction): boolean {
   );
 }
 
+/// Drops each of the person's own edits (`isLocalEdit`) while `frozen`
+/// answers true: a close has captured the editor's text and is about to keep
+/// or discard it, so a key that lands after that capture must not change the
+/// text it captured. Read-only mode alone does not stop a key CodeMirror reads
+/// late, nor a widget's dispatch. What a peer, the bound value, a live session
+/// or a hub brings still applies, and so does a change of the selection.
+export function frozenEditFilter(frozen: () => boolean, blocked: () => void): Extension {
+  return EditorState.transactionFilter.of((tr) => {
+    if (!isLocalEdit(tr) || !frozen()) return tr;
+    blocked();
+    return [];
+  });
+}
+
 /// One editor's watch on the input its view has not read, as the hub keeps
 /// one for each view it holds (`state/replica/mirror.ts`): the composition
 /// ends it saw, and the frames counted since, which close the timed window
 /// that stands in for a CodeMirror internal the reading cannot find.
 export interface ViewInputWatch {
+  /// Watch the view consume input until this editor unmounts.
+  bind(view: EditorView, frozen: () => boolean): void;
+  /// An edit refused since the close captured this view.
+  readonly blocked: boolean;
+  block(): void;
   /// Records whether the view composes; called at every view update, so an
   /// end is seen even when nothing else reads the view.
   note(view: EditorView): void;
   /// Has the view read, now, the input CodeMirror still holds, and answers
   /// whether some stays unread (`cmInputPending`).
-  drain(view: EditorView): boolean;
-  /// Stops counting frames, for a view that goes.
+  drain(view: EditorView, frozen: boolean): boolean;
+  /// Detaches the watch and stops counting frames.
   stop(): void;
 }
 
 export function createViewInputWatch(): ViewInputWatch {
   const watch = newInputWatch();
+  let blocked = false;
   let frame: { win: Window; handle: number } | null = null;
   let stopped = false;
+  let unbind: (() => void) | undefined;
   // One frame at a time, on the view's own window, while the window is in
   // use: a view's pending state is read many times in one frame.
   function countFrames(view: EditorView): void {
@@ -309,13 +335,31 @@ export function createViewInputWatch(): ViewInputWatch {
     countFrames(view);
   }
   return {
+    bind(view, frozen) {
+      unbind?.();
+      unbind = watchFrozenInput(view, watch, frozen, this.block);
+    },
+    get blocked() {
+      return blocked;
+    },
+    block() {
+      blocked = true;
+    },
     note,
-    drain(view) {
+    drain(view, frozen) {
+      // The observer classifies DOM records during the drain. Keep the
+      // deferred signals it can clear and any input it could not read.
+      if (!frozen) blocked = false;
+      else if (cmInputDeferred(view, watch, Date.now())) blocked = true;
       cmDrainInput(view);
       note(view);
-      return cmInputPending(view, watch, Date.now());
+      const pending = blocked || cmInputPending(view, watch, Date.now());
+      if (frozen && pending) blocked = true;
+      return pending;
     },
     stop() {
+      unbind?.();
+      unbind = undefined;
       stopped = true;
       if (frame !== null) frame.win.cancelAnimationFrame(frame.handle);
       frame = null;
@@ -323,7 +367,18 @@ export function createViewInputWatch(): ViewInputWatch {
   };
 }
 
-export function createValueSync(): {
+/// A dispatch clears the view's unread DOM input. Drain first, then
+/// resolve positions against the document that the drain left behind.
+export function dispatchAfterInput(
+  view: EditorView,
+  drainInput: (() => void) | undefined,
+  build: (doc: Text) => TransactionSpec,
+): void {
+  drainInput?.();
+  view.dispatch(build(view.state.doc));
+}
+
+export function createValueSync(drainFrozenInput?: () => void): {
   onDocChanged(
     update: { docChanged: boolean; state: { doc: { toString(): string } } },
     write: (s: string) => void,
@@ -381,8 +436,8 @@ export function createValueSync(): {
         // cannot place the caret past the end.
         const prev = view.state.selection.main;
         const lim = normalized.length;
-        view.dispatch({
-          changes: { from: 0, to: cur.length, insert: normalized },
+        dispatchAfterInput(view, drainFrozenInput, (doc) => ({
+          changes: { from: 0, to: doc.length, insert: normalized },
           selection: {
             anchor: Math.min(prev.anchor, lim),
             head: Math.min(prev.head, lim),
@@ -390,7 +445,7 @@ export function createValueSync(): {
           annotations: initialFill
             ? [Transaction.addToHistory.of(false), externalValue.of(true)]
             : externalValue.of(true),
-        });
+        }));
       } finally {
         applying = false;
       }

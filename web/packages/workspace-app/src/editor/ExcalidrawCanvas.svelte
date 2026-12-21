@@ -136,6 +136,14 @@
     /// The person changed a board that has no session. A board with one
     /// counts its changes through the session's offers instead.
     onLocalEdit?: () => void;
+    /// Whether a close holds this board's tab frozen, asked whenever the
+    /// board would publish on its own: while it answers true the board is in
+    /// view mode, and neither a change the library reports nor a serialize
+    /// that comes due puts anything in the tab's buffer or offers anything to
+    /// its session, since the close has captured the buffer it keeps or
+    /// discards. What the board did not publish meanwhile is published once
+    /// the close lets the tab go.
+    frozen?: () => boolean;
   };
   let {
     content,
@@ -146,6 +154,7 @@
     readonly = false,
     loaded = true,
     onLocalEdit,
+    frozen = () => false,
   }: Props = $props();
 
   let host: HTMLDivElement | undefined = $state();
@@ -211,6 +220,15 @@
   // churn produce an identical string and never dirty the buffer. The
   // same debounce paces the live-session delta pushes.
   let serializeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // A change the board reported, or a serialize that came due, while its tab
+  // was frozen: published by a serialize armed when the tab is let go.
+  let publishWaits = false;
+
+  // A change a hold put in the tab's buffer whose count threw: the buffer
+  // holds an edit the tab's counts do not show, so each hold reports its
+  // capture failed, and tries the count again, until one succeeds.
+  let countDue = false;
 
   // ---- live scene session binding ------------------------------------
 
@@ -751,14 +769,27 @@
   /// dropped first; a click's or a key's own render can report a change
   /// before that render, and what it does not show yet stays handed. A seed
   /// here hands its own after the drop.
+  ///
+  /// A frozen board arms no serialize. Its seed still runs: it puts on the
+  /// board the buffer the tab already holds and publishes nothing, and a board
+  /// left unseeded would replace the person's first stroke with that buffer
+  /// once the tab is let go.
   function onLibraryChange(): void {
     if (api) dropShownAppState(api);
     seed();
+    if (frozen()) {
+      publishWaits = true;
+      return;
+    }
     scheduleSerialize();
   }
 
   function flushSerialize(): void {
     serializeTimer = null;
+    if (frozen()) {
+      publishWaits = true;
+      return;
+    }
     if (!api || !ex) return;
     const json = serializeScene(api, ex);
     // A scene that differs from the baseline only by the library's marks on
@@ -818,7 +849,7 @@
       react.createElement(failureBoundary, null, react.createElement(ex.Excalidraw, {
         ...(api ? {} : { initialData: parseScene(untrack(() => content)) }),
         theme: dark ? "dark" : "light",
-        viewModeEnabled: readonly,
+        viewModeEnabled: readonly || frozen(),
         excalidrawAPI: (a: ExcalidrawImperativeAPI) => {
           api = a;
           schedulePositionRefresh();
@@ -926,14 +957,25 @@
   });
 
   // Theme follows the app surface and view mode follows the tab, which is
-  // read only while it loads. Both props are controlled, so a re-render (not
-  // updateScene) is what applies them; the React root is reused and the
-  // scene survives. Reads dark and readonly only, so an external content
-  // change does not trigger a re-render here.
+  // read only while it loads or while a close holds it frozen. Both props are
+  // controlled, so a re-render (not updateScene) is what applies them; the
+  // React root is reused and the scene survives. Reads dark, readonly and the
+  // freeze only, so an external content change does not trigger a re-render
+  // here.
   $effect(() => {
     void dark;
     void readonly;
+    void frozen();
     if (root) renderExcalidraw();
+  });
+
+  // A tab let go by its close publishes what waited while it was frozen, as
+  // a change would: a stroke captured before the freeze is still to be sent,
+  // and a peer's change applied meanwhile is still to reach the buffer.
+  $effect(() => {
+    if (frozen() || !publishWaits) return;
+    publishWaits = false;
+    scheduleSerialize();
   });
 
   // The tab's buffer or its load changed. A load in flight unseeds the board
@@ -978,15 +1020,39 @@
   /// change is counted as the person's edit now, by the offer the session
   /// notes or, with no session, through `onLocalEdit`; the push that sends
   /// it finds that offer noted. A failed count leaves the mirror and the
-  /// timer as they are.
-  export function holdPendingEdits(): void {
-    if (serializeTimer === null) return;
-    if (!api || !ex) return;
+  /// timer as they are, and is tried again by the next hold.
+  ///
+  /// True while a change this hold or an earlier one put in the buffer is not
+  /// counted: the capture failed, and a close treats the tab as holding input
+  /// it could not read, since the tab's counts do not show that its buffer
+  /// changed.
+  ///
+  /// A hold asked while a close holds the tab frozen puts nothing in the
+  /// buffer and counts nothing: the close has captured the buffer, and what
+  /// the board holds waits for its publish once the tab is let go.
+  export function holdPendingEdits(): boolean {
+    if (frozen()) return countDue;
+    if (mirrorHeld()) countDue = true;
+    if (countDue) {
+      try {
+        countHeld();
+        countDue = false;
+      } catch (e) {
+        console.warn("[chan] drawing: the held change was not counted", e);
+      }
+    }
+    return countDue;
+  }
+
+  /// The mirror of a hold: true when it put a change in the buffer.
+  function mirrorHeld(): boolean {
+    if (serializeTimer === null) return false;
+    if (!api || !ex) return false;
     const json = serializeScene(api, ex);
-    if (!seeded || !loaded || json === lastSerialized) return;
+    if (!seeded || !loaded || json === lastSerialized) return false;
     if (decodeMarks(api, ex, json)) {
       setBaseline(api, json);
-      return;
+      return false;
     }
     if (session) {
       try {
@@ -999,15 +1065,17 @@
     setBaseline(api, json);
     onSceneChange(json);
     session?.bufferMirrored();
-    try {
-      if (!session) {
-        onLocalEdit?.();
-      } else if (seededOnce) {
-        const offer = pendingOffer();
-        if (offer !== null) session.noteHeldOffer(offer.elements, offer.appState, offer.files);
-      }
-    } catch (e) {
-      console.warn("[chan] drawing: the held change was not counted", e);
+    return true;
+  }
+
+  /// The count of a held change: the person's edit with no session, or the
+  /// offer the session notes, which the push that sends it finds noted.
+  function countHeld(): void {
+    if (!session) {
+      onLocalEdit?.();
+    } else if (seededOnce) {
+      const offer = pendingOffer();
+      if (offer !== null) session.noteHeldOffer(offer.elements, offer.appState, offer.files);
     }
   }
 

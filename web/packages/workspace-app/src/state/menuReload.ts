@@ -1,7 +1,11 @@
-// The menus' Reload window. On the phone apps the window's reload runs the
-// page's recovery first, which can take seconds, so the status bar says the
-// reload is under way, and a refusal stays there with its reason until it is
-// dismissed rather than passing as a moment's notice.
+// The window's reload as the person asks for it: the menus' Reload window,
+// the reload chord, the host's reload command and a failed terminal's Reload
+// window. On the phone apps the window's reload runs the page's recovery
+// first, which can take seconds, so the status bar says the reload is under
+// way, and a refusal stays there with its reason until it is dismissed
+// rather than passing as a moment's notice. An app that kept the page, or
+// could not be asked, has refused: nothing here reloads the page another
+// way.
 
 import { reloadWindow } from "../api/desktop";
 import { setTransientStatus, ui } from "./store.svelte";
@@ -10,8 +14,9 @@ export const RELOADING_STATUS = "reloading the window...";
 
 let pending = false;
 
-/// Reload the window from a menu row. A press while a reload runs does
-/// nothing.
+/// Reload the window from a menu row, the chord, the host's command or a
+/// failure card. A press while a reload runs does nothing. Never rejects:
+/// a refusal is the status bar's to show.
 export async function reloadWindowFromMenu(): Promise<void> {
   if (pending) return;
   pending = true;

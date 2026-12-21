@@ -28,7 +28,14 @@
   } from "../api/desktop";
   import { hostVocabulary } from "../api/nativeVocabulary";
   import { errorText } from "../api/errors";
-  import { keyboardOwnedAbovePanes, launcherShownOverWindow, mayFocus, registerKeyboardTaker } from "../state/keyboardOwner.svelte";
+  import {
+    coverTabRing,
+    keyboardOwnedAbovePanes,
+    launcherShownOverWindow,
+    mayFocus,
+    registerKeyboardTaker,
+    stepTabRing,
+  } from "../state/keyboardOwner.svelte";
   import { bumpTabFocusPulse } from "../state/tabs.svelte";
   import { connectionHealth } from "../state/connectionHealth.svelte";
   import { windowTabBar } from "../state/windowTabBar.svelte";
@@ -397,14 +404,13 @@
   function trapTab(e: KeyboardEvent): void {
     // Keep focus on the dialog: Tab/Shift+Tab cycles between the recovery
     // buttons and never leaks to the blocked UI behind. With no buttons (the
-    // overlay is status-only), focus stays on the overlay.
+    // overlay is status-only), focus stays on the overlay. A close's recovery
+    // notice painted over this cover is in the ring too: its Copy text and
+    // Download are the only way a tab's text leaves a page that has stopped
+    // writing.
     if (e.key !== "Tab") return;
     e.preventDefault();
-    const controls = Array.from(overlayEl?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
-    if (!controls.length) return;
-    const current = controls.indexOf(document.activeElement as HTMLButtonElement);
-    const next = current < 0 ? (e.shiftKey ? controls.length - 1 : 0) : (current + (e.shiftKey ? controls.length - 1 : 1)) % controls.length;
-    controls[next]?.focus();
+    stepTabRing(coverTabRing(overlayEl), e.shiftKey);
   }
 
   // Every status shown after an earlier open belongs to the same reconnect.

@@ -14,12 +14,15 @@ import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import { fakeHost } from "../__tests__/closePreflightHost";
+import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
 import { demoFile, draftPath } from "../__tests__/drafts";
 import { closeTabsAndForgetKeptDrafts, fileTab } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import type { MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { resetDraftsForTests } from "../state/drafts.svelte";
 import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
@@ -29,9 +32,11 @@ import { installRecovery, plantCopy, storedCopies, storedCopyText } from "../__t
 import { dismissStatus, refreshWorkspace, ui } from "../state/store.svelte";
 import {
   closeTab,
+  holdClassicWrites,
   isDirty,
   layout,
   markTabFileMissing,
+  releaseClassicWrites,
   restoreLayout,
   serializeLayout,
   type FileTab,
@@ -86,6 +91,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  const op = closeBarrierOp();
+  if (op !== null) lowerCloseBarrier(op);
+  releaseClassicWrites("op-close");
   if (confirmState.open) resolveConfirm(false);
   for (const view of mounted.splice(0)) unmount(view);
   document.body.innerHTML = "";
@@ -369,5 +377,42 @@ describe("Save as new draft, from the missing state", () => {
     expect({ other: { path: tabs[1]!.path, missing: tabs[1]!.fileMissing !== null }, record: stored(GONE) }).toEqual({
       other: { path: GONE, missing: true }, record: TEXT,
     });
+  });
+});
+
+describe("Save as new draft, while a close decides about the tab", () => {
+  test("an idle report leaves the recovery action available on the read-only text", async () => {
+    const { target } = await host(goneTab(TEXT));
+    const desktop = fakeHost();
+    try {
+      startClosePreflight();
+      await settle();
+      desktop.request({
+        requestId: "quit", documentId: closeDocumentId(), action: "quit", mode: "report_only",
+        drainMs: 2000, activeTransfer: "none",
+      });
+      await vi.waitFor(() => expect(desktop.reports().at(-1)?.unconfirmedCount).toBe(1));
+      await settle();
+      expect(button(target, "Save as new draft").disabled).toBe(false);
+    } finally {
+      resetClosePreflightForTests();
+      desktop.remove();
+    }
+  });
+
+  test.each([
+    ["has frozen the page", () => raiseCloseBarrier("op-close", { kind: "page" }), () => lowerCloseBarrier("op-close")],
+    ["has frozen the tab", (tab: FileTab) => raiseCloseBarrier("op-close", { kind: "targets", lifetimes: new Set([tab.tabLifetimeId]), panes: new Set<string>() }), () => lowerCloseBarrier("op-close")],
+    ["holds the tab's writes", (tab: FileTab) => holdClassicWrites("op-close", [tab.tabLifetimeId]), () => releaseClassicWrites("op-close")],
+  ] as const)("is not offered while the close %s, and is offered again once it lets the tab go", async (_what, hold, release) => {
+    const { target, tabs } = await host(goneTab(TEXT));
+    const before = button(target, "Save as new draft").disabled;
+    hold(tabs[0]!);
+    await settle(1);
+    const held = button(target, "Save as new draft").disabled;
+    release();
+    await settle(1);
+
+    expect({ before, held, after: button(target, "Save as new draft").disabled }).toEqual({ before: false, held: true, after: false });
   });
 });

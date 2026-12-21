@@ -111,6 +111,7 @@
     tree,
   } from "../state/store.svelte";
   import { windowEdges } from "../state/paneEdges";
+  import { closeBarrierRefuses } from "../state/closeBarrier.svelte";
   import { workspace } from "../state/workspace.svelte";
   import { isExcalidraw } from "../state/fileTypes";
   import "../state/windowReload";
@@ -1044,9 +1045,10 @@
     if (parsed.kind === "terminal") {
       // A payload carrying a live `terminalSessionId` is a session-preserving
       // MOVE: re-attach to that SAME PTY in the shared `/terminal` registry,
-      // keeping its name.
+      // keeping its name. A re-attach that is refused leaves the drop
+      // unclaimed, so the source keeps the terminal and its PTY.
       if (parsed.terminalSessionId) {
-        reattachTerminalInPane(pane.id, {
+        return reattachTerminalInPane(pane.id, {
           terminalSessionId: parsed.terminalSessionId,
           title: parsed.title,
           terminalEnvTabName: parsed.terminalEnvTabName,
@@ -1055,8 +1057,7 @@
           // Absent from a window on an older build; the re-attach falls back
           // to the fields above rather than refusing the drop.
           ser: parsed.ser,
-        });
-        return true;
+        }) !== null;
       }
       // No session: the source's shell exited or never started. The tab
       // arrives as a reload restores it, with a new shell, and this window
@@ -1088,6 +1089,10 @@
     // A path that holds the mark is refused, as it is in a saved layout.
     const path = revivedPath({ p: parsed.path, d: parsed.draftId });
     if (!path) return false;
+    // A close holding the close barrier over this pane refuses the open, and
+    // the drop stays unclaimed so the source keeps its tab: the open below
+    // settles later and cannot report its refusal in time.
+    if (closeBarrierRefuses({ panes: [pane.id] })) return false;
     // The source's view of the file comes with it; a mode this build does
     // not pair with the path falls back to the default there.
     void openInPane(pane.id, path, {

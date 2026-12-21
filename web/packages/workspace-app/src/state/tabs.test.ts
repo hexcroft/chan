@@ -215,7 +215,7 @@ describe("tab close confirmation", () => {
     const unregister = registerTerminalInputSink(tab.id, () => {});
 
     const close = closeTab(pane.id, tab.id);
-    expect(confirmState.open).toBe(true);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
     expect(confirmState.message).toContain("still running");
     resolveConfirm(false);
     await close;
@@ -1333,6 +1333,9 @@ describe("save error wrappers", () => {
 
   test.each(shapes)("the close prompt preserves a $shape reason", async ({ reason, sentence }) => {
     const { pane, tab } = refused(reason);
+    // A close starts no save of a tab its live session owns, so the reason
+    // it names is the one the session left on the tab's save line.
+    tab.saveError = reason;
     const closing = closeTab(pane.id, tab.id);
     await vi.waitFor(() => expect(confirmState.open).toBe(true));
     expect(confirmState.message).toBe(`${sentence} Its changes will be lost.`);
@@ -1406,12 +1409,12 @@ describe("a draft's Save to Workspace or close while the tab's save runs", () =>
   /// Press Save to Workspace on the tab and return once the press has asked
   /// for the tab's save. The press loads the path prompt's module before it
   /// saves, so the ask is learned from the press's first read of the tab's
-  /// id, which is the save's lookup of a save already running.
+  /// lifetime id, which is the save's lookup of a save already running.
   async function press(tabId: string): Promise<{ pressed: Promise<boolean> }> {
     const asked = deferred<void>();
     const tab = new Proxy(readTab(tabId)!, {
       get(target, key) {
-        if (key === "id") asked.resolve();
+        if (key === "tabLifetimeId") asked.resolve();
         return Reflect.get(target, key);
       },
     });
@@ -4142,9 +4145,13 @@ describe("autosave", () => {
     const live = activePane().tabs[0] as FileTab;
     expect(live.saveError).toBeFalsy();
     expect(conflictDialog.open).toBe(true);
+    // The close's own save meets the conflict again and asks, naming it.
     const closing = closeTab(pane.id, tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const message = confirmState.message;
+    resolveConfirm(false);
     await closing;
-    expect(confirmState.open).toBe(false);
+    expect(message).toContain("the file changed on disk since this tab read it");
     expect(activePane().tabs).toHaveLength(1);
   });
 

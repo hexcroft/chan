@@ -979,15 +979,20 @@ describe("Overwrite of a refusal for a file that was gone creates only", () => {
 });
 
 describe("a write of a missing tab that holds no token creates only, whatever asks for it", () => {
-  test("a close's save before it asks meets a file that came back as the write conflict, not replaced, and the tab stays", async () => {
+  test("a close's save before it asks meets a file that came back as the write conflict, not replaced: the close asks, naming it, and the tab stays", async () => {
     file = { text: "theirs", token: "300" };
     resetLayout([missingTab({ savedMtime: null, savedMtimeNs: null })]);
-    await closeTab("pane-test", TAB);
+    const closing = closeTab("pane-test", TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const asked = confirmState.message;
+    resolveConfirm(false);
+    await closing;
 
-    expect({ puts, file: file?.text, prompt: prompt(), content: readTab(TAB)?.content ?? null }).toEqual({
+    expect({ puts, file: file?.text, prompt: prompt(), asked: asked.includes("the file changed on disk since this tab read it"), content: readTab(TAB)?.content ?? null }).toEqual({
       puts: [{ token: null, base: null, ifAbsent: "1", body: TYPED }],
       file: "theirs",
-      prompt: { open: true, tab: TAB, current: "300" },
+      prompt: { open: false, tab: null, current: null },
+      asked: true,
       content: TYPED,
     });
   });
@@ -2040,14 +2045,17 @@ describe("the close's discard of an empty file", () => {
       .toEqual({ deletes: [], file: "", puts: 1, open: false, notes: [] });
   });
 
-  test("a tab the person emptied over a file another program changed since is closed: the save meets the conflict, nothing is deleted and the tab stays open", async () => {
+  test("a tab the person emptied over a file another program changed since is closed: the save meets the conflict, nothing is deleted, the close asks and Keep editing keeps the tab", async () => {
     file = { text: "read", token: "100" };
     await loadedTab();
     readTab(TAB)!.content = "";
     file = { text: "theirs", token: "101" };
-    await closeTab("pane-test", TAB);
+    const closing = closeTab("pane-test", TAB);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(false);
+    await closing;
     expect({ deletes, file: file?.text ?? null, open: readTab(TAB) !== undefined, prompt: conflictDialog.open })
-      .toEqual({ deletes: [], file: "theirs", open: true, prompt: true });
+      .toEqual({ deletes: [], file: "theirs", open: true, prompt: false });
   });
 
   // Whitespace is text: a tab that holds only spaces or line ends is never

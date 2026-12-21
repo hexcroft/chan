@@ -20,6 +20,7 @@ import {
   scheduleSessionSave,
 } from "../store.svelte";
 import { fileTab, resetLayout } from "../../__tests__/tabs";
+import { hostVocabulary } from "../../api/nativeVocabulary";
 
 import "./global";
 
@@ -133,15 +134,17 @@ describe("Close window's row on the desktop", () => {
   /// What the desktop answers `close_window_refusal` with.
   let refusal: string | null;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     events = [];
     refusal = null;
     (window as TauriWindow).__TAURI_INTERNALS__ = {
       invoke: (cmd: string) => {
+        if (cmd === "native_vocabulary") return Promise.resolve({ commands: ["request_close_window"] });
         events.push(cmd);
         return Promise.resolve(cmd === "close_window_refusal" ? refusal : undefined);
       },
     };
+    await hostVocabulary();
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       if (String(input).includes("/api/session")) events.push(`${init?.method} session`);
       return Promise.resolve(new Response(null, { status: 204 }));

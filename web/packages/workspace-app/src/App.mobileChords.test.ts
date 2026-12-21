@@ -4,19 +4,22 @@
 // api/desktop.ts IPC helpers and a recorded window.__TAURI__.core.invoke bridge:
 // - Closing an empty single pane via app.tab.close (Cmd+W on iPadOS,
 //   Ctrl+Shift+W on Android) must stay a no-op on mobile while explicit
-//   app.window.close still closes the window and desktop empty-pane close is
+//   app.window.close still closes the window on an app the page read as
+//   older than the close preflight, is refused with a status line on an app
+//   whose vocabulary it could not read, and desktop empty-pane close is
 //   unchanged.
 // - Hide window (app.window.hide) must stay unavailable and emit zero
 //   hide_window_from_close_confirm IPC on mobile even with a custom shortcut
 //   override or direct helper call, while desktop keeps hide working.
 
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { canHideNativeWindow, hideWindowFromCloseConfirm, isTauriMobileShell } from "./api/desktop";
 import { hostVocabulary, resetHostVocabularyForTests } from "./api/nativeVocabulary";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout } from "./__tests__/tabs";
+import { resetClosePreflightForTests } from "./state/closePreflight.svelte";
 import { allCommands, commandContext } from "./state/commands";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
 import {
@@ -39,6 +42,14 @@ const IPAD_MOBILE_UA =
   "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const ANDROID_UA =
   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+// A desktop older than the close preflight and its native decision, which
+// reads its vocabulary: the page keeps its own close and hide there.
+const OLDER_DESKTOP = ["native_vocabulary", "hide_window_from_close_confirm", "close_window_refusal", "request_close_window"];
+
+// A phone app older than the close preflight, which reads its vocabulary:
+// the page keeps its own close there.
+const OLDER_PHONE = ["native_vocabulary", "mobile_back_to_computers", "request_close_window"];
 
 function dispatchKey(target: EventTarget, init: KeyboardEventInit): KeyboardEvent {
   const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
@@ -171,7 +182,7 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
 
   describe("empty single-pane tab close", () => {
     test("iPadOS: Cmd+W on an empty single pane emits zero close IPC while explicit app.window.close still closes", async () => {
-      setupHost({ userAgent: IPAD_DESKTOP_UA, label: "main", mobileBridge: true });
+      setupHost({ userAgent: IPAD_DESKTOP_UA, label: "main", mobileBridge: true, vocabularyCommands: OLDER_PHONE });
       await mountApp();
       resetLayout([]);
       await settle();
@@ -188,6 +199,27 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
       invokedIpc.splice(0);
       hostCommand("app.window.close");
       await vi.waitFor(() => expect(invokedIpc).toContain("request_close_window"));
+    });
+
+    test("iPadOS: on an app whose vocabulary cannot be read, explicit app.window.close closes nothing and says why", async () => {
+      setupHost({ userAgent: IPAD_DESKTOP_UA, label: "main", mobileBridge: true });
+      // The controller's status line outlives the app's unmount.
+      onTestFinished(() => resetClosePreflightForTests());
+      await mountApp();
+      resetLayout([]);
+      await settle();
+      invokedIpc.splice(0);
+
+      hostCommand("app.window.close");
+      await drain();
+
+      expect({
+        closes: invokedIpc.filter((cmd) => cmd === "close_window_refusal" || cmd === "request_close_window"),
+        status: document.querySelector(".close-status .status-text")?.textContent?.trim(),
+      }).toEqual({
+        closes: [],
+        status: "the app has not confirmed this window yet, so it was not closed; try again in a moment",
+      });
     });
 
     test("Android: Ctrl+Shift+W on an empty single pane emits zero close IPC", async () => {
@@ -233,7 +265,7 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     });
 
     test("desktop control: app.tab.close on an empty single pane still checks refusal and closes the window", async () => {
-      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false });
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false, vocabularyCommands: OLDER_DESKTOP });
       await mountApp();
       resetLayout([]);
       await settle();
@@ -279,7 +311,7 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     });
 
     test("desktop control: custom Mod+J override on Hide window invokes hide_window_from_close_confirm", async () => {
-      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false });
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false, vocabularyCommands: OLDER_DESKTOP });
       await mountApp();
       resetLayout([fileTab({ id: "tab-a", path: "README.md", content: "hello", saved: "hello" })]);
       await settle();

@@ -21,11 +21,14 @@
   import {
     createValueSync,
     createViewInputWatch,
+    dispatchAfterInput,
     findField,
+    frozenEditFilter,
     isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
   } from "./base";
+  import { cmInputPending, newInputWatch } from "../state/replica/cmInput";
   import type { FindAdapter } from "./find";
   import { breathingRoom } from "./breathing_room";
   import { editorDefaultKeymap } from "./editorKeymap";
@@ -65,6 +68,7 @@
     onLocalEdit,
     onSubmit,
     surface = "editor",
+    frozen = () => false,
   }: {
     value: string;
     /// Workspace-relative file path. Drives the language pack picked for
@@ -114,6 +118,11 @@
     /// follows, as on `Wysiwyg.svelte`: file tabs are the "editor" surface,
     /// the Rich Prompt the "terminal" one beneath it.
     surface?: "editor" | "terminal";
+    /// Whether a close holds this editor's tab frozen, asked at each
+    /// transaction: while it answers true the person's own edits are dropped
+    /// (`frozenEditFilter`). The host asks for its own tab only, so a close
+    /// of another pane's tab never freezes this editor.
+    frozen?: () => boolean;
   } = $props();
 
   /// True once we've placed the caret at `initialCaret` after the
@@ -152,7 +161,7 @@
     if (!ran) focusFrames.add(handle);
   }
 
-  const sync = createValueSync();
+  const sync = createValueSync(drainFrozenInput);
   // svelte-ignore state_referenced_locally
   const theme = makeThemeCompartment(effectiveHybridSurfaceTheme(surface));
   // Language compartment lets the syntax-highlight toggle + per-tab
@@ -175,19 +184,16 @@
   /// currently visible to FindBar; the bar drives matches + decorations
   /// through this surface. Shared shape with the WYSIWYG adapter via
   /// base.ts.
-  export const findAdapter: FindAdapter = makeFindAdapter(() => view);
+  export const findAdapter: FindAdapter = makeFindAdapter(() => view, drainFrozenInput);
 
   /// Scroll to a specific line (0-based). Called by the inspector
   /// (outline view) when the user picks a heading and this tab is
   /// in source mode.
   export function scrollToLine(line: number): void {
     if (!view) return;
-    const total = view.state.doc.lines;
-    const target = Math.min(Math.max(0, line), Math.max(0, total - 1));
-    const pos = view.state.doc.line(target + 1).from;
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: "start" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const pos = doc.line(Math.min(Math.max(0, line), doc.lines - 1) + 1).from;
+      return { selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "start" }) };
     });
     view.focus();
   }
@@ -219,16 +225,17 @@
   /// editor mounts.
   export function focusAt(pos: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const anchor = Math.min(Math.max(0, pos), lim);
-    view.dispatch({ selection: { anchor } });
+    dispatchAfterInput(view, drainInput, (doc) => ({
+      selection: { anchor: Math.min(Math.max(0, pos), doc.length) },
+    }));
     view.focus();
   }
 
   /// Place the caret at the end of the document and focus.
   export function focusEnd(): void {
     if (!view) return;
-    focusAt(view.state.doc.length);
+    dispatchAfterInput(view, drainInput, (doc) => ({ selection: { anchor: doc.length } }));
+    view.focus();
   }
 
   /// Imperatively re-place the caret at a doc-offset range, scrolling it
@@ -241,12 +248,10 @@
   /// still comes from `maybeRestoreCaret` once content lands.
   export function resetCaret(from: number, to: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const f = Math.min(Math.max(0, from), lim);
-    const t = Math.min(Math.max(0, to), lim);
-    view.dispatch({
-      selection: { anchor: f, head: t },
-      effects: EditorView.scrollIntoView(f, { y: "nearest" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, from), doc.length);
+      const head = Math.min(Math.max(0, to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "nearest" }) };
     });
     if (autoFocus) {
       focusNextFrame();
@@ -263,16 +268,29 @@
   export function drainInput(): boolean {
     const v = view;
     if (!v) return false;
-    return untrack(() => inputWatch.drain(v));
+    return untrack(() => inputWatch.drain(v, frozen()));
   }
 
-  /// Every view update throws away the DOM input CodeMirror has not read
-  /// yet, so a reconfigure, which nothing typed asked for, has the view read
-  /// it first.
+  // A search or external fill can update a read-only view without a
+  // caret move. Preserve the close's record of unread input there too.
+  function drainFrozenInput(): void {
+    if (untrack(() => frozen())) drainInput();
+  }
+
+  /// Whether input waits in the DOM or was blocked while the view was
+  /// frozen. The watch it reads by is one whose timed window is open:
+  /// where an internal the reading needs is missing nothing here can tell,
+  /// and the answer is that input may be held.
+  export function inputPending(): boolean {
+    const v = view;
+    if (!v) return false;
+    if (inputWatch.blocked) return true;
+    const now = Date.now();
+    return cmInputPending(v, { ...newInputWatch(), endedAt: now }, now);
+  }
+
   function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
-    if (!view) return;
-    drainInput();
-    view.dispatch({ effects });
+    if (view) dispatchAfterInput(view, drainInput, () => ({ effects }));
   }
 
   export function removeTrailingWhitespaceInEditor(): boolean {
@@ -282,6 +300,7 @@
 
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
+    drainInput();
     return toggleCodeBlocks(view);
   }
 
@@ -356,6 +375,7 @@
         breathingRoom(),
         findField,
         rightClickNoSelect(),
+        frozenEditFilter(() => frozen(), inputWatch.block),
         EditorView.updateListener.of((u) => {
           inputWatch.note(u.view);
           if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
@@ -373,11 +393,12 @@
       // A seeded state already holds its caret, so the view opens on it.
       scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
     });
+    inputWatch.bind(view, () => untrack(() => frozen()));
     // Drop cursor at start of doc and focus so the editor is ready to
     // type immediately after opening / switching tabs. The restore
     // pass (below) will move it again once the persisted caret is
     // available and the doc is non-empty.
-    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) dispatchAfterInput(view, drainInput, () => ({ selection: { anchor: 0 } }));
     if (autoFocus) view.focus();
     if (valueSync) maybeRestoreCaret();
     // Unconditional deferred focus so brand-new docs (no persisted
@@ -467,21 +488,19 @@
   /// subsequent calls no-op via the `caretRestored` flag.
   function maybeRestoreCaret(): void {
     if (caretRestored || !view) return;
-    const lim = view.state.doc.length;
-    if (lim === 0) return;
+    if (view.state.doc.length === 0) return;
     // No persisted caret (a plain open via the File Browser / `cs open`):
     // default to document start so the editor still places a caret AND
     // re-claims focus once content lands, mirroring the Draft path that
     // passes initialSelection. Without this an opener that omits a caret
     // leaves the file unfocused (caret unusable until the user clicks in).
     const target = caretPending ?? { from: 0, to: 0 };
-    const from = Math.min(Math.max(0, target.from), lim);
-    const to = Math.min(Math.max(0, target.to), lim);
     // A mount's first caret goes to the middle of the view, as a seeded
     // mount's does (Wysiwyg.svelte).
-    view.dispatch({
-      selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "center" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, target.from), doc.length);
+      const head = Math.min(Math.max(0, target.to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) };
     });
     caretRestored = true;
     caretPending = null;
@@ -557,6 +576,11 @@
       editableCompartment.reconfigure(EditorView.editable.of(!readonly)),
       readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
     ]);
+  });
+
+  // Read mode can keep the tab read-only across the entire close.
+  $effect(() => {
+    if (!frozen() && inputWatch.blocked) drainInput();
   });
 
   $effect(() => {

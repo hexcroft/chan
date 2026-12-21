@@ -365,6 +365,22 @@ describe("a terminal whose core fails to load", () => {
     expect(takeShownLoadFailures(), "one error shown").toBe(1);
   });
 
+  test("a Reload window the app refuses says why on the status bar until dismissed", async () => {
+    serveCore();
+    vi.spyOn(WebAssembly, "compile").mockRejectedValue(new WebAssembly.CompileError("unsupported SIMD"));
+    page = await openPage();
+    const [tab] = page.harness.seatTerminals([page.harness.terminalTab({ id: "term-1" })]);
+    const { target } = page.open(tab!);
+    const error = await shownLoadError(target);
+    expect(takeShownLoadFailures(), "one error shown").toBe(1);
+    page.reloadWindow.mockRejectedValueOnce(new Error("the app kept this window open"));
+
+    action(error, "Reload window").click();
+    await vi.waitFor(() => expect(page!.store.ui.status).toBe("reload failed: the app kept this window open"));
+    expect(page.store.ui.statusKind, "the reason stays until dismissed").toBe("persistent");
+    expect(page.reloadWindow, "the reload is not tried another way").toHaveBeenCalledTimes(1);
+  });
+
   test("a failed compile shows Reload, which reloads the window, and the next terminal fails the same way without fetching again", async () => {
     const core = serveCore();
     vi.spyOn(WebAssembly, "compile").mockRejectedValue(new WebAssembly.CompileError("unsupported SIMD"));

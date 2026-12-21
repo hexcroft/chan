@@ -2606,12 +2606,20 @@ describe("save funnel", () => {
 
     type(view, "X");
     await flushMicro();
+    const started = Date.now();
     const closing = closeTab(pane.id, t.id);
-    await vi.advanceTimersByTimeAsync(DOC_FLUSH_TIMEOUT_MS + 50);
+    await vi.dynamicImportSettled();
+    // The close starts no save of a tab its session owns: it waits on the
+    // session within its drain, and the question at the drain's bound names
+    // the edits as not confirmed, with no save said to be running.
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     expect(confirmState.open).toBe(true);
-    expect(confirmState.message).toContain("Save unconfirmed: reconnecting. Your text is still in this tab.");
+    expect(confirmState.message).toBe("a.md holds edits that are not confirmed saved. They will be lost.");
     resolveConfirm(false);
     await closing;
+    // No save was held, so none says why past the session's own bound.
+    await vi.advanceTimersByTimeAsync(started + DOC_FLUSH_TIMEOUT_MS + 50 - Date.now());
+    expect(readTab(t.id)!.saveError ?? null).toBeNull();
 
     expect(write).not.toHaveBeenCalled();
     expect(readTab(t.id)).toBeDefined();
@@ -4049,6 +4057,16 @@ describe("a document released with a push of its own landed and not yet written"
     await saveTab(tab);
   }
 
+  /// A close of the tab the person goes through with: the text the server
+  /// may hold unwritten keeps the tab at risk, so the close asks, and Close
+  /// without saving is the answer.
+  async function closedWhenAsked(close: () => Promise<unknown>): Promise<void> {
+    const closing = close();
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    resolveConfirm(true);
+    await closing;
+  }
+
   test.each([
     ["a classic save of its text lands", classicSave],
     [
@@ -4059,8 +4077,8 @@ describe("a document released with a push of its own landed and not yet written"
         await reloadTabFromDisk(tab.id);
       },
     ],
-    ["it closes", (tab: FileTab) => closeTab("pane-test", tab.id)],
-    ["its pane closes", async () => void (await closePane("pane-test"))],
+    ["it closes", (tab: FileTab) => closedWhenAsked(() => closeTab("pane-test", tab.id))],
+    ["its pane closes", () => closedWhenAsked(() => closePane("pane-test"))],
   ])("the tab stays protected with nothing on its save line until %s", async (_end, end) => {
     const tab = await releasedAfterEcho();
     const released = kept(tab);
@@ -4122,11 +4140,13 @@ describe("a document released with a push of its own landed and not yet written"
     expect(kept(tab)).toEqual({ local: false, needed: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, marked: true, saved: true });
   });
 
-  test("a release that lingers past its pane's close keeps nothing for the closed tab", async () => {
+  test("a release that lingers into its pane's close keeps nothing for the closed tab", async () => {
     vi.useFakeTimers();
     const { tab, cleanup } = await echoed();
     releaseDocSession(tab.id);
-    await closePane("pane-test");
+    // The close waits on the lingering session, whose landed push keeps the
+    // tab at risk, then asks.
+    await closedWhenAsked(() => closePane("pane-test"));
     vi.advanceTimersByTime(DOC_RELEASE_LINGER_MS);
     cleanup();
 

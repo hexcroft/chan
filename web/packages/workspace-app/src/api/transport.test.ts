@@ -12,6 +12,7 @@ import {
   openWatch,
   setSocketFactory,
 } from "./transport";
+import { setMobileRecoveryEventBridge, type MobileRecoveryStatePayload } from "./mobileRecovery";
 
 afterEach(() => {
   setFetchImpl(null);
@@ -400,5 +401,94 @@ describe("the answer deadline", () => {
     const error = await atDeadline(() => api.listDrafts());
     expect(error).not.toBeInstanceOf(UncertainOutcomeError);
     expect(error).toEqual(new ApiError(0, "request timed out after 10000 ms: GET /api/drafts"));
+  });
+});
+
+describe("the event watch across a replaced transport", () => {
+  class WatchSocket {
+    readyState = 0;
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((m: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    sent: string[] = [];
+    send(data: string): void {
+      this.sent.push(data);
+    }
+    close(): void {
+      this.closed = true;
+      this.readyState = 3;
+    }
+    open(): void {
+      this.readyState = 1;
+      this.onopen?.();
+    }
+  }
+
+  let recoveryHandler: ((payload: MobileRecoveryStatePayload) => void) | null = null;
+  // The host counts replacements for the page's whole life, so each one told
+  // here is newer than any told before.
+  let told = 0;
+  function replaced(): void {
+    told += 1;
+    recoveryHandler?.({
+      phase: "ready",
+      sequence: 50_000 + told,
+      replaced: true,
+      affectsCurrentPage: true,
+      replacementGeneration: 50_000 + told,
+    });
+  }
+
+  test("a replaced transport retires an open watch socket and its redial still dialing, at once, and the socket that opens subscribes again", () => {
+    vi.useFakeTimers();
+    setMobileRecoveryEventBridge((handler) => {
+      recoveryHandler = handler;
+      return Promise.resolve(() => {
+        if (recoveryHandler === handler) recoveryHandler = null;
+      });
+    });
+    const sockets: WatchSocket[] = [];
+    setSocketFactory(() => {
+      const socket = new WatchSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    });
+    const events: unknown[] = [];
+    const opens = vi.fn();
+    const watch = openWatch((e) => events.push(e), undefined, opens, "w-replaced");
+    try {
+      const s0 = sockets[0]!;
+      s0.open();
+      expect(opens).toHaveBeenCalledTimes(1);
+
+      replaced();
+      expect(s0.closed).toBe(true);
+      expect(sockets).toHaveLength(2);
+      // The retired socket's late frame reaches nothing.
+      s0.onmessage?.({ data: JSON.stringify({ type: "fs", path: "late" }) });
+      expect(events).toEqual([]);
+
+      // A newer replacement while the redial is still dialing retires it too.
+      const s1 = sockets[1]!;
+      replaced();
+      expect(s1.closed).toBe(true);
+      expect(sockets).toHaveLength(3);
+
+      const s2 = sockets[2]!;
+      s2.open();
+      expect(opens).toHaveBeenCalledTimes(2);
+      s2.onmessage?.({ data: JSON.stringify({ type: "fs", path: "fresh" }) });
+      expect(events).toEqual([{ type: "fs", path: "fresh" }]);
+    } finally {
+      watch.close();
+      setSocketFactory(null);
+      vi.useRealTimers();
+    }
+
+    // A closed watch hears no replacement.
+    replaced();
+    expect(sockets).toHaveLength(3);
   });
 });

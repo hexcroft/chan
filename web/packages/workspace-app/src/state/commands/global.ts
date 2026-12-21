@@ -42,6 +42,7 @@ import {
 } from "../tabs.svelte";
 import { flushAndCloseWindow, flushAndHideWindow } from "../closeConfirm.svelte";
 import "../windowReload";
+import { reloadWindowFromMenu } from "../menuReload";
 import { canHideNativeWindow, isTauriDesktop, openNewWindow, openWebInspector, reloadWindow } from "../../api/desktop";
 import { showTransfers, transfers } from "../transfers.svelte";
 import { uploadRequestCount } from "../uploadRequest.svelte";
@@ -274,6 +275,10 @@ registerCommands([
   {
     // Shares the SHORTCUTS id so the launcher row renders its chord read
     // only. reloadWindow works on web (location.reload) and desktop (IPC).
+    // A reload the app refuses rejects: run from its row, the launcher
+    // reports the failure as it does any command's. Run by a chord the user
+    // assigned, nothing waits on it, so the status bar says why and keeps
+    // saying it, as for the built-in chord.
     id: "app.window.reload",
     title: "Reload window",
     category: "Global",
@@ -282,7 +287,7 @@ registerCommands([
     requirement: "any",
     keywords: ["Reload", "refresh", "window"],
     available: () => true,
-    run: () => reloadWindow(),
+    run: (_arg, via) => (via === "chord" ? reloadWindowFromMenu() : reloadWindow()),
   },
   {
     // Desktop-only: on web the browser owns DevTools and openWebInspector

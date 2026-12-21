@@ -70,13 +70,13 @@ import {
   allPaneTabs,
   buildSplitGrid,
   cancelMissingFileCheck,
+  closeFromCli,
   closePane,
   closeTab,
   conflictDialog,
   consumeLastMovedOutSession,
   draftCloseState,
   equalizePane,
-  flushTabEdits,
   focusPane,
   hasAnyTab,
   hasBrowserTab,
@@ -133,6 +133,7 @@ import {
   type Tab,
   type TerminalGraft,
   type TerminalTab,
+  type CliCloseReport,
 } from "./tabs.svelte";
 import { isTmuxLayoutNode, tmuxLayoutToSer } from "./tmuxLayout";
 import { setTmuxLayout } from "./tmuxWindowSize.svelte";
@@ -160,7 +161,6 @@ import {
   supportsNativeWindowClose,
   openReverseTunnel,
   requestCloseWindow,
-  returnMobileToComputersIfSupported,
   runDesktopDownload,
   runDesktopUpload,
   writeClipboardText,
@@ -210,6 +210,9 @@ import { cancelGraphRefresh, graphData, noteGraphChanged, reloadGraph } from "./
 import { forgetLinkKinds, forgetLinkKindsAtFrame } from "../editor/widgets/wikilink";
 import { chanFetch, withTokenQuery } from "../api/transport";
 import { closeConfirmState } from "./closeConfirm.svelte";
+import { closeBarrierRefuses } from "./closeBarrier.svelte";
+import { requestHostWindowClose, returnToComputersForced } from "./closePreflight.svelte";
+import { mayMutateServerBeforeHost } from "./closePreflightRegistration";
 import { confirmState, uiConfirm } from "./confirm.svelte";
 import { applyEditorToolPreferences } from "./editorTools.svelte";
 import {
@@ -1856,9 +1859,30 @@ function paneByIdOrActive(paneId: string | null | undefined): LeafNode | null {
   return node && node.kind === "leaf" ? node : null;
 }
 
+/// What a `cs pane` op touches, for the close barrier: the panes it names,
+/// and the lifetimes of the file tabs it would close. `close_all` touches
+/// every pane.
+function paneExecTouch(op: PaneExecOp): { panes: string[]; lifetimes: string[]; pageWide: boolean } {
+  if (op.kind === "close_all") return { panes: [], lifetimes: [], pageWide: true };
+  const p = paneByIdOrActive(op.pane_id);
+  const panes = p ? [p.id] : [];
+  let closing: readonly Tab[] = [];
+  if (op.kind === "swap") {
+    const other = paneByIdOrActive(op.other_pane_id);
+    if (other) panes.push(other.id);
+  } else if (op.kind === "close_tab" && p) {
+    const tabId = op.tab_id ?? paneActiveTabId(p);
+    closing = allPaneTabs(p).filter((t) => t.id === tabId);
+  } else if (op.kind === "close_pane" && p) {
+    closing = allPaneTabs(p);
+  }
+  const lifetimes = closing.flatMap((t) => (t.kind === "file" ? [t.tabLifetimeId] : []));
+  return { panes, lifetimes, pageWide: false };
+}
+
 /// The `op` payload of a `pane_exec` window_command (internally tagged on
 /// `kind`, mirroring the wire `PaneOp`).
-type PaneExecOp =
+export type PaneExecOp =
   | { kind: "focus"; pane_id: string; side?: PaneSide | null }
   | { kind: "split"; pane_id?: string | null; dir: "right" | "bottom"; focus?: boolean }
   | { kind: "resize"; pane_id?: string | null; delta: number }
@@ -1868,27 +1892,44 @@ type PaneExecOp =
   | { kind: "close_pane"; pane_id?: string | null; force?: boolean }
   | { kind: "close_all"; force?: boolean };
 
-type PaneExecResult = {
+export type PaneExecResult = {
   ok: boolean;
   summary: string;
   blocked: { tab: string; reason: string }[];
+  /// The tabs a close that did not fully apply did close.
+  closed?: string[];
+  /// The shells whose close was sent with no answer by the end of the
+  /// close's time.
+  unconfirmed?: string[];
   paneId?: string;
   activeSide?: PaneSide;
 };
 
 /// Apply a `cs pane` exec op to the live `layout` and return the result the
-/// CLI prints. Focus / split / resize mutate the layout directly; close ops
-/// pre-check the dirty/live blocker on PUBLIC fields and, without `force`,
-/// report the blocked tabs instead of closing (no UI dialog, since this is
-/// a scripted command). Without `force` they first commit each tab's
+/// CLI prints. Focus / split / resize mutate the layout directly. A close
+/// (`close_tab`, `close_pane`, `close_all`) runs as one close of the page's
+/// close controller within `LOCAL_DRAIN_MS` of `receivedAt`, the page's
+/// receipt of the command, with no UI dialog, since this is a scripted
+/// command (`closeFromCli`): the drain first reads and sends each tab's
 /// buffered input, so a drawing's stroke still waiting for its serialize is
-/// counted as unsaved. Once nothing blocks them, `closeTab`/`closePane` run
-/// with `{ force: true }` either way, so the SPA's own confirm is bypassed.
-/// A pane's close releases its tabs' live sessions at once only when the
-/// command itself carries `force`: without it the sessions linger, so what
-/// a live board takes after the check still reaches its authority.
-async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
+/// counted, and waits on the live sessions within that budget. Without
+/// `force` a tab the blocker on PUBLIC fields names (`paneCloseBlock`), or
+/// one the close holds at risk, is reported blocked and nothing closes. The
+/// reply lists what closed, what was blocked and why, and the shells whose
+/// close was sent with no answer yet. A pane's close releases its tabs' live
+/// sessions at once only when the command itself carries `force`: without
+/// it the sessions linger, so what a live board takes after the check still
+/// reaches its authority.
+///
+/// While a close holds the close barrier over what the op names (its panes,
+/// the lifetimes of the file tabs it closes, every pane for `close_all`), the
+/// op does nothing and answers not ok, unless it is a step of that close
+/// (`byOp`).
+export async function applyPaneExec(op: PaneExecOp, byOp?: string, receivedAt = Date.now()): Promise<PaneExecResult> {
   const blocked: { tab: string; reason: string }[] = [];
+  if (closeBarrierRefuses(paneExecTouch(op), byOp)) {
+    return { ok: false, summary: "a close is in progress", blocked };
+  }
   switch (op.kind) {
     case "focus": {
       const p = paneByIdOrActive(op.pane_id);
@@ -1911,12 +1952,13 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
         op.dir === "right" ? "row" : "column",
         "after",
         op.focus === true,
+        byOp,
       );
       if (!paneId) return { ok: false, summary: "split limit reached", blocked };
       // Same rule as the Hybrid Nav split: a window with no workspace has no
       // welcome surface, so the new pane gets a terminal rather than sitting
       // blank.
-      if (!windowCaps.workspace) openTerminalInPane(paneId, { focus: op.focus === true });
+      if (!windowCaps.workspace) openTerminalInPane(paneId, { focus: op.focus === true, byOp });
       return {
         ok: true,
         summary: `split pane ${p.id} ${op.dir}`,
@@ -1974,57 +2016,93 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
       const tabId = op.tab_id ?? paneActiveTabId(p);
       const tab = tabId ? allPaneTabs(p).find((t) => t.id === tabId) : undefined;
       if (!tab) return { ok: false, summary: "no tab to close", blocked };
-      if (!op.force) flushTabEdits([tab]);
-      const reason = paneCloseBlock(tab);
-      if (reason && !op.force) {
-        blocked.push({ tab: paneTabTitle(tab), reason });
-        return { ok: false, summary: "blocked 1 tab", blocked };
+      // A step of the close that holds the page runs under that close.
+      if (byOp !== undefined) {
+        await closeTab(p.id, tab.id, { force: true, byOp });
+        return { ok: true, summary: "closed 1 tab", blocked };
       }
-      await closeTab(p.id, tab.id, { force: true });
-      return { ok: true, summary: "closed 1 tab", blocked };
+      const report = await closeFromCli({
+        tabIds: [tab.id],
+        paneIds: [],
+        force: op.force === true,
+        detach: true,
+        receivedAt,
+        blockReason: paneCloseBlock,
+      });
+      return cliCloseResult(report, "closed 1 tab", "blocked 1 tab");
     }
     case "close_pane": {
       const p = paneByIdOrActive(op.pane_id);
       if (!p)
         return { ok: false, summary: `no such pane ${op.pane_id ?? layout.activePaneId}`, blocked };
-      if (!op.force) flushTabEdits(allPaneTabs(p));
-      collectBlocks(allPaneTabs(p), op.force, blocked);
-      if (blocked.length)
-        return { ok: false, summary: `blocked ${blocked.length} tab(s)`, blocked };
-      await closePane(p.id, { force: true, linger: !op.force });
-      return { ok: true, summary: `closed pane ${p.id}`, blocked };
+      if (byOp !== undefined) {
+        await closePane(p.id, { force: true, linger: !op.force, byOp });
+        return { ok: true, summary: `closed pane ${p.id}`, blocked };
+      }
+      const report = await closeFromCli({
+        tabIds: allPaneTabs(p).map((t) => t.id),
+        paneIds: [p.id],
+        force: op.force === true,
+        detach: op.force === true,
+        receivedAt,
+        blockReason: paneCloseBlock,
+      });
+      return cliCloseResult(report, `closed pane ${p.id}`, `blocked ${report.blocked.length} tab(s)`);
     }
     case "close_all": {
       const panes = paneLeaves();
-      if (!op.force) flushTabEdits(panes.flatMap((p) => allPaneTabs(p)));
-      for (const p of panes) collectBlocks(allPaneTabs(p), op.force, blocked);
-      if (blocked.length)
-        return { ok: false, summary: `blocked ${blocked.length} tab(s)`, blocked };
-      let closed = 0;
-      for (const id of panes.map((p) => p.id)) {
-        const node = layout.nodes[id];
-        if (node && node.kind === "leaf") {
-          closed += allPaneTabs(node).length;
-          await closePane(id, { force: true, linger: !op.force });
+      if (byOp !== undefined) {
+        let closed = 0;
+        for (const id of panes.map((p) => p.id)) {
+          const node = layout.nodes[id];
+          if (node && node.kind === "leaf") {
+            closed += allPaneTabs(node).length;
+            await closePane(id, { force: true, linger: !op.force, byOp });
+          }
         }
+        return { ok: true, summary: `closed ${closed} tab(s)`, blocked };
       }
-      return { ok: true, summary: `closed ${closed} tab(s)`, blocked };
+      const report = await closeFromCli({
+        tabIds: panes.flatMap((p) => allPaneTabs(p).map((t) => t.id)),
+        paneIds: panes.map((p) => p.id),
+        force: op.force === true,
+        detach: op.force === true,
+        receivedAt,
+        blockReason: paneCloseBlock,
+      });
+      return cliCloseResult(report, `closed ${report.closed.length} tab(s)`, `blocked ${report.blocked.length} tab(s)`);
     }
   }
 }
 
-/// Append each blocked tab in `tabs` (a dirty/live tab without `force`) to
-/// `blocked`. A no-op when `force` is set.
-function collectBlocks(
-  tabs: Tab[],
-  force: boolean | undefined,
-  blocked: { tab: string; reason: string }[],
-): void {
-  if (force) return;
-  for (const tab of tabs) {
-    const reason = paneCloseBlock(tab);
-    if (reason) blocked.push({ tab: paneTabTitle(tab), reason });
+/// The reply of a `cs pane close`: `closedSummary` when everything closed,
+/// `blockedSummary` when nothing did and something blocked, and otherwise
+/// what closed, what was blocked and the shells whose close got no answer.
+/// A forced close adds the recovery copies it could not store. The lists of
+/// closed and unconfirmed tabs ride along when they hold any.
+function cliCloseResult(report: CliCloseReport, closedSummary: string, blockedSummary: string): PaneExecResult {
+  if (report.busy) return { ok: false, summary: "a close is in progress", blocked: [] };
+  const ok = report.blocked.length === 0 && report.unconfirmed.length === 0;
+  const parts: string[] = [];
+  if (ok) parts.push(closedSummary);
+  else if (report.closed.length === 0 && report.unconfirmed.length === 0) parts.push(blockedSummary);
+  else {
+    if (report.closed.length > 0) parts.push(`closed ${report.closed.length} tab(s)`);
+    if (report.blocked.length > 0) parts.push(`blocked ${report.blocked.length} tab(s)`);
+    if (report.unconfirmed.length > 0) {
+      parts.push(`closing ${report.unconfirmed.join(", ")} was sent with no answer yet`);
+    }
   }
+  if (report.copyFailures.length > 0) {
+    parts.push(`recovery copy not kept for ${report.copyFailures.map((f) => `${f.tab} (${f.reason})`).join(", ")}`);
+  }
+  return {
+    ok,
+    summary: parts.join("; "),
+    blocked: report.blocked,
+    ...(report.closed.length > 0 && !ok ? { closed: report.closed } : {}),
+    ...(report.unconfirmed.length > 0 ? { unconfirmed: report.unconfirmed } : {}),
+  };
 }
 
 /// Answer a `cs pane <exec>` request: apply the op to the live layout and
@@ -2032,9 +2110,10 @@ function collectBlocks(
 /// thrown error is reported as a failed result rather than dropped, so the
 /// CLI always gets a reply (or times out).
 async function respondPaneExec(requestId: string, op: PaneExecOp): Promise<void> {
+  const receivedAt = Date.now();
   let result: PaneExecResult;
   try {
-    result = await applyPaneExec(op);
+    result = await applyPaneExec(op, undefined, receivedAt);
   } catch (e) {
     result = {
       ok: false,
@@ -2304,9 +2383,10 @@ function handleLibraryWindowDiscard(): void {
     discardWindowSessionLocal();
   }
   // The native desktop follows its window watcher; the phone returns to
-  // Computers and a plain browser raises the leader-close cover.
+  // Computers without asking the page, since the server already discarded
+  // the window, and a plain browser raises the leader-close cover.
   if (isTauriDesktop()) {
-    void returnMobileToComputersIfSupported();
+    void returnToComputersForced({ reason: "window_discarded", windowId: sessionWindowId() });
     return;
   }
   markWindowDiscarded();
@@ -2322,9 +2402,10 @@ async function handleWindowCommand(raw: unknown): Promise<void> {
   if (frame.command === "window_hidden") {
     // The leader hid this window (its record persists, hidden). Raise the
     // "hidden by the leader" overlay on the web, or return chan-ios's single
-    // webview to Computers; multi-window desktop follows its watcher.
+    // webview to Computers without asking the page, since the server already
+    // hid it; multi-window desktop follows its watcher.
     if (isTauriDesktop()) {
-      void returnMobileToComputersIfSupported();
+      void returnToComputersForced({ reason: "window_hidden", windowId: frame.window_id });
       return;
     }
     markWindowHidden();
@@ -4937,6 +5018,12 @@ export async function closeEmptiedWindow(opts: {
     nativeEmptyRetained = true;
     const { requestNativeWindowClose } = await import("./closeConfirm.svelte");
     if (await requestNativeWindowClose({ moved: opts.movedOut ? { session: opts.movedOut.session ?? null } : null })) return;
+  }
+  // On a phone or in a standalone terminal the host owns the close, even
+  // when the window is empty. A stay must keep the session and move marker.
+  if (!mayMutateServerBeforeHost()) {
+    await requestHostWindowClose();
+    return;
   }
   consumeLastMovedOutSession();
   const runDiscard = opts.discard ?? discardWindowSession;

@@ -31,11 +31,11 @@
     isTauriDesktop,
     readClipboardText,
     readDroppedPaths,
-    reloadWindow,
     writeClipboardText,
     writePrimarySelection,
   } from "../api/desktop";
   import { isOsFileDrag, shellEscapePaths } from "../state/fileDropGuard";
+  import { reloadWindowFromMenu } from "../state/menuReload";
   import { resolveTerminalColors } from "../state/paneColor";
   import {
     chordFor,
@@ -1256,7 +1256,10 @@
   }
 
   async function start(): Promise<void> {
-    if (!host || opened) return;
+    // A start runs a tick after it is asked for. A tab that left the layout
+    // meanwhile (closed, or moved to another window) reads as undefined
+    // until the list drops this view: there is nothing to start.
+    if (!host || opened || !tab) return;
     const attempt = ++startAttempt;
     // A teardown, a restart, a retry or a close since this call began.
     const overtaken = () => attempt !== startAttempt || !host || opened !== null;
@@ -3812,7 +3815,7 @@
           onRetry={loadFailure.final ? undefined : retryLoad}
           retryLabel="Retry"
           reloadLabel={commandTitle("app.window.reload")}
-          onReload={() => void reloadWindow()}
+          onReload={() => void reloadWindowFromMenu()}
           closeLabel={tabLabel(tab)}
           onClose={() => void closeTab(paneId, tab.id)}
         />

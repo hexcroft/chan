@@ -113,7 +113,10 @@
     updateRestarting = true;
     updateError = null;
     try {
-      await restartDesktopAfterUpdate();
+      const { outcome } = await restartDesktopAfterUpdate();
+      // A restart the user called off (Keep editing) or one already under way
+      // leaves the dialog as it was, with nothing to report.
+      if (outcome !== "proceeding") updateRestarting = false;
     } catch (e) {
       updateRestarting = false;
       // A Tauri command's Err(String) rejects with the bare string, not an

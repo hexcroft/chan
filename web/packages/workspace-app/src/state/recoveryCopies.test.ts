@@ -5,7 +5,8 @@
 // it arms the doubt, what a wake check does with a copy id the page lost or
 // the browser took back, what uncaptured editor input does to the status,
 // what `preds` keeps naming, how a page with no lock manager or a failed one
-// writes, and what the 7-day TTL at app load removes.
+// writes, what the 7-day TTL at app load removes, and what a close's discard
+// removes and which writers its fence stops.
 //
 // Each page is loaded through `openPage` (fresh module instances over the one
 // jsdom localStorage and one FakeLockManager), with fake timers for the
@@ -39,6 +40,7 @@ import {
 } from "../__tests__/recoveryHarness";
 import type { FileResponse } from "../api/types";
 import { copyKey, copyPathPrefix, parseCopyKey, RECOVERY_BUDGET_UNITS } from "./recoveryCodec";
+import type { DiscardCommit, VerifiedTarget } from "./recoveryCopies.svelte";
 import type { FileTab } from "./tabs.svelte";
 
 const PATH = "notes/a.md";
@@ -1165,6 +1167,31 @@ describe("uncaptured input", () => {
     });
   });
 
+  test("inputUncaptured reads the record beside a refusal the status names and before the lifetime starts, reading no storage, until a hold reads the input", async () => {
+    const { p } = await proved();
+    register(p, () => true);
+    type(p, "typed");
+    writeFault = (k) => (k.startsWith("chan:recovery:") ? quota() : undefined);
+    p.copies.flushEditsToRecovery();
+    const opened = p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED });
+    p.harness.resetLayout([tab(p), opened]);
+    p.copies.noteInputHold("t2", true);
+    const mark = ops.length;
+    const readMark = reads.length;
+    const held = [p.copies.inputUncaptured(life(p)), p.copies.inputUncaptured(opened.tabLifetimeId)];
+    const touched = { ops: ops.slice(mark), reads: reads.slice(readMark) };
+    const failures = [status(p).failure, p.copies.copyStatus(opened.tabLifetimeId).failure];
+    p.copies.noteInputHold("t1", false);
+    p.copies.noteInputHold("t2", false);
+
+    expect({
+      held,
+      touched,
+      failures,
+      read: [p.copies.inputUncaptured(life(p)), p.copies.inputUncaptured(opened.tabLifetimeId)],
+    }).toEqual({ held: [true, true], touched: { ops: [], reads: [] }, failures: ["quota", null], read: [false, false] });
+  });
+
   test("a tab whose input stays unread and whose copy is current writes no doubt copy at a trailing freeze", async () => {
     const { p } = await proved();
     register(p, () => true);
@@ -1478,5 +1505,795 @@ describe("a hub tab", () => {
     p.flush();
 
     expect({ end, queued: queued > 0, needed: status(p).needed, keys: keysOf() }).toEqual({ end: "created", queued: true, needed: false, keys: [] });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A close's discard: the page frozen for one close operation, its targets
+// read, then committed in one turn, as the close's controller runs them.
+
+describe("a close's discard", () => {
+  const OP = "op-1";
+  const DOC = "doc-1";
+  const THIRD = "notes/third.md";
+
+  /// The close controller as a page's registry reads it: the operation the
+  /// page is frozen for (null: not frozen), and the lifetimes its barrier
+  /// covers.
+  interface Barrier {
+    frozen: { operationId: string; documentId: string } | null;
+    covers: (lifetime: string) => boolean;
+  }
+
+  function freezeFor(p: Page, operationId = OP, documentId = DOC): Barrier {
+    const barrier: Barrier = { frozen: { operationId, documentId }, covers: () => false };
+    p.copies.registerCloseBarrier({ frozenFor: () => barrier.frozen, covers: (l) => barrier.covers(l) });
+    return barrier;
+  }
+
+  function targetsOf(p: Page, ids: string[] = ["t1"], op = OP): VerifiedTarget[] {
+    return p.copies.prepareDiscard(op, ids.map((id) => life(p, id)));
+  }
+
+  test("a save settling after a freeze keeps the copy the host was promised", async () => {
+    const { p, key } = await proved();
+    const before = localStorage.getItem(key);
+    const barrier = freezeFor(p);
+    barrier.covers = (id) => id === life(p);
+    tab(p).saved = tab(p).content;
+    await settle(p);
+    expect(before).not.toBeNull();
+    expect(localStorage.getItem(key)).toBe(before);
+  });
+
+  /// Reads the targets of the tabs `ids` and commits their discard now.
+  function discard(p: Page, ids: string[] = ["t1"], op = OP): DiscardCommit {
+    return p.copies.commitDiscard(op, DOC, p.copies.documentEditRevision(), targetsOf(p, ids, op));
+  }
+
+  /// Tabs of PATH, OTHER and THIRD (t1, t2, t3) holding `texts`, each copy
+  /// written and proved under its protected key.
+  async function provedTabs(...texts: string[]): Promise<{ p: Page; keys: string[] }> {
+    const paths = [PATH, OTHER, THIRD];
+    const p = await load();
+    seat(p, ...texts.map((content, i) => ({ id: `t${i + 1}`, path: paths[i], content })));
+    await settle(p);
+    vi.advanceTimersByTime(500);
+    await settle(p);
+    return { p, keys: texts.map((text, i) => keyHolding(text, paths[i])) };
+  }
+
+  /// A proved tab of PATH whose copy a close discarded: frozen for OP, its
+  /// key removed and its lifetime fenced.
+  async function discarded(): Promise<{ p: Page; key: string; value: string; targets: VerifiedTarget[]; barrier: Barrier }> {
+    const { p, key } = await proved();
+    const value = localStorage.getItem(key)!;
+    const barrier = freezeFor(p);
+    const targets = targetsOf(p);
+    const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+    expect(commit).toEqual({ aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] });
+    return { p, key, value, targets, barrier };
+  }
+
+  function removedSince(mark: number): string[] {
+    return ops.slice(mark).filter((o) => o.op === "remove").map((o) => o.key).sort();
+  }
+
+  describe("prepareDiscard", () => {
+    test("reads each open target as it stands, names no key whose proof the text outran, skips one not open, and writes, removes and fences nothing", async () => {
+      const { p, keys } = await provedTabs("first", "second");
+      type(p, "typed one");
+      p.copies.storeCopyNow(life(p));
+      type(p, "typed after its write", "t2");
+      const mark = ops.length;
+      const targets = p.copies.prepareDiscard(OP, [life(p), life(p, "t2"), "not-open"]);
+
+      expect({
+        targets,
+        touched: ops.slice(mark),
+        fenced: [p.copies.isWriteFenced(life(p)), p.copies.isWriteFenced(life(p, "t2"))],
+      }).toEqual({
+        targets: [
+          { tabId: "t1", tabLifetimeId: life(p), localEditRevision: 1, copyId: idOf(keys[0]!), storageKey: keys[0], revision: stored(keys[0]!)!.gen },
+          { tabId: "t2", tabLifetimeId: life(p, "t2"), localEditRevision: 1, copyId: idOf(keys[1]!), storageKey: null, revision: stored(keys[1]!)!.gen },
+        ],
+        touched: [],
+        fenced: [false, false],
+      });
+    });
+
+    test("reads a tab opened in this turn, before its lifetime starts here, with no copy id, no key and generation 0; its discard fences it, and its lifetime then writes nothing", async () => {
+      const { p } = await provedTabs("first");
+      const opened = p.harness.fileTab({ id: "t2", path: OTHER, content: "unsaved second", saved: SAVED });
+      p.harness.resetLayout([tab(p), opened]);
+      const targets = p.copies.prepareDiscard(OP, [opened.tabLifetimeId]);
+      freezeFor(p);
+      const mark = ops.length;
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      await settle(p);
+      vi.advanceTimersByTime(500);
+      await settle(p);
+
+      expect({
+        targets,
+        commit,
+        touched: ops.slice(mark),
+        fenced: p.copies.isWriteFenced(opened.tabLifetimeId),
+        needed: status(p, "t2").needed,
+      }).toEqual({
+        targets: [{ tabId: "t2", tabLifetimeId: opened.tabLifetimeId, localEditRevision: 0, copyId: null, storageKey: null, revision: 0 }],
+        commit: { aborted: null, results: [{ tabLifetimeId: opened.tabLifetimeId, status: "success" }] },
+        touched: [],
+        fenced: true,
+        needed: true,
+      });
+    });
+
+    test("names for each target the copy fields copyFieldsOf reads, which reads no storage and records no read, so a read of them before the commit leaves it to go through", async () => {
+      const { p, keys } = await provedTabs("first", "second");
+      type(p, "typed after its write", "t2");
+      const opened = p.harness.fileTab({ id: "t3", path: THIRD, content: "unsaved third", saved: SAVED });
+      p.harness.resetLayout([tab(p), tab(p, "t2"), opened]);
+      const ids = [life(p), life(p, "t2"), opened.tabLifetimeId];
+      freezeFor(p);
+      const targets = p.copies.prepareDiscard(OP, ids);
+      const mark = ops.length;
+      const readMark = reads.length;
+      const fields = [...ids, "not-open"].map((id) => p.copies.copyFieldsOf(id));
+      const touched = { ops: ops.slice(mark), reads: reads.slice(readMark) };
+      const expected = [
+        { copyId: idOf(keys[0]!), storageKey: keys[0], revision: stored(keys[0]!)!.gen },
+        { copyId: idOf(keys[1]!), storageKey: null, revision: stored(keys[1]!)!.gen },
+        { copyId: null, storageKey: null, revision: 0 },
+        { copyId: null, storageKey: null, revision: 0 },
+      ];
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+
+      expect({
+        fields,
+        targets: targets.map(({ copyId, storageKey, revision }) => ({ copyId, storageKey, revision })),
+        touched,
+        commit: commit.aborted,
+      }).toEqual({
+        fields: expected,
+        targets: expected.slice(0, 3),
+        touched: { ops: [], reads: [] },
+        commit: null,
+      });
+    });
+  });
+
+  describe("commitDiscard", () => {
+    test("removes the target's proved key and a superseded key it left to remove, fences only it, and leaves another tab's copy, another page's copy of its file and a not-chosen copy", async () => {
+      const p = await load();
+      seat(p, { content: "one" }, { id: "t2", path: OTHER, content: "second" });
+      p.copies.storeCopyNow(life(p));
+      const early = keyHolding("one");
+      removeFault = (k) => k === early;
+      await settle(p);
+      vi.advanceTimersByTime(500);
+      await settle(p);
+      removeFault = null;
+      const late = keysOf().find((k) => form(k) === "protected")!;
+      const sibling = keyHolding("second", OTHER);
+      const siblingBytes = localStorage.getItem(sibling);
+      const left = keysOf();
+      const foreign = plantText({ path: PATH, id: "page-b", keyGen: 1, text: "another page's text" });
+      const notChosen = plantText({ path: PATH, id: "page-c", keyGen: 1, text: "the text not chosen", kind: "not-chosen" });
+      freezeFor(p);
+      const mark = ops.length;
+      const commit = discard(p);
+
+      expect({
+        left: [...left].sort(),
+        commit,
+        removed: removedSince(mark),
+        written: writesSince(mark),
+        keys: keysOf(),
+        sibling: localStorage.getItem(sibling) === siblingBytes,
+        fenced: [p.copies.isWriteFenced(life(p)), p.copies.isWriteFenced(life(p, "t2"))],
+        status: { needed: status(p).needed, stored: status(p).stored },
+      }).toEqual({
+        left: [early, late].sort(),
+        commit: { aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] },
+        removed: [early, late].sort(),
+        written: [],
+        keys: [foreign, notChosen].sort(),
+        sibling: true,
+        fenced: [true, false],
+        status: { needed: true, stored: false },
+      });
+    });
+
+    test("removes the key of the last text storage kept when a later write of the tab was refused", async () => {
+      const { p, key } = await proved();
+      writeFault = (k) => (k.startsWith("chan:recovery:") ? quota() : undefined);
+      type(p, "typed, then refused");
+      const refused = p.copies.storeCopyNow(life(p));
+      writeFault = null;
+      freezeFor(p);
+      const mark = ops.length;
+      const commit = discard(p);
+
+      expect({
+        refused: { stored: refused.stored, failure: refused.failure },
+        commit,
+        removed: removedSince(mark),
+        keys: keysOf(),
+      }).toEqual({
+        refused: { stored: false, failure: "quota" },
+        commit: { aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] },
+        removed: [key],
+        keys: [],
+      });
+    });
+
+    test("removes a doubt key its lifetime still names in preds, and leaves a lost id's key it names to that id's holder", async () => {
+      const { p, key: lost } = await proved();
+      const lostBytes = localStorage.getItem(lost);
+      pagehide(p, true);
+      manager.release(`chan:copy:${idOf(lost)}`);
+      holdName(manager, "w", `chan:copy:${idOf(lost)}`);
+      pageshow(p, true);
+      await settle(p);
+      pagehide(p, true);
+      type(p, "typed while in doubt");
+      freeze(p);
+      const doubtKey = keyHolding("typed while in doubt");
+      removeFault = (k) => k === doubtKey;
+      pageshow(p, true);
+      await settle(p);
+      removeFault = null;
+      const current = keysOf().find((k) => k !== lost && k !== doubtKey)!;
+      const names = predKeys(current).map((x) => x.key).sort();
+      freezeFor(p);
+      const mark = ops.length;
+      const commit = discard(p);
+
+      expect({
+        names,
+        commit: commit.results.map((r) => r.status),
+        removed: removedSince(mark),
+        lost: localStorage.getItem(lost) === lostBytes,
+        holder: manager.holder(`chan:copy:${idOf(lost)}`),
+        keys: keysOf(),
+      }).toEqual({
+        names: [doubtKey, lost].sort(),
+        commit: ["success"],
+        removed: [current, doubtKey].sort(),
+        lost: true,
+        holder: "w",
+        keys: [lost],
+      });
+    });
+
+    test.each([
+      ["whose tab closed since the targets were read", (p: Page, targets: VerifiedTarget[]): VerifiedTarget[] => {
+        p.harness.resetLayout([tab(p)]);
+        p.flush();
+        return targets;
+      }],
+      ["that was never open on the page", (_p: Page, targets: VerifiedTarget[]): VerifiedTarget[] => [
+        targets[0]!,
+        { tabId: "t9", tabLifetimeId: "never-open", localEditRevision: 0, copyId: null, storageKey: null, revision: 0 },
+      ]],
+    ])("a second target %s makes the commit stale: the first target's keys stay, and nothing is fenced", async (_name, change) => {
+      const { p, keys } = await provedTabs("first", "second");
+      const bytes = localStorage.getItem(keys[0]!);
+      freezeFor(p);
+      const targets = change(p, targetsOf(p, ["t1", "t2"]));
+      const mark = ops.length;
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+
+      expect({
+        commit,
+        touched: ops.slice(mark),
+        first: localStorage.getItem(keys[0]!) === bytes,
+        fenced: targets.map((t) => p.copies.isWriteFenced(t.tabLifetimeId)),
+      }).toEqual({ commit: { aborted: "stale", results: [] }, touched: [], first: true, fenced: [false, false] });
+    });
+
+    test.each([
+      ["read for another operation", (p: Page): VerifiedTarget[] => targetsOf(p, ["t1", "t2"], "op-0")],
+      ["of which a later read for the same operation dropped one", (p: Page): VerifiedTarget[] => {
+        const targets = targetsOf(p, ["t1", "t2"]);
+        targetsOf(p, ["t2"]);
+        return targets;
+      }],
+    ])("targets %s make the commit stale: every key stays, and nothing is fenced", async (_name, read) => {
+      const { p, keys } = await provedTabs("first", "second");
+      const bytes = keys.map((k) => localStorage.getItem(k));
+      freezeFor(p);
+      const targets = read(p);
+      const mark = ops.length;
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+
+      expect({
+        commit,
+        touched: ops.slice(mark),
+        kept: keys.map((k, i) => localStorage.getItem(k) === bytes[i]),
+        fenced: ["t1", "t2"].map((id) => p.copies.isWriteFenced(life(p, id))),
+      }).toEqual({ commit: { aborted: "stale", results: [] }, touched: [], kept: [true, true], fenced: [false, false] });
+    });
+
+    test.each([
+      ["in the target", (p: Page) => type(p, "typed after the read"), (p: Page) => p.copies.documentEditRevision()],
+      ["in another tab", (p: Page) => type(p, "typed after the read", "t2"), null],
+    ])("a person's edit %s since the targets were read makes the commit stale, touching nothing", async (_name, edit, expected) => {
+      const { p, keys } = await provedTabs("first", "second");
+      const bytes = localStorage.getItem(keys[0]!);
+      freezeFor(p);
+      const before = p.copies.documentEditRevision();
+      const targets = targetsOf(p);
+      edit(p);
+      const mark = ops.length;
+      const commit = p.copies.commitDiscard(OP, DOC, expected ? expected(p) : before, targets);
+
+      expect({ commit, touched: ops.slice(mark), kept: localStorage.getItem(keys[0]!) === bytes, fenced: p.copies.isWriteFenced(life(p)) }).toEqual({
+        commit: { aborted: "stale", results: [] }, touched: [], kept: true, fenced: false,
+      });
+    });
+
+    test.each([
+      ["", false],
+      [", before a person's edit since the targets were read makes it stale", true],
+    ])("a doubt armed at the commit refuses it as in-doubt%s, fencing and removing nothing", async (_name, edited) => {
+      const { p, key } = await proved();
+      const bytes = localStorage.getItem(key);
+      freezeFor(p);
+      const expected = p.copies.documentEditRevision();
+      const targets = targetsOf(p);
+      pagehide(p, true);
+      if (edited) type(p, "typed while in doubt");
+      const mark = ops.length;
+      const commit = p.copies.commitDiscard(OP, DOC, expected, targets);
+
+      expect({ armed: p.copies.doubtArmed(), commit, touched: ops.slice(mark), kept: localStorage.getItem(key) === bytes, fenced: p.copies.isWriteFenced(life(p)) }).toEqual({
+        armed: true, commit: { aborted: "in-doubt", results: [] }, touched: [], kept: true, fenced: false,
+      });
+    });
+
+    test.each([
+      ["no close controller is registered", (_p: Page) => {}],
+      ["the controller says the page is not frozen", (p: Page) => {
+        freezeFor(p).frozen = null;
+      }],
+      ["the page is frozen for another operation", (p: Page) => void freezeFor(p, "op-2")],
+      ["the page is frozen for another document", (p: Page) => void freezeFor(p, OP, "doc-2")],
+      ["the page is frozen for another operation while a doubt is armed", (p: Page) => {
+        freezeFor(p, "op-2");
+        pagehide(p, true);
+      }],
+    ])("a commit is refused as not-frozen, touching nothing, when %s", async (_name, setup) => {
+      const { p, key } = await proved();
+      const bytes = localStorage.getItem(key);
+      setup(p);
+      const mark = ops.length;
+      const commit = discard(p);
+
+      expect({ commit, touched: ops.slice(mark), kept: localStorage.getItem(key) === bytes, fenced: p.copies.isWriteFenced(life(p)) }).toEqual({
+        commit: { aborted: "not-frozen", results: [] }, touched: [], kept: true, fenced: false,
+      });
+    });
+
+    test.each([
+      ["throws", (): boolean => {
+        throw new DOMException("the removal failed", "UnknownError");
+      }],
+      ["leaves in place without an error", (): boolean => true],
+    ])("a removal of the second target's key that storage %s lifts every fence, removes nothing past it, and stores every copy again", async (_name, refuse) => {
+      const { p, keys } = await provedTabs("first", "second", "third");
+      const bytes = keys.map((k) => localStorage.getItem(k));
+      freezeFor(p);
+      removeFault = (k) => (k === keys[1] ? refuse() : false);
+      const commit = discard(p, ["t1", "t2", "t3"]);
+      removeFault = null;
+
+      expect({
+        commit,
+        fenced: ["t1", "t2", "t3"].map((id) => p.copies.isWriteFenced(life(p, id))),
+        stored: ["t1", "t2", "t3"].map((id) => status(p, id).stored),
+        first: stored(keys[0]!)?.text,
+        untouched: [1, 2].map((i) => localStorage.getItem(keys[i]!) === bytes[i]),
+      }).toEqual({
+        commit: {
+          aborted: null,
+          results: [
+            { tabLifetimeId: life(p, "t1"), status: "success" },
+            { tabLifetimeId: life(p, "t2"), status: "failure", error: "not-removed" },
+            { tabLifetimeId: life(p, "t3"), status: "failure", error: "not-attempted" },
+          ],
+        },
+        fenced: [false, false, false],
+        stored: [true, true, true],
+        first: "first",
+        untouched: [true, true],
+      });
+    });
+
+    test("a generation moved by sync since the targets were read is no change: the commit removes the key the tab writes now", async () => {
+      const { p, key } = await proved();
+      freezeFor(p);
+      const expected = p.copies.documentEditRevision();
+      const targets = targetsOf(p);
+      p.tabs.setTabContent(tab(p), "synced from another window");
+      p.flush();
+      p.copies.storeCopyNow(life(p));
+      const moved = { gen: (stored(key)!.gen as number) > targets[0]!.revision, text: stored(key)?.text };
+      const commit = p.copies.commitDiscard(OP, DOC, expected, targets);
+
+      expect({ moved, commit: commit.results.map((r) => r.status), keys: keysOf() }).toEqual({
+        moved: { gen: true, text: "synced from another window" }, commit: ["success"], keys: [],
+      });
+    });
+
+    test("a copy id rotated by a wake check since the targets were read is no change: the new id's key goes and the lost id's key stays with its holder", async () => {
+      const { p, key: lost } = await proved();
+      const lostBytes = localStorage.getItem(lost);
+      freezeFor(p);
+      const targets = targetsOf(p);
+      pagehide(p, true);
+      manager.release(`chan:copy:${idOf(lost)}`);
+      holdName(manager, "w", `chan:copy:${idOf(lost)}`);
+      pageshow(p, true);
+      await settle(p);
+      const rotated = keysOf().find((k) => k !== lost)!;
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+
+      expect({
+        read: { copyId: targets[0]!.copyId, storageKey: targets[0]!.storageKey },
+        rotated: idOf(rotated) !== idOf(lost),
+        commit: commit.results.map((r) => r.status),
+        keys: keysOf(),
+        lost: localStorage.getItem(lost) === lostBytes,
+      }).toEqual({ read: { copyId: idOf(lost), storageKey: lost }, rotated: true, commit: ["success"], keys: [lost], lost: true });
+    });
+  });
+
+  describe("the fence", () => {
+    test.each([
+      ["a wake check that finds the id lost", async (p: Page, key: string) => {
+        pagehide(p, true);
+        manager.release(`chan:copy:${idOf(key)}`);
+        holdName(manager, "w", `chan:copy:${idOf(key)}`);
+        pageshow(p, true);
+      }],
+      ["the browser taking the hold back", async (p: Page) => {
+        pagehide(p, true);
+        manager.evict("a");
+        pageshow(p, true);
+      }],
+      ["the lock manager failing", async (p: Page) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        p.faults.query = "reject";
+        focus(p);
+      }],
+      ["a doubt's fresh id", async (p: Page) => {
+        pagehide(p, true);
+        p.tabs.setTabContent(tab(p), "synced while in doubt");
+        p.flush();
+        freeze(p);
+      }],
+    ])("a copy id rotated under the fence by %s writes nothing, and the fence stays until its operation lifts it", async (_name, rotate) => {
+      const { p, key } = await discarded();
+      const mark = ops.length;
+      await rotate(p, key);
+      await settle(p);
+      vi.advanceTimersByTime(500);
+      await settle(p);
+      const under = { writes: writesSince(mark), fenced: p.copies.isWriteFenced(life(p)), needed: status(p).needed };
+      p.copies.clearDiscardFences(OP, [life(p)]);
+      p.copies.storeAllCopiesNow();
+      const after = keysOf().filter((k) => k !== key);
+
+      expect({ under, after: after.map((k) => idOf(k) !== idOf(key)) }).toEqual({
+        under: { writes: [], fenced: true, needed: true },
+        after: [true],
+      });
+    });
+
+    test("a tab reopened under the same id is a new lifetime: unfenced, it keeps its own copy, and the old target neither discards it nor lifts onto it", async () => {
+      const { p, targets } = await discarded();
+      const old = life(p);
+      p.harness.resetLayout([]);
+      p.flush();
+      p.harness.resetLayout([p.harness.fileTab({ id: "t1", path: PATH, content: "reopened text", saved: SAVED })]);
+      await settle(p);
+      vi.advanceTimersByTime(500);
+      await settle(p);
+      const reopened = keysOf();
+      const before = {
+        fresh: life(p) !== old,
+        oldFenced: p.copies.isWriteFenced(old),
+        freshFenced: p.copies.isWriteFenced(life(p)),
+        stored: status(p).stored,
+        texts: reopened.map((k) => stored(k)?.text),
+      };
+      const bytes = reopened.map((k) => localStorage.getItem(k));
+      const late = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      p.copies.clearDiscardFences(OP, [old]);
+      p.copies.storeAllCopiesNow();
+
+      expect({ before, late, kept: reopened.map((k) => localStorage.getItem(k)), keys: keysOf(), stored: status(p).stored }).toEqual({
+        before: { fresh: true, oldFenced: true, freshFenced: false, stored: true, texts: ["reopened text"] },
+        late: { aborted: "stale", results: [] },
+        kept: bytes,
+        keys: reopened,
+        stored: true,
+      });
+    });
+
+    // Each writer meets a lifetime whose copy a close discarded: no key and
+    // no proof, while its text still needs a copy, so any writer that runs
+    // writes one. The same writer after the discard's operation lifted the
+    // fence is the matched case: it writes, so a fenced case that writes
+    // nothing writes nothing because of the fence. `armed` is whether the
+    // first write of the lifted case comes while the doubt is armed.
+    const writers: Array<[string, (p: Page, key: string) => void, boolean]> = [
+      ["the debounce", (p) => {
+        p.tabs.setTabContent(tab(p), "synced after the discard");
+        p.flush();
+        vi.advanceTimersByTime(500);
+      }, false],
+      ["the debounce after a hub's creation, reseed and retire", (p) => {
+        localStorage.setItem("chan.replica", "1");
+        p.tabDocs.configureTabDocs({
+          liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
+          setContent: p.tabs.setTabContent,
+          setCaret: p.tabs.setTabCaret,
+        });
+        const created = p.tabDocs.installTabDoc(tab(p), {
+          path: PATH, content: "loaded into a hub\n", mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
+        } as FileResponse);
+        const reseeded = p.tabDocs.reinstallTabDoc(tab(p), "reseeded into the hub\n", 1_000_000);
+        p.tabDocs.retireTabDoc("t1");
+        p.flush();
+        expect({ created, reseeded, retired: p.tabDocs.hubFor("t1") === undefined, text: tab(p).content }).toEqual({
+          created: "created", reseeded: "reseeded", retired: true, text: "reseeded into the hub\n",
+        });
+        vi.advanceTimersByTime(500);
+      }, false],
+      ["a hide", (p) => hide(p), false],
+      ["a pagehide that may keep the page", (p) => pagehide(p, true), false],
+      ["a freeze", (p) => freeze(p), false],
+      ["a pagehide that ends the page", (p) => pagehide(p, false), false],
+      ["beforeunload", (p) => beforeunload(p), false],
+      ["the flush before a deliberate leave", (p) => p.copies.flushEditsBeforeLeave(), false],
+      ["the flush a window_discarded or window_hidden push runs", (p) => void p.copies.flushEditsToRecovery(), false],
+      ["storeCopyNow", (p) => void p.copies.storeCopyNow(life(p)), false],
+      ["a settle point's store", (p) => void p.copies.storeCopyNowForTab("t1"), false],
+      ["storeAllCopiesNow", (p) => void p.copies.storeAllCopiesNow(), false],
+      ["a store in the doubt form", (p) => {
+        pageshow(p, true);
+        p.copies.storeCopyNow(life(p));
+      }, true],
+      ["the doubt's end", (p) => pageshow(p, true), false],
+      ["a wake with input left unread", (p) => {
+        p.copies.noteInputHold("t1", true);
+        pageshow(p, false);
+      }, false],
+      ["a wake check that finds the copy id lost", (p, key) => {
+        manager.release(`chan:copy:${idOf(key)}`);
+        holdName(manager, "w", `chan:copy:${idOf(key)}`);
+        pageshow(p, true);
+      }, false],
+      ["the browser taking the copy id's hold back", () => manager.evict("a"), false],
+      ["the lock manager failing", (p) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        p.faults.query = "reject";
+        focus(p);
+      }, false],
+    ];
+
+    test.each(
+      writers.flatMap(([name, writer, armed]) => [
+        [`${name} writes no copy of a fenced lifetime`, writer, true, armed] as const,
+        [`${name} writes the copy once the discard's operation lifts the fence`, writer, false, armed] as const,
+      ]),
+    )("%s", async (_name, writer, fenced, armed) => {
+      const { p, key } = await discarded();
+      if (!fenced) p.copies.clearDiscardFences(OP, [life(p)]);
+      watched = p;
+      const mark = ops.length;
+      writer(p, key);
+      await settle(p);
+      const writes = writesSince(mark);
+
+      if (fenced) {
+        expect({ writes, removed: removedSince(mark), keys: keysOf(), fenced: p.copies.isWriteFenced(life(p)) }).toEqual({
+          writes: [], removed: [], keys: [], fenced: true,
+        });
+      } else {
+        expect({
+          wrote: writes.some((o) => o.value?.text === tab(p).content),
+          armed: writes[0]?.armed,
+          fenced: p.copies.isWriteFenced(life(p)),
+        }).toEqual({ wrote: true, armed, fenced: false });
+      }
+    });
+
+    test("storeCopyNow on a fenced lifetime answers its status as it stands: needed, not stored, and no failure", async () => {
+      const { p } = await discarded();
+
+      expect(p.copies.storeCopyNow(life(p))).toEqual({
+        needed: true, stored: false, proved: false, pending: false, form: null, failure: null, suspended: false,
+      });
+    });
+
+    test.each([
+      ["writes nothing while the lifetime is fenced", true],
+      ["writes the copy under its protected key once the discard's operation lifts the fence", false],
+    ])("the grant of a copy id that arrives after the discard %s", async (_name, fenced) => {
+      const p = await load();
+      seat(p, { content: "unsaved one" });
+      p.copies.storeCopyNow(life(p));
+      const early = keyHolding("unsaved one");
+      freezeFor(p);
+      const commit = discard(p);
+      if (!fenced) p.copies.clearDiscardFences(OP, [life(p)]);
+      const mark = ops.length;
+      await settle(p);
+
+      expect({
+        commit: commit.results.map((r) => r.status),
+        granted: manager.holder(`chan:copy:${idOf(early)}`),
+        writes: writesSince(mark).map((o) => ({ form: form(o.key), text: o.value?.text })),
+        fenced: p.copies.isWriteFenced(life(p)),
+      }).toEqual({
+        commit: ["success"],
+        granted: "a",
+        writes: fenced ? [] : [{ form: "protected", text: "unsaved one" }],
+        fenced,
+      });
+    });
+
+    // A fenced lifetime holds no key and no proof, and these paths act only
+    // on a proof or an owned key, so they find nothing of it to rewrite or
+    // remove.
+    test.each([
+      ["a storage event naming its discarded key", (p: Page, key: string, value: string) => storageEvent(p, key, value, null)],
+      ["a storage event clearing the store", (p: Page) => storageEvent(p, null, null, null)],
+      ["the pending-cleanup retry at the tab's close", (p: Page) => {
+        p.harness.resetLayout([]);
+        p.flush();
+      }],
+    ])("%s writes and removes nothing of a fenced lifetime", async (_name, event) => {
+      const { p, key, value } = await discarded();
+      const lifetime = life(p);
+      const mark = ops.length;
+      event(p, key, value);
+      await settle(p);
+      vi.advanceTimersByTime(500);
+      await settle(p);
+
+      expect({ writes: writesSince(mark), removed: removedSince(mark), keys: keysOf(), fenced: p.copies.isWriteFenced(lifetime) }).toEqual({
+        writes: [], removed: [], keys: [], fenced: true,
+      });
+    });
+
+    // A commit fences every target and only then removes, in one call no
+    // shipped store calls back into, so nothing in a browser runs between the
+    // two. A store whose removal runs a writer shows the order: while the
+    // second target's key goes, the first target's key is already gone, the
+    // third still holds its key and its proof, and a writer that met either
+    // unfenced would store it again.
+    test.each([
+      ["a store of every copy", (p: Page) => void p.copies.storeAllCopiesNow()],
+      ["a store of the target whose key just went", (p: Page) => void p.copies.storeCopyNow(life(p, "t1"))],
+      ["a storage event naming the key of a target still waiting its turn", (p: Page, keys: string[], bytes: Array<string | null>) =>
+        storageEvent(p, keys[2]!, bytes[2]!, null)],
+      ["a storage event clearing the store", (p: Page) => storageEvent(p, null, null, null)],
+    ])("%s, run from inside a discard's removal, writes nothing: every target is fenced before the first key goes", async (_name, writer) => {
+      const { p, keys } = await provedTabs("first", "second", "third");
+      const bytes = keys.map((k) => localStorage.getItem(k));
+      freezeFor(p);
+      const targets = targetsOf(p, ["t1", "t2", "t3"]);
+      const mark = ops.length;
+      const during: Array<{ gone: boolean[]; fenced: boolean[] }> = [];
+      removeFault = (k) => {
+        if (k !== keys[1] || during.length > 0) return false;
+        during.push({
+          gone: keys.map((key) => localStorage.getItem(key) === null),
+          fenced: ["t1", "t2", "t3"].map((id) => p.copies.isWriteFenced(life(p, id))),
+        });
+        writer(p, keys, bytes);
+        return false;
+      };
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      removeFault = null;
+
+      expect({ during, commit: commit.results.map((r) => r.status), writes: writesSince(mark), keys: recoveryKeys() }).toEqual({
+        during: [{ gone: [true, false, false], fenced: [true, true, true] }],
+        commit: ["success", "success", "success"],
+        writes: [],
+        keys: [],
+      });
+    });
+
+    test("a store of every copy run from inside a removal the store then refuses writes nothing either, and the copies are stored again only once the fences lift", async () => {
+      const { p, keys } = await provedTabs("first", "second");
+      freezeFor(p);
+      const targets = targetsOf(p, ["t1", "t2"]);
+      const mark = ops.length;
+      let inside: Op[] | null = null;
+      removeFault = (k) => {
+        if (k !== keys[1]) return false;
+        if (inside === null) {
+          p.copies.storeAllCopiesNow();
+          inside = writesSince(mark);
+        }
+        return true;
+      };
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+      removeFault = null;
+
+      expect({
+        inside,
+        commit: commit.results.map((r) => r.status),
+        after: writesSince(mark).map((o) => o.value?.text),
+        fenced: ["t1", "t2"].map((id) => p.copies.isWriteFenced(life(p, id))),
+        stored: ["t1", "t2"].map((id) => status(p, id).stored),
+      }).toEqual({ inside: [], commit: ["success", "failure"], after: ["first"], fenced: [false, false], stored: [true, true] });
+    });
+
+    test("a lifetime already discarded names no stored key when read again, and a second commit of it removes and writes nothing", async () => {
+      const { p, key, targets } = await discarded();
+      const mark = ops.length;
+      const again = targetsOf(p);
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), again);
+
+      expect({
+        first: targets.map((t) => t.storageKey),
+        again: again.map((t) => ({ copyId: t.copyId === targets[0]!.copyId, storageKey: t.storageKey })),
+        commit,
+        touched: ops.slice(mark),
+        proved: status(p).proved,
+        fenced: p.copies.isWriteFenced(life(p)),
+      }).toEqual({
+        first: [key],
+        again: [{ copyId: true, storageKey: null }],
+        commit: { aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] },
+        touched: [],
+        proved: false,
+        fenced: true,
+      });
+    });
+
+    test("clearDiscardFences lifts only the fences its own operation set, and a store then writes the lifted lifetime's copy alone", async () => {
+      const { p } = await provedTabs("first", "second");
+      const barrier = freezeFor(p);
+      discard(p, ["t1"]);
+      barrier.frozen = { operationId: "op-2", documentId: DOC };
+      discard(p, ["t2"], "op-2");
+      p.copies.clearDiscardFences(OP, [life(p, "t1"), life(p, "t2")]);
+      const all = p.copies.storeAllCopiesNow();
+
+      expect({
+        fenced: [p.copies.isWriteFenced(life(p, "t1")), p.copies.isWriteFenced(life(p, "t2"))],
+        all,
+        texts: recoveryKeys().map((k) => stored(k)?.text),
+      }).toEqual({ fenced: [false, true], all: { allCopiesStored: true, failures: [] }, texts: ["first"] });
+    });
+  });
+
+  describe("holds and last pushes", () => {
+    test.each([
+      ["a hide", (p: Page) => hide(p), []],
+      ["a pagehide that ends the page", (p: Page) => pagehide(p, false), ["t3"]],
+      ["beforeunload", (p: Page) => beforeunload(p), ["t3"]],
+    ])("%s holds no fenced tab's editor, and pushes neither a fenced tab nor one the close barrier covers", async (_name, event, pushed) => {
+      const { p } = await provedTabs("first", "second", "third");
+      const held: string[] = [];
+      const sent: string[] = [];
+      for (const id of ["t1", "t2", "t3"]) {
+        p.tabs.registerPendingEditFlush(id, { send: () => void sent.push(id), hold: () => (held.push(id), false) });
+      }
+      const barrier = freezeFor(p);
+      barrier.covers = (l) => l === life(p, "t2");
+      discard(p, ["t1"]);
+      event(p);
+
+      expect({ held, sent }).toEqual({ held: ["t2", "t3"], sent: pushed });
+    });
   });
 });

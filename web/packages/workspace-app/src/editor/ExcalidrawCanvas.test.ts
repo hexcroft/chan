@@ -116,7 +116,7 @@ vi.mock("@excalidraw/excalidraw", () => modules["@excalidraw/excalidraw"]);
 
 const mounted: Array<Record<string, unknown>> = [];
 /// The exports of a mounted canvas the tests call.
-type Canvas = { holdPendingEdits(): void; flushPendingEdits(): void };
+type Canvas = { holdPendingEdits(): boolean; flushPendingEdits(): void };
 const renderedBoard = () => boardPropsFromRender(renderMock.mock.calls.at(-1)![0]);
 
 const resizeObservers = new Set<{ targets: Set<Element>; notify: () => void }>();
@@ -450,6 +450,7 @@ type SessionStub = {
 async function mountBound(
   initial: WireElement[] = [],
   onSceneChange: (json: string) => void = () => {},
+  props: Partial<ComponentProps<typeof ExcalidrawCanvas>> = {},
 ): Promise<{ api: FakeApi; session: SessionStub; binding: SceneCanvasBinding; canvas: Canvas }> {
   const target = document.createElement("div");
   document.body.append(target);
@@ -473,6 +474,7 @@ async function mountBound(
       dark: false,
       onSceneChange,
       session: session as unknown as SceneSession,
+      ...props,
     },
   });
   mounted.push(canvas);
@@ -1422,7 +1424,7 @@ describe("a hold of a bound board's pending change", () => {
     });
   });
 
-  test("a count that throws leaves the stroke mirrored and the timer to send it", async () => {
+  test("a count that throws leaves the stroke mirrored and the timer to send it, and the hold reports its capture failed until the stroke is counted", async () => {
     const onSceneChange = vi.fn();
     const { api, session, canvas } = await mountBound([], onSceneChange);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1433,18 +1435,60 @@ describe("a hold of a bound board's pending change", () => {
       });
       api.setElements([wireEl("stroke", 1)]);
       libraryChange();
-      canvas.holdPendingEdits();
+      const held = canvas.holdPendingEdits();
       const mirrored = String(onSceneChange.mock.calls.at(-1)?.[0] ?? "").includes('"id":"stroke"');
+      const heldAgain = canvas.holdPendingEdits();
       vi.advanceTimersByTime(300);
+      const afterSend = canvas.holdPendingEdits();
 
       expect({
+        held,
+        heldAgain,
+        afterSend,
         mirrored,
         warned: warn.mock.calls.length,
         sent: session.pushScene.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id)),
-      }).toEqual({ mirrored: true, warned: 1, sent: [["stroke"]] });
+      }).toEqual({ held: true, heldAgain: true, afterSend: false, mirrored: true, warned: 2, sent: [["stroke"]] });
     } finally {
       vi.useRealTimers();
       warn.mockRestore();
+    }
+  });
+
+  test("a hold after a count that threw counts the stroke again, and reports the capture once that count succeeds", async () => {
+    const { api, session, canvas } = await mountBound([]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      session.noteHeldOffer.mockImplementationOnce(() => {
+        throw new Error("count failed");
+      });
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      const failed = canvas.holdPendingEdits();
+      const retried = canvas.holdPendingEdits();
+
+      expect({
+        failed,
+        retried,
+        counted: session.noteHeldOffer.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id)),
+      }).toEqual({ failed: true, retried: false, counted: [["stroke"], ["stroke"]] });
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+    }
+  });
+
+  test("a hold that captures its change reports no failure", async () => {
+    const { api, canvas } = await mountBound([]);
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+
+      expect(canvas.holdPendingEdits()).toBe(false);
+    } finally {
+      vi.useRealTimers();
     }
   });
 
@@ -1503,6 +1547,33 @@ describe("a board with no session counts the person's changes", () => {
       });
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  test("a count that throws leaves the hold reporting its capture failed until a later hold counts the change", async () => {
+    const { api, canvas, onLocalEdit } = await soloBoard();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      onLocalEdit.mockImplementationOnce(() => {
+        throw new Error("count failed");
+      });
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      const failed = canvas.holdPendingEdits();
+      vi.advanceTimersByTime(300);
+      const afterTimer = onLocalEdit.mock.calls.length;
+      const retried = canvas.holdPendingEdits();
+
+      expect({ failed, afterTimer, retried, counts: onLocalEdit.mock.calls.length }).toEqual({
+        failed: true,
+        afterTimer: 1,
+        retried: false,
+        counts: 2,
+      });
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
     }
   });
 
@@ -1783,5 +1854,211 @@ describe("a hold of a live board's pending change", () => {
     vi.advanceTimersByTime(300);
 
     expect({ flushed, later: sock.pushes().length }).toEqual({ flushed: ["#123456"], later: 1 });
+  });
+});
+
+// While a close holds the board's tab frozen, the board is in view mode and
+// puts nothing in the tab's buffer and offers nothing to its session: the
+// close has captured the buffer it keeps or discards. What waited is
+// published once the close lets the tab go.
+describe("a board whose tab a close holds frozen", () => {
+  /// Whether the close holds the tab frozen, read reactively as the barrier is.
+  type Freeze = { on: boolean };
+  const sent = (session: { pushScene: ReturnType<typeof vi.fn> }) =>
+    session.pushScene.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id));
+  const mirroredIds = (onSceneChange: ReturnType<typeof vi.fn>) =>
+    onSceneChange.mock.calls.map((call) =>
+      (JSON.parse(String(call[0])) as { elements: { id: string }[] }).elements.map((el) => el.id),
+    );
+
+  /// A bound board with the change its seed reported published, so no
+  /// serialize waits when a test begins.
+  async function frozenBoard() {
+    const freeze: Freeze = proxy({ on: false });
+    const onSceneChange = vi.fn();
+    const bound = await mountBound([], onSceneChange, { frozen: () => freeze.on });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    bound.canvas.flushPendingEdits();
+    return { ...bound, freeze, onSceneChange };
+  }
+
+  test("a change that arrives frozen gets the full publish delay after a quick thaw", async () => {
+    const { api, session, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      freeze.on = true;
+      flushSync();
+      api.setElements([wireEl("peer", 1)]);
+      libraryChange();
+      vi.advanceTimersByTime(120);
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(199);
+      const early = { mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      vi.advanceTimersByTime(1);
+
+      expect({ early, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        early: { mirrored: [], sent: [] },
+        mirrored: [["peer"]],
+        sent: [["peer"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("renders in view mode while frozen, and editable again once let go", async () => {
+    const { freeze } = await frozenBoard();
+    const before = renderedBoard().viewModeEnabled;
+    freeze.on = true;
+    flushSync();
+    const frozen = renderedBoard().viewModeEnabled;
+    freeze.on = false;
+    flushSync();
+
+    expect({ before, frozen, after: renderedBoard().viewModeEnabled }).toEqual({ before: false, frozen: true, after: false });
+  });
+
+  test("a last stroke made before the freeze is in the tab's buffer from the close's hold, and nothing is sent while frozen", async () => {
+    const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("last", 1)]);
+      libraryChange();
+      const held = canvas.holdPendingEdits();
+      freeze.on = true;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ held, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        held: false,
+        mirrored: [["last"]],
+        sent: [],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a serialize armed before the freeze does nothing when it comes due frozen, and runs once the tab is let go", async () => {
+    const { api, session, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      freeze.on = true;
+      flushSync();
+      vi.advanceTimersByTime(1000);
+      const frozen = { mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ frozen, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        frozen: { mirrored: [], sent: [] },
+        mirrored: [["stroke"]],
+        sent: [["stroke"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flush asked while frozen, as a send before a close or a teardown asks, mirrors and sends nothing", async () => {
+    const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      freeze.on = true;
+      flushSync();
+      canvas.flushPendingEdits();
+
+      expect({ mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({ mirrored: [], sent: [] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a hold asked while frozen puts nothing in the tab's buffer, and the stroke it found is published once the tab is let go", async () => {
+    const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      freeze.on = true;
+      flushSync();
+      const held = canvas.holdPendingEdits();
+      const frozen = { held, mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      vi.advanceTimersByTime(1000);
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ frozen, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        frozen: { held: false, mirrored: [], sent: [] },
+        mirrored: [["stroke"]],
+        sent: [["stroke"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a change the library reports while frozen arms nothing a hold would mirror, and is published once the tab is let go", async () => {
+    const { api, session, canvas, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      freeze.on = true;
+      flushSync();
+      api.setElements([wireEl("peer", 1)]);
+      libraryChange();
+      const held = canvas.holdPendingEdits();
+      vi.advanceTimersByTime(1000);
+      const frozen = { held, mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ frozen, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        frozen: { held: false, mirrored: [], sent: [] },
+        mirrored: [["peer"]],
+        sent: [["peer"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // The serialize a release arms is the board's own normal publish, so it
+  // reads the freeze when it comes due like any other: let go, it publishes
+  // what waited; frozen again by the next close, it waits for that close.
+  test("the serialize a close's release arms waits again when the next close freezes the tab before it comes due", async () => {
+    const { api, session, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      freeze.on = true;
+      flushSync();
+      vi.advanceTimersByTime(300);
+      freeze.on = false;
+      flushSync();
+      freeze.on = true;
+      flushSync();
+      vi.advanceTimersByTime(1000);
+      const underNext = { mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(300);
+
+      expect({ underNext, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        underNext: { mirrored: [], sent: [] },
+        mirrored: [["stroke"]],
+        sent: [["stroke"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

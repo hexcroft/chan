@@ -6,9 +6,11 @@
 // live one, a table cell, a stroke on a board with no session. A change the
 // person did not make there moves nothing: a peer's update into an attached
 // editor, the session's own replace and replay at its attach, the tab's text
-// applied from outside. The editors' flush registered for the tab holds
-// input with nothing sent, or sends it, and the hold says whether input
-// stayed unread.
+// applied from outside. Typing in a classic tab's editor is also the person
+// going on with the tab: a close the host reported and never froze, which
+// holds the tab's autosave while it waits, ends there, and the autosave
+// writes. The editors' flush registered for the tab holds input with nothing
+// sent, or sends it, and the hold says whether input stayed unread.
 
 import { ChangeSet } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -36,16 +38,20 @@ vi.mock("../editor/ExcalidrawCanvas.svelte", () => ({
 }));
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import { fakeHost, type FakeHost } from "../__tests__/closePreflightHost";
 import { draftPath } from "../__tests__/drafts";
 import { fileTab } from "../__tests__/tabs";
+import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
 import {
+  classicWriteSuspended,
   clearRecentlyClosedTabsForTest,
   holdTabEdits,
   layout,
@@ -115,6 +121,7 @@ const PATH = "notes/live.md";
 const docSockets: FakeDocSocket[] = [];
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
+let desktop: FakeHost | null = null;
 
 beforeEach(async () => {
   docSockets.length = 0;
@@ -135,6 +142,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  resetClosePreflightForTests();
+  desktop?.remove();
+  desktop = null;
   for (const app of mounted.splice(0)) unmount(app);
   document.body.innerHTML = "";
   await settle(2);
@@ -252,6 +262,33 @@ describe("the person's edit moves the count of the tab's lifetime", () => {
     board.props!.onLocalEdit!();
 
     expect(localEditRevision(tab.tabLifetimeId)).toBe(before + 1);
+  });
+});
+
+describe("a close the host reported and never froze, which holds the tab's autosave", () => {
+  test.each(["source", "wysiwyg"] as const)("ends when the person types in a classic %s tab's editor: the autosave writes", async (mode) => {
+    localStorage.setItem("chan.docsync", "0");
+    desktop = fakeHost();
+    const { tab, target } = await host(fileTab({ id: "reported-tab", path: PATH, mode, content: "hello, not saved", saved: "hello", savedMtimeNs: "100000000000" }));
+    startClosePreflight();
+    await vi.waitFor(() => expect(closeDocumentId()).not.toBeNull());
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 200, mtime_ns: "200000000000" } as never);
+    desktop.request({ requestId: "req-1", documentId: closeDocumentId(), action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    await vi.waitFor(() => expect(desktop!.reports()).toHaveLength(1));
+    const reported = { count: desktop.reports()[0]!.unconfirmedCount, held: classicWriteSuspended(tab.tabLifetimeId) };
+    type(editorView(target), "!");
+    await settle();
+    const typed = { held: classicWriteSuspended(tab.tabLifetimeId), writes: write.mock.calls.length };
+    // The autosave comes due 800 ms after the edit.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await settle();
+
+    expect({ reported, typed, writes: write.mock.calls.length, saved: tab.saved === tab.content }).toEqual({
+      reported: { count: 1, held: true },
+      typed: { held: false, writes: 0 },
+      writes: 1,
+      saved: true,
+    });
   });
 });
 

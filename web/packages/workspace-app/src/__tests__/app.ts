@@ -114,6 +114,17 @@ export async function settle(): Promise<void> {
   await tick();
 }
 
+/// Let a close a key or a command started run to its end: a tab's or a
+/// pane's close drains its tabs and takes the page's close slot before it
+/// removes anything, in continuations that set no timer and all run before
+/// the next task. A close that waits on a live session or a question is not
+/// over by then.
+export async function closesSettled(): Promise<void> {
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await settle();
+}
+
 /// Tear down every app `mountApp` mounted, with the demo transport's
 /// teardown, clear the document, and put the layout back to one empty pane:
 /// the layout is module state, and the next mount would otherwise open this

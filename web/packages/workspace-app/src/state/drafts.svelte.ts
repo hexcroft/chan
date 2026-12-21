@@ -143,7 +143,16 @@ export class DraftGoneError extends Error {
 /// A missing lifetime in that list fails with `DraftGoneError`; a lifetime
 /// still listed gets one retry, whose answer stands. Any other failure, and
 /// any request on a path that is not a draft's, passes through.
-export async function decidingStale<T>(path: string, request: () => Promise<T>): Promise<T> {
+///
+/// `mayRetry` is asked once the list is in, right before the retry: false
+/// sends no retry and the stale answer stands, for a request whose grounds
+/// can change while the list is read (a tab's save running, or input its
+/// editor has not let go of).
+export async function decidingStale<T>(
+  path: string,
+  request: () => Promise<T>,
+  mayRetry: () => boolean = () => true,
+): Promise<T> {
   try {
     return await request();
   } catch (e) {
@@ -152,6 +161,7 @@ export async function decidingStale<T>(path: string, request: () => Promise<T>):
     await refreshDrafts();
     if (listedAt <= asked) throw e;
     if (draftGone(path)) throw new DraftGoneError(path);
+    if (!mayRetry()) throw e;
     return await request();
   }
 }
