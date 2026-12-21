@@ -66,6 +66,9 @@ import { nativeCloseOccupancy } from "./closeConfirm.svelte";
 import { readClose, type CloseReading, type CloseScope } from "./closeState.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
 import { docSessionFor } from "./docSync.svelte";
+// Loaded with the close controller, which the store loads at startup, so the
+// pumps' live session kind is registered before any tab loads.
+import "./docSyncReplica.svelte";
 import { newUuid } from "./ids";
 import {
   clearDiscardFences,
@@ -83,7 +86,9 @@ import {
   type DiscardCommit,
   type VerifiedTarget,
 } from "./recoveryCopies.svelte";
+import type { ReplicaPump } from "./replica/pump";
 import { sceneSessionForClose } from "./sceneSync.svelte";
+import { pumpFor } from "./tabDocs.svelte";
 import { discardWindowSessionLocal, retainNativeTerminalExit } from "./store.svelte";
 import {
   allPaneTabs,
@@ -466,11 +471,25 @@ function captureAndStore(tabs: readonly FileTab[]): boolean {
 
 type Settles = { settledNow(): "settled" | "down" | null; whenSettled(deadline: number, signal?: AbortSignal): Promise<unknown> };
 
-/// The sync sessions in scope that may still settle.
+/// A pump as the drain waits on it: settled, or a wait that ends on its
+/// settling, its transport down, the drain's abort or the deadline.
+function pumpSettles(pump: ReplicaPump): Settles {
+  return {
+    settledNow: () => (pump.settledNow() ? "settled" : null),
+    whenSettled: (deadline, signal) => pump.whenSettled(deadline, signal ?? new AbortController().signal),
+  };
+}
+
+/// The sync sessions and pumps in scope that may still settle.
 function pendingSessions(tabs: readonly FileTab[]): Settles[] {
   const out: Settles[] = [];
   for (const tab of tabs) {
-    const sessions: Array<Settles | undefined> = [docSessionFor(tab.id), sceneSessionForClose(tab.id)];
+    const pump = pumpFor(tab.id);
+    const sessions: Array<Settles | undefined> = [
+      docSessionFor(tab.id),
+      sceneSessionForClose(tab.id),
+      pump === undefined ? undefined : pumpSettles(pump),
+    ];
     for (const s of sessions) if (s !== undefined && s.settledNow() === null) out.push(s);
   }
   return out;
@@ -533,6 +552,9 @@ async function drain(op: Op, deadline: number): Promise<boolean> {
       console.error("[chan] close: sending a tab's pending edits failed", err);
     }
   }
+  // Every target's pump sends what the capture read, mounted or not; a pump
+  // with nothing to send does nothing.
+  for (const tab of tabs) pumpFor(tab.id)?.kick();
   const waits = pendingSessions(tabs);
   // A close of tabs or panes waits on its own tabs' saves (`tabs.svelte.ts`).
   const saves = op.scope.kind === "page" ? runningSaves(tabs) : [];

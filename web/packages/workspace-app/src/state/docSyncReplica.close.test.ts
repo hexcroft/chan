@@ -1,0 +1,195 @@
+// @vitest-environment jsdom
+//
+// A pumped tab's close. A move to another window closes it only once its
+// pump has settled within the local drain's deadline, with no disk flush and
+// no write over the files route, and keeps it here for anything still at
+// risk. A close's drain waits on the pump, and the close's reading names what
+// the pump has not settled, from the pump alone.
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+vi.mock("./caretIndex");
+
+import "./docSyncReplica.svelte";
+import { flushFrame, hello, pushFailed, resume } from "../__tests__/replicaPump";
+import { blank, goLive, installDocSockets, L1, land, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
+import { setSocketFactory } from "../api/transport";
+import { beginLocalClose, drainLocalClose, finishLocalClose, resetClosePreflightForTests } from "./closePreflight.svelte";
+import { riskReasons } from "./closeState.svelte";
+import { setNotifyHandler } from "./notify.svelte";
+import { needsCopy } from "./recoveryCopies.svelte";
+import { resetTabDocsForTests } from "./tabDocs.svelte";
+import {
+  clearRecentlyClosedTabsForTest,
+  closeFileTabAfterMove,
+  registerPendingEditFlush,
+  saveTab,
+  setTabContentByPerson,
+} from "./tabs.svelte";
+
+// jsdom has no layout; CodeMirror measures text at each frame.
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+
+const TAB = "pumped-tab";
+const STAYS = "a.md was not saved and stays in this window.";
+
+let notes: string[] = [];
+const cleanups: Array<() => void> = [];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.setItem("chan.replica", "1");
+  localStorage.setItem("chan.replica.sync", "1");
+  notes = [];
+  setNotifyHandler((msg) => notes.push(msg));
+  installDocSockets();
+});
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  resetClosePreflightForTests();
+  resetTabDocsForTests();
+  setSocketFactory(null);
+  vi.restoreAllMocks();
+  localStorage.clear();
+  setNotifyHandler(() => {});
+  clearRecentlyClosedTabsForTest();
+  await closeTabsAndForgetKeptDrafts();
+  vi.useRealTimers();
+});
+
+/// A pumped tab of "hello\n" whose socket is live, with `edited` typed if
+/// given: its push is out and unanswered.
+async function pumped(edited?: string): Promise<void> {
+  resetLayout([blank(TAB)]);
+  await load(TAB, "hello\n");
+  goLive();
+  if (edited !== undefined) {
+    expect(setTabContentByPerson(readTab(TAB)!, edited)).toBe("applied");
+    await turns();
+  }
+}
+
+/// Runs `p` to its end, moving the clock 100 ms at a time; the clock it took.
+async function settleWithin<T>(p: Promise<T>, limitMs = 5_000): Promise<number> {
+  let done = false;
+  void p.then(() => (done = true));
+  let spent = 0;
+  await turns();
+  while (!done && spent < limitMs) {
+    await vi.advanceTimersByTimeAsync(100);
+    spent += 100;
+  }
+  return spent;
+}
+
+describe("a pumped tab moved to another window", () => {
+  test("closes once its edits are confirmed, with no flush and no write", async () => {
+    await pumped("hello!\n");
+    const write = vi.spyOn(api, "write");
+    const sync = vi.spyOn(api, "docSync");
+
+    const moving = closeFileTabAfterMove("pane-test", TAB);
+    await vi.advanceTimersByTimeAsync(300);
+    const waiting = readTab(TAB) !== undefined;
+    land();
+    const spent = await settleWithin(moving);
+
+    expect({ waiting, open: readTab(TAB) !== undefined, writes: write.mock.calls.length, syncs: sync.mock.calls.length, early: spent < 1_000 })
+      .toEqual({ waiting: true, open: false, writes: 0, syncs: 0, early: true });
+  });
+
+  test("stays, saying so, when the drain's deadline passes with its edits unconfirmed", async () => {
+    await pumped("hello!\n");
+
+    const spent = await settleWithin(closeFileTabAfterMove("pane-test", TAB));
+
+    expect({ open: readTab(TAB)?.content, note: notes.at(-1), bounded: spent >= 1_900 && spent <= 2_100 })
+      .toEqual({ open: "hello!\n", note: STAYS, bounded: true });
+  });
+
+  test("stays when its editor holds input it could not read, its edits all confirmed", async () => {
+    await pumped();
+    cleanups.push(registerPendingEditFlush(TAB, { send() {}, hold: () => true, pending: () => true }));
+
+    await settleWithin(closeFileTabAfterMove("pane-test", TAB));
+
+    expect({ open: readTab(TAB) !== undefined, note: notes.at(-1) }).toEqual({ open: true, note: STAYS });
+  });
+
+  test("stays after a push the server could not record", async () => {
+    await pumped("hello!\n");
+    lastDocSocket().deliver(pushFailed(1, "quota"));
+
+    await settleWithin(closeFileTabAfterMove("pane-test", TAB));
+
+    expect({ open: readTab(TAB) !== undefined, note: notes.at(-1) }).toEqual({ open: true, note: STAYS });
+  });
+
+  test("closes at once when nothing is out", async () => {
+    await pumped();
+    const sync = vi.spyOn(api, "docSync");
+
+    const spent = await settleWithin(closeFileTabAfterMove("pane-test", TAB));
+
+    expect({ open: readTab(TAB) !== undefined, syncs: sync.mock.calls.length, prompt: spent < 500 }).toEqual({ open: false, syncs: 0, prompt: true });
+  });
+});
+
+describe("a close's drain", () => {
+  test("waits on a pumped tab's pump until its edits are confirmed", async () => {
+    await pumped("hello!\n");
+    const close = beginLocalClose([readTab(TAB)!.tabLifetimeId], ["pane-test"], Date.now())!;
+    let ended = false;
+    void drainLocalClose(close).then(() => (ended = true));
+
+    await vi.advanceTimersByTimeAsync(300);
+    const waiting = !ended;
+    land();
+    await turns();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect({ waiting, ended }).toEqual({ waiting: true, ended: true });
+    finishLocalClose(close, "restored");
+  });
+});
+
+describe("the close's reading of a pumped tab", () => {
+  test("is empty for a fresh load whatever the tab's own marks say, and names each unsettled term until it settles", async () => {
+    await pumped();
+    const tab = () => readTab(TAB)!;
+    tab().unresolvedLiveSave = true;
+    tab().unresolvedLivePush = true;
+    const fresh = { reasons: riskReasons(tab()), copy: needsCopy(tab()) };
+    tab().unresolvedLiveSave = false;
+    tab().unresolvedLivePush = false;
+
+    setTabContentByPerson(tab(), "hello!\n");
+    await turns();
+    const queued = { reasons: riskReasons(tab()), copy: needsCopy(tab()) };
+    lastDocSocket().deliver(pushFailed(1, "quota"));
+    const failed = riskReasons(tab());
+    await vi.advanceTimersByTimeAsync(300);
+    land();
+    await turns();
+    const landed = { reasons: riskReasons(tab()), copy: needsCopy(tab()) };
+
+    expect({ fresh, queued, failed, landed }).toEqual({
+      fresh: { reasons: [], copy: false },
+      queued: { reasons: ["replica-queued"], copy: true },
+      failed: ["replica-queued", "replica-record-failure"],
+      landed: { reasons: [], copy: false },
+    });
+  });
+
+  test("names a disk write the server failed until a clean flush", async () => {
+    await pumped();
+    vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(true, "EIO")] } });
+    await saveTab(readTab(TAB)!);
+
+    expect(riskReasons(readTab(TAB)!)).toEqual(["replica-flush-error"]);
+  });
+});

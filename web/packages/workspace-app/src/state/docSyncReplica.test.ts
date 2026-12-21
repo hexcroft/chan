@@ -1,0 +1,655 @@
+// @vitest-environment jsdom
+//
+// Pumped hubs through the tab module: which loads bind a pump and when a
+// tab changes kind, what a reload does with the pump before it, when an edit
+// reaches the pump, the classic writes a pumped tab never takes, what its
+// Save answers on the save line, how its unsaved state follows the pump's
+// reading, and what a rename, a close barrier and a resolution do to it. The
+// document socket is a fake behind the transport's factory and the sync
+// route a stub of `api.docSync`.
+
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { flushSync } from "svelte";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+vi.mock("./caretIndex");
+const stores = vi.hoisted(() => ({ calls: [] as string[] }));
+vi.mock("./recoveryCopies.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./recoveryCopies.svelte")>();
+  return {
+    ...actual,
+    storeCopyNowForTab: (tabId: string) => {
+      stores.calls.push(tabId);
+      return actual.storeCopyNowForTab(tabId);
+    },
+  };
+});
+
+import "./docSyncReplica.svelte";
+import { flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
+import {
+  answer,
+  blank,
+  docSockets,
+  goLive,
+  installDocSockets,
+  L1,
+  land,
+  lastDocSocket,
+  load,
+  PATH,
+  turns,
+} from "../__tests__/replicaSync";
+import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
+import { api, sessionWindowId } from "../api/client";
+import { ApiError } from "../api/errors";
+import { setSocketFactory } from "../api/transport";
+import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { setNotifyHandler } from "./notify.svelte";
+import { WAKE_COALESCE_MS } from "../wakeGap";
+import type { Mirror } from "./replica/mirror";
+import { queueOf } from "./replica/replica";
+import { onWatchEvent } from "./store.svelte";
+import { pumpFor, reinstallTabDoc, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
+import {
+  clearRecentlyClosedTabsForTest,
+  closeTab,
+  forceReloadFromDisk,
+  holdClassicWrites,
+  holdsUnsavedText,
+  isDirty,
+  isDocSavePaused,
+  isDocUnflushed,
+  isLocalUnflushed,
+  rekeyTabsForRename,
+  releaseClassicWrites,
+  saveMissingTabHere,
+  saveTab,
+  scheduleAutosave,
+  setTabContentByPerson,
+  attemptInPlaceReopen,
+} from "./tabs.svelte";
+
+// jsdom has no layout; CodeMirror measures text at each frame.
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+
+const TAB = "pumped-tab";
+const OTHER = "other-tab";
+
+let notes: string[] = [];
+let views: EditorView[] = [];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.setItem("chan.replica", "1");
+  localStorage.setItem("chan.replica.sync", "1");
+  notes = [];
+  stores.calls.length = 0;
+  setNotifyHandler((msg) => notes.push(msg));
+  installDocSockets();
+});
+
+afterEach(async () => {
+  for (const view of views.splice(0)) view.destroy();
+  if (confirmState.open) resolveConfirm(false);
+  lowerCloseBarrier("op-test");
+  resetTabDocsForTests();
+  setSocketFactory(null);
+  vi.restoreAllMocks();
+  localStorage.clear();
+  setNotifyHandler(() => {});
+  clearRecentlyClosedTabsForTest();
+  await closeTabsAndForgetKeptDrafts();
+  vi.useRealTimers();
+});
+
+function hubOf(id: string): Mirror {
+  const doc = tabDocFor(id);
+  if (doc === undefined || doc === "legacy") throw new Error(`tab ${id} holds no hub: ${String(doc)}`);
+  return doc;
+}
+
+/// A pumped tab of `text` whose socket is live.
+async function pumped(text = "hello\n", id = TAB): Promise<Mirror> {
+  await load(id, text);
+  goLive();
+  return hubOf(id);
+}
+
+/// An edit of the person's, read by the pump at the end of the turn.
+async function edit(text: string, id = TAB): Promise<void> {
+  expect(setTabContentByPerson(readTab(id)!, text)).toBe("applied");
+  await turns();
+}
+
+function openView(hub: Mirror): EditorView {
+  const parent = document.createElement("div");
+  document.body.append(parent);
+  const view = new EditorView({ state: EditorState.create({ doc: hub.text(), extensions: [hub.extension()] }), parent });
+  views.push(view);
+  return view;
+}
+
+async function windowCommand(command: "pane_exec" | "pane_query", op?: Record<string, unknown>) {
+  const reply = vi.spyOn(api, "windowReply").mockResolvedValue(undefined);
+  reply.mockClear();
+  onWatchEvent({ type: "window_command", window_id: sessionWindowId(), command, request_id: "request", op });
+  // A close drains first, waiting on the pump for at most its budget.
+  for (let i = 0; i < 30 && reply.mock.calls.length === 0; i++) await vi.advanceTimersByTimeAsync(100);
+  expect(reply).toHaveBeenCalledTimes(1);
+  return reply.mock.calls[0]![0].payload as Record<string, unknown>;
+}
+
+/// The sync route answers each Save with `frames`.
+function syncAnswers(frames: unknown[]) {
+  return vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames } });
+}
+
+describe("which loads bind a pump", () => {
+  test.each([
+    ["replica and sync on, eligible text", { "chan.replica": "1", "chan.replica.sync": "1" }, "hello\n", true, true],
+    ["replica on, sync off", { "chan.replica": "1" }, "hello\n", true, false],
+    ["sync on, replica off", { "chan.replica.sync": "1" }, "hello\n", false, false],
+    ["both on, a CRLF text", { "chan.replica": "1", "chan.replica.sync": "1" }, "a\r\nb\r\n", false, false],
+  ] as const)("%s", async (_what, flags, text, hub, pump) => {
+    localStorage.clear();
+    for (const [key, value] of Object.entries(flags)) localStorage.setItem(key, value);
+    resetLayout([blank(TAB)]);
+    await load(TAB, text);
+
+    const doc = tabDocFor(TAB);
+    expect({
+      hub: doc !== undefined && doc !== "legacy",
+      pump: pumpFor(TAB) !== undefined,
+      reading: replicaReading(TAB) !== null,
+      sockets: docSockets.length,
+    }).toEqual({ hub, pump, reading: pump, sockets: pump ? 1 : 0 });
+  });
+
+  test("the socket names the path, the window and the attach of the load's base", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    const s = lastDocSocket();
+
+    expect({
+      route: new URL(s.url).pathname,
+      path: s.param("path"),
+      w: s.param("w"),
+      client: s.param("client") === hubOf(TAB).replica().clientId,
+      epoch: s.param("epoch"),
+      version: s.param("version"),
+      base: /^[0-9a-f]{64}$/.test(s.param("base_sha256") ?? ""),
+      holder: (s.param("h") ?? "") !== "",
+    }).toEqual({ route: "/api/doc/ws", path: PATH, w: sessionWindowId(), client: true, epoch: L1, version: "1", base: true, holder: true });
+  });
+
+  test("the browser checks' probe reads the pump's load and reading", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const probe = (globalThis as { __chanReplicaProbe?: { hubs(): Array<{ pump?: { load: number; reading: { status: string } } }> } })
+      .__chanReplicaProbe;
+
+    const pump = probe?.hubs()[0]?.pump;
+    expect({ load: typeof pump?.load, status: pump?.reading.status }).toEqual({ load: "number", status: "unsaved" });
+  });
+
+  test("the pump dials only once the load has written the tab's tokens and its loading has ended", async () => {
+    resetLayout([blank(TAB)]);
+    let loadingAtDial: boolean | undefined;
+    let tokenAtDial: string | null | undefined;
+    setSocketFactory((url) => {
+      const t = readTab(TAB)!;
+      loadingAtDial = t.loading;
+      tokenAtDial = t.savedMtimeNs;
+      return { url, send() {}, close() {}, onmessage: null, onclose: null } as unknown as WebSocket;
+    });
+    await load(TAB, "hello\n", { mtime_ns: "77" });
+
+    expect({ loadingAtDial, tokenAtDial }).toEqual({ loadingAtDial: false, tokenAtDial: "77" });
+  });
+
+  test("a flag change or a remount leaves the kind; the next load decides it again", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    localStorage.removeItem("chan.replica.sync");
+    openView(hub).destroy();
+    const afterFlagAndRemount = { reading: replicaReading(TAB) !== null, paused: isDocSavePaused(readTab(TAB)!) };
+
+    await load(TAB, "hello\n");
+    const classic = { reading: replicaReading(TAB) !== null, hub: tabDocFor(TAB) !== undefined && tabDocFor(TAB) !== "legacy" };
+    localStorage.setItem("chan.replica.sync", "1");
+    const stillClassic = replicaReading(TAB) !== null;
+    await load(TAB, "hello\n");
+    goLive();
+    await edit("hello!\n");
+
+    expect({
+      afterFlagAndRemount,
+      classic,
+      stillClassic,
+      pumpedAgain: { reading: replicaReading(TAB) !== null, newHub: hubOf(TAB) !== hub, pushes: lastDocSocket().pushes().length },
+    }).toEqual({
+      afterFlagAndRemount: { reading: true, paused: true },
+      classic: { reading: false, hub: true },
+      stillClassic: false,
+      pumpedAgain: { reading: true, newHub: true, pushes: 1 },
+    });
+  });
+
+  test("a reload in place binds a new pump under a fresh client id, the old one retired before the new replica goes in", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    const first = lastDocSocket();
+    const old = pumpFor(TAB)!;
+    let oldSettledAtInstall: boolean | undefined;
+    const install = hub.install.bind(hub);
+    vi.spyOn(hub, "install").mockImplementation((replica, budget) => {
+      oldSettledAtInstall = old.settledNow();
+      return install(replica, budget);
+    });
+
+    await load(TAB, "hello\n");
+
+    expect({
+      sameHub: hubOf(TAB) === hub,
+      newPump: pumpFor(TAB) !== old,
+      oldSettledAtInstall,
+      firstClosed: first.closed,
+      sockets: docSockets.length,
+      freshClient: lastDocSocket().param("client") !== first.param("client"),
+    }).toEqual({ sameHub: true, newPump: true, oldSettledAtInstall: false, firstClosed: true, sockets: 2, freshClient: true });
+  });
+
+  test("a reload over edits the server has not confirmed installs nothing and stores the tab's copy first", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    await edit("hello there\n");
+    const pump = pumpFor(TAB);
+    stores.calls.length = 0;
+
+    await load(TAB, "disk text\n");
+
+    expect({
+      text: hub.text(),
+      samePump: pumpFor(TAB) === pump,
+      stored: stores.calls.includes(TAB),
+      note: notes.at(-1),
+    }).toEqual({
+      text: "hello there\n",
+      samePump: true,
+      stored: true,
+      note: `Reload of ${PATH} was not applied: the tab was edited while it read. The tab keeps its text.`,
+    });
+  });
+
+  test("the person's choice to replace that text installs the file's text under a new pump", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    await edit("hello there\n");
+    const pump = pumpFor(TAB);
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
+
+    const reopened = attemptInPlaceReopen(TAB);
+    await turns();
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(true);
+    await reopened;
+
+    expect({ text: hub.text(), content: readTab(TAB)!.content, newPump: pumpFor(TAB) !== pump && pumpFor(TAB) !== undefined })
+      .toEqual({ text: "disk text\n", content: "disk text\n", newPump: true });
+  });
+});
+
+describe("an edit reaches the pump", () => {
+  test("at the end of the turn it was made in, never inside it", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    const s = lastDocSocket();
+
+    setTabContentByPerson(readTab(TAB)!, "hello!\n");
+    const inside = s.pushes().length;
+    await Promise.resolve();
+
+    expect({ inside, after: s.pushes().length }).toEqual({ inside: 0, after: 1 });
+  });
+
+  test("an edit while a close's barrier is up goes out once the barrier is down", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    raiseCloseBarrier("op-test", { kind: "page" });
+    flushSync();
+    await edit("hello!\n");
+    const frozen = docSockets.flatMap((s) => s.pushes()).length;
+
+    lowerCloseBarrier("op-test");
+    flushSync();
+    await turns();
+
+    expect({ frozen, after: lastDocSocket().pushes().length, sockets: docSockets.length }).toEqual({ frozen: 0, after: 1, sockets: 1 });
+  });
+});
+
+describe("a pumped tab takes no whole-text write", () => {
+  test("not by autosave, the release of a close's hold, or an explicit Save", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const write = vi.spyOn(api, "write");
+    const sync = syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
+
+    scheduleAutosave("pane-test", TAB);
+    await vi.advanceTimersByTimeAsync(1_000);
+    holdClassicWrites("op-hold", [readTab(TAB)!.tabLifetimeId]);
+    releaseClassicWrites("op-hold");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await saveTab(readTab(TAB)!);
+
+    expect({
+      writes: write.mock.calls.length,
+      bodies: sync.mock.calls.map((c) => {
+        const body = c[0] as { path: string; w: string; flush?: boolean };
+        return { path: body.path, w: body.w, flush: body.flush };
+      }),
+    }).toEqual({ writes: 0, bodies: [{ path: PATH, w: sessionWindowId(), flush: true }] });
+  });
+
+  test("not by Save here over a file that is gone, which keeps the tab's tokens", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const write = vi.spyOn(api, "write");
+    syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
+
+    await saveMissingTabHere(TAB);
+
+    expect({ writes: write.mock.calls.length, token: readTab(TAB)!.savedMtimeNs }).toEqual({ writes: 0, token: "2000" });
+  });
+
+  test("not by a close's save, which waits on the pump instead", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const write = vi.spyOn(api, "write");
+
+    const closing = closeTab("pane-test", TAB);
+    for (let i = 0; i < 40 && !confirmState.open; i++) await vi.advanceTimersByTimeAsync(100);
+    const asked = confirmState.open;
+    resolveConfirm(false);
+    await closing;
+
+    expect({ asked, writes: write.mock.calls.length, open: readTab(TAB) !== undefined }).toEqual({ asked: true, writes: 0, open: true });
+  });
+
+  test("not by the accepted save of a classic tab of the same file, whose text it does not take", async () => {
+    localStorage.clear();
+    resetLayout([blank(OTHER), blank(TAB)]);
+    await load(OTHER, "hello\n");
+    localStorage.setItem("chan.replica", "1");
+    localStorage.setItem("chan.replica.sync", "1");
+    const hub = await pumped("hello\n", TAB);
+    const client = hub.replica().clientId;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    setTabContentByPerson(readTab(OTHER)!, "other text\n");
+
+    await saveTab(readTab(OTHER)!);
+
+    expect({
+      writes: write.mock.calls.map((c) => c[0]),
+      text: hub.text(),
+      saved: readTab(TAB)!.saved,
+      client: hub.replica().clientId,
+    }).toEqual({ writes: [PATH], text: "hello\n", saved: "hello\n", client });
+  });
+
+  test("not by a classic tab's save over a file it marks missing: the pump alone says what the file is", async () => {
+    localStorage.clear();
+    resetLayout([blank(OTHER), blank(TAB)]);
+    await load(OTHER, "hello\n");
+    localStorage.setItem("chan.replica", "1");
+    localStorage.setItem("chan.replica.sync", "1");
+    await pumped("hello\n", TAB);
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    setTabContentByPerson(readTab(OTHER)!, "other text\n");
+
+    await saveTab(readTab(OTHER)!);
+
+    expect({ missing: readTab(TAB)!.fileMissing, line: readTab(TAB)!.saveError ?? null })
+      .toEqual({ missing: { path: PATH, fragment: null }, line: null });
+  });
+
+  // No caller sends a pumped hub here today; the registry refuses it all the
+  // same, since a reseed would take its base from the tab's fields.
+  test("a file install that is not a load leaves a pumped hub, its pump and the tab's fields as they are", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    const pump = pumpFor(TAB);
+    const client = hub.replica().clientId;
+
+    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+
+    expect({ end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
+      .toEqual({ end: "kept", text: "hello\n", content: "hello\n", client, pump: true });
+  });
+
+  // A guard: with replica sync off the classic save path is as it was.
+  test("a classic hub tab still autosaves over the files route", async () => {
+    localStorage.removeItem("chan.replica.sync");
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    setTabContentByPerson(readTab(TAB)!, "hello!\n");
+
+    scheduleAutosave("pane-test", TAB);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ writes: write.mock.calls.map((c) => c[1]), sockets: docSockets.length }).toEqual({ writes: ["hello!\n"], sockets: 0 });
+  });
+});
+
+describe("an explicit Save answers from the pump's own exchange", () => {
+  test("a clean final flush answers saved and ends the line an earlier held Save left", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    syncAnswers([hello(), resume(1, L1), flushFrame(true, "EIO")]);
+    await saveTab(readTab(TAB)!);
+    const held = { line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) };
+    goLive();
+    syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
+
+    await saveTab(readTab(TAB)!);
+
+    expect({ held, after: { line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) } }).toEqual({
+      held: { line: "the server could not write it (EIO)", dirty: true },
+      after: { line: null, dirty: false },
+    });
+  });
+
+  test("a push the server could not record holds the Save with the server's message", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const s = lastDocSocket();
+    s.deliver(pushFailed(1, "quota"));
+    const push = s.lastPush();
+    syncAnswers([hello(), resume(1, L1), pushFailed(push.version, "quota")]);
+
+    await saveTab(readTab(TAB)!);
+
+    expect({ line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) })
+      .toEqual({ line: "the server could not record the edits (quota)", dirty: true });
+  });
+});
+
+describe("the tab's unsaved state is the pump's reading", () => {
+  test("a queue whose text equals the server's reads unsaved, blocks an unforced pane close and queries dirty, until it lands", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    await edit("hello!\n");
+    await edit("hello\n");
+    const t = readTab(TAB)!;
+    const queued = {
+      equal: hub.text() === "hello\n" && t.content === t.saved,
+      queue: queueOf(hub.replica()).length,
+      unsaved: holdsUnsavedText(t),
+      dirty: isDirty(t),
+    };
+    const closed = await windowCommand("pane_exec", { kind: "close_tab", pane_id: "pane-test", tab_id: TAB });
+    const queried = await windowCommand("pane_query") as { panes: { sides: { a: { tabs: { id: string; dirty?: boolean }[] } } }[] };
+
+    land();
+    await turns();
+    land();
+    await turns();
+    const after = { unsaved: holdsUnsavedText(readTab(TAB)!), status: replicaReading(TAB)?.status };
+
+    expect({
+      queued,
+      blocked: closed.blocked,
+      dirty: queried.panes[0]!.sides.a.tabs.find((x) => x.id === TAB)?.dirty,
+      after,
+    }).toEqual({
+      queued: { equal: true, queue: 2, unsaved: true, dirty: true },
+      blocked: [{ tab: "a.md", reason: "unsaved changes" }],
+      dirty: true,
+      after: { unsaved: false, status: "saved" },
+    });
+  });
+
+  test("the live session hooks read the pump: unconfirmed edits, and a disk write the server failed", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const queued = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    land();
+    await turns();
+    const landed = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    syncAnswers([hello(), resume(2, L1), flushFrame(true, "EIO")]);
+    await saveTab(readTab(TAB)!);
+
+    expect({ queued, landed, failed: { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) } }).toEqual({
+      queued: { local: true, disk: true },
+      landed: { local: false, disk: false },
+      failed: { local: false, disk: true },
+    });
+  });
+
+  test("a reading that turns saved projects the tab's text onto its saved text", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    await edit("hello!\n");
+    const before = readTab(TAB)!.saved;
+    land();
+    await turns();
+
+    expect({ before, after: readTab(TAB)!.saved }).toEqual({ before: "hello\n", after: "hello!\n" });
+  });
+});
+
+describe("a pumped tab that leaves its path", () => {
+  test("reads stopped as moved and closes its socket, and stays pumped", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    const s = lastDocSocket();
+
+    rekeyTabsForRename(PATH, "notes/b.md");
+    await turns();
+
+    expect({
+      stop: replicaReading(TAB)?.stop,
+      unsaved: holdsUnsavedText(readTab(TAB)!),
+      closed: s.closed,
+      paused: isDocSavePaused(readTab(TAB)!),
+      sockets: docSockets.length,
+    }).toEqual({ stop: "moved", unsaved: true, closed: true, paused: true, sockets: 1 });
+  });
+});
+
+describe("Reload from disk of a pumped tab", () => {
+  test("goes through the resolve route naming the replica's base, and the pump attaches again for the server's text", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    const read = vi.spyOn(api, "readStream");
+    read.mockClear();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(PATH, "disk text\n", { authority_version: 2 }));
+
+    await forceReloadFromDisk(TAB);
+    await turns();
+
+    expect({
+      chosen: resolve.mock.calls.map((c) => [c[1], c[2]]),
+      reads: read.mock.calls.length,
+      text: hub.text(),
+      tabVersion: readTab(TAB)!.authorityVersion,
+      sockets: docSockets.length,
+      firstClosed: docSockets[0]!.closed,
+    }).toEqual({
+      chosen: [["reload", { version: 1, epoch: L1 }]],
+      reads: 0,
+      text: "hello\n",
+      tabVersion: 1,
+      sockets: 2,
+      firstClosed: true,
+    });
+  });
+
+  test("names the server text the replica took when its load named none", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n", { authority_version: null, authority_epoch: undefined });
+    lastDocSocket().deliver(hello(), snapshot("hello\n", 3, "first", "unknown"));
+    await turns();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(PATH, "hello\n", { authority_version: 4 }));
+
+    await forceReloadFromDisk(TAB);
+
+    expect({ shown: readTab(TAB)!.authorityVersion ?? null, chosen: resolve.mock.calls.map((c) => c[2]) })
+      .toEqual({ shown: null, chosen: [{ version: 3, epoch: L1 }] });
+  });
+
+  test("of a stopped pump loads over its text once the person agrees", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    rekeyTabsForRename(PATH, "notes/b.md");
+    await turns();
+    vi.spyOn(api, "readStream").mockResolvedValue(answer("notes/b.md", "moved text\n"));
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+
+    const reloading = forceReloadFromDisk(TAB);
+    await turns();
+    resolveConfirm(true);
+    await reloading;
+
+    expect({ resolves: resolve.mock.calls.length, text: hub.text(), stop: replicaReading(TAB)?.stop ?? null })
+      .toEqual({ resolves: 0, text: "moved text\n", stop: null });
+  });
+});
+
+describe("a wake", () => {
+  test("a return online attaches every pump again; a short hidden spell does not", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    const first = lastDocSocket();
+
+    window.dispatchEvent(new Event("online"));
+    const online = { sockets: docSockets.length, firstClosed: first.closed };
+    goLive();
+    await vi.advanceTimersByTimeAsync(WAKE_COALESCE_MS + 1);
+    let state: DocumentVisibilityState = "hidden";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      state = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+
+    expect({ online, shortSpell: docSockets.length }).toEqual({ online: { sockets: 2, firstClosed: true }, shortSpell: 2 });
+  });
+});
