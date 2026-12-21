@@ -639,7 +639,7 @@ describe("a re-open of a missing hub tab as another file", () => {
     expect({ reads: read.mock.calls.map((call) => call[0]), tabs: pane.tabs.map((tab) => tab.id) }).toEqual({ reads: ["notes/b.md"], tabs: [TAB] });
     expect({ path: t.path, kind: t.fileKind, mode: t.mode, content: t.content, missing: t.fileMissing !== null, doc: tabDocFor(TAB), text: hub.text(),
       queue: queue(hub) }).toEqual({ ...before, missing: true, doc: hub, text: "mine", queue: [] });
-    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab was edited while it read. The tab keeps its text.");
+    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab's editor held input in progress. The tab keeps its text.");
   });
 
   // The re-open begins over an idle hub, so it reads; a view that starts
@@ -664,7 +664,7 @@ describe("a re-open of a missing hub tab as another file", () => {
     expect({ reads: read.mock.calls.map((call) => call[0]), tabs: pane.tabs.map((tab) => tab.id) }).toEqual({ reads: ["notes/b.md"], tabs: [TAB] });
     expect({ path: t.path, kind: t.fileKind, mode: t.mode, content: t.content, missing: t.fileMissing !== null, doc: tabDocFor(TAB), text: hub.text(),
       queue: queue(hub) }).toEqual({ ...before, missing: true, doc: hub, text: "mine", queue: [] });
-    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab was edited while it read. The tab keeps its text.");
+    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab's editor held input in progress. The tab keeps its text.");
   });
 });
 

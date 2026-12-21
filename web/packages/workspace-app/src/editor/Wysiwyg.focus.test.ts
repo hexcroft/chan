@@ -5,10 +5,7 @@
 // the tab was hidden (images among them) are evaluated again. Both editors are
 // mounted and their exported focus() is called.
 //
-// Each editor also takes focus a frame after it mounts, places a caret, or
-// has its caret reset, asking its host first. A frame still pending when the
-// editor is destroyed must not run: it would ask a host that is gone. The
-// frames are queued here and run by hand.
+// Each editor also takes focus a frame after it mounts, places a caret, or has its caret reset, asking its host first, and has the view read the DOM input it still holds before it focuses. A frame still pending when the editor is destroyed must not run: it would ask a host that is gone. The frames are queued here and run by hand.
 
 import { EditorView } from "@codemirror/view";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
@@ -62,22 +59,24 @@ describe("focus()", () => {
 
 type CaretReset = { resetCaret(from: number, to: number): void };
 
-/// One editor mounted with autoFocus over a non-empty document, so its mount
-/// and its caret placement each ask for a focus frame, and its caret reset
-/// once more. `destroy` unmounts it ahead of the file's teardown.
+/// One editor mounted with autoFocus over a non-empty document, so its mount and its caret placement each ask for a focus frame, and its caret reset once more; held by a close while `frozen`. `destroy` unmounts it ahead of the file's teardown.
 type Mounted = { editor: Record<string, unknown>; view: EditorView; destroy: () => void };
 
-const editors: Array<[string, (mayTakeFocus: () => boolean) => Promise<Mounted>]> = [
-  ["Wysiwyg", async (mayTakeFocus) => {
-    const { view, editor } = await mountWysiwyg({ value: "text", autoFocus: true, mayTakeFocus });
+const editors: Array<[string, (mayTakeFocus: () => boolean, frozen?: boolean) => Promise<Mounted>]> = [
+  ["Wysiwyg", async (mayTakeFocus, frozen = false) => {
+    const { view, editor } = await mountWysiwyg({
+      value: "text", autoFocus: true, mayTakeFocus, readonly: frozen, frozen: () => frozen,
+    });
     return { editor, view, destroy: unmountWysiwygs };
   }],
-  ["Source", async (mayTakeFocus) => {
+  ["Source", async (mayTakeFocus, frozen = false) => {
     const target = document.createElement("div");
     document.body.append(target);
     const editor = mount(SourceComponent, {
       target,
-      props: { autoFocus: true, mayTakeFocus, path: "note.md", value: "text" } as ComponentProps<typeof SourceComponent>,
+      props: {
+        autoFocus: true, mayTakeFocus, path: "note.md", value: "text", readonly: frozen, frozen: () => frozen,
+      } as ComponentProps<typeof SourceComponent>,
     });
     mounted.push(editor);
     flushSync();
@@ -131,6 +130,29 @@ describe.each(editors)("a focus frame %s asked for", (_name, mountEditor) => {
 
     expect(mayTakeFocus).toHaveBeenCalled();
     expect(focus).toHaveBeenCalled();
+  });
+
+  test.each([
+    ["frozen", true, "text"],
+    ["unfrozen", false, "textX"],
+  ] as const)("drains unread DOM input before it takes focus while %s", async (_mode, frozen, expected) => {
+    const { editor, view } = await mountEditor(() => true, frozen);
+    const earlier = new Set(frames.keys());
+    (editor as unknown as CaretReset).resetCaret(0, 0);
+    // The reset asks for its focus frame last, after any its dispatch asks for.
+    const id = Math.max(...[...frames.keys()].filter((key) => !earlier.has(key)));
+    const frame = frames.get(id);
+    expect(frame, "the reset asked for a focus frame").toBeDefined();
+    frames.delete(id);
+    view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+    const focus = vi.spyOn(view, "focus");
+
+    frame!(0);
+
+    const input = editor as unknown as { inputPending(): boolean; drainInput(): boolean };
+    expect({
+      doc: view.state.doc.toString(), focused: focus.mock.calls.length, pending: input.inputPending(), drained: input.drainInput(),
+    }).toEqual({ doc: expected, focused: 1, pending: frozen, drained: frozen });
   });
 
   test("is cancelled when the editor is destroyed and never asks its host", async () => {

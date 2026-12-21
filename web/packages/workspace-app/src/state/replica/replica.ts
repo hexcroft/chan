@@ -5,9 +5,9 @@
 /// to move from the old T (`viewChange`, null when T is unchanged or the
 /// view made the change itself) and a named outcome.
 ///
-/// Invariant: while `synced` is non-null, T is `synced` with the queue
-/// applied in order; while it is null (asking, stopped, or a copy that held
-/// only its text) the queue is empty and the state carries no collab.
+/// Invariant: while `synced` is non-null, T is `synced` with the queue applied in order, then any held input; while it is null (asking, stopped, or a copy that held only its text) the queue is empty, no input is held and the state carries no collab.
+///
+/// No number is ever minted at or past `MAX_SEQ`, so `nextSeq` is always `minted + 1` and stays representable.
 ///
 /// Edits ride `@codemirror/collab` under one private client id. collab
 /// matches own entries by id and position only and ignores their changes,
@@ -18,17 +18,21 @@
 /// alone, the same on the page that sent it and on a page that restored it.
 
 import { ChangeSet, EditorState, StateEffect, Text } from "@codemirror/state";
-import { collab, receiveUpdates as collabReceive, sendableUpdates } from "@codemirror/collab";
+import { collab, getSyncedVersion, receiveUpdates as collabReceive, sendableUpdates } from "@codemirror/collab";
 import { keptLines, lineChange, lineCount } from "./lines";
 import { merge3 } from "./merge3";
 import { sha256Hex } from "./sha256";
 import {
   isUpdatesFrame,
+  isVersion,
+  isWireChanges,
+  MAX_SEQ,
   readNamedReset,
   type AskWhyCopy,
   type AttachQuery,
   type HeldCopy,
   type Landed,
+  type PushFailedFrame,
   type PushFrame,
   type PushOkFrame,
   type PushStaleFrame,
@@ -37,6 +41,8 @@ import {
   type UpdateJson,
   type UpdatesFrame,
 } from "./wire";
+
+export { MAX_SEQ };
 
 /// What `GET /api/fs` and the tab tell a page about a document it opens.
 export interface ReplicaLoad {
@@ -52,7 +58,7 @@ export interface ReplicaLoad {
 }
 
 export type AskWhy = AskWhyCopy;
-export type StopReason = "older-server" | "crlf";
+export type StopReason = "older-server" | "crlf" | "moved" | "version-overflow";
 
 /// The account of one client id the replica numbers or once numbered under.
 export interface Held {
@@ -101,6 +107,14 @@ export interface Replica {
   readonly poisoned: boolean;
   readonly question: Question | null;
   readonly stopped: StopReason | null;
+  /// While numbering is halted at the last number: the local change from the numbered text (`state.doc`) to T, which no number covers yet. Null otherwise.
+  readonly heldInput: ChangeSet | null;
+  /// The highest number retired unsent under each id: an oversize run replaced by one built update never goes out under these numbers.
+  readonly retired: ReadonlyMap<string, number>;
+  /// Ids whose queued run may have reached the server in a form no push can carry again. Until a snapshot answers, nothing is pushed or stepped, and a reset asks unless a receipt or equality settles them.
+  readonly distrusted: ReadonlySet<string>;
+  /// Proved spent bounds by id, from `markSpent`: storage holds a record that no number under the id through the bound is ever pushed again, so neither is any queued update under it. A bound stays while a queued update under its id is at or under it.
+  readonly spent: ReadonlyMap<string, number>;
   /// Grows on every change a recovery copy records.
   readonly revision: number;
   /// The last revision stored. A restored replica starts at -1: the copy it
@@ -132,9 +146,41 @@ export interface Step<O extends string> {
 
 export type ReceiveOutcome = "resumed" | "applied" | "ignored" | "resync" | "mismatch" | "refreshed" | "withdrawn" | "stopped" | "asked";
 export type ResetOutcome = "ignored" | "resync" | "stopped" | "adopted" | "push" | "merged" | "asked" | "refreshed" | "withdrawn";
-export type LocalOutcome = "queued" | "plain" | "withdrawn" | "none";
+export type LocalOutcome = "queued" | "plain" | "withdrawn" | "none" | "held" | "rekey";
 export type ErrorOutcome = "detached" | "mismatch";
 export type ResolveOutcome = "adopted" | "push" | "ignored";
+export type PushOutcome = "sent" | "none" | "too-large-text" | "too-large-frame" | "spent";
+
+/// What a push may carry, in UTF-8 bytes.
+export interface PushBounds {
+  /// No text the server passes through while applying the batch may be larger than this.
+  readonly maxEditableBytes: number;
+  /// The whole request a batch fills up to, inclusive.
+  readonly target: number;
+  /// The whole request one update alone may reach past `target`, inclusive.
+  readonly ceiling: number;
+  /// The whole request as sent around `push`: the socket frame itself, or the sync body that embeds it.
+  wrap(push: PushFrame): string;
+}
+
+/// A queued update by its number.
+export interface UpdateId {
+  readonly client: string;
+  readonly seq: number;
+}
+
+/// The numbers a repair retires or distrusts, through `upTo`: the store must hold this record before the repair takes effect, so a restored page never sends one of them again.
+export interface Spent {
+  readonly id: string;
+  readonly upTo: number;
+}
+
+export type OversizeRepair =
+  | { readonly kind: "none" }
+  | { readonly kind: "wait" }
+  | { readonly kind: "rekey" }
+  | { readonly kind: "replace"; readonly spent: Spent; readonly step: Step<"replaced"> }
+  | { readonly kind: "distrust"; readonly spent: Spent };
 
 // collab sees two ids only; who an entry belongs to is the replica's call.
 const OWN = "own";
@@ -148,6 +194,9 @@ const queuedId = StateEffect.define<{ readonly client: string; readonly seq: num
 
 const FRESH: Held = { minted: 0, sentUpTo: 0, landedUpTo: 0, landedEpoch: null, inherited: false };
 const NO_LANDED: ReadonlyMap<string, number> = new Map();
+const NO_RETIRED: ReadonlyMap<string, number> = new Map();
+const NO_SPENT: ReadonlyMap<string, number> = new Map();
+const NO_IDS: ReadonlySet<string> = new Set();
 
 function textOf(s: string): Text {
   return Text.of(s.split("\n"));
@@ -182,9 +231,14 @@ function queueIn(state: EditorState): QueuedUpdate[] {
   });
 }
 
+/// T, the page's text, as a `Text`.
+export function replicaDoc(r: Replica): Text {
+  return r.heldInput === null ? r.state.doc : r.heldInput.apply(r.state.doc);
+}
+
 /// T, the page's text.
 export function replicaText(r: Replica): string {
-  return r.state.doc.toString();
+  return replicaDoc(r).toString();
 }
 
 /// The queued updates in order, each in its current form over S.
@@ -230,12 +284,15 @@ export function isReplicaEligible(l: ReplicaLoad): boolean {
 
 /// A load names a lineage only with its epoch: a version alone counts in
 /// no lineage the page could name back.
+///
+/// A version that is not a safe position starts the replica stopped as `version-overflow`, holding the loaded text: no attach could name it and no later version could follow it.
 export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
   const text = textOf(load.content);
-  const base = load.authorityEpoch !== null && load.authorityVersion !== null
+  const unsafe = load.authorityVersion !== null && !isVersion(load.authorityVersion);
+  const base = !unsafe && load.authorityEpoch !== null && load.authorityVersion !== null
     ? { epoch: load.authorityEpoch, version: load.authorityVersion }
     : null;
-  return {
+  const r: Replica = {
     state: liveState(text, base?.version ?? 0, []),
     clientId,
     held: new Map([[clientId, FRESH]]),
@@ -250,9 +307,14 @@ export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
     poisoned: false,
     question: null,
     stopped: null,
+    heldInput: null,
+    retired: NO_RETIRED,
+    distrusted: NO_IDS,
+    spent: NO_SPENT,
     revision: 0,
     storedRevision: 0,
   };
+  return unsafe ? stop(r, "version-overflow") : r;
 }
 
 function copyChanged(a: Replica, b: Replica): boolean {
@@ -260,14 +322,29 @@ function copyChanged(a: Replica, b: Replica): boolean {
   const queueB = b.synced === null ? null : sendableUpdates(b.state);
   return a.state.doc !== b.state.doc || queueA !== queueB || a.synced !== b.synced || a.base !== b.base ||
     a.held !== b.held || a.nextSeq !== b.nextSeq || a.token !== b.token || a.pendingReset !== b.pendingReset ||
-    a.poisoned !== b.poisoned || a.question !== b.question;
+    a.poisoned !== b.poisoned || a.question !== b.question || a.heldInput !== b.heldInput ||
+    a.retired !== b.retired || a.distrusted !== b.distrusted || a.spent !== b.spent;
 }
 
 // Compared by reference: a spurious bump costs one extra store, a missed one
 // loses an edit at a crash.
 function finish<O extends string>(old: Replica, next: Replica, viewChange: ChangeSet | null, outcome: O): Step<O> {
-  const replica = next !== old && copyChanged(old, next) ? { ...next, revision: old.revision + 1 } : next;
+  const kept = next === old ? next : keepSpent(next);
+  const replica = kept !== old && copyChanged(old, kept) ? { ...kept, revision: old.revision + 1 } : kept;
   return { replica, viewChange: viewChange === null || viewChange.empty ? null : viewChange, outcome };
+}
+
+/// Drops each spent bound whose run has left the queue (replaced, settled by a receipt or an echo, or gone at a reset or a question): numbers are never given out again under an id at or below what it minted, so nothing it covered can come back. Done at every step, so no path that empties a run can leave its bound behind.
+function keepSpent(r: Replica): Replica {
+  if (r.spent.size === 0) return r;
+  const queue = queueOf(r);
+  let next: Map<string, number> | null = null;
+  for (const [id, upTo] of r.spent) {
+    if (queue.some((u) => u.client === id && u.seq <= upTo)) continue;
+    next ??= new Map(r.spent);
+    next.delete(id);
+  }
+  return next === null ? r : { ...r, spent: next };
 }
 
 function withHeld(held: ReadonlyMap<string, Held>, id: string, patch: Partial<Held>): ReadonlyMap<string, Held> {
@@ -317,19 +394,23 @@ function dropInherited(r: Replica): Replica {
 /// Stopping keeps T and drops everything that would sync it: the copy
 /// becomes text only and nothing is pushed again.
 function stop(r: Replica, why: StopReason): Replica {
-  return { ...r, state: plainState(r.state.doc), base: null, synced: null, question: null, stopped: why };
+  return { ...r, state: plainState(replicaDoc(r)), heldInput: null, base: null, synced: null, question: null, stopped: why };
 }
 
 /// Entering a question retires the queue's numbers: T stays as typed over a
 /// plain state, and held watermarks stay for the receipts to come.
 function ask(r: Replica, why: AskWhy, base: Text | null, theirs: Question["theirs"], unknownOutcome: boolean): Replica {
-  return { ...r, state: plainState(r.state.doc), base: null, synced: null, question: { why, base, theirs, unknownOutcome } };
+  return {
+    ...r, state: plainState(replicaDoc(r)), heldInput: null, base: null, synced: null,
+    question: { why, base, theirs, unknownOutcome },
+  };
 }
 
 function adopt(r: Replica, text: Text, epoch: string, version: number, landed: ReadonlyMap<string, number>): Replica {
   return dropInherited({
     ...r,
     state: liveState(text, version, []),
+    heldInput: null,
     base: { epoch, version },
     synced: text,
     question: null,
@@ -349,21 +430,39 @@ function rebuild(r: Replica, text: Text, epoch: string, version: number, queue: 
   });
 }
 
+/// The next number under the allocator. Every caller first takes another way at `MAX_SEQ`, so reaching it here is a bug in the replica, never an input to handle.
+function mint(r: Replica): number {
+  if (r.nextSeq >= MAX_SEQ) throw new RangeError("replica: the allocator has no number left to mint");
+  return r.nextSeq;
+}
+
 /// Rebuilds at `text` with one fresh update to `target` under the allocator,
 /// built from the two texts; every number queued before stays retired.
 function rebuildOver(r: Replica, text: Text, epoch: string, version: number, target: string,
   landed: ReadonlyMap<string, number>): Replica {
-  const seq = r.nextSeq;
+  const seq = mint(r);
   const update = { client: r.clientId, seq, changes: lineChange(text.toString(), target), built: true };
-  return rebuild({ ...r, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) },
+  return rebuild({ ...r, heldInput: null, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) },
     text, epoch, version, [update], landed);
 }
 
 /// A question ends by itself once T equals theirs: nothing is left to ask.
 function withdrawIfEqual(r: Replica): Replica | null {
   const q = r.question;
-  if (q === null || !r.state.doc.eq(q.theirs.text)) return null;
+  if (q === null || !replicaDoc(r).eq(q.theirs.text)) return null;
   return adopt(r, q.theirs.text, q.theirs.epoch, q.theirs.version, NO_LANDED);
+}
+
+/// Whether the allocator has an update in the queue. A fresh allocator can take over only once it has none, so no run is left without its owner.
+function allocatorQueued(r: Replica): boolean {
+  return queueOf(r).some((u) => u.client === r.clientId);
+}
+
+/// Numbering moves to `freshId` from 1; the old id stays held as an own id (never inherited), for the receipts and late echoes that still name it. No attachment stands under the new id yet.
+function withAllocator(r: Replica, freshId: string): Replica {
+  const held = new Map(r.held);
+  held.set(freshId, FRESH);
+  return { ...r, clientId: freshId, held, nextSeq: 1, attachingClient: null, attachedClient: null };
 }
 
 /// The attach query. The identity is theirs while asking, else the base
@@ -385,7 +484,7 @@ export function beginAttach(r: Replica): Step<"attaching"> & { query: AttachQuer
   } else if (r.token !== null) {
     query.mtime_ns = r.token;
   }
-  if (r.pendingReset) query.snapshot = 1;
+  if (r.pendingReset || r.distrusted.size > 0) query.snapshot = 1;
   return { ...finish(r, { ...r, attachingClient: client, attachedClient: null }, null, "attaching"), query };
 }
 
@@ -398,8 +497,19 @@ export function noteHello(r: Replica, caps: readonly string[] | undefined): Step
 }
 
 export function noteSyncRoute404(r: Replica): Step<"stopped" | "ignored"> {
+  return stopReplica(r, "older-server");
+}
+
+/// Ends live editing for this load: T stays, as text, and nothing is pushed or stepped again. The first stop's reason is kept.
+export function stopReplica(r: Replica, why: StopReason): Step<"stopped" | "ignored"> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
-  return finish(r, stop(r, "older-server"), null, "stopped");
+  return finish(r, stop(r, why), null, "stopped");
+}
+
+/// Hands numbering to a fresh allocator, from 1, once the current one has nothing queued: the way on past `MAX_SEQ`.
+export function rekey(r: Replica, freshId: string): Step<"rekeyed" | "ignored"> {
+  if (r.held.has(freshId) || allocatorQueued(r)) return finish(r, r, null, "ignored");
+  return finish(r, withAllocator(r, freshId), null, "rekeyed");
 }
 
 /// Every error closes the socket. `bad-seq` and `behind-receipt` also mean
@@ -416,13 +526,26 @@ export function noteDetached(r: Replica): Step<"detached"> {
   return finish(r, { ...r, attachingClient: null, attachedClient: null, lineageServer: false }, null, "detached");
 }
 
+/// Asks the next attach for a snapshot. Unlike a mismatch this poisons nothing: the page's own account still stands, only the positions the server keeps answering at cannot be followed, so the reset judges the queue as it would any other.
+export function requestSnapshot(r: Replica): Step<"requested" | "ignored"> {
+  if (r.stopped !== null || r.pendingReset) return finish(r, r, null, "ignored");
+  return finish(r, { ...r, pendingReset: true }, null, "requested");
+}
+
 /// A live replica numbers the edit under the allocator. Asking, stopped or
 /// holding only its text, it takes the edit unnumbered; asking, the edit
 /// may end the question.
+///
+/// At `MAX_SEQ` no number is left. With nothing of the allocator's queued the outcome is `rekey` and nothing changes: a fresh allocator takes the same edit. Otherwise the edit is held unnumbered behind the queue, and so is every later one until `numberHeldInput`, so input keeps its order.
 export function applyLocalTransaction(r: Replica, changes: ChangeSet): Step<LocalOutcome> {
   if (changes.empty) return finish(r, r, null, "none");
   if (r.synced !== null) {
-    const seq = r.nextSeq;
+    if (r.heldInput !== null) return finish(r, { ...r, heldInput: r.heldInput.compose(changes) }, null, "held");
+    if (r.nextSeq >= MAX_SEQ) {
+      if (!allocatorQueued(r)) return finish(r, r, null, "rekey");
+      return finish(r, { ...r, heldInput: changes }, null, "held");
+    }
+    const seq = mint(r);
     const state = r.state.update({ changes, effects: queuedId.of({ client: r.clientId, seq }) }).state;
     return finish(r, { ...r, state, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) }, null, "queued");
   }
@@ -431,25 +554,96 @@ export function applyLocalTransaction(r: Replica, changes: ChangeSet): Step<Loca
   return withdrawn === null ? finish(r, plain, null, "plain") : finish(r, withdrawn, null, "withdrawn");
 }
 
-/// The head run, and only on an attachment made under its id: a push under
-/// any other attachment is refused as `bad-seq`. Mapped-empty updates go
-/// too, so their numbers land and the receipt passes them.
-export function buildPushBatch(r: Replica): Step<"sent" | "none"> & { batch: PushFrame | null } {
+/// Queues the held input as one update under the allocator once it has a number to give, after a rekey.
+export function numberHeldInput(r: Replica): Step<"queued" | "none"> {
+  if (r.heldInput === null || r.synced === null || r.nextSeq >= MAX_SEQ) return finish(r, r, null, "none");
+  const seq = mint(r);
+  const state = r.state.update({ changes: r.heldInput, effects: queuedId.of({ client: r.clientId, seq }) }).state;
+  const next: Replica = { ...r, state, heldInput: null, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) };
+  return finish(r, next, null, "queued");
+}
+
+/// Holds a local change unnumbered where no allocator can number it: at the last number with no fresh id to move to. T advances with it, and it joins any input already held, so input keeps its order until `numberHeldInput` queues it. A replica that is not live takes the change as `applyLocalTransaction` does.
+export function holdInput(r: Replica, changes: ChangeSet): Step<LocalOutcome> {
+  if (changes.empty || r.synced === null) return applyLocalTransaction(r, changes);
+  const heldInput = r.heldInput === null ? changes : r.heldInput.compose(changes);
+  return finish(r, { ...r, heldInput }, null, "held");
+}
+
+/// Whether nothing may be published: an open question, a pending or poisoned reset, a distrusted id or a stop each wait on the person or on a snapshot first.
+export function blocksPublication(r: Replica): boolean {
+  return r.question !== null || r.pendingReset || r.poisoned || r.distrusted.size > 0 || r.stopped !== null;
+}
+
+/// The head run's longest prefix that fits `bounds`, and only on an attachment made under its id: a push under any other attachment is refused as `bad-seq`. Mapped-empty updates go too, so their numbers land and the receipt passes them. An update that cannot go, because the text it leaves is over the budget or it alone is over the ceiling, stays queued and unmarked, and the batch stops before it; with nothing before it the outcome names it.
+///
+/// A run with any update at or under its id's spent bound sends nothing, whatever the bounds, and the outcome `spent` names the first such update: storage holds that its number never goes out again, so only `planOversizeRepair` can move the run on.
+export function buildPushBatch(r: Replica, bounds: PushBounds):
+  Step<PushOutcome> & { batch: PushFrame | null; blocking: UpdateId | null } {
   const run = headRun(r);
-  if (r.synced === null || r.base === null || r.pendingReset || !r.lineageServer || run === null ||
+  if (blocksPublication(r) || r.synced === null || r.base === null || !r.lineageServer || run === null ||
     r.attachedClient !== run.client) {
-    return { ...finish(r, r, null, "none"), batch: null };
+    return { ...finish(r, r, null, "none"), batch: null, blocking: null };
   }
-  const last = run.updates[run.updates.length - 1].seq;
+  const refuse = (outcome: "too-large-text" | "too-large-frame" | "spent", u: QueuedUpdate) =>
+    ({ ...finish(r, r, null, outcome), batch: null, blocking: { client: u.client, seq: u.seq } });
+  const spentUpTo = r.spent.get(run.client) ?? 0;
+  const spent = run.updates.find((u) => u.seq <= spentUpTo);
+  if (spent !== undefined) return refuse("spent", spent);
+  const updates: PushFrame["updates"] = [];
+  const frame: PushFrame = { type: "push", version: r.base.version, epoch: r.base.epoch, updates: [] };
+  // The request is its envelope around the array, every update and a comma between two, each as escaped UTF-8 JSON.
+  let cost = utf8Length(bounds.wrap(frame));
+  let text = r.synced;
+  let bytes = textBytes(text);
+  for (const u of run.updates) {
+    bytes += changeBytes(u.changes, text);
+    if (bytes > bounds.maxEditableBytes) {
+      if (updates.length === 0) return refuse("too-large-text", u);
+      break;
+    }
+    const wire = { clientID: u.client, changes: u.changes.toJSON(), seq: u.seq };
+    const next = cost + utf8Length(JSON.stringify(wire)) + (updates.length > 0 ? 1 : 0);
+    if (next > bounds.target && (updates.length > 0 || next > bounds.ceiling)) {
+      if (updates.length === 0) return refuse("too-large-frame", u);
+      break;
+    }
+    updates.push(wire);
+    cost = next;
+    text = u.changes.apply(text);
+  }
+  // A shorter retry never lowers the bound: every number below it may already have gone out.
+  const last = updates[updates.length - 1].seq;
   const sent = r.held.get(run.client)?.sentUpTo ?? 0;
   const held = last > sent ? withHeld(r.held, run.client, { sentUpTo: last }) : r.held;
-  const batch: PushFrame = {
-    type: "push",
-    version: r.base.version,
-    epoch: r.base.epoch,
-    updates: run.updates.map((u) => ({ clientID: u.client, changes: u.changes.toJSON(), seq: u.seq })),
-  };
-  return { ...finish(r, { ...r, held }, null, "sent"), batch };
+  return { ...finish(r, { ...r, held }, null, "sent"), batch: { ...frame, updates }, blocking: null };
+}
+
+const textBytesOf = new WeakMap<Text, number>();
+
+/// A text's size in UTF-8 bytes, kept per text: every push measures S again.
+function textBytes(t: Text): number {
+  let n = textBytesOf.get(t);
+  if (n === undefined) {
+    n = rangeBytes(t, 0, t.length);
+    textBytesOf.set(t, n);
+  }
+  return n;
+}
+
+function rangeBytes(t: Text, from: number, to: number): number {
+  let n = 0;
+  for (const it = t.iterRange(from, to); !it.next().done;) n += utf8Length(it.value);
+  return n;
+}
+
+/// The UTF-8 bytes `changes` adds to `doc`: each insert less the span it replaces. Measured per change, so a push never measures a whole text past S.
+function changeBytes(changes: ChangeSet, doc: Text): number {
+  let n = 0;
+  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    n += rangeBytes(inserted, 0, inserted.length) - rangeBytes(doc, fromA, toA);
+  });
+  return n;
 }
 
 function parseChanges(json: unknown): ChangeSet | null {
@@ -495,38 +689,54 @@ function targetOf(r: Replica): Target | null {
   return r.base;
 }
 
-/// The answer to `beginAttach`: exactly the attach's version, `updates: []`
-/// when current. Only a snapshot settles a requested reset, so a resume is
-/// ignored while one is pending.
+/// The answer to `beginAttach`: exactly the attach's version, `updates: []` when current. Only a snapshot settles a requested reset or a distrusted run, so a resume is ignored while either is pending.
 export function applyResume(r: Replica, frame: UpdatesFrame): Step<ReceiveOutcome> {
-  if (r.stopped !== null || r.pendingReset) return finish(r, r, null, "ignored");
+  if (r.stopped !== null || r.pendingReset || r.distrusted.size > 0) return finish(r, r, null, "ignored");
   const target = targetOf(r);
   if (target === null) return finish(r, r, null, "resync");
   if (r.attachingClient === null) return finish(r, r, null, "ignored");
-  if (!isUpdatesFrame(frame) || frame.epoch !== target.epoch || frame.version !== target.version) {
-    return finish(r, r, null, "resync");
-  }
+  if (!isUpdatesFrame(frame)) return finish(r, r, null, "resync");
+  if (!isVersion(frame.version)) return overflow(r);
+  if (frame.epoch !== target.epoch || frame.version !== target.version) return finish(r, r, null, "resync");
   return step(r, frame.updates, target, true);
 }
 
 /// A live frame. One version names one log position in one lineage, so the
 /// entries at or below the target are already taken and are skipped.
 export function receiveUpdates(r: Replica, frame: UpdatesFrame): Step<ReceiveOutcome> {
-  if (r.stopped !== null || r.pendingReset) return finish(r, r, null, "ignored");
+  if (r.stopped !== null || r.pendingReset || r.distrusted.size > 0) return finish(r, r, null, "ignored");
   const target = targetOf(r);
   if (target === null) return finish(r, r, null, "resync");
   if (r.attachedClient === null) return finish(r, r, null, "ignored");
-  if (!isUpdatesFrame(frame) || frame.epoch !== target.epoch || frame.version > target.version) {
-    return finish(r, r, null, "resync");
-  }
+  if (!isUpdatesFrame(frame)) return finish(r, r, null, "resync");
+  if (!isVersion(frame.version)) return overflow(r);
+  if (frame.epoch !== target.epoch || frame.version > target.version) return finish(r, r, null, "resync");
+  // Every entry is checked in the wire's shape, the taken ones too: a frame whose changes no writer made is not the server's log, and skipped whole it would read as handled.
+  if (!frame.updates.every((e) => isWireChanges(e.changes))) return mismatch(r);
   const taken = target.version - frame.version;
   if (frame.updates.length <= taken) return finish(r, r, null, "ignored");
   return step(r, frame.updates.slice(taken), target, false);
 }
 
+/// A position past the safe integers is one the page cannot name or count from, so it ends live editing for this load with T kept.
+function overflow(r: Replica): Step<"stopped"> {
+  return finish(r, stop(r, "version-overflow"), null, "stopped");
+}
+
+/// What the replica does with a frame that cannot be its server's log: nothing of the frame lands. Live, the history is poisoned and the next attach forces a snapshot. Asking, whether an edit landed becomes unknown and the next attach forces a snapshot.
+function mismatch(r: Replica): Step<"mismatch"> {
+  const q = r.question;
+  if (q !== null) return finish(r, { ...r, question: { ...q, unknownOutcome: true }, pendingReset: true }, null, "mismatch");
+  return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
+}
+
 /// Steps `entries` from the target one at a time on locals and commits only
 /// when every one passes; a failure changes nothing but the flags it names.
 function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume: boolean): Step<ReceiveOutcome> {
+  // Every entry's changes are checked in the wire's shape before any is stepped: `ChangeSet.fromJSON` builds a change from a fractional length, and one that also fits the text would land.
+  if (!entries.every((e) => isWireChanges(e.changes))) return mismatch(r);
+  // The version the frame ends at must still be a safe position; checked before the sum, which past it would lose precision.
+  if (entries.length > Number.MAX_SAFE_INTEGER - target.version) return overflow(r);
   // A carriage return from any writer stops the replica before anything of
   // the frame lands. Own entries must equal the queued form, which holds none.
   if (entries.some((e) => !r.held.has(e.clientID) && insertsCR(e.changes))) {
@@ -544,10 +754,7 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     let text = q.theirs.text;
     for (const e of entries) {
       const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
-      if (cs === null || cs.length !== text.length) {
-        const unknown: Replica = { ...r, question: { ...q, unknownOutcome: true }, pendingReset: true };
-        return finish(r, unknown, null, "mismatch");
-      }
+      if (cs === null || cs.length !== text.length) return mismatch(r);
       text = cs.apply(text);
     }
     const asking: Replica = { ...answered, question: { ...q, theirs: { epoch: target.epoch, version, text } } };
@@ -556,37 +763,39 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     return finish(r, asking, null, resume ? "resumed" : "refreshed");
   }
 
-  const mismatch = (): Step<ReceiveOutcome> => finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
   let synced = r.synced!;
   let state = r.state;
-  let view = ChangeSet.empty(state.doc.length);
+  let input = r.heldInput;
+  let view = ChangeSet.empty(replicaDoc(r).length);
   const landed = new Map<string, number>();
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i];
     const held = r.held.get(e.clientID);
     if (held !== undefined) {
       const queue = queueIn(state);
-      if (queue.length === 0) return mismatch();
+      if (queue.length === 0) return mismatch(r);
       const head = queue[0];
-      if (head.client !== e.clientID || head.seq !== e.seq || head.seq > held.sentUpTo) return mismatch();
-      if (JSON.stringify(e.changes) !== JSON.stringify(head.changes.toJSON())) return mismatch();
+      if (head.client !== e.clientID || head.seq !== e.seq || head.seq > held.sentUpTo) return mismatch(r);
+      if (JSON.stringify(e.changes) !== JSON.stringify(head.changes.toJSON())) return mismatch(r);
       synced = head.changes.apply(synced);
       state = collabReceive(state, [{ clientID: OWN, changes: head.changes }]).state;
       landed.set(head.client, head.seq);
       continue;
     }
     const cs = parsePeerChanges(e.changes);
-    if (cs === null || cs.length !== synced.length) return mismatch();
+    if (cs === null || cs.length !== synced.length) return mismatch(r);
     if (touchesBuilt(queueIn(state), cs)) {
-      return combine(r, answered, state, synced, view, landed, entries.slice(i), { epoch: target.epoch, version }, resume);
+      return combine(r, answered, state, input, synced, view, landed, entries.slice(i), { epoch: target.epoch, version }, resume);
     }
     const tr = collabReceive(state, [{ clientID: PEER, changes: cs }]);
-    view = view.compose(tr.changes);
+    // Held input stays ahead of the numbered text as a view's lag stays ahead of the view: the peer reaches T mapped over it, and it moves on past the peer.
+    view = view.compose(input === null ? tr.changes : tr.changes.map(input));
+    if (input !== null) input = input.map(tr.changes, true);
     synced = cs.apply(synced);
     state = tr.state;
   }
   const held = landed.size === 0 ? r.held : settle(r.held, target.epoch, landed);
-  const next = dropInherited({ ...answered, state, synced, base: { epoch: target.epoch, version }, held });
+  const next = dropInherited({ ...answered, state, heldInput: input, synced, base: { epoch: target.epoch, version }, held });
   return finish(r, next, view, resume ? "resumed" : "applied");
 }
 
@@ -611,37 +820,26 @@ function touchesBuilt(queue: readonly QueuedUpdate[], peer: ChangeSet): boolean 
   });
 }
 
-/// A peer entry touches a built update's lines: mapping one under the other
-/// could double a line or move the peer's edit onto another, so stepping
-/// stops there. `state`, `synced`, `view` and `landed` are the frame's
-/// entries before it, stepped as any frame's; the rest must still fit the
-/// server's text, or nothing of the frame commits. The server's text at the
-/// end of the frame is theirs. When it equals T, before those entries or
-/// after them, nothing is left to ask and the replica adopts it. Otherwise
-/// the entries before the touch commit, as they would in a frame of their
-/// own, and the person chooses between T and theirs over S at the touch,
-/// which T descends from by the queue. A push lands only at the head, so a
-/// head this page numbered has not landed; the lost page may have sent a
-/// head numbered under an inherited id, so that outcome is unknown.
-function combine(r: Replica, answered: Replica, state: EditorState, synced: Text, view: ChangeSet,
-  landed: ReadonlyMap<string, number>, rest: readonly UpdateJson[], at: Target, resume: boolean): Step<ReceiveOutcome> {
+/// A peer entry touches a built update's lines: mapping one under the other could double a line or move the peer's edit onto another, so stepping stops there. `state`, `input`, `synced`, `view` and `landed` are the frame's entries before it, stepped as any frame's; the rest must still fit the server's text, or nothing of the frame commits. The server's text at the end of the frame is theirs. When it equals T, before those entries or after them, nothing is left to ask and the replica adopts it. Otherwise the entries before the touch commit, as they would in a frame of their own, and the person chooses between T and theirs over S at the touch, which T descends from by the queue and any held input. A push lands only at the head, so a head this page numbered has not landed; the lost page may have sent a head numbered under an inherited id, so that outcome is unknown.
+function combine(r: Replica, answered: Replica, state: EditorState, input: ChangeSet | null, synced: Text,
+  view: ChangeSet, landed: ReadonlyMap<string, number>, rest: readonly UpdateJson[], at: Target,
+  resume: boolean): Step<ReceiveOutcome> {
   let text = synced;
   for (const e of rest) {
     const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
-    if (cs === null || cs.length !== text.length) {
-      return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
-    }
+    if (cs === null || cs.length !== text.length) return mismatch(r);
     text = cs.apply(text);
   }
   const outcome = resume ? "resumed" : "applied";
-  if (r.state.doc.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), null, outcome);
-  if (state.doc.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), view, outcome);
+  if (replicaDoc(r).eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), null, outcome);
+  const local = input === null ? state.doc : input.apply(state.doc);
+  if (local.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), view, outcome);
   const head = queueIn(state)[0];
   const h = r.held.get(head.client);
   const unknownOutcome = r.pendingReset || r.poisoned || (h !== undefined && h.inherited && head.seq <= h.sentUpTo);
   const held = landed.size === 0 ? r.held : settle(r.held, at.epoch, landed);
   const theirs = { epoch: at.epoch, version: at.version, text };
-  return finish(r, ask({ ...answered, state, held }, "combine", synced, theirs, unknownOutcome), view, "asked");
+  return finish(r, ask({ ...answered, state, heldInput: input, held }, "combine", synced, theirs, unknownOutcome), view, "asked");
 }
 
 /// A receipt for `c`, read in the snapshot's epoch: the prior watermark, or
@@ -659,35 +857,34 @@ function readReceipt(r: Replica, c: string, epoch: string, landed: Landed): numb
 ///
 ///  0. stopped: ignored, nothing changes.
 ///  -. malformed: resync, a requested reset stays requested.
-///  -. no attach pending: resync while attached (a snapshot sent mid-session
-///     answers nothing), else ignored.
-///     Every later rule attaches `c`, consumes the attach and clears
-///     `pendingReset` and `poisoned`, carrying them into `unknownOutcome`
-///     where it asks.
+///  -. a version that is not a safe position: stop as `version-overflow`.
+///  -. no attach pending: resync while attached (a snapshot sent mid-session answers nothing), else ignored.
+///     Every later rule attaches `c`, consumes the attach and clears `pendingReset` and `poisoned`, carrying them into `unknownOutcome` where it asks, and clears every distrusted id.
 ///  1. N holds a carriage return: stop.
-///  2. asking: theirs becomes N (and `lost` clears the base, which names a
-///     text the rewound server no longer holds); the question may
-///     withdraw.
+///  2. asking: theirs becomes N (and `lost` clears the base, which names a text the rewound server no longer holds); the question may withdraw.
 ///  3. no synced text: adopt N if T equals it, else ask with no base.
 ///  4. `lost`: adopt N if T equals it, else ask with no base.
-///  5. `gap` on the synced base with a positive receipt, not poisoned: `c`'s
-///     updates through it come off the queue into S. Continue.
-///  6. queue empty, or T equals N: adopt N.
-///  7. poisoned, or some queued update's outcome unknown: ask.
-///  8. N equals S: rebuild at N with the queue; it pushes.
+///  5. `gap` on the synced base with a positive receipt, not poisoned: `c`'s updates through it come off the queue into S. Continue.
+///  6. T equals N, or the queue is empty with no input held: adopt N.
+///  7. poisoned, some queued update's outcome unknown, or an update queued under a distrusted id: ask.
+///  8. N equals S: rebuild at N with the queue and any held input; it pushes.
 ///  9. `lineage`: ask.
 /// 10. the reset keeps fewer than half of S's lines: ask.
 /// 11. merging S, T and N conflicts: ask.
-/// 12. the clean merge R: adopt N if R equals it, else rebuild at N with one
-///     update to R.
+/// 12. the clean merge R: adopt N if R equals it and no input is held; ask with input held or no number left to mint; else rebuild at N with one update to R.
+///
+/// Held input has no number, so only rows that keep T's numbered text in place (8) or end at T (6) can keep or settle it; every other row asks.
 export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
   const snap = readNamedReset(frame);
   if (snap === null) return finish(r, r, null, "resync");
+  if (!isVersion(snap.version)) return overflow(r);
   const c = r.attachingClient;
   if (c === null) return finish(r, r, null, r.attachedClient !== null ? "resync" : "ignored");
   const carried = r.pendingReset || r.poisoned;
-  const at: Replica = { ...r, attachedClient: c, attachingClient: null, pendingReset: false, poisoned: false };
+  const at: Replica = {
+    ...r, attachedClient: c, attachingClient: null, pendingReset: false, poisoned: false, distrusted: NO_IDS,
+  };
 
   if (snap.doc.includes("\r")) return finish(r, stop(at, "crlf"), null, "stopped");
 
@@ -731,7 +928,7 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
     cur = { ...at, held: withHeld(at.held, c, { landedUpTo: receipt, landedEpoch: epoch }) };
   }
 
-  if (queue.length === 0 || T === snap.doc) return adopted(cur);
+  if (T === snap.doc || (queue.length === 0 && r.heldInput === null)) return adopted(cur);
 
   // Known: never sent; `c`'s under a valid receipt on the synced base; or
   // `c`'s under a valid 0 of `first` or `lineage`, where nothing of `c` is
@@ -742,7 +939,9 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
     if (u.client !== c || receipt === null) return false;
     return onBase || ((snap.reset === "first" || snap.reset === "lineage") && receipt === 0);
   };
-  if (r.poisoned || !queue.every(known)) return asked(cur, "unknown-outcome", S, true);
+  if (r.poisoned || !queue.every(known) || queue.some((u) => r.distrusted.has(u.client))) {
+    return asked(cur, "unknown-outcome", S, true);
+  }
 
   const s = S.toString();
   if (snap.doc === s) return finish(r, rebuild(cur, N, epoch, version, queue, landed), null, "push");
@@ -750,19 +949,21 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   if (2 * keptLines(s, snap.doc) < lineCount(s)) return asked(cur, "mostly-replaced", S, carried);
   const merged = merge3(s, T, snap.doc);
   if (merged.conflicts > 0) return asked(cur, "conflict", S, carried);
-  if (merged.text === snap.doc) return adopted(cur);
+  if (merged.text === snap.doc && r.heldInput === null) return adopted(cur);
+  if (r.heldInput !== null || r.nextSeq >= MAX_SEQ) return asked(cur, "conflict", S, carried);
   return finish(r, rebuildOver(cur, N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
 }
 
-/// Push replies only pace; one from another lineage than the replica's
-/// target (theirs while asking, else the base) means the attachment no
-/// longer stands where the replica thinks. A push that a peer's entry
-/// overtook and turned into a question is answered `push-stale` in the
-/// lineage the question names.
-export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame): Step<"ignored" | "resync"> {
+/// Push replies only pace; one from another lineage than the replica's target (theirs while asking, else the base) means the attachment no longer stands where the replica thinks. A push that a peer's entry overtook and turned into a question is answered `push-stale` in the lineage the question names. A `push-failed` on the target recorded nothing and proves no receipt, so it changes nothing here either: the queue, its sent bound and the attachment stay for the retry.
+///
+/// A reply at a version that is not a safe position, in any lineage, stops the replica as `version-overflow`.
+export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame | PushFailedFrame):
+  Step<"ignored" | "resync" | "failed" | "stopped"> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
+  if (!isVersion(frame.version)) return overflow(r);
   const target = targetOf(r);
-  return finish(r, r, null, target !== null && frame.epoch === target.epoch ? "ignored" : "resync");
+  if (target === null || frame.epoch !== target.epoch) return finish(r, r, null, "resync");
+  return finish(r, r, null, frame.type === "push-failed" ? "failed" : "ignored");
 }
 
 /// Keep mine puts T over theirs, whatever the question asked. A line merge
@@ -771,9 +972,13 @@ export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame)
 /// can bring back an edit that already landed; T over theirs does neither.
 /// Theirs' text comes back as `notChosen`. Use the current text adopts
 /// theirs and hands back T. Either choice settles on theirs.
-export function resolveQuestion(r: Replica, choice: "mine" | "theirs"): Step<ResolveOutcome> & { notChosen: string | null } {
+///
+/// With no number left, Keep mine numbers its update under `freshId` from 1: asking holds no queue, so the allocator can move. Without a fresh id it does nothing and the question stays.
+export function resolveQuestion(r: Replica, choice: "mine" | "theirs", freshId?: string):
+  Step<ResolveOutcome> & { notChosen: string | null } {
   const q = r.question;
-  if (q === null) return { ...finish(r, r, null, "ignored"), notChosen: null };
+  const ignored = { ...finish(r, r, null, "ignored" as const), notChosen: null };
+  if (q === null) return ignored;
   const T = replicaText(r);
   const theirs = q.theirs.text.toString();
   const { epoch, version, text } = q.theirs;
@@ -781,7 +986,78 @@ export function resolveQuestion(r: Replica, choice: "mine" | "theirs"): Step<Res
     return { ...finish(r, adopt(r, text, epoch, version, NO_LANDED), lineChange(T, theirs), "adopted"), notChosen: T };
   }
   if (T === theirs) return { ...finish(r, adopt(r, text, epoch, version, NO_LANDED), null, "adopted"), notChosen: theirs };
-  return { ...finish(r, rebuildOver(r, text, epoch, version, T, NO_LANDED), null, "push"), notChosen: theirs };
+  let from = r;
+  if (r.nextSeq >= MAX_SEQ) {
+    if (freshId === undefined || r.held.has(freshId)) return ignored;
+    from = withAllocator(r, freshId);
+  }
+  return { ...finish(r, rebuildOver(from, text, epoch, version, T, NO_LANDED), null, "push"), notChosen: theirs };
+}
+
+const NO_REPAIR: OversizeRepair = { kind: "none" };
+
+/// What to do about the first queued update no push can carry: one whose intermediate text is over the server's budget, or one at or under its id's spent bound whatever its size (a peer's rebase may have brought its text back under). Nothing while T itself is over: only the person can bring it back under.
+///
+/// An unsent update of the allocator's starts a run that can be replaced: once no earlier update of the allocator's is queued (until then pushes carry those and stop before it), the run's numbers retire and one update built from the text before the run to T takes the next number. A sent or inherited update may already stand on the server in a form the page cannot send again, so its id is distrusted instead, for a snapshot to settle by receipt or equality, or to ask.
+///
+/// At `MAX_SEQ` the replacement needs a fresh allocator, which `rekey` cannot install while the run is queued: without `freshId` the plan is `rekey`, and with one the step itself moves numbering to it and numbers the built update 1 under it.
+export function planOversizeRepair(r: Replica, maxEditableBytes: number, freshId?: string): OversizeRepair {
+  const queue = queueOf(r);
+  if (r.synced === null || queue.length === 0 || textBytes(replicaDoc(r)) > maxEditableBytes) return NO_REPAIR;
+  let before = r.synced;
+  let bytes = textBytes(before);
+  let first = 0;
+  for (; first < queue.length; first += 1) {
+    const u = queue[first];
+    if (u.seq <= (r.spent.get(u.client) ?? 0)) break;
+    bytes += changeBytes(u.changes, before);
+    if (bytes > maxEditableBytes) break;
+    before = u.changes.apply(before);
+  }
+  if (first === queue.length) return NO_REPAIR;
+  const over = queue[first];
+  const h = r.held.get(over.client);
+  if (over.client !== r.clientId || h === undefined || h.inherited || over.seq <= h.sentUpTo) {
+    if (r.distrusted.has(over.client)) return NO_REPAIR;
+    const upTo = queue.reduce((top, u) => (u.client === over.client && u.seq > top ? u.seq : top), 0);
+    return { kind: "distrust", spent: { id: over.client, upTo } };
+  }
+  if (queue.slice(0, first).some((u) => u.client === r.clientId)) return { kind: "wait" };
+  // The allocator's updates are the queue's tail: they are appended under it, a restore queues every inherited run before them, and the allocator moves only once none is queued. So the run from `over` on is all the allocator's, and all unsent.
+  const spent: Spent = { id: r.clientId, upTo: queue[queue.length - 1].seq };
+  const retired = new Map(r.retired);
+  retired.set(spent.id, Math.max(r.retired.get(spent.id) ?? 0, spent.upTo));
+  let from: Replica = { ...r, retired };
+  if (r.nextSeq >= MAX_SEQ) {
+    if (freshId === undefined || r.held.has(freshId)) return { kind: "rekey" };
+    from = withAllocator(from, freshId);
+  }
+  const seq = mint(from);
+  const built: QueuedUpdate = { client: from.clientId, seq, changes: lineChange(before.toString(), replicaText(r)), built: true };
+  const next: Replica = {
+    ...from,
+    state: liveState(r.synced, getSyncedVersion(r.state), [...queue.slice(0, first), built]),
+    heldInput: null,
+    nextSeq: seq + 1,
+    held: withHeld(from.held, from.clientId, { minted: seq }),
+  };
+  return { kind: "replace", spent, step: finish(r, next, null, "replaced") };
+}
+
+/// Marks ids whose queued run may stand on the server in a form no push can carry again. Neither poisoned nor a pending reset: a receipt or equality can still settle the run at the next snapshot without asking.
+export function distrust(r: Replica, ids: readonly string[]): Step<"distrusted" | "ignored"> {
+  if (r.stopped !== null || ids.every((id) => r.distrusted.has(id))) return finish(r, r, null, "ignored");
+  return finish(r, { ...r, distrusted: new Set([...r.distrusted, ...ids]) }, null, "distrusted");
+}
+
+/// Records a spent bound once storage proves it (`proveSpent`): from then on `buildPushBatch` carries no update under `spent.id` numbered at or under `spent.upTo`, on either transport, and `planOversizeRepair` plans a repair for that run whatever its size. Ignored when no such update is queued, which leaves nothing to fence, or when a bound at least as high is already recorded.
+export function markSpent(r: Replica, spent: Spent): Step<"marked" | "ignored"> {
+  const { id, upTo } = spent;
+  if (!isVersion(upTo) || upTo <= (r.spent.get(id) ?? 0)) return finish(r, r, null, "ignored");
+  if (!queueOf(r).some((u) => u.client === id && u.seq <= upTo)) return finish(r, r, null, "ignored");
+  const next = new Map(r.spent);
+  next.set(id, upTo);
+  return finish(r, { ...r, spent: next }, null, "marked");
 }
 
 /// A store finished for revision `rev`. A revision the replica has not
@@ -791,24 +1067,26 @@ export function markRecoveryStored(r: Replica, rev: number): Step<"stored" | "ig
   return finish(r, { ...r, storedRevision: rev }, null, "stored");
 }
 
+/// The copy a crashed page restores from. With input held, T is stored as text alone, like a stopped replica's: held input has no number to store it under, and the numbered queue without it is not T.
 export function serializeForRecovery(r: Replica): ReplicaCopy {
   // Defined as own keys: assigning `__proto__`, a valid client id, would
   // set the object's prototype instead, and the id would vanish from JSON.
   const held: Record<string, HeldCopy> = Object.fromEntries([...r.held].map(([id, h]) =>
     [id, { minted: h.minted, sentUpTo: h.sentUpTo, landedUpTo: h.landedUpTo, landedEpoch: h.landedEpoch }]));
   const q = r.question;
+  const synced = r.heldInput === null ? r.synced : null;
   return {
     format: 2,
     clientId: r.clientId,
     nextSeq: r.nextSeq,
     held,
-    base: r.base === null ? null : { epoch: r.base.epoch, version: r.base.version },
-    synced: r.synced === null ? null : r.synced.toString(),
+    base: r.base === null || synced === null ? null : { epoch: r.base.epoch, version: r.base.version },
+    synced: synced === null ? null : synced.toString(),
     token: r.token,
-    queue: queueOf(r).map((u) => (u.built
+    queue: synced === null ? [] : queueOf(r).map((u) => (u.built
       ? { client: u.client, seq: u.seq, changes: u.changes.toJSON(), built: true as const }
       : { client: u.client, seq: u.seq, changes: u.changes.toJSON() })),
-    text: r.synced === null ? replicaText(r) : null,
+    text: synced === null ? replicaText(r) : null,
     pendingReset: r.pendingReset,
     poisoned: r.poisoned,
     question: q === null ? null : {
@@ -850,6 +1128,10 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
       unknownOutcome: q.unknownOutcome,
     },
     stopped: null,
+    heldInput: null,
+    retired: NO_RETIRED,
+    distrusted: NO_IDS,
+    spent: NO_SPENT,
     revision: 0,
     // No copy exists under the fresh id yet, so the replica reads unstored.
     storedRevision: -1,

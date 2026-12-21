@@ -54,6 +54,8 @@ import {
   type FileTab,
 } from "../tabs.svelte";
 import { notify } from "../notify.svelte";
+import { downloadReplicaText } from "../docSyncReplica.svelte";
+import { replicaReading } from "../tabDocs.svelte";
 import { isDraftPath } from "../workspace.svelte";
 import { basename, parentDir } from "../format";
 import { api } from "../../api/client";
@@ -142,12 +144,13 @@ function saveDraftFirst(tab: FileTab): boolean | Promise<boolean> {
   return isDirty(tab) ? saveTabEdits(tab) : true;
 }
 
-/// Download the tab's file, a draft's too, as the server holds it once a
-/// draft is saved (`saveDraftFirst`): the desktop's Downloads folder with the
-/// transfer bubble's progress, the browser's own download elsewhere. A
-/// standalone window's draft is a file of the machine and downloads as one.
-/// A workspace's is asked for by its draft identity.
+/// Download the tab's file, a draft's too, as the server holds it once a draft is saved (`saveDraftFirst`): the desktop's Downloads folder with the transfer bubble's progress, the browser's own download elsewhere. A standalone window's draft is a file of the machine and downloads as one. A workspace's is asked for by its draft identity. A pumped tab's server copy can lack edits the tab holds, so it downloads the tab's own text.
 export async function downloadFile(tab: FileTab): Promise<void> {
+  if (replicaReading(tab.id) !== null) {
+    const failure = await downloadReplicaText(tab.id);
+    if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
+    return;
+  }
   const path = tab.path;
   const ready = saveDraftFirst(tab);
   if (ready !== true && !(await ready)) return;

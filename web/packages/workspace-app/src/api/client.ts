@@ -374,8 +374,8 @@ function req<T>(
 /// A mutation the server stores and announces as a watch frame: past the
 /// answer deadline it rejects with `UncertainOutcomeError`, which its caller
 /// reports as possibly made. A POST that only reads goes through `req`.
-function mutate<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return requestMutation<T>(method, path, body);
+function mutate<T>(method: string, path: string, body?: unknown, admit?: () => boolean): Promise<T> {
+  return requestMutation<T>(method, path, body, admit);
 }
 
 type IndexStatusWire = IndexerStatus & {
@@ -482,6 +482,22 @@ export class UploadAbortError extends Error {
   constructor(readonly cancelOutcome: Promise<TransferCancelOutcome> | null) {
     super("upload cancelled");
     this.name = "AbortError";
+  }
+}
+
+export { WriteNotAdmittedError } from "./transport";
+
+/// The admission `admittedWrite` hands to the `api.write` or `api.create` call it wraps. That call takes it in its first synchronous step, so it never reaches another call. It goes from there to the transport as an argument (`chanFetch`): the global only carries it past the call's parameters, which its callers and their tests name exactly.
+let pendingWriteAdmission: (() => boolean) | null = null;
+
+/// Runs `send`, whose `api.write` or `api.create` call goes out only if `admit()` still holds each time the request is about to be handed to fetch: once a write's base is hashed, after a cold desktop token is read, and before the retry of a 403 (`chanFetch`). Otherwise that call rejects with `WriteNotAdmittedError` and that send goes out no more. Each of these takes a turn or more, in which the writer the caller checked can lose the tab: a load that changes its kind, or a close that freezes it.
+export function admittedWrite<T>(admit: () => boolean, send: () => Promise<T>): Promise<T> {
+  const prior = pendingWriteAdmission;
+  pendingWriteAdmission = admit;
+  try {
+    return send();
+  } finally {
+    pendingWriteAdmission = prior;
   }
 }
 
@@ -1093,6 +1109,34 @@ const calls = {
   },
   read: (path: string) => req<FileResponse>("GET", fsRoute(path)),
   readStream: readFileStream,
+  /// Whether `path` is there now, read from a read's status alone: 404 is gone, 2xx is there, and any other status or a failed request says neither. The body is cancelled unread.
+  probeFile: async (path: string, signal?: AbortSignal): Promise<"present" | "absent" | "unknown"> => {
+    try {
+      const res = await chanFetch(apiPath(fsRoute(path)), { method: "GET", headers: directAuthHeaders(), signal });
+      void res.body?.cancel().catch(() => {});
+      if (res.status === 404) return "absent";
+      return res.ok ? "present" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  },
+  /// One exchange with the document sync route. Every status comes back with its body (`undefined` when that is not JSON), so the caller reads a refusal, or an older server's 404, itself; only a failed request or the caller's abort rejects. No retry and no deadline of its own: the caller owns both.
+  docSync: async (body: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown }> => {
+    const res = await chanFetch(apiPath("/api/doc/sync"), {
+      method: "POST",
+      headers: { ...directAuthHeaders(), "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    const text = await res.text();
+    let parsed: unknown;
+    try {
+      parsed = text === "" ? undefined : JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+    return { status: res.status, body: parsed };
+  },
   /// An overwrite writes the session's text over the disk, a change the
   /// document's session announces; a reload only reads the disk.
   ///
@@ -1138,6 +1182,8 @@ const calls = {
   /// write as the write conflict. A server that reads neither field judges
   /// the write by its time alone, as it did. Neither hash is sent where the
   /// page has no WebCrypto (a plain-HTTP origin).
+  ///
+  /// A call made inside `admittedWrite` is sent only while its admission holds as the request is handed to fetch, and rejects with `WriteNotAdmittedError` otherwise.
   write: async (
     path: string,
     content: string,
@@ -1148,6 +1194,8 @@ const calls = {
     authorityEpoch?: string | null,
     ifAbsent?: boolean,
   ): Promise<FileWriteResponse> => {
+    const admit = pendingWriteAdmission;
+    pendingWriteAdmission = null;
     const params = new URLSearchParams();
     if (expectedMtimeNs !== undefined && expectedMtimeNs !== null) {
       params.set("expected_mtime_ns", expectedMtimeNs);
@@ -1177,16 +1225,20 @@ const calls = {
       method: "PUT",
       headers,
       body: content,
-    });
+    }, admit ?? undefined);
     if (!res.ok) await responseTextError(res);
     return (await res.json()) as FileWriteResponse;
   },
-  create: (path: string, isDir: boolean, content?: string) =>
-    mutate<void>("POST", `/api/fs${filesMutationSuffix(false)}`, {
+  /// A call made inside `admittedWrite` is sent only while its admission holds as the request is handed to fetch, and rejects with `WriteNotAdmittedError` otherwise.
+  create: (path: string, isDir: boolean, content?: string) => {
+    const admit = pendingWriteAdmission;
+    pendingWriteAdmission = null;
+    return mutate<void>("POST", `/api/fs${filesMutationSuffix(false)}`, {
       path,
       is_dir: isDir,
       content,
-    }),
+    }, admit ?? undefined);
+  },
   uploadFile: (
     file: File,
     dir: string,
@@ -1954,6 +2006,7 @@ const calls = {
 const DRAFT_AWARE_CALLS: ReadonlySet<string> = new Set([
   "read",
   "readStream",
+  "probeFile",
   "write",
   "downloadUrl",
   "uploadAttachment",

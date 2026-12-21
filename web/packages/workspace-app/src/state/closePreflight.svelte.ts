@@ -25,7 +25,7 @@
 // fence in `recoveryCopies`, the barrier in `closeBarrier`, the wire in
 // `api/desktop`. This module holds the protocol between them.
 
-import { flushSync } from "svelte";
+import { flushSync, untrack } from "svelte";
 
 import {
   CLOSE_PREFLIGHT_EVENT,
@@ -66,6 +66,8 @@ import { nativeCloseOccupancy } from "./closeConfirm.svelte";
 import { readClose, type CloseReading, type CloseScope } from "./closeState.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
 import { docSessionFor } from "./docSync.svelte";
+// Loaded with the close controller, which the store loads at startup, so the pumps' live session kind is registered before any tab loads.
+import "./docSyncReplica.svelte";
 import { newUuid } from "./ids";
 import {
   clearDiscardFences,
@@ -83,11 +85,14 @@ import {
   type DiscardCommit,
   type VerifiedTarget,
 } from "./recoveryCopies.svelte";
+import type { ReplicaPump } from "./replica/pump";
 import { sceneSessionForClose } from "./sceneSync.svelte";
+import { pumpFor } from "./tabDocs.svelte";
 import { discardWindowSessionLocal, retainNativeTerminalExit } from "./store.svelte";
 import {
   allPaneTabs,
   consumeLastMovedOutSession,
+  drainWaitsOnSaves,
   editFlushTabIds,
   flushEditsBeforeLeave,
   flushEditsToRecovery,
@@ -98,8 +103,9 @@ import {
   releaseClassicWrites,
   resetPageHoldsForTests,
   runningClassicSave,
+  saveMayComplete,
   sendTabEdits,
-  tabInputPending,
+  tabInputAtRisk,
   type FileTab,
 } from "./tabs.svelte";
 import {
@@ -442,11 +448,13 @@ function flushPending(): boolean {
 
 /// Behind the barrier a drain would drop local edits. Check both what an
 /// earlier hold could not read and what reached the editor since that hold.
+///
+/// Either way the check ends on the whole of each tab's input (`tabInputAtRisk`): every mounted body of it, and every view of its hub, which can compose or lag where no body's own check looks.
 function captureForCheck(op: Op): boolean {
   const tabs = scopeTabs(op.scope);
-  if (closeBarrierOp() !== op.id) return capture(tabs);
+  if (closeBarrierOp() !== op.id) return capture(tabs) && !tabs.some((t) => tabInputAtRisk(t.id));
   if (tabs.some((t) => inputUncaptured(t.tabLifetimeId))) return false;
-  if (tabs.some((t) => tabInputPending(t.id))) return false;
+  if (tabs.some((t) => tabInputAtRisk(t.id))) return false;
   return flushPending();
 }
 
@@ -466,11 +474,24 @@ function captureAndStore(tabs: readonly FileTab[]): boolean {
 
 type Settles = { settledNow(): "settled" | "down" | null; whenSettled(deadline: number, signal?: AbortSignal): Promise<unknown> };
 
-/// The sync sessions in scope that may still settle.
+/// A pump as the drain waits on it: settled, or a wait that ends on its settling, its transport down, the drain's abort or the deadline.
+function pumpSettles(pump: ReplicaPump): Settles {
+  return {
+    settledNow: () => (pump.settledNow() ? "settled" : null),
+    whenSettled: (deadline, signal) => pump.whenSettled(deadline, signal ?? new AbortController().signal),
+  };
+}
+
+/// The sync sessions and pumps in scope that may still settle.
 function pendingSessions(tabs: readonly FileTab[]): Settles[] {
   const out: Settles[] = [];
   for (const tab of tabs) {
-    const sessions: Array<Settles | undefined> = [docSessionFor(tab.id), sceneSessionForClose(tab.id)];
+    const pump = pumpFor(tab.id);
+    const sessions: Array<Settles | undefined> = [
+      docSessionFor(tab.id),
+      sceneSessionForClose(tab.id),
+      pump === undefined ? undefined : pumpSettles(pump),
+    ];
     for (const s of sessions) if (s !== undefined && s.settledNow() === null) out.push(s);
   }
   return out;
@@ -533,13 +554,17 @@ async function drain(op: Op, deadline: number): Promise<boolean> {
       console.error("[chan] close: sending a tab's pending edits failed", err);
     }
   }
+  // Every target's pump sends what the capture read, mounted or not; a pump with nothing to send does nothing.
+  for (const tab of tabs) pumpFor(tab.id)?.kick();
   const waits = pendingSessions(tabs);
   // A close of tabs or panes waits on its own tabs' saves (`tabs.svelte.ts`).
   const saves = op.scope.kind === "page" ? runningSaves(tabs) : [];
   if (waits.length > 0 || saves.length > 0) {
     const ctl = new AbortController();
     op.drain = ctl;
-    await Promise.all([...waits.map((s) => s.whenSettled(deadline, ctl.signal)), savesSettled(saves, deadline, ctl.signal)]);
+    // A save already running is left to finish while the drain waits on it (`drainWaitsOnSaves`).
+    const saving = savesSettled(saves, deadline, ctl.signal);
+    await Promise.all([...waits.map((s) => s.whenSettled(deadline, ctl.signal)), saves.length > 0 ? drainWaitsOnSaves(op.id, saving) : saving]);
     ctl.abort();
     if (op.drain === ctl) op.drain = null;
     if (!isCurrent(op)) return false;
@@ -845,13 +870,9 @@ function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null)
   });
 }
 
-/// The sentence a question adds while a save of a tab it names at risk is
-/// still out as it is shown and can still write the tab's text by a request
-/// of its own: that save was not waited out. A save still with the tab's
-/// live session is not one: the session writes for it, and the reading
-/// already answers for the session.
+/// The sentence a question adds while a save of a tab it names at risk is still out as it is shown and may still write the tab's text once the person answers (`saveMayComplete`), as a tab's own close asks: that save was not waited out. A classic save that has not handed its request to fetch is not one, since the close's hold refuses that request once the drain is over, and nor is a save still with the tab's live session: the session writes for it, and the reading already answers for the session.
 function saveSentence(reading: CloseReading): string | null {
-  return reading.tabs.some((t) => t.needsCopy && runningClassicSave(t.tabId) !== null) ? SAVE_RUNNING_SENTENCE : null;
+  return reading.tabs.some((t) => t.needsCopy && untrack(() => saveMayComplete(t.tabLifetimeId))) ? SAVE_RUNNING_SENTENCE : null;
 }
 
 /// The person's answer to the host's question. Cancel resolves at once. Any

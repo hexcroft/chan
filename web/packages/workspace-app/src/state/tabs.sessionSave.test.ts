@@ -18,7 +18,7 @@ import { EditorView } from "@codemirror/view";
 import { deferred, fakeHost, microtasks, type FakeHost } from "../__tests__/closePreflightHost";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
-import { setSocketFactory } from "../api/transport";
+import { setFetchImpl, setSocketFactory } from "../api/transport";
 import { answerWindowQuestion, beginWindowClose, closeView, resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { applyPaneExec } from "./store.svelte";
@@ -80,6 +80,8 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
   resetDocSyncForTests();
   setSocketFactory(null);
+  setFetchImpl(null);
+  vi.unstubAllGlobals();
   host?.remove();
   host = null;
   clearRecentlyClosedTabsForTest();
@@ -251,8 +253,11 @@ describe("the window's question about a tab whose save waits on its live session
   test("says a save is still running once the session let go and the save's own request is out", async () => {
     const { view, socket } = await attached("q2");
     await started();
-    const write = deferred<typeof WRITTEN>();
-    const writes = vi.spyOn(api, "write").mockImplementation(() => write.promise as never);
+    // The save's own request is handed to fetch and held there: only its answer is out.
+    vi.stubGlobal("crypto", { subtle: { digest: vi.fn(async () => new ArrayBuffer(32)) }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+    const write = deferred<Response>();
+    const fetch = vi.fn((_url: string, init?: RequestInit) => init?.method === "PUT" ? write.promise : Promise.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 })));
+    setFetchImpl(fetch);
     typeAtEnd(view, "A");
     await microtasks();
     echo(socket);
@@ -262,10 +267,10 @@ describe("the window's question about a tab whose save waits on its live session
     releaseDocSession("q2", { immediate: true });
     await vi.advanceTimersByTimeAsync(10_000);
     await microtasks();
-    const sent = writes.mock.calls.length;
+    const sent = fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length;
     const question = await windowQuestion();
     answerWindowQuestion("keep-editing");
-    write.resolve(WRITTEN);
+    write.resolve(new Response(JSON.stringify(WRITTEN), { status: 200 }));
     await saving;
 
     expect({ sent, question }).toEqual({ sent: 1, question: { named: ["q2"], saveSentence: SAVE_RUNNING } });

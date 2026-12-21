@@ -10,6 +10,8 @@
 // close touches is autosaved 800 ms after the timer is armed, and a tab's own
 // close still makes its one save. Each page here is a fresh load
 // (`recoveryHarness`).
+//
+// A save already past that check whose base is still hashing sends nothing once a close holds the tab's writes with no drain waiting on the save, has its barrier up over the tab, or discarded the tab's recovery copies.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 
@@ -47,6 +49,7 @@ afterEach(() => {
   closePages();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -263,6 +266,31 @@ describe("a save asked for while a close refuses the tab's writes", () => {
     const saved = await asked;
 
     expect({ saving, saved, writes: write.mock.calls.length }).toEqual({ saving: true, saved: true, writes: 1 });
+  });
+});
+
+describe("a save whose base is still hashing", () => {
+  test.each([
+    ["holds the tab's writes with no drain waiting on the save", (b: Booted) => b.p.tabs.holdClassicWrites(OP, [life(b)])],
+    ["has its barrier up over the page", (b: Booted) => b.barrier.raiseCloseBarrier(OP, { kind: "page" })],
+    ["discarded the tab's recovery copies", (b: Booted) => fenceOnly(b)],
+  ] as const)("sends nothing once a close %s", async (_what, refuse) => {
+    const b = await boot();
+    const gate = deferred<ArrayBuffer>();
+    const digest = vi.fn(() => gate.promise);
+    vi.stubGlobal("crypto", { subtle: { digest }, randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: crypto.getRandomValues.bind(crypto) });
+    const transport = await import("../api/transport");
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(WRITTEN), { status: 200 }));
+    transport.setFetchImpl(fetch);
+    const saving = b.p.tabs.saveTab(tab(b));
+    await turns();
+    const hashing = digest.mock.calls.length;
+    refuse(b);
+    gate.resolve(new ArrayBuffer(32));
+    await saving;
+    await turns();
+
+    expect({ hashing, puts: fetch.mock.calls.filter((c) => c[1]?.method === "PUT").length, saved: tab(b).saved }).toEqual({ hashing: 1, puts: 0, saved: SAVED });
   });
 });
 

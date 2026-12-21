@@ -32,7 +32,7 @@ import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@code
 import { history, historyField } from "@codemirror/commands";
 import { cmDrainInput, cmInputPending, fallbackCounting, newInputWatch, noteComposing, noteFrame, type InputWatch } from "./cmInput";
 import { deletesOnly, narrowPerHunk, textChange, type PreeditSpan, type Span } from "./lines";
-import { applyLocalTransaction, replicaText, type Replica, type Step } from "./replica";
+import { applyLocalTransaction, holdInput, rekey, replicaDoc, replicaText, type Replica, type Step } from "./replica";
 
 /// Marks a transaction the hub dispatched into a view. Its change is already
 /// in T, so the view's update passes it by; without the mark it would read as
@@ -46,12 +46,16 @@ export interface MirrorSinks {
   text(text: string): void;
   /// The caret owner's main selection, `from` and `to`, in T's coordinates.
   caret(from: number, to: number): void;
+  /// `revision()` moved. Called once the hub is whole again: after a step's views and text are updated, and once at the end of a view's update, never between its transactions. That last call runs inside CodeMirror's update of the view, which takes no dispatch until it ends.
+  changed?(): void;
 }
 
 export interface MirrorOptions {
   /// False delivers every change at once, composing or not. Only a harness
   /// that shows what the hold prevents turns it off.
   hold?: boolean;
+  /// An id no replica has numbered under, for the allocator that takes over once the current one has given out its last number. Without it an edit at that limit is held unnumbered, in T, until something rekeys.
+  freshClientId?: () => string;
 }
 
 export interface Mirror {
@@ -68,6 +72,8 @@ export interface Mirror {
   extension(): Extension;
   /// Whether any view composes, holds unread input or lags.
   busy(): boolean;
+  /// Grows by one at each change of the replica or of T: an engine step taken (even one that leaves T as it is), a view's update that carried its own edits, a person's write and an install. `changed` follows each.
+  revision(): number;
   /// Takes an engine step: its replica, and its view change narrowed hunk
   /// by hunk around every live preedit.
   applyStep(step: Step<string>): void;
@@ -96,7 +102,7 @@ export interface Mirror {
 }
 
 export function createMirror(replica: Replica, budget: number, sinks: MirrorSinks, options: MirrorOptions = {}): Mirror {
-  return new Hub(replica, budget, sinks, options.hold !== false);
+  return new Hub(replica, budget, sinks, options.hold !== false, options.freshClientId ?? null);
 }
 
 /// The history a fresh view starts with, which an install puts back.
@@ -144,6 +150,8 @@ class Hub implements Mirror {
   #replica: Replica;
   readonly #sinks: MirrorSinks;
   readonly #hold: boolean;
+  readonly #freshClientId: (() => string) | null;
+  #revision = 0;
   /// In registration order, so the last is the latest registered.
   readonly #members = new Map<EditorView, Member>();
   /// The view whose selection is the tab's caret: the latest to register or
@@ -152,11 +160,12 @@ class Hub implements Mirror {
   readonly #history = new Compartment();
   readonly #extension: Extension;
 
-  constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean) {
+  constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean, freshClientId: (() => string) | null) {
     this.#replica = replica;
     this.#budget = budget;
     this.#sinks = sinks;
     this.#hold = hold;
+    this.#freshClientId = freshClientId;
     // The plugin goes first, so that when a view is destroyed it leaves, and
     // drains, before any other plugin is gone that the drain's update reaches.
     this.#extension = [this.#history.of([]), Prec.highest(ViewPlugin.define((view) => new MirrorPlugin(this, this.join(view))))];
@@ -188,6 +197,10 @@ class Hub implements Mirror {
     return false;
   }
 
+  revision(): number {
+    return this.#revision;
+  }
+
   views(): readonly EditorView[] {
     return [...this.#members.keys()];
   }
@@ -198,15 +211,15 @@ class Hub implements Mirror {
 
   applyStep(step: Step<string>): void {
     if (this.#retired) return;
-    // A whole-text diff would fold two hunks and a preedit kept between
-    // them into one replacement, and a hunk replaced whole would delete and
-    // re-insert a preedit inside it.
-    const change = step.viewChange === null ? null : narrowPerHunk(step.viewChange, this.#replica.state.doc, this.#preedits());
+    // A whole-text diff would fold two hunks and a preedit kept between them into one replacement, and a hunk replaced whole would delete and re-insert a preedit inside it. The view change is over T, held input included, not over the numbered text alone.
+    const change = step.viewChange === null ? null : narrowPerHunk(step.viewChange, replicaDoc(this.#replica), this.#preedits());
     this.#replica = step.replica;
-    if (change === null) return;
-    this.#mapPreedits(change);
-    for (const m of this.#members.values()) this.#deliver(m, change);
-    this.#sinks.text(this.text());
+    if (change !== null) {
+      this.#mapPreedits(change);
+      for (const m of this.#members.values()) this.#deliver(m, change);
+      this.#sinks.text(this.text());
+    }
+    this.#bump();
   }
 
   personWrite(next: string): WriteResult {
@@ -223,8 +236,9 @@ class Hub implements Mirror {
   }
 
   personChange(change: ChangeSet): WriteResult {
-    if (change.length !== this.#replica.state.doc.length) {
-      throw new RangeError(`personChange: a change over ${change.length} characters for a text of ${this.#replica.state.doc.length}`);
+    const length = replicaDoc(this.#replica).length;
+    if (change.length !== length) {
+      throw new RangeError(`personChange: a change over ${change.length} characters for a text of ${length}`);
     }
     if (this.#retired) return "refused";
     if (change.empty) return "applied";
@@ -249,6 +263,7 @@ class Hub implements Mirror {
       m.view.dispatch(hubSpec(change, { effects: this.#history.reconfigure(freshHistory(m.view)) }));
     }
     this.#sinks.text(this.text());
+    this.#bump();
     return "applied";
   }
 
@@ -303,7 +318,7 @@ class Hub implements Mirror {
         change = tr.changes.map(lag);
         m.lag = lag.map(tr.changes, true);
       }
-      this.#replica = applyLocalTransaction(this.#replica, change).replica;
+      this.#applyLocal(change);
       this.#mapPreedits(change);
       if (m.view.composing || tr.isUserEvent("input.type.compose")) notePreedit(m, change);
       for (const other of this.#members.values()) if (other !== m) this.#deliver(other, change);
@@ -311,6 +326,7 @@ class Hub implements Mirror {
     }
     if (local) this.#sinks.text(this.text());
     if ((u.docChanged || u.selectionSet) && this.#owner === m && !m.releasing) this.#publishCaret(m);
+    if (local) this.#bump();
   }
 
   /// A person's change while no view is busy.
@@ -323,10 +339,30 @@ class Hub implements Mirror {
   }
 
   #applyPersonChange(change: ChangeSet): void {
-    this.#replica = applyLocalTransaction(this.#replica, change).replica;
+    this.#applyLocal(change);
     this.#mapPreedits(change);
     for (const m of this.#members.values()) this.#deliver(m, change);
     this.#sinks.text(this.text());
+    this.#bump();
+  }
+
+  /// Takes a local change of T, which a view or the person has already made, into the replica. At the last number the engine changes nothing and asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too.
+  #applyLocal(change: ChangeSet): void {
+    let r = this.#replica;
+    let step = applyLocalTransaction(r, change);
+    if (step.outcome === "rekey" && this.#freshClientId !== null) {
+      const rekeyed = rekey(r, this.#freshClientId());
+      if (rekeyed.outcome === "rekeyed") {
+        r = rekeyed.replica;
+        step = applyLocalTransaction(r, change);
+      }
+    }
+    this.#replica = step.outcome === "rekey" ? holdInput(r, change).replica : step.replica;
+  }
+
+  #bump(): void {
+    this.#revision += 1;
+    this.#sinks.changed?.();
   }
 
   /// Every busy view's preedit, in T, each span marked with its view. Each

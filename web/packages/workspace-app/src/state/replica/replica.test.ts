@@ -5,7 +5,9 @@ import {
   applyReset,
   applyResume,
   beginAttach,
+  blocksPublication,
   buildPushBatch,
+  distrust,
   headRun,
   isReplicaEligible,
   loadReplica,
@@ -19,15 +21,20 @@ import {
   queueOf,
   receiveUpdates,
   replicaText,
+  requestSnapshot,
   resolveQuestion,
   restoreFromRecovery,
   serializeForRecovery,
+  stopReplica,
   type QueuedUpdate,
   type Replica,
   type ReplicaLoad,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { sha256Hex } from "./sha256";
-import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } from "./wire";
+import type {
+  Landed, PushFailedFrame, PushOkFrame, PushStaleFrame, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame,
+} from "./wire";
 
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
@@ -82,7 +89,7 @@ function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFr
 }
 
 function snap(doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): SnapshotFrame {
-  return { type: "snapshot", doc, version, epoch, reset, landed };
+  return { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed };
 }
 
 /// Attaches and takes an empty resume at the attach's identity.
@@ -112,7 +119,7 @@ function echo(u: QueuedUpdate): UpdateJson {
 }
 
 function push(r: Replica): Replica {
-  const sent = ok(buildPushBatch(r));
+  const sent = ok(buildPushBatch(r, OPEN_BOUNDS));
   expect(sent.batch).not.toBeNull();
   return sent.replica;
 }
@@ -181,7 +188,7 @@ describe("push batches", () => {
     // A peer deletes "bcd", which holds the first update's deletion.
     r = ok(receiveUpdates(r, frame(1, L1, [peer(5, { from: 1, to: 4 })]))).replica;
     expect(replicaText(r)).toBe("Qae");
-    const sent = ok(buildPushBatch(r));
+    const sent = ok(buildPushBatch(r, OPEN_BOUNDS));
     expect(sent.outcome).toBe("sent");
     expect(sent.batch).toEqual({
       type: "push", version: 2, epoch: L1,
@@ -201,19 +208,19 @@ describe("push batches", () => {
   it("pushes nothing without the cap, an attachment, a queue, or while a reset is pending", () => {
     let r = loaded("abc");
     r = edit(r, { from: 3, insert: "d" });
-    expect(ok(buildPushBatch(r)).batch).toBeNull();
+    expect(ok(buildPushBatch(r, OPEN_BOUNDS)).batch).toBeNull();
     r = ok(beginAttach(r)).replica;
     r = ok(applyResume(r, frame(1, L1, []))).replica;
     expect(r.attachedClient).toBe("c1");
-    expect(ok(buildPushBatch(r)).batch).toBeNull();
+    expect(ok(buildPushBatch(r, OPEN_BOUNDS)).batch).toBeNull();
     r = ok(noteHello(r, ["lineage"])).replica;
-    expect(ok(buildPushBatch(r)).batch).not.toBeNull();
+    expect(ok(buildPushBatch(r, OPEN_BOUNDS)).batch).not.toBeNull();
     const mismatched = ok(receiveUpdates(r, frame(1, L1, [{ ...echo(queueOf(r)[0]) }])));
     expect(mismatched.outcome).toBe("mismatch");
-    expect(ok(buildPushBatch(mismatched.replica)).batch).toBeNull();
+    expect(ok(buildPushBatch(mismatched.replica, OPEN_BOUNDS)).batch).toBeNull();
 
     const empty = attached(loaded("abc"));
-    expect(ok(buildPushBatch(empty))).toMatchObject({ batch: null, outcome: "none" });
+    expect(ok(buildPushBatch(empty, OPEN_BOUNDS))).toMatchObject({ batch: null, outcome: "none" });
   });
 
   it("pushes one run per attachment and asks for the next run's attach", () => {
@@ -225,18 +232,18 @@ describe("push batches", () => {
     const first = ok(beginAttach(r));
     expect(first.query.client).toBe("c1");
     r = attached(r);
-    const sent = ok(buildPushBatch(r));
+    const sent = ok(buildPushBatch(r, OPEN_BOUNDS));
     expect(sent.batch?.updates).toEqual([{ clientID: "c1", changes: [3, [0, "X"]], seq: 1 }]);
     r = ok(receiveUpdates(sent.replica, frame(1, L1, [echo(queueOf(r)[0])]))).replica;
     expect(headRun(r)?.client).toBe("c2");
     expect(needsReattach(r)).toBe(true);
-    expect(ok(buildPushBatch(r)).batch).toBeNull();
+    expect(ok(buildPushBatch(r, OPEN_BOUNDS)).batch).toBeNull();
     const second = ok(beginAttach(r));
     expect(second.query.client).toBe("c2");
     expect(second.replica.attachedClient).toBeNull();
     r = attached(r);
     expect(needsReattach(r)).toBe(false);
-    expect(ok(buildPushBatch(r)).batch?.updates).toEqual([{ clientID: "c2", changes: [4, [0, "Y"]], seq: 1 }]);
+    expect(ok(buildPushBatch(r, OPEN_BOUNDS)).batch?.updates).toEqual([{ clientID: "c2", changes: [4, [0, "Y"]], seq: 1 }]);
   });
 });
 
@@ -374,12 +381,72 @@ describe("receiving", () => {
     expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
   });
 
+  describe("an entry whose changes are not in the wire's shape", () => {
+    // Each sums to the two characters the valid entry leaves S at, so a parse of it alone would fit the text.
+    const BAD = [[0.5, 1.5], [-1, 3], [[0.5, "q"], [1.5]]];
+
+    it("refuses the whole live frame, committing nothing of the entries before it", () => {
+      const r = push(edit(attached(loaded("a")), { from: 1, insert: "b" }));
+      for (const changes of BAD) {
+        const res = ok(receiveUpdates(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+        expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
+        expect(res.replica.synced).toBe(r.synced);
+        expect(res.replica.state).toBe(r.state);
+        expect(res.viewChange).toBeNull();
+        expect(replicaText(res.replica)).toBe("ab");
+      }
+    });
+
+    it("refuses a resume the same way", () => {
+      const r = ok(noteHello(ok(beginAttach(edit(attached(loaded("a")), { from: 1, insert: "b" }))).replica, ["lineage"])).replica;
+      for (const changes of BAD) {
+        const res = ok(applyResume(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect([res.replica.pendingReset, res.replica.poisoned, res.replica.attachingClient]).toEqual([true, true, "c1"]);
+        expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
+        expect(replicaText(res.replica)).toBe("ab");
+      }
+    });
+
+    it("refuses a live frame at or below the head, wholly or partly taken, as it refuses one past it, and one with no changes", () => {
+      let r = attached(loaded("a"));
+      r = ok(receiveUpdates(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), peer(2, { from: 2, insert: "r" })]))).replica;
+      expect(r.base).toEqual({ epoch: L1, version: 3 });
+      const missing = { clientID: "p" } as unknown as UpdateJson;
+      for (const entry of [...BAD.map((changes) => ({ clientID: "p", changes })), missing]) {
+        for (const [name, f] of [
+          ["wholly taken", frame(2, L1, [entry])],
+          ["taken under a valid entry", frame(1, L1, [peer(1, { from: 1, insert: "q" }), entry])],
+          ["taken ahead of a new entry", frame(2, L1, [entry, peer(3, { from: 3, insert: "s" })])],
+        ] as const) {
+          const res = ok(receiveUpdates(r, f));
+          expect([name, JSON.stringify(entry), res.outcome]).toEqual([name, JSON.stringify(entry), "mismatch"]);
+          expect([res.replica.pendingReset, res.replica.poisoned, res.replica.base?.version]).toEqual([true, true, 3]);
+          expect(replicaText(res.replica)).toBe("aqr");
+        }
+      }
+    });
+
+    it("while asking, leaves theirs as it was and forces a snapshot with the outcome unknown", () => {
+      const q = asking();
+      for (const changes of BAD) {
+        const res = ok(receiveUpdates(q, frame(4, L2, [peer(1, { from: 1, insert: "c" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect(res.replica.question?.theirs).toEqual(q.question?.theirs);
+        expect([res.replica.question?.unknownOutcome, res.replica.pendingReset]).toEqual([true, true]);
+      }
+    });
+  });
+
   it("skips the taken prefix of a live frame and validates the rest as one", () => {
     let r = attached(loaded("abc"));
     r = ok(receiveUpdates(r, frame(1, L1, [peer(3, { from: 3, insert: "d" }), peer(4, { from: 4, insert: "e" })]))).replica;
     expect(r.base?.version).toBe(3);
     r = push(edit(r, { from: 0, insert: "X" }));
-    const taken = { clientID: "p", changes: "not read again" };
+    // In the wire's shape, but not stepped again: applied to S now it would not fit.
+    const taken = peer(4, { from: 4, insert: "e" });
     const bad = ok(receiveUpdates(r, frame(2, L1, [taken, peer(5, { from: 5, insert: "f" }), { ...echo(queueOf(r)[0]), seq: 9 }])));
     expect(bad.outcome).toBe("mismatch");
     expect(bad.replica.base?.version).toBe(3);
@@ -415,7 +482,7 @@ describe("receiving", () => {
       expect(replicaText(res.replica)).toBe("Xabc");
       expect(res.replica.held).toBe(r.held);
       expect([res.replica.base, res.replica.synced, res.replica.attachedClient]).toEqual([null, null, null]);
-      expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch).toBeNull();
     });
 
     it("in a live frame", () => {
@@ -451,7 +518,7 @@ describe("attach answers", () => {
     const unattached = ok(applyReset(detached, snap("abc", 1, L1, "gap", 0)));
     expect(unattached.outcome).toBe("ignored");
     expect(unattached.replica).toBe(detached);
-    expect(ok(applyReset(r, { type: "snapshot", doc: "abc", version: 1, epoch: L1 } as SnapshotFrame)).outcome).toBe("resync");
+    expect(ok(applyReset(r, { type: "snapshot", path: "n.md", doc: "abc", version: 1, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [] } as SnapshotFrame)).outcome).toBe("resync");
   });
 
   it("are consumed by every snapshot row", () => {
@@ -486,7 +553,7 @@ describe("resume boundaries", () => {
     expect(res.outcome).toBe("resumed");
     expect(res.replica.attachedClient).toBe("c1");
     expect(res.replica.revision).toBe(r.revision);
-    expect(ok(buildPushBatch(res.replica)).batch?.version).toBe(5);
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch?.version).toBe(5);
   });
 
   it("steps a resume's entries from the target", () => {
@@ -567,7 +634,7 @@ describe("inherited ids", () => {
 describe("errors, detaches and stops", () => {
   it("detaches on every error and marks a mismatch on bad-seq and behind-receipt", () => {
     const r = edit(attached(loaded("abc")), { from: 0, insert: "X" });
-    for (const reason of ["superseded", "wrong-epoch", "bad-seq", "behind-receipt"]) {
+    for (const reason of ["superseded", "wrong-epoch", "not-recorded", "bad-seq", "behind-receipt"]) {
       const res = ok(noteError(r, reason));
       const mismatch = reason === "bad-seq" || reason === "behind-receipt";
       expect(res.outcome).toBe(mismatch ? "mismatch" : "detached");
@@ -580,6 +647,28 @@ describe("errors, detaches and stops", () => {
     expect(detached.outcome).toBe("detached");
     expect([detached.replica.attachedClient, detached.replica.lineageServer]).toEqual([null, false]);
     expect(detached.replica.revision).toBe(r.revision);
+  });
+
+  it("requests a snapshot without poisoning, and a reset that settles clears the request", () => {
+    const r = edit(attached(loaded("abc")), { from: 0, insert: "X" });
+    const requested = ok(requestSnapshot(r));
+    expect(requested.outcome).toBe("requested");
+    expect([requested.replica.pendingReset, requested.replica.poisoned]).toEqual([true, false]);
+    expect(requested.replica.revision).toBe(r.revision + 1);
+    expect(blocksPublication(requested.replica)).toBe(true);
+    const again = ok(requestSnapshot(requested.replica));
+    expect(again.outcome).toBe("ignored");
+    expect(again.replica).toBe(requested.replica);
+    const stopped = ok(stopReplica(r, "moved")).replica;
+    expect(ok(requestSnapshot(stopped)).replica).toBe(stopped);
+
+    const attach = ok(beginAttach(requested.replica));
+    expect(attach.query.snapshot).toBe(1);
+    // Unpoisoned, an unsent queue over an unchanged S is pushed again rather than asked about.
+    const reset = ok(applyReset(attach.replica, snap("abc", 1, L1, "gap", 0)));
+    expect(reset.outcome).toBe("push");
+    expect([reset.replica.pendingReset, reset.replica.question]).toEqual([false, null]);
+    expect(queueOf(reset.replica).map((u) => u.seq)).toEqual([1]);
   });
 
   it("stops on a hello without the cap or the sync route's 404, keeping T", () => {
@@ -609,6 +698,147 @@ describe("errors, detaches and stops", () => {
     expect(ok(noteServerFrame(r, { type: "push-stale", version: 2, epoch: L1 })).outcome).toBe("ignored");
     expect(ok(noteServerFrame(r, { type: "push-ok", version: 2, epoch: L2 })).outcome).toBe("resync");
     expect(ok(noteServerFrame(r, { type: "push-stale", version: 2 })).outcome).toBe("resync");
+  });
+
+  it("takes push-failed on its target as a failure that keeps the queue, its sent bound and the attachment", () => {
+    const r = push(edit(attached(loaded("abc")), { from: 0, insert: "X" }));
+    const failed = ok(noteServerFrame(r, { type: "push-failed", version: 1, epoch: L1, message: "no space" }));
+    expect(failed.outcome).toBe("failed");
+    expect(failed.replica).toBe(r);
+    expect(failed.viewChange).toBeNull();
+    expect(queueOf(failed.replica).map((u) => u.seq)).toEqual([1]);
+    expect(failed.replica.held.get("c1")?.sentUpTo).toBe(1);
+    expect(failed.replica.attachedClient).toBe("c1");
+    for (const epoch of [L2, undefined]) {
+      const other = ok(noteServerFrame(r, { type: "push-failed", version: 1, epoch, message: "no space" }));
+      expect(other.outcome).toBe("resync");
+      expect(other.replica).toBe(r);
+    }
+    // Asking, the target is theirs.
+    const q = asking();
+    expect(ok(noteServerFrame(q, { type: "push-failed", version: 4, epoch: L2, message: "x" })).outcome).toBe("failed");
+    expect(ok(noteServerFrame(q, { type: "push-failed", version: 4, epoch: L1, message: "x" })).outcome).toBe("resync");
+    const stopped = ok(noteHello(r, undefined)).replica;
+    expect(ok(noteServerFrame(stopped, { type: "push-failed", version: 1, epoch: L1, message: "x" })).outcome).toBe("ignored");
+  });
+
+  it("stops for a move or a version overflow, keeping T, and keeps the first stop's reason", () => {
+    const r = edit(attached(loaded("abc")), { from: 0, insert: "X" });
+    for (const why of ["moved", "version-overflow"] as const) {
+      const res = ok(stopReplica(r, why));
+      expect(res.outcome).toBe("stopped");
+      expect(res.replica.stopped).toBe(why);
+      expect(res.viewChange).toBeNull();
+      expect(replicaText(res.replica)).toBe("Xabc");
+      expect([res.replica.base, res.replica.synced, res.replica.poisoned]).toEqual([null, null, false]);
+      expect(res.replica.held).toBe(r.held);
+      expect(serializeForRecovery(res.replica)).toMatchObject({ base: null, synced: null, queue: [], text: "Xabc" });
+      expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).outcome).toBe("none");
+      const again = ok(stopReplica(res.replica, "older-server"));
+      expect(again.outcome).toBe("ignored");
+      expect(again.replica).toBe(res.replica);
+    }
+    const asked = ok(stopReplica(asking(), "moved"));
+    expect(replicaText(asked.replica)).toBe("aX");
+    expect(asked.replica.question).toBeNull();
+  });
+});
+
+describe("authority positions", () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  /// Positions no attach can name: past the safe integers, negative, fractional.
+  const UNSAFE = [MAX + 1, -1, 1.5];
+
+  it("a load at one starts stopped, keeping its text, and attaches naming no version", () => {
+    for (const version of UNSAFE) {
+      const r = loaded("abc", { epoch: L1, version });
+      expect(r.stopped, String(version)).toBe("version-overflow");
+      expect([r.base, r.synced]).toEqual([null, null]);
+      expect(replicaText(r)).toBe("abc");
+      expect(beginAttach(r).query).toEqual({ client: "c1", mtime_ns: "100" });
+    }
+    const top = loaded("abc", { epoch: L1, version: MAX });
+    expect(top.stopped).toBeNull();
+    expect(beginAttach(top).query.version).toBe(MAX);
+  });
+
+  it("a snapshot at one stops the replica with T kept", () => {
+    const r = ok(beginAttach(edit(attached(loaded("a")), { from: 1, insert: "X" }))).replica;
+    for (const version of UNSAFE) {
+      const res = ok(applyReset(r, snap("b", version, L1, "gap", 0)));
+      expect(res.outcome, String(version)).toBe("stopped");
+      expect(res.replica.stopped).toBe("version-overflow");
+      expect(replicaText(res.replica)).toBe("aX");
+    }
+  });
+
+  it("an updates frame at one stops the replica, live or as a resume", () => {
+    const live = edit(attached(loaded("a")), { from: 1, insert: "X" });
+    const resuming = ok(noteHello(ok(beginAttach(live)).replica, ["lineage"])).replica;
+    for (const version of UNSAFE) {
+      for (const res of [ok(receiveUpdates(live, frame(version, L1, []))), ok(applyResume(resuming, frame(version, L1, [])))]) {
+        expect(res.outcome, String(version)).toBe("stopped");
+        expect(res.replica.stopped).toBe("version-overflow");
+        expect(replicaText(res.replica)).toBe("aX");
+      }
+    }
+  });
+
+  it("a frame that would step past the last safe position stops the replica before any entry lands", () => {
+    // At the last safe position by a snapshot, one more entry is past it.
+    const at = ok(applyReset(ok(beginAttach(attached(loaded("a")))).replica, snap("a", MAX, L1, "gap", 0)));
+    expect(at.replica.base).toEqual({ epoch: L1, version: MAX });
+    const over = ok(receiveUpdates(at.replica, frame(MAX, L1, [peer(1, { from: 1, insert: "!" })])));
+    expect(over.outcome).toBe("stopped");
+    expect(over.replica.stopped).toBe("version-overflow");
+    expect(replicaText(over.replica)).toBe("a");
+
+    // One below it, a resume of two entries is past it and a resume of one reaches it.
+    const below = ok(noteHello(ok(beginAttach(loaded("a", { epoch: L1, version: MAX - 1 }))).replica, ["lineage"])).replica;
+    const entries = [peer(1, { from: 1, insert: "!" }), peer(2, { from: 2, insert: "?" })];
+    const two = ok(applyResume(below, frame(MAX - 1, L1, entries)));
+    expect([two.outcome, two.replica.stopped, replicaText(two.replica)]).toEqual(["stopped", "version-overflow", "a"]);
+    const one = ok(applyResume(below, frame(MAX - 1, L1, entries.slice(0, 1))));
+    expect([one.outcome, one.replica.stopped, replicaText(one.replica)]).toEqual(["resumed", null, "a!"]);
+    expect(one.replica.base).toEqual({ epoch: L1, version: MAX });
+  });
+
+  it("a push reply at one stops the replica, in any lineage", () => {
+    const r = push(edit(attached(loaded("a")), { from: 1, insert: "X" }));
+    const replies: (PushOkFrame | PushStaleFrame | PushFailedFrame)[] = [
+      { type: "push-ok", version: MAX + 1, epoch: L1 },
+      { type: "push-stale", version: -1, epoch: L1 },
+      { type: "push-failed", version: 1.5, epoch: L1, message: "x" },
+      { type: "push-ok", version: MAX + 1, epoch: L2 },
+    ];
+    for (const f of replies) {
+      const res = ok(noteServerFrame(r, f));
+      expect(res.outcome, JSON.stringify(f)).toBe("stopped");
+      expect(res.replica.stopped).toBe("version-overflow");
+      expect(replicaText(res.replica)).toBe("aX");
+    }
+    expect(ok(noteServerFrame(r, { type: "push-ok", version: MAX, epoch: L1 })).outcome).toBe("ignored");
+  });
+});
+
+describe("publication", () => {
+  it("is blocked by a question, a pending or poisoned reset, a distrusted id or a stop, and only then", () => {
+    const live = edit(attached(loaded("abc")), { from: 0, insert: "X" });
+    expect(blocksPublication(live)).toBe(false);
+    expect(ok(buildPushBatch(live, OPEN_BOUNDS)).outcome).toBe("sent");
+    const blocked: [string, Replica][] = [
+      ["question", asking()],
+      ["pending reset", { ...live, pendingReset: true }],
+      ["poisoned", { ...live, poisoned: true }],
+      ["distrusted", ok(distrust(live, ["c1"])).replica],
+      ["stopped", ok(stopReplica(live, "moved")).replica],
+    ];
+    for (const [name, r] of blocked) {
+      expect(blocksPublication(r), name).toBe(true);
+      const res = ok(buildPushBatch(r, OPEN_BOUNDS));
+      expect(res, name).toMatchObject({ outcome: "none", batch: null, blocking: null });
+      expect(res.replica, name).toBe(r);
+    }
   });
 });
 

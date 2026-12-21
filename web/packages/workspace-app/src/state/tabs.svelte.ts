@@ -11,8 +11,16 @@ import { programSummary, programVisual, type ProgramStatus } from "./programStat
 import type { TmuxConsent } from "./tmuxConsent";
 import type { TmuxPaneRef } from "./tmux";
 import type { TerminalProgram } from "./terminalProgram";
-import { api, sessionWindowId, usesStandaloneFiles, type ChosenOver, type ConflictDisk } from "../api/client";
-import { ApiError, apiErrorCode, errorText } from "../api/errors";
+import {
+  admittedWrite,
+  api,
+  sessionWindowId,
+  usesStandaloneFiles,
+  WriteNotAdmittedError,
+  type ChosenOver,
+  type ConflictDisk,
+} from "../api/client";
+import { ApiError, apiErrorCode, errorText, UncertainOutcomeError } from "../api/errors";
 import {
   clientPathOf,
   displayPath,
@@ -76,10 +84,17 @@ import {
   configureTabDocs,
   hubFor,
   installTabDoc,
+  pumpBindingOf,
+  pumpFor,
   reapTabDocs,
   reinstallTabDoc,
+  replicaBase,
   replicaBudget,
+  replicaReadingOf,
+  replicaRisks,
   retireTabDoc,
+  startReplicaSync,
+  type ReplicaRisk,
 } from "./tabDocs.svelte";
 import {
   clearCaretsUnder,
@@ -99,7 +114,10 @@ import {
   localEditRevision,
   noteInputHold,
   registerRecoveryHost,
+  removeKey as removeCopyKey,
+  retainCopy,
   storeCopyNow,
+  type RetainedCopy,
 } from "./recoveryCopies.svelte";
 // The close controller and the close reading read the live sessions, which
 // import this module and register with it at their load, so neither can be
@@ -1702,16 +1720,27 @@ export function localTabDropKeysForTest(): string[] {
   return [...localTabDrops];
 }
 
+/// A file tab whose pump still held work the server had not settled (a push out, a queue, a stop, a failure) is remembered with the claim a live session leaves for a push in doubt (`unresolvedLivePush`) and the unsaved mark: no load comes with a reopen, so the reopened tab has no pump, and its saved text and tokens are the closed load's. The claim holds every classic write of its text (`isDocSavePaused`) until a load or a live session that takes the tab settles it, so the reopened tab never writes the pump's text whole over the version the closed load named.
 function rememberClosedTab(
   paneId: string,
   side: PaneSide,
   tab: Tab,
   keptDraft: boolean,
 ): void {
+  const record = cloneTab(tab);
+  if (record.kind === "file" && tab.kind === "file") {
+    const risks = untrack(() => replicaRisks(tab));
+    if (risks !== null && risks.length > 0) {
+      record.unresolvedLivePush = true;
+      record.unresolvedLiveSave = true;
+    }
+    // The reopened tab has no pump, so the answer of the pump's last Save says nothing of it.
+    if (record.saveError != null && untrack(() => heldSaveLineQueries.some((q) => q(tab.id) === record.saveError))) record.saveError = null;
+  }
   recentlyClosedTabs.push({
     paneId,
     side,
-    tab: cloneTab(tab),
+    tab: record,
     keptDraft,
     readFailed: tab.kind === "file" && tabLoadFailures.has(tab.id),
   });
@@ -3338,7 +3367,7 @@ export function sendCancelToTerminal(tabId: string, id: string): boolean {
   return sink(id);
 }
 
-/// A mounted editor's buffered input.
+/// A mounted editor body's buffered input.
 export type PendingEditFlush = {
   /// Commits the input, and sends what a live session or a board would
   /// send for it, before a close, a move or a reload inspects the tab.
@@ -3350,48 +3379,70 @@ export type PendingEditFlush = {
   pending?(): boolean;
 };
 
-const pendingEditFlushes = new Map<string, PendingEditFlush>();
+/// The members of each tab id, one per mounted editor body, in the order they registered. A tab can have two bodies mounted at once (a move's old body still up beside the new one), and each holds input of its own, so every check and drain below reads them all.
+const pendingEditFlushes = new Map<string, Set<PendingEditFlush>>();
 
-/// Registers the flush of the editors mounted on `tabId`; the returned
-/// function unregisters it, unless a later registration replaced it.
+function editFlushMembers(tabId: string): PendingEditFlush[] {
+  return [...(pendingEditFlushes.get(tabId) ?? [])];
+}
+
+/// Registers one mounted body's flush as a member of `tabId`; the returned function removes that member alone, and the others stay.
 export function registerPendingEditFlush(tabId: string, flush: PendingEditFlush): () => void {
-  pendingEditFlushes.set(tabId, flush);
+  let members = pendingEditFlushes.get(tabId);
+  if (members === undefined) pendingEditFlushes.set(tabId, (members = new Set()));
+  members.add(flush);
   return () => {
-    if (pendingEditFlushes.get(tabId) === flush) pendingEditFlushes.delete(tabId);
+    const now = pendingEditFlushes.get(tabId);
+    if (now === undefined || !now.delete(flush)) return;
+    if (now.size === 0) pendingEditFlushes.delete(tabId);
   };
 }
 
-/// Runs `tabId`'s hold: true when an editor kept input it could not read,
-/// or the hold threw, which is logged, since what a failed hold read is not
-/// known. A tab with no mounted editor holds nothing: false.
+/// Runs the hold of every member of `tabId`: true when any of them kept input it could not read, or its hold threw, which is logged, since what a failed hold read is not known. Every member holds, whatever an earlier one answered. A tab with no mounted editor holds nothing: false.
 export function holdTabEdits(tabId: string): boolean {
-  const flush = pendingEditFlushes.get(tabId);
-  if (!flush) return false;
-  try {
-    return flush.hold();
-  } catch (err) {
-    console.error("[chan] holding an editor's input failed", err);
-    return true;
+  let unread = false;
+  for (const flush of editFlushMembers(tabId)) {
+    try {
+      if (flush.hold()) unread = true;
+    } catch (err) {
+      console.error("[chan] holding an editor's input failed", err);
+      unread = true;
+    }
   }
+  return unread;
 }
 
-/// A frozen editor cannot take input into its tab. If it cannot tell
-/// whether input is pending, the close must leave it open.
+/// Whether any member of `tabId` has input pending or refused while frozen. A frozen editor cannot take input into its tab; one that cannot tell whether input is pending counts as pending, so the close leaves the tab open.
 export function tabInputPending(tabId: string): boolean {
-  try {
-    return pendingEditFlushes.get(tabId)?.pending?.() ?? false;
-  } catch (err) {
-    console.error("[chan] checking an editor's input failed", err);
-    return true;
-  }
+  return editFlushMembers(tabId).some((flush) => {
+    try {
+      return flush.pending?.() === true;
+    } catch (err) {
+      console.error("[chan] checking an editor's input failed", err);
+      return true;
+    }
+  });
 }
 
-/// Runs `tabId`'s send, if it has one; a throw reaches the caller.
+/// Whether input of `tabId` may still be outside its text, read without draining: a view of its hub that composes, holds unread input or lags (`busy`), or a member with input pending or refused while frozen. A close or a copy that takes the tab's text asks this last.
+export function tabInputAtRisk(tabId: string): boolean {
+  return hubFor(tabId)?.busy() === true || tabInputPending(tabId);
+}
+
+/// Runs the send of every member of `tabId`. A throw reaches the caller once every member has sent, so one body's failure does not leave another's input unsent.
 export function sendTabEdits(tabId: string): void {
-  pendingEditFlushes.get(tabId)?.send();
+  let failure: { err: unknown } | null = null;
+  for (const flush of editFlushMembers(tabId)) {
+    try {
+      flush.send();
+    } catch (err) {
+      failure ??= { err };
+    }
+  }
+  if (failure !== null) throw failure.err;
 }
 
-/// The tabs with a registered flush: those with a mounted editor.
+/// The tabs with a registered member: those with a mounted editor.
 export function editFlushTabIds(): string[] {
   return [...pendingEditFlushes.keys()];
 }
@@ -3831,6 +3882,11 @@ function classicSaveFailure(error: unknown): string {
   return `${CLASSIC_SAVE_FAILURE_PREFIX}${(error as Error).message})`;
 }
 
+/// Puts a failed save on `live`'s save line, unless a load since made a pump its writer (`pumpedLoad`): the failure is then of a classic write of an earlier load, and nothing of the pump would ever clear it.
+function sayClassicSaveFailure(live: FileTab, error: unknown): void {
+  if (!pumpedLoad(live)) live.saveError = classicSaveFailure(error);
+}
+
 /// What the save line says of a close's save attempt that met the write
 /// conflict, which opens no dialog. It reads as a failed save, so the next
 /// accepted write clears it.
@@ -3879,7 +3935,7 @@ async function confirmCloseTabs(
       await performSave(tab);
     } catch (e) {
       const live = tabOfLife(tab) ?? tab;
-      live.saveError = classicSaveFailure(e);
+      sayClassicSaveFailure(live, e);
     }
     const live = tabOfLife(tab);
     if (live === null) {
@@ -3950,6 +4006,8 @@ async function confirmCloseTabs(
 /// touches the tab: in Svelte 5, mutations through the original
 /// object literal don't propagate to the array element.
 const tabLoadVersions = new Map<string, number>();
+/// The load whose text each tab holds, by tab id: the generation (`tabLoadVersions`) of the last load that installed into it. A read that fails, is cut off or is superseded installs nothing and leaves this as it was, so a classic write built over the buffer such a read left is still that buffer's write (`classicWriteAdmitted`).
+const tabInstalledLoads = new Map<string, number>();
 const tabLoadControllers = new Map<string, AbortController>();
 /// Tabs whose last read failed for a reason other than a missing file while
 /// they held no buffer, as a first open does. Such a tab's buffer is not the
@@ -3984,16 +4042,15 @@ function holdsBuffer(t: FileTab): boolean {
 /// not: a close (a draft's included), a move to another window, a layout
 /// reconcile, a draft's promotion, a rename, a replace's reload, and the
 /// missing panel's choice between Save here and the re-opens.
+///
+/// A tab a pump holds reads its pump's reading instead: unsaved while anything it holds is unsettled or failed, whatever its text and saved text say (`replicaReadingOf`).
 export function holdsUnsavedText(t: FileTab): boolean {
+  const reading = replicaReadingOf(t);
+  if (reading !== null) return reading.status !== "saved";
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
 
-/// How a load ended: it installed the file's text, found the file gone,
-/// failed another way with the tab left as it was, found the tab's text
-/// edited while it read and installed nothing, found a file back at the path
-/// of a missing tab whose text may be its only copy and other text in it,
-/// and kept the tab's (`fileBackUnderText`), or was ended by a newer load or
-/// the tab's close.
+/// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), or was ended by a newer load or the tab's close.
 export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended";
 
 /// A streamed read that receives nothing (no meta, no chunk) for this long
@@ -4087,6 +4144,10 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// that path is not the tab's, so its text is not installed, its absence
 /// marks nothing, and nothing of the tab is touched, neither its session nor
 /// a load that is reading the tab's own path.
+///
+/// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
+///
+/// A load the person did not choose over the tab's text (no `askedOver`, `replacesOnlyCopy`, re-open or `chosen`) does not make a pump the writer of a tab that holds classic unsaved text: it ends "edited", with the text stored and kept (`installTabDoc`). `chosen` says the person chose the file's text over the tab's where nothing else does (the write conflict's Reload).
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4094,6 +4155,8 @@ async function loadTabContent(
   askedOver?: string,
   replacesOnlyCopy = false,
   byOp?: string,
+  keepsReplaced = false,
+  chosen = false,
 ): Promise<LoadEnd> {
   const at = liveFileTabById(tabId);
   if (!at || (!reopen && at.path !== path)) return "ended";
@@ -4142,6 +4205,8 @@ async function loadTabContent(
   // and start no bound, so the bound, cleared at the end, never fires for a
   // load that is over.
   let over = false;
+  // Whether the install put a hub in place whose pump starts once the tab's tokens are written and its loading has ended.
+  let startsPump = false;
   // The stall bound fails the load itself rather than waiting for the abort
   // to end the read, which a transport that ignores the signal never does.
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4222,12 +4287,15 @@ async function loadTabContent(
     // a conflict. A re-open read another file than the tab's, which says
     // nothing of the tab's own. A save asked for during the read ("file is
     // still loading") left nothing to say once it ends.
-    const editedWhileReading = (): "edited" => {
+    const notApplied = (why: string): "edited" => {
       if (!reopen && r.content !== t.saved) t.externalChange = true;
       t.error = null;
-      notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
+      notify(`${verb} of ${path} was not applied: ${why}. The tab keeps its text.`);
       return "edited";
     };
+    const editedWhileReading = (): "edited" => notApplied("the tab was edited while it read");
+    // A view that composes or holds input it could not read refuses the install with no edit made: the input in progress is what keeps the tab's text.
+    const editorBusy = (): "edited" => notApplied("the tab's editor held input in progress");
     if (began !== undefined && t.content !== began && t.content !== t.saved) return editedWhileReading();
     if (!reopen && !replacesOnlyCopy && t.fileMissing !== null && holdsOnlyCopyText(t) && r.content !== t.content) {
       fileBackUnderText(t, path);
@@ -4235,19 +4303,37 @@ async function loadTabContent(
     }
     // A load that began over input in progress was never the tab's to take,
     // however that input has ended since.
-    if (typing) return editedWhileReading();
+    if (typing) return editorBusy();
     if (reopen) {
       // A re-open moves the tab only together with an install.
-      if (hubFor(t.id)?.busy()) return editedWhileReading();
+      if (hubFor(t.id)?.busy()) return editorBusy();
       t.path = path;
       t.fileKind = reopen.fileKind;
       t.mode = reopen.mode;
     }
-    // Decided on the path and mode the tab now has. A hub whose view still
-    // composes, or holds input CodeMirror has not read, takes no install: the
-    // text in progress is the person's, as text typed during the read is.
-    const doc = installTabDoc(t, r);
-    if (doc === "busy") return editedWhileReading();
+    // Decided on the path and mode the tab now has. A hub whose view still composes, or holds input CodeMirror has not read, takes no install: the text in progress is the person's, as text typed during the read is. So does a pumped hub whose edits the server has not settled, unless the person chose to replace the tab's text (a re-open is asked about first).
+    let retained: RetainedCopy | null = null;
+    if (keepsReplaced && t.content !== r.content) {
+      retained = retainCopy(t);
+      if (retained === null) {
+        notify(`${verb} of ${path} was not applied: the tab's text could not be kept as a recovery copy. The tab keeps its text.`);
+        return "kept";
+      }
+    }
+    const doc = installTabDoc(t, r, {
+      version: loadVersion,
+      discard: replacesOnlyCopy || reopen !== undefined,
+      unsaved: askedOver === undefined && !chosen && replicaReadingOf(t) === null && holdsUnsavedText(t),
+    });
+    if (doc === "busy") {
+      // The tab keeps its text and its own copy: a copy kept for text that was not replaced would be a second, stale one.
+      if (retained !== null) removeCopyKey(retained.key);
+      // Said by what held the install (`installTabDoc`): input in progress, the pump's edits the server has not settled, or classic unsaved text a pumped load would drop.
+      if (hubFor(t.id)?.busy()) return editorBusy();
+      return notApplied(replicaReadingOf(t) !== null ? "the server has not settled this tab's edits" : "the tab holds unsaved text");
+    }
+    startsPump = doc === "created" || doc === "reseeded";
+    tabInstalledLoads.set(tabId, loadVersion);
     // A hub created or reseeded here wrote the text through its sink.
     if (doc !== "created" && doc !== "reseeded") t.content = r.content;
     t.saved = r.content;
@@ -4339,6 +4425,7 @@ async function loadTabContent(
       if (t) {
         t.loading = false;
         t.loadProgress = undefined;
+        if (startsPump) startReplicaSync(t.id);
       }
     }
   }
@@ -5065,12 +5152,13 @@ async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true):
       waits.push(
         performSave(live, owned.close.opId).catch((e: unknown) => {
           const now = tabOfLife(live);
-          if (now !== null) now.saveError = classicSaveFailure(e);
+          if (now !== null) sayClassicSaveFailure(now, e);
         }),
       );
     }
   }
-  if (waits.length > 0) await settledBy(waits, owned.deadline);
+  // A save already running is left to finish while the drain waits on it (`drainWaitsOnSaves`).
+  if (waits.length > 0) await drainWaitsOnSaves(owned.close.opId, settledBy(waits, owned.deadline));
   if ((await drained) === null) return null;
   // The drain can answer before a save it did not wait on ends, and a host
   // request that comes in between takes the page from this close. The drain
@@ -5154,7 +5242,7 @@ async function askBeforeClose(tabs: readonly Tab[], reading: CloseReading, extra
     if (tab.kind !== "file") continue;
     const live = liveFileTabById(tab.id) ?? tab;
     if (!atRisk.has(live.tabLifetimeId)) continue;
-    if (untrack(() => writesOut(live.tabLifetimeId).length > 0)) saveRunning = true;
+    if (untrack(() => saveMayComplete(live.tabLifetimeId))) saveRunning = true;
     if (holdsUnsavedText(live) && (live.loading || live.saveError || live.fileMissing)) refused.push(live);
     else if (holdsMissingFileText(live) || holdsGoneDraftText(live)) onlyCopy.push(live);
     else if (holdsUncheckedFileText(live)) unchecked.push(live);
@@ -5795,13 +5883,9 @@ function refreshAfterDraftChange(): Promise<unknown> {
   return Promise.all([refreshDrafts(), import("./store.svelte").then((m) => m.refreshTree())]);
 }
 
-/// Save the tab's unsaved text, wait for the save and answer whether the tab
-/// is saved. For a caller that must not go on with text the server lacks: a
-/// draft's close and its promotion, which keep an unsaved draft open instead
-/// of joining the ordinary close dialog, and a download or an export of an
-/// open draft, which read the server's copy. A tab left unsaved gets one
-/// notice: the reason on its save line where there is one, and otherwise
-/// what held the save.
+/// Save the tab's unsaved text, wait for the save and answer whether the tab is saved. For a caller that must not go on with text the server lacks: a draft's close and its promotion, which keep an unsaved draft open instead of joining the ordinary close dialog, and a download or an export of an open draft, which read the server's copy. A tab left unsaved gets one notice: the reason on its save line where there is one, and otherwise what held the save. A pumped tab is saved only where its pump answered the Save as saved: a settled reading says the server holds the edits, not that the file does.
+///
+/// A Save answered as saved while other edits reached the server (`unproved`) leaves the tab not saved here: the server holds its text, but the file these callers read, download or promote is not proved to.
 export async function saveTabEdits(tab: FileTab): Promise<boolean> {
   let held: SaveHold = null;
   notePersonWrite(tab.tabLifetimeId);
@@ -5809,7 +5893,7 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
     held = await performSave(tab);
   } catch (e) {
     const live = tabOfLife(tab) ?? tab;
-    live.saveError = classicSaveFailure(e);
+    sayClassicSaveFailure(live, e);
   }
   // The answer is of the life the save was asked for: a tab that closed
   // while it ran, or another opened under its id, is not known saved.
@@ -5818,7 +5902,12 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
     notify(`${tabLabel(tab)} was not saved because the tab closed while its save ran.`);
     return false;
   }
-  if (!isDirty(live)) return true;
+  if (!isDirty(live) && (held === null || !pumpedLoad(live))) return true;
+  // The server holds the edits, but its file is not proved to hold them, and these callers go on to read or move that file.
+  if (held === "unproved" && !isDirty(live)) {
+    notify(`${tabLabel(live)} is saved on the server, but other edits reached it meanwhile, so the file is not confirmed to hold its text.`);
+    return false;
+  }
   if (live.saveError) notify(namedSaveError(live, live.saveError));
   else notify(`${tabLabel(live)} was not saved because ${unsavedReason(held)}.`);
   return false;
@@ -5830,6 +5919,7 @@ function unsavedReason(held: SaveHold): string {
   if (held === "refused") return "its live session refused the save";
   if (held === "paused") return "the connection to the server is down";
   if (held === "held") return "a close holds its writes while it decides";
+  if (held === "unsettled") return "the server did not confirm that the file holds it";
   return "its save did not finish";
 }
 
@@ -8363,6 +8453,8 @@ const savesWithSession = new SvelteSet<string>();
 /// it here: its own life has no save running. Reactive, for
 /// `isClassicSaveRunning`.
 const classicWritesOut = $state<Record<string, number>>({});
+/// The lifetimes whose classic write has handed its request to fetch and not had its answer: a close's hold refuses only a request not sent yet (`closeRefusesSend`).
+const classicRequestsSent = new Set<string>();
 
 /// The tab the layout holds under `tabId`. Read untracked, so a caller's
 /// effect follows the save state it reads and not the layout.
@@ -8392,7 +8484,14 @@ function writesOut(lifetime: string): Promise<void>[] {
   if (classic !== undefined) out.push(classic.then(() => {}, () => {}));
   const draft = newDraftSaves.get(lifetime);
   if (draft !== undefined) out.push(draft);
+  const copy = replicaExports.get(lifetime);
+  if (copy !== undefined) out.push(copy);
   return out;
+}
+
+/// Whether a save of the life `lifetime` that is out may still write the tab's text once the person says yes to its close: a copy or a Save as new draft that is out, or a classic save whose request went out. A classic save that has not sent its request sends none once the close's drain is over: the close's hold refuses it (`closeRefusesSend`), and a yes closes the tab.
+export function saveMayComplete(lifetime: string): boolean {
+  return classicRequestsSent.has(lifetime) || newDraftSaves.has(lifetime) || replicaExports.has(lifetime);
 }
 
 /// The end of the saves of `tabId` that are out now (`writesOut`), as a
@@ -8430,6 +8529,19 @@ export function holdPageClassicWrites(opId: string, report: ReportHold | null = 
   pageHolds.set(opId, report);
 }
 
+/// The closes whose drain is waiting now on the classic saves of their tabs that were already running when they took the writes (`drainWaitsOnSaves`).
+const drainsWaitingOnSaves = new Set<string>();
+
+/// Run `wait`, the drain of the close `opId` waiting on the classic saves of its tabs that were already running as it took their writes. Such a save was admitted before the close held its tab and is left to finish: its request still goes out once its base is hashed while the wait runs (`closeRefusesSend`). Past the wait, which ends where those saves did, at the drain's deadline or at its abort, the close's hold refuses that request as any other write, since a question, a consent or a report can follow.
+export async function drainWaitsOnSaves(opId: string, wait: Promise<void>): Promise<void> {
+  drainsWaitingOnSaves.add(opId);
+  try {
+    await wait;
+  } finally {
+    drainsWaitingOnSaves.delete(opId);
+  }
+}
+
 /// A host dialog can end without notifying the page. The person's next
 /// action retires its report synchronously, before the write is tried.
 export function notePersonWrite(lifetime: string): void {
@@ -8451,11 +8563,13 @@ export function resetPageHoldsForTests(): void {
 /// Whether a close holds the classic writes of the tab of `tabLifetimeId`:
 /// its autosave arms nothing and a due one writes nothing. Reactive, so an
 /// effect that skips such a tab runs again once no close holds it.
-export function classicWriteSuspended(tabLifetimeId: string, byOp?: string): boolean {
+///
+/// The hold of a close named in `waived` does not count.
+export function classicWriteSuspended(tabLifetimeId: string, byOp?: string, waived?: ReadonlySet<string>): boolean {
   const ops = classicSuspensions.get(tabLifetimeId);
-  if (ops) for (const op of ops) if (op !== byOp) return true;
+  if (ops) for (const op of ops) if (op !== byOp && !waived?.has(op)) return true;
   for (const [op, report] of pageHolds) {
-    if (op !== byOp && (report === null || report.lifetimes.has(tabLifetimeId))) return true;
+    if (op !== byOp && !waived?.has(op) && (report === null || report.lifetimes.has(tabLifetimeId))) return true;
   }
   return false;
 }
@@ -8918,28 +9032,20 @@ function localEditsOf(tabId: string): number {
   return localEdits.get(tabId) ?? 0;
 }
 
+/// The count of the person's edits of `t` a resolution's answer is judged by (`editedSince`): a pumped tab's editor counts them for the tab's lifetime alone (`bumpLocalEdit`), so its count is that one; any other tab's is the tab's own (`noteLocalEdit`).
+function personEditsOf(t: FileTab): number {
+  return replicaReadingOf(t) === null ? localEditsOf(t.id) : localEditRevision(t.tabLifetimeId);
+}
+
 /// Test seam: the person's edits counted for `tabId`.
 export function localEditsForTests(tabId: string): number {
   return localEditsOf(tabId);
 }
 
-/// Whether the person edited `t` since a request was made over `over`, when
-/// it had `editsAt` edits: text the `answer` must not replace. A tab a live
-/// session holds is judged by the person's edits alone (`noteLocalEdit`):
-/// that session brings the request's own change, as a Reload's update
-/// reaches the socket before its answer, and another writer's change after
-/// it, and lays what the person entered before choosing under or over them,
-/// and none of that is the person's edit since. Such a tab takes the answer
-/// with what the session held for the text given up going with it
-/// (`tookDisk`), and the snapshot the session then takes brings another
-/// writer's change after the answer, newer than it, to the tab; a drawing's
-/// session that heard such a change keeps its scene instead
-/// (`keptPastReload`). A tab no session holds changes only by the person's
-/// hand, so its text decides: changed from `over` to other text than the
-/// answer's.
+/// Whether the person edited `t` since a request was made over `over`, when it had `editsAt` edits: text the `answer` must not replace. A tab a live session holds is judged by the person's edits alone (`personEditsOf`): that session brings the request's own change, as a Reload's update reaches the socket before its answer, and another writer's change after it, and lays what the person entered before choosing under or over them, and none of that is the person's edit since. Such a tab takes the answer with what the session held for the text given up going with it (`tookDisk`), and the snapshot the session then takes brings another writer's change after the answer, newer than it, to the tab; a drawing's session that heard such a change keeps its scene instead (`keptPastReload`). A tab no session holds changes only by the person's hand, so its text decides: changed from `over` to other text than the answer's.
 function editedSince(t: FileTab, over: string, answer: FileResponse, editsAt: number): boolean {
   flushTabEdits([t]);
-  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return localEditsOf(t.id) !== editsAt;
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return personEditsOf(t) !== editsAt;
   return t.content !== over && t.content !== answer.content;
 }
 
@@ -8988,14 +9094,14 @@ export async function reloadConflictedTab(byOp?: string): Promise<void> {
   if (diskConflicted) {
     const choice = beginDiskChoice(found.tab, byOp);
     let over = found.tab.content;
-    let editsAt = localEditsOf(tabId);
+    let editsAt = personEditsOf(found.tab);
     try {
       await sendResolution(choice, "reload", chosenInDialog(asked), (live, response) => {
         adoptDiskResolution(live, response, over, editsAt);
       }, () => {
         flushTabEdits([found.tab]);
         over = (tabOfLife(found.tab) ?? found.tab).content;
-        editsAt = localEditsOf(tabId);
+        editsAt = personEditsOf(found.tab);
       });
     } catch (e) {
       const live = choice.current();
@@ -9012,7 +9118,7 @@ export async function reloadConflictedTab(byOp?: string): Promise<void> {
     }
     return;
   }
-  await loadTabContent(found.tab.id, found.tab.path, undefined, undefined, false, byOp);
+  await loadTabContent(found.tab.id, found.tab.path, undefined, undefined, false, byOp, false, true);
 }
 
 /// Open again a conflict's question whose resolution the server refused: the
@@ -9137,11 +9243,23 @@ function chosenInDialog(asked: ConflictEntry): ChosenOver {
 /// such session the tab names nothing, and its resolution is judged as one
 /// from the previous release is.
 function chosenOnTab(t: FileTab): ChosenOver | null {
+  // A pumped tab shows the server text its replica last took, whatever its load's fields still say.
+  const base = replicaReadingOf(t) === null ? undefined : replicaBase(t.id);
+  if (base !== undefined) return base === null ? null : { version: base.version, epoch: base.epoch };
   if (t.authorityVersion != null) return { version: t.authorityVersion, epoch: t.authorityEpoch ?? null };
   if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id)) || sessionHeardQueries.some((heard) => heard(t.id) !== null)) {
     return null;
   }
   return { version: null, epoch: null };
+}
+
+/// The server text a pumped tab shows (`replicaBase`), null where it has taken none, or undefined for a tab no pump holds.
+function pumpedPosition(t: FileTab): { epoch: string; version: number } | null | undefined {
+  return replicaReadingOf(t) === null ? undefined : replicaBase(t.id);
+}
+
+function samePosition(a: { epoch: string; version: number } | null | undefined, b: { epoch: string; version: number } | null | undefined): boolean {
+  return a === b || (a != null && b != null && a.epoch === b.epoch && a.version === b.version);
 }
 
 /// What the status line says where a resolution from a tab is not sent: the
@@ -9285,7 +9403,7 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
     // the tab's save line, as a failed autosave is. The write took a turn
     // or more: the layout may hold another object for the tab by then.
     const live = tabOfLife(found.tab) ?? found.tab;
-    live.saveError = classicSaveFailure(e);
+    sayClassicSaveFailure(live, e);
   }
 }
 
@@ -9297,15 +9415,7 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 // tab holds at most one live session KIND, so consumers iterate in
 // registration order and the first non-classic answer wins.
 
-/// Save-funnel delegate: "saved" consumed the save (every local edit is
-/// confirmed and the authority flushed to disk); "degraded" and
-/// "classic" fall through to the PUT path below. "unresolved" keeps
-/// the buffer without starting a competing PUT. "refused" writes nothing
-/// either: the buffer is not the tab's to write, in any state of its
-/// session, and a session that is still the tab's has written on the save
-/// line why the file was not saved. "held" writes nothing: the session
-/// keeps the save and could not complete it, and has marked the tab
-/// unsaved with the reason on its save line (`withholdLiveSave`).
+/// Save-funnel delegate: "saved" consumed the save (every local edit is confirmed and the authority flushed to disk); "degraded" and "classic" fall through to the PUT path below. "unresolved" keeps the buffer without starting a competing PUT. "refused" writes nothing either: the buffer is not the tab's to write, in any state of its session, and a session that is still the tab's has written on the save line why the file was not saved. "held" writes nothing: the session keeps the save and could not complete it, and has marked the tab unsaved with the reason on its save line (`withholdLiveSave`). "unproved" consumed the save as "saved" does, except that newer edits reached the authority before its flush answered, so the file is not proved to hold the tab's text.
 ///
 /// A document session answers "saved", "refused", "held" or "classic",
 /// and "classic" only once it has stopped for good or was released: it is
@@ -9314,7 +9424,7 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 /// "unresolved" for a save its flush could not complete.
 export type DocSaveDelegate = (
   t: FileTab,
-) => Promise<"saved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
+) => Promise<"saved" | "unproved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
 
@@ -9514,6 +9624,8 @@ export type LiveSessionKind = {
   /// that the server had not written protects that buffer, and ends with it
   /// (`localUnflushed`).
   bufferEnded?: (tabId: string) => void;
+  /// The reason the kind's last explicit Save of `tabId` left on its save line, which is of that Save's answer and ends with the kind's hold of the tab, or null.
+  heldSaveLine?: (tabId: string) => string | null;
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
@@ -9532,6 +9644,7 @@ const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = []
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
+const heldSaveLineQueries: ((tabId: string) => string | null)[] = [];
 
 /// Tell the live-session kinds that `tabId`'s buffer ended
 /// (`LiveSessionKind.bufferEnded`).
@@ -9559,6 +9672,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
+  if (kind.heldSaveLine) heldSaveLineQueries.push(kind.heldSaveLine);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -9608,6 +9722,23 @@ export function isLocalUnflushed(tabId: string): boolean {
 /// what the session has not settled is read from the session. Reactive.
 export function saveInFlightOrFailed(t: FileTab): boolean {
   return writesOut(t.tabLifetimeId).length > 0 || (t.saveError != null && t.content !== t.saved);
+}
+
+export type PumpedRisk = `replica-${ReplicaRisk}` | "missing-file" | "gone-draft" | "unchecked-file" | "save";
+
+/// What may lose a pumped tab's text if the page went away now: its pump's terms (`replicaRisks`, prefixed `replica-`), the tab's only-copy terms of a missing, gone or unchecked file, and a copy out to another file (`save`). Empty where nothing is at risk, null where no pump holds the tab. The close's reading and the recovery copy's protection both read this one list for such a tab, before any test of the tab's other fields. Reactive.
+export function pumpedTabRisks(t: FileTab): PumpedRisk[] | null {
+  const replica = replicaRisks(t);
+  if (replica === null) return null;
+  const out: PumpedRisk[] = [];
+  if (t.saved !== undefined) {
+    if (holdsMissingFileText(t)) out.push("missing-file");
+    if (holdsGoneDraftText(t)) out.push("gone-draft");
+    if (holdsUncheckedFileText(t)) out.push("unchecked-file");
+  }
+  if (writesOut(t.tabLifetimeId).length > 0) out.push("save");
+  for (const risk of replica) out.push(`replica-${risk}`);
+  return out;
 }
 
 /// Release a tab's live session, if any. Every registered hook runs (a
@@ -9665,6 +9796,11 @@ function liveSessionOwnsSaves(t: FileTab): boolean {
   return isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id));
 }
 
+/// Whether the pump a load of `t`'s life bound is `t`'s writer now. Only that tab's next successful load changes it. Untracked.
+function pumpedLoad(t: FileTab): boolean {
+  return pumpBindingOf(t) !== null;
+}
+
 /// Mirror mutator for docSync's status/peers writes. Called from socket
 /// callbacks (never effects); deduped so keystroke-scale frame traffic
 /// does not wake reactive consumers spuriously.
@@ -9712,7 +9848,17 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// While a close refuses the tab's writes (`closeRefusesWrite`) nothing is
 /// written: a save asked for then does not run, and a pass queued behind a
 /// running save writes nothing when its turn comes (`performSaveOnce`).
+///
+/// A tab whose load bound a pump saves through that pump alone, found by the tab's life and the load that bound it (`pumpBindingOf`) before the running save of that life is read: a classic save still running for an earlier load of the same life is that load's, and a Save of the pumped load never joins it or waits on it. Every Save asked for reaches the pump, which runs or joins its own exchanges (`savePumped`).
 function performSave(t: FileTab, byOp?: string): Promise<SaveHold> {
+  const pumped = untrack(() => {
+    const live = tabOfLife(t);
+    return live !== null && pumpedLoad(live) ? live : null;
+  });
+  if (pumped !== null) {
+    if (closeRefusesWrite(pumped, byOp)) return Promise.resolve("held");
+    return savePumped(pumped);
+  }
   // Read untracked: a save started from an effect must not make that effect
   // depend on the entry the save then writes.
   const running = untrack(() => savingTabs.get(t.tabLifetimeId));
@@ -9737,6 +9883,13 @@ function closeRefusesWrite(t: FileTab, byOp?: string): boolean {
   return untrack(() => closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp));
 }
 
+/// Whether a close refuses a classic write of `t`'s text as its request is about to go out, the write having been admitted before (`classicWriteAdmitted`). As `closeRefusesWrite`, except that the hold of a close whose drain is waiting on the tab's running save lets the request out (`drainWaitsOnSaves`): a write admitted under a hold is refused before it is built, so one that meets a hold here began before that close held the tab, which is the save the drain waits for. A barrier and a discard refuse it whatever waits.
+function closeRefusesSend(t: FileTab, byOp?: string): boolean {
+  if (untrack(() => classicWriteSuspended(t.tabLifetimeId, byOp, drainsWaitingOnSaves))) return true;
+  if (isWriteFenced(t.tabLifetimeId)) return true;
+  return untrack(() => closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp));
+}
+
 /// The tab the layout holds for the life `t` is of: null once that life
 /// closed, also where a tab reopened under its id since, which is another
 /// life. A move keeps the life and replaces the object, so what is applied
@@ -9746,10 +9899,8 @@ function tabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-/// Why a save's last pass left the buffer unwritten without a reason on the
-/// tab's save line: a live session refused the buffer, the session's
-/// connection outage paused the save, or a close holds the tab's writes.
-type SaveHold = "refused" | "paused" | "held" | null;
+/// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, or a close holds the tab's writes. "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
+type SaveHold = "refused" | "paused" | "held" | "unsettled" | "unproved" | null;
 
 async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
   const lifetime = t.tabLifetimeId;
@@ -9765,7 +9916,7 @@ async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
       // A queued pass runs only for the tab's same life while it is open: a
       // tab closed meanwhile, or reopened as a new life, takes no write of
       // the text the closed life held.
-    } while (saveAgainAfterCurrent.has(lifetime) && stillOpenAndDirty(t));
+    } while (saveAgainAfterCurrent.has(lifetime) && queuedPassRuns(t));
     return held;
   } finally {
     savingTabs.delete(lifetime);
@@ -9774,10 +9925,31 @@ async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
   }
 }
 
-/// Whether the tab of `t`'s life is open and holds unsaved text.
-function stillOpenAndDirty(t: FileTab): boolean {
+/// Whether a pass queued behind a classic save of `t`'s life runs: the tab of that life is open, holds unsaved text, and no later load made a pump its writer. Such a pass was asked of the classic writer of an earlier load; the pump takes each Save asked of it itself (`performSave`).
+function queuedPassRuns(t: FileTab): boolean {
   const now = tabOfLife(t);
-  return now !== null && isDirty(now);
+  return now !== null && isDirty(now) && !pumpedLoad(now);
+}
+
+/// A Save of a pumped tab, asked of its live session, which hands it to the tab's pump; nothing here writes the text by a request of its own. Only the pump's answer that it saved is null; every other answer, or none, is "unsettled", whatever the pump's reading says.
+async function savePumped(t: FileTab): Promise<SaveHold> {
+  if (t.loading) {
+    t.error = "file is still loading";
+    return null;
+  }
+  for (const delegate of docSaveDelegates) {
+    const r = await delegate(t);
+    if (r === "classic") continue;
+    if (r === "refused") return "refused";
+    if (r !== "saved" && r !== "unproved") break;
+    const live = tabOfLife(t);
+    if (live !== null) {
+      live.error = null;
+      clearUnresolvedLiveSave(live);
+    }
+    return r === "saved" ? null : "unproved";
+  }
+  return "unsettled";
 }
 
 async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
@@ -9825,13 +9997,13 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         // The delegate can wait for seconds. Its answer is the tab's only
         // while the life it was asked for is open: a tab closed meanwhile, or
         // reopened under the same id, takes none of it.
-        if (r === "saved") {
+        if (r === "saved" || r === "unproved") {
           const live = tabOfLife(t);
           if (live !== null) {
             live.error = null;
             clearUnresolvedLiveSave(live);
           }
-          return null;
+          return r === "saved" ? null : "unproved";
         }
         if (r === "unresolved") {
           const live = tabOfLife(t);
@@ -9862,9 +10034,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // the file's text: the buffer is the load's, not the text the save was
   // asked for, and nothing is written.
   if (live.loading) return null;
-  // A save asked for before a close began refusing the tab's writes writes
-  // nothing once it refuses them. From here to the request below nothing
-  // awaits, so what is checked here is what holds as the write goes out.
+  // A save asked for before a close began refusing the tab's writes writes nothing once it refuses them. The request below is checked once more after its base is hashed, just before it goes out (`classicWriteAdmitted`).
   if (closeRefusesWrite(live, byOp)) return "held";
   // The gate every classic write of a tab's text passes. A document
   // session that has not stopped for good holds the save whatever its
@@ -9973,6 +10143,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     epoch: authorityEpoch,
     missing: live.fileMissing !== null,
     loads: tabLoadVersions.get(live.id),
+    installed: tabInstalledLoads.get(live.id),
     replaced: tabBufferReplacements.get(live.id),
   };
   // Out from here to its answer, for a tab that opens on the path meanwhile.
@@ -9980,9 +10151,11 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // save's own steps come no later for it.
   classicWritesOut[path] = (untrack(() => classicWritesOut[path]) ?? 0) + 1;
   let out = true;
+  let sent = false;
   const writeAnswered = (): void => {
     if (!out) return;
     out = false;
+    if (sent) classicRequestsSent.delete(live.tabLifetimeId);
     const left = (untrack(() => classicWritesOut[path]) ?? 1) - 1;
     if (left > 0) classicWritesOut[path] = left;
     else delete classicWritesOut[path];
@@ -9998,14 +10171,22 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     // its read is. The list takes a round trip, so its one retry is sent
     // only where the first write still would be: the tab's same life is
     // open, no live session took its saves, and no close refuses its writes.
-    const r = await decidingStale(path, () =>
+    //
+    // Each request goes out only while it is still the tab's classic write of the load it was built over, checked once its base is hashed, just before it is sent (`classicWriteAdmitted`).
+    const admitted = (): boolean => {
+      if (!classicWriteAdmitted(live, path, sentOver, byOp)) return false;
+      sent = true;
+      classicRequestsSent.add(live.tabLifetimeId);
+      return true;
+    };
+    const r = await decidingStale(path, () => admittedWrite(admitted, () =>
       creating
         ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText, authorityEpoch, true)
         : authorityEpoch !== null
           ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText, authorityEpoch)
           : loadedText === null
             ? api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion)
-            : api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText),
+            : api.write(path, content, expectedMtimeNs, expectedMtime, authorityVersion, loadedText)),
       () => {
         const now = tabOfLife(live);
         return now !== null && !isDocSavePaused(now) && !closeRefusesWrite(now, byOp);
@@ -10109,6 +10290,8 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     return null;
   } catch (e) {
     writeAnswered();
+    // Nothing was sent, and the tab is another writer's or another load's now: it is left as it is.
+    if (e instanceof WriteNotAdmittedError) return null;
     if (
       e instanceof ApiError &&
       (e.status === 409 || e.status === 428) &&
@@ -10141,10 +10324,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // prompt asks to reload a file that has nothing to read.
       const renames = renamesFollowed(t.id);
       const fileGone = await writeMetFileGone(path, data);
-      // The read took a round trip: a tab closed in it, or reopened under
-      // the same id, is marked by nothing of the refusal and asked nothing.
+      // The read took a round trip: a tab closed in it, or reopened under the same id, is marked by nothing of the refusal and asked nothing, and so is one that left the path, took another load or a pump as its writer, or that a close froze (`classicWriteAdmitted`): the refusal is of a write that tab would not send now.
       const asked = tabOfLife(live);
-      if (asked === null) return null;
+      if (asked === null || !classicWriteAdmitted(asked, path, sentOver, byOp)) return null;
       if (fileGone) {
         // The read was of the path the write went to: a tab a move took from
         // it meanwhile is not missing the file it went with.
@@ -10157,7 +10339,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       // A close's own attempt opens no dialog: the tab stays unsaved with the
       // conflict on its save line, and the close's question names it.
       if (byOp !== undefined) {
-        current.saveError = WRITE_CONFLICT_ON_CLOSE;
+        asked.saveError = WRITE_CONFLICT_ON_CLOSE;
         return null;
       }
       showConflict({
@@ -10217,9 +10399,7 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   }
 }
 
-/// What a tab holds as a classic write of its text goes out: the base it
-/// names (the saved text, the file's time, a session's version and object),
-/// whether it is missing its file, and the count of its loads.
+/// What a tab holds as a classic write of its text goes out: the base it names (the saved text, the file's time, a session's version and object), whether it is missing its file, the count of its loads, and the load whose text it holds (`tabInstalledLoads`).
 type SentOver = {
   saved: string;
   mtimeNs: string | null;
@@ -10228,6 +10408,7 @@ type SentOver = {
   epoch: string | null;
   missing: boolean;
   loads: number | undefined;
+  installed: number | undefined;
   replaced: number | undefined;
 };
 
@@ -10255,13 +10436,24 @@ const tabBufferReplacements = new Map<string, number>();
 /// The token and the version alone say nothing: the frames of the write
 /// itself move them before its answer where a drawing's session still has a
 /// socket, and so does an Overwrite chosen while the request is out.
+///
+/// Nor does a tab whose load since bound a pump, whatever tokens that load left: the pump is its one writer, and its saved text and tokens are the pump's load's, never a classic answer's.
 function holdsWhatWasSentOver(now: FileTab, sent: SentOver): boolean {
   if (now.loading || now.saved !== sent.saved) return false;
+  if (pumpedLoad(now)) return false;
   if (tabBufferReplacements.get(now.id) !== sent.replaced) return false;
   if (now.fileMissing !== null && !sent.missing) return false;
   if (tabLoadVersions.get(now.id) === sent.loads) return true;
   return (now.savedMtimeNs ?? null) === sent.mtimeNs && now.savedMtime === sent.mtime &&
     (now.authorityVersion ?? null) === sent.version && (now.authorityEpoch ?? null) === sent.epoch;
+}
+
+/// Whether a classic write of `live`'s text at `path`, built over `sent`, may still go out: the tab of that life is open at that path, no close refuses its request (`closeRefusesSend`), and it still holds the load the write was built over and its base, with no load reading and no pump bound since (`holdsWhatWasSentOver`). Asked just before the request is sent, after its base is hashed, and again before a write conflict's refusal is taken. Any load installed since ends the write, whatever text and tokens it left: a Reload of a file that had not changed is the person's choice to give up the text the write carries. A read that failed installed nothing, so the write goes on over the buffer it left.
+function classicWriteAdmitted(live: FileTab, path: string, sent: SentOver, byOp?: string): boolean {
+  const now = tabOfLife(live);
+  if (now === null || now.path !== path || closeRefusesSend(now, byOp)) return false;
+  if (tabInstalledLoads.get(now.id) !== sent.installed) return false;
+  return holdsWhatWasSentOver(now, sent);
 }
 
 /// The body of a write refused as the write conflict.
@@ -10338,7 +10530,7 @@ export function scheduleAutosave(paneId: string, tabId: string): void {
       // is never shown. A tab reopened under the same id meanwhile is another
       // life, and the failure is not its save's.
       const live = tabOfLife(t) ?? t;
-      live.saveError = classicSaveFailure(e);
+      sayClassicSaveFailure(live, e);
     }
   }, AUTOSAVE_DEBOUNCE_MS);
   autosaveTimers.set(tabId, timer);
@@ -10357,6 +10549,8 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.kind !== "file") continue;
       if (sib.id === originId) continue;
       if (sib.path !== path) continue;
+      // A pumped sibling takes the file's text from its server alone.
+      if (replicaReadingOf(sib) !== null) continue;
       // A loading tab's buffer is its load's: the install replaces it in one
       // step, and a read that fails leaves it as it was, which a mirror
       // written meanwhile would not be.
@@ -11516,6 +11710,10 @@ export async function closeFileTabAfterMove(
 ): Promise<void> {
   const tab = tabNamedInPane(paneId, tabId);
   if (!tab) return;
+  if (tab.kind === "file" && pumpFor(tab.id) !== undefined && replicaReadingOf(tab) !== null) {
+    await closePumpedTabAfterMove(paneId, tab);
+    return;
+  }
   if (tab.kind === "file") {
     notePersonWrite(tab.tabLifetimeId);
     if (closeRefusesWrite(tab)) return;
@@ -11541,7 +11739,7 @@ export async function closeFileTabAfterMove(
       await performSave(tab);
     } catch (e) {
       const live = tabOfLife(tab) ?? tab;
-      live.saveError = classicSaveFailure(e);
+      sayClassicSaveFailure(live, e);
       notify(`${tabLabel(live)} was not saved and stays in this window.`);
       return;
     }
@@ -11563,6 +11761,182 @@ export async function closeFileTabAfterMove(
     }
   }
   await closeTab(paneId, tabId, { force: true, file: "moved" });
+}
+
+/// `closeFileTabAfterMove` for a tab a pump holds. The other window's open reads the file, which says nothing of what this window has not had confirmed, and no save may write the text whole. So the input of every mounted body is held, never sent by the editor, and read into the hub; the pump is kicked and waited on until its work settles or the local drain's deadline from now passes, with no wait for the disk. The tab closes only where, read again at the end, it is the same tab of the same pane, life, load and path, no close holds it, and nothing of it is at risk: an unsettled or failed reading, input still unread in any body or any view of the hub (`tabInputAtRisk`), a load, or a missing or unchecked file keeps it here with the notice, save error or not.
+async function closePumpedTabAfterMove(paneId: string, tab: FileTab): Promise<void> {
+  const startedAt = Date.now();
+  notePersonWrite(tab.tabLifetimeId);
+  if (closeRefusesWrite(tab)) return;
+  noteInputHold(tab.id, holdTabEdits(tab.id));
+  const early = pumpedMoveStays(tab, false);
+  if (early !== null) {
+    notify(early);
+    return;
+  }
+  const loads = tabLoadVersions.get(tab.id);
+  const pump = pumpFor(tab.id);
+  hubFor(tab.id)?.drainInput();
+  pump?.kick();
+  closeModules ??= await Promise.all([import("./closePreflight.svelte"), import("./closeState.svelte")]);
+  const deadline = startedAt + closeModules[0].LOCAL_DRAIN_MS;
+  if (pump !== undefined) await pump.whenSettled(deadline, new AbortController().signal);
+  const live = tabOfLife(tab);
+  if (live === null) return;
+  const named = tabNamedInPane(paneId, live.id);
+  if (named?.kind !== "file" || named.tabLifetimeId !== live.tabLifetimeId) return;
+  if (closeRefusesWrite(live)) return;
+  noteInputHold(live.id, holdTabEdits(live.id));
+  const moved = tabLoadVersions.get(live.id) !== loads || live.path !== tab.path || pumpFor(live.id) !== pump;
+  const stays = moved ? `${tabLabel(live)} was not saved and stays in this window.` : pumpedMoveStays(live, true);
+  if (stays !== null) {
+    notify(stays);
+    return;
+  }
+  await closeTab(paneId, live.id, { force: true, file: "moved" });
+}
+
+/// The notice that keeps a pumped tab in this window after its move, or null where nothing of it is at risk. Before the wait (`settled` false) only what no wait can end counts; after it, every risk does.
+function pumpedMoveStays(t: FileTab, settled: boolean): string | null {
+  if (t.loading) return `${namedSaveError(t, "it is still loading from disk")} It stays in this window.`;
+  if (holdsMissingFileText(t) || holdsGoneDraftText(t)) {
+    return `${tabLabel(t)} may hold the only copy of its text, whose file is gone. It stays in this window.`;
+  }
+  if (holdsUncheckedFileText(t)) {
+    return `${tabLabel(t)} may hold the only copy of its text: its file may be gone, and the check could not read it. It stays in this window.`;
+  }
+  if (!settled) return null;
+  const risks = pumpedTabRisks(t);
+  if (inputUncaptured(t.tabLifetimeId) || tabInputAtRisk(t.id) || risks === null || risks.length > 0) {
+    return `${tabLabel(t)} was not saved and stays in this window.`;
+  }
+  return null;
+}
+
+/// The copy of a pumped tab's text out to another file, by the tab's lifetime: one at a time, and a close waits on it as on a save (`writesOut`). Reactive.
+const replicaExports = new SvelteMap<string, Promise<void>>();
+
+/// How a copy of a pumped tab's text to another file ended. `created`: the file holds the text the tab held when the copy was asked for; `current` says the tab still holds that text, of the same life, load and pump. `exists` (409) and `too-large` (413) wrote nothing; `uncertain` may have written the file; `failed` carries the reason. `refused` sent nothing: no pump holds the tab, a copy of it is already out, a close holds its writes, or its editor holds input it could not read.
+///
+/// `own-file`: the name resolves to the tab's own file. `changed`: nothing in the tab's reading offers a copy, or the tab's life, path, load, pump, text or count of the person's edits, or the ground that offered the copy, is not what it was at the offer made before its name was asked (`ReplicaCopyOffer`).
+export type ReplicaExport =
+  | { kind: "created"; current: boolean }
+  | { kind: "exists" }
+  | { kind: "too-large" }
+  | { kind: "uncertain" }
+  | { kind: "failed"; reason: string }
+  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "own-file" | "changed" };
+
+type ReplicaCopyRefusal = Extract<ReplicaExport, { kind: "refused" }>;
+
+/// What in a pumped tab's reading offers a copy of its text to another file, most pressing first: a stop, a file gone from the server, an edit the server could not record, a text larger than the server keeps live, a sync request the server refused, or input held at the numbering limit. Empty where nothing holds the tab's edits back from its file. The tab's banner offers Save a copy for exactly these.
+export function replicaCopyGrounds(r: NonNullable<ReturnType<typeof replicaReadingOf>>): string[] {
+  const grounds: string[] = [];
+  if (r.stop !== null) grounds.push(`stop:${r.stop}`);
+  if (r.missing) grounds.push("missing");
+  if (r.recordFailure !== null) grounds.push("record-failure");
+  if (r.sizeBlocked === "over-budget") grounds.push("size");
+  if (r.exchangeRefused !== null) grounds.push("refused");
+  if (r.numberingHeld) grounds.push("numbering");
+  return grounds;
+}
+
+/// A copy of a pumped tab's text as offered, before its name is asked: the tab's life, path, load, hub and pump, the text it held then (its input read), the count of the person's edits of it then (`localEditRevision`), and the ground that offered the copy. The copy goes out only where all of them still stand once the name is given (`exportReplicaCopy`). The count is the person's edits, not the hub's revision, which every engine step moves, a retry of the push whose failure offered the copy among them: an edit taken back by an undo restores the text and still moves the count.
+export interface ReplicaCopyOffer {
+  readonly tabId: string;
+  readonly lifetime: string;
+  readonly path: string;
+  readonly loads: number | undefined;
+  readonly hub: NonNullable<ReturnType<typeof hubFor>>;
+  readonly pump: NonNullable<ReturnType<typeof pumpFor>>;
+  readonly text: string;
+  readonly revision: number;
+  readonly ground: string;
+}
+
+/// Takes the offer of a copy of `tabId`'s text, before its name is asked: refused where no pump holds the tab, a close holds its writes, its editor holds input it could not read, or nothing in its reading offers a copy (`changed`).
+export function offerReplicaCopy(tabId: string): ReplicaCopyOffer | ReplicaCopyRefusal {
+  const tab = liveFileTabById(tabId);
+  const hub = hubFor(tabId);
+  const pump = pumpFor(tabId);
+  if (tab === null || hub === undefined || pump === undefined || replicaReadingOf(tab) === null) {
+    return { kind: "refused", why: "no-replica" };
+  }
+  if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
+  hub.drainInput();
+  if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
+  const reading = replicaReadingOf(tab);
+  const ground = reading === null ? undefined : replicaCopyGrounds(reading)[0];
+  if (ground === undefined) return { kind: "refused", why: "changed" };
+  return {
+    tabId, lifetime: tab.tabLifetimeId, path: tab.path, loads: tabLoadVersions.get(tabId), hub, pump, text: hub.text(),
+    revision: localEditRevision(tab.tabLifetimeId), ground,
+  };
+}
+
+/// A path as the workspace resolves it: a leading `/`, empty names and `.` names fall away, so `./notes/a.md`, `/notes/a.md` and `notes//a.md` all name `notes/a.md`. A `..` name stays, and the server refuses it.
+function workspaceRelPath(path: string): string {
+  return path.split("/").filter((name) => name !== "" && name !== ".").join("/");
+}
+
+/// Whether `offer` still stands for `tab` as it is now, its input read: the same life, path, load, hub, pump, text and count of the person's edits, and the ground that offered the copy still among its reading's.
+function offerStands(offer: ReplicaCopyOffer, tab: FileTab, hub: ReplicaCopyOffer["hub"], pump: ReplicaCopyOffer["pump"], text: string): boolean {
+  const reading = replicaReadingOf(tab);
+  return offer.tabId === tab.id && offer.lifetime === tab.tabLifetimeId && offer.path === tab.path &&
+    offer.loads === tabLoadVersions.get(tab.id) && offer.hub === hub && offer.pump === pump && offer.text === text &&
+    offer.revision === localEditRevision(tab.tabLifetimeId) &&
+    reading !== null && replicaCopyGrounds(reading).includes(offer.ground);
+}
+
+/// Writes the text a pumped tab holds now, T, to `otherPath` by one exclusive create, for a tab whose own path takes no write: the original path, the replica's queue, its failure and its recovery copy are left as they are. Never retried, and never a write over the files route: the caller says what came of it.
+///
+/// A name that resolves to the tab's own file, as the workspace resolves paths, takes nothing. `offer` is the copy the person was offered before the name was asked (`offerReplicaCopy`): it must still stand once the input is read and the write admitted, or nothing is created and the tab keeps its text and its offer.
+export async function exportReplicaCopy(tabId: string, otherPath: string, offer: ReplicaCopyOffer): Promise<ReplicaExport> {
+  const tab = liveFileTabById(tabId);
+  const hub = hubFor(tabId);
+  const pump = pumpFor(tabId);
+  if (tab === null || hub === undefined || pump === undefined || replicaReadingOf(tab) === null) {
+    return { kind: "refused", why: "no-replica" };
+  }
+  if (workspaceRelPath(otherPath) === workspaceRelPath(tab.path)) return { kind: "refused", why: "own-file" };
+  const lifetime = tab.tabLifetimeId;
+  if (untrack(() => replicaExports.has(lifetime))) return { kind: "refused", why: "busy" };
+  notePersonWrite(lifetime);
+  if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
+  hub.drainInput();
+  if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
+  const text = hub.text();
+  if (!offerStands(offer, tab, hub, pump, text)) return { kind: "refused", why: "changed" };
+  const loads = tabLoadVersions.get(tab.id);
+  // The create goes out only while no close holds the tab, its editor holds no unread input and the offer still stands as the request is handed to fetch: a cold desktop token's read or a refused token's retry takes turns, in which the person can edit the tab, start input the text does not hold yet, or a close can take it.
+  const admitted = (): boolean => {
+    const now = tabOfLife(tab);
+    return now !== null && !closeRefusesWrite(now) && !tabInputAtRisk(now.id) && hubFor(now.id) === hub && pumpFor(now.id) === pump && offerStands(offer, now, hub, pump, hub.text());
+  };
+  let settle = (): void => {};
+  replicaExports.set(lifetime, new Promise<void>((resolve) => (settle = resolve)));
+  try {
+    await admittedWrite(admitted, () => api.create(otherPath, false, text));
+  } catch (e) {
+    if (e instanceof WriteNotAdmittedError) {
+      const now = tabOfLife(tab);
+      if (now !== null && closeRefusesWrite(now)) return { kind: "refused", why: "held" };
+      return { kind: "refused", why: now !== null && tabInputAtRisk(now.id) ? "input" : "changed" };
+    }
+    if (e instanceof UncertainOutcomeError) return { kind: "uncertain" };
+    if (e instanceof ApiError && e.status === 409) return { kind: "exists" };
+    if (e instanceof ApiError && e.status === 413) return { kind: "too-large" };
+    return { kind: "failed", reason: errorText(e) };
+  } finally {
+    replicaExports.delete(lifetime);
+    settle();
+  }
+  // The tab still holds the copy's text where the person made no edit and the text is the same: a retry of the push whose failure offered the copy steps the hub's revision and changes neither.
+  const live = tabOfLife(tab);
+  const current = live !== null && hubFor(live.id) === hub && pumpFor(live.id) === pump &&
+    tabLoadVersions.get(live.id) === loads && localEditRevision(lifetime) === offer.revision && hub.text() === text &&
+    !hub.busy() && !isWriteFenced(lifetime);
+  return { kind: "created", current };
 }
 
 /// Snapshot a tab so ANOTHER window can rebuild it. See adoptCrossWindowTab
@@ -12684,6 +13058,8 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
   // rename handling. The removal is kept for the session's end
   // (`settleRemovalHeard`).
   const attached = findFileTabById(tabId);
+  // A pump speaks for its tab's path from its load to the tab's next load (a removal, a move, a refused attach's check of the file), and nothing the watcher says replaces or reloads a pumped load.
+  if (attached && pumpedLoad(attached.tab)) return;
   if (attached && isDocAttached(attached.tab)) {
     removalsHeard.set(tabId, path);
     return;
@@ -12826,13 +13202,8 @@ function checkFileIsThere(tabId: string, path: string): void {
 /// The renames each file tab has followed (`rekeyTabsForRename`), by id.
 const renameCounts = new Map<string, number>();
 
-function renamesFollowed(tabId: string): number {
+export function renamesFollowed(tabId: string): number {
   return renameCounts.get(tabId) ?? 0;
-}
-
-/// Test seam: the renames counted for `tabId`.
-export function renamesFollowedForTests(tabId: string): number {
-  return renamesFollowed(tabId);
 }
 
 /// Whether a read of `path`, asked for the tab with `tabId` when it had
@@ -12857,6 +13228,11 @@ async function resolveMissingFileCheck(
   // points at (rename rekey happened in between). Drop, with any check of
   // the path the tab left that was to be asked again.
   if (!before || before.tab.path !== path) {
+    fileCheckAnswered(tabId);
+    return;
+  }
+  // A load since the check was asked made a pump the tab's writer, and the pump speaks for the path (`scheduleMissingFileCheck`).
+  if (pumpedLoad(before.tab)) {
     fileCheckAnswered(tabId);
     return;
   }
@@ -13031,7 +13407,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     await performSave(live);
   } catch (e) {
     const after = tabOfLife(live) ?? live;
-    after.saveError = classicSaveFailure(e);
+    sayClassicSaveFailure(after, e);
     notify(`Save failed: ${(e as Error).message}`);
   }
 }
@@ -13162,6 +13538,14 @@ export async function reloadChangedOnDisk(tabId: string, byOp?: string): Promise
 /// stale authority right back -- while classic tabs simply re-fetch.
 /// Prompts before discarding unsaved edits or a conflict's authority
 /// side.
+///
+/// A tab a pump holds has its text stored as its recovery copy before anything is asked, so a reload never takes its only copy; where the reload is a load (the pump stopped or lost its file), the question says whether that copy is kept, and a load the person was told keeps it installs only over a copy of the text proved stored apart from the tab's lifetime (`loadTabContent`'s `keepsReplaced`).
+///
+/// A yes is carried out only as the reload the question described, by the resolve route or by a load (`sessionReloads`): where the tab's live session stopped, lost its file or took the tab while the question was open, nothing is installed and the tab keeps its text.
+///
+/// A yes to a reload by a load is the person's choice over the text the question was asked over. It is carried out only while the tab is of the same life at the same path with no close refusing it (`stillChosenFor`), no load began or ended since (each ends the question's choice, `beginDiskChoice` and `endTabLoad`), and the person made no edit since and left no input unread in its editor (`reloadConsentStands`); otherwise nothing is installed and the tab keeps its text.
+///
+/// A yes for a pumped tab, by either route, is carried out only where the person made no edit since, its editor holds no input left unread, and the tab shows the server text it showed as the question was asked (`pumpedPosition`); otherwise nothing is sent or installed and the tab keeps its text.
 export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise<void> {
   if (barrierRefusesTab(tabId, byOp)) return;
   const before = findFileTabById(tabId);
@@ -13170,16 +13554,24 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
+  const copyKept = replicaReadingOf(t) === null ? null : storeCopyNow(t.tabLifetimeId).stored;
+  let keepsReplaced = false;
   if (holdsOnlyCopyText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
     const choice = diskQuestion(t, byOp);
     const throughSession = sessionReloads(t);
+    const editsAtQuestion = localEditRevision(t.tabLifetimeId);
+    const serverAtQuestion = pumpedPosition(t);
     const ok = await uiConfirm({
       title: "Reload from disk?",
       message: throughSession
         ? DOC_DISK_CONFLICT_BODY
-        : holdsUnsavedText(t)
-          ? "Unsaved changes in this tab will be replaced by the file on disk."
-          : "This tab's text, which may be its only copy, will be replaced by the file on disk.",
+        : copyKept !== null
+          ? copyKept
+            ? "This tab's text will be replaced by the file on disk. It stays available as a recovery copy."
+            : "This tab's text could not be kept as a recovery copy and will be replaced by the file on disk."
+          : holdsUnsavedText(t)
+            ? "Unsaved changes in this tab will be replaced by the file on disk."
+            : "This tab's text, which may be its only copy, will be replaced by the file on disk.",
       confirmLabel: throughSession ? "Use disk text (replace everyone's live edits)" : "Reload",
       destructive: true,
     });
@@ -13189,9 +13581,35 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     // or once a close froze it (`stillChosenFor`).
     const asked = choice.current();
     if (!asked) return;
+    if (!reloadRouteStands(asked, throughSession)) return;
+    if (!reloadConsentStands(asked, editsAtQuestion, serverAtQuestion)) return;
     t = asked;
+    keepsReplaced = !throughSession && copyKept === true;
   }
-  await takeDiskText(t, byOp);
+  await takeDiskText(t, byOp, keepsReplaced);
+}
+
+/// Whether a Reload from disk the person said yes to still runs as its question described it, through the resolve route where `throughSession`, by a load otherwise (`sessionReloads`). A session that stopped or lost its file while the question was open would turn the yes into a load that replaces the text with no copy kept apart from the tab, and one that took the tab would turn it into a replacement of everyone's live edits; neither was asked about, so the status line says so, nothing is installed and the tab keeps its text.
+function reloadRouteStands(asked: FileTab, throughSession: boolean): boolean {
+  if (sessionReloads(asked) === throughSession) return true;
+  notify(`Reload from disk of ${asked.path} was not applied: the tab's live session changed while the question was open. The tab keeps its text.`);
+  return false;
+}
+
+/// Whether a yes to a Reload from disk question over `asked` is still the person's choice over what the tab showed as it was asked: the count of the person's edits then (`editsAtQuestion`) and, for a pumped tab, the server text it showed (`serverAtQuestion`, `pumpedPosition`), each read once the editor's pending input was taken in. A tab that reloads by a load is judged by the person's edits, and a pumped tab on either route by those and the server text it shows, so a yes given before an edit or another writer's change reached it replaces neither; otherwise the status line says so, nothing is sent or installed and the tab keeps its text. The editor's input is taken in again here, before the comparison, so input it still held at the yes counts as an edit since the question, and input that taking in leaves unread in any mounted body or view of the hub (a composition, `tabInputAtRisk`) refuses the yes as such an edit does, since the reload would replace it unseen.
+///
+/// A tab its live session reloads with no pump holding it is judged by that session's server instead (`stale_resolution`), and its editor's input is taken in under the resolution's hold, where it is given up and never sent (`sendResolution`), so nothing is taken in here.
+function reloadConsentStands(asked: FileTab, editsAtQuestion: number, serverAtQuestion: { epoch: string; version: number } | null | undefined): boolean {
+  const pumped = serverAtQuestion !== undefined;
+  if (!pumped && sessionReloads(asked)) return true;
+  flushTabEdits([asked]);
+  const moved = tabInputAtRisk(asked.id) || localEditRevision(asked.tabLifetimeId) !== editsAtQuestion ||
+    (pumped && !samePosition(pumpedPosition(asked), serverAtQuestion));
+  if (moved) {
+    notify(`Reload from disk of ${asked.path} was not applied: the tab changed while the question was open. The tab keeps its text.`);
+    return false;
+  }
+  return true;
 }
 
 /// Whether a Reload from disk of `t` goes through the resolve route: a live
@@ -13199,7 +13617,11 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
 /// stopped, degraded past its reconnect grace included) or holds a disk
 /// conflict over it. Such a session serves its own text to the files
 /// route's read, so only the resolve route reads the disk.
+///
+/// A pump that still sends takes the answer by attaching again. One that stopped, lost its file or was left behind by a rename attaches no more, so its tab reloads by a load, which the person chose over the tab's text and which binds a new pump.
 function sessionReloads(t: FileTab): boolean {
+  const reading = replicaReadingOf(t);
+  if (reading !== null) return reading.stop === null && !reading.missing;
   return isDocAttached(t) || t.diskConflicted === true || docSavePausedQueries.some((q) => q(t.id));
 }
 
@@ -13249,14 +13671,12 @@ async function sendResolution(
   }
 }
 
-/// The Reload itself, the person having chosen the file's text: through the
-/// resolve route where a session holds the tab, by a load otherwise. The
-/// request names what the tab shows as the person answers (`chosenOnTab`).
-async function takeDiskText(t: FileTab, byOp?: string): Promise<void> {
+/// The Reload itself, the person having chosen the file's text: through the resolve route where a session holds the tab, by a load otherwise. The request names what the tab shows as the person answers (`chosenOnTab`). `keepsReplaced`: the person was told the text a load replaces stays available as a recovery copy.
+async function takeDiskText(t: FileTab, byOp?: string, keepsReplaced = false): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     let over = t.content;
-    let editsAt = localEditsOf(t.id);
+    let editsAt = personEditsOf(t);
     const chosen = chosenOnTab(t);
     if (chosen === null) {
       notify(notShownSentence("Reload from disk", path));
@@ -13269,7 +13689,7 @@ async function takeDiskText(t: FileTab, byOp?: string): Promise<void> {
       }, () => {
         flushTabEdits([t]);
         over = (tabOfLife(t) ?? t).content;
-        editsAt = localEditsOf(t.id);
+        editsAt = personEditsOf(t);
       });
     } catch (e) {
       // 404 = no live session after all; the classic re-fetch below is
@@ -13289,28 +13709,26 @@ async function takeDiskText(t: FileTab, byOp?: string): Promise<void> {
   }
   // The person chose the file's text, asked first where the tab's may be its
   // only copy.
-  await loadTabContent(t.id, t.path, undefined, undefined, true, byOp);
+  await loadTabContent(t.id, t.path, undefined, undefined, true, byOp, keepsReplaced);
 }
 
-/// The resolve route refused a Reload from disk: the session had taken an
-/// edit after the person chose (another window's, or one this page sent after
-/// it gave up on an earlier Reload's request), or another session object holds
-/// the path, and nothing was discarded. The page reads the path once and asks
-/// again; a no, or a read that fails, sends nothing. Only while the tab is
-/// still at that path.
+/// The resolve route refused a Reload from disk: the session had taken an edit after the person chose (another window's, or one this page sent after it gave up on an earlier Reload's request), or another session object holds the path, and nothing was discarded. The page reads the path once and asks again; a no, or a read that fails, sends nothing. Only while the tab is still at that path.
 ///
-/// A yes names what the tab shows as the person answers, as the first yes
-/// did, and never what the read names: the read can hold text the editor has
-/// not shown (another writer's edit whose frame is still on the socket), and
-/// a Reload chosen over it would discard text the person never saw. Where the
-/// editor has taken that text by the yes, the request names it; where it has
-/// not, the server refuses again and the page asks again.
+/// A yes names what the tab shows as the person answers, as the first yes did, and never what the read names: the read can hold text the editor has not shown (another writer's edit whose frame is still on the socket), and a Reload chosen over it would discard text the person never saw. For a tab its classic live session reloads, with no pump holding it, the yes stands over that writer's edit: where the editor has taken it by the yes, the request names it, and where it has not, the server refuses again and the page asks again.
+///
+/// The question describes the resolve route, so a yes given once the tab's live session stopped or lost its file installs nothing (`reloadRouteStands`).
+///
+/// A yes for a pumped tab is judged as the first question's is (`reloadConsentStands`), and never names text taken while this question was open: where the person made an edit meanwhile, its editor still holds input it could not take in, or another writer's change moved the server text the tab shows, nothing is sent and the tab keeps its text.
 async function askReloadAgain(choice: DiskChoice): Promise<void> {
   const { path } = choice;
   const read = await readToAskAgain(path);
   // Opening another confirmation would cancel the person's newer question.
   if (confirmState.open) return;
-  if (!read || !takeConflictRead(choice, read)) return;
+  const shown = read === null ? null : takeConflictRead(choice, read);
+  if (shown === null) return;
+  flushTabEdits([shown]);
+  const editsAtQuestion = localEditRevision(shown.tabLifetimeId);
+  const serverAtQuestion = pumpedPosition(shown);
   const ok = await uiConfirm({
     title: "Reload from disk?",
     message: `${path} changed after Reload from disk was chosen, and nothing was reloaded. ${DOC_DISK_CONFLICT_BODY}`,
@@ -13318,7 +13736,8 @@ async function askReloadAgain(choice: DiskChoice): Promise<void> {
     destructive: true,
   });
   const asked = choice.current();
-  if (!ok || !asked) return;
+  if (!ok || !asked || !reloadRouteStands(asked, true)) return;
+  if (!reloadConsentStands(asked, editsAtQuestion, serverAtQuestion)) return;
   await takeDiskText(asked, choice.byOp);
 }
 
@@ -13569,13 +13988,16 @@ registerRecoveryHost({
   // A tab whose text has not arrived (its first load runs or failed) holds
   // only a placeholder, never text of its own. A push of the tab's still held
   // unconfirmed may carry text the file does not hold, session or none.
-  protects: (t) =>
-    (t.saved !== undefined && holdsOnlyCopyText(t)) ||
-    t.doc?.firstAttachChoice === true ||
-    t.unresolvedLivePush === true ||
-    isLocalUnflushed(t.id) ||
-    saveInFlightOrFailed(t) ||
-    closeReadsAtRisk?.(t) === true,
+  protects: (t) => {
+    const pumped = pumpedTabRisks(t);
+    if (pumped !== null) return pumped.length > 0;
+    return (t.saved !== undefined && holdsOnlyCopyText(t)) ||
+      t.doc?.firstAttachChoice === true ||
+      t.unresolvedLivePush === true ||
+      isLocalUnflushed(t.id) ||
+      saveInFlightOrFailed(t) ||
+      closeReadsAtRisk?.(t) === true;
+  },
   flushTabIds: editFlushTabIds,
   holdEdits: holdTabEdits,
   sendEdits: sendTabEdits,

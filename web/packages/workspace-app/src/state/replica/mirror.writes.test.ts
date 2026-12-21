@@ -24,6 +24,7 @@ import {
   type Replica,
   type Step,
 } from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import type { UpdateJson } from "./wire";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -358,12 +359,12 @@ function pushed(preedit = "nih", text = "ab"): { v: Composing; updates: UpdateJs
   const { hub } = newHub(text);
   hub.applyStep(beginAttach(hub.replica()));
   hub.applyStep(noteHello(hub.replica(), ["lineage"]));
-  hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: text }));
+  hub.applyStep(applyReset(hub.replica(), { type: "snapshot", path: "n.md", epoch: "L", version: 0, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "first", landed: 0, doc: text }));
   const composing = open(hub);
   const ime = seam(composing);
   ime.composing = true;
   edit(composing, { from: 1, insert: preedit }, "input.type.compose");
-  const sent = buildPushBatch(hub.replica());
+  const sent = buildPushBatch(hub.replica(), OPEN_BOUNDS);
   expect(sent.batch?.updates).toHaveLength(1);
   hub.applyStep(sent);
   return { v: { hub, composing, ime }, updates: sent.batch!.updates };
@@ -376,7 +377,7 @@ function composedElsewhere(hub: Mirror, at: number, text: string): Composing {
   const ime = seam(composing);
   ime.composing = true;
   edit(composing, { from: at, insert: text }, "input.type.compose");
-  const sent = buildPushBatch(hub.replica());
+  const sent = buildPushBatch(hub.replica(), OPEN_BOUNDS);
   expect(sent.batch?.updates).toHaveLength(1);
   hub.applyStep(sent);
   echo(hub, sent.batch!.updates);
@@ -411,7 +412,7 @@ function gapSnapshot(hub: Mirror, doc: string): void {
   hub.applyStep(noteDetached(hub.replica()));
   hub.applyStep(beginAttach(hub.replica()));
   hub.applyStep(noteHello(hub.replica(), ["lineage"]));
-  const reset = applyReset(hub.replica(), { type: "snapshot", epoch: "L", version, reset: "gap", landed, doc });
+  const reset = applyReset(hub.replica(), { type: "snapshot", path: "n.md", epoch: "L", version, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "gap", landed, doc });
   expect(reset.outcome).toBe("adopted");
   hub.applyStep(reset);
 }
@@ -470,7 +471,7 @@ describe("a preedit the server holds, then its line replaced whole", () => {
         v.hub.applyStep(noteDetached(v.hub.replica()));
         v.hub.applyStep(beginAttach(v.hub.replica()));
         v.hub.applyStep(noteHello(v.hub.replica(), ["lineage"]));
-        const reset = applyReset(v.hub.replica(), { type: "snapshot", epoch: "L", version: 515, reset: "gap", landed: 1, doc: line });
+        const reset = applyReset(v.hub.replica(), { type: "snapshot", path: "n.md", epoch: "L", version: 515, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "gap", landed: 1, doc: line });
         expect(reset.outcome).toBe("adopted");
         v.hub.applyStep(reset);
       },

@@ -23,6 +23,7 @@ import {
   holdsUncheckedFileText,
   isLocalUnflushed,
   layout,
+  pumpedTabRisks,
   registerCloseRisk,
   saveInFlightOrFailed,
   tabLabel,
@@ -87,7 +88,30 @@ export type RiskReason =
   | "scene-own-push-unflushed"
   | "scene-pending-canvas"
   | "scene-released-answer-wait"
-  | "scene-unflushed-handoff";
+  | "scene-unflushed-handoff"
+  // A pumped hub's replica and pump (`replicaRisks`).
+  /// Updates the server has not confirmed, mapped-empty ones included.
+  | "replica-queued"
+  /// Input held unnumbered at the numbering limit.
+  | "replica-held-input"
+  /// A choice between this tab's text and the server's is open.
+  | "replica-question"
+  /// A reset, a poisoned state or a distrusted run waits for the server's snapshot.
+  | "replica-reset"
+  /// The pump stopped for good, or its tab left the path it was bound to.
+  | "replica-stopped"
+  /// The file is gone.
+  | "replica-missing"
+  /// The server could not record a push.
+  | "replica-record-failure"
+  /// The server could not write the document.
+  | "replica-flush-error"
+  /// The server holds a conflict with the disk.
+  | "replica-conflict"
+  /// A queued update cannot go out under the size budget.
+  | "replica-size-block"
+  /// Anything else the pump has not settled, such as a Save in flight.
+  | "replica-unsettled";
 
 /// The reasons a tab is at risk, but unread input. A tab whose text has not
 /// arrived (its first load runs or failed) holds a placeholder, never text of
@@ -95,7 +119,11 @@ export type RiskReason =
 /// reads its push and first-attach terms from the session, whose exact echo
 /// on a durable socket is the only proof that narrows them; the tab's
 /// unsaved mark is never narrowed. A drawing has no such proof.
+///
+/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks are projections the pump writes for older readers, and a fresh load's base is no risk.
 function reasonsBesideInput(tab: FileTab): RiskReason[] {
+  const pumped = pumpedTabRisks(tab);
+  if (pumped !== null) return pumped;
   const out: RiskReason[] = [];
   if (tab.saved !== undefined) {
     if (tab.content !== tab.saved) out.push("unsaved-text");

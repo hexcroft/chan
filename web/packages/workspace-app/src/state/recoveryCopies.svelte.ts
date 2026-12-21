@@ -996,6 +996,44 @@ export function storeCopyNowForTab(tabId: string): CopyStatus {
   return tab ? storeCopyNow(tab.tabLifetimeId) : NO_STATUS;
 }
 
+/// A copy of a tab's text that no lifetime owns: its key and the bytes proved there.
+export interface RetainedCopy {
+  readonly key: string;
+  readonly value: string;
+}
+
+/// Stores the text `tab` shows now as a copy of its own, for text the tab is about to give up while the person was told it stays available: a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. No lifetime owns it or names it, so nothing the tab's lifetime does later removes or supersedes it: not the clean settle after the tab takes other text, a close's discard, or a later write. The 7-day sweep at app load does. Its id is this page's, so this page offers it nowhere, as with every copy this page writes; another window and the next load of the page do. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
+export function retainCopy(tab: FileTab): RetainedCopy | null {
+  if (isWriteFenced(tab.tabLifetimeId)) return null;
+  const path = copyPathOf(tab.path);
+  if (!path) return null;
+  const id = newUuid();
+  ownIds.add(id);
+  const gen = 1;
+  const key = copyKey(path, id, gen);
+  const value = encodeCopy({
+    format: 2,
+    kind: "text",
+    root: path.root,
+    draft: path.draft,
+    part: path.part,
+    id,
+    history: newUuid(),
+    gen,
+    preds: [],
+    writtenAt: Date.now(),
+    lock: false,
+    lineage: [],
+    unverifiedLost: [],
+    text: tab.content,
+  });
+  if (put(key, value) !== null) {
+    removeKey(key);
+    return null;
+  }
+  return { key, value };
+}
+
 export interface StoreAllResult {
   allCopiesStored: boolean;
   failures: Array<{ lifetime: string; failure: CopyFailure }>;

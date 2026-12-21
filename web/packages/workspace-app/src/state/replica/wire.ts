@@ -1,7 +1,4 @@
-/// The document socket's frames and attach query as the replica reads and
-/// writes them, with the recovery copy it stores. Keys keep the wire's
-/// spellings. Frames carry more keys than these (paths, cursors, flush
-/// state); the replica reads only the ones named here.
+/// The document socket's frames and attach query as the replica reads and writes them, with the recovery copy it stores. Keys keep the wire's spellings. A frame may carry keys not named here, which nothing reads.
 
 import { ChangeSet, Text } from "@codemirror/state";
 
@@ -13,8 +10,7 @@ export interface UpdateJson {
   seq?: number;
 }
 
-/// A resume (the answer to an attach, `version` is the attach's version) or
-/// a live frame (`version` is the version its first update applies to).
+/// A resume (the answer to an attach, `version` is the attach's version) or a live frame (`version` is the version its first update applies to). The guards below take any number as a version; whether it is a position the page can name is the replica's to judge, and an unsafe one stops it.
 export interface UpdatesFrame {
   type: "updates";
   version: number;
@@ -28,13 +24,29 @@ export type ResetReason = "gap" | "lineage" | "first" | "lost";
 /// snapshot's lineage, or `"unknown"`.
 export type Landed = number | "unknown";
 
-/// `reset` and `landed` are present on the answer to a named attach and
-/// absent on an unnamed one.
+/// Another attachment's cursor as a snapshot carries it.
+export interface PeerCursor {
+  id: number;
+  w: string;
+  anchor: number;
+  head: number;
+  version: number;
+}
+
+/// `reset` and `landed` are present on the answer to a named attach and absent on an unnamed one. The disk side's time and name are present only while `conflicted`.
 export interface SnapshotFrame {
   type: "snapshot";
+  path: string;
   doc: string;
   version: number;
   epoch?: string;
+  dirty: boolean;
+  conflicted: boolean;
+  conflict_disk_mtime_ns?: string | null;
+  conflict_disk_side?: string;
+  mtime_ns: string | null;
+  size?: number;
+  cursors: PeerCursor[];
   reset?: ResetReason;
   landed?: Landed;
 }
@@ -60,6 +72,41 @@ export interface PushStaleFrame {
   type: "push-stale";
   version: number;
   epoch?: string;
+}
+
+/// A named push the server refused to record at its head, with its reason as a sanitized string.
+export interface PushFailedFrame {
+  type: "push-failed";
+  version: number;
+  epoch?: string;
+  message: string;
+}
+
+/// Disk state, which confirms nothing queued. `mtime_ns` and `size` name the saved file when the server knows them; `error` carries a failed write.
+export interface FlushFrame {
+  type: "flush";
+  dirty: boolean;
+  mtime_ns?: string | null;
+  size?: number;
+  error?: string;
+}
+
+export interface ConflictFrame {
+  type: "conflict";
+  active: boolean;
+  disk_mtime_ns?: string | null;
+  disk_side?: string;
+}
+
+/// The session ended without confirming any edit.
+export interface ClosedFrame {
+  type: "closed";
+  reason?: string;
+}
+
+/// The 200 body of `POST /api/doc/sync`: the frames a socket would have carried, in order.
+export interface SyncResponse {
+  frames: unknown[];
 }
 
 /// A named push: every update carries the attach's client and a `seq`.
@@ -124,13 +171,15 @@ export interface ReplicaCopy {
   question: QuestionCopy | null;
 }
 
-const MAX_SEQ = Number.MAX_SAFE_INTEGER;
+/// The highest number the wire carries. The replica never mints it: a next number past it would not be representable.
+export const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 
 function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
-function isVersion(x: unknown): x is number {
+/// A position or count the wire can carry: a non-negative safe integer.
+export function isVersion(x: unknown): x is number {
   return typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
 }
 
@@ -148,17 +197,28 @@ export function isHelloFrame(x: unknown): x is HelloFrame {
     (x.caps === undefined || (Array.isArray(x.caps) && x.caps.every((c) => typeof c === "string")));
 }
 
-/// An `updates` frame whose version and entries the replica can step. The
-/// entries' change sets are checked as they are stepped, against the text
-/// they apply to.
+/// An `updates` frame the replica can read: a numeric version and entries each naming a client, with any `seq` one the wire can carry. The replica checks every entry's changes with `isWireChanges` before it steps any.
 export function isUpdatesFrame(x: unknown): x is UpdatesFrame {
-  return isRecord(x) && x.type === "updates" && isVersion(x.version) &&
+  return isRecord(x) && x.type === "updates" && typeof x.version === "number" &&
     (x.epoch === undefined || typeof x.epoch === "string") &&
     Array.isArray(x.updates) && x.updates.every(isUpdateJson);
 }
 
+function isPeerCursor(x: unknown): x is PeerCursor {
+  return isRecord(x) && isVersion(x.id) && typeof x.w === "string" && isVersion(x.anchor) && isVersion(x.head) &&
+    isVersion(x.version);
+}
+
+/// A snapshot with every field the server sends on one: the path, the text, a numeric version, any epoch as a string, the disk state (`dirty`, `conflicted`, the flushed file's time as a string or null and any size) and the other attachments' cursors. The disk side of a conflict, its time as a string or null and its name as a string, is present exactly while `conflicted`.
 export function isSnapshotFrame(x: unknown): x is SnapshotFrame {
-  return isRecord(x) && x.type === "snapshot";
+  if (!isRecord(x) || x.type !== "snapshot") return false;
+  if (typeof x.path !== "string" || typeof x.doc !== "string" || typeof x.version !== "number") return false;
+  if (x.epoch !== undefined && typeof x.epoch !== "string") return false;
+  if (typeof x.dirty !== "boolean" || typeof x.conflicted !== "boolean") return false;
+  if (!isNullableString(x.mtime_ns) || (x.size !== undefined && !isVersion(x.size))) return false;
+  if (!Array.isArray(x.cursors) || !x.cursors.every(isPeerCursor)) return false;
+  if (!x.conflicted) return x.conflict_disk_mtime_ns === undefined && x.conflict_disk_side === undefined;
+  return isNullableString(x.conflict_disk_mtime_ns) && typeof x.conflict_disk_side === "string";
 }
 
 export function isErrorFrame(x: unknown): x is ErrorFrame {
@@ -166,12 +226,38 @@ export function isErrorFrame(x: unknown): x is ErrorFrame {
 }
 
 export function isPushReplyFrame(x: unknown): x is PushOkFrame | PushStaleFrame {
-  return isRecord(x) && (x.type === "push-ok" || x.type === "push-stale") && isVersion(x.version) &&
+  return isRecord(x) && (x.type === "push-ok" || x.type === "push-stale") && typeof x.version === "number" &&
     (x.epoch === undefined || typeof x.epoch === "string");
 }
 
-/// A snapshot that answers a named attach, with every field the reset table
-/// reads present.
+export function isPushFailedFrame(x: unknown): x is PushFailedFrame {
+  return isRecord(x) && x.type === "push-failed" && typeof x.version === "number" &&
+    (x.epoch === undefined || typeof x.epoch === "string") && typeof x.message === "string";
+}
+
+function isOptionalNullableString(x: unknown): boolean {
+  return x === undefined || x === null || typeof x === "string";
+}
+
+export function isFlushFrame(x: unknown): x is FlushFrame {
+  return isRecord(x) && x.type === "flush" && typeof x.dirty === "boolean" && isOptionalNullableString(x.mtime_ns) &&
+    (x.size === undefined || isVersion(x.size)) && (x.error === undefined || typeof x.error === "string");
+}
+
+export function isConflictFrame(x: unknown): x is ConflictFrame {
+  return isRecord(x) && x.type === "conflict" && typeof x.active === "boolean" &&
+    isOptionalNullableString(x.disk_mtime_ns) && (x.disk_side === undefined || typeof x.disk_side === "string");
+}
+
+export function isClosedFrame(x: unknown): x is ClosedFrame {
+  return isRecord(x) && x.type === "closed" && (x.reason === undefined || typeof x.reason === "string");
+}
+
+export function isSyncResponse(x: unknown): x is SyncResponse {
+  return isRecord(x) && Array.isArray(x.frames);
+}
+
+/// A snapshot that answers a named attach, with every field the reset table reads present. `version` is any number: the replica stops on one that is not a safe position.
 export interface NamedReset {
   doc: string;
   version: number;
@@ -182,17 +268,14 @@ export interface NamedReset {
 
 const RESET_REASONS: readonly string[] = ["gap", "lineage", "first", "lost"];
 
-/// The reset table's malformed check: null unless `doc` is a string,
-/// `version` a version, `epoch` a string, `reset` one of the four reasons
-/// and `landed` a non-negative integer or `"unknown"`. Every attach the
-/// replica makes is named, so `reset` and `landed` are required.
+/// The reset table's malformed check: null unless the frame is a whole snapshot (`isSnapshotFrame`) with `epoch` a string, `reset` one of the four reasons and `landed` a non-negative integer or `"unknown"`. Every attach the replica makes is named, so `reset` and `landed` are required.
 export function readNamedReset(x: unknown): NamedReset | null {
-  if (!isRecord(x) || x.type !== "snapshot") return null;
+  if (!isSnapshotFrame(x)) return null;
   const { doc, version, epoch, reset, landed } = x;
-  if (typeof doc !== "string" || !isVersion(version) || typeof epoch !== "string") return null;
+  if (typeof epoch !== "string") return null;
   if (typeof reset !== "string" || !RESET_REASONS.includes(reset)) return null;
   if (landed !== "unknown" && !isVersion(landed)) return null;
-  return { doc, version, epoch, reset: reset as ResetReason, landed };
+  return { doc, version, epoch, reset, landed };
 }
 
 /// The wire's client-id alphabet. `__proto__` and `constructor` are in it,
@@ -254,10 +337,8 @@ function readQuestionCopy(x: unknown): QuestionCopy | null {
   return { why: why as AskWhyCopy, base, theirs: { epoch, version, text }, unknownOutcome };
 }
 
-/// A change set's JSON as `ChangeSet.toJSON` writes it, with every inserted
-/// line a line: `Text.of` takes a line holding a line break as given, so
-/// such a change would build a text whose lines disagree with its string.
-function isChangeJson(x: unknown): boolean {
+/// A change set's JSON in the shape `ChangeSet.toJSON` writes: each part a retained length, or a replaced length followed by the lines it inserts, every length a non-negative safe integer and every line a string that `line` accepts. `ChangeSet.fromJSON` takes any number as a length, so it would build a change from a fractional or negative one that no writer made.
+function isChangeShape(x: unknown, line: (s: string) => boolean): boolean {
   if (!Array.isArray(x)) return false;
   for (const part of x) {
     if (typeof part === "number") {
@@ -266,11 +347,21 @@ function isChangeJson(x: unknown): boolean {
     }
     if (!Array.isArray(part) || part.length === 0 || !isVersion(part[0])) return false;
     for (let i = 1; i < part.length; i += 1) {
-      const line: unknown = part[i];
-      if (typeof line !== "string" || line.includes("\n") || line.includes("\r")) return false;
+      const s: unknown = part[i];
+      if (typeof s !== "string" || !line(s)) return false;
     }
   }
   return true;
+}
+
+/// A logged update's changes as a frame carries them. A line may hold a line break here: the replica splits a peer's lines at LFs and stops on a carriage return, each when it steps the frame.
+export function isWireChanges(x: unknown): boolean {
+  return isChangeShape(x, () => true);
+}
+
+/// A stored change with every inserted line a line: `Text.of` takes a line holding a line break as given, so such a change would build a text whose lines disagree with its string.
+function isChangeJson(x: unknown): boolean {
+  return isChangeShape(x, (s) => !s.includes("\n") && !s.includes("\r"));
 }
 
 function hasCr(x: string | null): boolean {
