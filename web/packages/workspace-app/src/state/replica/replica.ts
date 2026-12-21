@@ -28,6 +28,8 @@ import { merge3 } from "./merge3";
 import { sha256Hex } from "./sha256";
 import {
   isUpdatesFrame,
+  isVersion,
+  isWireChanges,
   MAX_SEQ,
   readNamedReset,
   type AskWhyCopy,
@@ -120,6 +122,8 @@ export interface Replica {
   /// can carry again. Until a snapshot answers, nothing is pushed or
   /// stepped, and a reset asks unless a receipt or equality settles them.
   readonly distrusted: ReadonlySet<string>;
+  /// Proved spent bounds by id, from `markSpent`: storage holds a record that no number under the id through the bound is ever pushed again, so neither is any queued update under it. A bound stays while a queued update under its id is at or under it.
+  readonly spent: ReadonlyMap<string, number>;
   /// Grows on every change a recovery copy records.
   readonly revision: number;
   /// The last revision stored. A restored replica starts at -1: the copy it
@@ -154,7 +158,7 @@ export type ResetOutcome = "ignored" | "resync" | "stopped" | "adopted" | "push"
 export type LocalOutcome = "queued" | "plain" | "withdrawn" | "none" | "held" | "rekey";
 export type ErrorOutcome = "detached" | "mismatch";
 export type ResolveOutcome = "adopted" | "push" | "ignored";
-export type PushOutcome = "sent" | "none" | "too-large-text" | "too-large-frame";
+export type PushOutcome = "sent" | "none" | "too-large-text" | "too-large-frame" | "spent";
 
 /// What a push may carry, in UTF-8 bytes.
 export interface PushBounds {
@@ -204,6 +208,7 @@ const queuedId = StateEffect.define<{ readonly client: string; readonly seq: num
 const FRESH: Held = { minted: 0, sentUpTo: 0, landedUpTo: 0, landedEpoch: null, inherited: false };
 const NO_LANDED: ReadonlyMap<string, number> = new Map();
 const NO_RETIRED: ReadonlyMap<string, number> = new Map();
+const NO_SPENT: ReadonlyMap<string, number> = new Map();
 const NO_IDS: ReadonlySet<string> = new Set();
 
 function textOf(s: string): Text {
@@ -292,12 +297,15 @@ export function isReplicaEligible(l: ReplicaLoad): boolean {
 
 /// A load names a lineage only with its epoch: a version alone counts in
 /// no lineage the page could name back.
+///
+/// A version that is not a safe position starts the replica stopped as `version-overflow`, holding the loaded text: no attach could name it and no later version could follow it.
 export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
   const text = textOf(load.content);
-  const base = load.authorityEpoch !== null && load.authorityVersion !== null
+  const unsafe = load.authorityVersion !== null && !isVersion(load.authorityVersion);
+  const base = !unsafe && load.authorityEpoch !== null && load.authorityVersion !== null
     ? { epoch: load.authorityEpoch, version: load.authorityVersion }
     : null;
-  return {
+  const r: Replica = {
     state: liveState(text, base?.version ?? 0, []),
     clientId,
     held: new Map([[clientId, FRESH]]),
@@ -315,9 +323,11 @@ export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
     heldInput: null,
     retired: NO_RETIRED,
     distrusted: NO_IDS,
+    spent: NO_SPENT,
     revision: 0,
     storedRevision: 0,
   };
+  return unsafe ? stop(r, "version-overflow") : r;
 }
 
 function copyChanged(a: Replica, b: Replica): boolean {
@@ -326,14 +336,28 @@ function copyChanged(a: Replica, b: Replica): boolean {
   return a.state.doc !== b.state.doc || queueA !== queueB || a.synced !== b.synced || a.base !== b.base ||
     a.held !== b.held || a.nextSeq !== b.nextSeq || a.token !== b.token || a.pendingReset !== b.pendingReset ||
     a.poisoned !== b.poisoned || a.question !== b.question || a.heldInput !== b.heldInput ||
-    a.retired !== b.retired || a.distrusted !== b.distrusted;
+    a.retired !== b.retired || a.distrusted !== b.distrusted || a.spent !== b.spent;
 }
 
 // Compared by reference: a spurious bump costs one extra store, a missed one
 // loses an edit at a crash.
 function finish<O extends string>(old: Replica, next: Replica, viewChange: ChangeSet | null, outcome: O): Step<O> {
-  const replica = next !== old && copyChanged(old, next) ? { ...next, revision: old.revision + 1 } : next;
+  const kept = next === old ? next : keepSpent(next);
+  const replica = kept !== old && copyChanged(old, kept) ? { ...kept, revision: old.revision + 1 } : kept;
   return { replica, viewChange: viewChange === null || viewChange.empty ? null : viewChange, outcome };
+}
+
+/// Drops each spent bound whose run has left the queue (replaced, settled by a receipt or an echo, or gone at a reset or a question): numbers are never given out again under an id at or below what it minted, so nothing it covered can come back. Done at every step, so no path that empties a run can leave its bound behind.
+function keepSpent(r: Replica): Replica {
+  if (r.spent.size === 0) return r;
+  const queue = queueOf(r);
+  let next: Map<string, number> | null = null;
+  for (const [id, upTo] of r.spent) {
+    if (queue.some((u) => u.client === id && u.seq <= upTo)) continue;
+    next ??= new Map(r.spent);
+    next.delete(id);
+  }
+  return next === null ? r : { ...r, spent: next };
 }
 
 function withHeld(held: ReadonlyMap<string, Held>, id: string, patch: Partial<Held>): ReadonlyMap<string, Held> {
@@ -591,6 +615,8 @@ export function blocksPublication(r: Replica): boolean {
 /// it leaves is over the budget or it alone is over the ceiling, stays
 /// queued and unmarked, and the batch stops before it; with nothing before
 /// it the outcome names it.
+///
+/// A run with any update at or under its id's spent bound sends nothing, whatever the bounds, and the outcome `spent` names the first such update: storage holds that its number never goes out again, so only `planOversizeRepair` can move the run on.
 export function buildPushBatch(r: Replica, bounds: PushBounds):
   Step<PushOutcome> & { batch: PushFrame | null; blocking: UpdateId | null } {
   const run = headRun(r);
@@ -598,6 +624,11 @@ export function buildPushBatch(r: Replica, bounds: PushBounds):
     r.attachedClient !== run.client) {
     return { ...finish(r, r, null, "none"), batch: null, blocking: null };
   }
+  const refuse = (outcome: "too-large-text" | "too-large-frame" | "spent", u: QueuedUpdate) =>
+    ({ ...finish(r, r, null, outcome), batch: null, blocking: { client: u.client, seq: u.seq } });
+  const spentUpTo = r.spent.get(run.client) ?? 0;
+  const spent = run.updates.find((u) => u.seq <= spentUpTo);
+  if (spent !== undefined) return refuse("spent", spent);
   const updates: PushFrame["updates"] = [];
   const frame: PushFrame = { type: "push", version: r.base.version, epoch: r.base.epoch, updates: [] };
   // The request is its envelope around the array, every update and a comma
@@ -605,8 +636,6 @@ export function buildPushBatch(r: Replica, bounds: PushBounds):
   let cost = utf8Length(bounds.wrap(frame));
   let text = r.synced;
   let bytes = textBytes(text);
-  const refuse = (outcome: "too-large-text" | "too-large-frame", u: QueuedUpdate) =>
-    ({ ...finish(r, r, null, outcome), batch: null, blocking: { client: u.client, seq: u.seq } });
   for (const u of run.updates) {
     bytes += changeBytes(u.changes, text);
     if (bytes > bounds.maxEditableBytes) {
@@ -711,9 +740,9 @@ export function applyResume(r: Replica, frame: UpdatesFrame): Step<ReceiveOutcom
   const target = targetOf(r);
   if (target === null) return finish(r, r, null, "resync");
   if (r.attachingClient === null) return finish(r, r, null, "ignored");
-  if (!isUpdatesFrame(frame) || frame.epoch !== target.epoch || frame.version !== target.version) {
-    return finish(r, r, null, "resync");
-  }
+  if (!isUpdatesFrame(frame)) return finish(r, r, null, "resync");
+  if (!isVersion(frame.version)) return overflow(r);
+  if (frame.epoch !== target.epoch || frame.version !== target.version) return finish(r, r, null, "resync");
   return step(r, frame.updates, target, true);
 }
 
@@ -724,17 +753,33 @@ export function receiveUpdates(r: Replica, frame: UpdatesFrame): Step<ReceiveOut
   const target = targetOf(r);
   if (target === null) return finish(r, r, null, "resync");
   if (r.attachedClient === null) return finish(r, r, null, "ignored");
-  if (!isUpdatesFrame(frame) || frame.epoch !== target.epoch || frame.version > target.version) {
-    return finish(r, r, null, "resync");
-  }
+  if (!isUpdatesFrame(frame)) return finish(r, r, null, "resync");
+  if (!isVersion(frame.version)) return overflow(r);
+  if (frame.epoch !== target.epoch || frame.version > target.version) return finish(r, r, null, "resync");
   const taken = target.version - frame.version;
   if (frame.updates.length <= taken) return finish(r, r, null, "ignored");
   return step(r, frame.updates.slice(taken), target, false);
 }
 
+/// A position past the safe integers is one the page cannot name or count from, so it ends live editing for this load with T kept.
+function overflow(r: Replica): Step<"stopped"> {
+  return finish(r, stop(r, "version-overflow"), null, "stopped");
+}
+
+/// What the replica does with a frame that cannot be its server's log: nothing of the frame lands. Live, the history is poisoned and the next attach forces a snapshot. Asking, whether an edit landed becomes unknown and the next attach forces a snapshot.
+function mismatch(r: Replica): Step<"mismatch"> {
+  const q = r.question;
+  if (q !== null) return finish(r, { ...r, question: { ...q, unknownOutcome: true }, pendingReset: true }, null, "mismatch");
+  return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
+}
+
 /// Steps `entries` from the target one at a time on locals and commits only
 /// when every one passes; a failure changes nothing but the flags it names.
 function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume: boolean): Step<ReceiveOutcome> {
+  // Every entry's changes are checked in the wire's shape before any is stepped: `ChangeSet.fromJSON` builds a change from a fractional length, and one that also fits the text would land.
+  if (!entries.every((e) => isWireChanges(e.changes))) return mismatch(r);
+  // The version the frame ends at must still be a safe position; checked before the sum, which past it would lose precision.
+  if (entries.length > Number.MAX_SAFE_INTEGER - target.version) return overflow(r);
   // A carriage return from any writer stops the replica before anything of
   // the frame lands. Own entries must equal the queued form, which holds none.
   if (entries.some((e) => !r.held.has(e.clientID) && insertsCR(e.changes))) {
@@ -752,10 +797,7 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     let text = q.theirs.text;
     for (const e of entries) {
       const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
-      if (cs === null || cs.length !== text.length) {
-        const unknown: Replica = { ...r, question: { ...q, unknownOutcome: true }, pendingReset: true };
-        return finish(r, unknown, null, "mismatch");
-      }
+      if (cs === null || cs.length !== text.length) return mismatch(r);
       text = cs.apply(text);
     }
     const asking: Replica = { ...answered, question: { ...q, theirs: { epoch: target.epoch, version, text } } };
@@ -764,7 +806,6 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     return finish(r, asking, null, resume ? "resumed" : "refreshed");
   }
 
-  const mismatch = (): Step<ReceiveOutcome> => finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
   let synced = r.synced!;
   let state = r.state;
   let input = r.heldInput;
@@ -775,17 +816,17 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     const held = r.held.get(e.clientID);
     if (held !== undefined) {
       const queue = queueIn(state);
-      if (queue.length === 0) return mismatch();
+      if (queue.length === 0) return mismatch(r);
       const head = queue[0];
-      if (head.client !== e.clientID || head.seq !== e.seq || head.seq > held.sentUpTo) return mismatch();
-      if (JSON.stringify(e.changes) !== JSON.stringify(head.changes.toJSON())) return mismatch();
+      if (head.client !== e.clientID || head.seq !== e.seq || head.seq > held.sentUpTo) return mismatch(r);
+      if (JSON.stringify(e.changes) !== JSON.stringify(head.changes.toJSON())) return mismatch(r);
       synced = head.changes.apply(synced);
       state = collabReceive(state, [{ clientID: OWN, changes: head.changes }]).state;
       landed.set(head.client, head.seq);
       continue;
     }
     const cs = parsePeerChanges(e.changes);
-    if (cs === null || cs.length !== synced.length) return mismatch();
+    if (cs === null || cs.length !== synced.length) return mismatch(r);
     if (touchesBuilt(queueIn(state), cs)) {
       return combine(r, answered, state, input, synced, view, landed, entries.slice(i), { epoch: target.epoch, version }, resume);
     }
@@ -843,9 +884,7 @@ function combine(r: Replica, answered: Replica, state: EditorState, input: Chang
   let text = synced;
   for (const e of rest) {
     const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
-    if (cs === null || cs.length !== text.length) {
-      return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
-    }
+    if (cs === null || cs.length !== text.length) return mismatch(r);
     text = cs.apply(text);
   }
   const outcome = resume ? "resumed" : "applied";
@@ -875,6 +914,7 @@ function readReceipt(r: Replica, c: string, epoch: string, landed: Landed): numb
 ///
 ///  0. stopped: ignored, nothing changes.
 ///  -. malformed: resync, a requested reset stays requested.
+///  -. a version that is not a safe position: stop as `version-overflow`.
 ///  -. no attach pending: resync while attached (a snapshot sent mid-session
 ///     answers nothing), else ignored.
 ///     Every later rule attaches `c`, consumes the attach and clears
@@ -906,6 +946,7 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   if (r.stopped !== null) return finish(r, r, null, "ignored");
   const snap = readNamedReset(frame);
   if (snap === null) return finish(r, r, null, "resync");
+  if (!isVersion(snap.version)) return overflow(r);
   const c = r.attachingClient;
   if (c === null) return finish(r, r, null, r.attachedClient !== null ? "resync" : "ignored");
   const carried = r.pendingReset || r.poisoned;
@@ -988,9 +1029,12 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
 /// lineage the question names. A `push-failed` on the target recorded
 /// nothing and proves no receipt, so it changes nothing here either: the
 /// queue, its sent bound and the attachment stay for the retry.
+///
+/// A reply at a version that is not a safe position, in any lineage, stops the replica as `version-overflow`.
 export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame | PushFailedFrame):
-  Step<"ignored" | "resync" | "failed"> {
+  Step<"ignored" | "resync" | "failed" | "stopped"> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
+  if (!isVersion(frame.version)) return overflow(r);
   const target = targetOf(r);
   if (target === null || frame.epoch !== target.epoch) return finish(r, r, null, "resync");
   return finish(r, r, null, frame.type === "push-failed" ? "failed" : "ignored");
@@ -1028,9 +1072,7 @@ export function resolveQuestion(r: Replica, choice: "mine" | "theirs", freshId?:
 
 const NO_REPAIR: OversizeRepair = { kind: "none" };
 
-/// What to do about the first queued update whose intermediate text is over
-/// the server's budget, which no push can carry. Nothing while T itself is
-/// over: only the person can bring it back under.
+/// What to do about the first queued update no push can carry: one whose intermediate text is over the server's budget, or one at or under its id's spent bound whatever its size (a peer's rebase may have brought its text back under). Nothing while T itself is over: only the person can bring it back under.
 ///
 /// An unsent update of the allocator's starts a run that can be replaced:
 /// once no earlier update of the allocator's is queued (until then pushes
@@ -1051,9 +1093,11 @@ export function planOversizeRepair(r: Replica, maxEditableBytes: number, freshId
   let bytes = textBytes(before);
   let first = 0;
   for (; first < queue.length; first += 1) {
-    bytes += changeBytes(queue[first].changes, before);
+    const u = queue[first];
+    if (u.seq <= (r.spent.get(u.client) ?? 0)) break;
+    bytes += changeBytes(u.changes, before);
     if (bytes > maxEditableBytes) break;
-    before = queue[first].changes.apply(before);
+    before = u.changes.apply(before);
   }
   if (first === queue.length) return NO_REPAIR;
   const over = queue[first];
@@ -1094,6 +1138,16 @@ export function planOversizeRepair(r: Replica, maxEditableBytes: number, freshId
 export function distrust(r: Replica, ids: readonly string[]): Step<"distrusted" | "ignored"> {
   if (r.stopped !== null || ids.every((id) => r.distrusted.has(id))) return finish(r, r, null, "ignored");
   return finish(r, { ...r, distrusted: new Set([...r.distrusted, ...ids]) }, null, "distrusted");
+}
+
+/// Records a spent bound once storage proves it (`proveSpent`): from then on `buildPushBatch` carries no update under `spent.id` numbered at or under `spent.upTo`, on either transport, and `planOversizeRepair` plans a repair for that run whatever its size. Ignored when no such update is queued, which leaves nothing to fence, or when a bound at least as high is already recorded.
+export function markSpent(r: Replica, spent: Spent): Step<"marked" | "ignored"> {
+  const { id, upTo } = spent;
+  if (!isVersion(upTo) || upTo <= (r.spent.get(id) ?? 0)) return finish(r, r, null, "ignored");
+  if (!queueOf(r).some((u) => u.client === id && u.seq <= upTo)) return finish(r, r, null, "ignored");
+  const next = new Map(r.spent);
+  next.set(id, upTo);
+  return finish(r, { ...r, spent: next }, null, "marked");
 }
 
 /// A store finished for revision `rev`. A revision the replica has not
@@ -1169,6 +1223,7 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
     heldInput: null,
     retired: NO_RETIRED,
     distrusted: NO_IDS,
+    spent: NO_SPENT,
     revision: 0,
     // No copy exists under the fresh id yet, so the replica reads unstored.
     storedRevision: -1,

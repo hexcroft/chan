@@ -98,6 +98,53 @@ describe("attach", () => {
     holdsStop(t, "older-server", "abc");
   });
 
+  it("checks every hello: a later one with a cap missing stops the load after one that proved both", () => {
+    for (const later of [hello(["lineage"]), hello(["durable-ack"]), { type: "hello" }]) {
+      const t = rig();
+      const s = live(t);
+      type(t, "b");
+      s.deliver(later);
+      holdsStop(t, "older-server", "ab");
+    }
+  });
+
+  it("drops a later hello that holds both caps as out of place, without stopping", () => {
+    const t = rig();
+    const s = live(t);
+    s.deliver(hello());
+    expect(s.closed).toBe(true);
+    expect(t.host.r.stopped).toBeNull();
+  });
+
+  it("checks a socket reconnect's hello with lineage alone after a socket that proved both caps", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    land(s);
+    type(t, "c");
+    s.drop();
+    t.clock.advance(1000);
+    const again = t.net.socket;
+    again.deliver(hello(["lineage"]), resume(2));
+    expect(again.pushes()).toHaveLength(0);
+    holdsStop(t, "older-server", "abc");
+  });
+
+  it("drops a socket whose hello comes after the replica stopped naming the identity it opened with, and dials again at once", () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    const s1 = t.net.socket;
+    expect(s1.query.snapshot).toBeUndefined();
+    // A step from elsewhere asks for a snapshot while the socket dials.
+    t.host.r = { ...t.host.r, pendingReset: true };
+    s1.deliver(hello());
+    expect(s1.closed).toBe(true);
+    expect(t.host.r.attachingClient).toBeNull();
+    expect(t.net.sockets).toHaveLength(2);
+    expect(t.net.socket.query).toMatchObject({ client: "c1", version: 1, snapshot: 1 });
+  });
+
   it("checks a sync hello after a socket that proved both caps", async () => {
     const t = rig();
     const s = live(t);

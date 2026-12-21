@@ -456,11 +456,12 @@ describe("an explicit Save answers from the pump's own exchange", () => {
   test("a clean final flush answers saved and ends the line an earlier held Save left", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
-    syncAnswers([hello(), resume(1, L1), flushFrame(true, "EIO")]);
+    // Each reply answers the attach with its own flush state, then the flush the Save forced.
+    syncAnswers([hello(), resume(1, L1), flushFrame(false), flushFrame(true, "EIO")]);
     await saveTab(readTab(TAB)!);
     const held = { line: readTab(TAB)!.saveError, dirty: isDirty(readTab(TAB)!) };
     goLive();
-    syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
+    syncAnswers([hello(), resume(1, L1), flushFrame(true, "EIO"), flushFrame(false)]);
 
     await saveTab(readTab(TAB)!);
 

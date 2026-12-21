@@ -89,7 +89,7 @@ function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFr
 }
 
 function snap(doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): SnapshotFrame {
-  return { type: "snapshot", doc, version, epoch, reset, landed };
+  return { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed };
 }
 
 function attaching(r: Replica): Replica {
@@ -161,6 +161,18 @@ describe("the last number", () => {
     expect(more.outcome).toBe("held");
     expect(replicaText(more.replica)).toBe("XabcYZ");
     expect(seqs(more.replica)).toEqual([["c1", MAX_SEQ - 1]]);
+  });
+
+  it("is the last safe integer: 2^53 - 2 is the last number given out and 2^53 - 1 is never one", () => {
+    const r = attached(numbered(loaded("abc"), 2 ** 53 - 2));
+    const last = local(r, { from: 0, insert: "X" });
+    expect(last.outcome).toBe("queued");
+    expect(seqs(last.replica)).toEqual([["c1", 9007199254740990]]);
+    expect(last.replica.nextSeq).toBe(9007199254740991);
+    const held = local(last.replica, { from: 4, insert: "Y" });
+    expect(held.outcome).toBe("held");
+    expect(seqs(held.replica)).toEqual([["c1", 9007199254740990]]);
+    expect(held.replica.nextSeq).toBe(9007199254740991);
   });
 
   it("with nothing of the allocator's queued at MAX, asks for a rekey and changes nothing", () => {

@@ -233,6 +233,18 @@ describe("the text budget", () => {
     expect(queueOf(refused.replica).map((u) => u.seq)).toEqual([1, 2]);
   });
 
+  it("measures each update against the text the one before it left, not against S", () => {
+    // S is two two-byte characters. c1/1 turns them into two ASCII ones; c1/2 replaces the first of those with three two-byte ones. Against its own text c1/2 leaves 7 bytes; measured against S it would free 2 bytes rather than 1 and leave 6.
+    let r = edit(attached(loaded("\u00e9\u00e9")), { from: 0, to: 2, insert: "xx" });
+    r = edit(r, { from: 0, to: 1, insert: "\u00e9\u00e9\u00e9" });
+    expect(bytes(replicaText(r))).toBe(7);
+    const prefix = buildPushBatch(r, { ...SOCKET, maxEditableBytes: 6 });
+    expect(prefix.outcome).toBe("sent");
+    expect(seqs(prefix.batch)).toEqual([1]);
+    expect(prefix.replica.held.get("c1")?.sentUpTo).toBe(1);
+    expect(seqs(buildPushBatch(r, { ...SOCKET, maxEditableBytes: 7 }).batch)).toEqual([1, 2]);
+  });
+
   it("checks the text before the request size", () => {
     const paste = "\u0001".repeat(CAP + 1);
     const r = edit(attached(loaded("")), { from: 0, insert: paste });

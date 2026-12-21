@@ -6,6 +6,7 @@ import {
   hello,
   L2,
   live,
+  peer,
   pushFailed,
   pushOk,
   pushStale,
@@ -40,6 +41,9 @@ async function answered(t: Rig, frames: unknown[], saved: Promise<SaveResult>): 
   await settle();
   return saved;
 }
+
+/// A resume's own state, as the server follows every resume with it.
+const STATE = [{ type: "conflict", active: false }, flushFrame(false)];
 
 describe("what a Save sends", () => {
   it("drains input first and carries the prefix from a live socket's attachment, asking for a flush", () => {
@@ -81,7 +85,62 @@ describe("what a Save sends", () => {
     const saved = t.pump.save();
     expect(t.net.sync.body).toMatchObject({ flush: true });
     expect(t.net.sync.body.push).toBeUndefined();
-    expect(await answered(t, [hello(), resume(1), flushFrame(false)], saved)).toBe("saved");
+    expect(await answered(t, [hello(), resume(1), ...STATE, flushFrame(false)], saved)).toBe("saved");
+  });
+});
+
+describe("a Save's final flush", () => {
+  it("is not the resume's own flush state: an attach-only reply that ends there is unknown", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    expect(await answered(t, [hello(), resume(1), ...STATE], saved)).toBe("unknown");
+  });
+
+  it("is the flush after the resume's own state, and the last of several after it", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    const frames = [hello(), resume(1), ...STATE, flushFrame(true, "EIO"), flushFrame(false)];
+    expect(await answered(t, frames, saved)).toBe("saved");
+    expect(t.pump.reading().flushError).toBeNull();
+  });
+
+  it("comes after the reply to the push it carried: a clean flush before that reply is not it", async () => {
+    const { t, saved, push } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), ...STATE, echo(push), pushOk(2)], saved)).toBe("unknown");
+  });
+
+  it("is unknown, not a flush error, when the reply stops before the push's reply, whatever flush came first", async () => {
+    const { t, saved } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), ...STATE, flushFrame(true, "EIO")], saved)).toBe("unknown");
+    expect(t.pump.reading().flushError).toBe("EIO");
+  });
+
+  it("is the reply's last frame: one that a later frame follows does not count", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    expect(await answered(t, [hello(), resume(1), ...STATE, flushFrame(false), peer(1, { from: 1, insert: "!" }, 1)], saved))
+      .toBe("unknown");
+  });
+
+  it("after a reset needs no state before it: the first flush after the snapshot is the final one", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    expect(await answered(t, [hello(), snapshot("a", 1, "gap", 0), flushFrame(true)], saved)).toBe("unproved-concurrent-activity");
+  });
+
+  it("missing, leaves no attachment proven: the next exchange attaches only", async () => {
+    const { t, saved, push } = savingPrefix();
+    expect(await answered(t, [hello(), resume(1), ...STATE, echo(push), pushOk(2)], saved)).toBe("unknown");
+    expect(t.host.r.attachedClient).toBeNull();
+    type(t, "c");
+    t.net.socket.drop();
+    expect(t.net.syncs).toHaveLength(2);
+    expect(t.net.sync.body.push).toBeUndefined();
+    expect(t.net.sync.body.flush).toBeUndefined();
   });
 });
 
@@ -193,6 +252,39 @@ describe("a Save's result comes from its own exchange", () => {
     t.net.socket.deliver(hello([]));
     expect(await t.pump.save()).toBe("stopped");
     expect(t.net.syncs).toHaveLength(0);
+  });
+});
+
+describe("Saves in a row", () => {
+  it("gives a Save asked after the first went out an exchange of its own, after that one", async () => {
+    const t = rig();
+    live(t);
+    const first = t.pump.save();
+    expect(t.net.syncs).toHaveLength(1);
+    const second = t.pump.save();
+    expect(second).not.toBe(first);
+    expect(t.net.syncs).toHaveLength(1);
+    reply(t.net.syncs[0], [hello(), resume(1), ...STATE, flushFrame(false)]);
+    await settle();
+    expect(await first).toBe("saved");
+    expect(t.net.syncs).toHaveLength(2);
+    expect(t.net.sync.body.flush).toBe(true);
+    reply(t.net.syncs[1], [hello(), resume(1), ...STATE, flushFrame(true)]);
+    await settle();
+    expect(await second).toBe("unproved-concurrent-activity");
+  });
+
+  it("reads unsaved, not offline, while its own exchange is out, and saved once it answers", async () => {
+    const t = rig();
+    live(t);
+    const seen: string[] = [];
+    t.host.changed = () => seen.push(t.pump.reading().status);
+    const saved = t.pump.save();
+    expect(t.pump.reading().status).toBe("unsaved");
+    t.clock.advance(7999);
+    expect(t.pump.reading().status).toBe("unsaved");
+    expect(await answered(t, [hello(), resume(1), ...STATE, flushFrame(false)], saved)).toBe("saved");
+    expect(seen).toEqual(["unsaved", "saved"]);
   });
 });
 

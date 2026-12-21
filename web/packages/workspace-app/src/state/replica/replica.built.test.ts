@@ -77,7 +77,7 @@ function live(content: string): Replica {
 }
 
 function answer(r: Replica, doc: string, version: number, reset: ResetReason, landed: Landed): Step<ResetOutcome> {
-  return ok(applyReset(attaching(r), { type: "snapshot", doc, version, epoch: L1, reset, landed }));
+  return ok(applyReset(attaching(r), { type: "snapshot", path: "n.md", doc, version, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed }));
 }
 
 function typeText(r: Replica, text: string): Replica {

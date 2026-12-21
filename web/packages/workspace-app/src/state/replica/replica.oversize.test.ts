@@ -9,6 +9,7 @@ import {
   buildPushBatch,
   distrust,
   loadReplica,
+  markSpent,
   MAX_SEQ,
   noteHello,
   planOversizeRepair,
@@ -36,6 +37,12 @@ const CAP = 2097152;
 
 /// The socket's bounds over the server's text budget.
 const SOCKET: PushBounds = { maxEditableBytes: CAP, target: 8 * MiB, ceiling: 16 * MiB - 1, wrap: (p) => JSON.stringify(p) };
+
+/// The sync route's bounds: the whole request, envelope included, through 64 MiB.
+const SYNC: PushBounds = {
+  maxEditableBytes: CAP, target: 64 * MiB, ceiling: 64 * MiB,
+  wrap: (push) => JSON.stringify({ path: "n.md", w: "main", client: "c1", epoch: L1, version: 1, flush: true, push }),
+};
 
 /// A paste the budget cannot hold over any text.
 const PASTE = "p".repeat(CAP);
@@ -82,7 +89,7 @@ function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFr
 }
 
 function snap(doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): SnapshotFrame {
-  return { type: "snapshot", doc, version, epoch, reset, landed };
+  return { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed };
 }
 
 function attaching(r: Replica): Replica {
@@ -387,12 +394,123 @@ describe("a sent or inherited update over the budget", () => {
         expect(res.replica.distrusted.size).toBe(0);
         expect(replicaText(res.replica)).toBe(S);
       }
-      const malformed = ok(applyReset(attaching(d), { type: "snapshot", doc: S, version: 3, epoch: L1 } as SnapshotFrame));
+      const malformed = ok(applyReset(attaching(d), { type: "snapshot", path: "n.md", doc: S, version: 3, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [] } as SnapshotFrame));
       expect(malformed.outcome).toBe("resync");
       expect([...malformed.replica.distrusted]).toEqual(["c1"]);
       const unasked = ok(applyReset(d, snap(S, 3, L1, "gap", 2)));
       expect(unasked.outcome).toBe("resync");
       expect(unasked.replica).toBe(d);
     });
+  });
+});
+
+describe("a run under a proved spent bound", () => {
+  /// A budget of three bytes, on both transports.
+  const BUDGET = 3;
+  const TIGHT: readonly PushBounds[] = [{ ...SOCKET, maxEditableBytes: BUDGET }, { ...SYNC, maxEditableBytes: BUDGET }];
+
+  function pushedSeqs(out: { batch: { updates: { seq: number }[] } | null }): number[] {
+    return out.batch?.updates.map((u) => u.seq) ?? [];
+  }
+
+  it("starts empty on a load and on a restore", () => {
+    const r = edit(attached(loaded("a")), { from: 1, insert: "b" });
+    expect(r.spent).toEqual(new Map());
+    expect(holds(restoreFromRecovery(serializeForRecovery(r), "c2")).spent).toEqual(new Map());
+  });
+
+  it("goes on neither transport whatever its size, and its replacement is planned", () => {
+    // S `a`; c1/1 types `bb` and c1/2 types `c`: every text fits the budget.
+    let r = edit(attached(loaded("a")), { from: 1, insert: "bb" });
+    r = edit(r, { from: 3, insert: "c" });
+    for (const upTo of [1, 2]) {
+      const bound: Replica = { ...r, spent: new Map([["c1", upTo]]) };
+      for (const bounds of [SOCKET, SYNC]) {
+        const out = ok(buildPushBatch(bound, bounds));
+        expect(out, `${upTo}`).toMatchObject({ outcome: "spent", batch: null, blocking: { client: "c1", seq: 1 } });
+        expect(out.replica).toBe(bound);
+      }
+      const plan = planOversizeRepair(bound, CAP);
+      expect(plan, `${upTo}`).toMatchObject({ kind: "replace", spent: { id: "c1", upTo: 2 } });
+      if (plan.kind !== "replace") return;
+      const next = ok(plan.step).replica;
+      expect(seqs(next)).toEqual([["c1", 3]]);
+      expect(replicaText(next)).toBe("abbc");
+      expect(next.spent.size).toBe(0);
+      expect(pushedSeqs(ok(buildPushBatch(next, SOCKET)))).toEqual([3]);
+    }
+  });
+
+  it("stays off the wire once marked, even after a peer's rebase brings every text under the budget, and is still replaced", () => {
+    // S `a`; c1/1 types `bbb`, a text over the budget, and c1/2 shortens it: T `abb` fits.
+    let r = edit(attached(loaded("a")), { from: 1, insert: "bbb" });
+    r = edit(r, { from: 3, to: 4 });
+    expect(replicaText(r)).toBe("abb");
+    for (const bounds of TIGHT) {
+      expect(ok(buildPushBatch(r, bounds))).toMatchObject({ outcome: "too-large-text", blocking: { client: "c1", seq: 1 } });
+    }
+    const first = planOversizeRepair(r, BUDGET);
+    expect(first).toMatchObject({ kind: "replace", spent: { id: "c1", upTo: 2 } });
+    if (first.kind !== "replace") return;
+    // Planning records nothing: only a proved record, marked, fences the run.
+    expect(r.spent).toEqual(new Map());
+
+    // The record is proved; storing T fails, so the replacement is not applied.
+    const marked = ok(markSpent(r, first.spent));
+    expect(marked.outcome).toBe("marked");
+    expect(marked.replica.spent).toEqual(new Map([["c1", 2]]));
+    expect(marked.replica.revision).toBe(r.revision + 1);
+
+    // A peer deletes S's `a`: c1/1 now leaves `bbb`, which fits.
+    const rebased = ok(receiveUpdates(marked.replica, frame(1, L1, [{ clientID: "p", changes: [[1]] }]))).replica;
+    expect(replicaText(rebased)).toBe("bb");
+    expect(rebased.spent).toEqual(new Map([["c1", 2]]));
+    // Without the bound the run would go whole.
+    expect(pushedSeqs(ok(buildPushBatch({ ...rebased, spent: new Map() }, TIGHT[0])))).toEqual([1, 2]);
+    for (const bounds of TIGHT) {
+      const out = ok(buildPushBatch(rebased, bounds));
+      expect(out).toMatchObject({ outcome: "spent", batch: null, blocking: { client: "c1", seq: 1 } });
+      expect(out.replica.held.get("c1")?.sentUpTo).toBe(0);
+    }
+
+    const plan = planOversizeRepair(rebased, BUDGET);
+    expect(plan).toMatchObject({ kind: "replace", spent: { id: "c1", upTo: 2 } });
+    if (plan.kind !== "replace") return;
+    const next = ok(plan.step).replica;
+    expect(seqs(next)).toEqual([["c1", 3]]);
+    expect(replicaText(next)).toBe("bb");
+    expect(next.spent.size).toBe(0);
+    for (const bounds of TIGHT) expect(pushedSeqs(ok(buildPushBatch(next, bounds)))).toEqual([3]);
+  });
+
+  it("is marked only over a queued run and no lower than before, and leaves with the run", () => {
+    // S `a`; c1/1 types `b` and c1/2 types `c`, both pushed.
+    let r = edit(attached(loaded("a")), { from: 1, insert: "b" });
+    r = ok(buildPushBatch(edit(r, { from: 2, insert: "c" }), SOCKET)).replica;
+    expect(r.held.get("c1")?.sentUpTo).toBe(2);
+    for (const spent of [{ id: "c1", upTo: 0 }, { id: "c9", upTo: 5 }, { id: "c1", upTo: -1 }, { id: "c1", upTo: 1.5 }]) {
+      const res = ok(markSpent(r, spent));
+      expect(res.outcome, JSON.stringify(spent)).toBe("ignored");
+      expect(res.replica).toBe(r);
+    }
+    const one = ok(markSpent(r, { id: "c1", upTo: 1 })).replica;
+    expect(one.spent).toEqual(new Map([["c1", 1]]));
+    expect(ok(markSpent(one, { id: "c1", upTo: 1 })).replica).toBe(one);
+    const two = ok(markSpent(one, { id: "c1", upTo: 2 })).replica;
+    expect(two.spent).toEqual(new Map([["c1", 2]]));
+    expect(ok(markSpent(two, { id: "c1", upTo: 1 })).replica).toBe(two);
+
+    // The echo of c1/1 leaves nothing under a bound of 1, and the echo of both nothing under 2.
+    const echoes = queueOf(two).map(echo);
+    expect(ok(receiveUpdates(one, frame(1, L1, echoes.slice(0, 1)))).replica.spent.size).toBe(0);
+    const partly = ok(receiveUpdates(two, frame(1, L1, echoes.slice(0, 1)))).replica;
+    expect(partly.spent).toEqual(new Map([["c1", 2]]));
+    expect(ok(receiveUpdates(partly, frame(2, L1, echoes.slice(1)))).replica.spent.size).toBe(0);
+
+    // So does a reset whose receipt settles the run, and one that asks.
+    const settled = answer(two, snap("abc", 3, L1, "gap", 2));
+    expect([settled.outcome, settled.replica.spent.size]).toEqual(["adopted", 0]);
+    const asked = answer(two, snap("z", 0, L1, "lost", "unknown"));
+    expect([asked.outcome, asked.replica.spent.size]).toEqual(["asked", 0]);
   });
 });

@@ -162,7 +162,8 @@ export class FakeHost implements PumpHost {
   ids = 0;
   maxEditableBytes = 2097152;
   readonly spent: { id: string; upTo: number }[] = [];
-  readonly probes: { resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
+  /// Each file probe the pump started, with the signal it handed over.
+  readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
   /// Runs on each drain, as a view handing over the input it held.
   onDrain: (() => void) | null = null;
 
@@ -206,8 +207,8 @@ export class FakeHost implements PumpHost {
     return this.storeOk;
   }
 
-  probeFile(): Promise<ProbeResult> {
-    return new Promise((resolve, reject) => this.probes.push({ resolve, reject }));
+  probeFile(signal: AbortSignal): Promise<ProbeResult> {
+    return new Promise((resolve, reject) => this.probes.push({ signal, resolve, reject }));
   }
 
   changed(): void {

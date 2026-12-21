@@ -4,9 +4,11 @@ import {
   echo,
   edit,
   errorFrame,
+  flushFrame,
   hello,
   holdsStop,
   L1,
+  L2,
   land,
   live,
   load,
@@ -27,10 +29,12 @@ import {
 import { ChangeSet } from "@codemirror/state";
 import {
   applyLocalTransaction,
+  loadReplica,
   MAX_SEQ,
   queueOf,
   restoreFromRecovery,
   serializeForRecovery,
+  stopReplica,
   type Replica,
 } from "./replica";
 import type { PushFrame } from "./wire";
@@ -108,6 +112,25 @@ describe("the push slot", () => {
     expect(t.net.sync.body.push).toBeUndefined();
     expect(t.net.sync.body.flush).toBe(true);
     expect(sentUpTo(t)).toBe(1);
+  });
+});
+
+describe("a push reply from another epoch", () => {
+  it("latches nothing on a push-failed and drops the attempt", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(pushFailed(1, "quota", L2));
+    expect(t.pump.reading().recordFailure).toBeNull();
+    expect(s.closed).toBe(true);
+  });
+
+  it("drops the attempt on a push-ok after the echo", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(echo(s.lastPush()), pushOk(2, L2));
+    expect(s.closed).toBe(true);
   });
 });
 
@@ -189,6 +212,64 @@ describe("push-failed", () => {
   });
 });
 
+describe("the record failure's retry deadline", () => {
+  it("holds a socket's push after a push-failed over the sync route, through the change of transport", async () => {
+    const t = rig();
+    const s1 = live(t);
+    type(t, "b");
+    s1.deliver(pushFailed(1));
+    // An explicit Save goes at once and carries the prefix; its push fails too, at a 500 ms deadline.
+    const saved = t.pump.save();
+    const push = t.net.sync.body.push!;
+    expect(push.updates.map((u) => u.seq)).toEqual([1]);
+    reply(t.net.sync, [hello(), resume(1), { type: "conflict", active: false }, flushFrame(false), pushFailed(1, "quota")]);
+    await settle();
+    expect(await saved).toBe("record-failed");
+    const s2 = t.net.socket;
+    expect(s2).not.toBe(s1);
+    answer(t, s2);
+    type(t, "c");
+    expect(s2.pushes()).toHaveLength(0);
+    t.clock.advance(499);
+    expect(s2.pushes()).toHaveLength(0);
+    t.clock.advance(1);
+    expect(s2.lastPush().updates.map((u) => u.seq)).toEqual([1, 2]);
+  });
+
+  it("clears the record failure on the failed work's exact echo, before any push-ok, keeping a flush error and a conflict", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(flushFrame(true, "EIO"), { type: "conflict", active: true, disk_side: "d1" });
+    s.deliver(pushFailed(1, "quota"));
+    t.clock.advance(250);
+    expect(s.pushes()).toHaveLength(2);
+    expect(t.pump.reading().recordFailure).toBe("quota");
+    s.deliver(echo(s.lastPush()));
+    expect(t.pump.reading()).toMatchObject({ recordFailure: null, flushError: "EIO", conflict: true });
+    expect(t.pump.settledNow()).toBe(true);
+    s.deliver(flushFrame(false), { type: "conflict", active: false });
+    expect(t.pump.reading().status).toBe("saved");
+  });
+
+  it("starts again at 250 ms once the failed work is confirmed", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(pushFailed(1));
+    t.clock.advance(250);
+    s.deliver(pushFailed(1));
+    t.clock.advance(500);
+    s.deliver(echo(s.lastPush()), pushOk(2));
+    type(t, "c");
+    s.deliver(pushFailed(2));
+    t.clock.advance(249);
+    expect(s.pushes()).toHaveLength(4);
+    t.clock.advance(1);
+    expect(s.pushes()).toHaveLength(5);
+  });
+});
+
 describe("not-recorded", () => {
   function refused(): { t: Rig; pushed: PushFrame["updates"] } {
     const t = rig();
@@ -249,6 +330,17 @@ describe("errors", () => {
     }
   });
 
+  it("acts on no reason of an error frame that lacks its message, ending the attempt as malformed", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver({ type: "error", reason: "version-overflow" });
+    expect(s.closed).toBe(true);
+    expect(t.host.r.stopped).toBeNull();
+    t.clock.advance(1000);
+    expect(t.net.sockets).toHaveLength(2);
+  });
+
   it("reattaches in backoff on any other reason, reading only the reason", () => {
     const t = rig();
     const s = live(t);
@@ -281,11 +373,95 @@ describe("errors", () => {
   });
 });
 
+describe("a document the server refuses as too large", () => {
+  it("is named as a size block, with the attach tried again in backoff until an answer lifts it", () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    const s1 = t.net.socket;
+    s1.deliver(hello(), errorFrame("doc-too-large"));
+    expect(s1.closed).toBe(true);
+    expect(t.pump.reading()).toMatchObject({ sizeBlocked: "over-budget", status: "offline" });
+    expect(t.host.r.stopped).toBeNull();
+    t.clock.advance(1000);
+    answer(t);
+    expect(t.pump.reading().sizeBlocked).toBeNull();
+  });
+
+  it("answers a Save it refuses as blocked", async () => {
+    const t = rig();
+    live(t);
+    const saved = t.pump.save();
+    reply(t.net.sync, [hello(), errorFrame("doc-too-large")]);
+    await settle();
+    expect(await saved).toBe("blocked");
+    expect(t.pump.reading().sizeBlocked).toBe("over-budget");
+  });
+});
+
 describe("terminal frames", () => {
   const STOPS = [
     ["moved", { type: "moved", path: "elsewhere.md" }],
     ["version-overflow", errorFrame("version-overflow")],
   ] as const;
+
+  it("stops on moved in place of the attach answer", () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(hello(), { type: "moved" });
+    holdsStop(t, "moved", "ab");
+  });
+
+  const UNSAFE = Number.MAX_SAFE_INTEGER + 1;
+
+  it("stops as version-overflow on a push reply at a position no page can name, with or without a push in flight", () => {
+    const pushing = rig();
+    const s = live(pushing);
+    type(pushing, "b");
+    s.deliver(pushOk(UNSAFE));
+    holdsStop(pushing, "version-overflow", "ab");
+
+    const idle = rig();
+    const s2 = live(idle);
+    s2.deliver(pushStale(UNSAFE));
+    holdsStop(idle, "version-overflow", "a");
+  });
+
+  it("stops as version-overflow on an attach answer or a live frame at an unsafe position, storing T", () => {
+    const answering = rig();
+    answering.pump.start();
+    type(answering, "b");
+    answering.net.socket.deliver(hello(), snapshot("a", UNSAFE, "gap", 0));
+    holdsStop(answering, "version-overflow", "ab");
+
+    const living = rig();
+    const s = live(living);
+    type(living, "b");
+    s.deliver(peer(1, { from: 0, insert: "P" }, UNSAFE));
+    holdsStop(living, "version-overflow", "ab");
+  });
+
+  it("dials nothing for a load at an unsafe version, stopped from the start", async () => {
+    const t = rig(loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: "a",
+      authorityEpoch: L1, authorityVersion: UNSAFE, mtimeNs: "100", maxEditableBytes: 2097152,
+    }, "c1"));
+    t.pump.start();
+    expect(t.net.sockets).toHaveLength(0);
+    expect(await t.pump.save()).toBe("stopped");
+    holdsStop(t, "version-overflow", "a");
+  });
+
+  it("stops with the engine's reason on a stop a step from elsewhere took", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    t.host.apply(stopReplica(t.host.r, "moved"));
+    t.pump.kick();
+    expect(s.closed).toBe(true);
+    holdsStop(t, "moved", "ab");
+  });
 
   for (const [why, frame] of STOPS) {
     it(`stops on ${why} over the socket, with no redial or push after timers and a wake`, () => {
@@ -391,6 +567,52 @@ describe("the size rules", () => {
     t.net.socket.deliver(hello(), snapshot("z", 4, "lineage", 0, {}, "2".repeat(32)));
     expect(t.host.r.question?.why).toBe("lineage");
     expect(t.pump.reading().sizeBlocked).toBeNull();
+  });
+
+  it("distrusts nothing while the spent record of a sent update over the budget is unproved", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "xxxxxx");
+    edit(t, { from: 1, to: 7, insert: "b" });
+    t.host.maxEditableBytes = 4;
+    t.host.spentOk = false;
+    s.deliver(pushStale(1));
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    expect(t.host.r.distrusted.size).toBe(0);
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-spent");
+    expect(s.closed).toBe(false);
+  });
+
+  it("never pushes numbers whose spent record is proved, after a failed store and a rebase that brings the run under the budget", () => {
+    const t = rig();
+    t.host.maxEditableBytes = 3;
+    const s = live(t);
+    t.host.storeOk = false;
+    type(t, "bbb");
+    edit(t, { from: 3, to: 4 });
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-store");
+    // A peer's deletion leaves every text of the run within the budget.
+    s.deliver(peer(1, { from: 0, to: 1 }, 1));
+    type(t, "c");
+    const seqsPushed = (): number[] => s.pushes().flatMap((p) => p.updates.map((u) => u.seq));
+    expect(seqsPushed()).toEqual([]);
+    t.host.storeOk = true;
+    t.clock.advance(1000);
+    expect(seqsPushed().some((n) => n <= 3)).toBe(false);
+    expect(s.lastPush().updates.map((u) => u.seq)).toEqual([4]);
+    expect(queueOf(t.host.r).map((u) => [u.seq, u.built])).toEqual([[4, true]]);
+  });
+
+  it("carries no update over the budget in a Save, and marks none sent", () => {
+    const t = rig();
+    t.host.maxEditableBytes = 4;
+    const s = live(t);
+    type(t, "xxxxxx");
+    expect(s.pushes()).toHaveLength(0);
+    void t.pump.save();
+    expect(t.net.sync.body.push).toBeUndefined();
+    expect(t.host.r.held.get("c1")?.sentUpTo).toBe(0);
   });
 
   it("distrusts a sent update over the budget once its record is proved, and reattaches for a snapshot", () => {

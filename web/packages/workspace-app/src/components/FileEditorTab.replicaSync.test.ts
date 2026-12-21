@@ -643,7 +643,10 @@ describe("the save line of a pumped tab", () => {
   test("reads the reading alone: a load's disk conflict shows neither the legacy banner nor its line", async () => {
     const target = await pumpedTab({ extra: { disk_conflicted: true } });
     const before = { flag: readTab(TAB)!.diskConflicted, banners: shown(target), line: saveLine(target) };
-    vi.spyOn(api, "docSync").mockResolvedValue({ status: 200, body: { frames: [hello(), resume(1, L1), flushFrame(true, "EIO")] } });
+    // The resume's own flush, then the final flush the Save asked for.
+    vi.spyOn(api, "docSync").mockResolvedValue({
+      status: 200, body: { frames: [hello(), resume(1, L1), { type: "conflict", active: false }, flushFrame(false), flushFrame(true, "EIO")] },
+    });
     await saveTab(readTab(TAB)!);
     await settle();
 

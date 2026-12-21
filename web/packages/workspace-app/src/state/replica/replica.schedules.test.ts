@@ -57,6 +57,8 @@ const FIXTURE = "../../../fixtures/doc-schedules/schedules.json";
 const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as { format: string; schedules: Schedule[] };
 
 const DEFAULT_IGNORE = ["cursor", "cursor-gone", "flush", "conflict"];
+/// The snapshot fields the fixture leaves out, as a clean session with no other attachment sends them.
+const SNAPSHOT_ENVELOPE: Obj = { path: "doc.md", dirty: false, conflicted: false, mtime_ns: null, cursors: [] };
 const PLACEHOLDER = /^@[LT][0-9]+$/;
 const ROUTED = ["hello", "updates", "snapshot", "error", "push-ok", "push-stale"];
 
@@ -625,7 +627,8 @@ function runSchedule(s: Schedule): void {
         return;
       }
       case "snapshot":
-        commit(p, applyReset(r, frame as unknown as SnapshotFrame), at);
+        // The fixture writes a snapshot as the fields the reset table reads; the server sends them inside the rest of its envelope, which the replica requires.
+        commit(p, applyReset(r, { ...SNAPSHOT_ENVELOPE, ...frame } as unknown as SnapshotFrame), at);
         return;
       case "error":
         commit(p, noteError(r, frame.reason as string), at);

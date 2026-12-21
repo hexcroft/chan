@@ -76,7 +76,7 @@ function attaching(r: Replica): Replica {
 }
 
 function answer(r: Replica, doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): Step<ResetOutcome> {
-  return ok(applyReset(attaching(r), { type: "snapshot", doc, version, epoch, reset, landed }));
+  return ok(applyReset(attaching(r), { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed }));
 }
 
 function edit(r: Replica, spec: ChangeSpec) {

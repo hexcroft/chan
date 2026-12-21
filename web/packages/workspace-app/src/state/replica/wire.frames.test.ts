@@ -3,10 +3,8 @@ import {
   isClosedFrame,
   isConflictFrame,
   isFlushFrame,
-  isMovedFrame,
   isPushFailedFrame,
   isPushReplyFrame,
-  isRemovedFrame,
   isSyncResponse,
 } from "./wire";
 
@@ -30,12 +28,18 @@ describe("push-failed", () => {
     expect(isPushFailedFrame({ ...whole, version: Number.MAX_SAFE_INTEGER })).toBe(true);
   });
 
+  it("takes any number as the version, for the replica to judge as a position", () => {
+    for (const version of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(isPushFailedFrame({ ...whole, version }), String(version)).toBe(true);
+      expect(isPushReplyFrame({ type: "push-ok", version, epoch: L1 }), String(version)).toBe(true);
+    }
+  });
+
   it("refuses a missing or malformed field", () => {
     for (const bad of [
       without(whole, "message"), without(whole, "version"),
       { ...whole, message: 7 }, { ...whole, message: null },
-      { ...whole, version: -1 }, { ...whole, version: 1.5 }, { ...whole, version: "4" },
-      { ...whole, version: Number.MAX_SAFE_INTEGER + 1 },
+      { ...whole, version: "4" }, { ...whole, version: null },
       { ...whole, epoch: 1 }, { ...whole, epoch: null },
       { ...whole, type: "push-ok" },
       ...NOT_RECORDS,
@@ -48,16 +52,6 @@ describe("push-failed", () => {
     expect(isPushReplyFrame(whole)).toBe(false);
     expect(isPushFailedFrame({ type: "push-stale", version: 4, epoch: L1, message: "x" })).toBe(false);
     expect(isPushReplyFrame({ type: "push-stale", version: 4, epoch: L1 })).toBe(true);
-  });
-});
-
-describe("moved", () => {
-  it("is any record typed moved, whatever else it names", () => {
-    expect(isMovedFrame({ type: "moved" })).toBe(true);
-    expect(isMovedFrame({ type: "moved", to: "b.md", reason: 3, extra: { nested: true } })).toBe(true);
-    expect(isMovedFrame({ type: "removed" })).toBe(false);
-    expect(isMovedFrame({ kind: "moved" })).toBe(false);
-    for (const bad of NOT_RECORDS) expect(isMovedFrame(bad)).toBe(false);
   });
 });
 
@@ -120,14 +114,8 @@ describe("conflict", () => {
   });
 });
 
-describe("removed and closed", () => {
-  it("removed is a record typed removed", () => {
-    expect(isRemovedFrame({ type: "removed" })).toBe(true);
-    expect(isRemovedFrame({ type: "closed" })).toBe(false);
-    for (const bad of NOT_RECORDS) expect(isRemovedFrame(bad)).toBe(false);
-  });
-
-  it("closed takes an optional reason string", () => {
+describe("closed", () => {
+  it("takes an optional reason string", () => {
     expect(isClosedFrame({ type: "closed" })).toBe(true);
     expect(isClosedFrame({ type: "closed", reason: "session ended" })).toBe(true);
     expect(isClosedFrame({ type: "closed", reason: 1 })).toBe(false);

@@ -83,7 +83,7 @@ function landed(): ReplicaCopy {
 /// Asking after a lineage reset: T "aX", theirs "b".
 function asking(): ReplicaCopy {
   const r = attaching(edit(attached(loaded("a", { epoch: L1, version: 1 })), { from: 1, insert: "X" }));
-  return stored(applyReset(r, { type: "snapshot", doc: "b", version: 4, epoch: L2, reset: "lineage", landed: 0 }).replica);
+  return stored(applyReset(r, { type: "snapshot", path: "n.md", doc: "b", version: 4, epoch: L2, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "lineage", landed: 0 }).replica);
 }
 
 /// Stopped by an older server: T "Xabc" as text only.
@@ -145,7 +145,7 @@ describe("readReplicaCopy accepts", () => {
 
   it("a settled copy whose id carries the epoch at nothing landed", () => {
     const r = attaching(loaded("a", { epoch: L1, version: 1 }));
-    const copy = stored(applyReset(r, { type: "snapshot", doc: "a", version: 2, epoch: L1, reset: "first", landed: 0 }).replica);
+    const copy = stored(applyReset(r, { type: "snapshot", path: "n.md", doc: "a", version: 2, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "first", landed: 0 }).replica);
     expect(copy.held.c1).toEqual({ minted: 0, sentUpTo: 0, landedUpTo: 0, landedEpoch: L1 });
     expect(readReplicaCopy(copy)).toEqual(copy);
   });

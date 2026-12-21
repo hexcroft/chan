@@ -1,11 +1,14 @@
+import { ChangeSet } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
 import {
   answer,
+  errorFrame,
+  flushFrame,
   hello,
   L1,
   live,
+  peerEntry,
   pushFailed,
-  reply,
   resume,
   rig,
   settle,
@@ -13,16 +16,17 @@ import {
   type Rig,
 } from "../../__tests__/replicaPump";
 
-/// Two quiet sockets from a start with one edit typed at 0: at 8,000 ms the
-/// sync route has taken over.
-function twoQuietSockets(): Rig {
+/// From a start with one edit typed at 0, the first socket and both silent redials go quiet in turn: at 12,000 ms the sync route has taken over.
+function quietUntilFallback(): Rig {
   const t = rig();
   t.pump.start();
   type(t, "b");
-  t.clock.advance(4000);
-  expect(t.net.sockets).toHaveLength(2);
+  t.clock.advance(8000);
+  expect(t.net.sockets).toHaveLength(3);
   expect(t.net.syncs).toHaveLength(0);
-  t.clock.advance(4000);
+  t.clock.advance(3999);
+  expect(t.net.syncs).toHaveLength(0);
+  t.clock.advance(1);
   return t;
 }
 
@@ -129,10 +133,10 @@ describe("the silence clock", () => {
 });
 
 describe("fallback to the sync route", () => {
-  it("takes over after two quiet sockets in a row, attaching only", () => {
-    const t = twoQuietSockets();
+  it("takes over after two silent redials, when the third socket in a row goes quiet, attaching only", () => {
+    const t = quietUntilFallback();
     expect(t.net.sockets.every((s) => s.closed)).toBe(true);
-    expect(t.net.sockets).toHaveLength(2);
+    expect(t.net.sockets).toHaveLength(3);
     expect(t.net.syncs).toHaveLength(1);
     expect(t.net.sync.body).toMatchObject({ client: "c1", epoch: L1, version: 1 });
     expect(t.net.sync.body.push).toBeUndefined();
@@ -147,31 +151,112 @@ describe("fallback to the sync route", () => {
     expect(t.net.sync.body.push).toBeUndefined();
   });
 
-  it("brings the socket back after the exchange, and a socket's answer starts the quiet count again", async () => {
-    const t = twoQuietSockets();
-    reply(t.net.sync, [hello(), resume(1)]);
+  it("brings the socket back in backoff after an exchange whose answer was lost, and a socket's answer starts the quiet count again", async () => {
+    const t = quietUntilFallback();
+    t.net.sync.resolve({ status: 503, body: null });
     await settle();
     t.clock.advance(999);
-    expect(t.net.sockets).toHaveLength(2);
+    expect(t.net.sockets).toHaveLength(3);
     t.clock.advance(1);
-    const s3 = t.net.socket;
-    answer(t, s3);
-    expect(s3.lastPush().updates.map((u) => u.seq)).toEqual([1]);
+    const s4 = t.net.socket;
+    answer(t, s4);
+    expect(s4.lastPush().updates.map((u) => u.seq)).toEqual([1]);
     // One quiet socket after a socket's answer dials a socket again.
     t.clock.advance(4000);
-    expect(s3.closed).toBe(true);
-    expect(t.net.sockets).toHaveLength(4);
+    expect(s4.closed).toBe(true);
+    expect(t.net.sockets).toHaveLength(5);
     expect(t.net.syncs).toHaveLength(1);
   });
 
-  it("keeps counting quiet sockets across an exchange", async () => {
-    const t = twoQuietSockets();
-    reply(t.net.sync, [hello(), resume(1)]);
+  it("keeps counting quiet sockets across an exchange: the next quiet one hands over at once", async () => {
+    const t = quietUntilFallback();
+    t.net.sync.resolve({ status: 503, body: null });
     await settle();
     t.clock.advance(1000);
-    expect(t.net.sockets).toHaveLength(3);
-    t.clock.advance(3000);
+    expect(t.net.sockets).toHaveLength(4);
+    t.clock.advance(2999);
+    expect(t.net.syncs).toHaveLength(1);
+    t.clock.advance(1);
     expect(t.net.syncs).toHaveLength(2);
+  });
+});
+
+describe("frames that do not restart the silence clock", () => {
+  // Each arrives 1 ms before the clock that started at the first pending work runs out.
+  const KEPT_OPEN: [string, unknown][] = [
+    ["a cursor without its fields", { type: "cursor" }],
+    ["a cursor with a negative offset", { type: "cursor", id: 2, w: "w2", anchor: -1, head: 0, version: 1 }],
+    ["a cursor-gone without its id", { type: "cursor-gone" }],
+    ["a frame of a type this page does not know", { type: "presence", id: 2 }],
+  ];
+  for (const [name, frame] of KEPT_OPEN) {
+    it(`keeps no socket past the clock's 4,000 ms after ${name}`, () => {
+      const t = rig();
+      const s = live(t);
+      type(t, "b");
+      t.clock.advance(3999);
+      s.deliver(frame);
+      t.clock.advance(1);
+      expect(s.closed).toBe(true);
+    });
+  }
+
+  const ENDING: [string, unknown][] = [
+    ["a flush whose dirty is not a boolean", { type: "flush", dirty: "no" }],
+    ["a conflict without active", { type: "conflict" }],
+    ["a closed with a numeric reason", { type: "closed", reason: 1 }],
+    ["an error without its message", { type: "error", reason: "superseded" }],
+    ["a push-ok without a version", { type: "push-ok", epoch: L1 }],
+    ["a push-failed without its message", { type: "push-failed", version: 1, epoch: L1 }],
+    ["a second hello", hello()],
+    ["an error frame the engine is told of", errorFrame("superseded")],
+    ["a closed frame", { type: "closed", reason: "idle" }],
+  ];
+  for (const [name, frame] of ENDING) {
+    it(`keeps the clock running for the next socket past ${name}, which ends the attempt`, () => {
+      const t = rig();
+      const s1 = live(t);
+      type(t, "b");
+      t.clock.advance(3999);
+      s1.deliver(frame);
+      expect(s1.closed).toBe(true);
+      // The clock that started at 0 ran out at 4,000 with no socket and runs again from there.
+      t.clock.advance(1001);
+      const s2 = t.net.socket;
+      expect(s2).not.toBe(s1);
+      t.clock.advance(2999);
+      expect(s2.closed).toBe(false);
+      t.clock.advance(1);
+      expect(s2.closed).toBe(true);
+    });
+  }
+
+  it("keeps the clock running for the socket dialed at once after a frame the engine refuses", () => {
+    const t = rig();
+    const s1 = live(t);
+    type(t, "b");
+    t.clock.advance(3999);
+    // The own echo after a peer entry names a seq that is not the queue's head.
+    const own = { clientID: "c1", seq: 2, changes: ChangeSet.of({ from: 2, insert: "b" }, 2).toJSON() };
+    s1.deliver({ type: "updates", version: 1, epoch: L1, updates: [peerEntry(1, { from: 0, insert: "P" }), own] });
+    expect(s1.closed).toBe(true);
+    const s2 = t.net.socket;
+    expect(s2.query.snapshot).toBe(1);
+    t.clock.advance(1);
+    expect(s2.closed).toBe(true);
+    expect(t.net.sockets).toHaveLength(3);
+  });
+
+  it("counts a flush frame that passed its guard", () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    t.clock.advance(3999);
+    s.deliver(flushFrame(true));
+    t.clock.advance(3999);
+    expect(s.closed).toBe(false);
+    t.clock.advance(1);
+    expect(s.closed).toBe(true);
   });
 });
 

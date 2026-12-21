@@ -1,21 +1,8 @@
-/// The transport pump for one document replica. It dials the document
-/// socket, checks every hello, hands attach answers and live frames to the
-/// engine, pushes the head run one batch at a time, falls back to the sync
-/// route when the socket fails or goes quiet, and runs an explicit Save as
-/// one sync exchange that asks for a flush. The engine decides what a frame
-/// means for the text; the pump decides when to send and when to give a
-/// transport up.
+/// The transport pump for one document replica. It dials the document socket, checks every hello, hands attach answers and live frames to the engine, pushes the head run one batch at a time, falls back to the sync route when the socket fails or goes quiet, and runs an explicit Save as one sync exchange that asks for a flush. The engine decides what a frame means for the text; the pump decides when to send and when to give a transport up.
 ///
-/// Headless: the hub, the network and the clock come in through `PumpHost`,
-/// `PumpNet` and `PumpClock`. One pump serves one hub load and never
-/// outlives it. Every socket callback, timer and sync continuation carries
-/// the generation it was issued under and does nothing once a newer attempt
-/// or an invalidation has replaced it, and each first checks that the
-/// host's binding still stands.
+/// Headless: the hub, the network and the clock come in through `PumpHost`, `PumpNet` and `PumpClock`. One pump serves one hub load and never outlives it. Every socket callback, timer, probe and sync continuation carries the generation it was issued under and does nothing once a newer attempt, an invalidation or a freeze has replaced it, and each first checks that the host's binding still stands.
 ///
-/// What it never does: send while the host is frozen or the replica blocks
-/// publication, hold two pushes in flight across both transports, number or
-/// renumber an edit itself, read an error's message, or write T whole.
+/// What it never does: send while the host is frozen or the replica blocks publication, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
 
 import {
   applyReset,
@@ -24,6 +11,7 @@ import {
   blocksPublication,
   buildPushBatch,
   distrust,
+  markSpent,
   MAX_SEQ,
   needsReattach,
   noteDetached,
@@ -38,7 +26,9 @@ import {
   requestSnapshot,
   stopReplica,
   type PushBounds,
+  type PushOutcome,
   type Replica,
+  type Spent,
   type Step,
   type StopReason,
   type UpdateId,
@@ -51,6 +41,7 @@ import {
   isPushFailedFrame,
   isPushReplyFrame,
   isSyncResponse,
+  isVersion,
   type AttachQuery,
   type FlushFrame,
   type PushFailedFrame,
@@ -70,6 +61,8 @@ export const WS_RETRY_MAX_MS = 16000;
 export const ATTACH_RETRY_MIN_MS = 1000;
 export const ATTACH_RETRY_MAX_MS = 30000;
 export const SYNC_TIMEOUT_MS = 8000;
+/// A file probe after a refused attach that has not answered by then is aborted and counts as unknown.
+export const PROBE_TIMEOUT_MS = 8000;
 /// A socket batch fills to the target; one update alone may pass it, but
 /// stays strictly below 16 MiB.
 export const WS_TARGET = 8 * 1024 * 1024;
@@ -88,6 +81,13 @@ const REQUIRED_CAPS = ["durable-ack", "lineage"] as const;
 /// body would be refused again.
 const REFUSED_STATUSES: readonly number[] = [400, 413, 415, 422];
 const DENIED_STATUSES: readonly number[] = [401, 403];
+
+/// Quiet sockets are replaced at once this many times in a row; the next one to go quiet hands the attach to the sync route.
+const SILENT_REDIALS = 2;
+
+/// Engine outcomes that answer an attach, and those that a live `updates` frame may end in. Any other outcome, a later engine's included, names a frame the connection cannot stand on.
+const ANSWERED: ReadonlySet<string> = new Set(["resumed", "applied", "refreshed", "withdrawn", "asked", "adopted", "push", "merged"]);
+const STEPPED: ReadonlySet<string> = new Set(["applied", "ignored", "refreshed", "withdrawn", "asked", "resumed"]);
 
 export type ProbeResult = "present" | "absent" | "unknown";
 
@@ -109,8 +109,8 @@ export interface PumpHost {
   proveSpent(id: string, upTo: number): boolean;
   /// Stores a recovery copy of the current T synchronously; true once proved.
   storeNow(): boolean;
-  /// A GET of the file bound to this load: only a current 404 is `absent`.
-  probeFile(): Promise<ProbeResult>;
+  /// A GET of the file bound to this load, cancelled through `signal`: only a current 404 under an unchanged binding is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
+  probeFile(signal: AbortSignal): Promise<ProbeResult>;
   /// The reading may have changed.
   changed(): void;
   readonly maxEditableBytes: number;
@@ -180,9 +180,12 @@ export interface PumpReading {
   readonly conflict: boolean;
   readonly stop: StopReason | null;
   readonly missing: boolean;
+  /// Also `over-budget` while the server refuses the document as too large.
   readonly sizeBlocked: SizeBlock | null;
   /// The status of a refused sync request (400, 401, 403, 413, 415, 422).
   readonly exchangeRefused: number | null;
+  /// Input is held unnumbered: the allocator is at the last number and its run has not settled, so no fresh allocator can take it yet.
+  readonly numberingHeld: boolean;
 }
 
 /// `unsettled`: the exchange answered and flushed, but local work is still
@@ -217,11 +220,14 @@ export interface ReplicaPump {
   kick(): void;
   /// Foreground, online, resume or persisted pageshow.
   wake(info: Wake): void;
+  /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one.
   save(): Promise<SaveResult>;
   reading(): PumpReading;
   settledNow(): boolean;
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
+  /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
   freeze(): void;
+  /// After a freeze, attaches afresh under a new generation. Idempotent.
   thaw(): void;
   retire(): void;
 }
@@ -252,18 +258,23 @@ interface SaveRun {
   resolve(result: SaveResult): void;
 }
 
+/// One sync exchange. Its reply answers what the request asked, in order: the attach (a resume, followed by its own flush state, or a snapshot), then the push it carried, then the forced final flush when it asked for one.
 interface Exchange {
   readonly conn: Conn;
   readonly controller: AbortController;
   timer: unknown;
   readonly pushed: boolean;
+  readonly flush: boolean;
   save: SaveRun | null;
+  /// The attach was answered by a resume, whose own flush state comes before anything else.
+  resumed: boolean;
+  /// That flush state, or the push's reply after it, has been read.
+  stateRead: boolean;
   /// A reply to the embedded push, or a reset answer, which skips it.
   pushAnswered: boolean;
   pushFailed: boolean;
-  /// The frame just handled when it was a flush: the last one of a complete
-  /// reply is the forced final flush.
-  lastFlush: FlushFrame | null;
+  /// The forced final flush, while it is the last frame read.
+  final: FlushFrame | null;
 }
 
 /// A file probe after a refused attach; a Save waiting on the refusal
@@ -271,6 +282,8 @@ interface Exchange {
 interface Probe {
   readonly gen: number;
   readonly save: SaveRun | null;
+  readonly controller: AbortController;
+  readonly timer: unknown;
 }
 
 /// The push in flight, on the attempt that carried it.
@@ -280,16 +293,25 @@ interface Slot {
   readonly upTo: number;
 }
 
+/// A `push-failed` and the run it failed for, through the push's last number.
+interface RecordFailure {
+  readonly message: string;
+  readonly client: string;
+  readonly upTo: number;
+}
+
 interface Waiter {
   finish(result: SettleResult): void;
 }
+
+type Built = Step<PushOutcome> & { batch: PushFrame | null; blocking: UpdateId | null };
 
 type Next = "now" | "backoff" | "none";
 /// How an exchange ended: its reply read through, cut short by a frame,
 /// lost (timeout, network, 503 or a malformed body), refused by status, or
 /// replaced by a newer attempt.
 type Ending = "complete" | "dropped" | "unknown" | "refused" | "overtaken";
-type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "silence" | "sync-fresh";
+type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "silence";
 
 function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
@@ -299,8 +321,26 @@ function hasWork(r: Replica): boolean {
   return r.heldInput !== null || queueOf(r).length > 0;
 }
 
+/// Frames that only a new attach moves past: under a cleared or settled attachment, a pending reset or a distrusted run.
+function needsAttach(r: Replica): boolean {
+  return r.attachedClient === null || needsReattach(r) || r.pendingReset || r.distrusted.size > 0;
+}
+
 function targetVersion(r: Replica): number {
   return r.question !== null ? r.question.theirs.version : r.base?.version ?? -1;
+}
+
+function capsOf(f: Record<string, unknown>): string[] | null {
+  return Array.isArray(f.caps) ? f.caps.filter((c): c is string => typeof c === "string") : null;
+}
+
+/// The frames the pump reads itself and the engine never sees, each against its whole envelope.
+function isCursorFrame(f: Record<string, unknown>): boolean {
+  return isVersion(f.id) && typeof f.w === "string" && isVersion(f.anchor) && isVersion(f.head) && isVersion(f.version);
+}
+
+function isMovedFrame(f: Record<string, unknown>): boolean {
+  return f.path === undefined || typeof f.path === "string";
 }
 
 function saveRun(): SaveRun {
@@ -332,7 +372,7 @@ function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null
 function sameReading(a: PumpReading, b: PumpReading): boolean {
   return a.status === b.status && a.recordFailure === b.recordFailure && a.flushError === b.flushError &&
     a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.sizeBlocked === b.sizeBlocked &&
-    a.exchangeRefused === b.exchangeRefused;
+    a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld;
 }
 
 class Pump implements ReplicaPump {
@@ -363,12 +403,21 @@ class Pump implements ReplicaPump {
   #wsDelay = WS_RETRY_MIN_MS;
   #attachDelay = ATTACH_RETRY_MIN_MS;
   #pushDelay = PUSH_RETRY_MIN_MS;
-  #syncOkAt: number | null = null;
+  /// When the armed socket retry comes due.
+  #wsRetryAt: number | null = null;
+  /// The socket retry came due during an exchange: the socket dials when it ends.
+  #wsDue = false;
+  /// No automatic push goes on either transport before this time, after a `push-failed`.
+  #pushRetryAt: number | null = null;
+  /// The sync route is the transport that last answered: its last exchange answered whole, and no socket has answered since.
+  #syncLed = false;
 
-  #recordFailure: string | null = null;
+  #recordFailure: RecordFailure | null = null;
   #flushError: string | null = null;
   #conflict = false;
   #sizeBlock: { readonly reason: SizeBlock; readonly entry: UpdateId } | null = null;
+  /// The server refused the document as too large; an answered attach lifts it.
+  #serverTooLarge = false;
   #exchangeRefused: number | null = null;
 
   /// A Save not yet dispatched; later calls join it.
@@ -457,13 +506,15 @@ class Pump implements ReplicaPump {
   freeze(): void {
     this.#continue(null, () => {
       this.#frozen = true;
-      // Work already issued settles on the reattach after a thaw.
+      // Nothing issued before the freeze acts after it: the socket, any exchange (a Save's answers unknown) and any probe end here with every timer, and work already issued settles on the attach after a thaw.
       this.#invalidate();
+      this.#disarmAll();
     });
   }
 
   thaw(): void {
     this.#continue(null, () => {
+      // The drive at the end of this transition dials under a new generation.
       this.#frozen = false;
     });
   }
@@ -474,7 +525,7 @@ class Pump implements ReplicaPump {
     // no step.
     this.#invalidate(false);
     this.#retired = true;
-    for (const name of [...this.#timers.keys()]) this.#disarm(name);
+    this.#disarmAll();
     this.#saveWaiting?.resolve("unavailable");
     this.#saveWaiting = null;
     for (const waiter of [...this.#waiters]) waiter.finish("down");
@@ -519,6 +570,8 @@ class Pump implements ReplicaPump {
   /// allows, and dispatch a waiting Save once no exchange is in flight.
   #drive(): void {
     if (!this.#started || this.#retired) return;
+    // A stop the engine took in any step, the pump's or another's, ends the pump with the engine's reason.
+    if (!this.#halted && this.#host.replica().stopped !== null) this.#halt();
     const halted = this.#isHalted();
     if (!halted && !this.#isFrozen()) this.#numberHeld();
     // A Save on a stopped or frozen pump still answers, at dispatch.
@@ -533,22 +586,30 @@ class Pump implements ReplicaPump {
       if (ws.conn.phase === "live") this.#driveLive();
       return;
     }
-    if (this.#http === null && this.#probe === null && !this.#timers.has("ws-retry") && !this.#timers.has("attach-retry")) {
-      this.#dial();
-    }
+    if (this.#http !== null || this.#probe !== null) return;
+    if (this.#syncLed && this.#driveSync()) return;
+    if (!this.#timers.has("ws-retry") && !this.#timers.has("attach-retry")) this.#dial();
   }
 
   #driveLive(): void {
     if (this.#slot !== null) return;
-    const r = this.#host.replica();
-    // Frames under a cleared or settled attachment, a pending reset or a
-    // distrusted run reach nothing: only a new attach moves on.
-    if (r.attachedClient === null || needsReattach(r) || r.pendingReset || r.distrusted.size > 0) {
+    if (needsAttach(this.#host.replica())) {
       this.#redial("now");
       return;
     }
-    if (this.#timers.has("push-retry") || this.#isFrozen() || this.#denied || blocksPublication(r)) return;
-    this.#pump(r);
+    if (this.#isFrozen() || this.#denied || blocksPublication(this.#host.replica()) || this.#pushHeld()) return;
+    this.#pump();
+  }
+
+  /// With the sync route the transport that last answered and no socket up, pending work starts the next exchange at once instead of waiting for the socket's retry, which runs on in the background and dials between exchanges.
+  #driveSync(): boolean {
+    const r = this.#host.replica();
+    const owed = hasWork(r) || r.pendingReset || r.distrusted.size > 0;
+    if (!this.#canSend() || !owed) return false;
+    // An exchange answered whole leaves the replica attached at head, so this attaches only for what that answer itself asked: the next run's id, or a snapshot.
+    if (needsAttach(r)) return this.#exchange("fallback", null);
+    if (blocksPublication(r) || this.#pushHeld()) return false;
+    return this.#exchange("carry", null);
   }
 
   /// At the last number the allocator moves once nothing of it is queued,
@@ -566,6 +627,7 @@ class Pump implements ReplicaPump {
 
   #settle(): void {
     if (this.#retired) return;
+    this.#clearSettledFailure();
     this.#syncSilence();
     const next = this.#read();
     if (!sameReading(next, this.#last)) {
@@ -581,39 +643,39 @@ class Pump implements ReplicaPump {
 
   // Pushing.
 
-  #pump(r: Replica): void {
-    const built = buildPushBatch(r, this.#wsBounds());
-    switch (built.outcome) {
-      case "sent": {
-        const ws = this.#ws!;
-        const batch = built.batch!;
-        this.#host.apply(built);
-        this.#slot = { gen: ws.conn.gen, client: batch.updates[0].clientID, upTo: batch.updates[batch.updates.length - 1].seq };
-        try {
-          ws.socket.send(JSON.stringify(batch));
-        } catch {
-          this.#redial("backoff");
-        }
-        return;
-      }
-      case "too-large-frame":
-        // One update too large for a socket frame may still fit a sync
-        // request. A refused request is not repeated by itself.
-        if (this.#exchangeRefused === null && this.#exchange("carry", null)) return;
-        this.#repair(built.blocking!);
-        return;
-      case "too-large-text":
-        this.#repair(built.blocking!);
-        return;
-      case "none":
-        return;
+  #pump(): void {
+    const built = this.#build("ws", () => this.#wsBounds());
+    if (built === null) return;
+    if (built.outcome === "too-large-frame") {
+      // One update too large for a socket frame may still fit a sync request, whose own planning names the block when it does not. A refused request is not repeated by itself.
+      if (this.#exchangeRefused === null) this.#exchange("carry", null);
+      else this.#repair(built.blocking!);
+      return;
+    }
+    const ws = this.#ws!;
+    const batch = built.batch!;
+    this.#host.apply(built);
+    this.#slot = { gen: ws.conn.gen, client: batch.updates[0].clientID, upTo: batch.updates[batch.updates.length - 1].seq };
+    try {
+      ws.socket.send(JSON.stringify(batch));
+    } catch {
+      this.#redial("backoff");
     }
   }
 
-  /// An update whose intermediate text is over the budget: replace an
-  /// unsent run once its record and T are proved stored, distrust a sent
-  /// one once its record is proved, or hold it and say so.
-  #repair(blocking: UpdateId): void {
+  /// The next batch of the head run within `bounds`: the one planning both transports share. An update whose text is over the budget, or under a proved spent bound, is repaired, and the queue planned again, or its block is named; null when nothing can go. An update too large for a socket frame comes back to the socket's caller; on the sync route, the last resort, its block is named.
+  #build(via: Via, bounds: () => PushBounds): Built | null {
+    for (let tries = 0; tries < 2; tries += 1) {
+      const built = buildPushBatch(this.#host.replica(), bounds());
+      if (built.outcome === "sent" || (built.outcome === "too-large-frame" && via === "ws")) return built;
+      if (built.outcome === "none") return null;
+      if (!this.#repair(built.blocking!)) return null;
+    }
+    return null;
+  }
+
+  /// An update whose intermediate text is over the budget: replace an unsent run once its record and T are proved stored, distrust a sent or inherited one once its record is proved, or hold it and say so. True when the run was replaced, so the queue can be planned again.
+  #repair(blocking: UpdateId): boolean {
     const max = this.#host.maxEditableBytes;
     let plan = planOversizeRepair(this.#host.replica(), max, this.#host.freshClientId());
     if (plan.kind === "rekey") {
@@ -622,30 +684,44 @@ class Pump implements ReplicaPump {
     }
     // A proof that failed is tried again when its timer runs out, not on
     // every keystroke: each try writes storage. The block it set stands.
-    if ((plan.kind === "replace" || plan.kind === "distrust") && this.#timers.has("proof-retry")) return;
+    if ((plan.kind === "replace" || plan.kind === "distrust") && this.#timers.has("proof-retry")) return false;
     switch (plan.kind) {
       case "replace": {
-        if (!this.#host.proveSpent(plan.spent.id, plan.spent.upTo)) return this.#unproved("unproved-spent", blocking);
-        if (!this.#host.storeNow()) return this.#unproved("unproved-store", blocking);
+        if (!this.#proveSpent(plan.spent, blocking)) return false;
+        if (!this.#host.storeNow()) {
+          this.#unproved("unproved-store", blocking);
+          return false;
+        }
         // The store may have installed a step of its own: plan again on the
         // replica as it is now, for the same numbers.
         const again = planOversizeRepair(this.#host.replica(), max, this.#host.freshClientId());
-        if (again.kind !== "replace" || again.spent.id !== plan.spent.id || again.spent.upTo !== plan.spent.upTo) return;
+        if (again.kind !== "replace" || again.spent.id !== plan.spent.id || again.spent.upTo !== plan.spent.upTo) return false;
         this.#sizeBlock = null;
         this.#host.apply(again.step);
         this.#rekick = true;
-        return;
+        return true;
       }
       case "distrust":
-        if (!this.#host.proveSpent(plan.spent.id, plan.spent.upTo)) return this.#unproved("unproved-spent", blocking);
+        if (!this.#proveSpent(plan.spent, blocking)) return false;
         this.#sizeBlock = null;
         // The drive reattaches for the snapshot a distrusted run needs.
         this.#host.apply(distrust(this.#host.replica(), [plan.spent.id]));
         this.#rekick = true;
-        return;
+        return false;
       default:
         this.#blockSize("over-budget", blocking);
+        return false;
     }
+  }
+
+  /// A repair takes effect only once the spent record for its numbers is written and read back; until then its block says so. A proved record also bars those numbers from every later push on either transport, before anything else can fail, so a store that fails next and a rebase that brings the run back under the budget cannot send them.
+  #proveSpent(spent: Spent, blocking: UpdateId): boolean {
+    if (!this.#host.proveSpent(spent.id, spent.upTo)) {
+      this.#unproved("unproved-spent", blocking);
+      return false;
+    }
+    this.#host.apply(markSpent(this.#host.replica(), spent));
+    return true;
   }
 
   #blockSize(reason: SizeBlock, entry: UpdateId): void {
@@ -664,8 +740,47 @@ class Pump implements ReplicaPump {
     if (!queued) this.#sizeBlock = null;
   }
 
+  #sizeBlocked(): SizeBlock | null {
+    return this.#sizeBlock?.reason ?? (this.#serverTooLarge ? "over-budget" : null);
+  }
+
   #wsBounds(): PushBounds {
     return { maxEditableBytes: this.#host.maxEditableBytes, target: WS_TARGET, ceiling: WS_CEILING, wrap: (push) => JSON.stringify(push) };
+  }
+
+  /// A sync request is measured whole, as sent: the body around the push, sized for the attach it would make now.
+  #syncBounds(fields: SyncFields, flush: boolean): PushBounds {
+    const preview = beginAttach(this.#host.replica()).query;
+    return {
+      maxEditableBytes: this.#host.maxEditableBytes,
+      target: HTTP_LIMIT,
+      ceiling: HTTP_LIMIT,
+      wrap: (p) => JSON.stringify(syncBody(fields, preview, p, flush)),
+    };
+  }
+
+  /// Whether a record failure's retry deadline still holds automatic pushes back, on either transport. Its timer kicks the pump when it runs out, and is armed again here after a freeze cleared it.
+  #pushHeld(): boolean {
+    const at = this.#pushRetryAt;
+    if (at === null) return false;
+    const left = at - this.#clock.now();
+    if (left <= 0) {
+      this.#pushRetryAt = null;
+      return false;
+    }
+    if (!this.#timers.has("push-retry")) this.#arm("push-retry", left, null, () => {});
+    return true;
+  }
+
+  /// A record failure stands until the work that failed is durably confirmed or settled (its echo, a receipt, a reset that settles it), whatever the pacing answers say: then no update of its run through the failed push's last number is queued, and no question holds the work.
+  #clearSettledFailure(): void {
+    const failed = this.#recordFailure;
+    if (failed === null) return;
+    const r = this.#host.replica();
+    if (r.question !== null || queueOf(r).some((u) => u.client === failed.client && u.seq <= failed.upTo)) return;
+    this.#recordFailure = null;
+    this.#pushRetryAt = null;
+    this.#pushDelay = PUSH_RETRY_MIN_MS;
   }
 
   // The socket.
@@ -676,6 +791,7 @@ class Pump implements ReplicaPump {
   #dial(): void {
     if (!this.#canSend()) return;
     this.#invalidate();
+    this.#wsDue = false;
     const gen = ++this.#generation;
     const query = beginAttach(this.#host.replica()).query;
     const conn: Conn = { via: "ws", gen, phase: "hello", query };
@@ -714,16 +830,16 @@ class Pump implements ReplicaPump {
     else this.#scheduleWs();
   }
 
-  /// Inbound quiet while work is pending: retire the socket and dial again,
-  /// and after two quiet sockets in a row try the sync route instead. Only
-  /// a socket can be quiet; an exchange has its own timeout, and a retry in
-  /// backoff dials when it is due.
+  /// Inbound quiet while work is pending: retire the socket and dial again, and once two such redials in a row have gone quiet too, try the sync route instead. Only a socket can be quiet; an exchange has its own timeout, and a retry in backoff dials when it is due.
   #silent(): void {
     if (this.#ws === null || !this.#canSend()) return;
-    this.#silentRedials += 1;
     this.#invalidate();
-    if (this.#silentRedials >= 2) this.#exchange("fallback", null);
-    else this.#dial();
+    if (this.#silentRedials >= SILENT_REDIALS) {
+      this.#exchange("fallback", null);
+      return;
+    }
+    this.#silentRedials += 1;
+    this.#dial();
   }
 
   /// A continuation that arrives while the host is frozen fences its
@@ -737,15 +853,25 @@ class Pump implements ReplicaPump {
   // Frames, from either transport.
 
   #frame(conn: Conn, frame: unknown): void {
-    // Only a frame that passes its guards proves the attempt is alive.
+    // Only a frame that passed its guards and was handled proves the attempt alive; one that ends the attempt proves nothing for the next.
     if (this.#handle(conn, frame)) this.#disarm("silence");
   }
 
   #handle(conn: Conn, f: unknown): boolean {
-    if (conn.phase === "hello") return this.#hello(conn, f);
     if (!isRecord(f) || typeof f.type !== "string") return this.#invalid(conn);
+    // Every hello proves both caps, in any phase: a later one that lacks either stops the load as a first one would. A capability is never carried over from an earlier hello.
+    if (f.type === "hello") {
+      const caps = capsOf(f);
+      if (caps === null || !REQUIRED_CAPS.every((cap) => caps.includes(cap))) {
+        this.#stopAs("older-server");
+        return true;
+      }
+      return conn.phase === "hello" ? this.#hello(conn, caps) : this.#invalid(conn);
+    }
+    if (conn.phase === "hello") return this.#invalid(conn);
     switch (f.type) {
       case "moved":
+        if (!isMovedFrame(f)) return this.#invalid(conn);
         this.#stopAs("moved");
         return true;
       case "removed":
@@ -757,22 +883,14 @@ class Pump implements ReplicaPump {
     return conn.phase === "answer" ? this.#answer(conn, f) : this.#live(conn, f);
   }
 
-  /// Each attempt proves both caps on its own hello: a capability is never
-  /// carried over from an earlier connection.
-  #hello(conn: Conn, f: unknown): boolean {
-    if (!isRecord(f) || f.type !== "hello") return this.#invalid(conn);
-    const caps = Array.isArray(f.caps) ? f.caps.filter((c): c is string => typeof c === "string") : null;
-    if (caps === null || !REQUIRED_CAPS.every((cap) => caps.includes(cap))) {
-      this.#stopAs("older-server");
-      return true;
-    }
+  #hello(conn: Conn, caps: readonly string[]): boolean {
     if (conn.query !== undefined) {
       const attach = beginAttach(this.#host.replica());
       // The server registered the identity the socket opened with; one the
       // replica no longer names would answer for neither.
       if (JSON.stringify(attach.query) !== JSON.stringify(conn.query)) {
         this.#drop(conn, "now");
-        return true;
+        return false;
       }
       this.#host.apply(attach);
     }
@@ -793,13 +911,12 @@ class Pump implements ReplicaPump {
         return this.#resync(conn);
       case "mismatch":
         this.#drop(conn, "now");
-        return true;
+        return false;
       case "stopped":
         this.#halt();
         return true;
-      case "ignored":
-        return this.#invalid(conn);
     }
+    if (!ANSWERED.has(step.outcome)) return this.#invalid(conn);
     this.#answered(conn, f);
     return true;
   }
@@ -808,18 +925,20 @@ class Pump implements ReplicaPump {
     conn.phase = "live";
     this.#resyncs = 0;
     this.#attachDelay = ATTACH_RETRY_MIN_MS;
+    this.#serverTooLarge = false;
     if (conn.via === "ws") {
       this.#silentRedials = 0;
       this.#wsDelay = WS_RETRY_MIN_MS;
+      this.#syncLed = false;
     }
+    const ex = this.#http?.conn === conn ? this.#http : null;
+    if (f.type === "updates" && ex !== null) ex.resumed = true;
     if (f.type === "snapshot") {
       if (typeof f.conflicted === "boolean") this.#conflict = f.conflicted;
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
       this.#markPushAnswered(conn, false);
     }
-    const r = this.#host.replica();
-    if (!hasWork(r) && r.question === null) this.#recordFailure = null;
   }
 
   #live(conn: Conn, f: Record<string, unknown>): boolean {
@@ -827,10 +946,17 @@ class Pump implements ReplicaPump {
       case "updates": {
         const step = receiveUpdates(this.#host.replica(), f as unknown as UpdatesFrame);
         this.#host.apply(step);
-        if (step.outcome === "resync") return this.#resync(conn);
-        if (step.outcome === "mismatch") this.#drop(conn, "now");
-        else if (step.outcome === "stopped") this.#halt();
-        return true;
+        switch (step.outcome) {
+          case "resync":
+            return this.#resync(conn);
+          case "mismatch":
+            this.#drop(conn, "now");
+            return false;
+          case "stopped":
+            this.#halt();
+            return true;
+        }
+        return STEPPED.has(step.outcome) ? true : this.#invalid(conn);
       }
       case "push-ok":
       case "push-stale":
@@ -841,7 +967,7 @@ class Pump implements ReplicaPump {
         if (!isFlushFrame(f)) return this.#invalid(conn);
         if (f.error !== undefined) this.#flushError = f.error;
         else if (!f.dirty) this.#flushError = null;
-        if (this.#http?.conn === conn) this.#http.lastFlush = f;
+        if (this.#http?.conn === conn) this.#flushIn(this.#http, f);
         return true;
       case "conflict":
         if (!isConflictFrame(f)) return this.#invalid(conn);
@@ -850,20 +976,39 @@ class Pump implements ReplicaPump {
       case "closed":
         if (!isClosedFrame(f)) return this.#invalid(conn);
         this.#drop(conn, "backoff");
-        return true;
-      case "hello":
+        return false;
+      case "cursor":
+        return isCursorFrame(f) ? true : this.#invalid(conn);
+      case "cursor-gone":
+        return isVersion(f.id) ? true : this.#invalid(conn);
       case "snapshot":
         return this.#invalid(conn);
       default:
-        // Presence frames and any a later server adds carry nothing here.
-        return true;
+        // A frame a later server adds carries nothing here, and proves nothing either.
+        return false;
     }
   }
 
+  /// An exchange's flush frames in the order its request asked for them: a resume's own flush state comes first, then the push's reply, and only a flush after both can be the forced final one.
+  #flushIn(ex: Exchange, f: FlushFrame): void {
+    if (ex.pushed && !ex.pushAnswered) return;
+    if (ex.resumed && !ex.stateRead) {
+      ex.stateRead = true;
+      return;
+    }
+    ex.final = f;
+  }
+
   #pushAnswer(conn: Conn, f: PushOkFrame | PushStaleFrame | PushFailedFrame): boolean {
+    const step = noteServerFrame(this.#host.replica(), f);
+    // A reply at a position no page can name stops the load whether or not a push is in flight.
+    if (step.outcome === "stopped") {
+      this.#host.apply(step);
+      this.#halt();
+      return true;
+    }
     const slot = this.#slot;
     if (slot === null || slot.gen !== conn.gen) return this.#invalid(conn);
-    const step = noteServerFrame(this.#host.replica(), f);
     this.#host.apply(step);
     if (step.outcome === "resync") return this.#resync(conn);
     const r = this.#host.replica();
@@ -875,22 +1020,23 @@ class Pump implements ReplicaPump {
       this.#slot = null;
       this.#markPushAnswered(conn, false);
       this.#pushDelay = PUSH_RETRY_MIN_MS;
-      this.#recordFailure = null;
+      this.#pushRetryAt = null;
       return true;
     }
     this.#slot = null;
     if (f.type === "push-stale") {
       this.#markPushAnswered(conn, false);
       // Short of the head the stale reply names, only a reattach catches up.
-      if (targetVersion(r) < f.version) this.#drop(conn, "backoff");
+      if (targetVersion(r) < f.version) {
+        this.#drop(conn, "backoff");
+        return false;
+      }
       return true;
     }
     this.#markPushAnswered(conn, true);
-    this.#recordFailure = f.message;
-    // The queue, its sent bound and the socket stay; the retry waits on one
-    // timer that no kick can cut short. An exchange ends here anyway, and
-    // the socket that follows it is paced by its own backoff.
-    if (conn.via === "ws") this.#arm("push-retry", this.#pushDelay, conn.gen, () => {});
+    this.#recordFailure = { message: f.message, client: slot.client, upTo: slot.upTo };
+    // The queue, its sent bound and the transport stay. One deadline holds the retry back on both transports, through any change of transport, and no kick cuts it short.
+    this.#pushRetryAt = this.#clock.now() + this.#pushDelay;
     this.#pushDelay = Math.min(this.#pushDelay * 2, PUSH_RETRY_MAX_MS);
     return true;
   }
@@ -899,11 +1045,13 @@ class Pump implements ReplicaPump {
     const ex = this.#http;
     if (ex === null || ex.conn !== conn) return;
     ex.pushAnswered = true;
+    // The push's reply comes after the attach's own flush state.
+    ex.stateRead = true;
     if (failed) ex.pushFailed = true;
   }
 
   #error(conn: Conn, f: Record<string, unknown>): boolean {
-    if (!isErrorFrame(f)) return this.#invalid(conn);
+    if (!isErrorFrame(f) || typeof f.message !== "string") return this.#invalid(conn);
     // The reason alone decides; the message is for people.
     const reason = f.reason;
     switch (reason) {
@@ -919,16 +1067,17 @@ class Pump implements ReplicaPump {
         // client, not by a resend.
         this.#host.apply(noteError(this.#host.replica(), reason));
         this.#drop(conn, "now");
-        return true;
+        return false;
     }
     this.#host.apply(noteError(this.#host.replica(), reason));
     if (reason === "malformed-frame" || reason === "bad-changeset") this.#host.apply(requestSnapshot(this.#host.replica()));
+    // The document is larger than the server keeps live: named as a size block, so the tab offers its copy and download, while the attach is tried again in backoff.
+    if (reason === "doc-too-large") this.#serverTooLarge = true;
     this.#drop(conn, "backoff");
-    return true;
+    return false;
   }
 
-  /// A refused attach proves nothing about the file: only the file route's
-  /// own 404, for this load, proves it is gone.
+  /// A refused attach proves nothing about the file: only the file route's own 404, for this load, proves it is gone. The probe counts as outstanding work until it answers.
   #attachFailed(): void {
     this.#host.apply(noteError(this.#host.replica(), "attach-failed"));
     const ex = this.#http;
@@ -936,10 +1085,12 @@ class Pump implements ReplicaPump {
     if (ex !== null) ex.save = null;
     this.#invalidate();
     const gen = this.#generation;
-    this.#probe = { gen, save };
+    const controller = new AbortController();
+    const timer = this.#clock.setTimeout(() => this.#continue(gen, () => this.#probed("unknown")), PROBE_TIMEOUT_MS);
+    this.#probe = { gen, save, controller, timer };
     let probe: Promise<ProbeResult>;
     try {
-      probe = this.#host.probeFile();
+      probe = this.#host.probeFile(controller.signal);
     } catch {
       probe = Promise.resolve("unknown");
     }
@@ -950,17 +1101,25 @@ class Pump implements ReplicaPump {
   }
 
   #probed(found: ProbeResult): void {
-    const save = this.#probe?.save ?? null;
+    const probe = this.#probe;
+    // An answer after the deadline finds the probe already ended.
+    if (probe === null) return;
     this.#probe = null;
+    this.#endProbe(probe);
     if (found === "absent") {
       this.#enterMissing();
-      save?.resolve("missing");
+      probe.save?.resolve("missing");
       return;
     }
-    save?.resolve("unknown");
+    probe.save?.resolve("unknown");
     if (!this.#canSend()) return;
     this.#arm("attach-retry", this.#attachDelay, this.#generation, () => this.#dial());
     this.#attachDelay = Math.min(this.#attachDelay * 2, ATTACH_RETRY_MAX_MS);
+  }
+
+  #endProbe(probe: Probe): void {
+    this.#clock.clearTimeout(probe.timer);
+    probe.controller.abort();
   }
 
   #resync(conn: Conn): boolean {
@@ -993,19 +1152,30 @@ class Pump implements ReplicaPump {
     else if (next === "backoff") this.#scheduleWs();
   }
 
+  /// Arms the socket's retry in backoff, unless one is already on its way: exchanges in a row never push it further out.
   #scheduleWs(): void {
-    if (!this.#canSend()) return;
-    this.#arm("ws-retry", this.#wsDelay, this.#generation, () => this.#dial());
+    if (!this.#canSend() || this.#timers.has("ws-retry")) return;
+    this.#armWsRetry(this.#clock.now() + this.#wsDelay);
     this.#wsDelay = Math.min(this.#wsDelay * 2, WS_RETRY_MAX_MS);
+  }
+
+  #armWsRetry(at: number): void {
+    this.#arm("ws-retry", Math.max(0, at - this.#clock.now()), null, () => this.#retryWs());
+    this.#wsRetryAt = at;
+  }
+
+  /// The socket's retry came due. It never cuts an exchange short: the socket dials when that exchange ends.
+  #retryWs(): void {
+    if (this.#http !== null) {
+      this.#wsDue = true;
+      return;
+    }
+    if (this.#ws === null && this.#probe === null) this.#dial();
   }
 
   // The sync route.
 
-  /// One finite attach over `POST /api/doc/sync`. It carries a push only
-  /// from a proven attachment at head (a live socket's, or the one a
-  /// complete exchange left), and selects and marks the prefix before
-  /// `beginAttach` clears that attachment. A carry that cannot fit answers
-  /// false and changes nothing.
+  /// One finite attach over `POST /api/doc/sync`. It carries a push only from a proven attachment at head (a live socket's, or the one a whole exchange left), planned as the socket plans one, and selects and marks the prefix before `beginAttach` clears that attachment. A push in flight leaves its outcome open, so the exchange attaches only and settles it by echo or receipt; a record failure's deadline holds back every carry but an explicit Save's. A carry that cannot go answers false and starts nothing. A socket retry armed before it stays armed.
   #exchange(kind: "fallback" | "carry" | "save", save: SaveRun | null): boolean {
     if (!this.#canSend()) {
       save?.resolve(this.#haltVerdict() ?? "unavailable");
@@ -1014,22 +1184,17 @@ class Pump implements ReplicaPump {
     const fields = this.#net.syncFields();
     const flush = kind === "save";
     let push: PushFrame | null = null;
-    if (this.#provenAtHead()) {
-      const r = this.#host.replica();
-      const preview = beginAttach(r).query;
-      const built = buildPushBatch(r, {
-        maxEditableBytes: this.#host.maxEditableBytes,
-        target: HTTP_LIMIT,
-        ceiling: HTTP_LIMIT,
-        wrap: (p) => JSON.stringify(syncBody(fields, preview, p, flush)),
-      });
-      if (built.outcome === "sent") {
+    if (this.#slot === null && (kind === "save" || !this.#pushHeld())) {
+      const built = this.#build("http", () => this.#syncBounds(fields, flush));
+      if (built !== null) {
         this.#host.apply(built);
         push = built.batch;
       }
     }
     if (kind === "carry" && push === null) return false;
+    const retryAt = this.#wsRetryAt;
     this.#invalidate();
+    if (retryAt !== null) this.#armWsRetry(retryAt);
     const gen = ++this.#generation;
     const attach = beginAttach(this.#host.replica());
     this.#host.apply(attach);
@@ -1040,10 +1205,13 @@ class Pump implements ReplicaPump {
       controller,
       timer: null,
       pushed: push !== null,
+      flush,
       save,
+      resumed: false,
+      stateRead: false,
       pushAnswered: false,
       pushFailed: false,
-      lastFlush: null,
+      final: null,
     };
     ex.timer = this.#clock.setTimeout(() => this.#continue(gen, () => this.#endExchange(ex, "unknown", "backoff")), SYNC_TIMEOUT_MS);
     this.#http = ex;
@@ -1063,26 +1231,15 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// The engine's attachment is the proof: a live socket's answer, or a
-  /// complete exchange's (see `#endExchange`), made it, with both caps on
-  /// its own hello; every doubtful ending and every registration of another
-  /// attempt clears it, and `buildPushBatch` carries nothing without it. A
-  /// push in flight leaves its outcome open, so the exchange attaches only
-  /// and settles it by echo or receipt.
-  #provenAtHead(): boolean {
-    return this.#slot === null;
-  }
-
   #replied(ex: Exchange, res: SyncReply): void {
     if (this.#fenced()) return;
     const { status, body } = res;
     if (status === 200 && isSyncResponse(body)) {
-      this.#syncOkAt = this.#clock.now();
       this.#exchangeRefused = null;
-      this.#arm("sync-fresh", SILENCE_MS, null, () => {});
       for (const frame of body.frames) {
         if (this.#http !== ex) return;
-        ex.lastFlush = null;
+        // Only the reply's last frame can be its final flush.
+        ex.final = null;
         this.#frame(ex.conn, frame);
       }
       this.#endExchange(ex, "complete", "backoff");
@@ -1106,11 +1263,12 @@ class Pump implements ReplicaPump {
     this.#endExchange(ex, "unknown", "backoff");
   }
 
-  /// An exchange is a finite attachment. A complete reply whose answer
-  /// attached at head, with any push it carried answered or skipped by a
-  /// reset, leaves that attachment proven, so the next exchange can carry
-  /// the prefix even when no socket ever opens. Anything less detaches: a
-  /// push it left unanswered is settled by the next attach.
+  /// The reply answered all its request asked, in order: the attach, the push it carried (or a reset that skipped it) and, unless a failed push suppressed it, the forced final flush.
+  #whole(ex: Exchange): boolean {
+    return ex.conn.phase === "live" && (!ex.pushed || ex.pushAnswered) && (!ex.flush || ex.pushFailed || ex.final !== null);
+  }
+
+  /// An exchange is a finite attachment. A complete reply that answered all its request asked leaves its attachment proven, so the next exchange can carry the prefix even when no socket ever opens, and leaves the sync route the transport that last answered. Anything less detaches: a push it left unanswered is settled by the next attach.
   #endExchange(ex: Exchange, ending: Ending, next: Next): void {
     if (this.#http !== ex) return;
     this.#http = null;
@@ -1118,12 +1276,15 @@ class Pump implements ReplicaPump {
     this.#clock.clearTimeout(ex.timer);
     ex.controller.abort();
     if (this.#slot?.gen === ex.conn.gen) this.#slot = null;
-    const proven = ending === "complete" && ex.conn.phase === "live" && !(ex.pushed && !ex.pushAnswered);
+    const proven = ending === "complete" && this.#whole(ex);
     if (!proven) this.#host.apply(noteDetached(this.#host.replica()));
+    this.#syncLed = proven;
     if (ex.save !== null) ex.save.resolve(this.#verdict(ex, ending));
     if (this.#isHalted() || this.#saveWaiting !== null) return;
-    // After a Save the socket comes back at once; otherwise in backoff.
-    const then = ex.save !== null && next !== "none" ? "now" : next;
+    // After a Save, or with the socket's retry come due meanwhile, the socket comes back at once; otherwise in backoff.
+    const due = this.#wsDue;
+    this.#wsDue = false;
+    const then = (ex.save !== null || due) && next !== "none" ? "now" : next;
     if (then === "now") this.#dial();
     else if (then === "backoff") this.#scheduleWs();
   }
@@ -1141,23 +1302,18 @@ class Pump implements ReplicaPump {
     this.#exchange("save", run);
   }
 
-  /// A Save's result comes from its own exchange alone: settled local work
-  /// and a final flush that is clean, or dirty with no error, which only
-  /// says something newer may be on its way to disk.
+  /// A Save's result comes from its own exchange alone: settled local work and its distinct final flush, clean, or dirty with no error, which only says something newer may be on its way to disk. A reply short of that final flush is unknown.
   #verdict(ex: Exchange, ending: Ending): SaveResult {
     const halted = this.#haltVerdict();
     if (halted !== null) return halted;
     if (ending === "refused") return "refused";
     if (ex.pushFailed) return "record-failed";
-    const final = ex.lastFlush;
+    const final = ex.final;
     if (final?.error !== undefined) return "flush-error";
-    // A reply that ends without its attach answer, or with its push neither
-    // answered nor skipped by a reset, is incomplete.
-    if (ending !== "complete" || final === null || ex.conn.phase !== "live" || (ex.pushed && !ex.pushAnswered)) {
-      return "unknown";
-    }
+    if (this.#serverTooLarge) return "blocked";
+    if (ending !== "complete" || !this.#whole(ex) || final === null) return "unknown";
     const r = this.#host.replica();
-    if (blocksPublication(r) || this.#sizeBlock !== null) return "blocked";
+    if (blocksPublication(r) || this.#sizeBlocked() !== null) return "blocked";
     if (hasWork(r)) return "unsettled";
     return final.dirty ? "unproved-concurrent-activity" : "saved";
   }
@@ -1184,25 +1340,23 @@ class Pump implements ReplicaPump {
   #halt(): void {
     this.#halted = true;
     this.#invalidate();
-    for (const name of [...this.#timers.keys()]) this.#disarm(name);
+    this.#disarmAll();
     this.#saveWaiting?.resolve(this.#haltVerdict() ?? "stopped");
     this.#saveWaiting = null;
     this.#host.storeNow();
   }
 
-  /// Ends the current attempt, whichever transport it is on: a later
-  /// callback of it finds a newer generation. A push in flight stays marked
-  /// sent in the engine, and the next attach settles it. Only an attempt
-  /// the server registered detaches the replica: a socket that never got
-  /// its hello changed nothing, and a proven attachment outlives it.
+  /// Ends the current attempt, whichever transport it is on, and any probe: a later callback of either finds a newer generation. A push in flight stays marked sent in the engine, and the next attach settles it. Only an attempt the server registered detaches the replica: a socket that never got its hello changed nothing, and a proven attachment outlives it.
   #invalidate(detach = true): void {
     this.#generation += 1;
     this.#disarm("ws-retry");
     this.#disarm("attach-retry");
-    this.#disarm("push-retry");
     const probe = this.#probe;
-    this.#probe = null;
-    probe?.save?.resolve(this.#haltVerdict() ?? "unknown");
+    if (probe !== null) {
+      this.#probe = null;
+      this.#endProbe(probe);
+      probe.save?.resolve(this.#haltVerdict() ?? "unknown");
+    }
     this.#slot = null;
     let registered = false;
     const ws = this.#ws;
@@ -1233,26 +1387,29 @@ class Pump implements ReplicaPump {
     const id = this.#clock.setTimeout(() => {
       if (this.#timers.get(name) !== id) return;
       this.#timers.delete(name);
+      if (name === "ws-retry") this.#wsRetryAt = null;
       this.#continue(gen, fn);
     }, ms);
     this.#timers.set(name, id);
   }
 
   #disarm(name: TimerName): void {
+    if (name === "ws-retry") this.#wsRetryAt = null;
     if (!this.#timers.has(name)) return;
     this.#clock.clearTimeout(this.#timers.get(name));
     this.#timers.delete(name);
   }
 
-  /// One clock from the first pending work, including before any socket
-  /// opens. Only inbound frames restart it (by disarming it, so this arms a
-  /// fresh one); typing, sending and opening never do. Work the pump holds
-  /// back itself, behind a push backoff or a size block, waits on nothing
-  /// from the server, so it counts only while a push is in flight: a quiet
-  /// server there is no reason to give up a socket that answered.
+  #disarmAll(): void {
+    for (const name of [...this.#timers.keys()]) this.#disarm(name);
+    this.#wsDue = false;
+  }
+
+  /// One clock from the first pending work, including before any socket opens. Only a valid inbound frame for the current attempt restarts it (by disarming it, so this arms a fresh one); typing, sending, opening and an invalid frame never do. Work the pump holds back itself, behind a push deadline or a size block, waits on nothing from the server, so it counts only while a push is in flight: a quiet server there is no reason to give up a socket that answered.
   #syncSilence(): void {
     const r = this.#host.replica();
-    const heldBack = this.#sizeBlock !== null || this.#timers.has("push-retry");
+    const pushWaits = this.#pushRetryAt !== null && this.#clock.now() < this.#pushRetryAt;
+    const heldBack = this.#sizeBlocked() !== null || pushWaits;
     const pending = this.#slot !== null || this.#saveOpen() || (hasWork(r) && !heldBack);
     if (!pending || !this.#started || this.#isHalted() || this.#isFrozen()) {
       this.#disarm("silence");
@@ -1284,26 +1441,29 @@ class Pump implements ReplicaPump {
     return this.#ws?.conn.phase === "live" || this.#http !== null;
   }
 
+  /// A file probe out leaves the text unchecked, so it counts with the rest.
   #outstanding(r: Replica): boolean {
     return hasWork(r) || r.question !== null || r.pendingReset || r.poisoned || r.distrusted.size > 0 ||
-      r.stopped !== null || this.#halted || this.#missing || this.#saveOpen();
+      r.stopped !== null || this.#halted || this.#missing || this.#probe !== null || this.#saveOpen();
   }
 
   #read(): PumpReading {
     const r = this.#host.replica();
-    const failure = this.#recordFailure !== null || this.#flushError !== null || this.#conflict || this.#sizeBlock !== null;
-    const syncFresh = this.#syncOkAt !== null && this.#clock.now() - this.#syncOkAt < SILENCE_MS;
-    const usable = this.#ws?.conn.phase === "live" || syncFresh;
+    const sizeBlocked = this.#sizeBlocked();
+    const failure = this.#recordFailure !== null || this.#flushError !== null || this.#conflict || sizeBlocked !== null;
+    // Live protocol progress on either leg: a socket that answered its attach, the sync route while it is the transport that last answered, or this pump's own Save exchange on its way.
+    const usable = this.#ws?.conn.phase === "live" || this.#syncLed || this.#http?.save != null;
     const status = !this.#outstanding(r) && !failure ? "saved" : usable ? "unsaved" : "offline";
     return {
       status,
-      recordFailure: this.#recordFailure,
+      recordFailure: this.#recordFailure?.message ?? null,
       flushError: this.#flushError,
       conflict: this.#conflict,
       stop: r.stopped,
       missing: this.#missing,
-      sizeBlocked: this.#sizeBlock?.reason ?? null,
+      sizeBlocked,
       exchangeRefused: this.#exchangeRefused,
+      numberingHeld: r.heldInput !== null,
     };
   }
 }

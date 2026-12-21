@@ -48,9 +48,57 @@ describe("a refused attach", () => {
     expect(t.host.probes).toHaveLength(1);
     expect(t.host.r.poisoned).toBe(false);
     type(t, "c");
-    t.clock.advance(60_000);
+    t.clock.advance(7999);
     expect(t.net.sockets).toHaveLength(1);
     expect(t.net.syncs).toHaveLength(0);
+  });
+
+  it("aborts a probe still out at its deadline, counts it unknown and attaches again on its backoff", async () => {
+    const t = refusedOverSocket();
+    const { signal } = t.host.probes[0];
+    t.clock.advance(7999);
+    expect(signal?.aborted).toBe(false);
+    t.clock.advance(1);
+    expect(signal?.aborted).toBe(true);
+    attachesAgainIn(t, 1000);
+    // An answer the deadline overtook changes nothing.
+    await probed(t, "absent");
+    expect(t.pump.reading().missing).toBe(false);
+    expect(t.host.stores).toBe(0);
+    expect(t.net.socket.closed).toBe(false);
+  });
+
+  it("keeps the tab unsettled and not saved while the probe is out, with nothing queued", async () => {
+    const t = rig();
+    t.pump.start();
+    refuse(t);
+    expect(t.pump.settledNow()).toBe(false);
+    expect(t.pump.reading().status).not.toBe("saved");
+    await probed(t, "present");
+    expect(t.pump.settledNow()).toBe(true);
+    expect(t.pump.reading().status).toBe("saved");
+  });
+
+  const ENDED: [string, (t: Rig) => void][] = [
+    ["a newer attempt", (t) => t.pump.wake({ gapMs: 4000, suspended: false })],
+    ["a freeze", (t) => t.pump.freeze()],
+    ["retirement", (t) => t.pump.retire()],
+  ];
+  for (const [name, end] of ENDED) {
+    it(`aborts the probe when ${name} ends its attempt`, () => {
+      const t = refusedOverSocket();
+      const { signal } = t.host.probes[0];
+      end(t);
+      expect(signal?.aborted).toBe(true);
+    });
+  }
+
+  it("takes nothing from a probe answered after the host's binding is gone", async () => {
+    const t = refusedOverSocket();
+    t.host.bound = false;
+    await probed(t, "absent");
+    expect(t.pump.reading().missing).toBe(false);
+    expect(t.host.stores).toBe(0);
   });
 
   it("attaches again in backoff while the file is present or its state unknown, doubling", async () => {

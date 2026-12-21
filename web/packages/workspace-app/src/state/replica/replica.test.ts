@@ -32,7 +32,9 @@ import {
 } from "./replica";
 import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { sha256Hex } from "./sha256";
-import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } from "./wire";
+import type {
+  Landed, PushFailedFrame, PushOkFrame, PushStaleFrame, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame,
+} from "./wire";
 
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
@@ -87,7 +89,7 @@ function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFr
 }
 
 function snap(doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): SnapshotFrame {
-  return { type: "snapshot", doc, version, epoch, reset, landed };
+  return { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed };
 }
 
 /// Attaches and takes an empty resume at the attach's identity.
@@ -379,6 +381,46 @@ describe("receiving", () => {
     expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
   });
 
+  describe("an entry whose changes are not in the wire's shape", () => {
+    // Each sums to the two characters the valid entry leaves S at, so a parse of it alone would fit the text.
+    const BAD = [[0.5, 1.5], [-1, 3], [[0.5, "q"], [1.5]]];
+
+    it("refuses the whole live frame, committing nothing of the entries before it", () => {
+      const r = push(edit(attached(loaded("a")), { from: 1, insert: "b" }));
+      for (const changes of BAD) {
+        const res = ok(receiveUpdates(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+        expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
+        expect(res.replica.synced).toBe(r.synced);
+        expect(res.replica.state).toBe(r.state);
+        expect(res.viewChange).toBeNull();
+        expect(replicaText(res.replica)).toBe("ab");
+      }
+    });
+
+    it("refuses a resume the same way", () => {
+      const r = ok(noteHello(ok(beginAttach(edit(attached(loaded("a")), { from: 1, insert: "b" }))).replica, ["lineage"])).replica;
+      for (const changes of BAD) {
+        const res = ok(applyResume(r, frame(1, L1, [peer(1, { from: 1, insert: "q" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect([res.replica.pendingReset, res.replica.poisoned, res.replica.attachingClient]).toEqual([true, true, "c1"]);
+        expect(res.replica.base).toEqual({ epoch: L1, version: 1 });
+        expect(replicaText(res.replica)).toBe("ab");
+      }
+    });
+
+    it("while asking, leaves theirs as it was and forces a snapshot with the outcome unknown", () => {
+      const q = asking();
+      for (const changes of BAD) {
+        const res = ok(receiveUpdates(q, frame(4, L2, [peer(1, { from: 1, insert: "c" }), { clientID: "p", changes }])));
+        expect(res.outcome, JSON.stringify(changes)).toBe("mismatch");
+        expect(res.replica.question?.theirs).toEqual(q.question?.theirs);
+        expect([res.replica.question?.unknownOutcome, res.replica.pendingReset]).toEqual([true, true]);
+      }
+    });
+  });
+
   it("skips the taken prefix of a live frame and validates the rest as one", () => {
     let r = attached(loaded("abc"));
     r = ok(receiveUpdates(r, frame(1, L1, [peer(3, { from: 3, insert: "d" }), peer(4, { from: 4, insert: "e" })]))).replica;
@@ -456,7 +498,7 @@ describe("attach answers", () => {
     const unattached = ok(applyReset(detached, snap("abc", 1, L1, "gap", 0)));
     expect(unattached.outcome).toBe("ignored");
     expect(unattached.replica).toBe(detached);
-    expect(ok(applyReset(r, { type: "snapshot", doc: "abc", version: 1, epoch: L1 } as SnapshotFrame)).outcome).toBe("resync");
+    expect(ok(applyReset(r, { type: "snapshot", path: "n.md", doc: "abc", version: 1, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [] } as SnapshotFrame)).outcome).toBe("resync");
   });
 
   it("are consumed by every snapshot row", () => {
@@ -680,6 +722,83 @@ describe("errors, detaches and stops", () => {
     const asked = ok(stopReplica(asking(), "moved"));
     expect(replicaText(asked.replica)).toBe("aX");
     expect(asked.replica.question).toBeNull();
+  });
+});
+
+describe("authority positions", () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  /// Positions no attach can name: past the safe integers, negative, fractional.
+  const UNSAFE = [MAX + 1, -1, 1.5];
+
+  it("a load at one starts stopped, keeping its text, and attaches naming no version", () => {
+    for (const version of UNSAFE) {
+      const r = loaded("abc", { epoch: L1, version });
+      expect(r.stopped, String(version)).toBe("version-overflow");
+      expect([r.base, r.synced]).toEqual([null, null]);
+      expect(replicaText(r)).toBe("abc");
+      expect(beginAttach(r).query).toEqual({ client: "c1", mtime_ns: "100" });
+    }
+    const top = loaded("abc", { epoch: L1, version: MAX });
+    expect(top.stopped).toBeNull();
+    expect(beginAttach(top).query.version).toBe(MAX);
+  });
+
+  it("a snapshot at one stops the replica with T kept", () => {
+    const r = ok(beginAttach(edit(attached(loaded("a")), { from: 1, insert: "X" }))).replica;
+    for (const version of UNSAFE) {
+      const res = ok(applyReset(r, snap("b", version, L1, "gap", 0)));
+      expect(res.outcome, String(version)).toBe("stopped");
+      expect(res.replica.stopped).toBe("version-overflow");
+      expect(replicaText(res.replica)).toBe("aX");
+    }
+  });
+
+  it("an updates frame at one stops the replica, live or as a resume", () => {
+    const live = edit(attached(loaded("a")), { from: 1, insert: "X" });
+    const resuming = ok(noteHello(ok(beginAttach(live)).replica, ["lineage"])).replica;
+    for (const version of UNSAFE) {
+      for (const res of [ok(receiveUpdates(live, frame(version, L1, []))), ok(applyResume(resuming, frame(version, L1, [])))]) {
+        expect(res.outcome, String(version)).toBe("stopped");
+        expect(res.replica.stopped).toBe("version-overflow");
+        expect(replicaText(res.replica)).toBe("aX");
+      }
+    }
+  });
+
+  it("a frame that would step past the last safe position stops the replica before any entry lands", () => {
+    // At the last safe position by a snapshot, one more entry is past it.
+    const at = ok(applyReset(ok(beginAttach(attached(loaded("a")))).replica, snap("a", MAX, L1, "gap", 0)));
+    expect(at.replica.base).toEqual({ epoch: L1, version: MAX });
+    const over = ok(receiveUpdates(at.replica, frame(MAX, L1, [peer(1, { from: 1, insert: "!" })])));
+    expect(over.outcome).toBe("stopped");
+    expect(over.replica.stopped).toBe("version-overflow");
+    expect(replicaText(over.replica)).toBe("a");
+
+    // One below it, a resume of two entries is past it and a resume of one reaches it.
+    const below = ok(noteHello(ok(beginAttach(loaded("a", { epoch: L1, version: MAX - 1 }))).replica, ["lineage"])).replica;
+    const entries = [peer(1, { from: 1, insert: "!" }), peer(2, { from: 2, insert: "?" })];
+    const two = ok(applyResume(below, frame(MAX - 1, L1, entries)));
+    expect([two.outcome, two.replica.stopped, replicaText(two.replica)]).toEqual(["stopped", "version-overflow", "a"]);
+    const one = ok(applyResume(below, frame(MAX - 1, L1, entries.slice(0, 1))));
+    expect([one.outcome, one.replica.stopped, replicaText(one.replica)]).toEqual(["resumed", null, "a!"]);
+    expect(one.replica.base).toEqual({ epoch: L1, version: MAX });
+  });
+
+  it("a push reply at one stops the replica, in any lineage", () => {
+    const r = push(edit(attached(loaded("a")), { from: 1, insert: "X" }));
+    const replies: (PushOkFrame | PushStaleFrame | PushFailedFrame)[] = [
+      { type: "push-ok", version: MAX + 1, epoch: L1 },
+      { type: "push-stale", version: -1, epoch: L1 },
+      { type: "push-failed", version: 1.5, epoch: L1, message: "x" },
+      { type: "push-ok", version: MAX + 1, epoch: L2 },
+    ];
+    for (const f of replies) {
+      const res = ok(noteServerFrame(r, f));
+      expect(res.outcome, JSON.stringify(f)).toBe("stopped");
+      expect(res.replica.stopped).toBe("version-overflow");
+      expect(replicaText(res.replica)).toBe("aX");
+    }
+    expect(ok(noteServerFrame(r, { type: "push-ok", version: MAX, epoch: L1 })).outcome).toBe("ignored");
   });
 });
 

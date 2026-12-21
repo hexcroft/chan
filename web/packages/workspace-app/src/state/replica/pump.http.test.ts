@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   echo,
+  edit,
   flushFrame,
   hello,
   holdsStop,
@@ -85,9 +86,10 @@ describe("the reply", () => {
     expect(text(t)).toBe("XaYbc");
     expect(t.host.r.base).toEqual({ epoch: L1, version: 3 });
     expect(seqs(t)).toEqual([1, 2]);
-    // A complete answer leaves its attachment standing, proven.
-    expect([t.host.r.attachingClient, t.host.r.attachedClient, t.host.r.lineageServer]).toEqual([null, "c1", true]);
-    socketReturnsIn(t, 1000);
+    // A complete answer leaves its attachment standing, proven: the next exchange carries both edits from it at once.
+    expect(t.net.syncs).toHaveLength(2);
+    expect(t.net.sync.body.push).toMatchObject({ version: 3, updates: [{ seq: 1 }, { seq: 2 }] });
+    expect(t.host.r.held.get("c1")?.sentUpTo).toBe(2);
   });
 
   it("takes nothing from a reply that does not open with a hello", async () => {
@@ -212,6 +214,19 @@ describe("a reply overtaken", () => {
     });
   }
 
+  for (const status of [404, 401]) {
+    it(`by a newer attempt takes nothing from a late ${status}`, async () => {
+      const t = overSync();
+      const late = t.net.sync;
+      t.pump.wake({ gapMs: 4000, suspended: false });
+      late.resolve({ status, body: null });
+      await settle();
+      expect([t.host.r.stopped, t.pump.reading().exchangeRefused]).toEqual([null, null]);
+      t.net.socket.deliver(hello(), resume(1));
+      expect(t.net.socket.pushes()).toHaveLength(1);
+    });
+  }
+
   it("by a raised barrier fences the exchange and takes nothing", async () => {
     const t = overSync();
     const call = t.net.sync;
@@ -228,22 +243,21 @@ describe("a reply overtaken", () => {
   });
 });
 
-/// `b` typed, no socket ever opening, and a first exchange whose complete
-/// answer at head (a peer moved it to version 2) proves the attachment.
-async function provenOverSync(): Promise<Rig> {
+/// `b` typed, no socket ever opening, and a first exchange whose complete answer at head (a peer moved it to version 2) proves the attachment: the exchange carrying the edit starts at once, with the socket's retry armed behind it.
+async function provenOverSync(): Promise<{ t: Rig; carrying: SyncCall }> {
   const t = overSync();
   expect(t.net.sync.body.push).toBeUndefined();
   reply(t.net.sync, [hello(), resume(1, L1, [peerEntry(1, { from: 0, insert: "P" })])]);
   await settle();
-  expect([t.host.r.attachedClient, t.host.r.base]).toEqual(["c1", { epoch: L1, version: 2 }]);
-  return t;
+  expect(t.host.r.base).toEqual({ epoch: L1, version: 2 });
+  expect(t.net.syncs).toHaveLength(2);
+  return { t, carrying: t.net.sync };
 }
 
-/// The socket retry comes due after `ms` and fails before its hello, so the
-/// next exchange starts.
-function nextExchange(t: Rig, ms: number): SyncCall {
+/// Runs the clock until the pump dials a socket, which fails before its hello, so the next exchange starts.
+function socketFailsThenExchange(t: Rig): SyncCall {
   const [sockets, syncs] = [t.net.sockets.length, t.net.syncs.length];
-  t.clock.advance(ms);
+  for (let ms = 0; ms < 10_000 && t.net.sockets.length === sockets; ms += 1) t.clock.advance(1);
   expect(t.net.sockets).toHaveLength(sockets + 1);
   t.net.socket.drop();
   expect(t.net.syncs).toHaveLength(syncs + 1);
@@ -251,16 +265,38 @@ function nextExchange(t: Rig, ms: number): SyncCall {
 }
 
 describe("progress without a socket", () => {
-  it("lands an edit through the next exchange, carrying the prefix from the proven attachment at its base", async () => {
-    const t = await provenOverSync();
-    const call = nextExchange(t, 1000);
-    const push = call.body.push!;
+  it("lands an edit through the next exchange at once, carrying the prefix from the proven attachment at its base", async () => {
+    const { t, carrying } = await provenOverSync();
+    const push = carrying.body.push!;
     expect(push.updates.map((u) => u.seq)).toEqual([1]);
-    expect([call.body.epoch, call.body.version, push.epoch, push.version]).toEqual([L1, 2, L1, 2]);
-    expect(call.body.base_sha256).toBe(sha256Hex("Pa"));
-    reply(call, [hello(), resume(2), echo(push), pushOk(3)]);
+    expect([carrying.body.epoch, carrying.body.version, push.epoch, push.version]).toEqual([L1, 2, L1, 2]);
+    expect(carrying.body.base_sha256).toBe(sha256Hex("Pa"));
+    expect(t.pump.reading().status).toBe("unsaved");
+    reply(carrying, [hello(), resume(2), echo(push), pushOk(3)]);
     await settle();
     expect([seqs(t), text(t), t.pump.reading().status]).toEqual([[], "Pab", "saved"]);
+    expect(t.net.syncs).toHaveLength(2);
+  });
+
+  it("carries each later edit by an exchange at once while the sync route answers, reading unsaved however long it takes", async () => {
+    const { t, carrying } = await provenOverSync();
+    reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3)]);
+    await settle();
+    type(t, "c");
+    expect(t.net.syncs).toHaveLength(3);
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([2]);
+    t.clock.advance(5000);
+    expect(t.pump.reading().status).toBe("unsaved");
+  });
+
+  it("keeps the socket's retry in the background: due during an exchange, it dials as the exchange ends", async () => {
+    const { t, carrying } = await provenOverSync();
+    t.clock.advance(1000);
+    expect(t.net.sockets).toHaveLength(1);
+    reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3)]);
+    await settle();
+    expect(t.net.sockets).toHaveLength(2);
+    expect(t.net.socket.query).toMatchObject({ client: "c1", version: 3 });
   });
 
   const DOUBTFUL: [string, (t: Rig, c: SyncCall) => void][] = [
@@ -270,27 +306,28 @@ describe("progress without a socket", () => {
     ["a reply that leaves its push unanswered", (_t, c) => reply(c, [hello(), resume(2)])],
   ];
   for (const [name, lose] of DOUBTFUL) {
-    it(`attaches only after ${name} on a carrying exchange`, async () => {
-      const t = await provenOverSync();
-      const carrying = nextExchange(t, 1000);
+    it(`attaches only, at the socket's pace, after ${name} on a carrying exchange`, async () => {
+      const { t, carrying } = await provenOverSync();
       expect(carrying.body.push).toBeDefined();
       lose(t, carrying);
       await settle();
       expect(t.host.r.attachedClient).toBeNull();
-      const next = nextExchange(t, 2000);
+      expect(t.pump.reading().status).toBe("offline");
+      expect(t.net.syncs).toHaveLength(2);
+      const next = socketFailsThenExchange(t);
       expect(next.body.push).toBeUndefined();
       expect(t.host.r.held.get("c1")?.sentUpTo).toBe(1);
     });
   }
 
   it("attaches only after a reply cut short by a frame, even with its push answered", async () => {
-    const t = await provenOverSync();
-    const carrying = nextExchange(t, 1000);
+    const { t, carrying } = await provenOverSync();
     type(t, "c");
     reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3), { type: "closed", reason: "idle" }]);
     await settle();
     expect(seqs(t)).toEqual([2]);
-    expect(nextExchange(t, 2000).body.push).toBeUndefined();
+    expect(t.net.syncs).toHaveLength(2);
+    expect(socketFailsThenExchange(t).body.push).toBeUndefined();
   });
 
   it("attaches only after a socket push was lost with its socket", () => {
@@ -303,35 +340,141 @@ describe("progress without a socket", () => {
     expect(t.net.sync.body.push).toBeUndefined();
   });
 
-  it("drops the proof at a socket's hello: a later exchange attaches only", async () => {
-    const t = await provenOverSync();
+  it("drops the proof at a socket's hello: the next exchange attaches only", async () => {
+    const { t, carrying } = await provenOverSync();
+    reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3)]);
+    await settle();
     t.clock.advance(1000);
     expect(t.host.r.attachedClient).toBe("c1");
     t.net.socket.deliver(hello());
     expect(t.host.r.attachedClient).toBeNull();
     t.net.socket.drop();
-    expect(nextExchange(t, 2000).body.push).toBeUndefined();
+    type(t, "c");
+    expect(t.net.syncs).toHaveLength(3);
+    expect(t.net.sync.body.push).toBeUndefined();
   });
 
   it("hands over to a returning socket, which pushes what is left once", async () => {
-    const t = await provenOverSync();
+    const { t, carrying } = await provenOverSync();
     t.clock.advance(1000);
+    reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3)]);
+    await settle();
     const s = t.net.socket;
-    s.deliver(hello(), resume(2));
-    expect(s.lastPush()).toMatchObject({ version: 2, updates: [{ seq: 1 }] });
+    type(t, "c");
+    expect(t.net.syncs).toHaveLength(2);
+    s.deliver(hello(), resume(3));
+    expect(s.lastPush()).toMatchObject({ version: 3, updates: [{ seq: 2 }] });
     land(s);
-    expect([sentPushes(t), t.net.syncs.filter((c) => c.body.push !== undefined).length]).toEqual([1, 0]);
+    expect([sentPushes(t), t.net.syncs.filter((c) => c.body.push !== undefined).length]).toEqual([1, 1]);
     expect(t.pump.reading().status).toBe("saved");
   });
 
   it("pushes nothing again over a returning socket that an exchange already landed", async () => {
-    const t = await provenOverSync();
-    const call = nextExchange(t, 1000);
-    reply(call, [hello(), resume(2), echo(call.body.push!), pushOk(3), flushFrame(false)]);
+    const { t, carrying } = await provenOverSync();
+    reply(carrying, [hello(), resume(2), echo(carrying.body.push!), pushOk(3), flushFrame(false)]);
     await settle();
-    t.clock.advance(2000);
+    t.clock.advance(1000);
     t.net.socket.deliver(hello(), resume(3));
     expect(sentPushes(t)).toBe(0);
     expect(t.pump.reading().status).toBe("saved");
+  });
+});
+
+/// S `a` under a 4-byte budget: an update that takes the text past it and a later one that brings T back to `ab`, queued before any socket answers. The first socket fails before its hello and the sync route's first exchange answers whole.
+async function overThenBackOverSync(setup: (t: Rig) => void = () => {}): Promise<Rig> {
+  const t = rig();
+  t.host.maxEditableBytes = 4;
+  setup(t);
+  t.pump.start();
+  type(t, "xxxxxx");
+  edit(t, { from: 1, to: 7, insert: "b" });
+  expect([text(t), seqs(t)]).toEqual(["ab", [1, 2]]);
+  t.net.socket.drop();
+  reply(t.net.sync, [hello(), resume(1)]);
+  await settle();
+  return t;
+}
+
+describe("the size rules without a socket", () => {
+  it("replaces an unsent run over the budget once its record and T are stored, and carries the built update", async () => {
+    const t = await overThenBackOverSync();
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    expect(t.host.stores).toBe(1);
+    expect(seqs(t)).toEqual([3]);
+    expect(t.net.syncs).toHaveLength(2);
+    const push = t.net.sync.body.push!;
+    expect(push.updates.map((u) => u.seq)).toEqual([3]);
+    reply(t.net.sync, [hello(), resume(1), echo(push), pushOk(2)]);
+    await settle();
+    expect([seqs(t), text(t), t.pump.reading().status, t.pump.reading().sizeBlocked]).toEqual([[], "ab", "saved", null]);
+  });
+
+  it("names the block while the spent record is unproved, carrying nothing", async () => {
+    const t = await overThenBackOverSync((r) => {
+      r.host.spentOk = false;
+    });
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-spent");
+    expect(seqs(t)).toEqual([1, 2]);
+    expect(t.net.syncs).toHaveLength(1);
+    expect(t.host.r.held.get("c1")?.sentUpTo).toBe(0);
+  });
+
+  it("names T over the budget as a size block", async () => {
+    const t = rig();
+    t.host.maxEditableBytes = 4;
+    t.pump.start();
+    type(t, "xxxxxx");
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    expect(t.pump.reading().sizeBlocked).toBe("over-budget");
+    expect(t.net.syncs).toHaveLength(1);
+  });
+
+  it("never carries numbers whose spent record is proved, after a failed store and a rebase that brings the run under the budget", async () => {
+    const t = rig();
+    t.host.maxEditableBytes = 3;
+    t.host.storeOk = false;
+    t.pump.start();
+    type(t, "bbb");
+    edit(t, { from: 3, to: 4 });
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-store");
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    // A Save's answer brings a peer's deletion, after which every text of the run fits.
+    const saved = t.pump.save();
+    expect(t.net.sync.body.push).toBeUndefined();
+    reply(t.net.sync, [hello(), resume(1, L1, [peerEntry(1, { from: 0, to: 1 })]), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)]);
+    await settle();
+    expect(await saved).toBe("blocked");
+    expect(text(t)).toBe("bb");
+    t.net.socket.drop();
+    expect(t.net.sync.body.push).toBeUndefined();
+    expect(t.net.syncs.every((c) => c.body.push === undefined)).toBe(true);
+  });
+
+  it("distrusts a sent run over the budget once its record is proved, and attaches for a snapshot", async () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "xxxxxx");
+    t.net.socket.drop();
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    // The carrying exchange's push is left unanswered: sent, in doubt.
+    expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    edit(t, { from: 1, to: 7, insert: "b" });
+    t.host.maxEditableBytes = 4;
+    socketFailsThenExchange(t);
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: 2 }]);
+    expect(t.host.r.distrusted.has("c1")).toBe(true);
+    expect(t.net.sync.body).toMatchObject({ snapshot: 1 });
+    expect(t.net.sync.body.push).toBeUndefined();
   });
 });

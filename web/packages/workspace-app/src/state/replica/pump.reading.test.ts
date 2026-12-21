@@ -2,13 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   answer,
   echo,
+  errorFrame,
   flushFrame,
   hello,
+  L1,
   L2,
   land,
   live,
+  load,
   peer,
   pushFailed,
+  pushOk,
   reply,
   resume,
   rig,
@@ -17,6 +21,7 @@ import {
   type,
   type Rig,
 } from "../../__tests__/replicaPump";
+import { MAX_SEQ, type Replica } from "./replica";
 
 function status(t: Rig): string {
   return t.pump.reading().status;
@@ -43,20 +48,42 @@ describe("status", () => {
     expect(status(t)).toBe("saved");
   });
 
-  it("counts an exchange answered within 4,000 ms as a transport", async () => {
+  it("counts the sync route as the transport while it is the one that last answered, however long ago", async () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.drop();
+    expect(status(t)).toBe("offline");
+    reply(t.net.sync, [hello(), resume(1)]);
+    await settle();
+    expect(status(t)).toBe("unsaved");
+    t.clock.advance(4000);
+    expect(status(t)).toBe("unsaved");
+    // The exchange carrying the edit is lost: the route no longer counts.
+    const changes = t.host.changes;
+    t.net.sync.resolve({ status: 503, body: null });
+    await settle();
+    expect(status(t)).toBe("offline");
+    expect(t.host.changes).toBe(changes + 1);
+  });
+
+  it("counts a socket that answered after the sync route as the transport, and nothing once it closes", async () => {
     const t = rig();
     t.pump.start();
     type(t, "b");
     t.net.socket.drop();
     reply(t.net.sync, [hello(), resume(1)]);
     await settle();
+    const carried = t.net.sync;
+    t.clock.advance(1000);
+    reply(carried, [hello(), resume(1)]);
+    await settle();
+    // The socket's retry came due during the exchange: it dials as the exchange ends.
+    const s = t.net.socket;
+    answer(t, s);
     expect(status(t)).toBe("unsaved");
-    const changes = t.host.changes;
-    t.clock.advance(3999);
-    expect(status(t)).toBe("unsaved");
-    t.clock.advance(1);
+    s.drop();
     expect(status(t)).toBe("offline");
-    expect(t.host.changes).toBe(changes + 1);
   });
 
   it("is not saved while a question, a pending reset or a Save is open, even with nothing queued", async () => {
@@ -74,16 +101,72 @@ describe("status", () => {
     const saving = rig();
     live(saving);
     const saved = saving.pump.save();
-    expect([status(saving), saving.pump.settledNow()]).toEqual(["offline", false]);
-    reply(saving.net.sync, [hello(), resume(1), flushFrame(false)]);
+    expect([status(saving), saving.pump.settledNow()]).toEqual(["unsaved", false]);
+    saving.clock.advance(3000);
+    expect(status(saving)).toBe("unsaved");
+    reply(saving.net.sync, [hello(), resume(1), { type: "conflict", active: false }, flushFrame(false), flushFrame(false)]);
     await settle();
     expect(await saved).toBe("saved");
     expect(status(saving)).toBe("saved");
+
+    // A malformed frame of its own the server names asks for a snapshot, with nothing queued.
+    const resetting = rig();
+    const r = live(resetting);
+    r.deliver(errorFrame("malformed-frame"));
+    expect(resetting.host.r.pendingReset).toBe(true);
+    expect([status(resetting), resetting.pump.settledNow()]).toEqual(["offline", false]);
+    resetting.clock.advance(1000);
+    resetting.net.socket.deliver(hello(), snapshot("a", 1, "gap", 0));
+    expect([status(resetting), resetting.pump.settledNow()]).toEqual(["saved", true]);
+  });
+
+  it("is not saved while the history is poisoned or an id distrusted, with nothing queued", async () => {
+    const patches: [string, Partial<Replica>][] = [
+      ["a pending reset", { pendingReset: true }],
+      ["a poisoned history", { poisoned: true }],
+      ["a distrusted id", { distrusted: new Set(["c1"]) }],
+    ];
+    for (const [name, patch] of patches) {
+      const t = rig();
+      live(t);
+      t.host.r = { ...t.host.r, ...patch };
+      expect([name, status(t), t.pump.settledNow()]).toEqual([name, "unsaved", false]);
+      let settled: string | null = null;
+      void t.pump.whenSettled(1000, new AbortController().signal).then((result) => {
+        settled = result;
+      });
+      t.pump.kick();
+      await settle();
+      expect([name, settled === "settled"]).toEqual([name, false]);
+    }
+  });
+
+  it("says while input is held unnumbered at the last number, until a fresh allocator numbers it", () => {
+    const base = load("a");
+    const r: Replica = {
+      ...base,
+      nextSeq: MAX_SEQ - 1,
+      held: new Map([["c1", { minted: MAX_SEQ - 2, sentUpTo: MAX_SEQ - 2, landedUpTo: MAX_SEQ - 2, landedEpoch: L1, inherited: false }]]),
+    };
+    const t = rig(r);
+    const s = live(t);
+    expect(t.pump.reading().numberingHeld).toBe(false);
+    type(t, "b");
+    expect(t.pump.reading().numberingHeld).toBe(false);
+    type(t, "c");
+    expect(t.pump.reading()).toMatchObject({ numberingHeld: true, status: "unsaved" });
+    const changes = t.host.changes;
+    s.deliver(echo(s.lastPush()));
+    expect(t.pump.reading().numberingHeld).toBe(false);
+    expect(t.host.changes).toBeGreaterThan(changes);
+    expect(t.host.r.clientId).toBe("f1");
+    s.deliver(pushOk(2));
+    expect(t.net.socket.query.client).toBe("f1");
   });
 });
 
 describe("latches", () => {
-  it("holds a record failure until push-ok, through peers, clean flushes and disconnects", () => {
+  it("holds a record failure until its work is confirmed, through peers, clean flushes and disconnects", () => {
     const t = rig();
     const s = live(t);
     type(t, "b");
@@ -139,7 +222,7 @@ describe("latches", () => {
 
     s.drop();
     t.clock.advance(1000);
-    t.net.socket.deliver(hello(), snapshot("a", 1, "gap", 0, { conflicted: true, conflict_disk_side: "d2" }));
+    t.net.socket.deliver(hello(), snapshot("a", 1, "gap", 0, { conflicted: true, conflict_disk_mtime_ns: null, conflict_disk_side: "d2" }));
     expect(t.pump.reading().conflict).toBe(true);
     t.net.socket.drop();
     t.clock.advance(1000);

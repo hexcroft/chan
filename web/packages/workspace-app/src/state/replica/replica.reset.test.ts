@@ -70,7 +70,7 @@ function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFr
 }
 
 function snap(doc: string, version: number, epoch: string, reset: ResetReason, landed: Landed): SnapshotFrame {
-  return { type: "snapshot", doc, version, epoch, reset, landed };
+  return { type: "snapshot", path: "n.md", doc, version, epoch, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset, landed };
 }
 
 function attaching(r: Replica): Replica {
@@ -113,7 +113,7 @@ function answer(r: Replica, doc: string, version: number, epoch: string, reset: 
 describe("reset table", () => {
   it("row 0: a stopped replica ignores every snapshot, malformed or not", () => {
     const r = ok(noteHello(edit(loaded("a"), { from: 1, insert: "X" }), undefined)).replica;
-    const old = { type: "snapshot", doc: "b", version: 4, epoch: L1 } as SnapshotFrame;
+    const old = { type: "snapshot", path: "n.md", doc: "b", version: 4, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [] } as SnapshotFrame;
     for (const f of [old, snap("b", 4, L1, "gap", 0)]) {
       const res = ok(applyReset(r, f));
       expect(res.outcome).toBe("ignored");
@@ -142,6 +142,43 @@ describe("reset table", () => {
       expect(res.replica, JSON.stringify(f)).toBe(r);
     }
     expect([r.pendingReset, r.attachedClient]).toEqual([true, null]);
+  });
+
+  it("malformed: a snapshot without the rest of the server's envelope is not taken", () => {
+    const r = ok(beginAttach(edit(live("a"), { from: 1, insert: "X" }))).replica;
+    const whole = snap("b", 4, L1, "gap", 0) as unknown as Record<string, unknown>;
+    const without = (o: Record<string, unknown>, ...keys: string[]) => {
+      const f = { ...o };
+      for (const k of keys) delete f[k];
+      return f;
+    };
+    const cursor = { id: 7, w: "win-1", anchor: 0, head: 1, version: 4 };
+    const side = { conflict_disk_mtime_ns: "1765800000000000001", conflict_disk_side: "d2" };
+    const broken: Record<string, unknown>[] = [
+      without(whole, "path", "dirty", "conflicted", "mtime_ns", "cursors"),
+      ...["path", "dirty", "conflicted", "mtime_ns", "cursors"].map((k) => without(whole, k)),
+      { ...whole, path: null }, { ...whole, dirty: "false" }, { ...whole, conflicted: 0 },
+      { ...whole, mtime_ns: 100 }, { ...whole, size: -1 }, { ...whole, size: "1" },
+      { ...whole, cursors: {} }, { ...whole, cursors: [{ ...cursor, w: 1 }] },
+      { ...whole, cursors: [{ ...cursor, anchor: -1 }] }, { ...whole, cursors: [without(cursor, "version")] },
+      // The disk side is there exactly while conflicted.
+      { ...whole, conflicted: true }, { ...whole, conflicted: true, ...without(side, "conflict_disk_mtime_ns") },
+      { ...whole, conflicted: true, ...without(side, "conflict_disk_side") },
+      { ...whole, conflicted: true, ...side, conflict_disk_mtime_ns: 5 },
+      { ...whole, conflicted: true, ...side, conflict_disk_side: null },
+      { ...whole, ...side }, { ...whole, conflict_disk_mtime_ns: null },
+    ];
+    for (const f of broken) {
+      const res = ok(applyReset(r, f as unknown as SnapshotFrame));
+      expect(res.outcome, JSON.stringify(f)).toBe("resync");
+      expect(res.replica, JSON.stringify(f)).toBe(r);
+    }
+    // Whole, it is taken, conflicted with its disk side and with a size and a cursor too.
+    for (const f of [whole, { ...whole, conflicted: true, ...side, size: 1, cursors: [cursor] }, { ...whole, conflicted: true, ...side, conflict_disk_mtime_ns: null }]) {
+      const res = ok(applyReset(r, f as unknown as SnapshotFrame));
+      expect(res.outcome, JSON.stringify(f)).toBe("asked");
+      expect(res.replica.question?.theirs.text.toString()).toBe("b");
+    }
   });
 
   it("row 1: a carriage return in N stops with T kept", () => {
