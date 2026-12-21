@@ -181,6 +181,8 @@ struct CursorPos {
 }
 
 struct SceneState {
+    #[cfg(test)]
+    replace_nonce: Option<u64>,
     /// Authority scene, tombstones included.
     scene: Scene,
     /// Semantic cap derived from the last durable file size. Legacy
@@ -549,6 +551,8 @@ impl SceneSession {
         Self {
             path: path.to_string(),
             state: Mutex::new(SceneState {
+                #[cfg(test)]
+                replace_nonce: None,
                 scene,
                 write_budget: semantic_write_budget(Some(stat.size)),
                 version: 0,
@@ -846,6 +850,8 @@ impl SceneSession {
         Self {
             path: path.to_string(),
             state: Mutex::new(SceneState {
+                #[cfg(test)]
+                replace_nonce: None,
                 scene,
                 write_budget,
                 version,
@@ -1317,7 +1323,15 @@ impl SceneSession {
         self.apply_parsed_locked(st, Scene::parse(body)?)
     }
 
+    /// Pin this session's replacement clock ties in route tests.
+    #[cfg(test)]
+    pub fn set_replace_nonce_for_test(&self, nonce: u64) {
+        self.lock_state().replace_nonce = Some(nonce);
+    }
+
     fn apply_parsed_locked(&self, st: &mut SceneState, incoming: Scene) -> Result<(), SceneError> {
+        #[cfg(test)]
+        let mut fresh_nonce = || st.replace_nonce.unwrap_or_else(fresh_nonce);
         let applied = st.scene.apply_parsed_replace_with_limit(
             incoming,
             &mut fresh_nonce,
