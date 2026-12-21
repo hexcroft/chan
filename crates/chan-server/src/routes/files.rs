@@ -9924,6 +9924,14 @@ async fn write_sessions_a_move_takes(
     if !unwritten.is_empty() {
         return Err(unwritten_edits_refusal(&unwritten));
     }
+    // When paths overlap, evicting a destination can take the same
+    // session's io lock that write_for_move holds through the rename.
+    if destination == RenameDestination::Absent {
+        hold.paths
+            .prepare_destinations(state, workspace, items)
+            .await
+            .map_err(|error| err_from(&error))?;
+    }
     for path in &paths {
         let mut held_back = false;
         match state
@@ -9954,12 +9962,6 @@ async fn write_sessions_a_move_takes(
     } else if !unproven.is_empty() {
         Err(unproven_text_refusal(&unproven))
     } else {
-        if destination == RenameDestination::Absent {
-            hold.paths
-                .prepare_destinations(state, workspace, items)
-                .await
-                .map_err(|error| err_from(&error))?;
-        }
         Ok(hold)
     }
 }
@@ -18136,6 +18138,35 @@ mod text_safety_tests {
         assert_eq!(body["code"], "unwritten_edits");
         assert!(!old.terminated());
         assert!(!workspace.try_exists("to.md").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_destination_covers_a_missing_source_releases_both_subtrees() {
+        use tokio::time::{timeout, Duration};
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "x/sub/doc.md";
+        workspace.write_text(path, "hello").unwrap();
+        workspace.write_text("y/sub/other.md", "world").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, path, "source").await;
+        assert_eq!(snapshot["version"], 0);
+
+        // Before watcher delivery the clean session is both a source and
+        // under the destination chosen for y/sub.
+        workspace.remove("x/sub").unwrap();
+        assert!(!page.session().is_removed());
+        let body = r#"{"op":"move","sources":["x/sub/doc.md","y/sub"],"dest_dir":"x"}"#;
+        let deadline = Duration::from_secs(10);
+        let (status, answer) = timeout(deadline, http(&state, "POST", "/api/fs/transfer", body))
+            .await
+            .expect("the move must not wait on its own source session");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+        let (status, read) = timeout(deadline, http(&state, "GET", "/api/fs/y/sub/other.md", ""))
+            .await
+            .expect("the failed move must release the other source");
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["content"], "world");
     }
 
     #[tokio::test]
