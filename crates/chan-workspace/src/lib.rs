@@ -166,6 +166,71 @@ mod cold_text_tests {
     }
 
     #[test]
+    fn cold_text_refuses_a_directory_as_a_special_file() {
+        let (root, fs) = fixture();
+        for dir in ["notes", "dir.md"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+            let error = fs.read_cold_text(dir).unwrap_err();
+            assert!(
+                matches!(
+                    &error, ChanError::SpecialFile { kind, path }
+                    if kind == "directory" && path == std::path::Path::new(dir)
+                ),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_text_sniffs_a_growing_binary_before_checking_size() {
+        let (root, fs) = fixture();
+        let file = root.path().join("blob");
+        let writer = fs::File::create(&file).unwrap();
+        writer.set_len(TEXT_WRITE_LIMIT).unwrap();
+        let _hook = look_hooks::before_chunked_read_first_change_time(&file, move || {
+            writer.set_len(TEXT_WRITE_LIMIT + 1)
+        });
+        let error = fs.read_cold_text("blob").unwrap_err();
+        assert!(matches!(error, ChanError::NotEditableText(_)), "{error:?}");
+        assert_eq!(fs::metadata(file).unwrap().len(), TEXT_WRITE_LIMIT + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_text_rejects_an_in_place_rewrite_with_restored_mtime() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (root, fs) = fixture();
+        let file = root.path().join("note.md");
+        fs::write(&file, b"before").unwrap();
+        let before = fs::metadata(&file).unwrap();
+        let modified = before.modified().unwrap();
+        let target = file.clone();
+        let _hook = look_hooks::before_chunked_read_first_change_time(&file, move || {
+            crate::workspace::wait_until_writes_are_stamped_after(&target);
+            let mut writer = fs::File::options().write(true).open(target)?;
+            writer.write_all(b"BEFORE")?;
+            writer.set_modified(modified)
+        });
+
+        let result = fs.read_cold_text("note.md");
+        let after = fs::metadata(&file).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"BEFORE");
+        assert_eq!((after.len(), after.modified().unwrap()), (6, modified));
+        assert_ne!(
+            (after.ctime(), after.ctime_nsec()),
+            (before.ctime(), before.ctime_nsec())
+        );
+        assert!(
+            matches!(
+                &result, Err(ChanError::Io(message)) if message.contains("written while it was read")
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn cold_text_buffers_through_the_limit_and_preserves_raw_bytes() {
         let (root, fs) = fixture();
         let mut bytes = vec![b'a'; TEXT_WRITE_LIMIT as usize];

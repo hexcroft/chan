@@ -313,10 +313,9 @@ pub struct ResolvedLink {
 /// files had their content rewritten to keep links valid.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameOutcome {
-    /// Every `(old_path, new_path)` pair the rename moved. For a
-    /// file-to-file rename this is a single entry; for a directory
-    /// rename it is one entry per regular-file descendant. Sorted
-    /// lexicographically by old path so callers can diff stably.
+    /// Every `(old_path, new_path)` pair the rename moved, sorted by old
+    /// path. One entry for a file, one per regular-file descendant for a
+    /// directory, and none for a no-op.
     pub renamed: Vec<(String, String)>,
     /// Source files whose markdown contents were rewritten to point
     /// at the new locations. Workspace-rooted POSIX paths (post-rename).
@@ -3664,7 +3663,7 @@ impl Workspace {
     }
 
     /// Like [`Self::resolve_free_name`], treating workspace-relative paths
-    /// already assigned in the same batch as occupied before publication.
+    /// already assigned in the same batch as occupied regardless of case.
     pub fn resolve_free_name_excluding(
         &self,
         dest_dir: &str,
@@ -3753,19 +3752,29 @@ impl Workspace {
         expected: Option<RenameDestination>,
     ) -> Result<RenameOutcome> {
         use crate::progress::{ProgressEvent, ProgressStage};
-        self.fs.preflight_rename(from, to)?;
+        let destination = self.fs.preflight_rename_checked(from, to, expected)?;
         // Snapshot mapping BEFORE the rename so the file walker sees
         // the subtree in its old location. Empty mapping is fine
         // (e.g., directory rename with no descendants) and means the
         // rewrite pass is a no-op.
         let from_canon = canonical_posix(from);
         let to_canon = canonical_posix(to);
-        let mapping = self.snapshot_rename_mapping(&from_canon, &to_canon, limit)?;
+        let mapping = if from_canon == to_canon {
+            HashMap::new()
+        } else {
+            self.snapshot_rename_mapping(&from_canon, &to_canon, limit)?
+        };
 
         // Single rename op. From here on the on-disk tree reflects the
         // new layout; the graph is intentionally still stale (rebuilt
         // by the indexer later) and we use that staleness on purpose.
-        self.fs.rename_checked(from, to, expected)?;
+        if !self.fs.rename_checked(from, to, Some(destination))? {
+            return Ok(RenameOutcome {
+                renamed: vec![],
+                rewritten: vec![],
+                conflicts: vec![],
+            });
+        }
 
         if mapping.is_empty() {
             self.rename_log_append(&from_canon, &to_canon);
@@ -11855,6 +11864,25 @@ mod tests {
     }
 
     #[test]
+    fn rename_refuses_a_changed_destination_before_the_snapshot_walk() {
+        let (_cfg, _root, workspace) = fixture();
+        workspace.write_text("dir/a.md", "a").unwrap();
+        workspace.write_text("dir/b.md", "b").unwrap();
+        let result = workspace.rename_with_link_rewrite_with_limit(
+            "dir",
+            "moved",
+            &crate::progress::NoProgress,
+            1,
+            Some(RenameDestination::Source { directory: true }),
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(workspace.read_text("dir/a.md").unwrap(), "a");
+    }
+
+    #[test]
     fn rename_snapshot_walks_only_the_source_subtree() {
         let (_cfg, root, workspace) = fixture();
         let limit = 4;
@@ -12007,6 +12035,54 @@ mod tests {
         workspace.rename("a", "a").unwrap();
         workspace.rename("a/file.md", "a/file.md").unwrap();
         assert_eq!(workspace.read_text("a/file.md").unwrap(), "# source\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_onto_a_hard_link_does_not_rewrite_or_redirect_links() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        let text = "[other](other.md)\n";
+        workspace.write_text("dir/a.md", text).unwrap();
+        let source = root.path().join("dir/a.md");
+        let alias = root.path().join("b.md");
+        std::fs::hard_link(&source, &alias).unwrap();
+
+        let outcome = workspace
+            .rename_with_link_rewrite_checked(
+                "dir/a.md",
+                "b.md",
+                RenameDestination::Source { directory: false },
+            )
+            .unwrap();
+
+        assert_eq!(workspace.read_text("b.md").unwrap(), text);
+        assert_eq!(
+            std::fs::metadata(source).unwrap().ino(),
+            std::fs::metadata(alias).unwrap().ino()
+        );
+        assert!(outcome.renamed.is_empty() && outcome.rewritten.is_empty());
+        assert!(workspace.rename_log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_to_the_same_directory_is_a_no_op_before_the_walk() {
+        let (_cfg, _root, workspace) = fixture();
+        workspace.write_text("dir/a.md", "a").unwrap();
+        workspace.write_text("dir/b.md", "b").unwrap();
+        let result = workspace.rename_with_link_rewrite_with_limit(
+            "dir",
+            "./dir",
+            &crate::progress::NoProgress,
+            1,
+            Some(RenameDestination::Source { directory: true }),
+        );
+        assert!(
+            matches!(result, Ok(ref outcome) if outcome.renamed.is_empty()),
+            "{result:?}"
+        );
+        assert!(workspace.rename_log.lock().unwrap().is_empty());
     }
 
     #[test]
