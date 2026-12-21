@@ -166,49 +166,115 @@ static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// loading too, so only a finished load says the launcher page's own scripts
 /// finished evaluating.
 static READY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-/// Live `desktop-update-ready` listener document token per host launcher.
-/// Cleared on navigation start, panel rebuild, matching unsubscribe, and close.
-static UPDATE_LISTENER: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// Events that a launcher document must subscribe to under the same document
+/// token before checked update-abort replay delivery can proceed.
+const UPDATE_REPLAY_REQUIRED_EVENTS: [&str; 2] = [
+    crate::DESKTOP_UPDATE_READY_EVENT,
+    crate::gateway::LAUNCHER_NOTICE,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpdateReplayListeners {
+    doc_token: String,
+    subscribed: HashSet<&'static str>,
+}
+
+impl UpdateReplayListeners {
+    fn is_ready(&self) -> bool {
+        UPDATE_REPLAY_REQUIRED_EVENTS
+            .iter()
+            .all(|&event| self.subscribed.contains(event))
+    }
+}
+
+/// Live update-replay listener subscriptions per host launcher. Ready only once
+/// every event in `UPDATE_REPLAY_REQUIRED_EVENTS` is subscribed under the same
+/// document token. Cleared on navigation start, panel rebuild, matching
+/// unsubscribe, and close.
+static UPDATE_LISTENER: OnceLock<Mutex<HashMap<String, UpdateReplayListeners>>> = OnceLock::new();
 
 fn set(cell: &'static OnceLock<Mutex<HashSet<String>>>) -> &'static Mutex<HashSet<String>> {
     cell.get_or_init(Default::default)
 }
 
-fn update_listeners() -> &'static Mutex<HashMap<String, String>> {
+fn update_listeners() -> &'static Mutex<HashMap<String, UpdateReplayListeners>> {
     UPDATE_LISTENER.get_or_init(Default::default)
 }
 
-/// The active `desktop-update-ready` listener document token for `host`, if
-/// one is registered. Any thread.
+fn tracked_update_replay_event(event: &str) -> Option<&'static str> {
+    UPDATE_REPLAY_REQUIRED_EVENTS
+        .iter()
+        .copied()
+        .find(|&tracked| tracked == event)
+}
+
+/// The active document token for `host` once every required update-replay event
+/// is subscribed under the same document. Any thread.
 fn update_listener_token(host: &str) -> Option<String> {
-    update_listeners().lock().unwrap().get(host).cloned()
+    update_listeners()
+        .lock()
+        .unwrap()
+        .get(host)
+        .filter(|entry| entry.is_ready())
+        .map(|entry| entry.doc_token.clone())
 }
 
 fn clear_update_listener(host: &str) {
     update_listeners().lock().unwrap().remove(host);
 }
 
-fn register_update_listener(host: &str, doc_token: &str) -> bool {
+fn register_update_listener_event(host: &str, doc_token: &str, event: &str) -> bool {
     if doc_token.is_empty() {
         return false;
     }
-    update_listeners()
-        .lock()
-        .unwrap()
-        .insert(host.to_string(), doc_token.to_string());
+    let Some(tracked) = tracked_update_replay_event(event) else {
+        return false;
+    };
+    let mut map = update_listeners().lock().unwrap();
+    let entry = map
+        .entry(host.to_string())
+        .or_insert_with(|| UpdateReplayListeners {
+            doc_token: doc_token.to_string(),
+            subscribed: HashSet::with_capacity(UPDATE_REPLAY_REQUIRED_EVENTS.len()),
+        });
+    if entry.doc_token != doc_token {
+        entry.doc_token.clear();
+        entry.doc_token.push_str(doc_token);
+        entry.subscribed.clear();
+    }
+    entry.subscribed.insert(tracked);
     true
 }
 
-fn unregister_update_listener(host: &str, doc_token: &str) -> bool {
+fn unregister_update_listener_event(host: &str, doc_token: &str, event: &str) -> bool {
     if doc_token.is_empty() {
         return false;
     }
+    let Some(tracked) = tracked_update_replay_event(event) else {
+        return false;
+    };
     let mut map = update_listeners().lock().unwrap();
-    if map.get(host).is_some_and(|stored| stored == doc_token) {
+    let (removed, empty) = {
+        let Some(entry) = map.get_mut(host) else {
+            return false;
+        };
+        if entry.doc_token != doc_token {
+            return false;
+        }
+        let removed = entry.subscribed.remove(tracked);
+        (removed, entry.subscribed.is_empty())
+    };
+    if empty {
         map.remove(host);
-        return true;
     }
-    false
+    removed
+}
+
+#[cfg(test)]
+fn register_update_listener(host: &str, doc_token: &str) -> bool {
+    UPDATE_REPLAY_REQUIRED_EVENTS
+        .iter()
+        .all(|event| register_update_listener_event(host, doc_token, event))
 }
 
 /// The windows that host a launcher: every window that shows the SPA, which
@@ -232,8 +298,9 @@ fn transition_running(host: &str) -> bool {
     set(&IN_FLIGHT).lock().unwrap().contains(host)
 }
 
-/// Whether `host`'s launcher is visible, loaded, actively subscribed to
-/// `desktop-update-ready`, and not running a transition. Any thread.
+/// Whether `host`'s launcher is visible, loaded, actively subscribed to every
+/// required update-replay event under one document, and not running a
+/// transition. Any thread.
 fn launcher_ready_for_update(host: &str) -> bool {
     panel_is_visible(host)
         && document_ready(host)
@@ -275,8 +342,8 @@ fn launcher_load_event(steps: &impl HostSteps, finished: bool) -> bool {
 }
 
 /// Hand a latched update notice to `steps`' launcher when it shows with no
-/// transition running, its document has loaded, and its `desktop-update-ready`
-/// listener is registered, answering whether delivery succeeded (or no replay
+/// transition running, its document has loaded, and its required update-replay
+/// listeners are registered, answering whether delivery succeeded (or no replay
 /// was pending while ready). Main thread.
 #[cfg_attr(not(test), allow(dead_code))]
 fn hand_over_update_ui(steps: &impl HostSteps) -> bool {
@@ -319,7 +386,7 @@ fn checked_update_replay_js(doc_token: &str, update_json: &str, notice_json: &st
     let update_event = serde_json::json!(crate::DESKTOP_UPDATE_READY_EVENT);
     let notice_event = serde_json::json!(crate::gateway::LAUNCHER_NOTICE);
     format!(
-        "Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver({encoded_token},{update_event},[{{\"event\":{update_event},\"payload\":{update_json}}},{{\"event\":{notice_event},\"payload\":{notice_json}}}]))"
+        "Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver({encoded_token},[{{\"event\":{update_event},\"payload\":{update_json}}},{{\"event\":{notice_event},\"payload\":{notice_json}}}]))"
     )
 }
 
@@ -342,9 +409,10 @@ enum CheckedDeliveryStart {
 /// launcher on the main thread.
 ///
 /// The latch is acknowledged and cleared ONLY after `window.__chanLauncherHost.deliver`
-/// confirms matching `docToken` and at least one live `desktop-update-ready`
-/// handler. Any readiness, borrow, evaluation, timeout, or zero-subscriber
-/// failure drops `PendingUpdateDelivery` and retains the exact replay.
+/// confirms matching `docToken` and at least one live handler for every event
+/// in the replay batch. Any readiness, borrow, evaluation, timeout, or
+/// zero-subscriber failure drops `PendingUpdateDelivery` and retains the exact
+/// replay.
 fn start_checked_update_delivery_on_main<R: tauri::Runtime>(
     app: &AppHandle<R>,
     host: &str,
@@ -2170,17 +2238,17 @@ fn handle_event_subscription_ipc<R: tauri::Runtime>(
 ) -> bool {
     match message.cmd.as_str() {
         "__chan_launcher_event_subscribed" => {
-            if message.event.as_deref() == Some(crate::DESKTOP_UPDATE_READY_EVENT)
-                && register_update_listener(host, &message.doc_token)
-                && launcher_ready_for_update(host)
+            if message.event.as_deref().is_some_and(|event| {
+                register_update_listener_event(host, &message.doc_token, event)
+            }) && launcher_ready_for_update(host)
             {
                 let _ = start_checked_update_delivery_on_main(app, host);
             }
             true
         }
         "__chan_launcher_event_unsubscribed" => {
-            if message.event.as_deref() == Some(crate::DESKTOP_UPDATE_READY_EVENT) {
-                unregister_update_listener(host, &message.doc_token);
+            if let Some(event) = message.event.as_deref() {
+                unregister_update_listener_event(host, &message.doc_token, event);
             }
             true
         }
@@ -4638,15 +4706,31 @@ mod tests {
         assert_eq!(super::update_listener_token(host), None);
         assert!(state.has_pending_update_ui_replay());
 
-        // Real subscription with non-empty docToken triggers checked delivery.
-        let sub_msg: IpcMessage = serde_json::from_str(
+        // Subscribing only desktop-update-ready is not enough until
+        // launcher-notice subscribes under the same docToken.
+        let sub_update: IpcMessage = serde_json::from_str(
             r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_subscribed","event":"desktop-update-ready"}"#,
         )
         .unwrap();
         assert!(super::handle_event_subscription_ipc(
             app.handle(),
             host,
-            &sub_msg
+            &sub_update
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // Subscribing launcher-notice under the same docToken completes
+        // readiness and triggers checked delivery.
+        let sub_notice: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_subscribed","event":"launcher-notice"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &sub_notice
         ));
         assert_eq!(
             super::update_listener_token(host).as_deref(),
@@ -4656,7 +4740,7 @@ mod tests {
         assert!(!state.has_pending_update_ui_replay());
 
         // Unsubscribe with mismatched token keeps the live token; matching
-        // token removes it.
+        // token drops readiness.
         let wrong_unsub: IpcMessage = serde_json::from_str(
             r#"{"id":0,"docToken":"doc-stale","cmd":"__chan_launcher_event_unsubscribed","event":"desktop-update-ready"}"#,
         )
@@ -4678,6 +4762,16 @@ mod tests {
             app.handle(),
             host,
             &match_unsub
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        let match_notice_unsub: IpcMessage = serde_json::from_str(
+            r#"{"id":0,"docToken":"doc-live","cmd":"__chan_launcher_event_unsubscribed","event":"launcher-notice"}"#,
+        )
+        .unwrap();
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &match_notice_unsub
         ));
         assert_eq!(super::update_listener_token(host), None);
         forget_launcher(host);
@@ -4800,8 +4894,7 @@ mod tests {
         let recorded = seen_scripts.lock().unwrap();
         let (delivered_host, delivered_js) = recorded.last().expect("delivered script");
         assert_eq!(delivered_host, host);
-        assert!(delivered_js
-            .contains("window.__chanLauncherHost.deliver(\"doc-exact\",\"desktop-update-ready\","));
+        assert!(delivered_js.contains("window.__chanLauncherHost.deliver(\"doc-exact\",["));
         assert!(delivered_js.contains("0.165.0"));
         assert!(delivered_js.contains("Exact retained body for 0.165.0."));
         assert_eq!(bus_updates.lock().unwrap().len(), 1);
@@ -4811,13 +4904,22 @@ mod tests {
 
     #[test]
     fn launcher_ipc_js_delivery_and_subscription_contract_pin() {
-        assert!(LAUNCHER_IPC_JS.contains("deliver(expectedToken, requiredEvent, events) {"));
+        assert!(LAUNCHER_IPC_JS.contains(
+            "const TRACKED_EVENTS = new Set([\"desktop-update-ready\", \"launcher-notice\"]);"
+        ));
+        assert!(LAUNCHER_IPC_JS.contains("deliver(expectedToken, events) {"));
         assert!(LAUNCHER_IPC_JS
             .contains("if (!Boolean(expectedToken && expectedToken === docToken)) return false;"));
-        assert!(LAUNCHER_IPC_JS.contains("const required = listeners.get(requiredEvent);"));
-        assert!(LAUNCHER_IPC_JS.contains("if (!(required && required.size > 0)) return false;"));
-        assert!(LAUNCHER_IPC_JS.contains("return requiredDelivered > 0;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (!Array.isArray(events) || events.length === 0) return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (!item || typeof item.event !== \"string\") return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if ((listeners.get(item.event)?.size ?? 0) === 0) return false;"));
+        assert!(LAUNCHER_IPC_JS
+            .contains("if (window.__chanLauncherHost.emit(item.event, item.payload) <= 0) {"));
         assert!(LAUNCHER_IPC_JS.contains("return delivered;"));
+        assert!(LAUNCHER_IPC_JS.contains("TRACKED_EVENTS.has(event)"));
         assert!(LAUNCHER_IPC_JS.contains("cmd: \"__chan_launcher_event_subscribed\""));
         assert!(LAUNCHER_IPC_JS.contains("cmd: \"__chan_launcher_event_unsubscribed\""));
 
@@ -4828,7 +4930,176 @@ mod tests {
         );
         assert_eq!(
             js,
-            r#"Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver("tok-\"1\"","desktop-update-ready",[{"event":"desktop-update-ready","payload":{"version":"0.165.0","installed":false}},{"event":"launcher-notice","payload":{"id":"ntc-0001","kind":"warning"}}]))"#
+            r#"Boolean(window.__chanLauncherHost&&window.__chanLauncherHost.deliver("tok-\"1\"",[{"event":"desktop-update-ready","payload":{"version":"0.165.0","installed":false}},{"event":"launcher-notice","payload":{"id":"ntc-0001","kind":"warning"}}]))"#
         );
+    }
+
+    #[tokio::test]
+    async fn launcher_update_replay_requires_both_update_and_notice_listeners_under_same_doc_token()
+    {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::dual-listener-token-match";
+        forget_launcher(host);
+        super::set(&super::VISIBLE)
+            .lock()
+            .unwrap()
+            .insert(host.to_string());
+        assert!(super::launcher_page_load(host, true));
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        let ipc_msg = |doc_token: &str, cmd: &str, event: &str| IpcMessage {
+            id: 0,
+            doc_token: doc_token.to_string(),
+            cmd: cmd.to_string(),
+            event: Some(event.to_string()),
+        };
+
+        // 1. Subscribing only desktop-update-ready under doc-a leaves the host
+        // unready and retains the latched replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-a",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(!super::launcher_ready_for_update(host));
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 2. Subscribing launcher-notice under doc-b replaces doc-a instead of
+        // merging across document tokens, so the host stays unready.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(!super::launcher_ready_for_update(host));
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 0);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 3. Subscribing desktop-update-ready under doc-b completes the pair
+        // under one document token, delivering once and clearing the replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+
+        // 4. Unsubscribing launcher-notice under stale doc-a is ignored.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-a",
+                "__chan_launcher_event_unsubscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+
+        // 5. Unsubscribing launcher-notice under doc-b drops readiness so a
+        // re-latched replay is retained.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_unsubscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+            version: NOTICE_VERSION.to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "Re-latched update notice.".to_string(),
+        });
+        assert!(!steps.hand_over().await);
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(state.has_pending_update_ui_replay());
+
+        // 6. Re-subscribing launcher-notice under doc-b restores readiness and
+        // delivers the re-latched replay.
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+        assert_eq!(update_ready_events(&handed), 2);
+        assert!(!state.has_pending_update_ui_replay());
+
+        // 7. Navigation start and host close each clear both tracked
+        // subscriptions so re-subscribing only one event cannot become ready.
+        assert!(!super::launcher_page_load(host, false));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::launcher_page_load(host, true));
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::DESKTOP_UPDATE_READY_EVENT,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host).as_deref(), Some("doc-b"));
+
+        super::close_for_host(app.handle(), host);
+        assert_eq!(super::update_listener_token(host), None);
+        assert!(super::handle_event_subscription_ipc(
+            app.handle(),
+            host,
+            &ipc_msg(
+                "doc-b",
+                "__chan_launcher_event_subscribed",
+                crate::gateway::LAUNCHER_NOTICE,
+            ),
+        ));
+        assert_eq!(super::update_listener_token(host), None);
+
+        forget_launcher(host);
     }
 }

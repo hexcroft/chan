@@ -842,6 +842,7 @@ pub struct WatcherViewState {
     pending_deletes: Arc<PendingDeleteState>,
     pending_hides: Arc<PendingHideState>,
     devserver_id: OnceLock<String>,
+    watcher_gen: OnceLock<u64>,
     changed: Notify,
     requests: Mutex<ViewRequests>,
 }
@@ -908,6 +909,7 @@ impl WatcherViewState {
             pending_deletes,
             pending_hides,
             devserver_id: OnceLock::new(),
+            watcher_gen: OnceLock::new(),
             changed: Notify::new(),
             requests: Mutex::new(ViewRequests::default()),
         }
@@ -922,6 +924,21 @@ impl WatcherViewState {
 
     pub(crate) fn devserver_id(&self) -> Option<&str> {
         self.devserver_id.get().map(String::as_str)
+    }
+
+    /// Stamp this view with its monotonic watcher generation so a delayed
+    /// retirement of an older watcher cannot revoke a newer successor's
+    /// retiring authority.
+    pub(crate) fn set_watcher_gen(&self, generation: u64) {
+        let _ = self.watcher_gen.set(generation);
+    }
+
+    pub(crate) fn watcher_gen(&self) -> Option<u64> {
+        self.watcher_gen.get().copied()
+    }
+
+    pub(crate) fn get_or_init_watcher_gen(&self, init: impl FnOnce() -> u64) -> u64 {
+        *self.watcher_gen.get_or_init(init)
     }
 
     /// Queue a user-requested retarget for this watcher's next pass. The loop

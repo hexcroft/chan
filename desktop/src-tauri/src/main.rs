@@ -884,6 +884,7 @@ impl AppState {
 struct RetiringWatcherEntry {
     devserver_id: String,
     library_id: Option<String>,
+    watcher_gen: u64,
     view: std::sync::Weak<window_watcher::WatcherViewState>,
 }
 
@@ -893,6 +894,8 @@ pub struct DevserverFeed {
     windows: Mutex<HashMap<String, Arc<Mutex<window_watcher_wiring::DevserverWindowSnapshot>>>>,
     /// Queued main-thread callbacks can outlive a watcher and even its successor.
     retiring_watchers: Mutex<Vec<RetiringWatcherEntry>>,
+    /// Monotonic generation stamped onto each wired watcher view.
+    next_watcher_gen: std::sync::atomic::AtomicU64,
     /// Devserver id -> its cached served workspaces (refreshed by the poll task).
     workspaces: Mutex<HashMap<String, Vec<chan_server::LauncherWorkspace>>>,
     /// Devserver id -> its cached pane-highlight colour (its own remote
@@ -938,6 +941,13 @@ pub struct DevserverFeed {
 }
 
 impl DevserverFeed {
+    /// Allocate the next monotonic watcher generation (starting at 1).
+    pub(crate) fn next_watcher_gen(&self) -> u64 {
+        self.next_watcher_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
     /// Track a freshly-connected devserver's window snapshot so `windows()` sees
     /// it; the Arc is the one the watcher feed task mutates in place.
     fn register_windows(
@@ -956,15 +966,18 @@ impl DevserverFeed {
         self.revoke_retiring_watchers(&id, library_id.as_deref(), None);
     }
 
-    /// Revoke every retiring watcher covering `devserver_id` or `library_id`
-    /// (except `keep`, if supplied). Drops `retiring_watchers` before calling
-    /// `retire_through` so locks are never nested.
+    /// Revoke every earlier retiring watcher covering `devserver_id` or
+    /// `library_id` (except `keep`, if supplied). When `keep` carries a
+    /// watcher generation, only strictly older entries are revoked. Drops
+    /// `retiring_watchers` before calling `retire_through` so locks are never
+    /// nested.
     fn revoke_retiring_watchers(
         &self,
         devserver_id: &str,
         library_id: Option<&str>,
         keep: Option<&Arc<window_watcher::WatcherViewState>>,
     ) {
+        let keep_gen = keep.and_then(|k| k.watcher_gen());
         let revoked = {
             let mut retiring = self
                 .retiring_watchers
@@ -980,7 +993,7 @@ impl DevserverFeed {
                 }
                 let same_owner = entry.devserver_id == devserver_id
                     || library_id.is_some_and(|lib| entry.library_id.as_deref() == Some(lib));
-                if same_owner {
+                if same_owner && keep_gen.is_none_or(|kg| entry.watcher_gen < kg) {
                     revoked.push(previous);
                     false
                 } else {
@@ -995,20 +1008,24 @@ impl DevserverFeed {
     }
 
     /// Record a retiring watcher and revoke any earlier retiring watcher that
-    /// covered the same `devserver_id` or `library_id`. Drops
-    /// `retiring_watchers` before calling `retire_through`.
+    /// covered the same `devserver_id` or `library_id`. An older-generation
+    /// watcher retiring after a newer successor is self-revoked without
+    /// disturbing the successor. Drops `retiring_watchers` before calling
+    /// `retire_through`.
     fn register_retiring_watcher(
         &self,
         devserver_id: String,
         library_id: Option<String>,
         view: &Arc<window_watcher::WatcherViewState>,
     ) {
-        let revoked = {
+        let retiring_gen = view.get_or_init_watcher_gen(|| self.next_watcher_gen());
+        let (revoked, superseded_by_newer) = {
             let mut retiring = self
                 .retiring_watchers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut revoked = Vec::new();
+            let mut superseded_by_newer = false;
             retiring.retain(|entry| {
                 let Some(previous) = entry.view.upgrade() else {
                     return false;
@@ -1020,22 +1037,36 @@ impl DevserverFeed {
                     || library_id
                         .as_deref()
                         .is_some_and(|lib| entry.library_id.as_deref() == Some(lib));
-                if same_owner {
-                    revoked.push(previous);
-                    false
-                } else {
-                    true
+                if !same_owner {
+                    return true;
+                }
+                match entry.watcher_gen.cmp(&retiring_gen) {
+                    std::cmp::Ordering::Less => {
+                        revoked.push(previous);
+                        false
+                    }
+                    std::cmp::Ordering::Greater => {
+                        superseded_by_newer = true;
+                        true
+                    }
+                    std::cmp::Ordering::Equal => true,
                 }
             });
-            retiring.push(RetiringWatcherEntry {
-                devserver_id,
-                library_id,
-                view: Arc::downgrade(view),
-            });
-            revoked
+            if !superseded_by_newer {
+                retiring.push(RetiringWatcherEntry {
+                    devserver_id,
+                    library_id,
+                    watcher_gen: retiring_gen,
+                    view: Arc::downgrade(view),
+                });
+            }
+            (revoked, superseded_by_newer)
         };
         for previous in revoked {
             previous.retire_through(0, window_watcher::WatchLoopStop::StopOnly);
+        }
+        if superseded_by_newer {
+            view.retire_through(0, window_watcher::WatchLoopStop::StopOnly);
         }
     }
 
@@ -1432,6 +1463,66 @@ impl DevserverFeed {
             .collect()
     }
 
+    /// Refuse `TmuxRequest::End` when any connected devserver's tmux inventory
+    /// is unavailable or when any devserver snapshot reports another tmux
+    /// connection (via `tmux_connections` or any tmux-marked window record).
+    pub(crate) fn check_tmux_end_allowed(
+        &self,
+        connected_devserver_ids: &[String],
+        target_library_id: &str,
+        target_connection: &str,
+    ) -> Result<(), String> {
+        let down = self.down.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let unreachable = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        for ds_id in connected_devserver_ids {
+            if down.contains(ds_id) || unreachable.contains(ds_id) {
+                return Err(
+                    "cannot end tmux server while another connected devserver's tmux state is unavailable; detach instead or retry once connected"
+                        .to_string(),
+                );
+            }
+            let Some(snapshot) = windows.get(ds_id) else {
+                return Err(
+                    "cannot end tmux server while another connected devserver's tmux state is unavailable; detach instead or retry once connected"
+                        .to_string(),
+                );
+            };
+            if !snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tmux_inventory_known
+            {
+                return Err(
+                    "cannot end tmux server while another connected devserver's tmux state is unavailable; detach instead or retry once connected"
+                        .to_string(),
+                );
+            }
+        }
+        for snapshot in windows.values() {
+            let guard = snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.tmux_connections.iter().any(|rec| {
+                (rec.library_id.as_str(), rec.connection.as_str())
+                    != (target_library_id, target_connection)
+            }) || guard.windows.iter().any(|rec| {
+                rec.tmux.as_ref().is_some_and(|mark| {
+                    (rec.library_id.as_str(), mark.connection.as_str())
+                        != (target_library_id, target_connection)
+                })
+            }) {
+                return Err(
+                    "cannot end tmux server while other tmux connections are active; detach or close them first"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// All devserver ids currently mapped to `library_id` in live snapshots or
     /// the cached library-id map.
     pub(crate) fn devserver_ids_for_library(&self, library_id: &str) -> Vec<String> {
@@ -1783,6 +1874,7 @@ fn wire_devserver_watcher(
             let cancel = activated.cancel_tx;
             let snapshot = activated.snapshot;
             let view = activated.view;
+            view.set_watcher_gen(state.devserver_feed.next_watcher_gen());
             let loop_task = activated.loop_task;
             state.devserver_feed.set_down(id, false);
             state
@@ -2294,19 +2386,23 @@ fn stop_devserver_watcher(
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
     if let Some(view) = view {
-        let library_id = state.devserver_feed.library_id_of(id);
-        view.retire_through(
-            state.close_preflight.registry.incarnation_watermark(),
-            stop.watch_loop_stop()
-                .unwrap_or(window_watcher::WatchLoopStop::StopOnly),
-        );
-        // A successor (under the same devserver id or another devserver id
-        // serving the same library) can adopt a native window without changing
-        // its incarnation. Even after that successor stops, the earlier
-        // watcher must never regain authority over the kept window.
-        state
-            .devserver_feed
-            .register_retiring_watcher(id.to_string(), library_id, &view);
+        if stop == DevserverWatcherStop::StopOnly {
+            view.retire_through(0, window_watcher::WatchLoopStop::StopOnly);
+        } else {
+            let library_id = state.devserver_feed.library_id_of(id);
+            view.retire_through(
+                state.close_preflight.registry.incarnation_watermark(),
+                stop.watch_loop_stop()
+                    .unwrap_or(window_watcher::WatchLoopStop::StopOnly),
+            );
+            // A successor (under the same devserver id or another devserver id
+            // serving the same library) can adopt a native window without changing
+            // its incarnation. Even after that successor stops, the earlier
+            // watcher must never regain authority over the kept window.
+            state
+                .devserver_feed
+                .register_retiring_watcher(id.to_string(), library_id, &view);
+        }
     }
     if let Some(cancel) = state
         .devserver_watchers
@@ -12421,6 +12517,7 @@ pub(crate) async fn await_destroy_barrier_with_fallback<D: preflight_driver::Pre
                     if barrier_ref.is_pending_matching(label, current_identity)
                         && host_destroy.window_exists(label)
                     {
+                        state_destroy.close_preflight.take_unprevented_close(label);
                         let _ = host_destroy.destroy_window(label);
                     }
                 }
@@ -16064,6 +16161,39 @@ where
     .await
 }
 
+/// Refuse `TmuxRequest::End` when any other tmux connection is active across
+/// the local library or connected devservers, or when a connected devserver's
+/// tmux inventory is unavailable.
+fn check_tmux_end_allowed(
+    state: &AppState,
+    target_library_id: &str,
+    target_connection: &str,
+) -> Result<(), String> {
+    if let Some(embedded) = state.embedded() {
+        let other_conn = embedded.tmux_connections().into_iter().any(|rec| {
+            (rec.library_id.as_str(), rec.connection.as_str())
+                != (target_library_id, target_connection)
+        });
+        let other_window = embedded.assemble_window_records().into_iter().any(|rec| {
+            rec.tmux.as_ref().is_some_and(|mark| {
+                (rec.library_id.as_str(), mark.connection.as_str())
+                    != (target_library_id, target_connection)
+            })
+        });
+        if other_conn || other_window {
+            return Err(
+                "cannot end tmux server while other tmux connections are active; detach or close them first"
+                    .to_string(),
+            );
+        }
+    }
+    state.devserver_feed.check_tmux_end_allowed(
+        &state.devservers.ids(),
+        target_library_id,
+        target_connection,
+    )
+}
+
 async fn run_guarded_tmux_teardown_with_rpc<D, F, Fut>(
     host: &D,
     state: &Arc<AppState>,
@@ -16084,6 +16214,7 @@ where
         MAX_INVENTORY_RERUNS, NORMAL_DRAIN_MS,
     };
 
+    let is_end = matches!(request, chan_server::TmuxRequest::End);
     let (action_label, prompt_title, confirm_label) = match request {
         chan_server::TmuxRequest::End => (
             "end this tmux server",
@@ -16126,6 +16257,9 @@ where
     for _ in 0..=MAX_INVENTORY_RERUNS {
         if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
             return Ok(TmuxDetachOutcome::Cancelled);
+        }
+        if is_end {
+            check_tmux_end_allowed(state, library_id, connection)?;
         }
         let labels = collect_tmux_labels(host, state);
         let (claim_guard, expected_claimed) =
@@ -16251,9 +16385,12 @@ where
         let expected_verify = expected_claimed.clone();
 
         enum DetachGateStep {
-            Committed,
+            Committed {
+                kept_barrier: Option<(close_preflight::DestroyBarrierRegistration, Vec<String>)>,
+            },
             Reinventory,
             Cancelled,
+            Refused(String),
         }
 
         let host_gate = host.clone();
@@ -16298,7 +16435,7 @@ where
                 } else {
                     state_gate.devserver_feed.records_for_library(&lib_owned)
                 };
-                let new_window = current_records
+                let current_live: Vec<String> = current_records
                     .iter()
                     .filter(|rec| {
                         rec.library_id == lib_owned
@@ -16309,16 +16446,42 @@ where
                     })
                     .map(window_watcher::native_label)
                     .filter(|lbl| host_gate.window_exists(lbl))
-                    .any(|lbl| !claimed_set.contains(&lbl));
+                    .collect();
+                let new_window = current_live.iter().any(|lbl| !claimed_set.contains(lbl));
                 if new_window {
                     dispatch_resume_and_restore_host(&host_gate, &prepared_gate);
                     return DetachGateStep::Reinventory;
                 }
-                if keep_promised {
-                    state_gate.close_preflight.webview2.note_keep_promised();
+                if is_end {
+                    if let Err(reason) =
+                        check_tmux_end_allowed(&state_gate, &lib_owned, &conn_owned)
+                    {
+                        dispatch_resume_and_restore_host(&host_gate, &prepared_gate);
+                        return DetachGateStep::Refused(reason);
+                    }
                 }
+                let kept_barrier = if keep_promised {
+                    state_gate.close_preflight.webview2.note_keep_promised();
+                    let mut kept_labels = current_live;
+                    kept_labels.extend(
+                        prepared_gate
+                            .iter()
+                            .map(|p| p.label.clone())
+                            .filter(|lbl| host_gate.window_exists(lbl)),
+                    );
+                    kept_labels.sort();
+                    kept_labels.dedup();
+                    (!kept_labels.is_empty()).then(|| {
+                        let barrier = state_gate
+                            .close_preflight
+                            .register_destroy_barrier(kept_labels.clone());
+                        (barrier, kept_labels)
+                    })
+                } else {
+                    None
+                };
                 emit_commit_point_on_main(&host_gate, &prepared_gate);
-                DetachGateStep::Committed
+                DetachGateStep::Committed { kept_barrier }
             })
             .await
         {
@@ -16330,8 +16493,8 @@ where
             }
         };
 
-        match gate_step {
-            DetachGateStep::Committed => {}
+        let kept_barrier = match gate_step {
+            DetachGateStep::Committed { kept_barrier } => kept_barrier,
             DetachGateStep::Reinventory => {
                 restore_guard.disarm();
                 drop(claim_guard);
@@ -16342,9 +16505,15 @@ where
                 drop(claim_guard);
                 return Ok(TmuxDetachOutcome::Cancelled);
             }
-        }
+            DetachGateStep::Refused(reason) => {
+                restore_guard.disarm();
+                drop(claim_guard);
+                return Err(reason);
+            }
+        };
 
         if let Err(err) = rpc().await {
+            drop(kept_barrier);
             restore_guard.restore_now().await;
             drop(claim_guard);
             return Err(err);
@@ -16352,6 +16521,40 @@ where
         restore_guard.disarm();
         for p in &prepared {
             state.close_preflight.registry.settle_inert(p);
+        }
+        if let Some((barrier, kept_labels)) = kept_barrier {
+            let host_close = host.clone();
+            let state_close = Arc::clone(state);
+            let close_labels = kept_labels.clone();
+            let barrier_ref = barrier.barrier_arc();
+            match host
+                .on_main(move || {
+                    for label in &close_labels {
+                        native_close::close_kept_surface(
+                            &host_close,
+                            &state_close,
+                            label,
+                            &barrier_ref,
+                        );
+                    }
+                })
+                .await
+            {
+                Ok(()) => {
+                    let _ =
+                        await_destroy_barrier_with_fallback(host, state, &barrier, &kept_labels)
+                            .await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        library_id = %library_id,
+                        connection = %connection,
+                        %error,
+                        "scheduling graceful close after kept tmux teardown failed"
+                    );
+                }
+            }
+            drop(barrier);
         }
         drop(claim_guard);
         return Ok(TmuxDetachOutcome::Detached);
@@ -27812,6 +28015,7 @@ mod tests {
                 );
                 assert!(!state.close_preflight.claims.has_non_quit_claim());
                 driver.destroy_window_externally(&sib_label);
+                let _ = embedded.discard_window(&sib_row.window_id);
             }
 
             embedded.shutdown_all().await.expect("shutdown embedded");
@@ -27954,15 +28158,49 @@ mod tests {
                 );
                 assert!(!state.close_preflight.claims.has_non_quit_claim());
 
-                let committed = window_ops::handle_tmux_request(
-                    &driver,
-                    &state,
-                    "lib-rem",
-                    "tmux-rem",
-                    request.clone(),
-                    None,
-                )
-                .await;
+                driver.ignore_close_requests("lib-rem::w-sib");
+                let driver_task = driver.clone();
+                let state_task = Arc::clone(&state);
+                let req_task = request.clone();
+                let committed_task = tokio::spawn(async move {
+                    window_ops::handle_tmux_request(
+                        &driver_task,
+                        &state_task,
+                        "lib-rem",
+                        "tmux-rem",
+                        req_task,
+                        None,
+                    )
+                    .await
+                });
+                let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while driver.graceful_closes().is_empty() && !committed_task.is_finished() {
+                    assert!(
+                        tokio::time::Instant::now() < wait_deadline,
+                        "timed out waiting for graceful close on committed remote {request:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    driver.graceful_closes(),
+                    vec!["lib-rem::w-sib".to_string()],
+                    "committed kept remote {request:?} must gracefully close its sibling"
+                );
+                assert_eq!(
+                    state
+                        .close_preflight
+                        .registry
+                        .snapshot_window("lib-rem::w-sib")
+                        .map(|s| s.support),
+                    Some(close_preflight::DocumentSupport::SettledInert),
+                    "committed remote {request:?} must stamp SettledInert before graceful close completes"
+                );
+                assert!(
+                    driver.destroyed_windows().is_empty(),
+                    "committed kept remote {request:?} must not force-destroy before graceful close"
+                );
+                driver.destroy_window_externally("lib-rem::w-sib");
+                let committed = committed_task.await.expect("join handle_tmux_request");
                 assert_eq!(committed, Ok(()));
                 let recorded = seen_reqs.lock().unwrap().clone();
                 assert_eq!(recorded.len(), 1);
@@ -27979,17 +28217,876 @@ mod tests {
                         expected_action_label.to_string(),
                     ]
                 );
+                assert!(
+                    !driver.has_window("lib-rem::w-sib"),
+                    "committed kept remote {request:?} must leave the sibling closed"
+                );
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                srv.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn tmux_end_refuses_when_other_tmux_connection_or_unhydrated_devserver_exists() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::tmux_end_refuses_when_other_tmux_connection_or_unhydrated_devserver_exists",
+            ) {
+                return;
+            }
+
+            let sample_tmux_conn =
+                |library_id: &str, connection: &str| chan_server::TmuxConnectionRecord {
+                    connection: connection.into(),
+                    library_id: library_id.into(),
+                    origin: chan_server::TmuxOrigin {
+                        program: "tmux".into(),
+                        command: None,
+                        local: true,
+                    },
+                    version: "3.4".into(),
+                    session: None,
+                    windows: Vec::new(),
+                    window_cap: 8,
+                    errors: Vec::new(),
+                    control_window: format!("w-ctrl-{connection}"),
+                };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+            let registry = embedded
+                .host_for_tests()
+                .window_registry()
+                .expect("local window registry");
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.set_tmux_detach_hook(|_, _, _, _| Ok(()));
+            driver.set_tmux_request_hook(|_, _, _, _, _| Ok(()));
+
+            // 1. Local target + second local connection record, then local control window.
+            let local_win = registry.create_tmux_window(
+                chan_server::WindowKind::Terminal,
+                None,
+                "conn-local-1",
+                "Local Tmux 1",
+            );
+            registry.set_tmux_connection(sample_tmux_conn("local", "conn-local-1"));
+            registry.set_tmux_connection(sample_tmux_conn("local", "conn-local-2"));
+
+            let refused_local_conn = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-local-1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_local_conn, Err(ref msg) if msg.contains("other tmux connections")),
+                "second local tmux connection must refuse End: {refused_local_conn:?}"
+            );
+            assert!(driver.tmux_requests().is_empty());
+
+            // Control: Detach still succeeds on the same multi-connection state.
+            let detach_ok = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-local-1",
+                chan_server::TmuxRequest::Detach,
+                None,
+            )
+            .await;
+            assert_eq!(detach_ok, Ok(()));
+            assert_eq!(driver.tmux_requests().len(), 1);
+
+            assert!(registry.remove_tmux_connection("conn-local-2"));
+            let local_ctrl = registry.create_tmux_control_window(
+                chan_server::WindowKind::Terminal,
+                None,
+                "conn-local-ctrl",
+                "Local Tmux Ctrl",
+            );
+            let refused_local_ctrl = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-local-1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_local_ctrl, Err(ref msg) if msg.contains("other tmux connections")),
+                "second local control window must refuse End: {refused_local_ctrl:?}"
+            );
+            let _ = embedded.discard_window(&local_ctrl.window_id);
+
+            // 2. Local target + remote feed tmux_connections entry, then remote control window.
+            state
+                .devservers
+                .set("ds-r1".into(), mock_devserver_conn(9910, "box-r1"));
+            let mut snap_conn = window_watcher_wiring::DevserverWindowSnapshot::default();
+            snap_conn
+                .tmux_connections
+                .push(sample_tmux_conn("lib-r1", "conn-r1"));
+            state
+                .devserver_feed
+                .register_windows("ds-r1".into(), Arc::new(Mutex::new(snap_conn)));
+            let refused_remote_conn = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-local-1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_remote_conn, Err(ref msg) if msg.contains("other tmux connections")),
+                "remote feed tmux connection must refuse local End: {refused_remote_conn:?}"
+            );
+
+            let remote_ctrl_mark = Some(chan_server::TmuxWindowMark {
+                connection: "conn-r1-ctrl".into(),
+                control: true,
+                user_label: false,
+            });
+            state.devserver_feed.register_windows(
+                "ds-r1".into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                        sample_remote_record("lib-r1", "w-ctrl", remote_ctrl_mark),
+                    ]),
+                )),
+            );
+            let refused_remote_ctrl = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-local-1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_remote_ctrl, Err(ref msg) if msg.contains("other tmux connections")),
+                "remote control tmux window must refuse local End: {refused_remote_ctrl:?}"
+            );
+
+            // 3. Remote target + local conn, 2nd remote conn, and same-library 2nd conn.
+            let mut snap_r1 =
+                window_watcher_wiring::DevserverWindowSnapshot::from(vec![sample_remote_record(
+                    "lib-r1",
+                    "w-r1",
+                    Some(chan_server::TmuxWindowMark {
+                        connection: "conn-r1".into(),
+                        control: false,
+                        user_label: false,
+                    }),
+                )]);
+            snap_r1
+                .tmux_connections
+                .push(sample_tmux_conn("lib-r1", "conn-r1"));
+            state
+                .devserver_feed
+                .register_windows("ds-r1".into(), Arc::new(Mutex::new(snap_r1)));
+            let refused_rem_vs_local = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "lib-r1",
+                "conn-r1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_rem_vs_local, Err(ref msg) if msg.contains("other tmux connections")),
+                "local tmux connection must refuse remote End: {refused_rem_vs_local:?}"
+            );
+
+            assert!(registry.remove_tmux_connection("conn-local-1"));
+            let _ = embedded.discard_window(&local_win.window_id);
+
+            state
+                .devservers
+                .set("ds-r2".into(), mock_devserver_conn(9911, "box-r2"));
+            let mut snap_r2 = window_watcher_wiring::DevserverWindowSnapshot::default();
+            snap_r2
+                .tmux_connections
+                .push(sample_tmux_conn("lib-r2", "conn-r2"));
+            state
+                .devserver_feed
+                .register_windows("ds-r2".into(), Arc::new(Mutex::new(snap_r2)));
+            let refused_rem_vs_rem2 = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "lib-r1",
+                "conn-r1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_rem_vs_rem2, Err(ref msg) if msg.contains("other tmux connections")),
+                "second remote devserver tmux connection must refuse remote End: {refused_rem_vs_rem2:?}"
+            );
+
+            state.devservers.remove("ds-r2");
+            state.devserver_feed.forget("ds-r2");
+            let mut snap_r1_two =
+                window_watcher_wiring::DevserverWindowSnapshot::from(vec![sample_remote_record(
+                    "lib-r1",
+                    "w-r1",
+                    Some(chan_server::TmuxWindowMark {
+                        connection: "conn-r1".into(),
+                        control: false,
+                        user_label: false,
+                    }),
+                )]);
+            snap_r1_two
+                .tmux_connections
+                .push(sample_tmux_conn("lib-r1", "conn-r1"));
+            snap_r1_two
+                .tmux_connections
+                .push(sample_tmux_conn("lib-r1", "conn-r1-other"));
+            state
+                .devserver_feed
+                .register_windows("ds-r1".into(), Arc::new(Mutex::new(snap_r1_two)));
+            let refused_same_lib = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "lib-r1",
+                "conn-r1",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_same_lib, Err(ref msg) if msg.contains("other tmux connections")),
+                "second connection on same library must refuse remote End: {refused_same_lib:?}"
+            );
+
+            // 4. Connected devserver missing snapshot, unhydrated, down, or unreachable.
+            state.devservers.remove("ds-r1");
+            state.devserver_feed.forget("ds-r1");
+            let sole_local = registry.create_tmux_window(
+                chan_server::WindowKind::Terminal,
+                None,
+                "conn-sole",
+                "Sole Local Tmux",
+            );
+            registry.set_tmux_connection(sample_tmux_conn("local", "conn-sole"));
+
+            // 4a: connected devserver with no feed snapshot yet.
+            state
+                .devservers
+                .set("ds-missing".into(), mock_devserver_conn(9912, "box-miss"));
+            let refused_missing = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-sole",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_missing, Err(ref msg) if msg.contains("tmux state is unavailable")),
+                "missing feed snapshot on connected devserver must refuse End: {refused_missing:?}"
+            );
+            state.devservers.remove("ds-missing");
+
+            // 4b: connected devserver with tmux_inventory_known = false.
+            state
+                .devservers
+                .set("ds-unhyd".into(), mock_devserver_conn(9913, "box-unhyd"));
+            let unhydrated = window_watcher_wiring::DevserverWindowSnapshot {
+                tmux_inventory_known: false,
+                ..Default::default()
+            };
+            state
+                .devserver_feed
+                .register_windows("ds-unhyd".into(), Arc::new(Mutex::new(unhydrated)));
+            let refused_unhyd = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-sole",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_unhyd, Err(ref msg) if msg.contains("tmux state is unavailable")),
+                "unhydrated devserver snapshot must refuse End: {refused_unhyd:?}"
+            );
+
+            // 4c: hydrated devserver marked down.
+            state.devserver_feed.register_windows(
+                "ds-unhyd".into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::default(),
+                )),
+            );
+            state.devserver_feed.set_down("ds-unhyd", true);
+            let refused_down = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-sole",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_down, Err(ref msg) if msg.contains("tmux state is unavailable")),
+                "down connected devserver must refuse End: {refused_down:?}"
+            );
+            state.devserver_feed.set_down("ds-unhyd", false);
+
+            // 4d: hydrated devserver marked unreachable.
+            state.devserver_feed.set_unreachable("ds-unhyd", true);
+            let refused_unreach = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-sole",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused_unreach, Err(ref msg) if msg.contains("tmux state is unavailable")),
+                "unreachable connected devserver must refuse End: {refused_unreach:?}"
+            );
+            state.devserver_feed.set_unreachable("ds-unhyd", false);
+
+            // 5. Control: once all connected devservers are healthy and hydrated
+            // with zero other tmux connections, sole End succeeds.
+            let sole_end = window_ops::handle_tmux_request(
+                &driver,
+                &state,
+                "local",
+                "conn-sole",
+                chan_server::TmuxRequest::End,
+                None,
+            )
+            .await;
+            assert_eq!(sole_end, Ok(()));
+            assert!(
+                driver.tmux_requests().iter().any(|(lib, conn, req, _)| {
+                    lib == "local" && conn == "conn-sole" && *req == chan_server::TmuxRequest::End
+                }),
+                "sole End must dispatch TmuxRequest::End once other connections are gone"
+            );
+
+            let _ = embedded.discard_window(&sole_local.window_id);
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn tmux_end_refuses_at_commit_gate_when_second_connection_arrives_mid_preflight() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            state
+                .devservers
+                .set("ds-gate".into(), mock_devserver_conn(9920, "box-gate"));
+            let mark = Some(chan_server::TmuxWindowMark {
+                connection: "tmux-1".into(),
+                control: false,
+                user_label: false,
+            });
+            state.devserver_feed.register_windows(
+                "ds-gate".into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                        sample_remote_record("lib-gate", "w-1", mark),
+                    ]),
+                )),
+            );
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window("lib-gate::w-1", "Tmux Dirty", "doc-gate");
+            driver.set_preflight_handler(|drv, label, detail| {
+                let doc_id = detail
+                    .document_id
+                    .clone()
+                    .unwrap_or_else(|| format!("doc-{label}"));
+                let reg = &drv.state().close_preflight.registry;
+                reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                reg.handle_report(
+                    label,
+                    dirty_report(&detail.request_id, &doc_id, "Tmux Dirty", None),
+                )
+            });
+
+            // Inject a second tmux connection while preflight is open so the
+            // loop-top check passes and the commit gate refuses End.
+            let state_prompt = Arc::clone(&state);
+            driver.set_multi_prompt_hook(move |_, _| {
+                state_prompt
+                    .devservers
+                    .set("ds-second".into(), mock_devserver_conn(9921, "box-second"));
+                let mut snap = window_watcher_wiring::DevserverWindowSnapshot::default();
+                snap.tmux_connections
+                    .push(chan_server::TmuxConnectionRecord {
+                        connection: "tmux-2".into(),
+                        library_id: "lib-second".into(),
+                        origin: chan_server::TmuxOrigin {
+                            program: "tmux".into(),
+                            command: None,
+                            local: true,
+                        },
+                        version: "3.4".into(),
+                        session: None,
+                        windows: Vec::new(),
+                        window_cap: 8,
+                        errors: Vec::new(),
+                        control_window: "w-ctrl-2".into(),
+                    });
+                state_prompt
+                    .devserver_feed
+                    .register_windows("ds-second".into(), Arc::new(Mutex::new(snap)));
+                native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose
+            });
+
+            let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let rpc_calls_hook = Arc::clone(&rpc_calls);
+            let res = run_guarded_tmux_teardown_with_rpc(
+                &driver,
+                &state,
+                "lib-gate",
+                "tmux-1",
+                &chan_server::TmuxRequest::End,
+                None,
+                move || {
+                    rpc_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(res, Err(ref msg) if msg.contains("other tmux connections")),
+                "commit gate must refuse End after second connection arrives mid-preflight: {res:?}"
+            );
+            assert_eq!(
+                rpc_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "refused End must emit 0 RPCs"
+            );
+            assert_eq!(
+                driver.restored_labels(),
+                vec!["lib-gate::w-1".to_string()],
+                "commit-gate refusal must restore frozen page"
+            );
+            assert!(
+                matches!(
+                    state
+                        .close_preflight
+                        .registry
+                        .snapshot_window("lib-gate::w-1")
+                        .map(|s| s.support),
+                    Some(close_preflight::DocumentSupport::Registered { .. })
+                ),
+                "commit-gate refusal must leave page Registered"
+            );
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+            assert!(
+                !state
+                    .close_preflight
+                    .webview2
+                    .keep_promised_since_verified_exit(),
+                "commit-gate refusal must not latch keep_promised"
+            );
+            assert!(!state
+                .close_preflight
+                .graceful_close_pending("lib-gate::w-1"));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn tmux_teardown_keep_on_device_arms_barrier_before_rpc_and_closes_gracefully() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            // Subcase A: 2 dirty siblings choosing KeepOnDeviceAndClose arm the
+            // destroy barrier before RPC, close gracefully post-RPC, stamp
+            // SettledInert, and hold claims until both windows finish destroying.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-kept".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-kept".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-kept", "w-1", mark.clone()),
+                            sample_remote_record("lib-kept", "w-2", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-kept::w-1", "Kept 1", "doc-1");
+                driver.add_registered_window("lib-kept::w-2", "Kept 2", "doc-2");
+                driver.ignore_close_requests("lib-kept::w-1");
+                driver.ignore_close_requests("lib-kept::w-2");
+                driver.set_preflight_handler(|drv, label, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| format!("doc-{label}"));
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                    reg.handle_report(
+                        label,
+                        dirty_report(&detail.request_id, &doc_id, label, None),
+                    )
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let observed_in_rpc = Arc::new(Mutex::new(None::<(bool, bool, bool)>));
+                let observed_hook = Arc::clone(&observed_in_rpc);
+                let state_task = Arc::clone(&state);
+                let driver_task = driver.clone();
+                let task = tokio::spawn(async move {
+                    let state_rpc = Arc::clone(&state_task);
+                    let driver_rpc = driver_task.clone();
+                    run_guarded_tmux_teardown_with_rpc(
+                        &driver_task,
+                        &state_task,
+                        "lib-kept",
+                        "tmux-kept",
+                        &chan_server::TmuxRequest::Detach,
+                        None,
+                        move || {
+                            *observed_hook.lock().unwrap() = Some((
+                                state_rpc
+                                    .close_preflight
+                                    .graceful_close_pending("lib-kept::w-1"),
+                                state_rpc
+                                    .close_preflight
+                                    .graceful_close_pending("lib-kept::w-2"),
+                                driver_rpc.graceful_closes().is_empty(),
+                            ));
+                            async { Ok(()) }
+                        },
+                    )
+                    .await
+                });
+
+                for _ in 0..64 {
+                    if driver.graceful_closes().len() == 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+
+                assert_eq!(
+                    *observed_in_rpc.lock().unwrap(),
+                    Some((true, true, true)),
+                    "destroy barrier must arm graceful_close_pending before RPC without closing early"
+                );
+                let mut closed = driver.graceful_closes();
+                closed.sort();
+                assert_eq!(
+                    closed,
+                    vec!["lib-kept::w-1".to_string(), "lib-kept::w-2".to_string()]
+                );
+                assert!(driver.destroyed_windows().is_empty());
+                for lbl in ["lib-kept::w-1", "lib-kept::w-2"] {
+                    assert_eq!(
+                        state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(lbl)
+                            .map(|s| s.support),
+                        Some(close_preflight::DocumentSupport::SettledInert),
+                        "{lbl} must be stamped SettledInert post-RPC"
+                    );
+                    assert!(
+                        state.close_preflight.take_unprevented_close(lbl),
+                        "{lbl} must carry the one-shot unprevented-close bypass"
+                    );
+                    assert!(
+                        state.close_preflight.graceful_close_pending(lbl),
+                        "{lbl} destroy barrier must keep watcher yielded after CloseRequested consumes the one-shot bypass"
+                    );
+                }
+                assert!(
+                    state.close_preflight.claims.has_non_quit_claim(),
+                    "claims must stay held while destroy barrier awaits both windows"
+                );
+                assert!(!task.is_finished());
+
+                driver.destroy_window_externally("lib-kept::w-1");
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    state.close_preflight.claims.has_non_quit_claim(),
+                    "claims must stay held until the second window also finishes destroying"
+                );
+                assert!(!task.is_finished());
+
+                driver.destroy_window_externally("lib-kept::w-2");
+                let outcome = task.await.expect("join kept tmux teardown");
+                assert_eq!(outcome, Ok(close_preflight::TmuxDetachOutcome::Detached));
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                assert!(!state
+                    .close_preflight
+                    .graceful_close_pending("lib-kept::w-1"));
+                assert!(!state
+                    .close_preflight
+                    .graceful_close_pending("lib-kept::w-2"));
+                assert!(driver.destroyed_windows().is_empty());
+            }
+
+            // Subcase B: stalled graceful close falls back to destroy_window.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-stall".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-stall".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-stall", "w-1", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-stall::w-1", "Stalled", "doc-stall");
+                driver.ignore_close_requests("lib-stall::w-1");
+                driver.set_preflight_handler(|drv, label, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| format!("doc-{label}"));
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                    reg.handle_report(
+                        label,
+                        dirty_report(&detail.request_id, &doc_id, label, None),
+                    )
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let outcome = run_guarded_tmux_teardown_with_rpc(
+                    &driver,
+                    &state,
+                    "lib-stall",
+                    "tmux-stall",
+                    &chan_server::TmuxRequest::Detach,
+                    None,
+                    || async { Ok(()) },
+                )
+                .await;
+
+                assert_eq!(outcome, Ok(close_preflight::TmuxDetachOutcome::Detached));
+                assert_eq!(driver.graceful_closes(), vec!["lib-stall::w-1".to_string()]);
+                assert_eq!(
+                    driver.destroyed_windows(),
+                    vec!["lib-stall::w-1".to_string()],
+                    "stalled kept sibling must fall back to destroy_window"
+                );
+                assert!(!driver.has_window("lib-stall::w-1"));
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                assert!(!state
+                    .close_preflight
+                    .graceful_close_pending("lib-stall::w-1"));
+            }
+        }
+
+        #[tokio::test]
+        async fn tmux_teardown_keep_on_device_drops_barrier_on_rpc_error_and_spares_replacement() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            // Subcase A: RPC error drops the armed barrier, skips close/destroy,
+            // restores frozen pages, and leaves them Registered.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-err".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-err".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-err", "w-1", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-err::w-1", "Dirty", "doc-err");
+                driver.set_preflight_handler(|drv, label, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| format!("doc-{label}"));
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                    reg.handle_report(
+                        label,
+                        dirty_report(&detail.request_id, &doc_id, label, None),
+                    )
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let seen_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let seen_pending_rpc = Arc::clone(&seen_pending);
+                let state_rpc = Arc::clone(&state);
+                let res = run_guarded_tmux_teardown_with_rpc(
+                    &driver,
+                    &state,
+                    "lib-err",
+                    "tmux-err",
+                    &chan_server::TmuxRequest::Detach,
+                    None,
+                    move || {
+                        seen_pending_rpc.store(
+                            state_rpc
+                                .close_preflight
+                                .graceful_close_pending("lib-err::w-1"),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                        async { Err("rpc failed".to_string()) }
+                    },
+                )
+                .await;
+
+                assert_eq!(res, Err("rpc failed".to_string()));
+                assert!(
+                    seen_pending.load(std::sync::atomic::Ordering::SeqCst),
+                    "barrier must be armed during RPC"
+                );
+                assert!(
+                    !state.close_preflight.graceful_close_pending("lib-err::w-1"),
+                    "RPC error must drop the armed barrier"
+                );
+                assert!(driver.graceful_closes().is_empty());
+                assert!(driver.destroyed_windows().is_empty());
+                assert_eq!(driver.restored_labels(), vec!["lib-err::w-1".to_string()]);
+                assert!(
+                    matches!(
+                        state
+                            .close_preflight
+                            .registry
+                            .snapshot_window("lib-err::w-1")
+                            .map(|s| s.support),
+                        Some(close_preflight::DocumentSupport::Registered { .. })
+                    ),
+                    "RPC error must leave restored sibling Registered"
+                );
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+            }
+
+            // Subcase B: sibling replaced via replace_window during RPC is
+            // spared by post-RPC close_kept_surface.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-repl".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-repl".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-repl", "w-1", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-repl::w-1", "Original", "doc-orig");
+                driver.set_preflight_handler(|drv, label, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| format!("doc-{label}"));
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                    reg.handle_report(
+                        label,
+                        dirty_report(&detail.request_id, &doc_id, label, None),
+                    )
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let driver_rpc = driver.clone();
+                let res = run_guarded_tmux_teardown_with_rpc(
+                    &driver,
+                    &state,
+                    "lib-repl",
+                    "tmux-repl",
+                    &chan_server::TmuxRequest::Detach,
+                    None,
+                    move || {
+                        driver_rpc.replace_window("lib-repl::w-1", "Replacement", Some("doc-new"));
+                        async { Ok(()) }
+                    },
+                )
+                .await;
+
+                assert_eq!(res, Ok(close_preflight::TmuxDetachOutcome::Detached));
+                assert!(
+                    driver.has_window("lib-repl::w-1"),
+                    "replacement window created during RPC must survive post-RPC close_kept_surface"
+                );
+                assert!(driver.graceful_closes().is_empty());
+                assert!(driver.destroyed_windows().is_empty());
                 assert_eq!(
                     state
                         .close_preflight
                         .registry
-                        .snapshot_window("lib-rem::w-sib")
-                        .map(|s| s.support),
-                    Some(close_preflight::DocumentSupport::SettledInert),
-                    "committed remote {request:?} must stamp SettledInert"
+                        .snapshot_window("lib-repl::w-1")
+                        .expect("replacement remains registered")
+                        .support,
+                    close_preflight::DocumentSupport::Registered {
+                        document_id: "doc-new".to_string(),
+                        protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                    }
                 );
                 assert!(!state.close_preflight.claims.has_non_quit_claim());
-                srv.abort();
+                assert!(!state
+                    .close_preflight
+                    .graceful_close_pending("lib-repl::w-1"));
             }
         }
 
@@ -33160,6 +34257,254 @@ mod tests {
                         expected_quits,
                         "other_opened={other_opened}: quit only when zero shown windows remain"
                     );
+                }
+            }
+
+            #[tokio::test]
+            async fn remote_close_spares_in_place_adopted_surface_on_same_and_cross_devserver() {
+                for mode in ["same_devserver", "cross_devserver"] {
+                    for kept in [false, true] {
+                        let dir = tempfile::tempdir().expect("tempdir");
+                        let old_ds = if mode == "same_devserver" {
+                            "ds-adopt"
+                        } else {
+                            "ds-old"
+                        };
+                        let new_ds = if mode == "same_devserver" {
+                            "ds-adopt"
+                        } else {
+                            "ds-new"
+                        };
+                        let lib_id = "lib-adopt";
+                        let label = "lib-adopt::w-1";
+                        let state = remote_window_state(dir.path(), old_ds, lib_id);
+                        let _gen1 = state
+                            .devservers
+                            .set_returning_gen(old_ds.into(), mock_devserver_conn(9980, "A"));
+                        let old_view = Arc::new(window_watcher::WatcherViewState::default());
+                        old_view.set_devserver_id(old_ds.into());
+                        state
+                            .devserver_watcher_views
+                            .lock()
+                            .unwrap()
+                            .insert(old_ds.into(), Arc::clone(&old_view));
+
+                        let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                        driver.add_registered_window(label, "Original", "doc-orig");
+                        let before = state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(label)
+                            .expect("initial registered snapshot");
+                        install_proving_page(&driver);
+                        let decision = prepare_scripted(&driver, label, "occ", 9);
+                        assert!(decision.last_shown, "fixture: mode={mode} kept={kept}");
+
+                        let new_view = Arc::new(window_watcher::WatcherViewState::default());
+                        new_view.set_devserver_id(new_ds.into());
+                        let state_hook = Arc::clone(&state);
+                        let new_view_hook = Arc::clone(&new_view);
+                        driver.set_remote_close_hook(move |_, _, _| {
+                            // Adopt the existing live window in place without changing
+                            // native_incarnation, started_gen, or document_id.
+                            let _gen2 = state_hook
+                                .devservers
+                                .set_returning_gen(new_ds.into(), mock_devserver_conn(9981, "B"));
+                            state_hook.devserver_feed.register_windows(
+                                new_ds.into(),
+                                Arc::new(Mutex::new(
+                                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                                        sample_remote_record(lib_id, "w-1", None),
+                                    ]),
+                                )),
+                            );
+                            state_hook
+                                .devserver_watcher_views
+                                .lock()
+                                .unwrap()
+                                .insert(new_ds.into(), Arc::clone(&new_view_hook));
+                            RemoteClose::Committed
+                        });
+
+                        let proof = if kept {
+                            keep_proof("doc-orig", 9)
+                        } else {
+                            clean_proof("doc-orig", 9)
+                        };
+                        let answer = crate::native_close::answer_on(
+                            &driver,
+                            &state,
+                            label,
+                            close_answer(&decision, "occ", 9, Some(proof)),
+                        )
+                        .await;
+
+                        assert_eq!(
+                            answer,
+                            Ok(Answer::Closed),
+                            "mode={mode} kept={kept}: committed old remote close must report Closed"
+                        );
+                        assert!(
+                            driver.has_window(label),
+                            "mode={mode} kept={kept}: adopted surface must survive"
+                        );
+                        let after = state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(label)
+                            .expect("adopted surface remains tracked");
+                        assert_eq!(after.native_incarnation, before.native_incarnation);
+                        assert_eq!(after.started_gen, before.started_gen);
+                        assert_eq!(
+                            after.support,
+                            close_preflight::DocumentSupport::Registered {
+                                document_id: "doc-orig".to_string(),
+                                protocol_version: close_preflight::CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+                            },
+                            "mode={mode} kept={kept}: adopted surface must remain Registered, not SettledInert"
+                        );
+                        assert!(
+                            !old_view.is_buried(label),
+                            "mode={mode} kept={kept}: old watcher view must not bury adopted label"
+                        );
+                        assert!(
+                            !new_view.is_buried(label),
+                            "mode={mode} kept={kept}: successor watcher view must not bury adopted label"
+                        );
+                        assert!(
+                            !state.pending_window_deletes.contains(label),
+                            "mode={mode} kept={kept}: pending_window_deletes must not record adopted label"
+                        );
+                        assert!(
+                            driver.graceful_closes().is_empty(),
+                            "mode={mode} kept={kept}: adopted surface must not receive graceful close"
+                        );
+                        assert!(
+                            driver.destroyed_windows().is_empty(),
+                            "mode={mode} kept={kept}: adopted surface must not be destroyed"
+                        );
+                        assert_eq!(
+                            driver.quits_after_close(),
+                            0,
+                            "mode={mode} kept={kept}: must not quit over adopted surface"
+                        );
+                        assert!(
+                            driver.restored_labels().is_empty(),
+                            "mode={mode} kept={kept}: must not thaw adopted surface"
+                        );
+                        assert!(
+                            reserved_labels(&state).is_empty(),
+                            "mode={mode} kept={kept}: reservation must be cleared"
+                        );
+                    }
+                }
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn kept_close_rechecks_shown_windows_on_main_after_barrier_before_quitting() {
+                // Subcase 1 & 2: both local WindowClosed { kept: Some } and remote
+                // SettledOriginal { kept: Some } recheck shown windows after the
+                // destroy barrier and skip quitting when a new window opened during
+                // the wait.
+                for remote in [false, true] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let (state, label) = if remote {
+                        let state = remote_window_state(dir.path(), "ds-recheck", "lib-recheck");
+                        let view = Arc::new(window_watcher::WatcherViewState::default());
+                        view.set_devserver_id("ds-recheck".into());
+                        state
+                            .devserver_watcher_views
+                            .lock()
+                            .unwrap()
+                            .insert("ds-recheck".into(), view);
+                        (state, "lib-recheck::w-1")
+                    } else {
+                        (test_state(dir.path()), "local::w-last")
+                    };
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    driver.add_registered_window(label, "Last", "doc-last");
+                    driver.ignore_close_requests(label);
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 5);
+                    assert!(decision.last_shown, "fixture: remote={remote}");
+
+                    let driver_task = driver.clone();
+                    let state_task = Arc::clone(&state);
+                    let answer_payload =
+                        close_answer(&decision, "occ", 5, Some(keep_proof("doc-last", 5)));
+                    let task = tokio::spawn(async move {
+                        crate::native_close::answer_on(
+                            &driver_task,
+                            &state_task,
+                            label,
+                            answer_payload,
+                        )
+                        .await
+                    });
+
+                    for _ in 0..64 {
+                        if !driver.graceful_closes().is_empty() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(driver.graceful_closes(), vec![label.to_string()]);
+                    assert!(
+                        !task.is_finished(),
+                        "remote={remote}: must await destroy barrier"
+                    );
+                    assert_eq!(driver.quits_after_close(), 0);
+
+                    // Open a new shown window while answer_on waits on the barrier.
+                    driver.add_registered_window("local::w-opened", "Opened", "doc-opened");
+                    driver.destroy_window_externally(label);
+
+                    let answer = task.await.expect("join answer_on");
+                    assert_eq!(answer, Ok(Answer::Closed), "remote={remote}");
+                    assert_eq!(
+                        driver.quits_after_close(),
+                        0,
+                        "remote={remote}: must not quit when a new shown window opened during barrier wait"
+                    );
+                    assert!(
+                        driver.has_window("local::w-opened"),
+                        "remote={remote}: replacement/new window must survive"
+                    );
+                    assert!(!driver.has_window(label), "remote={remote}");
+                }
+
+                // Subcase 3: fail-closed when the post-barrier on_main recheck
+                // errors (turn 4 on local auto-destroy), while a healthy turn 4
+                // still quits once.
+                for fail_recheck in [true, false] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = test_state(dir.path());
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "local::w-last";
+                    driver.add_registered_window(label, "Last", "doc-last");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 5);
+                    assert!(decision.last_shown);
+                    if fail_recheck {
+                        // Turn 1: admission, Turn 2: commit (auto-destroys),
+                        // Turn 3: barrier snapshot, Turn 4: post-barrier recheck.
+                        driver.fail_on_main_at(4);
+                    }
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 5, Some(keep_proof("doc-last", 5))),
+                    )
+                    .await;
+                    assert_eq!(answer, Ok(Answer::Closed), "fail_recheck={fail_recheck}");
+                    assert_eq!(
+                        driver.quits_after_close(),
+                        usize::from(!fail_recheck),
+                        "fail_recheck={fail_recheck}: recheck failure must fail closed without quitting"
+                    );
+                    assert!(!driver.has_window(label), "fail_recheck={fail_recheck}");
                 }
             }
 

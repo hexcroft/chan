@@ -2210,12 +2210,25 @@ struct DevserverWindowFeed {
 /// One watcher's snapshot, shared with the launcher. Retired tasks retain
 /// only their own Arc, so a late frame cannot repopulate a disconnected feed,
 /// nor a late pong the reading of a later connection.
-#[derive(Default)]
 pub(crate) struct DevserverWindowSnapshot {
     pub windows: Vec<WindowRecord>,
     pub tmux_connections: Vec<chan_server::TmuxConnectionRecord>,
     /// The connection's health, read from the pongs of its feed sockets.
     pub health: ConnectionReading,
+    /// Whether this snapshot's tmux inventory has been hydrated from an
+    /// initial list fetch or live watch frame since the latest round started.
+    pub tmux_inventory_known: bool,
+}
+
+impl Default for DevserverWindowSnapshot {
+    fn default() -> Self {
+        Self {
+            windows: Vec::new(),
+            tmux_connections: Vec::new(),
+            health: ConnectionReading::default(),
+            tmux_inventory_known: true,
+        }
+    }
 }
 
 impl From<Vec<WindowRecord>> for DevserverWindowSnapshot {
@@ -2238,6 +2251,7 @@ impl DevserverWindowFeed {
         let mut set = self.snapshot.lock().unwrap();
         set.windows = windows;
         set.tmux_connections = tmux_connections;
+        set.tmux_inventory_known = true;
         self.live.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2247,6 +2261,7 @@ impl DevserverWindowFeed {
         let mut set = self.snapshot.lock().unwrap();
         set.windows.retain(|record| record.tmux.is_none());
         set.tmux_connections.clear();
+        set.tmux_inventory_known = false;
         self.live.store(false, std::sync::atomic::Ordering::Relaxed);
         drop(set);
         self.change.notify_one();
@@ -3362,6 +3377,7 @@ pub(crate) struct PreparedDevserverWatcher {
     pub(crate) app: AppHandle,
     pub(crate) conn: DevserverConn,
     pub(crate) initial_records: Vec<WindowRecord>,
+    pub(crate) initial_fetch_ok: bool,
 }
 
 /// Live handles returned by [`activate_devserver_window_watcher`] for atomic
@@ -3386,21 +3402,27 @@ pub(crate) async fn prepare_devserver_window_watcher(
     app: AppHandle,
     conn: DevserverConn,
 ) -> PreparedDevserverWatcher {
-    let initial_records = crate::devserver::fetch_library_windows(&id, &conn)
-        .await
-        .unwrap_or_else(|error| {
+    let (initial_records, initial_fetch_ok) = match crate::devserver::fetch_library_windows(
+        &id, &conn,
+    )
+    .await
+    {
+        Ok(records) => (records, true),
+        Err(error) => {
             tracing::warn!(
                 devserver = %id,
                 %error,
                 "devserver window list failed; seeding no windows until the watch feed's first snapshot"
             );
-            Vec::new()
-        });
+            (Vec::new(), false)
+        }
+    };
     PreparedDevserverWatcher {
         id,
         app,
         conn,
         initial_records,
+        initial_fetch_ok,
     }
 }
 
@@ -3420,10 +3442,11 @@ pub(crate) fn activate_devserver_window_watcher(
         app,
         conn,
         initial_records,
+        initial_fetch_ok,
     } = prepared;
-    let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::from(
-        initial_records.clone(),
-    )));
+    let mut initial_snapshot = DevserverWindowSnapshot::from(initial_records);
+    initial_snapshot.tmux_inventory_known = initial_fetch_ok;
+    let snapshot = Arc::new(Mutex::new(initial_snapshot));
     // A handle on the snapshot for the caller's launcher feed: the same
     // Arc the feed task mutates, so the launcher reads this devserver's live windows.
     let snapshot_handle = Arc::clone(&snapshot);
@@ -5096,6 +5119,118 @@ mod tests {
             !old_view.accepts_build(false),
             "revoked earlier watcher must not retain KeepWindows build permission"
         );
+    }
+
+    #[test]
+    fn delayed_stop_only_and_older_gen_retire_preserve_successor_keep_windows_build() {
+        for delayed_stop in [
+            DevserverWatcherStop::StopOnly,
+            DevserverWatcherStop::CloseWindows,
+        ] {
+            let record = rec();
+            let label = native_label(&record);
+            let dir = tempfile::tempdir().expect("config dir");
+            let app = local_window_app(
+                &dir.path().join("config.json"),
+                &record,
+                &LOADED.parse().unwrap(),
+            );
+            let state = app.state::<Arc<AppState>>();
+            let inc = state.close_preflight.reserve_window(&label);
+
+            let old_id = "ds-old";
+            let new_id = "ds-new";
+
+            let old_view = Arc::new(WatcherViewState::default());
+            old_view.set_devserver_id(old_id.into());
+            old_view.set_watcher_gen(state.devserver_feed.next_watcher_gen());
+            state
+                .devserver_feed
+                .seed_library_id(old_id.into(), record.library_id.clone());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(old_id.into(), Arc::clone(&old_view));
+
+            let new_view = Arc::new(WatcherViewState::default());
+            new_view.set_devserver_id(new_id.into());
+            new_view.set_watcher_gen(state.devserver_feed.next_watcher_gen());
+            state
+                .devserver_feed
+                .seed_library_id(new_id.into(), record.library_id.clone());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(new_id.into(), Arc::clone(&new_view));
+
+            assert_eq!(old_view.watcher_gen(), Some(1));
+            assert_eq!(new_view.watcher_gen(), Some(2));
+
+            let mut free_record = record.clone();
+            free_record.window_id = "w-free".into();
+            let free_label = native_label(&free_record);
+            let new_builds = WindowBuilds::new(Arc::default(), Arc::clone(&new_view));
+            let token = new_builds
+                .begin(&free_record, false)
+                .expect("begin queued build on successor");
+
+            crate::stop_devserver_watcher(&state, new_id, DevserverWatcherStop::RetireKeepWindows);
+            new_builds
+                .pending
+                .lock()
+                .unwrap()
+                .retire(WatchLoopStop::KeepWindows);
+            assert!(new_view.accepts_build(false));
+
+            crate::stop_devserver_watcher(&state, old_id, delayed_stop);
+
+            assert!(
+                old_view.is_stopped(),
+                "{delayed_stop:?}: delayed older watcher must be stopped"
+            );
+            assert!(
+                !old_view.owns_incarnation(inc),
+                "{delayed_stop:?}: delayed older watcher must own no incarnations"
+            );
+            assert!(
+                !old_view.accepts_build(false),
+                "{delayed_stop:?}: delayed older watcher must accept no builds"
+            );
+
+            assert!(
+                new_view.accepts_build(false),
+                "{delayed_stop:?}: delayed older stop revoked newer successor's KeepWindows build permission"
+            );
+            assert!(
+                new_view.owns_incarnation(inc),
+                "{delayed_stop:?}: delayed older stop revoked newer successor's incarnation ownership"
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let admitted = serve::admit_remote_watcher_build(
+                app.handle(),
+                state.inner(),
+                &free_label,
+                &free_record.library_id,
+                &new_view,
+                false,
+                Box::new(move |outcome| tx.send(outcome).unwrap()),
+            );
+            assert!(
+                admitted.is_some(),
+                "{delayed_stop:?}: delayed older stop blocked admit_remote_watcher_build for newer successor"
+            );
+            if let Some(completion) = admitted {
+                completion(BuildOutcome::Built);
+            }
+            assert_eq!(rx.try_recv().unwrap(), BuildOutcome::Built);
+            assert!(
+                new_builds.land_with_token(&free_label, Some(token), || {}),
+                "{delayed_stop:?}: delayed older stop blocked land_with_token for newer successor"
+            );
+        }
     }
 
     #[tokio::test]

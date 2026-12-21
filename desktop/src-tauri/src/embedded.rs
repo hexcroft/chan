@@ -1125,7 +1125,6 @@ impl EmbeddedServer {
 
     /// Live tmux control-mode connections across this host and connected
     /// devservers.
-    #[cfg(test)]
     pub fn tmux_connections(&self) -> Vec<chan_server::TmuxConnectionRecord> {
         self.host.tmux_connections()
     }

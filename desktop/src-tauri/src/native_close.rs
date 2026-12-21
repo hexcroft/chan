@@ -873,45 +873,65 @@ enum RemoteSettlement {
     Replaced,
 }
 
-/// Main thread only. Bury the committed label on its exact watcher view and
-/// record the landed delete ONLY if the bound connection generation and feed
-/// snapshot are still current.
-fn bury_and_record_landed_if_owner_matches(state: &AppState, bound: &BoundRemoteClose) {
+/// Whether the bound remote connection generation, live feed snapshot, and
+/// watcher ownership across `bound.devserver_id` and `bound.record.library_id`
+/// are still current.
+fn remote_owner_matches(state: &AppState, bound: &BoundRemoteClose) -> bool {
     if !state
         .devserver_feed
         .snapshot_is_current(&bound.devserver_id, &bound.snapshot)
     {
-        return;
+        return false;
     }
-    if let Some(expected_gen) = bound.conn_gen {
-        if state
-            .devservers
-            .get_with_gen(&bound.devserver_id)
-            .map(|(_, cur_gen)| cur_gen)
-            != Some(expected_gen)
-        {
-            return;
+    if state
+        .devservers
+        .get_with_gen(&bound.devserver_id)
+        .map(|(_, g)| g)
+        != bound.conn_gen
+    {
+        return false;
+    }
+    let library_id =
+        (!bound.record.library_id.is_empty()).then_some(bound.record.library_id.as_str());
+    if let Some(expected_view) = bound.watcher_view.as_ref() {
+        if crate::window_watcher_wiring::watcher_replaced_for_library(
+            state,
+            expected_view,
+            library_id,
+        ) {
+            return false;
         }
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&bound.devserver_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected_view))
+    } else {
+        let library_owners = library_id
+            .map(|lib| state.devserver_feed.devserver_ids_for_library(lib))
+            .unwrap_or_default();
+        let views = state
+            .devserver_watcher_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !views.contains_key(&bound.devserver_id)
+            && !library_owners.iter().any(|id| views.contains_key(id))
+    }
+}
+
+/// Main thread only. Bury the committed label on its exact watcher view and
+/// record the landed delete ONLY if the bound connection generation, feed
+/// snapshot, and watcher ownership are still current.
+fn bury_and_record_landed_if_owner_matches(state: &AppState, bound: &BoundRemoteClose) {
+    if !remote_owner_matches(state, bound) {
+        return;
     }
     // Bury before recording the landed close: feed settlement removes pending
     // deletes before publishing its new snapshot. The current view must still
     // suppress its old snapshot after that removal, including during shutdown.
     let label = crate::window_watcher::native_label(&bound.record);
-    let current_view = state
-        .devserver_watcher_views
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&bound.devserver_id)
-        .cloned();
-    if let Some(view) = current_view {
-        let matches_view = bound
-            .watcher_view
-            .as_ref()
-            .is_none_or(|expected| Arc::ptr_eq(&view, expected));
-        if matches_view {
-            view.bury(&label);
-        }
-    } else if let Some(view) = bound.watcher_view.as_ref() {
+    if let Some(view) = bound.watcher_view.as_ref() {
         view.bury(&label);
     }
     state
@@ -920,8 +940,8 @@ fn bury_and_record_landed_if_owner_matches(state: &AppState, bound: &BoundRemote
 }
 
 /// Main thread only. Settle a `RemoteClose::Committed` outcome against the
-/// live window state so a replacement window built while HTTP was in flight is
-/// never buried, closed, destroyed, or quit over.
+/// live window state so a replacement or in-place adopted window built while
+/// HTTP was in flight is never buried, closed, destroyed, or quit over.
 #[allow(clippy::too_many_arguments)]
 fn settle_committed_remote_close_on_main<H: NativeCloseHost>(
     host: &H,
@@ -937,6 +957,10 @@ fn settle_committed_remote_close_on_main<H: NativeCloseHost>(
     kept_barrier: Option<&close_preflight::DestroyBarrier>,
     last_shown: bool,
 ) -> RemoteSettlement {
+    if !remote_owner_matches(state, bound) {
+        return RemoteSettlement::Replaced;
+    }
+
     let window_present = host.window_exists(label);
     let current_doc = doc_snapshot(state, label);
     let current_native_window = state.native_closes.current_identity(label);
@@ -1233,7 +1257,7 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
         .unwrap_or_else(|error| CloseCommit::Refused(Err(error)))
     };
 
-    let (release_for_quit, kept, should_quit) = match commit {
+    let (release_for_quit, kept, mut should_quit) = match commit {
         CloseCommit::Refused(answer) => {
             if let Some(frozen) = frozen {
                 frozen.restore().await;
@@ -1283,12 +1307,13 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                         )
                     })
                     .await;
-                committed(frozen, state);
                 match settlement {
                     Ok(RemoteSettlement::SettledOriginal { should_quit }) => {
+                        committed(frozen, state);
                         (true, kept, should_quit)
                     }
                     Ok(RemoteSettlement::OriginalAlreadyGone { should_quit }) => {
+                        committed(frozen, state);
                         drop(reservation.take());
                         drop(kept);
                         drop(window_claim.take());
@@ -1301,12 +1326,14 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
                         return Ok(Answer::Closed);
                     }
                     Ok(RemoteSettlement::Replaced) => {
+                        disarm_frozen(frozen);
                         drop(reservation.take());
                         drop(kept);
                         drop(window_claim.take());
                         return Ok(Answer::Closed);
                     }
                     Err(error) => {
+                        committed(frozen, state);
                         tracing::warn!(
                             window = %label,
                             %error,
@@ -1355,6 +1382,14 @@ pub(crate) async fn answer_on<H: NativeCloseHost>(
             std::slice::from_ref(&label.to_owned()),
         )
         .await;
+        if should_quit {
+            let host_recheck = host.clone();
+            let state_recheck = Arc::clone(state);
+            should_quit = host
+                .on_main(move || host_recheck.shown_windows(&state_recheck).is_empty())
+                .await
+                .unwrap_or(false);
+        }
     }
     drop(window_claim.take());
     if should_quit {
@@ -1542,6 +1577,12 @@ fn committed<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>, state: &AppSta
     }
 }
 
+fn disarm_frozen<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>) {
+    if let Some(frozen) = frozen {
+        frozen.disarm();
+    }
+}
+
 /// The finalize reply budget for `label`'s visibility. Main thread only.
 fn finalize_timeout_on<D: PreflightPageHost>(host: &D, label: &str) -> Duration {
     host.probe_window(label)
@@ -1632,6 +1673,13 @@ impl<D: PreflightPageHost> FrozenPage<D> {
             .close_preflight
             .registry
             .settle_inert(&self.check.prepared);
+    }
+
+    /// Disarm abort restore without stamping `SettledInert`, used when a
+    /// committed remote close finds the surface was replaced or adopted in
+    /// place by a successor connection.
+    pub(crate) fn disarm(mut self) {
+        self.guard.disarm();
     }
 }
 
@@ -2086,8 +2134,9 @@ async fn send_remote_close_http(
 }
 
 /// Send the bound remote close HTTP request ONLY if the exact connection
-/// generation and live feed snapshot captured on the commit turn are still
-/// current. Does not bury or record landed deletes off the main thread.
+/// generation, live feed snapshot, and watcher ownership captured on the
+/// commit turn are still current. Does not bury or record landed deletes off
+/// the main thread.
 pub(crate) async fn send_remote_close_bound(
     state: &AppState,
     bound: &BoundRemoteClose,
@@ -2098,11 +2147,7 @@ pub(crate) async fn send_remote_close_bound(
     let Some((conn, cur_gen)) = state.devservers.get_with_gen(&bound.devserver_id) else {
         return RemoteClose::Unsent("window owner disconnected".to_string());
     };
-    if cur_gen != expected_gen
-        || !state
-            .devserver_feed
-            .snapshot_is_current(&bound.devserver_id, &bound.snapshot)
-    {
+    if cur_gen != expected_gen || !remote_owner_matches(state, bound) {
         return RemoteClose::Unsent("window owner changed".to_string());
     }
     send_remote_close_http(&conn, &bound.record, bound.exit.as_ref()).await

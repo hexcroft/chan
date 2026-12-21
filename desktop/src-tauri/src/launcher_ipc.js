@@ -14,6 +14,7 @@
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : String(Date.now()) + "-" + String(Math.random());
+  const TRACKED_EVENTS = new Set(["desktop-update-ready", "launcher-notice"]);
   const pending = new Map();
   const listeners = new Map();
   let seq = 0;
@@ -40,19 +41,19 @@
       }
       return delivered;
     },
-    deliver(expectedToken, requiredEvent, events) {
+    deliver(expectedToken, events) {
       if (!Boolean(expectedToken && expectedToken === docToken)) return false;
-      const required = listeners.get(requiredEvent);
-      if (!(required && required.size > 0)) return false;
-      let requiredDelivered = 0;
-      for (const item of Array.isArray(events) ? events : []) {
-        if (!item) continue;
-        const count = window.__chanLauncherHost.emit(item.event, item.payload);
-        if (item.event === requiredEvent) {
-          requiredDelivered += count;
+      if (!Array.isArray(events) || events.length === 0) return false;
+      for (const item of events) {
+        if (!item || typeof item.event !== "string") return false;
+        if ((listeners.get(item.event)?.size ?? 0) === 0) return false;
+      }
+      for (const item of events) {
+        if (window.__chanLauncherHost.emit(item.event, item.payload) <= 0) {
+          return false;
         }
       }
-      return requiredDelivered > 0;
+      return true;
     },
   };
   function invoke(cmd, args) {
@@ -78,7 +79,7 @@
     const prevSize = handlers.size;
     const id = ++seq;
     handlers.set(id, handler);
-    if (event === "desktop-update-ready" && prevSize === 0 && handlers.size === 1) {
+    if (TRACKED_EVENTS.has(event) && prevSize === 0 && handlers.size === 1) {
       try {
         window.ipc.postMessage(
           JSON.stringify({ id: 0, docToken, cmd: "__chan_launcher_event_subscribed", event })
@@ -89,7 +90,7 @@
     }
     return Promise.resolve(() => {
       const removed = handlers.delete(id);
-      if (removed && event === "desktop-update-ready" && handlers.size === 0) {
+      if (removed && TRACKED_EVENTS.has(event) && handlers.size === 0) {
         try {
           window.ipc.postMessage(
             JSON.stringify({ id: 0, docToken, cmd: "__chan_launcher_event_unsubscribed", event })
