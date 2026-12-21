@@ -44,11 +44,14 @@ export interface TabDocsDeps {
 
 export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy";
 
-/// The load an install comes from: the tab's load counter for it, and
-/// whether it replaces the tab's only copy by the person's choice.
+/// The load an install comes from: the tab's load counter for it, whether it
+/// replaces the tab's only copy by the person's choice, and whether the tab
+/// holds text its classic writer has not written (`holdsUnsavedText` of a
+/// tab no pump holds).
 export interface InstallLoad {
   readonly version: number;
   readonly discard: boolean;
+  readonly unsaved?: boolean;
 }
 
 /// The load a pump serves: a tab, the lifetime and load counter of the tab
@@ -246,6 +249,12 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
 /// new replica goes in, so nothing of it reads or sends over that replica,
 /// and the new one is bound here and started by the load once it has written
 /// the tab's tokens (`startReplicaSync`).
+///
+/// A load that would make a pump the writer of a tab whose classic writer
+/// holds unsaved text is "busy" too, unless the person chose to replace that
+/// text: a pumped load starts from the file's text alone and never takes a
+/// classic buffer into its queue, so its install would drop the text. The
+/// text is stored first, as a pumped predecessor's is.
 export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad = { version: 0, discard: false }): InstallEnd {
   const before = entries.get(tab.id)?.peek();
   const hub = before === "legacy" ? undefined : before;
@@ -280,8 +289,12 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
     retireHub(tab.id, hub, "legacy");
     return "retired";
   }
-  const replica = loadReplica(eligible, newUuid());
   const pumped = sync !== null && replicaSyncOn();
+  if (pumped && prior === undefined && load.unsaved === true && !load.discard) {
+    sync?.storeNow(tab.id);
+    return "busy";
+  }
+  const replica = loadReplica(eligible, newUuid());
   if (hub !== undefined && pumped === (prior !== undefined)) {
     unbind(tab.id);
     if (hub.install(replica, eligible.maxEditableBytes) !== "applied") return "busy";
@@ -379,6 +392,15 @@ export function replicaReadingOf(tab: FileTab): PumpReading | null {
   entryOf(tab.id).followReading();
   const b = boundOf(tab.id);
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : readingOf(b);
+}
+
+/// The binding of the pump that holds `tab`'s text now, or null where none
+/// is bound to `tab`'s lifetime: the lifetime and the load generation that
+/// pump serves. One binding object stands for one load, so a caller that
+/// keeps it can tell whether a later load replaced it. Untracked.
+export function pumpBindingOf(tab: FileTab): PumpBinding | null {
+  const b = untrack(() => boundOf(tab.id));
+  return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : b.binding;
 }
 
 /// Whether nothing the pump of `tabId` holds is left to settle: no queue,

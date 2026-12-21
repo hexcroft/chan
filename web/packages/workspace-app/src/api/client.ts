@@ -485,6 +485,35 @@ export class UploadAbortError extends Error {
   }
 }
 
+/// The rejection of a file write its caller's admission refused once the
+/// request was built: nothing was sent.
+export class WriteNotAdmittedError extends Error {
+  constructor() {
+    super("write not admitted");
+    this.name = "WriteNotAdmittedError";
+  }
+}
+
+/// The admission `admittedWrite` hands to the `api.write` call it wraps.
+/// `api.write` takes it in its first synchronous step, so it never reaches
+/// another call.
+let pendingWriteAdmission: (() => boolean) | null = null;
+
+/// Runs `send`, whose `api.write` call goes out only if `admit()` still holds
+/// once the request is built (its base hashed) and just before it is sent;
+/// otherwise that call rejects with `WriteNotAdmittedError` and sends nothing.
+/// Hashing takes a turn or more, in which the writer the caller checked can
+/// lose the tab: a load that changes its kind, or a close that freezes it.
+export function admittedWrite<T>(admit: () => boolean, send: () => Promise<T>): Promise<T> {
+  const prior = pendingWriteAdmission;
+  pendingWriteAdmission = admit;
+  try {
+    return send();
+  } finally {
+    pendingWriteAdmission = prior;
+  }
+}
+
 /// Ask the server to withdraw the tracked upload under this window and
 /// `transferId`: a queued request leaves the queue at once, so the next one
 /// moves up, and an active one ends through its writer's discard. The pair is
@@ -1172,6 +1201,9 @@ const calls = {
   /// write as the write conflict. A server that reads neither field judges
   /// the write by its time alone, as it did. Neither hash is sent where the
   /// page has no WebCrypto (a plain-HTTP origin).
+  ///
+  /// A call made inside `admittedWrite` is sent only if its admission still
+  /// holds after the hash, and rejects with `WriteNotAdmittedError` otherwise.
   write: async (
     path: string,
     content: string,
@@ -1182,6 +1214,8 @@ const calls = {
     authorityEpoch?: string | null,
     ifAbsent?: boolean,
   ): Promise<FileWriteResponse> => {
+    const admit = pendingWriteAdmission;
+    pendingWriteAdmission = null;
     const params = new URLSearchParams();
     if (expectedMtimeNs !== undefined && expectedMtimeNs !== null) {
       params.set("expected_mtime_ns", expectedMtimeNs);
@@ -1203,6 +1237,7 @@ const calls = {
       else params.set("base_sha256", await sha256Text(loadedText.replace(/\r\n?/g, "\n")));
     }
     if (ifAbsent) params.set("if_absent", "1");
+    if (admit !== null && !admit()) throw new WriteNotAdmittedError();
     const headers = {
       ...directAuthHeaders(),
       "content-type": "text/plain; charset=utf-8",

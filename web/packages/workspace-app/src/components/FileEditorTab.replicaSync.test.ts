@@ -47,6 +47,9 @@ import type { Mirror } from "../state/replica/mirror";
 import { queueOf } from "../state/replica/replica";
 import { fileOps, promptState, resolvePrompt } from "../state/store.svelte";
 import { pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
+import { workspace } from "../state/workspace.svelte";
+import { classifyStored, RECOVERY_PREFIX } from "../state/recoveryCodec";
+import { installRecoveryCopies } from "../state/recoveryCopies.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   DOC_SAVE_SENTENCES,
@@ -376,6 +379,29 @@ describe("one banner at a time, by rank", () => {
 });
 
 describe("Reload of a stopped pump", () => {
+  // The copy a Reload keeps of the replaced text is stored and proved by the real registry, under the workspace's root.
+  let stopCopies: () => void = () => {};
+  beforeEach(() => {
+    workspace.info = { root: "/w", label: "w" } as never;
+    stopCopies = installRecoveryCopies();
+  });
+  afterEach(() => {
+    stopCopies();
+    workspace.info = null as never;
+  });
+
+  /// Every stored recovery copy's text, sorted.
+  function storedTexts(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (!key.startsWith(RECOVERY_PREFIX)) continue;
+      const c = classifyStored(key, { raw: localStorage.getItem(key) });
+      out.push(c.class === "valid" && c.value.kind === "text" ? c.value.text : `<${c.class}>`);
+    }
+    return out.sort();
+  }
+
   /// A stopped tab whose last edit the server could not record: the stop
   /// keeps the text, and the failure stays at risk beside it.
   async function stoppedOverEdits(): Promise<HTMLElement> {
@@ -392,7 +418,6 @@ describe("Reload of a stopped pump", () => {
 
   test("stores the tab's copy before its one question, and a cancel replaces nothing", async () => {
     const target = await stoppedOverEdits();
-    stores.stored = true;
     const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
     read.mockClear();
 
@@ -411,17 +436,18 @@ describe("Reload of a stopped pump", () => {
       });
   });
 
-  test("on yes loads the file's text under a new pump", async () => {
+  test("on yes loads the file's text under a new pump, and a stored copy keeps the text it replaced", async () => {
     const target = await stoppedOverEdits();
-    stores.stored = true;
     const pump = pumpFor(TAB);
     vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
 
     await click(target, "Reload");
     const asked = await answerQuestions(true);
 
-    expect({ asked, text: hub().text(), stop: replicaReading(TAB)?.stop ?? null, newPump: pumpFor(TAB) !== pump, banners: shown(target) })
-      .toEqual({ asked: [KEPT], text: "disk text\n", stop: null, newPump: true, banners: [] });
+    expect({
+      asked, text: hub().text(), stop: replicaReading(TAB)?.stop ?? null, newPump: pumpFor(TAB) !== pump, banners: shown(target),
+      kept: storedTexts().includes("hello!\n"),
+    }).toEqual({ asked: [KEPT], text: "disk text\n", stop: null, newPump: true, banners: [], kept: true });
   });
 
   test("where the copy could not be kept, the question says so", async () => {
@@ -437,7 +463,6 @@ describe("Reload of a stopped pump", () => {
     const target = await pumpedTab();
     await deliver({ type: "moved" });
     stores.calls.length = 0;
-    stores.stored = true;
     vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
 
     await click(target, "Reload");
@@ -448,7 +473,6 @@ describe("Reload of a stopped pump", () => {
 
   test("the context menu's Reload from disk stores the copy before it asks, as the banner's does", async () => {
     await stoppedOverEdits();
-    stores.stored = true;
     vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
 
     const reloading = forceReloadFromDisk(TAB);
