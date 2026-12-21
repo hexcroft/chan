@@ -4342,7 +4342,7 @@ async fn write_via_session(
         .replace_document(
             workspace,
             &state.self_writes,
-            "$http",
+            crate::doc_sessions::HTTP_CLIENT,
             content,
             preconditions,
             state.doc_sessions.freezes(),
@@ -4743,7 +4743,9 @@ async fn workspace_upload_response(
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
 ) -> Response {
-    let (tracking, _registration) =
+    // The registration stays here until the upload is answered, unless a
+    // replace through a document session takes it for its finalizer.
+    let (tracking, mut registration) =
         match crate::routes::transfer::TransferTracking::upload(&headers, &state) {
             Ok(registration) => registration,
             Err(response) => return *response,
@@ -4766,12 +4768,14 @@ async fn workspace_upload_response(
                 &state.bulk_transfer,
                 Some(state.events_tx.clone()),
                 tracking,
+                &mut registration,
                 WorkspaceUploadWriter {
                     workspace,
                     self_writes: Arc::clone(&state.self_writes),
                     export_job,
                     source_w,
                     documents: Arc::clone(&state.doc_sessions),
+                    tenant: Some(Arc::downgrade(&state)),
                 },
                 destination,
                 field,
@@ -5160,10 +5164,7 @@ fn render_upload<T: Serialize>(
         // did not complete and nothing was persisted, and neither is the
         // client's end, so the caller is told to retry rather than given a
         // result that never existed.
-        crate::bulk_transfer::BulkOutcome::Cancelled => err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "upload did not complete".into(),
-        ),
+        crate::bulk_transfer::BulkOutcome::Cancelled => upload_incomplete(),
         // The client stopped sending for the lane's no-progress bound, which
         // ends its own request: each lane renders it as the body's timeout.
         crate::bulk_transfer::BulkOutcome::Stalled => map_err(&stalled()),
@@ -5177,6 +5178,10 @@ struct WorkspaceUploadWriter {
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
     documents: Arc<crate::doc_sessions::DocRegistry>,
+    /// The tenant the upload is served by, asked again where the upload
+    /// would go through a document session ([`Tenancy`]); none for a writer
+    /// with no tenant behind it.
+    tenant: Option<std::sync::Weak<AppState>>,
 }
 
 /// A workspace upload's body, staged in a temporary beside its target and
@@ -5207,19 +5212,25 @@ type ParkedUpload = super::DropOnPool<StagedUpload>;
 /// 1. On a lane worker, the target is resolved (a replace is judged in that
 ///    same lookup) and the body streamed into a temporary beside it; the job
 ///    then parks with the staged body. A failure ends the job there.
-/// 2. On the runtime, the path's lock is awaited with no thread held; a
-///    cancel or a lane shutdown ends that wait and the staged body is
+/// 2. On the runtime, the path is admitted with no thread held, under its
+///    lock ([`DocRegistry::upload_writer`](crate::doc_sessions::DocRegistry::upload_writer));
+///    a cancel or a lane shutdown ends that wait and the staged body is
 ///    removed.
-/// 3. On a lane worker, the job resumes with the lock held through its
-///    commit ([`commit_workspace_upload`]).
+/// 3. A path with no document history: on a lane worker, the job resumes
+///    with the lock held through its commit ([`commit_workspace_upload`]).
+///    A replace of a path a document session holds, or has a stored history
+///    for: the job is claimed on the runtime and ended by a task of its own
+///    ([`UploadFinalizer`]), through that session.
 ///
 /// The admission, the feed, the queue reporter and the transfer metric are
 /// the ones [`stream_upload_tracked`] uses, held until the upload is
-/// answered.
+/// answered; `registration` is the upload's cancel registration, which its
+/// caller holds as long. A claimed replace takes both for its finalizer.
 async fn stream_workspace_upload(
     bulk: &crate::bulk_transfer::BulkTransferTenant,
     events: Option<tokio::sync::broadcast::Sender<String>>,
     tracking: Option<crate::routes::transfer::TransferTracking>,
+    registration: &mut Option<crate::routes::transfer::TransferRegistration>,
     writer: WorkspaceUploadWriter,
     destination: UploadDestination,
     field: Field<'_>,
@@ -5233,6 +5244,7 @@ async fn stream_workspace_upload(
         export_job,
         source_w,
         documents,
+        tenant,
     } = writer;
     let staging = Arc::clone(&workspace);
     let fed = feed_upload(events, tracking, field, err_from, |mut rx, control| {
@@ -5254,13 +5266,14 @@ async fn stream_workspace_upload(
     })
     .await;
     let FedUpload {
-        admission: _admission,
+        admission,
         outcome,
         forwarded,
     } = match fed {
         Ok(fed) => fed,
         Err(response) => return response,
     };
+    let mut admission = Some(admission);
     let stalled = || stalled_body(&label, forwarded, bulk.stall_timeout());
     let outcome = match outcome {
         BulkOutcome::Done(Staged::Parked(parked)) => {
@@ -5270,13 +5283,20 @@ async fn stream_workspace_upload(
                 self_writes,
                 export_job,
                 source_w,
+                tenant,
             };
-            let outcome = commit_parked_upload(parked, documents, commit).await;
-            return render_upload(
-                outcome,
-                |error| workspace_upload_refusal(&rel, error),
-                stalled,
-            );
+            let tracking = UploadTracking {
+                admission: &mut admission,
+                registration,
+            };
+            return match commit_parked_upload(parked, documents, commit, tracking).await {
+                ParkedCommit::Lane(outcome) => render_upload(
+                    outcome,
+                    |error| workspace_upload_refusal(&rel, error),
+                    stalled,
+                ),
+                ParkedCommit::Answered(response) => response,
+            };
         }
         BulkOutcome::Done(Staged::Done(result)) => BulkOutcome::Done(result),
         BulkOutcome::ClientCancelled => BulkOutcome::ClientCancelled,
@@ -5286,41 +5306,489 @@ async fn stream_workspace_upload(
     render_upload(outcome, err_from, stalled)
 }
 
+/// What a parked workspace upload's job hands back through its outcome.
+type WorkspaceUploadJob =
+    crate::bulk_transfer::Staged<ParkedUpload, chan_workspace::Result<UploadFileResponse>>;
+
+/// Where a parked upload's tracking is held until the upload is answered:
+/// its admission, in [`stream_workspace_upload`], and its cancel
+/// registration, in the handler. A replace that is claimed takes both out
+/// for its finalizer, so a request dropped after the claim ends neither.
+struct UploadTracking<'a> {
+    admission: &'a mut Option<UploadAdmission<WorkspaceUploadJob>>,
+    registration: &'a mut Option<crate::routes::transfer::TransferRegistration>,
+}
+
+/// How the second phase of a parked workspace upload ended.
+enum ParkedCommit {
+    /// On the lane, or before it: the job's outcome, rendered as every
+    /// upload's is.
+    Lane(crate::bulk_transfer::BulkOutcome<chan_workspace::Result<UploadFileResponse>>),
+    /// Off the lane: the answer itself.
+    Answered(Response),
+}
+
 /// The second and third steps of [`stream_workspace_upload`] for a job that
 /// parked with its staged body.
+///
+/// A replace admitted to a document session is claimed here, on the runtime,
+/// with the path's lock held and no await between the admission and the
+/// claim: until the claim a cancel, a dropped request and a lane shutdown
+/// each end the job and remove its body, and after it nothing does. What the
+/// claimed upload owns moves into one task ([`UploadFinalizer`]), and this
+/// waits only for that task's answer: a request dropped meanwhile drops the
+/// wait and nothing else. No session lock, record slot, io lock or registry
+/// lock is taken on a lane worker.
+///
+/// A replace that would go through a session is not claimed while a close
+/// of the editors is under way, or where the tenant no longer serves the
+/// workspace the upload holds ([`Tenancy`]): its body is removed with the
+/// parked job and it is answered as
+/// [`WorkspaceUploadCommit::tenancy_refusal`] says. A create over a
+/// document's history, and any upload of a path with no session to write
+/// through, take the lane's answers, frozen or not.
 async fn commit_parked_upload(
     parked: crate::bulk_transfer::ParkedBulkJob<ParkedUpload>,
     documents: Arc<crate::doc_sessions::DocRegistry>,
     commit: WorkspaceUploadCommit,
-) -> crate::bulk_transfer::BulkOutcome<chan_workspace::Result<UploadFileResponse>> {
+    tracking: UploadTracking<'_>,
+) -> ParkedCommit {
+    use crate::doc_sessions::{UploadAdmitError, UploadWriter};
+
     let key = parked.staged().lock_key.clone();
-    let path_lock = tokio::select! {
-        admission = documents.disk_writer(&commit.workspace, &key) => admission,
-        () = parked.cancelled() => return parked.abandon(),
+    let admission = tokio::select! {
+        admission = documents.upload_writer(&commit.workspace, &key, commit.serving()) => admission,
+        () = parked.cancelled() => return ParkedCommit::Lane(parked.abandon()),
+    };
+    let replaces = parked.staged().judgment.is_some();
+    let path_lock = match admission {
+        Ok(UploadWriter::Session(admitted)) if replaces => {
+            if let Some(refusal) = commit.tenancy_refusal(&documents, &parked.staged().rel) {
+                drop(parked);
+                return ParkedCommit::Answered(refusal);
+            }
+            let claimed = match parked.claim() {
+                Ok(claimed) => claimed,
+                Err(ended) => return ParkedCommit::Lane(ended),
+            };
+            let Some(claimed) = ClaimedUpload::new(claimed) else {
+                return ParkedCommit::Answered(upload_incomplete());
+            };
+            let finalizer = UploadFinalizer {
+                claimed,
+                admitted,
+                documents,
+                commit,
+                _tracking: (tracking.admission.take(), tracking.registration.take()),
+            };
+            let answered = crate::routes::run_to_end("upload finalizer", finalizer.run()).await;
+            return ParkedCommit::Answered(answered.unwrap_or_else(|failed| {
+                tracing::error!(error = %failed.error, "an upload's finalizer did not return");
+                upload_incomplete()
+            }));
+        }
+        // A stored history that was not loaded for a replace: the editors
+        // are frozen, or the tenant does not serve.
+        Ok(UploadWriter::Unloaded) if replaces => {
+            let refusal = commit.unserved(&documents, &parked.staged().rel);
+            drop(parked);
+            return ParkedCommit::Answered(refusal);
+        }
+        Ok(UploadWriter::Disk(guard)) => Ok(Some(guard)),
+        // A create over a document's history, and an upload whose path's
+        // retirement the freeze put off, publish nothing: the lane's 409.
+        Ok(UploadWriter::Session(_) | UploadWriter::Unloaded | UploadWriter::Unretired) => Ok(None),
+        Err(UploadAdmitError::Disk(error)) => Err(error),
+        Err(error) => {
+            // The staged body goes with the parked job, on a lane worker.
+            let refusal = upload_admission_failure(&parked.staged().rel, error);
+            drop(parked);
+            return ParkedCommit::Answered(refusal);
+        }
     };
     // A request dropped while this waits drops the resumed job's handle,
     // which ends a job that has not claimed finalization: the commit then
     // removes the staged body instead of publishing it. One dropped after
     // the claim leaves the commit to run to its end.
-    parked
-        .resume(move |staged, cancel| {
-            // A raw rename would bypass a document's history. Dispose of
-            // a refused body on the same lane that staged it.
-            let staged = staged.into_inner();
-            let Some(guard) = path_lock? else {
-                return Err(chan_workspace::ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                });
+    ParkedCommit::Lane(
+        parked
+            .resume(move |staged, cancel| {
+                // A raw rename would bypass a document's history. Dispose of
+                // a refused body on the same lane that staged it.
+                let staged = staged.into_inner();
+                let Some(guard) = path_lock? else {
+                    return Err(chan_workspace::ChanError::WriteConflict {
+                        current_mtime_ns: None,
+                    });
+                };
+                if documents.freezes().held() || (guard.create_only && staged.judgment.is_some()) {
+                    return Err(chan_workspace::ChanError::WriteConflict {
+                        current_mtime_ns: None,
+                    });
+                }
+                commit.run(staged, guard, cancel)
+            })
+            .outcome()
+            .await,
+    )
+}
+
+/// The answer to an upload of `rel` whose admission to its path failed with
+/// `error`, at its first admission and at a repeat alike. A stored history
+/// that could not be loaded is 503, and 413 where its record is too large
+/// to load, as a classic write is answered
+/// ([`document_writer`]); an error of the path with no session answers as
+/// every upload answers it.
+fn upload_admission_failure(rel: &str, error: crate::doc_sessions::UploadAdmitError) -> Response {
+    use crate::doc_sessions::{AttachError, UploadAdmitError};
+
+    match error {
+        UploadAdmitError::Disk(error) => workspace_upload_refusal(rel, &error),
+        UploadAdmitError::Load(error @ AttachError::RecordTooLarge) => {
+            err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
+        }
+        UploadAdmitError::Load(error) => {
+            tracing::warn!(path = rel, %error, "could not load document for an upload");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the document history could not be loaded".into(),
+            )
+        }
+    }
+}
+
+/// The answer to an upload no result exists for: its lane shut down, its
+/// job or its finalizer did not return.
+fn upload_incomplete() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "upload did not complete".into(),
+    )
+}
+
+/// How many times a claimed replace is handed to a session that holds its
+/// path: the first, and one more for each session it meets closed, or
+/// turned removed, by the time the upload reached it.
+const SESSION_UPLOAD_DISPATCHES: usize = 4;
+
+/// A claimed replace's lane job, and the home of its staged body whenever
+/// no session works on it ([`BodyHome`](crate::doc_sessions::BodyHome)).
+/// The finalizer and every body taken out share it, so the job, and with it
+/// the lane slot, outlives every use of the body. When the last of them
+/// lets go, on an answer, an unwind or a dropped task alike, a body that
+/// rests here goes back into the job, whose drop sends it to a lane worker:
+/// the worker removes it and only then releases the slot. Nothing here asks
+/// the file system on the thread that lets go.
+struct ClaimedUpload {
+    resting: std::sync::Mutex<Resting>,
+}
+
+struct Resting {
+    body: Option<crate::doc_sessions::JudgedBody>,
+    rel: String,
+    lock_key: String,
+    /// Declared last: dropped once [`Drop`] has put the body back in it.
+    claimed: crate::bulk_transfer::ClaimedBulkJob<ParkedUpload>,
+}
+
+impl ClaimedUpload {
+    /// The home of the judged body `claimed` holds. None for a job with
+    /// none: what it holds stays in it and goes with it.
+    fn new(mut claimed: crate::bulk_transfer::ClaimedBulkJob<ParkedUpload>) -> Option<Arc<Self>> {
+        let StagedUpload {
+            staged,
+            rel,
+            lock_key,
+            judgment,
+        } = claimed.take_staged()?.into_inner();
+        let Some(judgment) = judgment else {
+            claimed.put_back(ParkedUpload::new(StagedUpload {
+                staged,
+                rel,
+                lock_key,
+                judgment: None,
+            }));
+            return None;
+        };
+        Some(Arc::new(Self {
+            resting: std::sync::Mutex::new(Resting {
+                body: Some(crate::doc_sessions::JudgedBody { staged, judgment }),
+                rel,
+                lock_key,
+                claimed,
+            }),
+        }))
+    }
+
+    fn resting(&self) -> std::sync::MutexGuard<'_, Resting> {
+        self.resting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The upload's path, and the key of the path's lock.
+    fn names(&self) -> (String, String) {
+        let resting = self.resting();
+        (resting.rel.clone(), resting.lock_key.clone())
+    }
+
+    /// Take the body out for a session to work on; none while one works on
+    /// it, and once its publication consumed it.
+    fn body(self: &Arc<Self>) -> Option<crate::doc_sessions::UploadBody> {
+        let body = self.resting().body.take()?;
+        let home: Arc<dyn crate::doc_sessions::BodyHome> = Arc::clone(self) as _;
+        Some(crate::doc_sessions::UploadBody::new(body, home))
+    }
+}
+
+impl crate::doc_sessions::BodyHome for ClaimedUpload {
+    fn rest(&self, body: crate::doc_sessions::JudgedBody) {
+        self.resting().body = Some(body);
+    }
+}
+
+impl Drop for Resting {
+    fn drop(&mut self) {
+        if let Some(crate::doc_sessions::JudgedBody { staged, judgment }) = self.body.take() {
+            self.claimed.put_back(ParkedUpload::new(StagedUpload {
+                staged,
+                rel: std::mem::take(&mut self.rel),
+                lock_key: std::mem::take(&mut self.lock_key),
+                judgment: Some(judgment),
+            }));
+        }
+    }
+}
+
+/// How a claimed replace ended, in its finalizer.
+enum SessionUploadEnd {
+    /// As the session that judged it says.
+    Session(crate::doc_sessions::UploadEnd),
+    /// The session it was handed to was closed, or turned removed, and the
+    /// path, admitted again, has no session and no history to write through
+    /// ([`UploadWriter::Disk`](crate::doc_sessions::UploadWriter::Disk)):
+    /// nothing is published, since a claimed job publishes through a
+    /// session or not at all.
+    NoSession,
+    /// The path could not be admitted again, or may not be (a close under
+    /// way, a tenant that does not serve): the answer.
+    Answered(Response),
+}
+
+/// What a replace through a document session owns from its claim until it
+/// ends, in a task of its own, whether or not its request is still there to
+/// be answered: the claimed job, with its slot and the home of the staged
+/// body; the session, pinned, with the path's lock; and the upload's
+/// tracking, so its transfer metric, queue reporter and cancel registration
+/// end with the upload and not with the request.
+///
+/// The fields are declared in the order they are let go, wherever that is:
+/// a finalizer dropped before its first poll, its task unwinding, or its
+/// return. The claimed job goes first, handing a body that rests in its
+/// home to a lane worker, which removes it and then releases the slot; then
+/// the path's lock; the tracking last.
+struct UploadFinalizer {
+    claimed: Arc<ClaimedUpload>,
+    admitted: crate::doc_sessions::SessionUpload,
+    documents: Arc<crate::doc_sessions::DocRegistry>,
+    commit: WorkspaceUploadCommit,
+    _tracking: (
+        Option<UploadAdmission<WorkspaceUploadJob>>,
+        Option<crate::routes::transfer::TransferRegistration>,
+    ),
+}
+
+impl UploadFinalizer {
+    /// End the claimed upload and answer it: the export job's permit, as a
+    /// commit on the lane takes and settles it, then the session
+    /// ([`DocSession::replace_upload`]), then the answer.
+    ///
+    /// - The text published, or already the file's: 200, with the file's
+    ///   size.
+    /// - Refused by the session, or a target that is no longer the file the
+    ///   upload judged: the upload's 409 `write_conflict`. A body over the
+    ///   session's write limit is 413, as every upload answers it.
+    /// - Refused because the editors froze after the claim: 503 with
+    ///   `Retry-After`, as a classic write the session refuses so.
+    /// - Not recorded: 503 `write_unrecorded`.
+    /// - Recorded and its write of the file not landed: 503
+    ///   `write_unflushed`, with the version and the history the session
+    ///   holds the text at.
+    ///
+    /// A session a close took, or that turned removed, before it judged the
+    /// upload took nothing. The path is then admitted again, as it was the
+    /// first time: the tenant is asked again ([`Tenancy`]), a session found
+    /// there is handed the upload, a failed admission answers as the first
+    /// one answers it ([`upload_admission_failure`]), an admission that
+    /// took nothing under a close answers that close, and a path with no
+    /// session and no history to write through publishes nothing (409).
+    ///
+    /// The body never leaves its home but for a session's work on it
+    /// ([`ClaimedUpload`]).
+    async fn run(self) -> Response {
+        use crate::doc_sessions::{UploadEnd, UploadRefusal, UploadWriter};
+
+        // Bound in the reverse of the order they are let go.
+        let Self {
+            _tracking,
+            commit,
+            documents,
+            mut admitted,
+            claimed,
+        } = self;
+        let (rel, lock_key) = claimed.names();
+        let export_job = commit.export_job.clone();
+        let mut permit = match export_job.as_deref().map(|job| job.begin_commit(&rel)) {
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(error)) => return workspace_upload_refusal(&rel, &error),
+            None => None,
+        };
+        let mut dispatches = SESSION_UPLOAD_DISPATCHES;
+        let end = loop {
+            dispatches -= 1;
+            let Some(body) = claimed.body() else {
+                break SessionUploadEnd::Session(UploadEnd::Failed);
             };
-            if documents.freezes().held() || (guard.create_only && staged.judgment.is_some()) {
-                return Err(chan_workspace::ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                });
+            let end = admitted
+                .writer
+                .session
+                .replace_upload(
+                    &commit.workspace,
+                    body,
+                    &commit.self_writes,
+                    documents.freezes(),
+                    documents.write_deadline_length(),
+                )
+                .await;
+            let gone = matches!(
+                end,
+                UploadEnd::Refused(UploadRefusal::Session(
+                    HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed
+                ))
+            );
+            if !gone || dispatches == 0 {
+                break SessionUploadEnd::Session(end);
             }
-            commit.run(staged, guard, cancel)
-        })
-        .outcome()
-        .await
+            // The lock goes before the path is admitted again under it.
+            drop(admitted);
+            if let Some(refusal) = commit.tenancy_refusal(&documents, &rel) {
+                break SessionUploadEnd::Answered(refusal);
+            }
+            let again = documents
+                .upload_writer(&commit.workspace, &lock_key, commit.serving())
+                .await;
+            match again {
+                Err(error) => {
+                    break SessionUploadEnd::Answered(upload_admission_failure(&rel, error));
+                }
+                Ok(UploadWriter::Session(next)) => match commit.tenancy_refusal(&documents, &rel) {
+                    Some(refusal) => break SessionUploadEnd::Answered(refusal),
+                    None => admitted = next,
+                },
+                // Nothing was admitted: the editors are frozen, or the
+                // tenant does not serve.
+                Ok(UploadWriter::Unloaded | UploadWriter::Unretired) => {
+                    break SessionUploadEnd::Answered(commit.unserved(&documents, &rel));
+                }
+                Ok(UploadWriter::Disk(_)) => break SessionUploadEnd::NoSession,
+            }
+        };
+        let (response, failure) = match end {
+            SessionUploadEnd::Session(UploadEnd::Published {
+                version,
+                epoch,
+                size,
+            }) => {
+                tracing::debug!(path = rel, version, epoch, "an upload was published");
+                (upload_done(&rel, size), None)
+            }
+            SessionUploadEnd::Session(UploadEnd::Unchanged {
+                version,
+                epoch,
+                size,
+            }) => {
+                tracing::debug!(path = rel, version, epoch, "an upload changed nothing");
+                (upload_done(&rel, size), None)
+            }
+            SessionUploadEnd::Session(UploadEnd::Refused(refusal)) => match refusal {
+                // A freeze that began after the claim: a close is under
+                // way, answered as a classic write the session refuses so.
+                UploadRefusal::Session(HttpReplaceOutcome::Frozen) => (
+                    commit.unserved(&documents, &rel),
+                    Some("a close of the editors is under way".to_string()),
+                ),
+                UploadRefusal::Session(_) | UploadRefusal::Moved => (
+                    upload_write_conflict(&rel, None),
+                    Some("the upload's target changed or its document refused it".to_string()),
+                ),
+                UploadRefusal::Workspace(error) => (
+                    workspace_upload_refusal(&rel, &error),
+                    Some(error.to_string()),
+                ),
+                UploadRefusal::Unrecorded => (
+                    write_unrecorded_response(),
+                    Some("the upload was not recorded".to_string()),
+                ),
+            },
+            SessionUploadEnd::Session(UploadEnd::Unflushed(unflushed)) => (
+                upload_unflushed_response(unflushed),
+                Some("the upload was recorded but its write of the file did not land".to_string()),
+            ),
+            SessionUploadEnd::Session(UploadEnd::Failed) => (
+                upload_incomplete(),
+                Some("the upload did not complete".to_string()),
+            ),
+            SessionUploadEnd::NoSession => (
+                upload_write_conflict(&rel, None),
+                Some("no document session holds the upload's path any more".to_string()),
+            ),
+            SessionUploadEnd::Answered(response) => (
+                response,
+                Some("the upload's path could not be admitted again".to_string()),
+            ),
+        };
+        if let Some(permit) = permit.as_mut() {
+            match failure {
+                None => permit.mark_committed(),
+                Some(failure) => permit.mark_failed(failure),
+            }
+        }
+        // The claimed job is let go before the path's lock: a body that
+        // rests in its home is handed to a lane worker, which removes it and
+        // then releases the slot, in its own time.
+        drop(claimed);
+        response
+    }
+}
+
+/// The answer to a workspace upload that published its file, or found it
+/// holding the upload's text already: its path and the file's size.
+fn upload_done(rel: &str, size: u64) -> Response {
+    Json(UploadFileResponse {
+        path: rel.to_owned(),
+        size,
+    })
+    .into_response()
+}
+
+/// The answer to a replacing upload its document session recorded and whose
+/// write of the file did not land, or is not known to have: 503
+/// `write_unflushed` with the version and the history the session holds the
+/// text at, and no `Retry-After`. The session holds the text; the file is as
+/// the failed write's look found it, in conflict with that text where it
+/// differs, and sending the upload again is refused until that is settled.
+fn upload_unflushed_response(unflushed: Unflushed) -> Response {
+    err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the upload was recorded by its document but its write of the file did not land; the \
+         document holds the text, and the file is settled through that document"
+            .into(),
+        "write_unflushed",
+        WriteUnflushedBody {
+            authority_version: unflushed.version,
+            authority_epoch: Some(unflushed.epoch),
+        },
+    )
 }
 
 /// What a workspace upload's commit needs besides its staged body.
@@ -5329,9 +5797,97 @@ struct WorkspaceUploadCommit {
     self_writes: Arc<crate::self_writes::SelfWrites>,
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
+    tenant: Option<std::sync::Weak<AppState>>,
+}
+
+/// What the tenant says of a replace that would go through a document
+/// session, read anew at each admission: the upload's handle of the
+/// workspace was taken before its body streamed, and a reset, an import or
+/// a turn-off can have closed the editors and let that workspace go since.
+enum Tenancy {
+    /// The tenant's cell holds the workspace the upload was admitted
+    /// through, and no close is under way.
+    Serves,
+    /// A close of the tenant's editors is under way, as a classic write
+    /// reads it ([`editors_closing`]): the documents or the drawings are
+    /// frozen, or the tenant is stopping; or the tenant is gone.
+    Closing,
+    /// The tenant's cell is held by a reset or an import, or is empty.
+    Unavailable(crate::state::StateAccessError),
+    /// The tenant's cell holds another workspace than the upload's. A guard
+    /// only: a reset and an import wait for every handle of the workspace
+    /// they let go before they fill the cell again, and an upload holds its
+    /// handle until it is answered, so no upload sees its tenant's cell
+    /// filled with another workspace.
+    Stale,
 }
 
 impl WorkspaceUploadCommit {
+    /// What `tenant` says of a replace admitted through `workspace`; with
+    /// no tenant behind the writer, that it serves.
+    fn asked(
+        tenant: Option<&std::sync::Weak<AppState>>,
+        workspace: &Arc<chan_workspace::Workspace>,
+    ) -> Tenancy {
+        let Some(tenant) = tenant else {
+            return Tenancy::Serves;
+        };
+        let Some(state) = tenant.upgrade() else {
+            return Tenancy::Closing;
+        };
+        if editors_closing(&state) {
+            return Tenancy::Closing;
+        }
+        match state.try_workspace() {
+            Ok(current) if Arc::ptr_eq(&current, workspace) => Tenancy::Serves,
+            Ok(_) => Tenancy::Stale,
+            Err(error) => Tenancy::Unavailable(error),
+        }
+    }
+
+    /// The answer to a replace of `rel` that may not go through a session
+    /// of `documents` now, none where it may. While a close of the editors
+    /// is under way (the registry frozen, or the tenant closing) it is what
+    /// a classic write of the file is answered, 503 with `Retry-After`; a
+    /// cell held or empty answers as a classic write judged again is
+    /// ([`judged_again`]); a cell that holds another workspace is 409
+    /// `write_conflict`. Nothing is loaded, recorded or published for it.
+    fn tenancy_refusal(
+        &self,
+        documents: &crate::doc_sessions::DocRegistry,
+        rel: &str,
+    ) -> Option<Response> {
+        let tenancy = if documents.freezes().held() {
+            Tenancy::Closing
+        } else {
+            Self::asked(self.tenant.as_ref(), &self.workspace)
+        };
+        match tenancy {
+            Tenancy::Serves => None,
+            Tenancy::Closing => Some(editors_frozen_response("upload")),
+            Tenancy::Unavailable(error) => Some(err_state(&error)),
+            Tenancy::Stale => Some(upload_write_conflict(rel, None)),
+        }
+    }
+
+    /// The answer to a replace of `rel` whose admission, or whose session,
+    /// took nothing because the editors are frozen or the tenant does not
+    /// serve: what the tenancy says now, and where it has nothing to say
+    /// any more (the close ended meanwhile), a close under way all the
+    /// same, since that is what refused the upload.
+    fn unserved(&self, documents: &crate::doc_sessions::DocRegistry, rel: &str) -> Response {
+        self.tenancy_refusal(documents, rel)
+            .unwrap_or_else(|| editors_frozen_response("upload"))
+    }
+
+    /// The gate an admission asks before it loads a stored history for this
+    /// upload ([`DocRegistry::upload_writer`](crate::doc_sessions::DocRegistry::upload_writer)),
+    /// which reads its registry's freeze itself.
+    fn serving(&self) -> crate::doc_sessions::UploadGate {
+        let (tenant, workspace) = (self.tenant.clone(), Arc::clone(&self.workspace));
+        Arc::new(move || matches!(Self::asked(tenant.as_ref(), &workspace), Tenancy::Serves))
+    }
+
     /// Commit `staged` on the lane worker the resumed job runs on, holding
     /// `path_lock` until the commit has returned, the staged body published
     /// or removed.
@@ -8457,12 +9013,14 @@ mod write_tests {
                     &bulk,
                     None,
                     None,
+                    &mut None,
                     WorkspaceUploadWriter {
                         workspace,
                         self_writes: Arc::new(crate::self_writes::SelfWrites::new()),
                         export_job: None,
                         source_w: None,
                         documents: Default::default(),
+                        tenant: None,
                     },
                     destination,
                     field,
@@ -25071,9 +25629,10 @@ mod workspace_upload_ordering_tests {
     /// A replace upload of a path whose first attach holds the path's lock,
     /// from before the attach's disk read through its insert, waits parked
     /// with its slot and publishes nothing: the attach reads the file as it
-    /// was. The upload then finds an authority it cannot replace by rename.
+    /// was. The upload then finds the session the attach built and goes
+    /// through it: the session holds the upload's text, and its file too.
     #[tokio::test]
-    async fn a_replace_upload_waits_for_a_first_attach_and_keeps_its_authority() {
+    async fn a_replace_upload_waits_for_a_first_attach_and_goes_through_its_session() {
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "original\n").unwrap();
         let workspace = fx.state.try_workspace().unwrap();
@@ -25121,22 +25680,27 @@ mod workspace_upload_ordering_tests {
             .expect("the attach ends once released")
             .unwrap();
         let (status, body) = upload.answer().await;
+        let session = fx.state.doc_sessions.get("a.md").expect("the session");
+        let held = session.http_read_view();
         assert_eq!(
             (
                 attached,
                 status,
-                body["code"].as_str(),
+                body["path"].as_str(),
                 std::fs::read_to_string(fx.path("a.md")).unwrap(),
+                (held.content, held.authority_version, held.disk_conflicted),
             ),
             (
                 Ok("original\n".to_string()),
-                StatusCode::CONFLICT,
-                Some("write_conflict"),
-                "original\n".to_string(),
+                StatusCode::OK,
+                Some("a.md"),
+                "upload\n".to_string(),
+                ("upload\n".to_string(), 1, false),
             ),
-            "(the text the attach read, the upload's status and code, the file)"
+            "(the text the attach read, the upload's status and path, the file, the \
+             session's text, version and conflict)"
         );
-        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
     }
 
     #[tokio::test]
@@ -25174,6 +25738,9 @@ mod workspace_upload_ordering_tests {
         assert!(crate::doc_sessions::cold_authority(&ws, "a.md", "same", &stat).is_none());
     }
 
+    /// A history stored for the path while the upload's body streamed is
+    /// kept: the upload does not rename over it, it loads the history's
+    /// session and goes through it, as the history's next version.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replace_upload_keeps_an_unloaded_history_even_if_it_appears_during_staging() {
         let fx = Fixture::new();
@@ -25192,15 +25759,20 @@ mod workspace_upload_ordering_tests {
         );
         upload.finish(b"\n");
         let (status, body) = upload.answer().await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["code"], "write_conflict");
-        assert!(fx.state.doc_sessions.get("a.md").is_none());
-        assert_eq!(workspace.read_text("a.md").unwrap(), "same");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let held = fx
+            .state
+            .doc_sessions
+            .get("a.md")
+            .expect("the history's session is loaded")
+            .http_read_view();
         assert_eq!(
-            crate::doc_sessions::cold_authority(&workspace, "a.md", "same", &stat),
-            Some((epoch, 7))
+            (held.content.as_str(), held.authority_version, held.epoch),
+            ("lost\n", 8, Some(epoch)),
+            "(the session's text, its version, its history)"
         );
-        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+        assert_eq!(workspace.read_text("a.md").unwrap(), "lost\n");
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
     }
 
     /// Two uploads parked on one locked path hold both slots and their
@@ -25291,6 +25863,1087 @@ mod workspace_upload_ordering_tests {
         );
         assert_eq!(std::fs::read_to_string(fx.path("a.md")).unwrap(), committed);
         assert_clean(&fx, &[""], "a.md", None).await;
+    }
+
+    /// A page attached to `rel`'s document in `fx`: its handle and its
+    /// frames, the attach's own drained.
+    async fn page(
+        fx: &Fixture,
+        rel: &str,
+    ) -> (
+        crate::doc_sessions::DocAttachHandle,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let workspace = fx.state.try_workspace().unwrap();
+        let mut handle = fx
+            .state
+            .doc_sessions
+            .attach(&workspace, rel, WINDOW, None)
+            .await
+            .unwrap();
+        let mut frames = handle.take_frames();
+        heard(&mut frames);
+        (handle, frames)
+    }
+
+    /// The types of the frames a page heard since it was last asked.
+    fn heard(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .map(|frame| {
+                serde_json::from_str::<Value>(&frame).unwrap()["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A replacing upload of `body` over `rel` in `fx`, answered.
+    async fn replace(fx: &Fixture, rel: &str, body: &'static [u8]) -> Response {
+        let mut upload = Upload::start(&fx.state, Target::Replace(rel), HeaderMap::new());
+        upload.finish(body);
+        upload.response().await
+    }
+
+    /// Put a twin of `at`, with its bytes and its time, at its name: another
+    /// file than the one an upload judged.
+    #[cfg(unix)]
+    fn swap_in_a_twin(at: &Path) {
+        let modified = std::fs::metadata(at).unwrap().modified().unwrap();
+        let twin = at.with_extension("twin");
+        std::fs::write(&twin, std::fs::read(at).unwrap()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&twin)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        std::fs::rename(&twin, at).unwrap();
+    }
+
+    /// The node of the file at `at`, which a rename over it changes.
+    #[cfg(unix)]
+    fn node(at: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(at).unwrap().ino()
+    }
+
+    /// A replace upload of a path a document session holds, and of one a
+    /// history is stored for, goes through that session: the session takes
+    /// the body as its next version, its line ends LF, its page hears the
+    /// update and no conflict, and the file holds the text, with nothing
+    /// left beside it and the lane's slot returned.
+    #[tokio::test]
+    async fn a_replace_upload_of_a_document_is_its_sessions_next_version() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        std::fs::write(fx.path("live.md"), "one\n").unwrap();
+        let (handle, mut frames) = page(&fx, "live.md").await;
+        let (status, body) = json(replace(&fx, "live.md", b"one\r\ntwo\r\n").await).await;
+        let held = handle.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["path"].as_str(),
+                body["size"].as_u64(),
+                std::fs::read_to_string(fx.path("live.md")).unwrap(),
+                (held.content, held.authority_version, held.disk_conflicted),
+                heard(&mut frames),
+            ),
+            (
+                StatusCode::OK,
+                Some("live.md"),
+                Some(8),
+                "one\ntwo\n".to_string(),
+                ("one\ntwo\n".to_string(), 1, false),
+                vec!["updates".to_string(), "flush".to_string()],
+            ),
+            "a live session: (the status, the path, the size, the file, the session's \
+             text, version and conflict, the frames its page heard)"
+        );
+        assert_clean(&fx, &[""], "live.md", Some(true)).await;
+
+        workspace.write_text("stored.md", "same\n").unwrap();
+        let stat = workspace.stat("stored.md").unwrap();
+        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            "stored.md",
+            b"same\n",
+            stat.mtime_ns,
+            7,
+        );
+        assert!(fx.state.doc_sessions.get("stored.md").is_none());
+        let (status, body) = json(replace(&fx, "stored.md", b"same\nmore\n").await).await;
+        let held = fx
+            .state
+            .doc_sessions
+            .get("stored.md")
+            .expect("the history's session is loaded")
+            .http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["size"].as_u64(),
+                std::fs::read_to_string(fx.path("stored.md")).unwrap(),
+                (held.content, held.authority_version, held.epoch),
+            ),
+            (
+                StatusCode::OK,
+                Some(10),
+                "same\nmore\n".to_string(),
+                ("same\nmore\n".to_string(), 8, Some(epoch)),
+            ),
+            "a stored history: (the status, the size, the file, the session's text, \
+             version and history)"
+        );
+        assert_clean(&fx, &[""], "stored.md", Some(true)).await;
+    }
+
+    /// A replace upload of a document's file that publishes nothing answers
+    /// as every upload does, with nothing recorded and the file kept. A body
+    /// that is not UTF-8 is 415 from the upload's stage, on the lane, before
+    /// any session is asked: the stage refuses such bytes for a name it
+    /// treats as text. A body over the session's write limit is 413 from the
+    /// session, and a session that holds a conflict, or a target swapped for
+    /// another file before the upload reached its session, is the upload's
+    /// 409 `write_conflict`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replace_upload_its_document_refuses_answers_as_every_upload_does() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, mut frames) = page(&fx, "a.md").await;
+        let session = Arc::clone(handle.session());
+        let (not_text, _) = json(replace(&fx, "a.md", b"\xff\xfehello").await).await;
+        // Through the app's router, which lifts the request body's limit for
+        // this route as the server does.
+        let over = {
+            use tower::ServiceExt as _;
+            let mut body = format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\na.md\r\n\
+                 --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"upload.bin\"\r\n\r\n"
+            )
+            .into_bytes();
+            body.resize(
+                body.len() + chan_workspace::TEXT_WRITE_LIMIT as usize + 1,
+                b'a',
+            );
+            body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+            let request = Request::post("/api/fs/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap();
+            crate::router(fx.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+        let mut answers = vec![not_text, over];
+
+        // Another file with the judged file's bytes and time takes the name
+        // while the upload waits for the path's lock.
+        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        upload.finish(b"mine\n");
+        until("the upload never waited for the path's lock", || {
+            fx.users("a.md") == 2
+        })
+        .await;
+        let judged = node(&fx.path("a.md"));
+        swap_in_a_twin(&fx.path("a.md"));
+        let swapped = node(&fx.path("a.md"));
+        drop(held);
+        let (status, body) = upload.answer().await;
+        answers.push(status);
+        let view = session.http_read_view();
+        assert_eq!(
+            (
+                answers,
+                body["code"].as_str(),
+                (view.content, view.authority_version, view.disk_conflicted),
+                (
+                    swapped != judged,
+                    node(&fx.path("a.md")) == swapped,
+                    std::fs::read_to_string(fx.path("a.md")).unwrap()
+                ),
+                heard(&mut frames),
+            ),
+            (
+                vec![
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    StatusCode::CONFLICT
+                ],
+                Some("write_conflict"),
+                ("hello\n".to_string(), 0, false),
+                (true, true, "hello\n".to_string()),
+                Vec::new(),
+            ),
+            "(not UTF-8, over the limit and a swapped target, the code of the last, the \
+             session's text, version and conflict, (another file took the name, it is \
+             still there, its bytes), the frames the page heard)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+
+        // A session that holds a conflict.
+        workspace.write_text("a.md", "other\n").unwrap();
+        session.test_force_conflict("other\n".to_string(), &workspace.stat("a.md").unwrap());
+        let (status, body) = json(replace(&fx, "a.md", b"mine\n").await).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].as_str(),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+                session.http_read_view().authority_version,
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some("write_conflict"),
+                "other\n".to_string(),
+                0
+            ),
+            "a conflict: (the status, the code, the file, the session's version)"
+        );
+        assert_clean(&fx, &[""], "a.md", None).await;
+    }
+
+    /// A replace upload its document recorded, whose target was swapped for
+    /// another file before the rename, answers 503 `write_unflushed` with
+    /// the version and the history the session holds the text at, and no
+    /// `Retry-After`: the other file is kept, and the session holds the
+    /// upload's text in conflict with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_replace_upload_whose_write_did_not_land_answers_write_unflushed() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, mut frames) = page(&fx, "a.md").await;
+        let session = Arc::clone(handle.session());
+        let judged = node(&fx.path("a.md"));
+        let _swap = chan_workspace::judged_publish_hooks::set(&fx.target("a.md"), {
+            let at = fx.path("a.md");
+            move || swap_in_a_twin(&at)
+        });
+        let response = replace(&fx, "a.md", b"mine\n").await;
+        let retry = response.headers().contains_key(header::RETRY_AFTER);
+        let (status, body) = json(response).await;
+        let view = session.http_read_view();
+        assert_eq!(
+            (
+                (status, retry),
+                body["code"].as_str(),
+                body["authority_version"].as_u64(),
+                body["authority_epoch"].as_str().map(str::to_string) == view.epoch,
+                (view.content, view.authority_version, view.disk_conflicted),
+                (
+                    node(&fx.path("a.md")) != judged,
+                    std::fs::read_to_string(fx.path("a.md")).unwrap()
+                ),
+                heard(&mut frames),
+            ),
+            (
+                (StatusCode::SERVICE_UNAVAILABLE, false),
+                Some("write_unflushed"),
+                Some(1),
+                true,
+                ("mine\n".to_string(), 1, true),
+                (true, "hello\n".to_string()),
+                vec![
+                    "updates".to_string(),
+                    "flush".to_string(),
+                    "conflict".to_string()
+                ],
+            ),
+            "((the status, a Retry-After), the code, the version and the history the answer \
+             names, the session's text, version and conflict, (another file at the name, \
+             its bytes), the frames the page heard)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+    }
+
+    /// A replace of a document's file ended before its claim, while it waits
+    /// for the path's lock, is removed: a client's cancel is requested and
+    /// answered as the client's, a dropped request and a lane shutdown end
+    /// it, and nothing is recorded or written. Once it is claimed, which a
+    /// session's io lock held elsewhere cannot delay, nothing ends it: a
+    /// cancel is not cancellable, and with its request dropped or its lane
+    /// shut down the upload still completes, in its session and its file,
+    /// its slot returned once its temporary is gone.
+    #[tokio::test]
+    async fn a_lineage_replace_is_ended_only_before_its_claim() {
+        const REL: &str = "doc.md";
+        const TRANSFER: &str = "t-lineage";
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for ending in [
+            Ending::ClientCancel,
+            Ending::RequestDrop,
+            Ending::LaneShutdown,
+        ] {
+            for claimed in [false, true] {
+                let mut fx = Fixture::new();
+                std::fs::write(fx.path(REL), "hello\n").unwrap();
+                let (handle, _frames) = page(&fx, REL).await;
+                let session = Arc::clone(handle.session());
+                let path_held = match claimed {
+                    false => Some(fx.state.doc_sessions.path_locks().lock(REL).await),
+                    true => None,
+                };
+                let io_held = match claimed {
+                    true => Some(session.test_io_lock().lock().await),
+                    false => None,
+                };
+                let mut upload = Upload::start(
+                    &fx.state,
+                    Target::Replace(REL),
+                    headers(None, Some(TRANSFER)),
+                );
+                upload.finish(b"mine\n");
+                if claimed {
+                    until("the upload never claimed its job", || {
+                        test_support::finalizing_jobs(&fx.tenant) == 1
+                    })
+                    .await;
+                } else {
+                    until("the upload never waited for the path's lock", || {
+                        fx.users(REL) == 2
+                    })
+                    .await;
+                }
+                let held_slot = test_support::lane_counts(&fx.tenant);
+                let mut changes = test_support::lane_changes(&fx.tenant);
+                let mut dropping = None;
+                let cancel = match ending {
+                    Ending::ClientCancel => Some(cancel(&fx.state, TRANSFER).await),
+                    Ending::RequestDrop => None,
+                    Ending::LaneShutdown => {
+                        let lane = fx.lane.take().expect("the fixture owns its lane");
+                        dropping = Some(std::thread::spawn(move || drop(lane)));
+                        tokio::time::timeout(HANG_GUARD, changes.changed())
+                            .await
+                            .expect("the lane announces its shutdown")
+                            .expect("the lane is alive");
+                        None
+                    }
+                };
+                let answer = if ending == Ending::RequestDrop {
+                    upload.drop_request().await;
+                    drop((path_held, io_held));
+                    None
+                } else if claimed {
+                    drop(io_held);
+                    Some(upload.answer().await)
+                } else {
+                    let answer = upload.answer().await;
+                    drop(path_held);
+                    Some(answer)
+                };
+                if let Some(dropping) = dropping {
+                    dropping.join().unwrap();
+                }
+                if claimed {
+                    until("the claimed upload never reached its file", || {
+                        std::fs::read(fx.path(REL)).is_ok_and(|file| file == b"mine\n")
+                    })
+                    .await;
+                }
+                assert_clean(&fx, &[""], REL, Some(claimed)).await;
+                let view = session.http_read_view();
+                answers.push((
+                    (ending, claimed),
+                    held_slot,
+                    cancel,
+                    answer.as_ref().map(|(status, _)| *status),
+                    answer
+                        .as_ref()
+                        .and_then(|(_, body)| body["code"].as_str().map(str::to_string)),
+                    std::fs::read_to_string(fx.path(REL)).unwrap(),
+                    (view.content, view.authority_version),
+                ));
+                let (cancel, status, code) = match (ending, claimed) {
+                    (Ending::ClientCancel, true) => {
+                        (Some("not_cancellable"), Some(StatusCode::OK), None)
+                    }
+                    (Ending::ClientCancel, false) => (
+                        Some("cancel_requested"),
+                        Some(StatusCode::BAD_REQUEST),
+                        Some("upload_incomplete"),
+                    ),
+                    (Ending::RequestDrop, _) => (None, None, None),
+                    (Ending::LaneShutdown, true) => (None, Some(StatusCode::OK), None),
+                    (Ending::LaneShutdown, false) => {
+                        (None, Some(StatusCode::SERVICE_UNAVAILABLE), None)
+                    }
+                };
+                let text = if claimed { "mine\n" } else { "hello\n" };
+                expected.push((
+                    (ending, claimed),
+                    (1, 0),
+                    cancel.map(str::to_string),
+                    status,
+                    code.map(str::to_string),
+                    text.to_string(),
+                    (text.to_string(), u64::from(claimed)),
+                ));
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "((the ending, after the claim), the lane while the upload is held, the \
+             cancel's answer, the status, the code, the file, the session's text and \
+             version)"
+        );
+    }
+
+    /// `rel`'s file in `fx` with a history stored for it at version 7,
+    /// attached by a page: the page's handle and the history's id.
+    async fn stored_and_attached(
+        fx: &Fixture,
+        rel: &str,
+        text: &str,
+    ) -> (crate::doc_sessions::DocAttachHandle, String) {
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text(rel, text).unwrap();
+        let stat = workspace.stat(rel).unwrap();
+        let epoch = crate::doc_sessions::seed_cold_checkpoint(
+            &workspace,
+            rel,
+            text.as_bytes(),
+            stat.mtime_ns,
+            7,
+        );
+        let (handle, _frames) = page(fx, rel).await;
+        let held = handle.session().http_read_view();
+        assert_eq!(
+            (held.authority_version, held.epoch.as_deref()),
+            (7, Some(epoch.as_str())),
+            "fixture: the page's session is the stored history's"
+        );
+        (handle, epoch)
+    }
+
+    /// A claimed replace of `rel` in `fx`, held on the io lock of `session`
+    /// while `meanwhile` runs, then let go.
+    async fn replace_held_on_its_session(
+        fx: &Fixture,
+        rel: &'static str,
+        session: &Arc<crate::doc_sessions::DocSession>,
+        body: &'static [u8],
+        meanwhile: impl FnOnce(),
+    ) -> Response {
+        let io = session.test_io_lock().lock().await;
+        let mut upload = Upload::start(&fx.state, Target::Replace(rel), HeaderMap::new());
+        upload.finish(body);
+        until("the upload never claimed its job", || {
+            test_support::finalizing_jobs(&fx.tenant) == 1
+        })
+        .await;
+        meanwhile();
+        drop(io);
+        upload.response().await
+    }
+
+    /// A claimed replace whose session a close took while the upload waited
+    /// for it lands through the session the path's second admission finds:
+    /// the history's next version, in the file too, with the slot returned.
+    #[tokio::test]
+    async fn a_claimed_replace_whose_session_was_closed_lands_through_the_session_found() {
+        let fx = Fixture::new();
+        let (handle, epoch) = stored_and_attached(&fx, "a.md", "same\n").await;
+        let first = Arc::clone(handle.session());
+        let response = replace_held_on_its_session(&fx, "a.md", &first, b"same\nmore\n", || {
+            first.test_close()
+        })
+        .await;
+        let (status, body) = json(response).await;
+        let found = fx
+            .state
+            .doc_sessions
+            .get("a.md")
+            .expect("a session holds the path");
+        let (held, left) = (found.http_read_view(), first.http_read_view());
+        assert_eq!(
+            (
+                status,
+                body["size"].as_u64(),
+                Arc::ptr_eq(&found, &first),
+                (held.content, held.authority_version, held.epoch),
+                (left.content, left.authority_version),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+            ),
+            (
+                StatusCode::OK,
+                Some(10),
+                false,
+                ("same\nmore\n".to_string(), 8, Some(epoch)),
+                ("same\n".to_string(), 7),
+                "same\nmore\n".to_string(),
+            ),
+            "(the status, the size, the session found is the closed one, the session \
+             found's text, version and history, the closed session's text and version, the \
+             file)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
+    }
+
+    /// A claimed replace whose session was closed, and whose path the second
+    /// admission cannot hand to a session, publishes nothing. Where the
+    /// history cannot be loaded (a folder took the name) the upload answers
+    /// 503, as a first admission and a classic write answer that failure,
+    /// never the 409 of a changed target; where no session and no history
+    /// is left to write through (the file is gone, and its history with it)
+    /// it answers 409.
+    #[tokio::test]
+    async fn a_claimed_replace_with_no_session_at_its_second_admission_publishes_nothing() {
+        let mut answers = Vec::new();
+        for gone in [false, true] {
+            let fx = Fixture::new();
+            let (handle, _epoch) = stored_and_attached(&fx, "a.md", "same\n").await;
+            let first = Arc::clone(handle.session());
+            let at = fx.path("a.md");
+            let response = replace_held_on_its_session(&fx, "a.md", &first, b"mine\n", || {
+                first.test_close();
+                std::fs::remove_file(&at).unwrap();
+                if !gone {
+                    std::fs::create_dir(&at).unwrap();
+                }
+            })
+            .await;
+            let (status, body) = json(response).await;
+            assert_clean(&fx, &[""], "a.md", Some(false)).await;
+            answers.push((
+                gone,
+                status,
+                body["code"].as_str().map(str::to_string),
+                at.is_dir(),
+                at.exists(),
+                first.http_read_view().authority_version,
+            ));
+        }
+        assert_eq!(
+            answers,
+            [
+                (false, StatusCode::SERVICE_UNAVAILABLE, None, true, true, 7),
+                (
+                    true,
+                    StatusCode::CONFLICT,
+                    Some("write_conflict".to_string()),
+                    false,
+                    false,
+                    7
+                ),
+            ],
+            "(the file is gone, the status, the code, a folder has the name, anything has \
+             the name, the closed session's version)"
+        );
+    }
+
+    /// A claimed replace whose session refuses it because the editors froze
+    /// after the claim publishes nothing and answers that close, 503 with
+    /// `Retry-After`, as a classic write the session refuses so, never the
+    /// 409 of a changed target.
+    #[tokio::test]
+    async fn a_claimed_replace_refused_by_a_freeze_after_its_claim_answers_as_a_close() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, mut frames) = page(&fx, "a.md").await;
+        let session = Arc::clone(handle.session());
+        let mut frozen = None;
+        let response = replace_held_on_its_session(&fx, "a.md", &session, b"mine\n", || {
+            frozen = Some(crate::routes::metadata::EditorFreeze::new(&fx.state));
+        })
+        .await;
+        let retry = response.headers().contains_key(header::RETRY_AFTER);
+        let (status, body) = json(response).await;
+        let held = session.http_read_view();
+        assert_eq!(
+            (
+                (status, retry),
+                body["code"].as_str(),
+                (held.content, held.authority_version),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+                heard(&mut frames),
+            ),
+            (
+                (StatusCode::SERVICE_UNAVAILABLE, true),
+                None,
+                ("hello\n".to_string(), 0),
+                "hello\n".to_string(),
+                Vec::new(),
+            ),
+            "((the status, a Retry-After), the code, the session's text and version, the \
+             file, the frames its page heard)"
+        );
+        drop(frozen);
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+    }
+
+    /// A fixture whose tenant the test can tell to stop.
+    fn stoppable() -> (Fixture, tokio::sync::watch::Sender<bool>) {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (lane, tenant) = test_support::isolated_tenant();
+        let cfg = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let opened = library.open_workspace(root.path()).unwrap();
+        let state = Arc::new(AppState {
+            shutdown_rx: stopped,
+            bulk_transfer: tenant.clone(),
+            ..crate::state::test_support::workspace_app_state(
+                library,
+                root.path().to_path_buf(),
+                opened,
+            )
+        });
+        let fx = Fixture {
+            _cfg: cfg,
+            root,
+            state,
+            lane: Some(lane),
+            tenant,
+        };
+        (fx, stop)
+    }
+
+    /// A replace of a document's file publishes nothing while a close of
+    /// the tenant's editors is under way: the tenant stopping, and the
+    /// freeze of both registries a turn-off or a stop takes. No history is
+    /// loaded for it, a live session takes nothing, and the upload answers
+    /// 503 with `Retry-After`, as a classic write of the file does.
+    #[tokio::test]
+    async fn a_replace_of_a_document_publishes_nothing_while_its_tenant_is_closing() {
+        let mut rows = Vec::new();
+        for close in ["the tenant stopping", "the freeze of both registries"] {
+            let (fx, stop) = stoppable();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("stored.md", "same\n").unwrap();
+            let stat = workspace.stat("stored.md").unwrap();
+            crate::doc_sessions::seed_cold_checkpoint(
+                &workspace,
+                "stored.md",
+                b"same\n",
+                stat.mtime_ns,
+                7,
+            );
+            std::fs::write(fx.path("live.md"), "hello\n").unwrap();
+            let (handle, mut frames) = page(&fx, "live.md").await;
+            let frozen = if close == "the tenant stopping" {
+                stop.send(true).unwrap();
+                None
+            } else {
+                Some(crate::routes::metadata::EditorFreeze::new(&fx.state))
+            };
+            let mut answers = Vec::new();
+            for rel in ["stored.md", "live.md"] {
+                let response = replace(&fx, rel, b"mine\n").await;
+                answers.push((
+                    response.status(),
+                    response.headers().contains_key(header::RETRY_AFTER),
+                ));
+                assert_clean(&fx, &[""], rel, Some(false)).await;
+            }
+            rows.push((
+                close,
+                answers,
+                fx.state.doc_sessions.get("stored.md").is_none(),
+                std::fs::read_to_string(fx.path("stored.md")).unwrap(),
+                handle.session().http_read_view().authority_version,
+                std::fs::read_to_string(fx.path("live.md")).unwrap(),
+                heard(&mut frames),
+            ));
+            if frozen.is_some() {
+                drop(frozen);
+                let (status, _) = json(replace(&fx, "stored.md", b"mine\n").await).await;
+                assert_eq!(
+                    (
+                        status,
+                        std::fs::read_to_string(fx.path("stored.md")).unwrap()
+                    ),
+                    (StatusCode::OK, "mine\n".to_string()),
+                    "(the status, the file) once the freeze is over"
+                );
+            }
+        }
+        let refused = |close| {
+            (
+                close,
+                vec![(StatusCode::SERVICE_UNAVAILABLE, true); 2],
+                true,
+                "same\n".to_string(),
+                0,
+                "hello\n".to_string(),
+                Vec::new(),
+            )
+        };
+        assert_eq!(
+            rows,
+            [
+                refused("the tenant stopping"),
+                refused("the freeze of both registries")
+            ],
+            "(the close, (the status, a Retry-After) of a stored history's and of a live \
+             session's replace, no session was loaded for the stored history, its file, the \
+             live session's version, its file, the frames its page heard)"
+        );
+    }
+
+    /// What the tenant says of a replace that would go through a session,
+    /// state by state, and the answer it gets: none while the tenant serves
+    /// the upload's workspace; 503 with `Retry-After` while a close of its
+    /// editors is under way (either registry frozen, the tenant stopping or
+    /// gone); the cell's own answer while a writer holds it; 409 where the
+    /// cell holds another workspace. The gate an admission asks before it
+    /// loads a history says no in every state but the first.
+    #[tokio::test]
+    async fn a_replace_through_a_session_is_answered_by_its_tenants_state() {
+        fn commit(
+            workspace: &Fixture,
+            tenant: std::sync::Weak<AppState>,
+        ) -> super::WorkspaceUploadCommit {
+            super::WorkspaceUploadCommit {
+                workspace: workspace.state.try_workspace().unwrap(),
+                self_writes: Arc::clone(&workspace.state.self_writes),
+                export_job: None,
+                source_w: None,
+                tenant: Some(tenant),
+            }
+        }
+        /// The status, whether a `Retry-After` rides it, and what it says.
+        async fn said(refusal: Option<Response>) -> Option<(StatusCode, bool, &'static str)> {
+            let refusal = refusal?;
+            let retry = refusal.headers().contains_key(header::RETRY_AFTER);
+            let (status, body) = json(refusal).await;
+            let error = body["error"].as_str().unwrap_or_default();
+            let says = if error.contains("closing or being reset") {
+                "closing"
+            } else if error.starts_with("workspace busy") {
+                "busy"
+            } else if body["code"] == "write_conflict" {
+                "conflict"
+            } else {
+                "other"
+            };
+            Some((status, retry, says))
+        }
+        /// One row: the state, the answer, and the gate's answer.
+        async fn ask(
+            documents: &crate::doc_sessions::DocRegistry,
+            commit: &super::WorkspaceUploadCommit,
+        ) -> (Option<(StatusCode, bool, &'static str)>, bool) {
+            (
+                said(commit.tenancy_refusal(documents, "a.md")).await,
+                (commit.serving())(),
+            )
+        }
+
+        let fx = Fixture::new();
+        let documents = Arc::clone(&fx.state.doc_sessions);
+        let ours = commit(&fx, Arc::downgrade(&fx.state));
+        let mut rows = vec![("serving", ask(&documents, &ours).await)];
+        {
+            let _frozen = fx.state.doc_sessions.freeze();
+            rows.push(("the documents frozen", ask(&documents, &ours).await));
+        }
+        {
+            let _frozen = fx.state.scene_sessions.freeze();
+            rows.push(("the drawings frozen", ask(&documents, &ours).await));
+        }
+        {
+            let _held = Arc::clone(&fx.state.workspace_cell).write_owned().await;
+            rows.push(("the cell held by a writer", ask(&documents, &ours).await));
+        }
+        let other = Fixture::new();
+        let theirs = commit(&other, Arc::downgrade(&fx.state));
+        rows.push((
+            "another workspace in the cell",
+            ask(&documents, &theirs).await,
+        ));
+        let (stopping, stop) = stoppable();
+        stop.send(true).unwrap();
+        let stopped = commit(&stopping, Arc::downgrade(&stopping.state));
+        rows.push((
+            "stopping",
+            ask(&stopping.state.doc_sessions, &stopped).await,
+        ));
+        let gone = {
+            let (gone, _stop) = stoppable();
+            Arc::downgrade(&gone.state)
+        };
+        rows.push(("gone", ask(&documents, &commit(&fx, gone)).await));
+        rows.push(("serving again", ask(&documents, &ours).await));
+        assert_eq!(
+            said(Some(ours.unserved(&documents, "a.md"))).await,
+            Some((StatusCode::SERVICE_UNAVAILABLE, true, "closing")),
+            "an admission that took nothing under a close is answered as that close, where \
+             the close has ended by the time the tenant is asked again too"
+        );
+
+        let closing = (
+            Some((StatusCode::SERVICE_UNAVAILABLE, true, "closing")),
+            false,
+        );
+        assert_eq!(
+            rows,
+            [
+                ("serving", (None, true)),
+                ("the documents frozen", closing),
+                ("the drawings frozen", closing),
+                (
+                    "the cell held by a writer",
+                    (Some((StatusCode::SERVICE_UNAVAILABLE, true, "busy")), false)
+                ),
+                (
+                    "another workspace in the cell",
+                    (Some((StatusCode::CONFLICT, false, "conflict")), false)
+                ),
+                ("stopping", closing),
+                ("gone", closing),
+                ("serving again", (None, true)),
+            ],
+            "(the tenant's state, ((the status, a Retry-After, what it says), the gate's \
+             answer))"
+        );
+    }
+
+    /// A replace of a file whose stored history cannot be loaded (a folder
+    /// took the name while the upload waited for the path's lock) publishes
+    /// nothing and answers 503, as a classic write whose history cannot be
+    /// loaded.
+    #[tokio::test]
+    async fn a_replace_whose_stored_history_cannot_be_loaded_answers_503() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "same\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        crate::doc_sessions::seed_cold_checkpoint(&workspace, "a.md", b"same\n", stat.mtime_ns, 7);
+        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        upload.finish(b"mine\n");
+        until("the upload never waited for the path's lock", || {
+            fx.users("a.md") == 2
+        })
+        .await;
+        std::fs::remove_file(fx.path("a.md")).unwrap();
+        std::fs::create_dir(fx.path("a.md")).unwrap();
+        drop(held);
+        let (status, body) = upload.answer().await;
+        assert_eq!(
+            (
+                status,
+                body["error"].as_str(),
+                fx.path("a.md").is_dir(),
+                fx.state.doc_sessions.get("a.md").is_none(),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("the document history could not be loaded"),
+                true,
+                true,
+            ),
+            "(the status, what it says, a folder has the name, no session holds the path)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+    }
+
+    /// A replace whose text is a clean session's own, over a file that
+    /// holds exactly that text, answers 200 with the file's size and
+    /// changes nothing: the file is not written (the same node and time),
+    /// no record is in the store, the session keeps its version, its page
+    /// hears nothing and no watcher note is left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replace_upload_of_a_clean_documents_own_text_writes_nothing() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, mut frames) = page(&fx, "a.md").await;
+        let record = fx
+            .state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .join("v1/documents/a.md.json");
+        let before = (
+            node(&fx.path("a.md")),
+            std::fs::metadata(fx.path("a.md"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+        );
+        let (status, body) = json(replace(&fx, "a.md", b"hello\n").await).await;
+        let held = handle.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["path"].as_str(),
+                body["size"].as_u64(),
+                (
+                    node(&fx.path("a.md")),
+                    std::fs::metadata(fx.path("a.md"))
+                        .unwrap()
+                        .modified()
+                        .unwrap()
+                ) == before,
+                (held.content, held.authority_version, held.disk_conflicted),
+                heard(&mut frames),
+                record.exists(),
+            ),
+            (
+                StatusCode::OK,
+                Some("a.md"),
+                Some(6),
+                true,
+                ("hello\n".to_string(), 0, false),
+                Vec::new(),
+                false,
+            ),
+            "(the status, the path, the size, the file's node and time as they were, the \
+             session's text, version and conflict, the frames its page heard, a record in \
+             the store)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+    }
+
+    /// A claimed replace whose read of its body loses its job answers 503,
+    /// and its temporary is removed and its lane slot returned. The session
+    /// is as it was and takes the next upload. That the temporary goes
+    /// before the slot is not seen from here: the session's own test of a
+    /// failed read shows the body back in its home before the failure is
+    /// seen, and the lane's tests that a claimed job's value is dropped on
+    /// a worker before its slot is released.
+    #[tokio::test]
+    async fn a_replace_whose_read_job_fails_answers_503_and_returns_its_slot() {
+        use crate::doc_sessions::upload_job_faults::{panic_next, UploadJob};
+
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, _frames) = page(&fx, "a.md").await;
+        panic_next(&fx.state.try_workspace().unwrap(), "a.md", UploadJob::Read);
+        let (status, _) = json(replace(&fx, "a.md", b"mine\n").await).await;
+        assert_clean(&fx, &[""], "a.md", Some(false)).await;
+        let left = temps(fx.root.path());
+        let held = handle.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                left,
+                (held.content, held.authority_version),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Vec::new(),
+                ("hello\n".to_string(), 0),
+                "hello\n".to_string(),
+            ),
+            "(the status, the temporaries left, the session's text and version, the file)"
+        );
+        let (status, _) = json(replace(&fx, "a.md", b"mine\n").await).await;
+        assert_eq!(
+            (status, std::fs::read_to_string(fx.path("a.md")).unwrap()),
+            (StatusCode::OK, "mine\n".to_string()),
+            "(the status, the file) of the next upload"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
+    }
+
+    /// A value whose drop says which thread runs it and then waits to be
+    /// released.
+    struct HeldDrop {
+        dropped: std::sync::mpsc::Sender<String>,
+        hold: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Drop for HeldDrop {
+        fn drop(&mut self) {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            let _ = self.dropped.send(name);
+            let _ = self.hold.recv_timeout(HANG_GUARD);
+        }
+    }
+
+    /// A claimed replace that waits for its session's io lock holds its
+    /// slot and no lane worker: with one worker held elsewhere, in the
+    /// delivery of a job that already returned its slot, another job still
+    /// runs, on the other worker, while the upload's slot counts as taken.
+    #[tokio::test]
+    async fn a_claimed_replace_waiting_for_its_session_holds_a_slot_and_no_worker() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "hello\n").unwrap();
+        let (handle, _frames) = page(&fx, "a.md").await;
+        let io = handle.session().test_io_lock().lock().await;
+        let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        upload.finish(b"mine\n");
+        until("the upload never claimed its job", || {
+            test_support::finalizing_jobs(&fx.tenant) == 1
+        })
+        .await;
+
+        let (dropped_tx, dropped) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (running_tx, running) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let probe = HeldDrop {
+            dropped: dropped_tx,
+            hold,
+        };
+        let job = fx
+            .tenant
+            .submit(move |_| {
+                let _ = running_tx.send(());
+                let _ = wait.recv_timeout(HANG_GUARD);
+                probe
+            })
+            .expect("a slot is free");
+        running.recv_timeout(HANG_GUARD).expect("the job runs");
+        let both_taken = test_support::lane_counts(&fx.tenant);
+        // The job's result has no receiver, so its worker drops it in the
+        // delivery, after the job's slot was released, and waits there.
+        drop(job);
+        go.send(()).unwrap();
+        let first = dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the delivery drops the returned value");
+        let other = fx
+            .tenant
+            .submit(|_| std::thread::current().name().unwrap_or("").to_string())
+            .expect("a slot is free");
+        let second = tokio::time::timeout(HANG_GUARD, other.outcome())
+            .await
+            .expect("a job runs while the upload waits and a worker is held");
+        assert_eq!(
+            (
+                both_taken,
+                test_support::lane_counts(&fx.tenant),
+                first.starts_with("chan-bulk-transfer-"),
+                matches!(
+                    &second,
+                    crate::bulk_transfer::BulkOutcome::Done(name)
+                        if name.starts_with("chan-bulk-transfer-") && *name != first
+                ),
+                upload.answer.is_finished(),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+            ),
+            ((2, 0), (1, 0), true, true, false, "hello\n".to_string()),
+            "(the lane with the upload held and a job running, the lane with the upload \
+             held, a worker is held in a delivery, another job ran on the other worker, \
+             the upload answered, the file)"
+        );
+        release.send(()).unwrap();
+        drop(io);
+        let (status, _) = upload.answer().await;
+        assert_eq!(
+            (status, std::fs::read_to_string(fx.path("a.md")).unwrap()),
+            (StatusCode::OK, "mine\n".to_string())
+        );
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

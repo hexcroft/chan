@@ -284,6 +284,45 @@ pub(crate) struct DiskWriter {
     pub(crate) create_only: bool,
 }
 
+/// What an upload is admitted to at its path ([`DocRegistry::upload_writer`]).
+pub(crate) enum UploadWriter {
+    /// No session holds the path and no history is stored for it: the
+    /// staged body is published as it is, under the path's lock.
+    Disk(DiskWriter),
+    /// A session holds the path's text, or was loaded to: a replacing
+    /// upload goes through it ([`DocSession::replace_upload`]).
+    Session(SessionUpload),
+    /// A history is stored for the path and was not loaded: the registry's
+    /// editors are frozen, or the caller's gate said no. Nothing is
+    /// admitted.
+    Unloaded,
+    /// The path's session is removed, or its history proved gone, and its
+    /// retirement did not run: the registry's editors are frozen. Nothing
+    /// is admitted.
+    Unretired,
+}
+
+/// Why an upload's admission to its path failed.
+#[derive(Debug)]
+pub(crate) enum UploadAdmitError {
+    /// The lookup of the path's history, or the retirement of a removed
+    /// session or of a history proved gone, failed: the errors of the path
+    /// with no session.
+    Disk(ChanError),
+    /// A stored history could not be loaded.
+    Load(AttachError),
+}
+
+/// The session an upload goes through, pinned for it as a classic writer
+/// pins one, with the path's lock, which the upload keeps until it ends.
+pub(crate) struct SessionUpload {
+    pub(crate) writer: DocWriter,
+    /// The history pin the lookup took, where the session was live; a
+    /// loaded session holds its own.
+    _pin: Option<lineage::index::Pin>,
+    _guard: crate::path_locks::PathGuard,
+}
+
 enum HttpHistory {
     None,
     Stored,
@@ -1410,6 +1449,57 @@ mod store_job_faults {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&(workspace.paths().editor_sessions.clone(), path.to_string()))
+    }
+}
+
+/// Test faults of a replacing upload's blocking jobs
+/// ([`DocSession::replace_upload`]), keyed as a record step's are.
+#[cfg(test)]
+pub(crate) mod upload_job_faults {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use chan_workspace::Workspace;
+
+    /// A job of an upload that owns the upload's body.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum UploadJob {
+        /// The read of the body and the first look at the judged file.
+        Read,
+        /// The look taken again under the record slot.
+        LookAgain,
+    }
+
+    static PANIC_NEXT: Mutex<BTreeSet<(PathBuf, String, UploadJob)>> = Mutex::new(BTreeSet::new());
+
+    /// Make the next `job` of an upload of `path` in `workspace` panic
+    /// before its I/O, as a job lost to a panic or a stopping runtime.
+    pub(crate) fn panic_next(workspace: &Workspace, path: &str, job: UploadJob) {
+        PANIC_NEXT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((
+                workspace.paths().editor_sessions.clone(),
+                path.to_string(),
+                job,
+            ));
+    }
+
+    /// Panic where `job` of `path` in `workspace` is to fail, taking the
+    /// fault.
+    pub(super) fn fail(workspace: &Workspace, path: &str, job: UploadJob) {
+        let armed = PANIC_NEXT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(
+                workspace.paths().editor_sessions.clone(),
+                path.to_string(),
+                job,
+            ));
+        if armed {
+            panic!("an injected failure of an upload's job");
+        }
     }
 }
 
@@ -2638,6 +2728,85 @@ impl WriteProof {
     }
 }
 
+/// The author of the update a whole-text write through its session makes:
+/// a classic write's and a replacing upload's.
+pub(crate) const HTTP_CLIENT: &str = "$http";
+
+/// The file a replacing upload judged, as one look through its judgment
+/// finds it now, by its time, size and raw SHA-256; none where the folder
+/// the body was staged in is no longer the one the path names
+/// ([`Workspace::staged_folder_is_named`]), or the path no longer names the
+/// judged file, unwritten ([`Workspace::judged_look`]). Blocking.
+fn judged_file(
+    ws: &Workspace,
+    path: &str,
+    body: &JudgedBody,
+) -> Result<Option<Checkpoint>, ChanError> {
+    if !ws.staged_folder_is_named(&body.staged)? {
+        return Ok(None);
+    }
+    Ok(match ws.judged_look(path, &body.judgment)? {
+        JudgedLook::Moved => None,
+        JudgedLook::Live { stat, sha256 } => Some(Checkpoint {
+            version: None,
+            mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
+            size: stat.size,
+            sha256: lower_hex(&sha256),
+        }),
+    })
+}
+
+/// Whether `file`, what a look through an upload's judgment found
+/// ([`judged_file`]), is the file `st` has proved ([`file_proved`]): the
+/// time, the size and the raw SHA-256 of its checkpoint. Only then is the
+/// file the upload replaces the one the session's baseline is the text of.
+fn judged_file_proved(st: &DocState, file: Option<&Checkpoint>) -> bool {
+    match (st.image.checkpoint.as_ref(), file) {
+        (Some(proved), Some(file)) => {
+            file_proved(st)
+                && proved.mtime_ns == file.mtime_ns
+                && proved.size == file.size
+                && proved.sha256 == file.sha256
+        }
+        _ => false,
+    }
+}
+
+/// The refusal of an upload whose text, or the text its merge makes, is
+/// over the session's write limit, as the workspace refuses a text over its
+/// budget.
+fn text_too_large(error: ApplyError) -> ChanError {
+    match error {
+        ApplyError::DocTooLarge { bytes, limit } => ChanError::WriteTooLarge {
+            kind: "text",
+            size: bytes,
+            limit,
+        },
+        error => ChanError::Io(error.to_string()),
+    }
+}
+
+/// The record step of a replacing upload ([`DocSession::replace_upload`]),
+/// read under the state lock with the slot held: with the cap its
+/// publication leaves and what its intent is captured over.
+enum UploadStep {
+    /// The merge changed the text: the record of the next head, published
+    /// by a whole-text write's job.
+    Update {
+        cap: Option<u64>,
+        over: Over,
+        job: Box<PushJob>,
+    },
+    /// The text is the head's own: the head's record, as unwritten text,
+    /// published under the slot the step holds.
+    Head {
+        cap: Option<u64>,
+        over: Over,
+        held: SlotHeld,
+        record: Box<RecoveryRecord>,
+    },
+}
+
 /// What the merge of a whole-text write that names nothing answers
 /// ([`DocSession::merge_whole_text`]).
 enum WholeTextMerge {
@@ -3184,6 +3353,129 @@ pub(crate) struct Unflushed {
     pub(crate) version: u64,
     /// The id of the history that version counts in.
     pub(crate) epoch: String,
+}
+
+/// What a replacing upload brings to its path's session
+/// ([`DocSession::replace_upload`]): its body, staged in a temporary beside
+/// the file, and the judgment of the file it replaces, taken before the
+/// body streamed. Both ask the file system when they are dropped, so the
+/// pair is let go in two places only: inside the blocking job that
+/// publishes it, and wherever its [`BodyHome`] hands it once the upload is
+/// over.
+pub(crate) struct JudgedBody {
+    pub(crate) staged: chan_workspace::StagedWrite,
+    pub(crate) judgment: chan_workspace::FileJudgment,
+}
+
+/// Where a replacing upload's body rests whenever nothing works on it, and
+/// what removes it once the upload is over. The upload's owner, every
+/// [`UploadBody`] taken from the home and the job that publishes the body
+/// share it, so what the owner keeps for the upload (its transfer slot)
+/// outlives every use of the body, its publication included.
+pub(crate) trait BodyHome: Send + Sync {
+    /// Take `body` back. Called on whatever thread lets an [`UploadBody`]
+    /// go, a runtime worker included: it does no file I/O and drops nothing
+    /// of the body.
+    fn rest(&self, body: JudgedBody);
+}
+
+/// A [`JudgedBody`] while a session or one of its jobs works on it. Let go
+/// unpublished, wherever and however (a refusal, a job that panics, a task
+/// that is dropped or unwinds), it goes back to its home, and nothing asks
+/// the file system there. Only its publication takes the body out for good.
+pub(crate) struct UploadBody {
+    body: Option<JudgedBody>,
+    home: Arc<dyn BodyHome>,
+}
+
+impl UploadBody {
+    pub(crate) fn new(body: JudgedBody, home: Arc<dyn BodyHome>) -> Self {
+        Self {
+            body: Some(body),
+            home,
+        }
+    }
+
+    /// The body, for the publication that consumes it in its blocking job,
+    /// with a share of its home for that job to keep until the publication
+    /// has returned: what the home's owner keeps for the upload is not let
+    /// go while the temporary is neither renamed nor removed.
+    fn into_published(mut self) -> (JudgedBody, Arc<dyn BodyHome>) {
+        let home = Arc::clone(&self.home);
+        (self.body.take().expect("a body is taken out once"), home)
+    }
+}
+
+impl std::ops::Deref for UploadBody {
+    type Target = JudgedBody;
+
+    fn deref(&self) -> &JudgedBody {
+        self.body.as_ref().expect("a body is taken out once")
+    }
+}
+
+impl Drop for UploadBody {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take() {
+            self.home.rest(body);
+        }
+    }
+}
+
+/// Whether the caller of an upload's admission still serves the workspace
+/// the upload was admitted through, with no close of it under way: asked
+/// under the path's lock before a stored history is loaded for the upload
+/// ([`DocRegistry::upload_writer`]).
+pub(crate) type UploadGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// How a replacing upload through its path's session ended
+/// ([`DocSession::replace_upload`]). The body is not part of the answer:
+/// its publication consumed it, or it rests in its home again
+/// ([`UploadBody`]).
+pub(crate) enum UploadEnd {
+    /// The session holds the upload's text at `version` of the history
+    /// `epoch`, and its publication put that text in the file, `size` bytes.
+    Published {
+        version: u64,
+        epoch: String,
+        size: u64,
+    },
+    /// The upload's text is the session's own at `version` of `epoch`, and
+    /// the file, `size` bytes, holds exactly that text: nothing was recorded
+    /// and nothing written.
+    Unchanged {
+        version: u64,
+        epoch: String,
+        size: u64,
+    },
+    /// Nothing of the upload was recorded or written.
+    Refused(UploadRefusal),
+    /// The session recorded the upload's text and its publication did not
+    /// land, or is not known to have: the session holds the text at this
+    /// version of this history, the file does not.
+    Unflushed(Unflushed),
+    /// A job of the upload failed before anything was recorded.
+    Failed,
+}
+
+/// Why a replacing upload recorded and wrote nothing.
+pub(crate) enum UploadRefusal {
+    /// The session refuses it as it refuses a whole-text write that names
+    /// nothing: frozen editors, a close or a removal that took the session,
+    /// a conflict it holds, an intent that still stands, a file it has not
+    /// proved, or a text that does not merge with its own.
+    Session(HttpReplaceOutcome),
+    /// The path no longer names the file the upload judged, unwritten, in
+    /// the folder its body was staged in, or that file is not the one the
+    /// session has proved.
+    Moved,
+    /// The body is no text the session takes (not UTF-8, or over its write
+    /// limit, as is a merged text over it), or the look at the judged file
+    /// failed.
+    Workspace(ChanError),
+    /// The session did not confirm the upload as recorded
+    /// ([`HttpWriteError::Unrecorded`]).
+    Unrecorded,
 }
 
 /// Why a whole-text write of a document applied nothing, beside the answers
@@ -5030,6 +5322,15 @@ impl DocSession {
         held.slot.look_owed = false;
     }
 
+    /// Mark this session as taken by a close, under the state lock as every
+    /// close sets it, for a test outside this module whose writer must meet
+    /// a closed session.
+    #[cfg(test)]
+    pub(crate) fn test_close(&self) {
+        let _st = self.lock_state();
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     async fn wait_at_record_gate(&self) {
         let gate = self
@@ -6282,6 +6583,453 @@ impl DocSession {
             return (Err(HttpWriteError::Apply(too_large)), io);
         }
         (Ok(WholeTextMerge::Merged { text, base }), io)
+    }
+
+    /// Take a replacing upload of this session's file: its `body`, staged
+    /// beside the file with the judgment of the file it replaces. The caller
+    /// holds the path's lock, so the order is that lock, then the io lock,
+    /// then the record slot; the io lock is never waited for with the slot
+    /// held, on a failed job's path either, and the state lock is held
+    /// across no await and no file operation. Every file operation is a job
+    /// of the blocking pool. The upload's own (the read of the body, the two
+    /// looks at the judged file, the publication) own the io lock's guard
+    /// and the body they work on; those of a settle and of a record step
+    /// run while this task holds the guard. An upload names no condition,
+    /// so its text is merged as a whole-text write that names nothing is
+    /// ([`Self::merge_whole_text`]).
+    ///
+    /// 1. Under the io lock, a standing flush intent is settled first
+    ///    ([`settle_first`]). One that still stands refuses the upload, as
+    ///    the session's lifecycle does ([`Self::lifecycle_refusal`]).
+    /// 2. The body is read as text within the session's write limit, its
+    ///    line ends folded ([`Workspace::read_staged_text`]).
+    /// 3. The judgment is held against the path as it is
+    ///    ([`judged_file`]): the folder the body was staged in must be the
+    ///    one the path names, the path must name the judged file,
+    ///    unwritten, and that file must be the one the session has proved
+    ///    ([`judged_file_proved`]). No new judgment is ever taken.
+    /// 4. The merge decides the text. Where it is the session's own and the
+    ///    session is clean over a file that holds exactly those bytes, the
+    ///    upload changes nothing ([`UploadEnd::Unchanged`]).
+    /// 5. Under the slot, taken by the write's deadline and repaired first:
+    ///    the look of step 3 is taken again, since the merge, the diff and
+    ///    the wait for the slot ran since, and under the state lock nothing
+    ///    the merge was computed from may have moved ([`MergeBase::holds`]).
+    ///    Then ONE full record of unwritten text is published: the text at V
+    ///    (the head's next version where the merge changed the text, under
+    ///    one `$http` update, else the head's own) with the guarded intent
+    ///    to publish it ([`journal::Intent::pending`]). No store state holds
+    ///    the text without the guard. Only once that record is `Done` is the
+    ///    update committed, fanned as any whole-text write's, and the intent
+    ///    installed in the slot, open, in the same hold, with the cap its
+    ///    publication leaves ([`flush_task`]). A record that is not `Done`
+    ///    commits nothing ([`UploadRefusal::Unrecorded`]).
+    /// 6. With the slot let go, the text is published over the judged file
+    ///    ([`publish_staged`]), its watcher note reserved first. Success
+    ///    settles as a flush's does: the checkpoint is at V, and a head a
+    ///    push moved past V meanwhile stays unwritten with its pushes.
+    /// 7. A publication that did not answer success withdraws nothing: one
+    ///    look settles the guarded intent at once, in this hold of the io
+    ///    lock ([`Self::settle_unpublished`]). Where that look finds the
+    ///    published bytes the upload landed after all; every other end
+    ///    (a protected conflict over the file found, or the guard standing
+    ///    where no look was had) is [`UploadEnd::Unflushed`].
+    ///
+    /// A job that fails while the slot is held (the look taken again, the
+    /// record step, the slot's repair) took its own guard with it: the
+    /// upload ends there and waits for no lock.
+    ///
+    /// The version and the history the answer names are read under the state
+    /// lock at the commit, or where the upload is found to change nothing.
+    /// Unless its publication consumed it, the body is in its home again
+    /// when this returns, unwinds or is dropped ([`UploadBody`]).
+    pub(crate) async fn replace_upload(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        body: UploadBody,
+        self_writes: &SelfWrites,
+        editors: &Freezes,
+        length: Duration,
+    ) -> UploadEnd {
+        let unrecorded = |missed| {
+            self.unrecorded(missed);
+            UploadEnd::Refused(UploadRefusal::Unrecorded)
+        };
+        let mut io = self.lock_io().await;
+        let mut settled = Settle::Gone;
+        if self.lock_state().intent_outstanding
+            && !editors.held()
+            && !self.closed.load(Ordering::SeqCst)
+        {
+            (settled, io) = settle_first(self, workspace, self_writes, io).await;
+        }
+        let limit = {
+            let st = self.lock_state();
+            let standing = match self.lifecycle_refusal(&st, editors) {
+                Some(outcome) => Some(outcome),
+                None if settled.stands() => Some(stale_outcome(&st)),
+                None => None,
+            };
+            if let Some(outcome) = standing {
+                return UploadEnd::Refused(UploadRefusal::Session(outcome));
+            }
+            st.write_limit()
+        };
+        // The stage that made the body refuses bytes that are not UTF-8 for
+        // a name it treats as text, before the upload is admitted. The read
+        // refuses them all the same: the session does not rest on its
+        // caller's policy for what it takes as text.
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let (read, io) = self
+            .off_lock_held(io, move || {
+                #[cfg(test)]
+                upload_job_faults::fail(&ws, &path, upload_job_faults::UploadJob::Read);
+                let read = ws
+                    .read_staged_text(&body.staged, limit)
+                    .map(normalize_lf)
+                    .and_then(|text| Ok((text, judged_file(&ws, &path, &body)?)));
+                (read, body)
+            })
+            .await;
+        let Some((read, body)) = read else {
+            return UploadEnd::Failed;
+        };
+        let (incoming, file) = match read {
+            Ok(read) => read,
+            Err(error) => return UploadEnd::Refused(UploadRefusal::Workspace(error)),
+        };
+        if !judged_file_proved(&self.lock_state(), file.as_ref()) {
+            return UploadEnd::Refused(UploadRefusal::Moved);
+        }
+        let (answer, io) = self
+            .merge_whole_text(workspace, self_writes, &incoming, editors, io)
+            .await;
+        let (text, base) = match answer {
+            Ok(WholeTextMerge::Merged { text, base }) => (Arc::<str>::from(text), base),
+            Ok(WholeTextMerge::Refused { outcome, .. }) => {
+                return UploadEnd::Refused(UploadRefusal::Session(outcome));
+            }
+            Err(HttpWriteError::Apply(error)) => {
+                return UploadEnd::Refused(UploadRefusal::Workspace(text_too_large(error)));
+            }
+            Err(HttpWriteError::Unrecorded) => {
+                return UploadEnd::Refused(UploadRefusal::Unrecorded);
+            }
+        };
+        // Off every lock but the io lock: the update that makes the text,
+        // where it is not the head's, and the guarded intent, which hashes
+        // it. Both are the record's only while the head they were read at
+        // stands, which the judgment under the slot holds them to.
+        let (version, authority) = {
+            let st = self.lock_state();
+            (st.image.version, st.text.clone())
+        };
+        let changed = *text != *authority;
+        let target = version.saturating_add(u64::from(changed));
+        let (prepared, io) = {
+            let text = Arc::clone(&text);
+            self.off_lock_held(io, move || {
+                let changes = changed.then(|| {
+                    synthetic_changes(&authority, &text, HTTP_CLIENT, DiffBudget::OffLock)
+                });
+                (changes, journal::Intent::pending(target, &text))
+            })
+            .await
+        };
+        #[cfg(test)]
+        self.run_off_lock_probe();
+        let Some((changes, intent)) = prepared else {
+            return unrecorded(NotRecorded::new("the upload's diff failed", None));
+        };
+        let deadline = Instant::now() + length;
+
+        let Some(held) = self.slot_by(deadline).await else {
+            let missed = NotRecorded::new("the record slot was not free by the deadline", None);
+            return unrecorded(missed);
+        };
+        if editors.held() {
+            return UploadEnd::Refused(UploadRefusal::Session(HttpReplaceOutcome::Frozen));
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return UploadEnd::Refused(UploadRefusal::Session(HttpReplaceOutcome::Closed));
+        }
+        if Instant::now() >= deadline {
+            let fault = held.slot.fault.clone();
+            let missed = NotRecorded::new("the deadline passed before the upload's step", fault);
+            return unrecorded(missed);
+        }
+        let held = match self.repaired_by(held, workspace, deadline).await {
+            Ok(held) => held,
+            Err(missed) => return unrecorded(missed),
+        };
+        // The look again, with the slot held: the first is as old as the
+        // merge, the diff and the wait for the slot, and another program can
+        // put another file at the name meanwhile. Its job owns the io lock's
+        // guard, and one that fails took the guard with it: the upload ends
+        // there, the slot let go, and the lock is not waited for again.
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let looked = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            upload_job_faults::fail(&ws, &path, upload_job_faults::UploadJob::LookAgain);
+            (judged_file(&ws, &path, &body), body, io)
+        })
+        .await;
+        let Ok((looked, body, io)) = looked else {
+            drop(held);
+            return UploadEnd::Failed;
+        };
+        let file = match looked {
+            Ok(file) => file,
+            Err(error) => return UploadEnd::Refused(UploadRefusal::Workspace(error)),
+        };
+        if Instant::now() >= deadline {
+            let fault = held.slot.fault.clone();
+            let missed = NotRecorded::new("the deadline passed before the upload's step", fault);
+            return unrecorded(missed);
+        }
+        let step = {
+            let mut st = self.lock_state();
+            if let Some(outcome) = self.lifecycle_refusal(&st, editors) {
+                return UploadEnd::Refused(UploadRefusal::Session(outcome));
+            }
+            // Under the slot and the io lock the slot holds no intent but
+            // one an io holder left while a failed job had let the lock go.
+            if !base.holds(&st)
+                || held.slot.look_owed
+                || held.slot.intent.is_some()
+                || st.image.version != version
+            {
+                return UploadEnd::Refused(UploadRefusal::Session(stale_outcome(&st)));
+            }
+            let Some(file) = file.filter(|file| judged_file_proved(&st, Some(file))) else {
+                return UploadEnd::Refused(UploadRefusal::Moved);
+            };
+            // The file holds the session's text only where its raw bytes are
+            // that text: a clean session's file may spell its lines with
+            // carriage returns the text does not hold.
+            let exact = file.size == intent.len && file.sha256 == intent.sha256;
+            if !changed && exact && matches!(st.session_state, SessionState::Clean) {
+                return UploadEnd::Unchanged {
+                    version: st.image.version,
+                    epoch: st.image.id.clone(),
+                    size: file.size,
+                };
+            }
+            // The limit a file of the text's length leaves for the next
+            // write, taken as the open cap with the intent. The head the
+            // record makes is that text, so it is never past that limit.
+            let limit = semantic_write_budget(Some(text.len() as u64));
+            let cap = (limit < st.write_budget.budget()).then_some(limit);
+            let over = Over::Baseline(st.baseline.content.clone());
+            let record = pushed_record(&self.path, &st, target, Some(&intent));
+            match changes {
+                Some(changes) => UploadStep::Update {
+                    cap,
+                    over,
+                    job: Box::new(PushJob {
+                        // Never a batch's frame: the text and its guard are
+                        // one record.
+                        current: false,
+                        record: Box::new(record),
+                        text: st.text.clone(),
+                        len16: st.len16,
+                        version,
+                        budget: st.write_limit(),
+                        history: st.history(),
+                        first_seq: None,
+                        sighting: journal::Sighting::default(),
+                        updates: vec![UpdateJson {
+                            client_id: HTTP_CLIENT.to_owned(),
+                            changes,
+                        }],
+                        held,
+                        workspace: Arc::clone(workspace),
+                        word: Arc::new(JobWord::new()),
+                        deadline,
+                    }),
+                },
+                None => {
+                    let mut record = record;
+                    record.authority.content.clone_from(&st.text);
+                    st.recovery_pending = false;
+                    UploadStep::Head {
+                        cap,
+                        over,
+                        held,
+                        record: Box::new(record),
+                    }
+                }
+            }
+        };
+        // Whether the step, `Done`, is still the upload's to commit: judged
+        // under the slot and the state lock, as a whole-text write's is.
+        let commits = |st: &DocState| {
+            self.lifecycle_refusal(st, editors).is_none()
+                && base.holds(st)
+                && st.image.version == version
+                && Instant::now() < deadline
+        };
+        let uncommitted = |mut held: SlotHeld| {
+            // The step is in the store and the upload is not committed.
+            held.slot.holds = Holds::Unsettled;
+            let fault = held.slot.fault.clone();
+            unrecorded(NotRecorded::maybe_stored(
+                "the step landed once the upload was judged otherwise or the deadline passed",
+                fault,
+            ))
+        };
+        let (held, applied) = match step {
+            UploadStep::Update { cap, over, job } => {
+                let end = job.landed().await;
+                #[cfg(test)]
+                changes::add_walk_counts(self.push_hooks.take_walked());
+                let Stepped {
+                    mut held,
+                    ran,
+                    before,
+                    text: next,
+                    history,
+                    entries,
+                    eviction,
+                } = match end {
+                    Ok(JobEnd::Stepped(stepped)) => *stepped,
+                    Ok(JobEnd::Refused(_, PushError::Apply(error))) => {
+                        return UploadEnd::Refused(UploadRefusal::Workspace(text_too_large(error)));
+                    }
+                    Ok(JobEnd::Refused(held, _)) => {
+                        let fault = held.slot.fault.clone();
+                        let missed =
+                            NotRecorded::new("the step was not ready by the deadline", fault);
+                        return unrecorded(missed);
+                    }
+                    Ok(JobEnd::Abandoned) => {
+                        return unrecorded(NotRecorded::maybe_stored(
+                            "the step was abandoned",
+                            None,
+                        ));
+                    }
+                    Err(missed) => return unrecorded(missed),
+                };
+                if let Err(missed) = held.took_step(ran, before) {
+                    return unrecorded(missed);
+                }
+                #[cfg(test)]
+                self.push_hooks.wait_at_commit().await;
+                let applied = {
+                    let mut st = self.lock_state();
+                    commits(&st).then(|| {
+                        self.commit_stepped(&mut st, &mut held, next, history, entries, eviction);
+                        self.install_guard(&mut st, &mut held, &intent, &text, over, cap)
+                    })
+                };
+                match applied {
+                    Some(applied) => (held, applied),
+                    None => return uncommitted(held),
+                }
+            }
+            UploadStep::Head {
+                cap,
+                over,
+                held,
+                record,
+            } => {
+                #[cfg(test)]
+                self.wait_at_record_gate().await;
+                let (held, end) = self.run_plan(held, workspace, Plan::Rebase(record)).await;
+                let Some(mut held) = held else {
+                    return unrecorded(NotRecorded::maybe_stored(
+                        "the step's job failed",
+                        self.copied_fault(),
+                    ));
+                };
+                let fault = held.slot.fault.clone();
+                match end {
+                    StepEnd::Done { .. } => {}
+                    StepEnd::NotDone(error) => {
+                        return unrecorded(NotRecorded::new(error, fault));
+                    }
+                    StepEnd::Unknown(error) => {
+                        return unrecorded(NotRecorded::maybe_stored(error, fault));
+                    }
+                }
+                let applied = {
+                    let mut st = self.lock_state();
+                    commits(&st).then(|| {
+                        // The record says the text is unwritten, and so it
+                        // is: the file lacks these exact bytes until the
+                        // publication lands.
+                        st.mark_dirty();
+                        self.install_guard(&mut st, &mut held, &intent, &text, over, cap)
+                    })
+                };
+                match applied {
+                    Some(applied) => (held, applied),
+                    None => {
+                        held.slot.recorded_version = None;
+                        return uncommitted(held);
+                    }
+                }
+            }
+        };
+        drop(held);
+
+        let self_write = self_writes.reserve_after_preflight(&self.path);
+        let size = text.len() as u64;
+        let handed = Handed {
+            text,
+            epoch: target,
+            intent,
+        };
+        let (written, io) = publish_staged(self, workspace, body, handed, io).await;
+        let published = |applied: Unflushed| UploadEnd::Published {
+            version: applied.version,
+            epoch: applied.epoch,
+            size,
+        };
+        match written {
+            FlushWrite::Written => return published(applied),
+            // A write that may have put its text at the name keeps its
+            // reservation.
+            FlushWrite::Failed { committed: true } => {}
+            FlushWrite::Failed { committed: false } | FlushWrite::Conflict { .. } => {
+                self_writes.cancel(self_write);
+            }
+        }
+        let (settled, _io) = self.settle_unpublished(workspace, self_writes, io).await;
+        match settled {
+            Some(Settle::Published { version, .. }) if version == target => published(applied),
+            _ => UploadEnd::Unflushed(applied),
+        }
+    }
+
+    /// Install `intent`, a replacing upload's guarded intent whose record is
+    /// `Done`, in the slot `held`, open, over what it was captured `over`,
+    /// with the cap its publication of `text` leaves, under the state lock
+    /// `st` in the hold of the slot that committed the record. Answers the
+    /// version and the history the session holds the upload's text at.
+    fn install_guard(
+        &self,
+        st: &mut DocState,
+        held: &mut SlotHeld,
+        intent: &journal::Intent,
+        text: &Arc<str>,
+        over: Over,
+        cap: Option<u64>,
+    ) -> Unflushed {
+        held.slot.intent = Some(Box::new(SlotIntent {
+            intent: intent.clone(),
+            bytes: Arc::clone(text),
+            overwrite: false,
+            over,
+            note: IntentNote::Open,
+        }));
+        if let Some(cap) = cap {
+            st.write_budget.open_cap(cap);
+        }
+        Unflushed {
+            version: st.image.version,
+            epoch: st.image.id.clone(),
+        }
     }
 
     /// Diff `new` against the authority text `authority` read at `version`
@@ -11116,24 +11864,138 @@ impl DocRegistry {
             }
         }
         let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
-        tokio::spawn(async move {
-            if docs.freezes.held() {
-                return Ok(None);
-            }
-            let mut create_only = true;
-            if let Some(writer) = retired {
-                docs.evict_removed(&writer.session, &ws, ()).await?;
-                create_only = !file_is_back(&ws, &path).await;
-            } else {
-                docs.prepare_destination(&path, &ws).await?;
-            }
-            Ok(Some(DiskWriter {
-                _hold: hold,
-                create_only,
-            }))
-        })
-        .await
-        .map_err(|e| ChanError::Io(e.to_string()))?
+        tokio::spawn(async move { docs.retired_writer(&ws, &path, retired, hold).await })
+            .await
+            .map_err(|e| ChanError::Io(e.to_string()))?
+    }
+
+    /// The end of an admission to a path whose session is removed
+    /// (`retired`) or whose history is proved gone: the session evicted, or
+    /// the history retired, and the path's lock answered for a publication
+    /// that creates the file unless one is back at the name. None while the
+    /// registry's editors are frozen.
+    async fn retired_writer(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        retired: Option<DocWriter>,
+        hold: ReadHold,
+    ) -> Result<Option<DiskWriter>, ChanError> {
+        if self.freezes.held() {
+            return Ok(None);
+        }
+        let mut create_only = true;
+        if let Some(writer) = retired {
+            self.evict_removed(&writer.session, workspace, ()).await?;
+            create_only = !file_is_back(workspace, path).await;
+        } else {
+            self.prepare_destination(path, workspace).await?;
+        }
+        Ok(Some(DiskWriter {
+            _hold: hold,
+            create_only,
+        }))
+    }
+
+    /// Admit an upload of `path`, in a task of its own: a caller dropped
+    /// while it waits drops the wait alone, so a load the admission began
+    /// ends with its session in the registry. See [`Self::admit_upload`].
+    pub(crate) async fn upload_writer(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        serving: UploadGate,
+    ) -> Result<UploadWriter, UploadAdmitError> {
+        let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
+        tokio::spawn(async move { docs.admit_upload(&ws, &path, serving).await })
+            .await
+            .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
+    }
+
+    /// Under the path's lock and the history pin ([`Self::pin_path`]): a
+    /// live session that is not removed answers that session, pinned, with
+    /// the lock, whatever the freeze, which its caller reads before it
+    /// writes. A stored history is loaded unattached, as a classic write
+    /// loads it ([`Self::http_writer`]), and answers its session the same
+    /// way; it is not loaded ([`UploadWriter::Unloaded`]) while the
+    /// registry's editors are frozen or `serving` says the caller's handle
+    /// of the workspace is no longer the one to load through. A path with
+    /// no history answers the lock alone, and so do a removed session and a
+    /// history proved gone once they are retired, as a classic write on the
+    /// disk path is answered ([`Self::disk_writer`]); that retirement does
+    /// not run while the editors are frozen ([`UploadWriter::Unretired`]).
+    async fn admit_upload(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        serving: UploadGate,
+    ) -> Result<UploadWriter, UploadAdmitError> {
+        self.ensure_inventory(workspace).await;
+        loop {
+            let (guard, pin) = self.pin_path(path).await;
+            let retired = match self.pin_writer(path) {
+                Some(writer) if writer.session.is_removed() => Some(writer),
+                Some(writer) => {
+                    return Ok(UploadWriter::Session(SessionUpload {
+                        writer,
+                        _pin: Some(pin),
+                        _guard: guard,
+                    }));
+                }
+                None => None,
+            };
+            let hold = match retired {
+                Some(_) => ReadHold {
+                    _guard: guard,
+                    _pin: pin,
+                },
+                None => {
+                    let history = self.http_history(workspace, path).await;
+                    match history.map_err(UploadAdmitError::Disk)? {
+                        HttpHistory::Stored => {
+                            if self.freezes.held() || !serving() {
+                                return Ok(UploadWriter::Unloaded);
+                            }
+                            let (guard, _session) = self
+                                .load_guarded(workspace, path, guard, pin)
+                                .await
+                                .map_err(UploadAdmitError::Load)?;
+                            match self.pin_writer(path) {
+                                Some(writer) if !writer.session.is_removed() => {
+                                    return Ok(UploadWriter::Session(SessionUpload {
+                                        writer,
+                                        _pin: None,
+                                        _guard: guard,
+                                    }));
+                                }
+                                // The load left no session to write through,
+                                // or a removed one: the path is looked at
+                                // again.
+                                _ => continue,
+                            }
+                        }
+                        HttpHistory::None => {
+                            return Ok(UploadWriter::Disk(DiskWriter {
+                                _hold: ReadHold {
+                                    _guard: guard,
+                                    _pin: pin,
+                                },
+                                create_only: false,
+                            }));
+                        }
+                        HttpHistory::Gone => ReadHold {
+                            _guard: guard,
+                            _pin: pin,
+                        },
+                    }
+                }
+            };
+            let admitted = self.retired_writer(workspace, path, retired, hold).await;
+            return Ok(match admitted.map_err(UploadAdmitError::Disk)? {
+                Some(writer) => UploadWriter::Disk(writer),
+                None => UploadWriter::Unretired,
+            });
+        }
     }
 
     /// Cold readers and writers share this path-guarded load. The job owns
@@ -12694,6 +13556,38 @@ async fn publish(
     {
         gate.landed();
     }
+    let handed = Handed {
+        text,
+        epoch,
+        intent,
+    };
+    publication_answered(session, workspace, handed, answer, attempt, io).await
+}
+
+/// What a publication handed its writer: the bytes, the version they are the
+/// text of, and the intent the slot holds for them.
+struct Handed {
+    text: Arc<str>,
+    epoch: u64,
+    intent: journal::Intent,
+}
+
+/// Step 7 of a flush ([`flush_task`]), for the writer's `answer` to the
+/// publication of `handed`, whatever writer made it: under one hold of the
+/// slot, the answer is noted and acted on as [`publish`] says.
+async fn publication_answered(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    handed: Handed,
+    answer: Result<FileStat, WriteFailure>,
+    attempt: u32,
+    io: IoGuard,
+) -> (FlushWrite, IoGuard) {
+    let Handed {
+        text,
+        epoch,
+        intent,
+    } = handed;
     let mut held = SlotHeld::new(
         Arc::clone(&session.record_slot).lock_owned().await,
         Arc::clone(session),
@@ -12765,6 +13659,46 @@ async fn publish(
             }
         }
     }
+}
+
+/// The publication of a replacing upload's text ([`DocSession::replace_upload`]),
+/// whose guarded intent the slot holds open: a job that owns `io` and the
+/// upload's `body` publishes the text of `handed` from the body's own
+/// temporary, in the folder it was staged in, over the file the upload
+/// judged and no other ([`Workspace::publish_staged_text_judged`]). The
+/// writer's answer is then noted and acted on as any publication's is
+/// ([`publication_answered`]): nothing withdraws a guarded intent.
+async fn publish_staged(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    body: UploadBody,
+    handed: Handed,
+    io: IoGuard,
+) -> (FlushWrite, IoGuard) {
+    let ws = Arc::clone(workspace);
+    let content = Arc::clone(&handed.text);
+    let answered = tokio::task::spawn_blocking(move || {
+        let (JudgedBody { staged, judgment }, home) = body.into_published();
+        let answer = ws.publish_staged_text_judged(staged, judgment, &content);
+        // The share of the body's home goes once the temporary is renamed
+        // or removed, on a return and on an unwind alike.
+        drop(home);
+        (answer, io)
+    })
+    .await;
+    let (answer, io) = match answered {
+        Ok(answered) => answered,
+        Err(join) => {
+            // As for a flush's write: the guard went with the job, and the
+            // file may hold the text. The intent stays open for the settle.
+            session.note_flush_failure(join.to_string());
+            return (
+                FlushWrite::Failed { committed: true },
+                session.lock_io().await,
+            );
+        }
+    };
+    publication_answered(session, workspace, handed, answer, 0, io).await
 }
 
 /// Step 1 of a flush, and all the flusher's pass does first for a session
@@ -38711,6 +39645,1205 @@ mod tests {
                 (Resolution::Failed, before, held_record("helloX", 1)),
                 "a directory at the name: (the reload, the session, the record)"
             );
+        }
+
+        /// The producer of a guarded intent: a replacing upload taken through
+        /// its path's session ([`DocSession::replace_upload`]).
+        mod upload {
+            use super::*;
+            use chan_workspace::AtomicWriteKind;
+
+            /// A test's home for an upload's body: it keeps what rests in
+            /// it, for the test to look at and to dispose of.
+            #[derive(Default)]
+            struct Rest(Mutex<Option<JudgedBody>>);
+
+            impl BodyHome for Rest {
+                fn rest(&self, body: JudgedBody) {
+                    *self.0.lock().unwrap() = Some(body);
+                }
+            }
+
+            impl Rest {
+                /// Whether the body rests here.
+                fn holds_the_body(&self) -> bool {
+                    self.0.lock().unwrap().is_some()
+                }
+
+                /// Remove the body that rests here, as the upload's owner
+                /// does once the upload is over.
+                fn dispose(&self) {
+                    drop(self.0.lock().unwrap().take());
+                }
+            }
+
+            /// An upload's body, taken out of its home.
+            struct Staged {
+                body: UploadBody,
+                home: Arc<Rest>,
+            }
+
+            /// An upload's body staged beside `name`'s file in `fx`, the
+            /// file judged first, as the upload's stage leaves them.
+            fn staged(fx: &Fixture, name: &str, bytes: &[u8]) -> Staged {
+                let judgment = fx.workspace.judge_file(name).expect("the file is judged");
+                let staged = fx
+                    .workspace
+                    .stage_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
+                        sink.write_chunk(bytes)
+                    })
+                    .expect("the body is staged");
+                let home = Arc::new(Rest::default());
+                Staged {
+                    body: UploadBody::new(
+                        JudgedBody { staged, judgment },
+                        Arc::clone(&home) as Arc<dyn BodyHome>,
+                    ),
+                    home,
+                }
+            }
+
+            /// How an upload ended, as these tests read it.
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            enum Ended {
+                Published { version: u64, size: u64 },
+                Unchanged { version: u64, size: u64 },
+                Refused(&'static str),
+                Unflushed { version: u64 },
+                Failed,
+            }
+
+            /// `session`'s upload of `body` in `fx`, within `length`. The
+            /// history every answer names is the session's. A body that
+            /// rests in its home afterwards is left there.
+            async fn run(
+                fx: &Fixture,
+                session: &Arc<DocSession>,
+                body: UploadBody,
+                length: Duration,
+            ) -> Ended {
+                let end = bounded(session.replace_upload(
+                    &fx.workspace,
+                    body,
+                    &fx.self_writes,
+                    fx.registry.freezes(),
+                    length,
+                ))
+                .await;
+                let ours = session.epoch();
+                match end {
+                    UploadEnd::Published {
+                        version,
+                        epoch,
+                        size,
+                    } => {
+                        assert_eq!(epoch, ours, "the history a published upload names");
+                        Ended::Published { version, size }
+                    }
+                    UploadEnd::Unchanged {
+                        version,
+                        epoch,
+                        size,
+                    } => {
+                        assert_eq!(epoch, ours, "the history an unchanged upload names");
+                        Ended::Unchanged { version, size }
+                    }
+                    UploadEnd::Refused(refusal) => Ended::Refused(match refusal {
+                        UploadRefusal::Session(HttpReplaceOutcome::Stale { .. }) => "stale",
+                        UploadRefusal::Session(HttpReplaceOutcome::Conflicted { .. }) => {
+                            "conflicted"
+                        }
+                        UploadRefusal::Session(HttpReplaceOutcome::Closed) => "closed",
+                        UploadRefusal::Session(_) => "session",
+                        UploadRefusal::Moved => "moved",
+                        UploadRefusal::Workspace(ChanError::WriteTooLarge { .. }) => "too large",
+                        UploadRefusal::Workspace(_) => "workspace",
+                        UploadRefusal::Unrecorded => "unrecorded",
+                    }),
+                    UploadEnd::Unflushed(unflushed) => {
+                        assert_eq!(
+                            unflushed.epoch, ours,
+                            "the history an unflushed upload names"
+                        );
+                        Ended::Unflushed {
+                            version: unflushed.version,
+                        }
+                    }
+                    UploadEnd::Failed => Ended::Failed,
+                }
+            }
+
+            /// [`run`], then the body's disposal as the upload's owner makes
+            /// it: an upload that ended anywhere but in its publication left
+            /// the body in its home, and a published one left none.
+            async fn upload_within(
+                fx: &Fixture,
+                session: &Arc<DocSession>,
+                staged: Staged,
+                length: Duration,
+            ) -> Ended {
+                let ended = run(fx, session, staged.body, length).await;
+                let published = matches!(ended, Ended::Published { .. } | Ended::Unflushed { .. });
+                assert_eq!(
+                    staged.home.holds_the_body(),
+                    !published,
+                    "the body rests in its home unless its publication consumed it: {ended:?}"
+                );
+                staged.home.dispose();
+                ended
+            }
+
+            async fn upload(fx: &Fixture, session: &Arc<DocSession>, staged: Staged) -> Ended {
+                upload_within(fx, session, staged, PUSH_RECORD_DEADLINE).await
+            }
+
+            /// The atomic writer's temporaries in the root of `fx`.
+            fn temps(fx: &Fixture) -> usize {
+                std::fs::read_dir(fx.root.path())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(chan_workspace::fs_ops::is_atomic_write_temp_name)
+                    })
+                    .count()
+            }
+
+            /// A session that holds `text` at `version`, unwritten, over the
+            /// baseline `baseline`, its slot holding no intent.
+            fn dirty(text: &str, version: u64, baseline: &str) -> Holds {
+                Holds {
+                    text: text.to_string(),
+                    version,
+                    state: "dirty",
+                    protected: false,
+                    side: None,
+                    baseline: baseline.to_string(),
+                    guard: None,
+                }
+            }
+
+            /// The unwritten record of `text` at `version` that carries the
+            /// guarded intent to publish it.
+            fn guarded_record(text: &str, version: u64) -> Option<OnRecord> {
+                Some((
+                    text.to_string(),
+                    version,
+                    "dirty",
+                    Some(journal::Intent::pending(version, text)),
+                ))
+            }
+
+            /// Put a twin of `name`'s file, with its bytes and its time, at
+            /// the name: another file than the one an upload judged.
+            fn swap_in_a_twin(root: &std::path::Path, name: &str) {
+                let at = root.join(name);
+                let modified = std::fs::metadata(&at).unwrap().modified().unwrap();
+                let twin = root.join("twin.tmp");
+                std::fs::write(&twin, std::fs::read(&at).unwrap()).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&twin)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+                std::fs::rename(&twin, &at).unwrap();
+            }
+
+            /// The types of the frames a page heard, and the authors of the
+            /// updates among them.
+            fn heard(frames: &mut mpsc::UnboundedReceiver<String>) -> (Vec<String>, Vec<String>) {
+                let frames = drain(frames);
+                let types = frames
+                    .iter()
+                    .map(|frame| frame["type"].as_str().unwrap_or_default().to_string())
+                    .collect();
+                let authors = frames
+                    .iter()
+                    .filter(|frame| frame["type"] == "updates")
+                    .flat_map(|frame| frame["updates"].as_array().cloned().unwrap_or_default())
+                    .map(|update| update["clientID"].as_str().unwrap_or_default().to_string())
+                    .collect();
+                (types, authors)
+            }
+
+            /// An upload over a clean session is the session's next version,
+            /// its line ends LF, under one `$http` update its pages hear, with
+            /// no conflict told, and its file holds the text; over a session
+            /// with unwritten text it is merged with that text where the two
+            /// change different lines, and refused, with nothing recorded,
+            /// written or left behind, where they change the same one.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_is_merged_recorded_under_http_and_published() {
+                let name = "up-merged.md";
+                let fx = fixture(&[(name, "one\ntwo\n")]);
+                let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(handle.session());
+                let ended =
+                    upload(&fx, &session, staged(&fx, name, b"one\r\ntwo\r\nthree\r\n")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3),
+                        heard(&mut frames),
+                        temps(&fx),
+                        fx.self_writes.should_suppress(name),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 1,
+                            size: 14
+                        },
+                        clean("one\ntwo\nthree\n", 1),
+                        None,
+                        Some("one\ntwo\nthree\n".to_string()),
+                        (
+                            vec!["updates".to_string(), "flush".to_string()],
+                            vec!["$http".to_string()]
+                        ),
+                        0,
+                        true,
+                    ),
+                    "a clean session: (the upload, the session, the record, the file, (the \
+                     frames its page heard, the authors of its updates), the temporaries left, \
+                     the watcher note)"
+                );
+
+                // The page's edit of the last line, unwritten, and an upload
+                // that changes the first: both are in the text and the file.
+                assert_eq!(append(&handle, &fx, 1, "X").await, "Ok(())", "fixture: X");
+                let ended = upload(&fx, &session, staged(&fx, name, b"ONE\ntwo\nthree\n")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 3,
+                            size: 15
+                        },
+                        clean("ONE\ntwo\nthree\nX", 3),
+                        None,
+                        Some("ONE\ntwo\nthree\nX".to_string()),
+                    ),
+                    "unwritten text and another line: (the upload, the session, the record, \
+                     the file)"
+                );
+
+                // The page's edit and the upload change the same line.
+                assert_eq!(append(&handle, &fx, 3, "Y").await, "Ok(())", "fixture: Y");
+                let before = (holds(&session), on_record(&fx, name), file_of(&fx, name));
+                drain(&mut frames);
+                let ended = upload(&fx, &session, staged(&fx, name, b"ONE\ntwo\nthree\nXZ")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        (holds(&session), on_record(&fx, name), file_of(&fx, name)) == before,
+                        before.0 == dirty("ONE\ntwo\nthree\nXY", 4, "ONE\ntwo\nthree\nX"),
+                        heard(&mut frames).0,
+                        temps(&fx),
+                    ),
+                    (Ended::Refused("stale"), true, true, Vec::new(), 0),
+                    "the same line: (the upload, the session, the record and the file as they \
+                     were, the session before it, the frames its page heard, the temporaries \
+                     left)"
+                );
+            }
+
+            /// An upload whose text is the session's own changes no version.
+            /// Over a clean session whose file holds exactly that text it
+            /// records and writes nothing. Where the file does not hold those
+            /// bytes (unwritten text, or a clean session over a file that
+            /// spells its lines with carriage returns) the head's own record
+            /// carries the guarded intent and the text is published over the
+            /// judged file.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_of_the_sessions_own_text_writes_only_a_file_that_lacks_it() {
+                // Clean, the file byte for byte the text.
+                let name: &'static str = "up-equal.md";
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(handle.session());
+                let file = file_of(&fx, name);
+                let seam = AtPublish::new(&fx, name, false);
+                let ended = upload(&fx, &session, staged(&fx, name, b"hello")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name) == file,
+                        seam.record(),
+                        heard(&mut frames).0,
+                        temps(&fx),
+                    ),
+                    (
+                        Ended::Unchanged {
+                            version: 0,
+                            size: 5
+                        },
+                        clean("hello", 0),
+                        None,
+                        true,
+                        None,
+                        Vec::new(),
+                        0
+                    ),
+                    "clean over the exact text: (the upload, the session, the record, the file \
+                     as it was, a publication made, the frames heard, the temporaries left)"
+                );
+
+                // Unwritten text that is the upload's.
+                assert_eq!(append(&handle, &fx, 0, "X").await, "Ok(())", "fixture: X");
+                let ended = upload(&fx, &session, staged(&fx, name, b"helloX")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3),
+                        seam.record(),
+                        temps(&fx),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 1,
+                            size: 6
+                        },
+                        clean("helloX", 1),
+                        None,
+                        Some("helloX".to_string()),
+                        Some(guarded_record("helloX", 1)),
+                        0
+                    ),
+                    "unwritten text: (the upload, the session, the record, the file, the \
+                     record at the publication call, the temporaries left)"
+                );
+                drop(seam);
+
+                // Clean over a file another program wrote with carriage
+                // returns, read and proved by the session.
+                std::fs::write(fx.root.path().join(name), "helloX\r\nmore\r\n").unwrap();
+                fx.advance_mtime(name);
+                reconcile_session(&session, &fx.workspace).await;
+                let observing = session
+                    .lock_state()
+                    .session_state
+                    .content_observation_mut()
+                    .map(|seen| {
+                        *seen = Instant::now()
+                            .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                            .unwrap();
+                    })
+                    .is_some();
+                if observing {
+                    reconcile_session(&session, &fx.workspace).await;
+                }
+                let proved = session
+                    .lock_state()
+                    .image
+                    .checkpoint
+                    .as_ref()
+                    .map(|proved| proved.size);
+                let version = holds(&session).version;
+                assert_eq!(
+                    (holds(&session), proved),
+                    (clean("helloX\nmore\n", version), Some(14)),
+                    "fixture: the session is clean over the file it proved, its text LF"
+                );
+                let seam = AtPublish::new(&fx, name, false);
+                let ended = upload(&fx, &session, staged(&fx, name, b"helloX\r\nmore\r\n")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        std::fs::read(fx.root.path().join(name)).unwrap(),
+                        seam.record(),
+                    ),
+                    (
+                        Ended::Published { version, size: 12 },
+                        clean("helloX\nmore\n", version),
+                        None,
+                        b"helloX\nmore\n".to_vec(),
+                        Some(guarded_record("helloX\nmore\n", version)),
+                    ),
+                    "clean over carriage returns: (the upload, the session, the record, the \
+                     file's bytes, the record at the publication call)"
+                );
+                drop(seam);
+
+                // A session built over a file with carriage returns, which it
+                // proved as it read it.
+                let built = "up-built.md";
+                std::fs::write(fx.root.path().join(built), "a\r\nb\r\n").unwrap();
+                let (other, _frames) = attach(&fx, built, "w1", None).await;
+                let other = Arc::clone(other.session());
+                let ended = upload(&fx, &other, staged(&fx, built, b"a\nb\n")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        holds(&other),
+                        std::fs::read(fx.root.path().join(built)).unwrap(),
+                        on_record(&fx, built),
+                        temps(&fx),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 0,
+                            size: 4
+                        },
+                        clean("a\nb\n", 0),
+                        b"a\nb\n".to_vec(),
+                        None,
+                        0
+                    ),
+                    "built over carriage returns: (the upload, the session, the file's bytes, \
+                     the record, the temporaries left)"
+                );
+            }
+
+            /// A body over the session's write limit is refused before
+            /// anything is recorded; so is an upload to a session that holds
+            /// a conflict, protected or not, to one a close took, and to one
+            /// whose earlier publication is not settled. (A body that is not
+            /// UTF-8 never reaches a session: its stage refuses it for a text
+            /// file.)
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_the_session_cannot_take_records_nothing() {
+                let name = "up-refused.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(_handle.session());
+                let before = (holds(&session), on_record(&fx, name), file_of(&fx, name));
+                let over = vec![b'a'; TEXT_WRITE_LIMIT as usize + 1];
+                let ended = upload(&fx, &session, staged(&fx, name, &over)).await;
+                assert_eq!(
+                    (
+                        ended,
+                        (holds(&session), on_record(&fx, name), file_of(&fx, name)) == before,
+                        heard(&mut frames).0,
+                        temps(&fx),
+                    ),
+                    (Ended::Refused("too large"), true, Vec::new(), 0),
+                    "(over the limit, the session, the record and the file as they were, the \
+                     frames heard, the temporaries left)"
+                );
+
+                // An ordinary conflict.
+                fx.external_write(name, "other");
+                session.test_force_conflict("other".to_string(), &fx.workspace.stat(name).unwrap());
+                let before = (holds(&session), file_of(&fx, name));
+                let ended = upload(&fx, &session, staged(&fx, name, b"mine")).await;
+                assert_eq!(
+                    (ended, (holds(&session), file_of(&fx, name)) == before),
+                    (Ended::Refused("conflicted"), true),
+                    "a conflict: (the upload, the session and the file as they were)"
+                );
+
+                // A protected conflict.
+                let name = "up-protected.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = protected(&fx, name, Some("other")).await;
+                let before = (holds(&session), on_record(&fx, name), file_of(&fx, name));
+                let ended = upload(&fx, &session, staged(&fx, name, b"mine")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        (holds(&session), on_record(&fx, name), file_of(&fx, name)) == before
+                    ),
+                    (Ended::Refused("conflicted"), true),
+                    "a protected conflict: (the upload, the session, the record and the file \
+                     as they were)"
+                );
+
+                // A session a close took takes nothing: its caller judges the
+                // upload again by what holds the path.
+                let name = "up-closed.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(_handle.session());
+                session.closed.store(true, Ordering::SeqCst);
+                let ended = upload(&fx, &session, staged(&fx, name, b"mine")).await;
+                assert_eq!(
+                    (
+                        ended,
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3),
+                        temps(&fx),
+                    ),
+                    (Ended::Refused("closed"), None, Some("hello".to_string()), 0),
+                    "a closed session: (the upload, the record, the file, the temporaries left)"
+                );
+
+                // A publication that is not settled and that no look settles.
+                let name = "up-standing.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = pushed(&fx, name, false).await;
+                let guard = with_a_pending_guard(&session, &fx).await;
+                let body = staged(&fx, name, b"mine");
+                let looking = {
+                    let file = fx.root.path().join(name);
+                    at_every_look(&fx, name, move |_| {
+                        let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                        open.set_times(std::fs::FileTimes::new().set_modified(later))
+                    })
+                };
+                let before = (holds(&session), on_record(&fx, name));
+                let ended = upload(&fx, &session, body).await;
+                drop(looking);
+                assert_eq!(
+                    (
+                        ended,
+                        (holds(&session), on_record(&fx, name)) == before,
+                        before.0.guard,
+                        file_of(&fx, name).map(|file| file.3),
+                    ),
+                    (
+                        Ended::Refused("stale"),
+                        true,
+                        Some((guard, IntentNote::MaybePublished)),
+                        Some("hello".to_string())
+                    ),
+                    "a standing publication: (the upload, the session and the record as they \
+                     were, the guard it holds, the file)"
+                );
+            }
+
+            /// The job that publishes an upload's text keeps a share of the
+            /// body's home from before the rename until the publication has
+            /// returned, so what the home's owner keeps for the upload is not
+            /// let go while the temporary is neither renamed nor removed.
+            /// Once the upload is over the home is its owner's alone again.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_uploads_publication_keeps_a_share_of_the_bodys_home_until_it_returns() {
+                let name: &'static str = "up-share.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(_handle.session());
+                let Staged { body, home } = staged(&fx, name, b"hello\nmore");
+                // The home's shares at the rename, and at the sync of the
+                // folder that follows it inside the publication.
+                let shares = Arc::new(Mutex::new(Vec::new()));
+                let observing = {
+                    let folder = durability_hooks::node(fx.root.path()).unwrap();
+                    let (home, seen) = (Arc::downgrade(&home), Arc::clone(&shares));
+                    let renamed = AtomicBool::new(false);
+                    durability_hooks::observe(move |op| {
+                        match op {
+                            Op::Publish { dir, leaf } if *dir == folder && leaf == name => {
+                                renamed.store(true, Ordering::SeqCst);
+                                seen.lock().unwrap().push(("rename", home.strong_count()));
+                            }
+                            Op::SyncDir(dir)
+                                if *dir == folder && renamed.swap(false, Ordering::SeqCst) =>
+                            {
+                                seen.lock().unwrap().push(("synced", home.strong_count()));
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })
+                };
+                let ended = run(&fx, &session, body, PUSH_RECORD_DEADLINE).await;
+                drop(observing);
+                let shares = shares.lock().unwrap().clone();
+                assert_eq!(
+                    (
+                        ended,
+                        shares,
+                        Arc::strong_count(&home),
+                        home.holds_the_body(),
+                        file_of(&fx, name).map(|file| file.3),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 1,
+                            size: 10
+                        },
+                        vec![("rename", 2), ("synced", 2)],
+                        1,
+                        false,
+                        Some("hello\nmore".to_string()),
+                    ),
+                    "(the upload, the home's shares at the rename and at the sync after it, its \
+                     shares once the upload is over, the body rests in it, the file)"
+                );
+            }
+
+            /// An upload whose look under the record slot loses its job ends
+            /// there and waits for no lock: the slot is let go and the io
+            /// lock, which the job took with it, is not waited for again. A
+            /// writer that was queued for the io lock and then takes the slot
+            /// goes on, and the session takes the next edit and its flush.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_whose_look_job_fails_waits_for_no_lock_under_the_slot() {
+                let name: &'static str = "up-look-fails.md";
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(handle.session());
+                let Staged { body, home } = staged(&fx, name, b"hello\nmore");
+                upload_job_faults::panic_next(
+                    &fx.workspace,
+                    name,
+                    upload_job_faults::UploadJob::LookAgain,
+                );
+                // The upload is held once its diff is made, with the io lock
+                // its own, until another writer is queued for that lock.
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (go, go_rx) = std::sync::mpsc::channel::<()>();
+                let once = AtomicBool::new(false);
+                *session.off_lock_probe.lock().unwrap() = Some(Box::new(move |_| {
+                    if !once.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }));
+                let uploading = tokio::spawn({
+                    let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                    async move { run(&fx, &session, body, PUSH_RECORD_DEADLINE).await }
+                });
+                assert!(reached(&entered).await, "the upload reached its diff");
+                let mut other = Box::pin({
+                    let session = Arc::clone(&session);
+                    async move {
+                        let io = session.lock_io().await;
+                        let slot = session.hold_slot().await;
+                        drop((slot, io));
+                    }
+                });
+                assert!(
+                    futures::poll!(other.as_mut()).is_pending(),
+                    "the other writer waits for the io lock the upload holds"
+                );
+                go.send(()).unwrap();
+                let (ended, other) = tokio::join!(
+                    tokio::time::timeout(GATE_BOUND, uploading),
+                    tokio::time::timeout(GATE_BOUND, other)
+                );
+                assert_eq!(
+                    (
+                        ended.ok().map(|joined| joined.expect("the upload's task")),
+                        other.is_ok(),
+                        session.io_lock.try_lock().is_ok(),
+                        session.record_slot.try_lock().is_ok(),
+                        home.holds_the_body(),
+                    ),
+                    (Some(Ended::Failed), true, true, true, true),
+                    "(the upload, the other writer went on, the io lock is free, the slot is \
+                     free, the body rests in its home)"
+                );
+                home.dispose();
+                assert_eq!(append(&handle, &fx, 0, "X").await, "Ok(())");
+                assert!(flush_session(&session, &fx.workspace, &fx.self_writes).await);
+                assert_eq!(
+                    (
+                        holds(&session),
+                        file_of(&fx, name).map(|file| file.3),
+                        temps(&fx)
+                    ),
+                    (clean("helloX", 1), Some("helloX".to_string()), 0),
+                    "(the session, the file, the temporaries left) after the next edit's flush"
+                );
+            }
+
+            /// An upload whose read loses its job ends with its body in its
+            /// home before the failure is seen: nothing removed the temporary
+            /// behind the owner's back, and the owner's disposal removes it.
+            /// The session is as it was, its locks free.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_whose_read_job_fails_leaves_its_body_in_its_home() {
+                let name = "up-read-fails.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(_handle.session());
+                let before = (holds(&session), on_record(&fx, name), file_of(&fx, name));
+                let Staged { body, home } = staged(&fx, name, b"hello\nmore");
+                upload_job_faults::panic_next(
+                    &fx.workspace,
+                    name,
+                    upload_job_faults::UploadJob::Read,
+                );
+                let ended = run(&fx, &session, body, PUSH_RECORD_DEADLINE).await;
+                let at_once = (home.holds_the_body(), temps(&fx));
+                home.dispose();
+                assert_eq!(
+                    (
+                        ended,
+                        at_once,
+                        temps(&fx),
+                        (holds(&session), on_record(&fx, name), file_of(&fx, name)) == before,
+                        session.io_lock.try_lock().is_ok(),
+                        session.record_slot.try_lock().is_ok(),
+                    ),
+                    (Ended::Failed, (true, 1), 0, true, true, true),
+                    "(the upload, (the body rests in its home, the temporaries) as it ends, \
+                     the temporaries once the owner disposed of it, the session, the record and \
+                     the file as they were, the io lock is free, the slot is free)"
+                );
+            }
+
+            /// An upload whose target was swapped for another file with the
+            /// same bytes and time is refused with nothing recorded, whenever
+            /// the swap came before the record: before the upload reached the
+            /// session, where it is refused at once, without waiting for the
+            /// record slot, and after its merge and diff, where the look taken
+            /// again under the slot finds it.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_whose_target_was_swapped_before_its_record_records_nothing() {
+                for late in [false, true] {
+                    let name = if late {
+                        "up-swapped-late.md"
+                    } else {
+                        "up-swapped.md"
+                    };
+                    let fx = fixture(&[(name, "hello")]);
+                    let (_handle, mut frames) = attach(&fx, name, "w1", None).await;
+                    drain(&mut frames);
+                    let session = Arc::clone(_handle.session());
+                    let judged = file_of(&fx, name).expect("the judged file");
+                    let body = staged(&fx, name, b"hello\nmore");
+                    let before = holds(&session);
+                    let ended = if late {
+                        let (root, swapped) =
+                            (fx.root.path().to_path_buf(), AtomicBool::new(false));
+                        *session.off_lock_probe.lock().unwrap() = Some(Box::new(move |_| {
+                            if !swapped.swap(true, Ordering::SeqCst) {
+                                swap_in_a_twin(&root, name);
+                            }
+                        }));
+                        upload(&fx, &session, body).await
+                    } else {
+                        swap_in_a_twin(fx.root.path(), name);
+                        // The slot is another step's for longer than the
+                        // upload's deadline: an upload that waited for it
+                        // would not be recorded.
+                        let slot = Arc::clone(&session.record_slot).lock_owned().await;
+                        let ended =
+                            upload_within(&fx, &session, body, Duration::from_millis(200)).await;
+                        drop(slot);
+                        ended
+                    };
+                    let swapped = file_of(&fx, name).expect("the file swapped in");
+                    assert_eq!(
+                        (
+                            ended,
+                            holds(&session) == before,
+                            on_record(&fx, name),
+                            (
+                                swapped.0 != judged.0,
+                                swapped.1,
+                                swapped.2,
+                                swapped.3.as_str()
+                            ),
+                            heard(&mut frames).0,
+                            temps(&fx),
+                            fx.self_writes.should_suppress(name),
+                        ),
+                        (
+                            Ended::Refused("moved"),
+                            true,
+                            None,
+                            (true, judged.1, judged.2, "hello"),
+                            Vec::new(),
+                            0,
+                            false,
+                        ),
+                        "swapped after the merge {late}: (the upload, the session as it was, \
+                         the record, (another file at the name, its time and bytes as the \
+                         judged file's), the frames heard, the temporaries left, the watcher \
+                         note)"
+                    );
+                }
+            }
+
+            /// An upload whose target is swapped for another file once its
+            /// record is written publishes nothing over that file: it is
+            /// answered as recorded and not written, with the version it was
+            /// applied at, and the session holds its text in a protected
+            /// conflict over the file found, although that file's bytes are
+            /// the old baseline's. Nothing withdraws the intent.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_whose_target_is_swapped_after_its_record_is_a_protected_conflict() {
+                let name: &'static str = "up-swapped-published.md";
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (_handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(_handle.session());
+                let judged = file_of(&fx, name).expect("the judged file");
+                let at_publish = Arc::new(Mutex::new(None));
+                // Whichever writer publishes runs the swap, once, at its
+                // publish point.
+                let swap: RunOnce = {
+                    let (at, seen, root) = (
+                        Arc::clone(&fx),
+                        Arc::clone(&at_publish),
+                        fx.root.path().to_path_buf(),
+                    );
+                    Arc::new(Mutex::new(Some(Box::new(move || {
+                        *seen.lock().unwrap() = Some(on_record(&at, name));
+                        swap_in_a_twin(&root, name);
+                    }))))
+                };
+                let run = |swap: &RunOnce| {
+                    let swap = Arc::clone(swap);
+                    move || {
+                        let swap = swap.lock().unwrap().take();
+                        if let Some(swap) = swap {
+                            swap();
+                        }
+                    }
+                };
+                let at = fx.workspace.root().join(name);
+                let _judged_hook = chan_workspace::judged_publish_hooks::set(&at, run(&swap));
+                let _cas_hook =
+                    chan_workspace::workspace::cas_write_hooks::before_publish(&at, run(&swap));
+                let ended = upload(&fx, &session, staged(&fx, name, b"hello\nmore")).await;
+                let swapped = file_of(&fx, name).expect("the file swapped in");
+                let recorded = at_publish.lock().unwrap().clone();
+                assert_eq!(
+                    (
+                        ended,
+                        recorded,
+                        holds(&session),
+                        on_record(&fx, name),
+                        (
+                            swapped.0 != judged.0,
+                            swapped.1,
+                            swapped.2,
+                            swapped.3.as_str()
+                        ),
+                        journal_kinds(&fx, name).contains(&"cancel".to_string()),
+                        heard(&mut frames).0,
+                        temps(&fx),
+                        fx.self_writes.should_suppress(name),
+                    ),
+                    (
+                        Ended::Unflushed { version: 1 },
+                        Some(guarded_record("hello\nmore", 1)),
+                        protected_over("hello\nmore", 1, content_hash("hello"), time_of(&fx, name)),
+                        held_record("hello\nmore", 1),
+                        (true, judged.1, judged.2, "hello"),
+                        false,
+                        vec![
+                            "updates".to_string(),
+                            "flush".to_string(),
+                            "conflict".to_string()
+                        ],
+                        0,
+                        false,
+                    ),
+                    "(the upload, the record at the publish point, the session, the record, \
+                     (another file at the name, its time and bytes as the judged file's), a \
+                     cancel frame in the journal, the frames heard, the temporaries left, the \
+                     watcher note)"
+                );
+            }
+
+            /// An upload whose writer answers that it does not know whether
+            /// it published is settled by one look at once. Where the bytes
+            /// landed the upload is taken as published. Where they did not,
+            /// the session holds its text in a protected conflict over the
+            /// file found and the upload is answered as recorded and not
+            /// written. Where no look is had the guard stands, with that same
+            /// answer, and a later pass settles it, over the target without a
+            /// write and over other bytes into the protected conflict; passes
+            /// after that write nothing.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn an_upload_not_known_to_be_published_is_settled_by_one_look_at_once() {
+                #[derive(Clone, Copy, Debug, PartialEq)]
+                enum Row {
+                    Landed,
+                    NotLanded,
+                    NoLookThenOther,
+                    NoLookThenTarget,
+                }
+                let rows = [
+                    Row::Landed,
+                    Row::NotLanded,
+                    Row::NoLookThenOther,
+                    Row::NoLookThenTarget,
+                ];
+                for (n, row) in rows.into_iter().enumerate() {
+                    let name: &'static str =
+                        Box::leak(format!("up-unknown-{n}.md").into_boxed_str());
+                    let fx = Arc::new(fixture(&[(name, "hello")]));
+                    let (_handle, _frames) = attach(&fx, name, "w1", None).await;
+                    let session = Arc::clone(_handle.session());
+                    let body = staged(&fx, name, b"helloZ");
+                    let side = (content_hash("hello"), time_of(&fx, name));
+                    let after_rename = (row == Row::Landed).then(|| AfterRename::new(&fx, name));
+                    let at_publish = (row != Row::Landed).then(|| AtPublish::new(&fx, name, true));
+                    // The upload's own two looks are had; the one after the
+                    // writer's answer is not.
+                    let no_look = matches!(row, Row::NoLookThenOther | Row::NoLookThenTarget);
+                    let looking = no_look.then(|| {
+                        let file = fx.root.path().join(name);
+                        at_every_look(&fx, name, move |look| {
+                            if look < 3 {
+                                return Ok(());
+                            }
+                            let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                            let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                            open.set_times(std::fs::FileTimes::new().set_modified(later))
+                        })
+                    });
+                    let ended = upload(&fx, &session, body).await;
+                    let not_known = match (&after_rename, &at_publish) {
+                        (Some(seam), _) => seam.seen() == (1, true),
+                        (_, Some(seam)) => seam.record() == Some(guarded_record("helloZ", 1)),
+                        _ => false,
+                    };
+                    let looks = looking
+                        .as_ref()
+                        .map(|(looks, _)| looks.load(Ordering::SeqCst));
+                    drop((after_rename, at_publish, looking));
+                    let at_once = (
+                        not_known,
+                        ended,
+                        holds(&session),
+                        on_record(&fx, name),
+                        file_of(&fx, name).map(|file| file.3),
+                        temps(&fx),
+                    );
+                    let standing = Holds {
+                        guard: Some((
+                            journal::Intent::pending(1, "helloZ"),
+                            IntentNote::MaybePublished,
+                        )),
+                        ..dirty("helloZ", 1, "hello")
+                    };
+                    let unflushed = Ended::Unflushed { version: 1 };
+                    let expected = match row {
+                        Row::Landed => (
+                            true,
+                            Ended::Published {
+                                version: 1,
+                                size: 6,
+                            },
+                            clean("helloZ", 1),
+                            None,
+                            Some("helloZ".to_string()),
+                            0,
+                        ),
+                        Row::NotLanded => (
+                            true,
+                            unflushed,
+                            protected_over("helloZ", 1, side.0, side.1),
+                            held_record("helloZ", 1),
+                            Some("hello".to_string()),
+                            0,
+                        ),
+                        Row::NoLookThenOther | Row::NoLookThenTarget => (
+                            true,
+                            unflushed,
+                            standing,
+                            guarded_record("helloZ", 1),
+                            Some("hello".to_string()),
+                            0,
+                        ),
+                    };
+                    assert_eq!(
+                        (at_once, looks),
+                        (expected, no_look.then_some(3)),
+                        "{row:?}: ((the writer did not know, the upload, the session, the \
+                         record, the file, the temporaries left), the looks at the file while \
+                         the last was not had)"
+                    );
+                    if !no_look {
+                        continue;
+                    }
+                    if row == Row::NoLookThenTarget {
+                        fx.external_write(name, "helloZ");
+                    }
+                    let file = file_of(&fx, name);
+                    pass(&fx).await;
+                    let settled = if row == Row::NoLookThenTarget {
+                        (clean("helloZ", 1), None)
+                    } else {
+                        (
+                            protected_over("helloZ", 1, side.0, time_of(&fx, name)),
+                            held_record("helloZ", 1),
+                        )
+                    };
+                    let after_one = (holds(&session), on_record(&fx, name));
+                    let writes = Arc::new(AtomicUsize::new(0));
+                    let counting = {
+                        let (folder, writes) = (
+                            durability_hooks::node(fx.root.path()).unwrap(),
+                            Arc::clone(&writes),
+                        );
+                        durability_hooks::observe(move |op| {
+                            if matches!(op, Op::Publish { dir, leaf } if *dir == folder && leaf == name)
+                            {
+                                writes.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(())
+                        })
+                    };
+                    pass(&fx).await;
+                    pass(&fx).await;
+                    drop(counting);
+                    assert_eq!(
+                        (
+                            after_one,
+                            (holds(&session), on_record(&fx, name)),
+                            file_of(&fx, name) == file,
+                            writes.load(Ordering::SeqCst),
+                        ),
+                        (settled.clone(), settled, true, 0),
+                        "{row:?}: (the session and the record after the next pass, and after \
+                         two more, the file as it was, the publications of the file in those \
+                         two)"
+                    );
+                }
+            }
+
+            /// A push that commits while an upload's file is written is kept:
+            /// the upload is published at its own version, which the file's
+            /// checkpoint names, and the session holds the push's text
+            /// unwritten until a later flush writes it.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_push_during_an_uploads_publication_is_kept_unwritten() {
+                let name = "up-pushed.md";
+                let fx = fixture(&[(name, "hello")]);
+                let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+                drain(&mut frames);
+                let session = Arc::clone(handle.session());
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (go, go_rx) = std::sync::mpsc::channel::<()>();
+                let _hold = chan_workspace::judged_publish_hooks::set(
+                    &fx.workspace.root().join(name),
+                    move || {
+                        let _ = entered_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                    },
+                );
+                let body = staged(&fx, name, b"hello!");
+                let (ended, pushed) = tokio::join!(upload(&fx, &session, body), async {
+                    assert!(
+                        reached(&entered).await,
+                        "the publication reached its publish point"
+                    );
+                    let pushed = append(&handle, &fx, 1, "Y").await;
+                    go.send(()).unwrap();
+                    pushed
+                });
+                let checkpoint = session
+                    .lock_state()
+                    .image
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|proved| proved.version);
+                assert_eq!(
+                    (
+                        ended,
+                        pushed.as_str(),
+                        holds(&session),
+                        checkpoint,
+                        file_of(&fx, name).map(|file| file.3),
+                    ),
+                    (
+                        Ended::Published {
+                            version: 1,
+                            size: 6
+                        },
+                        "Ok(())",
+                        dirty("hello!Y", 2, "hello!"),
+                        Some(1),
+                        Some("hello!".to_string()),
+                    ),
+                    "(the upload, the push meanwhile, the session, the version the checkpoint \
+                     names, the file)"
+                );
+                assert!(flush_session(&session, &fx.workspace, &fx.self_writes).await);
+                assert_eq!(
+                    (holds(&session), file_of(&fx, name).map(|file| file.3)),
+                    (clean("hello!Y", 2), Some("hello!Y".to_string())),
+                    "(the session, the file) after the next flush"
+                );
+            }
+
+            /// A crash between an upload's record and its publication leaves
+            /// one record that holds the text with its guard. A load over
+            /// the file as it was holds the text in a protected conflict; a
+            /// load over a file that holds exactly the text settles it at the
+            /// upload's version, with no write.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn a_crash_between_an_uploads_record_and_its_publication_keeps_the_guard() {
+                let name: &'static str = "up-crashed.md";
+                let fx = Arc::new(fixture(&[(name, "hello")]));
+                let (_handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(_handle.session());
+                let copies = Arc::new(Mutex::new(None));
+                let _crash = {
+                    let (at, copies) = (Arc::clone(&fx), Arc::clone(&copies));
+                    chan_workspace::judged_publish_hooks::set(
+                        &fx.workspace.root().join(name),
+                        move || {
+                            *copies.lock().unwrap() =
+                                Some((on_record(&at, name), crashed_copy(&at), crashed_copy(&at)));
+                        },
+                    )
+                };
+                let ended = upload(&fx, &session, staged(&fx, name, b"hello\nmore")).await;
+                let (recorded, unchanged, landed) =
+                    copies.lock().unwrap().take().expect("the publication ran");
+                assert_eq!(
+                    (ended, recorded),
+                    (
+                        Ended::Published {
+                            version: 1,
+                            size: 10
+                        },
+                        guarded_record("hello\nmore", 1)
+                    ),
+                    "(the upload, the record at its publish point)"
+                );
+
+                let (loaded, _page) = load(&unchanged, name, false).await;
+                let loaded = loaded.expect("the load builds a session");
+                assert_eq!(
+                    (holds(&loaded), on_record(&unchanged, name)),
+                    (
+                        protected_over(
+                            "hello\nmore",
+                            1,
+                            content_hash("hello"),
+                            time_of(&unchanged, name)
+                        ),
+                        held_record("hello\nmore", 1)
+                    ),
+                    "over the unchanged file: (the session, the record)"
+                );
+
+                std::fs::write(landed.root.path().join(name), "hello\nmore").unwrap();
+                let file = file_of(&landed, name);
+                let (loaded, _page) = load(&landed, name, false).await;
+                let loaded = loaded.expect("the load builds a session");
+                assert_eq!(
+                    (
+                        holds(&loaded),
+                        on_record(&landed, name),
+                        file_of(&landed, name) == file
+                    ),
+                    (clean("hello\nmore", 1), None, true),
+                    "over the published text: (the session, the record, the file as it was)"
+                );
+            }
         }
 
         /// What a judged publication of `name` in `fx` found in the store at
