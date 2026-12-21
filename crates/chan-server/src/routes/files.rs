@@ -11726,6 +11726,45 @@ mod doc_divert_tests {
         }
     }
 
+    /// JSON escaping makes a create's body longer than the text it carries
+    /// (a newline costs 2 bytes), so a text under the write limit can arrive
+    /// in a body past axum's 2 MiB default. The route takes it whole.
+    #[tokio::test]
+    async fn create_takes_a_text_whose_escaped_body_passes_the_default_limit() {
+        let (_cfg, root, state) = divert_app();
+        let router = crate::router(state);
+        let text = "\n".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize * 3 / 4);
+        let body = serde_json::json!({"path": "escaped.md", "is_dir": false, "content": text});
+        assert!(
+            body.to_string().len() > 2 * 1024 * 1024,
+            "fixture: the body passes axum's default limit"
+        );
+        let response = post_json(&router, "/api/fs".to_owned(), body).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("escaped.md")).unwrap(),
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_body_past_its_limit() {
+        let (_cfg, root, state) = divert_app();
+        let router = crate::router(state);
+        let body = serde_json::json!({
+            "path": "huge.md",
+            "is_dir": false,
+            "content": "x".repeat(crate::FS_CREATE_BODY_LIMIT),
+        });
+        let response = post_json(&router, "/api/fs".to_owned(), body).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({"error": "the request body is too large"})
+        );
+        assert!(!root.path().join("huge.md").exists());
+    }
+
     #[tokio::test]
     async fn tagged_transfer_refuses_to_move_the_same_named_user_file() {
         let (_cfg, _root, state, id) = tagged_post_fixture();

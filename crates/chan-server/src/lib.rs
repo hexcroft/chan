@@ -1511,6 +1511,14 @@ impl crate::standalone_watch::WatchScopeResolver for MiniScopeResolver {
     }
 }
 
+/// The body limit of `POST /api/fs` on both routers. The route takes a new
+/// file's text as a JSON string, and JSON escaping spends up to 6 bytes on
+/// one byte of text (`\u0001`), so a text the route accepts by size
+/// ([`chan_workspace::TEXT_WRITE_LIMIT`], 2 MiB) can arrive in a body of
+/// 12 MiB plus its envelope. 16 MiB holds that worst case, where axum's
+/// 2 MiB default would refuse the request before the handler reads it.
+const FS_CREATE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
 /// Slim sibling of [`router_with_extensions`] for a workspace-less terminal
 /// tenant.
 ///
@@ -1579,8 +1587,12 @@ fn terminal_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/fs",
-            get(crate::routes::standalone_fs::api_standalone_list_files)
-                .post(crate::routes::standalone_fs::api_standalone_create_file),
+            get(crate::routes::standalone_fs::api_standalone_list_files),
+        )
+        .route(
+            "/api/fs",
+            post(crate::routes::standalone_fs::api_standalone_create_file)
+                .layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
         )
         // The progressive raw-text sink owns the semantic limit
         // (max(existing size, TEXT_WRITE_LIMIT)); a fixed framework cap
@@ -2411,7 +2423,11 @@ fn router_with_extensions(
         .route("/api/workspace", get(api_get_workspace))
         .route("/api/workspace/bootstrap", get(api_workspace_bootstrap))
         .route("/api/cloud-workspaces", get(api_cloud_workspaces))
-        .route("/api/fs", get(api_list_files).post(api_create_file))
+        .route("/api/fs", get(api_list_files))
+        .route(
+            "/api/fs",
+            post(api_create_file).layer(DefaultBodyLimit::max(FS_CREATE_BODY_LIMIT)),
+        )
         .route(
             "/api/fs/upload",
             post(api_upload_file).layer(DefaultBodyLimit::disable()),
@@ -4172,6 +4188,67 @@ mod terminal_router_tests {
         // Present as a key even when nothing is configured, so the SPA can
         // distinguish "no default" from "field missing on an older server".
         assert!(body.get("default_profile").is_some());
+    }
+
+    fn create_request(body: String) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/fs")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    // JSON escaping makes a create's body longer than the text it carries
+    // (a newline costs 2 bytes), so a text under the write limit can arrive
+    // in a body past axum's 2 MiB default. The route takes it whole.
+    #[tokio::test]
+    async fn terminal_create_takes_a_text_whose_escaped_body_passes_the_default_limit() {
+        use tower::ServiceExt;
+
+        let fx = crate::routes::standalone_fs::test_fixture::files_fixture();
+        let text = "\n".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize * 3 / 4);
+        let body =
+            serde_json::json!({"path": "escaped.md", "is_dir": false, "content": text}).to_string();
+        assert!(
+            body.len() > 2 * 1024 * 1024,
+            "fixture: the body passes axum's default limit"
+        );
+        let response = terminal_router(fx.state.clone())
+            .oneshot(create_request(body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read_to_string(fx.root.join("escaped.md")).unwrap(),
+            text
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_create_refuses_a_body_past_its_limit() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        let fx = crate::routes::standalone_fs::test_fixture::files_fixture();
+        let body = serde_json::json!({
+            "path": "huge.md",
+            "is_dir": false,
+            "content": "x".repeat(FS_CREATE_BODY_LIMIT),
+        })
+        .to_string();
+        let response = terminal_router(fx.state.clone())
+            .oneshot(create_request(body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = to_bytes(response.into_body(), 1 << 16).await.expect("body");
+        let refusal: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            refusal,
+            serde_json::json!({"error": "the request body is too large"})
+        );
+        assert!(!fx.root.join("huge.md").exists());
     }
 }
 

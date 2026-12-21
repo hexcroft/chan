@@ -350,6 +350,8 @@ Both readers check the open handle's size and modification time again at the end
 
 A mutation that names its window records it on the self-write note so the watcher frame carries its source. The command launcher's `POST /api/open` follows `cs open`. An in-workspace path opens in the submitting window, an escaping path goes through the host to a standalone window, and the reply names the destination. Search, graph, report and contact routes delegate to the core on the blocking pool. Workspace search takes the shared typed request and returns the core result unchanged, so HTTP and `cs search` share one contract.
 
+`POST /api/fs` takes a new file's text as a JSON string, so its request body can be several times longer than the text: JSON escaping spends up to six bytes on one byte of text. Both tenants give that route a 16 MiB body limit (`FS_CREATE_BODY_LIMIT`), which holds the escaped worst case of a text at the 2 MiB write limit; the write limit itself is still the facade's.
+
 Every route that creates content at a path takes the name without replacing an entry another writer put there after the route's own look, on both tenants, by one of chan-workspace's rules ([Writes](../chan-workspace/design.md#writes)): an exclusive create, a staged create (the body staged beside its target and published only where nothing has the name), a judged replace, an exclusive `mkdir`, a no-replace move or publish, or a promotion. The terminal tenant's `cs upload` lane publishes its temporary with `tempfile`'s `persist_noclobber`.
 
 | Route                            | Tenant    | Rule                          |
