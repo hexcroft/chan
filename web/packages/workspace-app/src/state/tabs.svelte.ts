@@ -3372,7 +3372,7 @@ export function sendCancelToTerminal(tabId: string, id: string): boolean {
   return sink(id);
 }
 
-/// A mounted editor's buffered input.
+/// A mounted editor body's buffered input.
 export type PendingEditFlush = {
   /// Commits the input, and sends what a live session or a board would
   /// send for it, before a close, a move or a reload inspects the tab.
@@ -3384,48 +3384,70 @@ export type PendingEditFlush = {
   pending?(): boolean;
 };
 
-const pendingEditFlushes = new Map<string, PendingEditFlush>();
+/// The members of each tab id, one per mounted editor body, in the order they registered. A tab can have two bodies mounted at once (a move's old body still up beside the new one), and each holds input of its own, so every check and drain below reads them all.
+const pendingEditFlushes = new Map<string, Set<PendingEditFlush>>();
 
-/// Registers the flush of the editors mounted on `tabId`; the returned
-/// function unregisters it, unless a later registration replaced it.
+function editFlushMembers(tabId: string): PendingEditFlush[] {
+  return [...(pendingEditFlushes.get(tabId) ?? [])];
+}
+
+/// Registers one mounted body's flush as a member of `tabId`; the returned function removes that member alone, and the others stay.
 export function registerPendingEditFlush(tabId: string, flush: PendingEditFlush): () => void {
-  pendingEditFlushes.set(tabId, flush);
+  let members = pendingEditFlushes.get(tabId);
+  if (members === undefined) pendingEditFlushes.set(tabId, (members = new Set()));
+  members.add(flush);
   return () => {
-    if (pendingEditFlushes.get(tabId) === flush) pendingEditFlushes.delete(tabId);
+    const now = pendingEditFlushes.get(tabId);
+    if (now === undefined || !now.delete(flush)) return;
+    if (now.size === 0) pendingEditFlushes.delete(tabId);
   };
 }
 
-/// Runs `tabId`'s hold: true when an editor kept input it could not read,
-/// or the hold threw, which is logged, since what a failed hold read is not
-/// known. A tab with no mounted editor holds nothing: false.
+/// Runs the hold of every member of `tabId`: true when any of them kept input it could not read, or its hold threw, which is logged, since what a failed hold read is not known. Every member holds, whatever an earlier one answered. A tab with no mounted editor holds nothing: false.
 export function holdTabEdits(tabId: string): boolean {
-  const flush = pendingEditFlushes.get(tabId);
-  if (!flush) return false;
-  try {
-    return flush.hold();
-  } catch (err) {
-    console.error("[chan] holding an editor's input failed", err);
-    return true;
+  let unread = false;
+  for (const flush of editFlushMembers(tabId)) {
+    try {
+      if (flush.hold()) unread = true;
+    } catch (err) {
+      console.error("[chan] holding an editor's input failed", err);
+      unread = true;
+    }
   }
+  return unread;
 }
 
-/// A frozen editor cannot take input into its tab. If it cannot tell
-/// whether input is pending, the close must leave it open.
+/// Whether any member of `tabId` has input pending or refused while frozen. A frozen editor cannot take input into its tab; one that cannot tell whether input is pending counts as pending, so the close leaves the tab open.
 export function tabInputPending(tabId: string): boolean {
-  try {
-    return pendingEditFlushes.get(tabId)?.pending?.() ?? false;
-  } catch (err) {
-    console.error("[chan] checking an editor's input failed", err);
-    return true;
-  }
+  return editFlushMembers(tabId).some((flush) => {
+    try {
+      return flush.pending?.() === true;
+    } catch (err) {
+      console.error("[chan] checking an editor's input failed", err);
+      return true;
+    }
+  });
 }
 
-/// Runs `tabId`'s send, if it has one; a throw reaches the caller.
+/// Whether input of `tabId` may still be outside its text, read without draining: a view of its hub that composes, holds unread input or lags (`busy`), or a member with input pending or refused while frozen. A close or a copy that takes the tab's text asks this last.
+export function tabInputAtRisk(tabId: string): boolean {
+  return hubFor(tabId)?.busy() === true || tabInputPending(tabId);
+}
+
+/// Runs the send of every member of `tabId`. A throw reaches the caller once every member has sent, so one body's failure does not leave another's input unsent.
 export function sendTabEdits(tabId: string): void {
-  pendingEditFlushes.get(tabId)?.send();
+  let failure: { err: unknown } | null = null;
+  for (const flush of editFlushMembers(tabId)) {
+    try {
+      flush.send();
+    } catch (err) {
+      failure ??= { err };
+    }
+  }
+  if (failure !== null) throw failure.err;
 }
 
-/// The tabs with a registered flush: those with a mounted editor.
+/// The tabs with a registered member: those with a mounted editor.
 export function editFlushTabIds(): string[] {
   return [...pendingEditFlushes.keys()];
 }
@@ -11756,16 +11778,7 @@ export async function closeFileTabAfterMove(
   await closeTab(paneId, tabId, { force: true, file: "moved" });
 }
 
-/// `closeFileTabAfterMove` for a tab a pump holds. The other window's open
-/// reads the file, which says nothing of what this window has not had
-/// confirmed, and no save may write the text whole. So the input is held,
-/// never sent by the editor, and read into the hub; the pump is kicked and
-/// waited on until its work settles or the local drain's deadline from now
-/// passes, with no wait for the disk. The tab closes only where, read again
-/// at the end, it is the same tab of the same pane, life, load and path, no
-/// close holds it, and nothing of it is at risk: an unsettled or failed
-/// reading, input still unread, a load, or a missing or unchecked file keeps
-/// it here with the notice, save error or not.
+/// `closeFileTabAfterMove` for a tab a pump holds. The other window's open reads the file, which says nothing of what this window has not had confirmed, and no save may write the text whole. So the input of every mounted body is held, never sent by the editor, and read into the hub; the pump is kicked and waited on until its work settles or the local drain's deadline from now passes, with no wait for the disk. The tab closes only where, read again at the end, it is the same tab of the same pane, life, load and path, no close holds it, and nothing of it is at risk: an unsettled or failed reading, input still unread in any body or any view of the hub (`tabInputAtRisk`), a load, or a missing or unchecked file keeps it here with the notice, save error or not.
 async function closePumpedTabAfterMove(paneId: string, tab: FileTab): Promise<void> {
   const startedAt = Date.now();
   notePersonWrite(tab.tabLifetimeId);
@@ -11811,7 +11824,7 @@ function pumpedMoveStays(t: FileTab, settled: boolean): string | null {
   }
   if (!settled) return null;
   const risks = pumpedTabRisks(t);
-  if (inputUncaptured(t.tabLifetimeId) || tabInputPending(t.id) || risks === null || risks.length > 0) {
+  if (inputUncaptured(t.tabLifetimeId) || tabInputAtRisk(t.id) || risks === null || risks.length > 0) {
     return `${tabLabel(t)} was not saved and stays in this window.`;
   }
   return null;

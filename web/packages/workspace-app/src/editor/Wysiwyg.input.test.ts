@@ -191,6 +191,20 @@ describe.each(EDITORS)("%s", (_name, component) => {
     });
   });
 
+  // While frozen, the strip's own refused change also marks input refused, so only a key the strip's drain reads shows the drain: CodeMirror drops the held key at its own turn, and the record of it must outlive the key.
+  test("removeTrailingWhitespaceInEditor keeps the record of a key CodeMirror holds while frozen, with nothing to strip", async () => {
+    const { editor, view } = await open(component, { value: "abc\ndef", readonly: true, frozen: () => true });
+    expect(editor.inputPending()).toBe(false);
+    const input = inputState(view);
+    input.pendingIOSKey = { key: "Enter", keyCode: 13, mods: {} };
+
+    const stripped = editor.removeTrailingWhitespaceInEditor();
+    (input.flushIOSKey as () => boolean).call(input);
+
+    expect({ stripped, key: input.pendingIOSKey ?? null, doc: view.state.doc.toString(), pending: editor.inputPending(), drained: editor.drainInput() })
+      .toEqual({ stripped: false, key: null, doc: "abc\ndef", pending: true, drained: true });
+  });
+
   test.each([
     ["frozen", true, "abc"],
     ["unfrozen", false, "abcX"],

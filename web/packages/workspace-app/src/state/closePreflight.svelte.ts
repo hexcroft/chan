@@ -104,7 +104,7 @@ import {
   resetPageHoldsForTests,
   runningClassicSave,
   sendTabEdits,
-  tabInputPending,
+  tabInputAtRisk,
   type FileTab,
 } from "./tabs.svelte";
 import {
@@ -447,11 +447,13 @@ function flushPending(): boolean {
 
 /// Behind the barrier a drain would drop local edits. Check both what an
 /// earlier hold could not read and what reached the editor since that hold.
+///
+/// Either way the check ends on the whole of each tab's input (`tabInputAtRisk`): every mounted body of it, and every view of its hub, which can compose or lag where no body's own check looks.
 function captureForCheck(op: Op): boolean {
   const tabs = scopeTabs(op.scope);
-  if (closeBarrierOp() !== op.id) return capture(tabs);
+  if (closeBarrierOp() !== op.id) return capture(tabs) && !tabs.some((t) => tabInputAtRisk(t.id));
   if (tabs.some((t) => inputUncaptured(t.tabLifetimeId))) return false;
-  if (tabs.some((t) => tabInputPending(t.id))) return false;
+  if (tabs.some((t) => tabInputAtRisk(t.id))) return false;
   return flushPending();
 }
 
