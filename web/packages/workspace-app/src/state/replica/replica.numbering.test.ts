@@ -6,6 +6,7 @@ import {
   applyResume,
   beginAttach,
   buildPushBatch,
+  holdInput,
   loadReplica,
   MAX_SEQ,
   noteHello,
@@ -501,5 +502,31 @@ describe("reset rows with held input", () => {
       expect(replicaText(res.replica), doc).toBe(T);
       expect(res.replica.nextSeq, doc).toBe(1);
     }
+  });
+});
+
+describe("holding input with no allocator to move to", () => {
+  it("holds a change at the last number with nothing queued, joins later ones and numbers them once rekeyed", () => {
+    const r = attached(numbered(loaded("abc"), MAX_SEQ));
+    const change = ChangeSet.of({ from: 3, insert: "X" }, 3);
+    expect(applyLocalTransaction(r, change).outcome).toBe("rekey");
+    const held = ok(holdInput(r, change));
+    expect(held.outcome).toBe("held");
+    expect(replicaText(held.replica)).toBe("abcX");
+    expect(held.replica.revision).toBeGreaterThan(r.revision);
+    const more = ok(holdInput(held.replica, ChangeSet.of({ from: 4, insert: "Y" }, 4)));
+    expect(replicaText(more.replica)).toBe("abcXY");
+    const queued = ok(numberHeldInput(ok(rekey(more.replica, "c2")).replica));
+    expect(queued.outcome).toBe("queued");
+    expect(seqs(queued.replica)).toEqual([["c2", 1]]);
+    expect(replicaText(queued.replica)).toBe("abcXY");
+  });
+
+  it("takes a change into a replica that is not live as an ordinary local edit", () => {
+    const stopped = ok(stopReplica(loaded("abc"), "older-server")).replica;
+    const taken = ok(holdInput(stopped, ChangeSet.of({ from: 0, insert: "Z" }, 3)));
+    expect(taken.outcome).toBe("plain");
+    expect(replicaText(taken.replica)).toBe("Zabc");
+    expect(taken.replica.heldInput).toBeNull();
   });
 });

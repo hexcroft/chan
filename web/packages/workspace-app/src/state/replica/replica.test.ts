@@ -21,6 +21,7 @@ import {
   queueOf,
   receiveUpdates,
   replicaText,
+  requestSnapshot,
   resolveQuestion,
   restoreFromRecovery,
   serializeForRecovery,
@@ -584,6 +585,29 @@ describe("errors, detaches and stops", () => {
     expect(detached.outcome).toBe("detached");
     expect([detached.replica.attachedClient, detached.replica.lineageServer]).toEqual([null, false]);
     expect(detached.replica.revision).toBe(r.revision);
+  });
+
+  it("requests a snapshot without poisoning, and a reset that settles clears the request", () => {
+    const r = edit(attached(loaded("abc")), { from: 0, insert: "X" });
+    const requested = ok(requestSnapshot(r));
+    expect(requested.outcome).toBe("requested");
+    expect([requested.replica.pendingReset, requested.replica.poisoned]).toEqual([true, false]);
+    expect(requested.replica.revision).toBe(r.revision + 1);
+    expect(blocksPublication(requested.replica)).toBe(true);
+    const again = ok(requestSnapshot(requested.replica));
+    expect(again.outcome).toBe("ignored");
+    expect(again.replica).toBe(requested.replica);
+    const stopped = ok(stopReplica(r, "moved")).replica;
+    expect(ok(requestSnapshot(stopped)).replica).toBe(stopped);
+
+    const attach = ok(beginAttach(requested.replica));
+    expect(attach.query.snapshot).toBe(1);
+    // Unpoisoned, an unsent queue over an unchanged S is pushed again
+    // rather than asked about.
+    const reset = ok(applyReset(attach.replica, snap("abc", 1, L1, "gap", 0)));
+    expect(reset.outcome).toBe("push");
+    expect([reset.replica.pendingReset, reset.replica.question]).toEqual([false, null]);
+    expect(queueOf(reset.replica).map((u) => u.seq)).toEqual([1]);
   });
 
   it("stops on a hello without the cap or the sync route's 404, keeping T", () => {

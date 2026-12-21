@@ -522,6 +522,15 @@ export function noteDetached(r: Replica): Step<"detached"> {
   return finish(r, { ...r, attachingClient: null, attachedClient: null, lineageServer: false }, null, "detached");
 }
 
+/// Asks the next attach for a snapshot. Unlike a mismatch this poisons
+/// nothing: the page's own account still stands, only the positions the
+/// server keeps answering at cannot be followed, so the reset judges the
+/// queue as it would any other.
+export function requestSnapshot(r: Replica): Step<"requested" | "ignored"> {
+  if (r.stopped !== null || r.pendingReset) return finish(r, r, null, "ignored");
+  return finish(r, { ...r, pendingReset: true }, null, "requested");
+}
+
 /// A live replica numbers the edit under the allocator. Asking, stopped or
 /// holding only its text, it takes the edit unnumbered; asking, the edit
 /// may end the question.
@@ -555,6 +564,17 @@ export function numberHeldInput(r: Replica): Step<"queued" | "none"> {
   const state = r.state.update({ changes: r.heldInput, effects: queuedId.of({ client: r.clientId, seq }) }).state;
   const next: Replica = { ...r, state, heldInput: null, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) };
   return finish(r, next, null, "queued");
+}
+
+/// Holds a local change unnumbered where no allocator can number it: at the
+/// last number with no fresh id to move to. T advances with it, and it
+/// joins any input already held, so input keeps its order until
+/// `numberHeldInput` queues it. A replica that is not live takes the change
+/// as `applyLocalTransaction` does.
+export function holdInput(r: Replica, changes: ChangeSet): Step<LocalOutcome> {
+  if (changes.empty || r.synced === null) return applyLocalTransaction(r, changes);
+  const heldInput = r.heldInput === null ? changes : r.heldInput.compose(changes);
+  return finish(r, { ...r, heldInput }, null, "held");
 }
 
 /// Whether nothing may be published: an open question, a pending or
