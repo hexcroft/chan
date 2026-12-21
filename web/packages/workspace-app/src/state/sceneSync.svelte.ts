@@ -169,7 +169,7 @@ export function isSceneSyncEligible(tab: FileTab): boolean {
 }
 
 export function sceneWsPath(path: string, windowId: string): string {
-  const params = new URLSearchParams({ path, w: windowId });
+  const params = new URLSearchParams({ path, w: windowId, replace_retry: "1" });
   return `/api/scene/ws?${params.toString()}`;
 }
 
@@ -223,6 +223,7 @@ type ServerFrame =
   /// authority acks a push that changed nothing the same way and writes
   /// nothing after it, so only a true leaves the file behind the scene.
   | { type: "push-ok"; version: number; changed?: boolean }
+  | { type: "retry-push"; replace: string }
   | ({ type: "cursor" } & ScenePeerCursorFrame)
   | { type: "cursor-gone"; id: number }
   | { type: "flush"; dirty: boolean; mtime_ns?: string | null; size?: number; error?: string }
@@ -535,6 +536,11 @@ function writeSourceText(tabId: string): void {
 /// carries the newest version), appState replaces wholesale, files
 /// accumulate.
 type QueuedPush = {
+  /// Only the push on the wire can be challenged. Its map by id cannot
+  /// reproduce the exact elements or order of the original offer.
+  wire?: string;
+  /// Reload gave up this push while its answer was still on the way.
+  tookDisk?: boolean;
   elements: Map<string, WireElement>;
   /// The appState the push sends: the scene's whole, since the authority
   /// replaces its own with a push's. A push still queued has it built again
@@ -1289,15 +1295,7 @@ export class SceneSession {
       this.queued = q;
       return true;
     }
-    this.pushInFlight = true;
-    this.pushOutcomeUnresolved = true;
-    this.unacked = claimedPush(elements, sent, files, sent !== undefined ? this.appStateClaim : null);
-    this.send({
-      type: "push",
-      elements,
-      ...(sent !== undefined ? { appState: sent } : {}),
-      ...(files !== undefined ? { files } : {}),
-    });
+    this.sendPush(claimedPush(elements, sent, files, sent !== undefined ? this.appStateClaim : null), elements);
     return true;
   }
 
@@ -1714,12 +1712,16 @@ export class SceneSession {
     // the appState is built here, over the authority's as it is at this ack,
     // with the claim the push carries laid over it.
     if (q.appState !== null) q.appState = { ...this.shadowAppState, ...q.claim };
+    this.sendPush(q, [...q.elements.values()]);
+  }
+
+  private sendPush(q: QueuedPush, elements: WireElement[]): void {
     this.pushInFlight = true;
     this.pushOutcomeUnresolved = true;
     this.unacked = q;
-    this.send({
+    q.wire = this.send({
       type: "push",
-      elements: [...q.elements.values()],
+      elements,
       ...(q.appState !== null ? { appState: q.appState } : {}),
       ...(q.files !== null ? { files: q.files } : {}),
     });
@@ -1821,6 +1823,7 @@ export class SceneSession {
   /// in place of its own, and the server's dirty state stays as the frames
   /// said it, the later change unwritten until its flush.
   tookDisk(keepsScene = false): void {
+    if (this.unacked !== null) this.unacked.tookDisk = true;
     this.endAppStateClaim();
     this.heldForResolution = false;
     this.offeredVersions.clear();
@@ -1923,13 +1926,49 @@ export class SceneSession {
     this.dial();
   }
 
-  private send(frame: unknown): void {
+  private send(frame: unknown): string | undefined {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
-      this.ws.send(JSON.stringify(frame));
+      const wire = JSON.stringify(frame);
+      this.ws.send(wire);
+      return wire;
     } catch {
       // The close handler owns recovery.
+      return undefined;
     }
+  }
+
+  /// A replace refused this push before applying any part of it. Only the
+  /// live board may offer it again. Keep the same slot and claims through
+  /// every challenge, so the queued successor waits for a real ack.
+  private retryPush(replace: string): void {
+    if (!this.pushInFlight) return;
+    const ws = this.ws;
+    const push = this.unacked;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !push?.wire || this.holdsPushes() || push.tookDisk) {
+      // A Reload already discarded this push. Handing it back to a board
+      // that binds later would bring back the strokes it gave up.
+      if (push?.tookDisk) this.unacked = null;
+      this.refusePush();
+      this.onSocketClosed();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ type: "replace-seen", replace }));
+      if (ws.readyState === WebSocket.OPEN) ws.send(push.wire);
+      if (ws.readyState === WebSocket.OPEN) return;
+    } catch {
+      // A failed send leaves the outcome in doubt until a fresh snapshot.
+    }
+    this.closeSocket();
+    this.onSocketClosed();
+  }
+
+  private refusePush(): void {
+    this.closeSocket();
+    this.releaseUnaccepted();
+    this.queued = null;
+    this.clearPushInFlight("settled");
   }
 
   // ---- socket lifecycle ------------------------------------------------
@@ -1958,6 +1997,7 @@ export class SceneSession {
     // is no on-open promotion like docSync's resumed-socket path.
     ws.onopen = () => {};
     ws.onmessage = (m) => {
+      if (ws !== this.ws) return;
       let frame: ServerFrame;
       try {
         frame = JSON.parse(m.data as string) as ServerFrame;
@@ -2077,6 +2117,9 @@ export class SceneSession {
       case "update":
         this.onUpdate(f);
         return;
+      case "retry-push":
+        this.retryPush(f.replace);
+        return;
       case "push-ok":
         this.tab.authorityVersion = f.version;
         // The authority writes the file after its debounce, so a push that
@@ -2145,10 +2188,7 @@ export class SceneSession {
         // included. A refusal the session outlives dials again, as the close
         // would have.
         if (pushOut && f.reason !== undefined && PUSH_REFUSAL_REASONS.has(f.reason)) {
-          this.closeSocket();
-          this.releaseUnaccepted();
-          this.queued = null;
-          this.clearPushInFlight("settled");
+          this.refusePush();
           if (!permanent) {
             this.onSocketClosed();
             return;
@@ -2633,6 +2673,15 @@ export class SceneSession {
   private onFrameAfterRelease(f: ServerFrame): void {
     const wait = this.answerWait!;
     switch (f.type) {
+      case "retry-push": {
+        if (wait.answered) return;
+        // Only a changed buffer keeps the refused edit unsaved on its own.
+        // A pick the board never mirrored still needs the save hold.
+        const tab = liveFileTabById(this.tabId);
+        wait.answered = tab !== null && tab.content !== tab.saved;
+        this.endAnswerWait();
+        return;
+      }
       case "push-ok": {
         if (wait.answered) return;
         wait.answered = true;

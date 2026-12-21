@@ -47,6 +47,8 @@ pub struct SceneQuery {
     /// this attachment's cursor via the session roster (two panes of
     /// one window may attach the same scene).
     w: String,
+    /// Only "1" opts into retrying a push across a whole-scene write.
+    replace_retry: Option<String>,
     /// The file root the dial names. A session serves the workspace root
     /// alone, as `names_another_root` says.
     #[serde(default)]
@@ -65,8 +67,8 @@ const WORKSPACE_FILES_ONLY: &str = "scene sessions serve workspace files only: \
 #[serde(tag = "type")]
 enum ClientFrame {
     /// Submit locally-changed elements (and optionally the whole
-    /// appState object and newly-added file entries). Elements always
-    /// merge through the authority's LWW rule; a push is never stale.
+    /// appState object and newly-added file entries). Elements of an
+    /// admitted push merge through the authority's LWW rule.
     /// `elements` is required (an appState-only push sends `[]`).
     #[serde(rename = "push")]
     Push {
@@ -75,6 +77,11 @@ enum ClientFrame {
         app_state: Option<Value>,
         #[serde(default)]
         files: Option<Value>,
+    },
+    #[serde(rename = "replace-seen")]
+    ReplaceSeen {
+        #[serde(deserialize_with = "replace_number")]
+        replace: u64,
     },
     /// Local pointer moved. Canvas coordinates, client-throttled; the
     /// server stores the latest and fans to the other attachments.
@@ -87,6 +94,16 @@ enum ClientFrame {
         #[serde(default)]
         selected: Option<Vec<String>>,
     },
+}
+
+fn replace_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
+    let value = String::deserialize(de)?;
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(serde::de::Error::custom(
+            "expected a decimal replace number",
+        ));
+    }
+    value.parse().map_err(serde::de::Error::custom)
 }
 
 /// A peer cursor as other attachments see it. `id` is the server
@@ -170,6 +187,10 @@ pub(crate) enum ServerFrame {
     /// frame; when it did not, the push left nothing to write.
     #[serde(rename = "push-ok")]
     PushOk { version: u64, changed: bool },
+    /// None of the push was applied. The live board can answer with
+    /// `replace-seen` and retry. The decimal string preserves all 64 bits.
+    #[serde(rename = "retry-push")]
+    RetryPush { replace: String },
     /// A peer's pointer moved. Same fields as a `snapshot.cursors`
     /// entry.
     #[serde(rename = "cursor")]
@@ -327,6 +348,9 @@ async fn scene_ws(
     // not keep a storage reset or a metadata import from draining it.
     // Nothing the socket does from here reads the workspace.
     drop(workspace);
+    if query.replace_retry.as_deref() == Some("1") {
+        handle.enable_replace_retry();
+    }
     let mut frames = handle.take_frames();
     let mut shutdown_rx = state.shutdown_rx.clone();
     // Counted until the socket ends, as a document socket is.
@@ -361,6 +385,9 @@ async fn scene_ws(
                                     .await;
                                 break;
                             }
+                        }
+                        Ok(ClientFrame::ReplaceSeen { replace }) => {
+                            handle.replace_seen(replace);
                         }
                         Ok(ClientFrame::Cursor { x, y, tool, selected }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
@@ -484,6 +511,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Scene(SceneError::TooLarge { .. }) => "doc-too-large",
         PushError::Scene(SceneError::Invalid(_)) => "bad-scene",
         PushError::Closed => "session-closed",
+        PushError::Replaced => "scene-replaced",
         PushError::Resetting => "resetting",
         PushError::Removed => "removed",
         PushError::Moving => "moving",
@@ -523,6 +551,7 @@ async fn error_close(socket: &mut WebSocket, message: &str, reason: &'static str
 mod tests {
     use super::*;
     use crate::scene_sessions::SceneRegistry;
+    use axum::http::StatusCode;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -1147,14 +1176,506 @@ mod tests {
         server.abort();
     }
 
+    // ---- Source writes and board pushes, over both real routes ------------
+
+    const RETRY: &str = "&replace_retry=1";
+
+    async fn open_board(address: std::net::SocketAddr, extra: &str) -> (Client, Value) {
+        let mut page = dial_query(address, &format!("path=b.excalidraw&w=win-1{extra}")).await;
+        assert_eq!(next_frame(&mut page).await["type"], "hello");
+        let snapshot = next_frame(&mut page).await;
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        (page, snapshot)
+    }
+
+    async fn send_frame(page: &mut Client, frame: &Value) {
+        use futures::SinkExt;
+        page.send(tokio_tungstenite::tungstenite::Message::text(
+            frame.to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// A Source save names the time and version the page took from its board.
+    async fn source_put(
+        state: &Arc<AppState>,
+        snapshot: &Value,
+        text: String,
+        want: StatusCode,
+    ) -> Value {
+        use tower::ServiceExt;
+        let uri = format!(
+            "/api/fs/b.excalidraw?expected_mtime_ns={}&authority_version={}",
+            snapshot["mtime_ns"].as_str().unwrap(),
+            snapshot["version"].as_u64().unwrap(),
+        );
+        let answer = crate::router(state.clone())
+            .oneshot(
+                axum::http::Request::put(uri)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; charset=utf-8",
+                    )
+                    .body(axum::body::Body::from(text))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = answer.status();
+        let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, want, "{}", String::from_utf8_lossy(&bytes));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn drawing(elements: Value) -> String {
+        json!({
+            "type":"excalidraw", "version":2, "source":"t", "elements":elements,
+            "appState":{}, "files":{}
+        })
+        .to_string()
+    }
+
+    fn label(text: &str, version: u64, nonce: u64) -> Value {
+        json!({"id":"label", "type":"text", "text":text, "index":"a1",
+               "version":version, "versionNonce":nonce, "isDeleted":false})
+    }
+
+    fn add_stroke() -> Value {
+        json!({"type":"push", "elements":[
+            {"id":"stroke", "type":"freedraw", "index":"a2", "version":1, "versionNonce":1}
+        ]})
+    }
+
+    /// Hold the board's final message and the close behind the HTTP save.
+    /// The reply establishes that the server has processed the late push
+    /// before the test inspects the authority, disk and a new attachment.
+    async fn delayed_push(extra: &str, nonce: u64) {
+        let (_cfg, _root, state) = board_state();
+        let workspace = state.try_workspace().unwrap();
+        let x = json!({"id":"x","type":"rectangle","index":"a3","version":1,"versionNonce":2,"isDeleted":false});
+        workspace
+            .write_text("b.excalidraw", &drawing(json!([label("initial", 2, 5), x])))
+            .unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, opening) = open_board(address, extra).await;
+        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        session.set_replace_nonce_for_test(7);
+        let mut held = add_stroke();
+        held["elements"]
+            .as_array_mut()
+            .unwrap()
+            .push(label("board label", 3, nonce));
+        held["appState"] = json!({"gridSize":20});
+        held["files"] = json!({"f":{"dataURL":"data:x"}});
+
+        let text = drawing(json!([label("typed label", 3, nonce), x]));
+        let written = source_put(&state, &opening, text, StatusCode::OK).await;
+        let expected = json!([label("typed label", 3, 7), x]);
+        assert_eq!(next_frame(&mut page).await["type"], "update");
+        assert_eq!(next_frame(&mut page).await["type"], "flush");
+        let before = session.http_read_view();
+        assert_eq!(written["authority_version"], before.authority_version);
+        assert_eq!(
+            serde_json::from_str::<Value>(&before.content).unwrap()["elements"],
+            expected
+        );
+
+        send_frame(&mut page, &held).await;
+        let reply = next_frame(&mut page).await;
+        let after = session.http_read_view();
+        assert_eq!(
+            serde_json::from_str::<Value>(&after.content).unwrap()["elements"],
+            expected,
+            "late push nonce {nonce}, reply {reply}"
+        );
+        assert_eq!(after.authority_version, before.authority_version);
+        assert_eq!(after.disk_mtime_ns, before.disk_mtime_ns);
+        assert_eq!(after.content, before.content);
+        assert_eq!(workspace.read_text("b.excalidraw").unwrap(), before.content);
+        if extra == RETRY {
+            assert_eq!(reply, json!({"type":"retry-push","replace":"1"}));
+        } else {
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert_eq!(reply["reason"], "scene-replaced", "{reply}");
+            assert_eq!(
+                policy_close(&mut page).await,
+                (1008, "scene-replaced".into())
+            );
+        }
+        let (_fresh, snapshot) = open_board(address, extra).await;
+        assert_eq!(snapshot["elements"], expected);
+        assert_eq!(snapshot["version"], before.authority_version);
+        assert_eq!(snapshot["dirty"], false);
+        assert_eq!(snapshot["appState"], json!({}));
+        assert_eq!(snapshot["files"], json!({}));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_lower_nonce() {
+        delayed_push(RETRY, 1).await;
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_equal_nonce() {
+        delayed_push(RETRY, 7).await;
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_higher_nonce() {
+        delayed_push(RETRY, 9).await;
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_legacy_lower_nonce() {
+        delayed_push("", 1).await;
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_legacy_equal_nonce() {
+        delayed_push("", 7).await;
+    }
+
+    #[tokio::test]
+    async fn source_put_precedes_delayed_push_legacy_higher_nonce() {
+        delayed_push("", 9).await;
+    }
+
+    #[tokio::test]
+    async fn equal_put_fences_unseen_add() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, opening) = open_board(address, RETRY).await;
+        let held = add_stroke();
+        let disk = state
+            .try_workspace()
+            .unwrap()
+            .read_text("b.excalidraw")
+            .unwrap();
+        let written = source_put(&state, &opening, format!(" {disk}\n"), StatusCode::OK).await;
+        assert_eq!(written["authority_version"], opening["version"]);
+        send_frame(&mut page, &held).await;
+        let reply = next_frame(&mut page).await;
+        let (_fresh, snapshot) = open_board(address, RETRY).await;
+        assert_eq!(snapshot["elements"], json!([]), "{snapshot}");
+        assert_eq!(snapshot, opening);
+        assert_eq!(reply, json!({"type":"retry-push","replace":"1"}));
+        server.abort();
+    }
+
+    #[test]
+    fn replace_retry_wire_uses_decimal_strings() {
+        let query: SceneQuery =
+            serde_json::from_str(r#"{"path":"b.excalidraw","w":"win-1","replace_retry":"1"}"#)
+                .unwrap();
+        assert_eq!(query.replace_retry.as_deref(), Some("1"));
+        assert_eq!(
+            enc(&ServerFrame::RetryPush {
+                replace: "18446744073709551615".into()
+            }),
+            r#"{"type":"retry-push","replace":"18446744073709551615"}"#
+        );
+        let seen: ClientFrame =
+            serde_json::from_str(r#"{"type":"replace-seen","replace":"18446744073709551615"}"#)
+                .unwrap();
+        assert!(matches!(
+            seen,
+            ClientFrame::ReplaceSeen { replace: u64::MAX }
+        ));
+        assert_eq!(push_error_reason(&PushError::Replaced), "scene-replaced");
+    }
+
+    async fn receipt(page: &mut Client, replace: &str) {
+        send_frame(page, &json!({"type":"replace-seen","replace":replace})).await;
+    }
+
+    async fn expect_retry(page: &mut Client, replace: &str) {
+        assert_eq!(
+            next_frame(page).await,
+            json!({"type":"retry-push","replace":replace})
+        );
+    }
+
+    async fn expect_ack(page: &mut Client, version: u64) {
+        assert_eq!(
+            next_frame(page).await,
+            json!({"type":"push-ok","version":version,"changed":true})
+        );
+    }
+
+    /// Keep the version and disk time as a page does for the next save.
+    async fn read_source_write(page: &mut Client) -> Value {
+        let update = next_frame(page).await;
+        assert_eq!(update["type"], "update", "{update}");
+        let flush = next_frame(page).await;
+        assert_eq!(flush["type"], "flush", "{flush}");
+        assert_eq!(flush["dirty"], false);
+        json!({"version":update["version"], "mtime_ns":flush["mtime_ns"]})
+    }
+
+    #[tokio::test]
+    async fn replace_retry_is_per_attachment() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut board, opening) = open_board(address, RETRY).await;
+        let (mut pane, _) = open_board(address, RETRY).await;
+        state
+            .scene_sessions
+            .get("b.excalidraw")
+            .unwrap()
+            .set_replace_nonce_for_test(7);
+        let first = drawing(json!([label("first", 2, 5)]));
+        source_put(&state, &opening, first, StatusCode::OK).await;
+
+        // Send before reading the write. The challenge follows the update
+        // even for a pane that sent a receipt without being challenged.
+        let winner = label("board", 3, 1);
+        let push = json!({"type":"push","elements":[winner]});
+        send_frame(&mut board, &push).await;
+        receipt(&mut pane, "1").await;
+        send_frame(&mut pane, &add_stroke()).await;
+        let first = read_source_write(&mut board).await;
+        assert_eq!(read_source_write(&mut pane).await, first);
+        expect_retry(&mut board, "1").await;
+        expect_retry(&mut pane, "1").await;
+
+        // A second write overtakes the answer. A receipt for the first
+        // write cannot answer the second, nor can guessing its number.
+        let second = drawing(json!([label("second", 3, 8)]));
+        source_put(&state, &first, second, StatusCode::OK).await;
+        receipt(&mut board, "1").await;
+        send_frame(&mut board, &push).await;
+        receipt(&mut pane, "2").await;
+        send_frame(&mut pane, &add_stroke()).await;
+        let second = read_source_write(&mut board).await;
+        assert_eq!(read_source_write(&mut pane).await, second);
+        expect_retry(&mut board, "2").await;
+        expect_retry(&mut pane, "2").await;
+
+        let (mut fresh, snapshot) = open_board(address, RETRY).await;
+        let version = second["version"].as_u64().unwrap();
+        assert_eq!(snapshot["elements"], json!([label("second", 3, 7)]));
+        // A new attachment has no mark. A receipt on it is a no-op.
+        send_frame(&mut fresh, &json!({"type":"push","elements":[]})).await;
+        assert_eq!(
+            next_frame(&mut fresh).await,
+            json!({"type":"push-ok","changed":false,"version":version})
+        );
+        receipt(&mut fresh, "2").await;
+        // Even after this socket has heard a challenge, the receipt must
+        // identify its current write. A cursor cannot serve as a receipt.
+        receipt(&mut board, "1").await;
+        send_frame(&mut board, &json!({"type":"cursor","x":3,"y":5})).await;
+        for peer in [&mut pane, &mut fresh] {
+            assert_eq!(next_frame(peer).await["type"], "cursor");
+        }
+        send_frame(&mut board, &push).await;
+        expect_retry(&mut board, "2").await;
+        receipt(&mut board, "2").await;
+        send_frame(&mut board, &push).await;
+        expect_ack(&mut board, version + 1).await;
+        for peer in [&mut pane, &mut fresh] {
+            assert_eq!(
+                next_frame(peer).await,
+                json!({"type":"update","version":version+1,"elements":[winner]})
+            );
+        }
+
+        // Same window, different attachment. Neither the other pane's
+        // receipt nor its accepted mutation clears this one's mark.
+        send_frame(&mut pane, &add_stroke()).await;
+        expect_retry(&mut pane, "2").await;
+        receipt(&mut pane, "2").await;
+        send_frame(&mut pane, &add_stroke()).await;
+        expect_ack(&mut pane, version + 2).await;
+        for peer in [&mut board, &mut fresh] {
+            let update = next_frame(peer).await;
+            assert_eq!(update["type"], "update");
+            assert_eq!(update["elements"][0]["id"], "stroke");
+            assert_eq!(update["version"], version + 2);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn push_before_put_moves_the_version_and_the_ack_precedes_the_update() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut board, opening) = open_board(address, RETRY).await;
+        let (mut peer, mut current) = open_board(address, RETRY).await;
+        send_frame(&mut board, &add_stroke()).await;
+        // The peer sees the push before either PUT. Leave its sender's
+        // answer unread until both requests have returned.
+        let update = next_frame(&mut peer).await;
+        assert_eq!(update["type"], "update");
+        current["version"] = update["version"].clone();
+        let version = current["version"].as_u64().unwrap();
+        let typed = drawing(json!([label("typed", 1, 7)]));
+        source_put(&state, &opening, typed.clone(), StatusCode::CONFLICT).await;
+        let written = source_put(&state, &current, typed, StatusCode::OK).await;
+        expect_ack(&mut board, version).await;
+        let saved = read_source_write(&mut board).await;
+        assert_eq!(saved["version"], written["authority_version"]);
+
+        // A new ID that Source retyped and a known deletion must both
+        // stand, even against higher clocks on the old board.
+        let mut held = add_stroke();
+        held["elements"][0]["version"] = json!(10);
+        held["elements"]
+            .as_array_mut()
+            .unwrap()
+            .push(label("board", 10, 1));
+        send_frame(&mut board, &held).await;
+        expect_retry(&mut board, "1").await;
+        let (_fresh, snapshot) = open_board(address, RETRY).await;
+        assert_eq!(snapshot["elements"][0], label("typed", 1, 7));
+        assert_eq!(snapshot["elements"][1]["id"], "stroke");
+        assert_eq!(snapshot["elements"][1]["isDeleted"], true);
+        assert_eq!(snapshot["version"], saved["version"]);
+        assert_eq!(snapshot["dirty"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_puts_neither_add_nor_clear_a_replace_mark() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut marked, opening) = open_board(address, RETRY).await;
+        source_put(&state, &opening, drawing(json!([])), StatusCode::OK).await;
+        let (mut fresh, _) = open_board(address, RETRY).await;
+        let mut stale = opening.clone();
+        stale["version"] = json!(opening["version"].as_u64().unwrap() + 1);
+        source_put(
+            &state,
+            &stale,
+            drawing(json!([label("other", 1, 1)])),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        source_put(&state, &opening, "not json".into(), StatusCode::BAD_REQUEST).await;
+        // Fits on the wire, exceeds the scene's budget when the missing
+        // clock and deletion fields are filled in during admission.
+        let limit = chan_workspace::TEXT_WRITE_LIMIT as usize;
+        let large = json!({"elements":[{"id":"big","text":"x".repeat(limit - 48)}]}).to_string();
+        assert!(large.len() < limit);
+        source_put(&state, &opening, large, StatusCode::PAYLOAD_TOO_LARGE).await;
+        send_frame(&mut marked, &add_stroke()).await;
+        expect_retry(&mut marked, "1").await;
+        send_frame(&mut fresh, &add_stroke()).await;
+        expect_ack(&mut fresh, opening["version"].as_u64().unwrap() + 1).await;
+        assert_eq!(next_frame(&mut marked).await["type"], "update");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn applied_put_fences_even_when_its_flush_fails() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut board, opening) = open_board(address, RETRY).await;
+        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        session.test_fail_after_preflight();
+        let typed = drawing(json!([label("typed", 1, 7)]));
+        let failed = source_put(&state, &opening, typed, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(failed["code"], "write_unflushed", "{failed}");
+        assert_eq!(next_frame(&mut board).await["type"], "update");
+        let flush = next_frame(&mut board).await;
+        assert_eq!(flush["type"], "flush");
+        assert!(flush["error"].is_string());
+        let applied = session.http_read_view();
+        assert_eq!(
+            serde_json::from_str::<Value>(&applied.content).unwrap()["elements"],
+            json!([label("typed", 1, 7)])
+        );
+        send_frame(&mut board, &add_stroke()).await;
+        expect_retry(&mut board, "1").await;
+        assert_eq!(
+            session.http_read_view().authority_version,
+            applied.authority_version
+        );
+        assert_eq!(session.authority_view().0, applied.content);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_push_after_equal_put_closes_and_the_redial_can_push() {
+        for extra in [
+            "",
+            "&replace_retry=",
+            "&replace_retry=0",
+            "&replace_retry=unknown",
+        ] {
+            expect_replaced_close(extra, 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_replace_numbers_require_a_new_attachment() {
+        for prior in [u64::MAX - 1, u64::MAX] {
+            expect_replaced_close(RETRY, prior).await;
+        }
+    }
+
+    async fn expect_replaced_close(extra: &str, prior: u64) {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut board, opening) = open_board(address, extra).await;
+        let session = state.scene_sessions.get("b.excalidraw").unwrap();
+        session.set_replace_id_for_test(prior);
+        source_put(&state, &opening, drawing(json!([])), StatusCode::OK).await;
+        receipt(&mut board, &prior.saturating_add(1).to_string()).await;
+        send_frame(&mut board, &add_stroke()).await;
+        let error = next_frame(&mut board).await;
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["reason"], "scene-replaced");
+        assert_eq!(
+            policy_close(&mut board).await,
+            (1008, "scene-replaced".into())
+        );
+        let (mut redial, snapshot) = open_board(address, extra).await;
+        assert_eq!(snapshot, opening);
+        send_frame(&mut redial, &add_stroke()).await;
+        expect_ack(&mut redial, opening["version"].as_u64().unwrap() + 1).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_replace_receipt_closes_the_socket() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(state).await;
+        for replace in [
+            json!(""),
+            json!("+1"),
+            json!("-1"),
+            json!("1x"),
+            json!("18446744073709551616"),
+            json!(1),
+        ] {
+            let (mut board, _) = open_board(address, RETRY).await;
+            send_frame(
+                &mut board,
+                &json!({"type":"replace-seen","replace":replace}),
+            )
+            .await;
+            let error = next_frame(&mut board).await;
+            assert_eq!(error["type"], "error", "{replace}");
+            assert_eq!(error["reason"], "malformed-frame", "{replace}");
+            assert_eq!(
+                policy_close(&mut board).await,
+                (1008, "malformed-frame".into())
+            );
+        }
+        server.abort();
+    }
+
     // ---- a push into a session in the removed state, over a real route ----
 
     /// The answer to the push a board just sent, the first frame that answers
     /// a push (`push-ok` or `error`), and after an `error` the close that
     /// follows it, by code and reason.
     async fn answer_to_push(client: &mut Client) -> (Value, Option<(u16, String)>) {
-        use futures::StreamExt;
-        use tokio_tungstenite::tungstenite::Message as Sent;
         let answer = loop {
             let frame = next_frame(client).await;
             if matches!(frame["type"].as_str(), Some("push-ok" | "error")) {
@@ -1164,14 +1685,17 @@ mod tests {
         if answer["type"] != "error" {
             return (answer, None);
         }
+        (answer, Some(policy_close(client).await))
+    }
+
+    async fn policy_close(client: &mut Client) -> (u16, String) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as Sent;
         let close = tokio::time::timeout(std::time::Duration::from_secs(30), client.next())
             .await
             .expect("the close within the deadline");
         match close {
-            Some(Ok(Sent::Close(Some(frame)))) => (
-                answer,
-                Some((u16::from(frame.code), frame.reason.to_string())),
-            ),
+            Some(Ok(Sent::Close(Some(frame)))) => (u16::from(frame.code), frame.reason.to_string()),
             other => panic!("expected the policy close, got {other:?}"),
         }
     }

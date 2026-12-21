@@ -2734,6 +2734,49 @@ describe("a live drawing", () => {
       });
     });
 
+    test.each(["waiting", "expired"])("a held push challenged with its answer wait %s cannot undo Source on the remounted board", async (when) => {
+      const { tab, board, socket, write, landed } = await sourceDrawing();
+      board.edit({ ...TEXT, text: "board label", version: 2, versionNonce: 1 });
+      board.stroke(STROKE);
+      vi.advanceTimersByTime(50);
+      setMode(tab, "source");
+      await tick();
+      const sent = [...socket.sent];
+      expect(pushedIdsOf(socket)).toEqual([["label", "stroke"]]);
+      await typeInSource((elements) => relabel(elements.filter((e) => e.id !== "stroke")));
+      const challenge = { type: "retry-push", replace: "1" };
+      if (when === "waiting") socket.frame(challenge);
+      else await vi.advanceTimersByTimeAsync(SCENE_RELEASE_ANSWER_MS);
+      expect(socket.readyState).toBe(3);
+      const next = await backOnBoard(tab);
+      const shown = ["label:new label", "on-disk"];
+      expect(write.mock.calls.map((call) => [textOf(String(call[1])), call[4]])).toEqual([[shown, 1]]);
+      // After expiry the old socket's push can reach the server behind
+      // the write. Its refusal has no listener on the new board.
+      if (when === "expired") socket.frame(challenge);
+      const fresh = await sessionAnswers(tab, [ON_DISK, TEXT], landed);
+      vi.useRealTimers();
+      expect(socket.sent).toEqual(sent);
+      expect({ board: live(next.elements), buffer: textOf(tab.content), pushed: pushedIdsOf(fresh), dirty: isDirty(tab) })
+        .toEqual({ board: shown, buffer: shown, pushed: [], dirty: false });
+    });
+
+    test("after a legacy scene-replaced redial a local lower nonce wins a tie on the board without a new offer", async () => {
+      const { tab, board, socket } = await sourceDrawing();
+      board.edit({ ...TEXT, text: "board label", version: 2, versionNonce: 1 });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(pushedIdsOf(socket)).toEqual([["label"]]);
+      socket.frame({ type: "error", reason: "scene-replaced", message: "reconnect" });
+      socket.drop();
+      const fresh = await nextSocket();
+      const typed = { ...TEXT, text: "typed label", version: 2, versionNonce: 7 };
+      fresh.frame({ ...snapshotOf(tab, { elements: [ON_DISK, typed], appState: {} }), version: 2 });
+      await vi.advanceTimersByTimeAsync(400);
+      vi.useRealTimers();
+      expect(live(board.elements)).toEqual(["label:board label", "on-disk"]);
+      expect(pushedIdsOf(fresh)).toEqual([]);
+    });
+
     // Past the bound the push stays in doubt and holds Source's saves, as at
     // a release with no wait. Back on the board the text is written all the
     // same, naming the version the release left: a push that landed moved
