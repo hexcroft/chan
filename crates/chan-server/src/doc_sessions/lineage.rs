@@ -1508,7 +1508,7 @@ pub(super) mod index {
             self.lock().rows.get(path).map_or(0, |row| row.last_attach)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         pub(crate) fn charged_tail_bytes(&self, path: &str) -> u64 {
             self.lock().rows[path].tail_bytes
         }

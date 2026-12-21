@@ -13468,8 +13468,13 @@ pub(crate) async fn characterization_http_trace(
         .expect("register workspace");
     let workspace = library.open_workspace(root.path()).expect("workspace");
     workspace.write_text("a.md", "base").expect("seed");
-    let stat = workspace.stat("a.md").expect("seed stat");
-    let session = Arc::new(DocSession::new("a.md", "base".into(), &stat, true));
+    let registry = DocRegistry::new();
+    registry.ensure_inventory(&workspace).await;
+    let (guard, pin) = registry.pin_path("a.md").await;
+    let (_, session) = registry
+        .load_guarded(&workspace, "a.md", guard, pin)
+        .await
+        .expect("load document");
     let initial_token = session.http_write_view().disk_mtime_ns;
 
     let precondition_required = outcome(

@@ -758,6 +758,7 @@ mod tests {
             doc.session()
                 .apply_replace("writer", "dirty content")
                 .unwrap();
+            let epoch = doc.session().epoch();
             // An outside reference keeps the swap at its first wait, with the
             // workspace out of its cell, when the request is dropped.
             let route = {
@@ -785,13 +786,16 @@ mod tests {
                     state.try_workspace().map(drop)
                 );
             };
-            let kept = filled.read_text("live.md").unwrap();
+            // Both swaps retain the document history. Save against the
+            // checkpoint the closing flush left on disk.
+            let (kept, stat) = filled.read_text_with_stat("live.md").unwrap();
+            let token = stat.mtime_ns.expect("the flushed file has a time");
             drop(filled);
             let saved = crate::router(state.clone())
                 .oneshot(
                     Request::builder()
                         .method("PUT")
-                        .uri("/api/fs/live.md")
+                        .uri(format!("/api/fs/live.md?expected_mtime_ns={token}"))
                         .header("content-type", "text/plain; charset=utf-8")
                         .body(Body::from("saved"))
                         .unwrap(),
@@ -805,6 +809,13 @@ mod tests {
                 "(the live text in its file, the next save's answer) after the {} whose \
                  request was dropped",
                 if import { "import" } else { "reset" }
+            );
+            let writer = state.doc_sessions.get("live.md").unwrap();
+            assert_eq!(writer.epoch(), epoch);
+            assert_eq!(writer.attach_count(), 0);
+            assert_eq!(
+                state.try_workspace().unwrap().read_text("live.md").unwrap(),
+                "saved"
             );
         }
     }
