@@ -120,6 +120,20 @@ impl WritePreconditions {
     pub(crate) fn names_a_file_token(&self) -> bool {
         self.expected_mtime.is_some() || self.expected_mtime_ns.is_some()
     }
+
+    /// Whether the write names no condition at all: no session object, no
+    /// version, no file token of either kind, no base hash, and it does not
+    /// ask to create only. A document session with a stored history merges
+    /// such a write from its durable baseline, as it merges an edit another
+    /// program made to the file; a partial position or a base hash alone is
+    /// a condition, and too little of one.
+    pub(crate) fn names_nothing(&self) -> bool {
+        self.authority_epoch.is_none()
+            && self.authority_version.is_none()
+            && !self.names_a_file_token()
+            && self.base_sha256.is_none()
+            && !self.if_absent
+    }
 }
 
 /// What the server found at a write's path, under the path's lock, before a

@@ -4268,6 +4268,9 @@ fn session_write_flush_response(
 /// A write to a session with no file time keeps the path guard through
 /// its final judgment. Other writes release it after the identity check
 /// and rely on the session slot and generation through the record step.
+/// A write that names nothing over a session with a stored history is
+/// merged by the session under its io lock, which the session lets go
+/// before the flush below takes it.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4313,6 +4316,7 @@ async fn write_via_session(
     let outcome = match session
         .replace_document(
             workspace,
+            &state.self_writes,
             "$http",
             content,
             preconditions,
@@ -17821,6 +17825,48 @@ mod text_safety_tests {
         let (_page, _, snapshot) = attach_page(&state, "notes/n.md", "reader").await;
         assert_eq!(snapshot["epoch"], id);
         assert_eq!(snapshot["version"], 8);
+    }
+
+    /// A PUT that names no condition over a path with a stored history is
+    /// merged from the history's retained baseline, as an edit another
+    /// program made to the file is: over an unloaded path and over a live
+    /// session alike it answers 200 at the next version of the same history,
+    /// and the file holds the text. Over a live session with no history it
+    /// still misses its precondition (428), and the file stays.
+    #[tokio::test]
+    async fn a_put_naming_nothing_merges_over_a_history_and_is_required_without_one() {
+        for live in [false, true] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let cold = cold_history(&workspace, "n.md");
+            let id = cold().unwrap().0;
+            let _page = if live {
+                Some(attach_page(&state, "n.md", "reader").await)
+            } else {
+                None
+            };
+            let (status, body) = http(&state, "PUT", "/api/fs/n.md", "mine").await;
+            assert_eq!(
+                (
+                    status,
+                    body["authority_epoch"].clone(),
+                    body["authority_version"].clone(),
+                    workspace.read_text("n.md").unwrap()
+                ),
+                (StatusCode::OK, json!(id), json!(8), "mine".to_string()),
+                "live {live}: (status, history, version, file) of {body}"
+            );
+        }
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "same").unwrap();
+        let (_page, _frames, _) = attach_page(&state, "n.md", "reader").await;
+        let (status, body) = http(&state, "PUT", "/api/fs/n.md", "mine").await;
+        assert_eq!(
+            (status, workspace.read_text("n.md").unwrap()),
+            (StatusCode::PRECONDITION_REQUIRED, "same".to_string()),
+            "no history: (status, file) of {body}"
+        );
     }
 
     #[tokio::test]

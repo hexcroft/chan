@@ -2487,6 +2487,104 @@ struct Prepared {
     changes: ChangeSetJson,
 }
 
+/// What the merge of a whole-text write that names nothing was computed
+/// from, read under the state lock with the merge's texts: the lineage
+/// generation, the session object and its head, and the hash of the durable
+/// baseline. The merged text is the write's only while all of them stand,
+/// over a proved file and with no conflict held ([`MergeBase::holds`]).
+struct MergeBase {
+    generation: u64,
+    id: String,
+    version: u64,
+    baseline_hash: u64,
+}
+
+impl MergeBase {
+    fn of(st: &DocState) -> Self {
+        Self {
+            generation: st.generation,
+            id: st.image.id.clone(),
+            version: st.image.version,
+            baseline_hash: st.baseline.content_hash,
+        }
+    }
+
+    /// Whether nothing the merge was computed from moved in `st`.
+    fn holds(&self, st: &DocState) -> bool {
+        st.generation == self.generation
+            && st.image.id == self.id
+            && st.image.version == self.version
+            && st.baseline.content_hash == self.baseline_hash
+            && file_proved(st)
+            && !matches!(st.session_state, SessionState::Conflicted(_))
+    }
+}
+
+/// Whether `st` holds a proved file: a checkpoint of it and the time its
+/// last publication or read left. Only over such a file is the durable
+/// baseline known to be the file's text, the common base a merge of a
+/// whole-text write that names nothing is made from.
+fn file_proved(st: &DocState) -> bool {
+    st.image.checkpoint.is_some() && st.flushed_mtime_ns.is_some()
+}
+
+/// What the later judgments of a whole-text write hold it against beside the
+/// conditions it names ([`DocSession::replace_document`]).
+enum WriteProof {
+    /// A write that names only a file token: the file as a look found it,
+    /// none where no regular file was read ([`DocSession::look_at_file`]).
+    Looked(Option<Checkpoint>),
+    /// A write that names nothing: what its merge was computed from, in
+    /// place of any condition.
+    Merged(MergeBase),
+}
+
+impl WriteProof {
+    /// The look a write that names only a file token is held against.
+    fn looked(&self) -> Option<&Checkpoint> {
+        match self {
+            Self::Looked(file) => file.as_ref(),
+            Self::Merged(_) => None,
+        }
+    }
+
+    /// Whether the record slot leaves the write standing. A merged text does
+    /// not stand over an intent that may have been published, which may have
+    /// put bytes in the file that no baseline names, nor over a slot that
+    /// owes a look, whose file is not proved on stable storage.
+    fn admitted_by(&self, slot: &RecordSlot) -> bool {
+        match self {
+            Self::Looked(_) => true,
+            Self::Merged(_) => {
+                !slot.look_owed && slot.intent_note() != Some(IntentNote::MaybePublished)
+            }
+        }
+    }
+}
+
+/// What the merge of a whole-text write that names nothing answers
+/// ([`DocSession::merge_whole_text`]).
+enum WholeTextMerge {
+    /// Refused with this outcome under the session object `epoch`, nothing
+    /// of the write taken.
+    Refused {
+        outcome: HttpReplaceOutcome,
+        epoch: String,
+    },
+    /// The text to record and what it was merged from: the session's own
+    /// text where the write changes nothing.
+    Merged { text: String, base: MergeBase },
+}
+
+/// The answer a whole-text write gets whose base moved under it, or that
+/// cannot be taken over what the session holds.
+fn stale_outcome(st: &DocState) -> HttpReplaceOutcome {
+    HttpReplaceOutcome::Stale {
+        current_version: st.image.version,
+        disk_mtime_ns: st.flushed_mtime_ns,
+    }
+}
+
 /// What a disk fold is computed from: the authority's version, the durable
 /// baseline and the dirty flag. A fold computed off the state lock is
 /// committed only while the session still holds all three.
@@ -5336,6 +5434,8 @@ impl DocSession {
         Ok(())
     }
 
+    /// [`Self::replace_document`], its answer without the session object,
+    /// with a self-write note of its own for a settlement's publication.
     #[cfg(test)]
     async fn apply_http_replace(
         self: &Arc<Self>,
@@ -5349,6 +5449,7 @@ impl DocSession {
         let result = self
             .replace_document(
                 workspace,
+                &SelfWrites::new(),
                 client_id,
                 new_text,
                 preconditions,
@@ -5408,6 +5509,27 @@ impl DocSession {
     /// [`HttpWriteError::Unrecorded`] and nothing else, whatever the third
     /// judgment found, since the store may hold the write.
     ///
+    /// An equal text is taken at 3 whatever moved since 1, a rotation of the
+    /// history included: it changes nothing. A changed one is stale there
+    /// once the history's generation moved.
+    ///
+    /// Over a session with a stored history, a write that names only a file
+    /// token is held against the file as a look at it finds it
+    /// ([`Self::check_history`]): one look before 1, and another once the slot
+    /// is held and repaired at 2, which 3 and 5 hold it against. Another
+    /// program can rewrite the file while the write diffs and put its time
+    /// back, which the session's token does not show.
+    ///
+    /// Over a session with a stored history, a write that names nothing at
+    /// all ([`WritePreconditions::names_nothing`]) is merged before 1, as an
+    /// edit another program made to the file is ([`Self::merge_whole_text`]),
+    /// under the session's io lock, which is held until this returns and so
+    /// is let go before the route's flush takes it. The merged text is then
+    /// the write's text, and 1, 3 and 5 hold it, in place of any condition,
+    /// against what the merge was computed from ([`MergeBase`]); 3 and 5 also
+    /// against an intent maybe published and a look owed
+    /// ([`WriteProof::admitted_by`]). The merge is not made again.
+    ///
     /// A write that names no file token, the session holding no file time,
     /// is held against what its route found at the path
     /// ([`WritePreconditions::at_path`]), whatever else it names (its version
@@ -5453,9 +5575,11 @@ impl DocSession {
     /// path's lock orders it with any other write that recreates the file,
     /// and a write applied here would give the session text the file lacks
     /// while that other write publishes the path, or answer 200 over no file.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_document(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
         client_id: &str,
         new_text: &str,
         preconditions: WritePreconditions,
@@ -5472,27 +5596,35 @@ impl DocSession {
         } else {
             new_text
         };
+        // Whether, over a session that is `persisted`, the write is held
+        // against the file as a look at it finds it.
+        let looks_at_the_file = |persisted: bool| {
+            persisted
+                && preconditions.names_a_file_token()
+                && preconditions.authority_epoch.is_none()
+                && preconditions.authority_version.is_none()
+        };
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
-        let file = if persisted
-            && preconditions.names_a_file_token()
-            && preconditions.authority_epoch.is_none()
-            && preconditions.authority_version.is_none()
-        {
-            let (ws, path) = (Arc::clone(workspace), self.path.clone());
-            tokio::task::spawn_blocking(move || match ws.look(&path) {
-                Look::Present(file) => Some(Checkpoint {
-                    version: None,
-                    mtime_ns: file.stat().mtime_ns.map(|ns| ns.to_string()),
-                    size: file.stat().size,
-                    sha256: lower_hex(&file.sha256()),
-                }),
-                _ => None,
-            })
-            .await
-            .ok()
-            .flatten()
+        let merged;
+        let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
+            let io = self.lock_io().await;
+            let (answer, io) = self
+                .merge_whole_text(workspace, self_writes, new_text, editors, io)
+                .await;
+            match answer? {
+                WholeTextMerge::Refused { outcome, epoch } => {
+                    return Ok(DocReplaceOutcome::Refused { outcome, epoch });
+                }
+                WholeTextMerge::Merged { text, base } => {
+                    merged = text;
+                    (merged.as_str(), Some(WriteProof::Merged(base)), Some(io))
+                }
+            }
+        } else if looks_at_the_file(persisted) {
+            let file = self.look_at_file(workspace).await;
+            (new_text, Some(WriteProof::Looked(file)), None)
         } else {
-            None
+            (new_text, None, None)
         };
         let (generation, version, authority) = {
             let st = self.lock_state();
@@ -5502,7 +5634,7 @@ impl DocSession {
                 &preconditions,
                 editors,
                 persisted,
-                file.as_ref(),
+                proof.as_ref(),
             )? {
                 return Ok(DocReplaceOutcome::Refused {
                     outcome,
@@ -5555,6 +5687,24 @@ impl DocSession {
         // Freeze this decision before issuing the step. Its own publication
         // can be the first one to put the path in the index.
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
+        // The file a write that names only a file token is held against is
+        // looked at again, with the slot held: the look before the first
+        // judgment is as old as the diff, and another program can rewrite
+        // the file meanwhile and put its time back.
+        let proof = match proof {
+            Some(WriteProof::Merged(base)) => Some(WriteProof::Merged(base)),
+            _ if looks_at_the_file(persisted) => {
+                let file = self.look_at_file(workspace).await;
+                if Instant::now() >= deadline {
+                    let fault = held.slot.fault.clone();
+                    let missed =
+                        NotRecorded::new("the deadline passed before the write's step", fault);
+                    return Err(self.unrecorded(missed));
+                }
+                Some(WriteProof::Looked(file))
+            }
+            _ => None,
+        };
         let job = {
             let st = self.lock_state();
             if let Some(outcome) = self.http_replace_refusal(
@@ -5563,16 +5713,17 @@ impl DocSession {
                 &preconditions,
                 editors,
                 persisted,
-                file.as_ref(),
+                proof.as_ref(),
             )? {
                 return Ok(DocReplaceOutcome::Refused {
                     outcome,
                     epoch: st.image.id.clone(),
                 });
             }
+            let changed = new_text != st.text;
             // A changed write at this exact position carries the standing
             // intent in its record. A retry cannot claim that intent landed.
-            let carries_intent = new_text != st.text
+            let carries_intent = changed
                 && preconditions.authority_epoch.as_deref() == Some(st.image.id.as_str())
                 && preconditions.authority_version == Some(st.image.version);
             let unresolved = held
@@ -5580,16 +5731,21 @@ impl DocSession {
                 .intent
                 .as_ref()
                 .is_some_and(|intent| intent.note == IntentNote::MaybePublished);
-            if st.generation != generation || (unresolved && !carries_intent) {
+            // An equal text changes nothing, so it is taken whatever moved
+            // since the first judgment, a rotation of the history included;
+            // only an unresolved publication, like a conflict above, comes
+            // before it.
+            let moved = st.generation != generation
+                || proof
+                    .as_ref()
+                    .is_some_and(|proof| !proof.admitted_by(&held.slot));
+            if (changed && moved) || (unresolved && !carries_intent) {
                 return Ok(DocReplaceOutcome::Refused {
-                    outcome: HttpReplaceOutcome::Stale {
-                        current_version: st.image.version,
-                        disk_mtime_ns: st.flushed_mtime_ns,
-                    },
+                    outcome: stale_outcome(&st),
                     epoch: st.image.id.clone(),
                 });
             }
-            if new_text == st.text {
+            if !changed {
                 return Ok(DocReplaceOutcome::applied(&st));
             }
             let changes = match prepared {
@@ -5668,11 +5824,14 @@ impl DocSession {
             &preconditions,
             editors,
             persisted,
-            file.as_ref(),
+            proof.as_ref(),
         );
         if !matches!(judged, Ok(None))
             || st.generation != generation
             || st.image.version != version
+            || proof
+                .as_ref()
+                .is_some_and(|proof| !proof.admitted_by(&held.slot))
             || Instant::now() >= deadline
         {
             // The step is in the store and the write is not committed.
@@ -5699,10 +5858,37 @@ impl DocSession {
         HttpWriteError::Unrecorded
     }
 
+    /// The answer an HTTP replacement gets from the session's lifecycle
+    /// alone: frozen editors, a close that took it, a removed file, a
+    /// retained conflict. None where none of them refuses it.
+    fn lifecycle_refusal(&self, st: &DocState, editors: &Freezes) -> Option<HttpReplaceOutcome> {
+        if editors.held() {
+            return Some(HttpReplaceOutcome::Frozen);
+        }
+        // A close took this session: it takes and writes nothing.
+        if self.closed.load(Ordering::SeqCst) {
+            return Some(HttpReplaceOutcome::Closed);
+        }
+        if matches!(st.session_state, SessionState::Removed) {
+            return Some(HttpReplaceOutcome::Removed);
+        }
+        if let SessionState::Conflicted(conflict) = &st.session_state {
+            return Some(HttpReplaceOutcome::Conflicted {
+                disk_mtime_ns: conflict.disk_mtime_ns,
+                disk_side: conflict.disk_side(),
+            });
+        }
+        None
+    }
+
     /// The answer an HTTP replacement gets from the session as it stands
-    /// without touching the authority: frozen editors, a close that took it,
-    /// a removed file, a retained conflict, preconditions that do not hold,
-    /// or a text past the write budget. None lets it apply.
+    /// without touching the authority: its lifecycle
+    /// ([`Self::lifecycle_refusal`]), a merged text whose base moved, the
+    /// preconditions that do not hold, or a text past the write budget. None
+    /// lets it apply. `proof` is what the write is held against beside its
+    /// conditions: the look at the file of a write that names only a file
+    /// token, or the base of a merged one, which stands in place of any
+    /// condition.
     fn http_replace_refusal(
         &self,
         st: &DocState,
@@ -5710,23 +5896,18 @@ impl DocSession {
         preconditions: &WritePreconditions,
         editors: &Freezes,
         persisted: bool,
-        file: Option<&Checkpoint>,
+        proof: Option<&WriteProof>,
     ) -> Result<Option<HttpReplaceOutcome>, ApplyError> {
-        if editors.held() {
-            return Ok(Some(HttpReplaceOutcome::Frozen));
+        if let Some(outcome) = self.lifecycle_refusal(st, editors) {
+            return Ok(Some(outcome));
         }
-        // A close took this session: it takes and writes nothing.
-        if self.closed.load(Ordering::SeqCst) {
-            return Ok(Some(HttpReplaceOutcome::Closed));
-        }
-        if matches!(st.session_state, SessionState::Removed) {
-            return Ok(Some(HttpReplaceOutcome::Removed));
-        }
-        if let SessionState::Conflicted(conflict) = &st.session_state {
-            return Ok(Some(HttpReplaceOutcome::Conflicted {
-                disk_mtime_ns: conflict.disk_mtime_ns,
-                disk_side: conflict.disk_side(),
-            }));
+        let content_equal = new_text == st.text;
+        let merged = match proof {
+            Some(WriteProof::Merged(base)) if !content_equal => Some(base),
+            _ => None,
+        };
+        if merged.is_some_and(|base| !base.holds(st)) {
+            return Ok(Some(stale_outcome(st)));
         }
         if st.flushed_mtime_ns.is_none() && !preconditions.names_a_file_token() {
             if let PathLook::File { mtime_ns } = preconditions.at_path {
@@ -5736,7 +5917,6 @@ impl DocSession {
                 }));
             }
         }
-        let content_equal = new_text == st.text;
         let fenced = st
             .snapshot_fence
             .is_some_and(|at| preconditions.arrived.is_some_and(|arrived| arrived <= at));
@@ -5750,8 +5930,15 @@ impl DocSession {
         let base_matches = preconditions
             .base_sha256
             .map(|base| chan_workspace::loaded_text_sha256(&st.text) == base);
-        let checked = if persisted && !content_equal {
-            Self::check_history(st, preconditions, base_matches, file)
+        let checked = if merged.is_some() {
+            Ok(())
+        } else if persisted && !content_equal {
+            Self::check_history(
+                st,
+                preconditions,
+                base_matches,
+                proof.and_then(WriteProof::looked),
+            )
         } else {
             check_write_preconditions_based(
                 st.flushed_mtime_ns,
@@ -5836,6 +6023,113 @@ impl DocSession {
             return Err(Conflict);
         }
         check_write_preconditions_based(st.flushed_mtime_ns, None, false, None, requested)
+    }
+
+    /// The file at this session's path as a look at it finds it, read on the
+    /// blocking pool: its time, size and raw SHA-256, which a write that
+    /// names only a file token is held against ([`Self::check_history`]).
+    /// None where no regular file was read, or the blocking task failed.
+    async fn look_at_file(&self, workspace: &Arc<Workspace>) -> Option<Checkpoint> {
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        tokio::task::spawn_blocking(move || match ws.look(&path) {
+            Look::Present(file) => Some(Checkpoint {
+                version: None,
+                mtime_ns: file.stat().mtime_ns.map(|ns| ns.to_string()),
+                size: file.stat().size,
+                sha256: lower_hex(&file.sha256()),
+            }),
+            _ => None,
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Merge a whole-text write that names nothing, `incoming` (its line
+    /// ends LF), into this session, as an edit another program made to the
+    /// file is merged: three ways, from the durable baseline, with the
+    /// authority. Runs under the io lock's guard `io`, which the caller took
+    /// and gets back, so that no flush, reconcile or settlement moves the
+    /// file, the baseline or an intent until the caller lets it go. Answers
+    /// the text to record and what it was merged from, or the refusal;
+    /// nothing of the session changes here but what a settlement changes.
+    ///
+    /// 1. A standing flush intent is settled first ([`settle_first`]).
+    /// 2. Under the state lock, the session's lifecycle refuses the write as
+    ///    it refuses every whole-text write ([`Self::lifecycle_refusal`]). An
+    ///    intent that still stands (its publication unknown, or published
+    ///    with its settlement owed) refuses it as stale: the file may hold
+    ///    bytes no baseline names. The session's own text is the text to
+    ///    record, unmerged. Over a file that is not proved ([`file_proved`])
+    ///    the write is stale: the baseline is not known to be the file's
+    ///    text, and a merge from it could undo an edit the file holds.
+    /// 3. Off the state lock, on the blocking pool with `io` owned by the
+    ///    job: the merge ([`merge_text_snapshots`]), its line ends folded as
+    ///    a disk fold's are. Overlapping edits, no usable common base or a
+    ///    merge past its budget refuse the write as stale, and its text is
+    ///    never taken as the file's. A merged text over the write limit read
+    ///    with the base is too large.
+    async fn merge_whole_text(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        incoming: &str,
+        editors: &Freezes,
+        mut io: IoGuard,
+    ) -> (Result<WholeTextMerge, HttpWriteError>, IoGuard) {
+        let mut settled = Settle::Gone;
+        if self.lock_state().intent_outstanding
+            && !editors.held()
+            && !self.closed.load(Ordering::SeqCst)
+        {
+            (settled, io) = settle_first(self, workspace, self_writes, io).await;
+        }
+        let (base, authority, baseline, limit) = {
+            let st = self.lock_state();
+            let refused = match self.lifecycle_refusal(&st, editors) {
+                Some(outcome) => Some(outcome),
+                None if settled.stands() => Some(stale_outcome(&st)),
+                None => None,
+            };
+            if let Some(outcome) = refused {
+                let epoch = st.image.id.clone();
+                return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+            }
+            let base = MergeBase::of(&st);
+            if incoming == st.text {
+                let text = st.text.clone();
+                return (Ok(WholeTextMerge::Merged { text, base }), io);
+            }
+            if !file_proved(&st) {
+                let (outcome, epoch) = (stale_outcome(&st), st.image.id.clone());
+                return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+            }
+            (
+                base,
+                st.text.clone(),
+                st.baseline.content.clone(),
+                st.write_limit(),
+            )
+        };
+        let incoming = incoming.to_owned();
+        let (merged, io) = self
+            .off_lock_held(io, move || {
+                merge_text_snapshots(&baseline, &authority, &incoming, DiffBudget::OffLock)
+                    .map(normalize_lf)
+            })
+            .await;
+        // A job that failed merged nothing, as a merge with no result.
+        let Some(text) = merged.flatten() else {
+            let st = self.lock_state();
+            let (outcome, epoch) = (stale_outcome(&st), st.image.id.clone());
+            return (Ok(WholeTextMerge::Refused { outcome, epoch }), io);
+        };
+        if text.len() as u64 > limit {
+            let bytes = text.len() as u64;
+            let too_large = ApplyError::DocTooLarge { bytes, limit };
+            return (Err(HttpWriteError::Apply(too_large)), io);
+        }
+        (Ok(WholeTextMerge::Merged { text, base }), io)
     }
 
     /// Diff `new` against the authority text `authority` read at `version`
@@ -42865,6 +43159,529 @@ mod tests {
                 ),
                 "(the write's step held, the write answered by its deadline, its answer, the \
                  text, the page's frames, marked)"
+            );
+        }
+    }
+
+    // ---- whole-text writes held against the file, and merged --------------
+
+    mod whole_text_merge {
+        #[cfg(unix)]
+        use super::flush_intent::{flush_alone, note, pushed, At, WriterSeam};
+        use super::*;
+
+        /// A write's answer as a test compares it.
+        fn answer(written: Result<HttpReplaceOutcome, HttpWriteError>) -> String {
+            match written {
+                Ok(HttpReplaceOutcome::Applied { version }) => format!("applied at {version}"),
+                Ok(HttpReplaceOutcome::Stale { .. }) => "stale".to_string(),
+                Ok(HttpReplaceOutcome::PreconditionRequired { .. }) => "required".to_string(),
+                Ok(_) => "another answer".to_string(),
+                Err(error) => format!("{error:?}"),
+            }
+        }
+
+        /// What `session`'s whole-text write of `text` under `preconditions`
+        /// answers, as [`answer`] gives it.
+        async fn write(
+            fx: &Fixture,
+            session: &Arc<DocSession>,
+            text: &str,
+            preconditions: WritePreconditions,
+        ) -> String {
+            answer(
+                session
+                    .apply_http_replace(
+                        &fx.workspace,
+                        "$http",
+                        text,
+                        preconditions,
+                        fx.registry.freezes(),
+                        fx.registry.write_deadline_length(),
+                    )
+                    .await,
+            )
+        }
+
+        /// The updates of `st`'s log by `client`.
+        fn logged_by(st: &DocState, client: &str) -> usize {
+            st.tail
+                .entries
+                .iter()
+                .filter(|entry| entry.client_id == client)
+                .count()
+        }
+
+        /// What the file `name` of `fx` holds, byte for byte.
+        fn file_of(fx: &Fixture, name: &str) -> String {
+            std::fs::read_to_string(fx.root.path().join(name)).unwrap()
+        }
+
+        /// `fx`'s session of `a.md`, whose file holds `text`, loaded over a
+        /// stored history at version 7 whose checkpoint is that file: a
+        /// persisted session, clean at its checkpoint. With a page's handle on
+        /// it and its frames, drained.
+        async fn at_checkpoint(
+            fx: &Fixture,
+            text: &str,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            let stat = fx.workspace.stat("a.md").unwrap();
+            seed_cold_checkpoint(&fx.workspace, "a.md", text.as_bytes(), stat.mtime_ns, 7);
+            let (handle, mut frames) = attach(fx, "a.md", "w1", None).await;
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let loaded = {
+                let st = session.lock_state();
+                (
+                    session.history_pin.is_some() && session.histories.persisted("a.md"),
+                    st.image.version,
+                    st.image.checkpoint.as_ref().and_then(|proof| proof.version),
+                    matches!(st.session_state, SessionState::Clean),
+                    st.flushed_mtime_ns.is_some(),
+                )
+            };
+            assert_eq!(
+                loaded,
+                (true, 7, Some(7), true, true),
+                "fixture: (persisted, head, the checkpoint's version, clean, a file time)"
+            );
+            (handle, frames, session)
+        }
+
+        /// A write that names only a file token is held against the file as
+        /// a look finds it once the write has diffed and holds the record
+        /// slot: another program that rewrites the file while the write
+        /// diffs, putting its time back, makes the write stale, and nothing
+        /// of it is applied. Over a file whose line ends are LF, whose
+        /// baseline the session holds byte for byte, and over one whose line
+        /// ends are CRLF, whose baseline it does not.
+        #[tokio::test]
+        async fn a_file_token_write_is_held_against_the_file_after_its_diff() {
+            let mut seen = Vec::new();
+            let mut expected = Vec::new();
+            for (ends, text, theirs) in [
+                ("LF", "one\ntwo\n", "one\nTWO\n"),
+                ("CRLF", "one\r\ntwo\r\n", "one\r\nTWO\r\n"),
+            ] {
+                let fx = Arc::new(fixture(&[("a.md", text)]));
+                let (_handle, mut frames, session) = at_checkpoint(&fx, text).await;
+                let (token, verbatim) = {
+                    let st = session.lock_state();
+                    (st.flushed_mtime_ns.unwrap(), st.baseline.verbatim)
+                };
+                let other = Arc::clone(&fx);
+                let mut rewritten = false;
+                on_off_lock_diff(&session, move |_| {
+                    if !std::mem::replace(&mut rewritten, true) {
+                        other.external_write_keeping_mtime("a.md", theirs, token);
+                    }
+                });
+                let preconditions = WritePreconditions {
+                    expected_mtime_ns: Some(token),
+                    ..WritePreconditions::default()
+                };
+                let written = write(&fx, &session, "mine\n", preconditions).await;
+                let st = session.lock_state();
+                seen.push((
+                    ends,
+                    verbatim,
+                    written,
+                    st.text.clone(),
+                    st.image.version,
+                    logged_by(&st, "$http"),
+                    drain(&mut frames).len(),
+                    file_of(&fx, "a.md"),
+                ));
+                expected.push((
+                    ends,
+                    ends == "LF",
+                    "stale".to_string(),
+                    "one\ntwo\n".to_string(),
+                    7,
+                    0,
+                    0,
+                    theirs.to_string(),
+                ));
+            }
+            assert_eq!(
+                seen, expected,
+                "(line ends, baseline verbatim, the write, text, head, $http updates, frames, file)"
+            );
+        }
+
+        /// A write that names nothing over a clean session at its checkpoint
+        /// is merged from the baseline, which is the session's text: it
+        /// applies at the next version of the same history as one `$http`
+        /// update, and the session's flush writes it to the file.
+        #[tokio::test]
+        async fn a_write_naming_nothing_over_a_clean_session_applies_and_is_flushed() {
+            let fx = fixture(&[("a.md", "one\ntwo\n")]);
+            let (_handle, _frames, session) = at_checkpoint(&fx, "one\ntwo\n").await;
+            let epoch = session.epoch();
+            let written = write(&fx, &session, "one\nTWO\n", WritePreconditions::default()).await;
+            let applied = {
+                let st = session.lock_state();
+                (
+                    st.image.id.clone(),
+                    st.text.clone(),
+                    logged_by(&st, "$http"),
+                )
+            };
+            let flushed = flush_session(&session, &fx.workspace, &fx.self_writes).await;
+            assert_eq!(
+                (written, applied, flushed, file_of(&fx, "a.md")),
+                (
+                    "applied at 8".to_string(),
+                    (epoch, "one\nTWO\n".to_string(), 1),
+                    true,
+                    "one\nTWO\n".to_string()
+                ),
+                "(the write, (history, text, $http updates), flushed, file)"
+            );
+        }
+
+        /// `fx`'s session of `a.md` at its checkpoint over `base`, after a
+        /// page's push at the head turned its first line `one` into `ONE`:
+        /// text its file lacks, over the baseline `base`.
+        async fn with_unwritten_one(
+            fx: &Fixture,
+            base: &str,
+        ) -> (DocAttachHandle, Arc<DocSession>) {
+            let (handle, _frames, session) = at_checkpoint(fx, base).await;
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    7,
+                    None,
+                    vec![update("c1", json!([[3, "ONE"], base.len() - 3]))],
+                )
+                .await;
+            assert_eq!(
+                (
+                    pushed.is_ok(),
+                    session.lock_state().session_state.is_dirty()
+                ),
+                (true, true),
+                "fixture: (the push, unwritten text)"
+            );
+            (handle, session)
+        }
+
+        /// A write that names nothing over a session holding an edit its file
+        /// lacks is merged three ways from the baseline: an edit of another
+        /// line keeps both, as one `$http` update, with the baseline and the
+        /// file as they were until the flush writes the merged text.
+        #[tokio::test]
+        async fn a_write_naming_nothing_of_another_line_merges_with_unwritten_text() {
+            let base = "one\ntwo\nthree\n";
+            let fx = fixture(&[("a.md", base)]);
+            let (_handle, session) = with_unwritten_one(&fx, base).await;
+            let written = write(
+                &fx,
+                &session,
+                "one\ntwo\nTHREE\n",
+                WritePreconditions::default(),
+            )
+            .await;
+            let applied = {
+                let st = session.lock_state();
+                (
+                    st.text.clone(),
+                    logged_by(&st, "$http"),
+                    st.baseline.content.clone(),
+                    file_of(&fx, "a.md"),
+                )
+            };
+            let flushed = flush_session(&session, &fx.workspace, &fx.self_writes).await;
+            assert_eq!(
+                (
+                    written,
+                    applied,
+                    flushed,
+                    file_of(&fx, "a.md"),
+                    session.lock_state().baseline.content.clone()
+                ),
+                (
+                    "applied at 9".to_string(),
+                    (
+                        "ONE\ntwo\nTHREE\n".to_string(),
+                        1,
+                        base.to_string(),
+                        base.to_string()
+                    ),
+                    true,
+                    "ONE\ntwo\nTHREE\n".to_string(),
+                    "ONE\ntwo\nTHREE\n".to_string()
+                ),
+                "(the write, (text, $http updates, baseline, file), flushed, file, baseline)"
+            );
+        }
+
+        /// A write that names nothing over a session holding an edit its file
+        /// lacks, whose text edits the same characters, is stale: the text,
+        /// the head, the baseline and the file stay as they were.
+        #[tokio::test]
+        async fn a_write_naming_nothing_of_the_same_line_as_unwritten_text_is_stale() {
+            let base = "one\ntwo\nthree\n";
+            let fx = fixture(&[("a.md", base)]);
+            let (_handle, session) = with_unwritten_one(&fx, base).await;
+            let written = write(
+                &fx,
+                &session,
+                "uno\ntwo\nthree\n",
+                WritePreconditions::default(),
+            )
+            .await;
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    written,
+                    st.text.as_str(),
+                    st.image.version,
+                    logged_by(&st, "$http"),
+                    st.baseline.content.as_str(),
+                    file_of(&fx, "a.md")
+                ),
+                (
+                    "stale".to_string(),
+                    "ONE\ntwo\nthree\n",
+                    8,
+                    0,
+                    base,
+                    base.to_string()
+                ),
+                "(the write, text, head, $http updates, baseline, file)"
+            );
+        }
+
+        /// A write that names nothing and holds the session's own text, as it
+        /// is or with CRLF line ends, is taken with no update, at the head it
+        /// found.
+        #[tokio::test]
+        async fn a_write_naming_nothing_of_the_sessions_own_text_takes_no_update() {
+            let fx = fixture(&[("a.md", "one\ntwo\n")]);
+            let (_handle, mut frames, session) = at_checkpoint(&fx, "one\ntwo\n").await;
+            let mut answers = Vec::new();
+            for text in ["one\ntwo\n", "one\r\ntwo\r\n"] {
+                answers.push(write(&fx, &session, text, WritePreconditions::default()).await);
+            }
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    answers,
+                    st.image.version,
+                    logged_by(&st, "$http"),
+                    drain(&mut frames).len()
+                ),
+                (vec!["applied at 7".to_string(); 2], 7, 0, 0),
+                "(the writes, head, $http updates, frames)"
+            );
+        }
+
+        /// A write that names nothing over a session whose file is not
+        /// proved (it holds no checkpoint) is stale, and changes nothing.
+        #[tokio::test]
+        async fn a_write_naming_nothing_needs_a_proved_file() {
+            let fx = fixture(&[("a.md", "one\n")]);
+            let (_handle, _frames, session) = at_checkpoint(&fx, "one\n").await;
+            session.lock_state().image.checkpoint = None;
+            let written = write(&fx, &session, "two\n", WritePreconditions::default()).await;
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    written,
+                    st.text.as_str(),
+                    st.image.version,
+                    logged_by(&st, "$http")
+                ),
+                ("stale".to_string(), "one\n", 7, 0),
+                "(the write, text, head, $http updates)"
+            );
+        }
+
+        /// An update that lands while a write that names nothing diffs, after
+        /// its merge, moves what the merge was computed from: the write is
+        /// stale, the update stays, and no `$http` update is logged.
+        #[tokio::test]
+        async fn a_write_naming_nothing_is_stale_once_an_update_lands_after_its_merge() {
+            let fx = fixture(&[("a.md", "one\ntwo\nthree\n")]);
+            let (_handle, _frames, session) = at_checkpoint(&fx, "one\ntwo\nthree\n").await;
+            let mut landed = false;
+            on_off_lock_diff(&session, move |session| {
+                if !std::mem::replace(&mut landed, true) {
+                    session
+                        .apply_replace("peer", "one\ntwo\nthree\nfour\n")
+                        .unwrap();
+                }
+            });
+            let written = write(
+                &fx,
+                &session,
+                "one\nTWO\nthree\n",
+                WritePreconditions::default(),
+            )
+            .await;
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    written,
+                    st.text.as_str(),
+                    logged_by(&st, "peer"),
+                    logged_by(&st, "$http")
+                ),
+                ("stale".to_string(), "one\ntwo\nthree\nfour\n", 1, 0),
+                "(the write, text, the peer's updates, $http updates)"
+            );
+        }
+
+        /// Over a persisted session a write that names part of a position
+        /// (its version alone, its history alone) or a base hash alone misses
+        /// its precondition: only a write that names nothing at all is
+        /// merged.
+        #[tokio::test]
+        async fn a_partial_position_or_a_base_hash_alone_misses_its_precondition() {
+            let fx = fixture(&[("a.md", "one\n")]);
+            let (_handle, _frames, session) = at_checkpoint(&fx, "one\n").await;
+            let mut answers = Vec::new();
+            for preconditions in [
+                WritePreconditions {
+                    authority_version: Some(7),
+                    ..WritePreconditions::default()
+                },
+                WritePreconditions {
+                    authority_epoch: Some(session.epoch()),
+                    ..WritePreconditions::default()
+                },
+                WritePreconditions {
+                    base_sha256: Some(chan_workspace::loaded_text_sha256("one\n")),
+                    ..WritePreconditions::default()
+                },
+            ] {
+                answers.push(write(&fx, &session, "two\n", preconditions).await);
+            }
+            assert_eq!(
+                (answers, session.http_read_view().content),
+                (vec!["required".to_string(); 3], "one\n".to_string()),
+                "(a version alone, a history alone, a base hash alone; the text)"
+            );
+        }
+
+        /// `fx`'s session of `name`, whose file holds `hello`, after a push of
+        /// `X` and a flush the writer answered `Unknown` at its publication
+        /// call: the file still holds `hello` and the intent is maybe
+        /// published. With the handle and the spent seam.
+        #[cfg(unix)]
+        async fn maybe_published(
+            fx: &Fixture,
+            name: &'static str,
+        ) -> (DocAttachHandle, Arc<DocSession>, WriterSeam) {
+            let (handle, _frames, session) = pushed(fx, name, false).await;
+            let seam = WriterSeam::new(fx, name, At::Publish, false);
+            let flushed = flush_alone(&session, fx).await;
+            assert_eq!(
+                (flushed, note(&session), session.histories.persisted(name)),
+                (false, Some(IntentNote::MaybePublished), true),
+                "fixture: (flushed, the note, persisted)"
+            );
+            (handle, session, seam)
+        }
+
+        /// A write that names nothing settles the session's maybe-published
+        /// intent before it merges. One the settlement publishes leaves the
+        /// session clean at the intent's version, and the write merges over
+        /// it; one whose publication is answered `Unknown` again still stands,
+        /// and the write is stale with the text as it was.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_naming_nothing_settles_a_maybe_published_intent_first() {
+            let mut seen = Vec::new();
+            for (name, again) in [("settled.md", false), ("stands.md", true)] {
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, session, _first) = maybe_published(&fx, name).await;
+                let _second = again.then(|| WriterSeam::new(&fx, name, At::Publish, false));
+                let written = write(&fx, &session, "Jello", WritePreconditions::default()).await;
+                seen.push((
+                    name,
+                    written,
+                    session.http_read_view().content,
+                    note(&session),
+                    file_of(&fx, name),
+                ));
+            }
+            let row = |name: &'static str,
+                       written: &str,
+                       text: &str,
+                       note: Option<IntentNote>,
+                       file: &str| {
+                (
+                    name,
+                    written.to_string(),
+                    text.to_string(),
+                    note,
+                    file.to_string(),
+                )
+            };
+            assert_eq!(
+                seen,
+                [
+                    row("settled.md", "applied at 2", "Jello", None, "helloX"),
+                    row(
+                        "stands.md",
+                        "stale",
+                        "helloX",
+                        Some(IntentNote::MaybePublished),
+                        "hello"
+                    ),
+                ],
+                "(file, the write, text, the note, file's bytes)"
+            );
+        }
+
+        /// An equal text, a stale retry's included, is taken when a rotation
+        /// of the history lands between the write's first judgment and its
+        /// second: applied at the new history's head, with no update.
+        #[tokio::test]
+        async fn an_equal_text_is_taken_across_a_rotation_of_its_history() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let old = session.epoch();
+            let preconditions = current_preconditions(&session);
+            let slot = session.hold_slot().await;
+            let mut writing = std::pin::pin!(session.apply_http_replace(
+                &fx.workspace,
+                "$http",
+                "hello",
+                preconditions,
+                fx.registry.freezes(),
+                GATE_BOUND,
+            ));
+            assert!(
+                futures::poll!(writing.as_mut()).is_pending(),
+                "fixture: past its first judgment the write waits for the slot"
+            );
+            drop(
+                session
+                    .rotate(&fx.workspace, slot, None)
+                    .await
+                    .expect("fixture: the rotation"),
+            );
+            let written = answer(writing.await);
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    written,
+                    st.image.id != old,
+                    st.image.version,
+                    st.tail.entries.len()
+                ),
+                ("applied at 0".to_string(), true, 0, 0),
+                "(the write, a new history, its head, updates logged)"
             );
         }
     }
