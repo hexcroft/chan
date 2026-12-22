@@ -6244,8 +6244,14 @@ async function discardEmptyFileOnClose(tab: FileTab): Promise<EmptyFileDiscard> 
     // nothing and answers 503, as every 503 of this route removes nothing:
     // the file is kept and the tab still closes. The delete is not sent
     // again, since the file was empty and keeping it loses nothing.
+    //
+    // The route also answers 503 `path_busy` while another operation holds the path for a moment, which says nothing of the workspace closing, so the line names the path's being busy instead.
     if (e instanceof ApiError && e.status === 503) {
-      notify(`Closed ${name} without deleting the file: the workspace is closing or being reset`);
+      notify(
+        apiErrorCode(e) === "path_busy"
+          ? `Closed ${name} without deleting the file: the path is busy`
+          : `Closed ${name} without deleting the file: the workspace is closing or being reset`,
+      );
       return "kept";
     }
     // A file already gone is as discarded.
