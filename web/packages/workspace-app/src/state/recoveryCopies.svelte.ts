@@ -515,6 +515,14 @@ export function onLifetimeChange(listener: (event: LifetimeEvent, lifetime: stri
   return () => lifetimeListeners.delete(listener);
 }
 
+/// Tells `l`'s listeners of `event`, one at a time while `l` lives: a listener may close its tab, and from the lifetime's end no later listener hears of it but its end. A fresh lifetime of the same tab may start in that turn, and nothing told after the end is its own.
+function tellLifetime(l: Lifetime, event: LifetimeEvent): void {
+  for (const listener of lifetimeListeners) {
+    if (l.ended) return;
+    listener(event, l.id);
+  }
+}
+
 function tick(lifetime: string): void {
   statusTicks.set(lifetime, (statusTicks.get(lifetime) ?? 0) + 1);
 }
@@ -699,9 +707,11 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   l.awaitingSuccessor.clear();
   // Only a copy that holds the replica whole may tell the hub its revision is stored: a text copy cannot be resumed.
   if (form === "full" && bound !== null && r !== null) bound.hub.applyStep(markRecoveryStored(bound.hub.replica(), r.revision));
+  // A listener of the hub's step may have closed the tab: the lifetime's end already removed what this copy supersedes, and nothing more is written or told for it.
+  if (l.ended) return true;
   removeSuperseded(l);
   tick(l.id);
-  for (const listener of lifetimeListeners) listener("stored", l.id);
+  tellLifetime(l, "stored");
   return true;
 }
 
@@ -1551,6 +1561,8 @@ export function adoptClaimHold(lifetime: string, id: string, hold: Hold, source:
     const suspect = [...first].filter(([qid, seq]) => l.unverifiedLost.some((x) => x.id === qid) || spentCovers(qid, seq)).map(([qid]) => qid);
     if (suspect.length > 0) bound.hub.applyStep(distrust(r, suspect));
   }
+  // A listener of the hub's step may have closed the tab: the lifetime's end gave back the claim's hold with every other name.
+  if (l.ended) return;
   tick(l.id);
   fireGranted(l);
   settleWants(l);
@@ -1578,8 +1590,8 @@ function onLost(names: readonly string[]): void {
     if (l.ended) continue;
     if (!loseNames(l, lost)) continue;
     writeTrigger(l);
-    // The store's own listeners may have closed its tab.
-    if (!l.ended) for (const listener of lifetimeListeners) listener("lost", l.id);
+    // The store's own listeners, or a listener told of the loss, may close its tab.
+    tellLifetime(l, "lost");
   }
 }
 
@@ -1608,6 +1620,8 @@ function loseNames(l: Lifetime, lost: ReadonlySet<string>): boolean {
   if (bound !== null && lostAllocator !== null) {
     const r = bound.hub.replica();
     if (r.clientId === lostAllocator && r.heldInput !== null) bound.hub.applyStep(numberHeldInput(r));
+    // A listener of the hub's step may have closed the tab: the lifetime's end gave back every name, and none is asked for it now.
+    if (l.ended) return false;
   }
   if (lostAllocator !== null) {
     replaceLost(l);
@@ -1623,12 +1637,15 @@ function loseReplicaIds(l: Lifetime, hub: Mirror, ids: readonly string[], lostAl
   const lost = ids.filter((id) => r.held.has(id));
   if (lostAllocator !== null && r.clientId === lostAllocator) {
     hub.applyStep(rekeyReplica(r, l.copyId, lost));
+    // A listener of each hub step may close the tab: nothing more is stepped, recorded or asked for an ended lifetime.
+    if (l.ended) return;
     r = hub.replica();
   }
   const queued = new Set(queueOf(r).map((u) => u.client));
   const withWork = lost.filter((id) => queued.has(id));
   if (withWork.length > 0) {
     hub.applyStep(distrust(r, withWork));
+    if (l.ended) return;
     r = hub.replica();
   }
   const named = new Set(lineageOf(r).map((e) => e.id));
@@ -1712,15 +1729,15 @@ function onLockFailure(failure: LockManagerFailure): void {
         continue;
       }
     }
-    writeTrigger(l);
+    // A listener of the hub's step may have closed the tab.
+    if (!l.ended) writeTrigger(l);
   }
   for (const listener of lifetimeListeners) listener("lock-failed", "");
   for (const l of strandedNow) {
-    // A listener told earlier in the walk may have closed its tab.
-    if (l.ended) continue;
-    for (const listener of lifetimeListeners) listener("stranded", l.id);
+    // A listener told earlier, in the walk or in this lifetime's turn, may have closed its tab: it is told nothing more.
+    tellLifetime(l, "stranded");
     // Where no escape keeps its text now, the lifetime's own unprotected copy does.
-    writeTrigger(l);
+    if (!l.ended) writeTrigger(l);
   }
 }
 
