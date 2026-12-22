@@ -153,17 +153,34 @@ export class FakeHost implements PumpHost {
   bound = true;
   barrier = false;
   storeOk = true;
+  /// Whether storage takes a spent record written under a name the page holds.
   spentOk = true;
+  /// Whether a fresh allocator id can be had; asked for or not, `ids` counts each request.
+  freshOk = true;
+  /// The ids whose names the page holds; null holds every id.
+  ownsIds: Set<string> | null = null;
+  /// Whether held input may take numbers.
+  numbering = true;
+  /// The text the file must hold, until the pump says the check is settled.
+  verifyText: string | null = null;
+  verifiedCalls = 0;
   stores = 0;
   changes = 0;
   drains = 0;
   ids = 0;
   maxEditableBytes = 2097152;
+  /// Each proof the pump asked for, in order, proved or not.
   readonly spent: { id: string; upTo: number }[] = [];
+  /// The spent records storage holds, by id: the highest number each covers. A test plants one as another page left it.
+  readonly records = new Map<string, number>();
+  /// Each name the pump asked for, in order.
+  readonly wanted: string[] = [];
   /// Each file probe the pump started, with the signal it handed over.
   readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
   /// Runs on each drain, as a view handing over the input it held.
   onDrain: (() => void) | null = null;
+  /// Runs after each step installed, as the app's hub tells its pump of every step by a kick at the end of the turn.
+  onApply: (() => void) | null = null;
 
   constructor(r: Replica) {
     this.r = r;
@@ -175,6 +192,7 @@ export class FakeHost implements PumpHost {
 
   apply(step: Step<string>): void {
     this.r = step.replica;
+    this.onApply?.();
   }
 
   drainInput(): void {
@@ -190,14 +208,40 @@ export class FakeHost implements PumpHost {
     return this.barrier;
   }
 
-  freshClientId(): string {
+  freshClientId(): string | null {
     this.ids += 1;
-    return `f${this.ids}`;
+    return this.freshOk ? `f${this.ids}` : null;
   }
 
+  owns(id: string): boolean {
+    return this.ownsIds === null || this.ownsIds.has(id);
+  }
+
+  want(id: string): void {
+    this.wanted.push(id);
+  }
+
+  numberingAllowed(): boolean {
+    return this.numbering;
+  }
+
+  verify(): string | null {
+    return this.verifyText;
+  }
+
+  verified(): void {
+    this.verifiedCalls += 1;
+    this.verifyText = null;
+  }
+
+  /// As the registry proves one: under a name the page holds the record is written, unless storage refuses it; under any other only a record already stored that covers `upTo` counts.
   proveSpent(id: string, upTo: number): boolean {
     this.spent.push({ id, upTo });
-    return this.spentOk;
+    const stored = this.records.get(id) ?? 0;
+    if (!this.owns(id)) return stored >= upTo;
+    if (!this.spentOk) return false;
+    this.records.set(id, Math.max(stored, upTo));
+    return true;
   }
 
   storeNow(): boolean {

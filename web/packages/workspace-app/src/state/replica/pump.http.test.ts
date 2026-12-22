@@ -13,6 +13,7 @@ import {
   live,
   peer,
   peerEntry,
+  pushFailed,
   pushOk,
   reply,
   resume,
@@ -317,6 +318,20 @@ describe("statuses", () => {
     reply(t.net.sync, [hello(), resume(1), ...diskState()]);
     await settle();
     expect(t.net.syncs.filter((c) => c.body.push !== undefined)).toHaveLength(2);
+  });
+
+  it("keeps a refused push refused through a carrying Save answered push-failed and then cut short, however many frames follow the cut", async () => {
+    for (const trailing of [1, 2]) {
+      const t = await refusedSave();
+      reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+      await settle();
+      const saved = t.pump.save();
+      expect(t.net.sync.body.push?.updates.map((u) => u.seq)).toEqual([1]);
+      const closed = Array.from({ length: trailing }, () => ({ type: "closed" }));
+      reply(t.net.sync, [hello(), resume(1), ...diskState(), pushFailed(1), ...closed]);
+      expect([trailing, await saved]).toEqual([trailing, "record-failed"]);
+      expect([trailing, t.pump.reading().exchangeRefused, seqs(t)]).toEqual([trailing, 413, [1]]);
+    }
   });
 
   it("lifts a refused push once a reset at equal text that lost its record retires the run, and carries the next edit at once", async () => {

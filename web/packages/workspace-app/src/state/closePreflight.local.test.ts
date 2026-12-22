@@ -156,6 +156,25 @@ describe("a tab's or a pane's close", () => {
     ]);
   });
 
+  test("a keep under a Keep policy that withholds it fails the check as the policy's, with every copy stored, and leaves no barrier", async () => {
+    const b = await boot();
+    const close = await decided(b);
+    b.state.setKeepPolicyForTests({ [b.state.currentKeepPlatform()]: false });
+    try {
+      const check = b.cp.checkLocalClose(close, { needStored: true });
+
+      expect({
+        kind: check.kind,
+        reasons: check.kind === "policy" ? check.reading.copyFailureReasons : null,
+        stored: b.p.copies.copyStatus(life(b.p, "t1")).stored,
+        frozen: b.barrier.isLifetimeFrozen(life(b.p, "t1")),
+        withoutKeep: b.cp.checkLocalClose(close, { needStored: false }).kind,
+      }).toEqual({ kind: "policy", reasons: [], stored: true, frozen: false, withoutKeep: "ok" });
+    } finally {
+      b.state.setKeepPolicyForTests(null);
+    }
+  });
+
   test("discards its targets' copies under its own operation, then the end lowers the barrier and lifts their fences", async () => {
     const b = await boot();
     const close = await decided(b);

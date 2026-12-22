@@ -279,7 +279,8 @@ describe("what is offered", () => {
     expect(shown(b).map((o) => o.text).sort()).toEqual(["current", "still current"]);
   });
 
-  test("this page's own copies are never offered: a sibling's, a doubt copy and a closed tab's", async () => {
+  // A copy id counts as this page's own only while the lifetime that holds it lives: a closed tab's copy is the next tab's to recover, in this page too.
+  test("this page's own copies are never offered while their tab lives, a sibling's and a doubt copy; a closed tab's copy is offered to the next tab of its path", async () => {
     const b = await load();
     await seat(b, { content: "mine" }, { id: "t2" });
     b.copies.storeCopyNow(life(b));
@@ -290,15 +291,22 @@ describe("what is offered", () => {
     const inDoubt = { t2: shown(b, "t2"), t3: shown(b, "t3"), keys: recoveryKeys().length };
     pageshow(b, true);
     await settle(b);
+    const awake = { t2: shown(b, "t2"), t3: shown(b, "t3"), keys: recoveryKeys() };
     // The dirty tab closes; its copy stays in storage.
     const pane = b.tabs.layout.nodes[b.tabs.layout.rootId] as { tabs: FileTab[] };
     pane.tabs.splice(0, 1);
     await settle(b);
     await arrive(b, "t4");
+    const closedKey = awake.keys.length === 1 ? awake.keys[0] : null;
 
-    expect({ inDoubt, afterClose: { t2: shown(b, "t2"), t4: shown(b, "t4"), keys: recoveryKeys().length } }).toEqual({
+    expect({
+      inDoubt,
+      awake: { t2: awake.t2, t3: awake.t3, keys: awake.keys.length },
+      afterClose: { t2: shown(b, "t2"), t4: shown(b, "t4"), keys: recoveryKeys() },
+    }).toEqual({
       inDoubt: { t2: [], t3: [], keys: 2 },
-      afterClose: { t2: [], t4: [], keys: 1 },
+      awake: { t2: [], t3: [], keys: 1 },
+      afterClose: { t2: [{ key: closedKey, source: "claim", text: "mine in doubt", writer: "gone" }], t4: [], keys: [closedKey] },
     });
   });
 
@@ -337,10 +345,9 @@ describe("what is offered", () => {
     const b = await load();
     await seat(b);
     const first = shown(b).map((o) => o.text);
-    // The page loses x2's lock while asleep; its claim is made again and
-    // waits until the window that took the name lets it go.
+    // The page loses its locks while asleep, the browser letting them go together, and another window takes x2's name: its claim is made again and waits until that window lets it go.
     pagehide(b, true);
-    manager.release(name("x2"));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name("x2"));
     pageshow(b, true);
     await settle(b);
@@ -636,8 +643,9 @@ describe("under every grant", () => {
     const b = await load();
     await seat(b);
     const first = shown(b).map((o) => o.text);
+    // The browser lets the sleeping page's locks go together, and another window takes x's name before the wake check.
     pagehide(b, true);
-    manager.release(name("x"));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name("x"));
     pageshow(b, true);
     await settle(b);
@@ -650,13 +658,8 @@ describe("under every grant", () => {
     });
   });
 
-  // The grant runs right after the tab changed, before the page looked at
-  // its tabs again: the claim is let go, and its copy is not compared with
-  // the text of a file it was not claimed for.
-  test.each([
-    ["moved to another path", (b: Page) => void (tab(b).path = OTHER)],
-    ["started a reload", (b: Page) => void (tab(b).loading = true)],
-  ])("a claim granted as its tab %s is let go, not decided", async (_name, change) => {
+  /// Seats PATH's tab over a protected copy equal to SAVED whose grant runs right after `change`, before the page looked at its tabs again.
+  async function grantedAfter(change: (b: Page) => void): Promise<{ b: Page; key: string }> {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text: SAVED });
     const b = await load();
     let grant!: () => void;
@@ -667,8 +670,28 @@ describe("under every grant", () => {
     await seat(b);
     grant();
     await settle(b);
+    return { b, key };
+  }
+
+  // The claim is let go, and its copy is not compared with the text of a file it was not claimed for.
+  test("a claim granted as its tab moved to another path is let go, not decided", async () => {
+    const { b, key } = await grantedAfter((p) => void (tab(p).path = OTHER));
 
     expect({ kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) }).toEqual({ kept: SAVED, holder: null, offers: [] });
+  });
+
+  // The claim keeps the lock for the tab, so no other window takes the copy while the reload runs, and its copy is compared only with the text the reload brought, never with the text it replaces.
+  test("a claim granted as its tab started a reload keeps its lock and is decided once the tab has loaded", async () => {
+    const { b, key } = await grantedAfter((p) => void (tab(p).loading = true));
+    const reloading = { kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) };
+    // The reload brought SAVED again: the equal copy names no edit, so it goes.
+    tab(b).loading = false;
+    await settle(b);
+
+    expect({ reloading, loaded: { kept: stored(key)?.text ?? null, holder: manager.holder(name("x")), offers: shown(b) } }).toEqual({
+      reloading: { kept: SAVED, holder: "b", offers: [] },
+      loaded: { kept: null, holder: null, offers: [] },
+    });
   });
 
   // An equal copy of the file the tab showed when the claim was made says
@@ -1324,10 +1347,11 @@ describe("Restore", () => {
   });
 
   // While a press waits on its confirmation, a reload decides its claim
-  // again on the key's new value, and a press of that offer applies it: the
-  // claim is answered, and the first press answers for an offer the page no
-  // longer shows.
-  test("a press confirmed after a later press of its claim's offer applied answers gone", async () => {
+  // again on the key's new value: a press of that offer meanwhile is turned
+  // away, since one Restore of a tab runs at a time; the first press, once
+  // confirmed, answers for an offer the page no longer shows; and a press
+  // after it applies the new value.
+  test("a press confirmed after its claim was decided again answers gone, and a press of the new offer after it applies", async () => {
     const key = plantUnchecked("q", "theirs");
     const b = await load();
     await seat(b);
@@ -1339,15 +1363,19 @@ describe("Restore", () => {
     tab(b).loading = false;
     await settle(b);
     const second = offers(b)[0]!;
-    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
-    const applied = await restore(b, second);
-    await settle(b);
+    const during = await restore(b, second);
     b.confirm.resolveConfirm(true);
     const answer = await pending;
     await settle(b);
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    const later = restore(b, second);
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const applied = await later;
+    await settle(b);
 
-    expect({ asked, second: second.text, applied, answer, content: tab(b).content, kept: stored(key)?.text }).toEqual({
-      asked: true, second: "theirs, rewritten", applied: "applied", answer: "gone", content: "theirs, rewritten", kept: "theirs, rewritten",
+    expect({ asked, second: second.text, during, answer, applied, content: tab(b).content, kept: stored(key)?.text }).toEqual({
+      asked: true, second: "theirs, rewritten", during: "busy", answer: "gone", applied: "applied", content: "theirs, rewritten", kept: "theirs, rewritten",
     });
   });
 
@@ -1466,35 +1494,30 @@ describe("Restore", () => {
     });
   });
 
-  // Two presses of one claimed offer whose lineage takes wait in turn: the
-  // first applies while the second waits, and the second, granted after,
-  // answers gone for an offer its claim already answered, with no decision
-  // again between them.
-  test("a press whose lineage take waits while an earlier press of the same claimed offer applies answers gone", async () => {
+  // A second press while the first one's lineage take waits is turned away
+  // at once, asking for no name, and the first applies once granted.
+  test("a press while an earlier press of the same tab waits on a lineage take answers busy and asks for nothing", async () => {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }, { id: "c", upTo: 1 }] });
     const b = await load();
     let grantC!: () => void;
     b.faults.late = { names: (n) => n === name("c"), until: new Promise<void>((resolve) => (grantC = resolve)) };
     await seat(b);
     const offer = offers(b)[0]!;
-    // The first press takes a and waits on c; the second then waits on a.
+    // The first press takes a and waits on c.
     const first = restore(b, offer);
     await settle(b);
-    let grantA!: () => void;
-    b.faults.late = { names: (n) => n === name("a"), until: new Promise<void>((resolve) => (grantA = resolve)) };
-    const second = restore(b, offer);
+    const asksBefore = asks(b, "a") + asks(b, "c");
+    const answer = await restore(b, offer);
+    const asksAfter = asks(b, "a") + asks(b, "c");
     await settle(b);
     // The tab's own copy cannot be stored, so the applied claim stays, answered.
     writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
     grantC();
     const applied = await first;
     await settle(b);
-    grantA();
-    const answer = await second;
-    await settle(b);
 
-    expect({ applied, answer, content: tab(b).content, kept: stored(key)?.text, offers: shown(b) }).toEqual({
-      applied: "applied", answer: "gone", content: "theirs", kept: "theirs", offers: [],
+    expect({ applied, answer, asked: asksAfter - asksBefore, content: tab(b).content, kept: stored(key)?.text, offers: shown(b) }).toEqual({
+      applied: "applied", answer: "busy", asked: 0, content: "theirs", kept: "theirs", offers: [],
     });
   });
 
@@ -1512,11 +1535,10 @@ describe("Restore", () => {
 });
 
 describe("an offer whose claim the page lost", () => {
-  /// Loses the claim of `id` while the page sleeps: the browser lets the
-  /// name go and the window `w2` takes it before the wake check.
+  /// Loses the claim of `id` while the page sleeps: the browser lets the page's locks go together and the window `w2` takes the name before the wake check.
   async function loseClaim(b: Page, id: string): Promise<void> {
     pagehide(b, true);
-    manager.release(name(id));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name(id));
     pageshow(b, true);
     await settle(b);
@@ -1604,7 +1626,7 @@ describe("a manager that fails mid-life", () => {
     await seat(b);
     const offer = offers(b)[0]!;
     const before = tab(b).content;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     pageshow(b, false);
     await settle(b);
     const answer = await restore(b, offer);
@@ -1622,7 +1644,7 @@ describe("a manager that fails mid-life", () => {
     await seat(b);
     const pending = restore(b, offers(b)[0]!);
     const asked = b.confirm.confirmState.open;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     b.confirm.resolveConfirm(true);
@@ -1645,7 +1667,7 @@ describe("a manager that fails mid-life", () => {
     const offer = offers(b)[0]!;
     const first = await restore(b, offer);
     const disabled = b.offers.offerBlocked(offer);
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const now = offers(b)[0]!;
@@ -1668,7 +1690,7 @@ describe("a manager that fails mid-life", () => {
     const b = await load();
     await seat(b);
     const offer = offers(b)[0]!;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const after = { armed: b.copies.doubtArmed(), offers: shown(b) };
@@ -1701,7 +1723,7 @@ describe("a manager that fails mid-life", () => {
     const b = await load();
     await seat(b);
     const before = manager.holder(name("x"));
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const after = manager.holder(name("x"));

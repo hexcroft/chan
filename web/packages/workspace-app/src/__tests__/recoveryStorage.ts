@@ -10,9 +10,10 @@
 
 import { storageKeyPart } from "../api/fileIdentity";
 import { newUuid } from "../state/ids";
-import { classifyStored, copyKey, encodeCopy, RECOVERY_PREFIX, type Lineage } from "../state/recoveryCodec";
+import { classifyStored, copyKey, encodeCopy, RECOVERY_PREFIX, type CopyValue, type Lineage } from "../state/recoveryCodec";
 import { installRecoveryCopies } from "../state/recoveryCopies.svelte";
 import { installRecoveryOffers } from "../state/recoveryOffers.svelte";
+import { replicaText, restoreFromRecovery } from "../state/replica/replica";
 
 /// Installs the recovery copies and their offers as `App.svelte` does;
 /// returns their teardown.
@@ -27,7 +28,10 @@ export function installRecovery(): () => void {
 
 export interface StoredCopy {
   key: string;
+  /// The text the copy keeps: a text copy's own, or the T a whole replica copy rebuilds to.
   text: string;
+  /// "replica" for a pumped tab's whole replica, "text" for its text alone or a classic tab's copy, "not-chosen" for the side an answer did not keep.
+  kind: "replica" | "text" | "not-chosen";
   id: string;
   gen: number;
   /// Written under its id's lock (a protected key).
@@ -45,18 +49,26 @@ function keys(): string[] {
   return out;
 }
 
-/// Every text copy storage holds for `path`, in any workspace root, that a
-/// later load can read as valid; the latest write first.
+/// The text a valid copy keeps, read with the engine's own codec for a whole replica: what a restore of it would hold.
+function keptText(v: CopyValue): string {
+  if (v.kind !== "replica") return v.text;
+  // The restore needs an allocator the copy does not hold; it only rebuilds T here.
+  let reader = newUuid();
+  while (Object.hasOwn(v.copy.held, reader)) reader = newUuid();
+  return replicaText(restoreFromRecovery(v.copy, reader));
+}
+
+/// Every copy storage holds for `path`, in any workspace root, that a later load can read as valid, a whole replica included, each with the text it keeps; the latest write first.
 export function storedCopies(path: string): StoredCopy[] {
   const { draft, part } = storageKeyPart(path);
   const out: StoredCopy[] = [];
   for (const key of keys()) {
     if (!key.startsWith(RECOVERY_PREFIX)) continue;
     const c = classifyStored(key, { raw: localStorage.getItem(key) });
-    if (c.class !== "valid" || c.value.kind === "replica") continue;
+    if (c.class !== "valid") continue;
     const v = c.value;
     if (v.draft !== draft || v.part !== part) continue;
-    out.push({ key, text: v.text, id: v.id, gen: v.gen, lock: v.lock, writtenAt: v.writtenAt, root: v.root });
+    out.push({ key, text: keptText(v), kind: v.kind, id: v.id, gen: v.gen, lock: v.lock, writtenAt: v.writtenAt, root: v.root });
   }
   return out.sort((a, b) => b.writtenAt - a.writtenAt || b.gen - a.gen);
 }

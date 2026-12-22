@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 //
-// The real Source and Wysiwyg editors, value sync off, mirroring one hub:
-// local edits, the two annotations on every hub dispatch, filters, undo,
-// remounts and the caret sink.
+// The real Source and Wysiwyg editors, value sync off, mirroring one hub: local edits, the two annotations on every hub dispatch, filters, undo, remounts, the caret sink, and the person's writes, which the editors' count of local edits leaves to their callers.
 
 import { redo, undo } from "@codemirror/commands";
 import { Annotation, ChangeSet, Transaction, type ChangeSpec, type Extension } from "@codemirror/state";
@@ -97,6 +95,7 @@ async function open(
   { hub }: Hub,
   initialCaret: { from: number; to: number } | null = null,
   onCaretChange?: (from: number, to: number) => void,
+  more: { onLocalEdit?: () => void; frozen?: () => boolean } = {},
 ): Promise<Side> {
   const transactions: Transaction[] = [];
   let feedback = 0;
@@ -110,7 +109,7 @@ async function open(
     }
   });
   const extraExtensions = [hub.extension(), recorder];
-  const common = { value: hub.text(), autoFocus: false, valueSync: false, extraExtensions, initialCaret, onCaretChange };
+  const common = { value: hub.text(), autoFocus: false, valueSync: false, extraExtensions, initialCaret, onCaretChange, ...more };
   const target = document.createElement("div");
   document.body.append(target);
   const component =
@@ -471,5 +470,50 @@ describe("the caret sink", () => {
     expect(b.view.state.selection.main.head).toBe(5);
     expect(h.carets.slice(writes)).toEqual([[8, 8]]);
     expect(c.view.state.selection.main.head).toBe(8);
+  });
+});
+
+describe("a person's write on a mounted editor", () => {
+  const writes: Array<[string, (hub: Mirror) => string]> = [
+    ["personWrite", (hub) => hub.personWrite("abc!")],
+    ["personBuiltWrite", (hub) => hub.personBuiltWrite("abc!")],
+    ["personChange", (hub) => hub.personChange(ChangeSet.of({ from: 3, insert: "!" }, 3))],
+  ];
+
+  for (const [first, owner] of [["source", "wysiwyg"], ["wysiwyg", "source"]] as const) {
+    test.each(writes)(`%s through a ${owner} owner reaches every view and T as no local edit of any editor, while typing in either counts once`, async (_name, write) => {
+      const h = newHub("abc");
+      const onLocalEdit = vi.fn();
+      const a = await open(first, h, null, undefined, { onLocalEdit });
+      const b = await open(owner, h, null, undefined, { onLocalEdit });
+
+      const result = write(h.hub);
+      const written = { result, text: h.hub.text(), a: a.view.state.doc.toString(), b: b.view.state.doc.toString(), calls: onLocalEdit.mock.calls.length };
+      caret(b.view, 4);
+      type(b.view, "B");
+      const ownerTyped = onLocalEdit.mock.calls.length;
+      caret(a.view, 0);
+      type(a.view, "A");
+
+      expect({ written, ownerTyped, typed: onLocalEdit.mock.calls.length, text: h.hub.text() }).toEqual({
+        written: { result: "applied", text: "abc!", a: "abc!", b: "abc!", calls: 0 },
+        ownerTyped: 1,
+        typed: 2,
+        text: "Aabc!B",
+      });
+      expect(errors).not.toHaveBeenCalled();
+    });
+  }
+
+  test.each(["source", "wysiwyg"] as const)("is dropped by a frozen %s owner, as the person's typing is, and leaves its input pending", async (kind) => {
+    const h = newHub("abc");
+    let frozen = false;
+    const side = await open(kind, h, null, undefined, { frozen: () => frozen });
+    const editor = side.component as unknown as { inputPending(): boolean };
+    frozen = true;
+
+    h.hub.personWrite("abc!");
+
+    expect({ text: h.hub.text(), doc: side.view.state.doc.toString(), pending: editor.inputPending() }).toEqual({ text: "abc", doc: "abc", pending: true });
   });
 });

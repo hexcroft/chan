@@ -21,6 +21,7 @@ import {
   resume,
   rig,
   saveTyping,
+  sentPushes,
   seqs,
   settle,
   snapshot,
@@ -31,16 +32,20 @@ import {
 import { ChangeSet } from "@codemirror/state";
 import {
   applyLocalTransaction,
+  holdInput,
   loadReplica,
   MAX_SEQ,
   queueOf,
+  replicaDoc,
+  resolveQuestion,
   restoreFromRecovery,
   serializeForRecovery,
   stopReplica,
+  unprovedRetirements,
   type Replica,
 } from "./replica";
 import type { PushFrame } from "./wire";
-import { SILENCE_MS } from "./pump";
+import { PROOF_RETRY_MS, PROOF_SPACING_MS, SILENCE_MS } from "./pump";
 
 function sentUpTo(t: Rig, id = "c1"): number | undefined {
   return t.host.r.held.get(id)?.sentUpTo;
@@ -54,6 +59,23 @@ function typedOn(r: Replica, text: string): Replica {
 
 function queued(t: Rig): [string, number][] {
   return queueOf(t.host.r).map((u) => [u.client, u.seq]);
+}
+
+/// A load of `content` whose allocator has `left` numbers to give before the last, every earlier one landed.
+function nearLimit(left: number, content = "a"): Replica {
+  const top = MAX_SEQ - left - 1;
+  return {
+    ...load(content),
+    nextSeq: top + 1,
+    held: new Map([["c1", { minted: top, sentUpTo: top, landedUpTo: top, landedEpoch: L1, inherited: false }]]),
+  };
+}
+
+/// Types `text` at the end of T as the mirror takes input while numbering is not allowed: held unnumbered, T advancing.
+function holdTyped(t: Rig, text: string): void {
+  const len = replicaDoc(t.host.r).length;
+  t.host.apply(holdInput(t.host.r, ChangeSet.of({ from: len, insert: text }, len)));
+  t.pump.kick();
 }
 
 describe("the push slot", () => {
@@ -628,6 +650,14 @@ describe("the size rules", () => {
     expect(t.pump.reading().sizeBlocked).toBeNull();
   });
 
+  it("asks the host for no fresh allocator for a repair below the last number", () => {
+    const t = overThenBack();
+    answer(t);
+    expect(seqs(t)).toEqual([3]);
+    expect(t.net.socket.lastPush().updates.map((u) => [u.clientID, u.seq])).toEqual([["c1", 3]]);
+    expect(t.host.ids).toBe(0);
+  });
+
   it("holds the run and says why while the record or the store is unproved, and replaces once both are", () => {
     const t = overThenBack();
     t.host.spentOk = false;
@@ -636,10 +666,10 @@ describe("the size rules", () => {
     expect([t.pump.reading().sizeBlocked, t.host.stores, seqs(t)]).toEqual(["unproved-spent", 0, [1, 2]]);
     t.host.spentOk = true;
     t.host.storeOk = false;
-    t.clock.advance(1000);
+    t.clock.advance(PROOF_RETRY_MS);
     expect([t.pump.reading().sizeBlocked, seqs(t)]).toEqual(["unproved-store", [1, 2]]);
     t.host.storeOk = true;
-    t.clock.advance(1000);
+    t.clock.advance(PROOF_RETRY_MS);
     expect(seqs(t)).toEqual([3]);
     expect(t.pump.reading().sizeBlocked).toBeNull();
     expect(t.net.socket.pushes()).toHaveLength(1);
@@ -671,6 +701,34 @@ describe("the size rules", () => {
     expect(t.host.spent).toHaveLength(3);
     expect(t.pump.reading().sizeBlocked).toBeNull();
     expect(t.net.socket.lastPush().updates.map((u) => u.seq)).toEqual([10]);
+  });
+
+  it("tries an unproved repair again on an edit or kick a second or more after the last try, and 30 s after its first failure whatever kicks came between", () => {
+    const t = rig();
+    t.host.maxEditableBytes = 10;
+    t.host.spentOk = false;
+    t.pump.start();
+    type(t, "x".repeat(12));
+    edit(t, { from: 1, to: 13, insert: "b" });
+    answer(t);
+    expect(t.host.spent).toHaveLength(1);
+    t.clock.advance(10_000);
+    t.pump.kick();
+    expect(t.host.spent).toHaveLength(2);
+    t.clock.advance(19_999);
+    expect(t.host.spent).toHaveLength(2);
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-spent");
+    t.clock.advance(1);
+    expect(t.host.spent).toHaveLength(3);
+    t.clock.advance(PROOF_SPACING_MS);
+    type(t, "y");
+    expect(t.host.spent).toHaveLength(4);
+    t.host.spentOk = true;
+    t.clock.advance(PROOF_SPACING_MS);
+    type(t, "z");
+    expect(t.host.spent.map((s) => s.upTo)).toEqual([2, 2, 2, 3, 4]);
+    expect(t.pump.reading().sizeBlocked).toBeNull();
+    expect(t.net.socket.lastPush().updates.map((u) => u.seq)).toEqual([5]);
   });
 
   it("holds T over the budget, and the hold ends when its update leaves the queue", () => {
@@ -717,7 +775,7 @@ describe("the size rules", () => {
     const seqsPushed = (): number[] => s.pushes().flatMap((p) => p.updates.map((u) => u.seq));
     expect(seqsPushed()).toEqual([]);
     t.host.storeOk = true;
-    t.clock.advance(1000);
+    t.clock.advance(PROOF_RETRY_MS);
     expect(seqsPushed().some((n) => n <= 3)).toBe(false);
     expect(s.lastPush().updates.map((u) => u.seq)).toEqual([4]);
     expect(queueOf(t.host.r).map((u) => [u.seq, u.built])).toEqual([[4, true]]);
@@ -825,5 +883,257 @@ describe("the last number", () => {
     answer(t);
     expect(t.net.socket.lastPush().updates).toMatchObject([{ clientID: "f1", seq: 1 }]);
     expect(text(t)).toBe("abc");
+  });
+
+  it("holds an oversize run whose replacement needs a fresh allocator the host cannot give, storing T once, and replaces it under one once given", () => {
+    const t = rig(nearLimit(2));
+    t.host.maxEditableBytes = 4;
+    t.host.freshOk = false;
+    t.pump.start();
+    type(t, "xxxxxx");
+    edit(t, { from: 1, to: 7, insert: "b" });
+    expect([text(t), seqs(t), t.host.r.nextSeq]).toEqual(["ab", [MAX_SEQ - 2, MAX_SEQ - 1], MAX_SEQ]);
+    const s = answer(t);
+    expect(s.pushes()).toHaveLength(0);
+    expect(t.pump.reading()).toMatchObject({ sizeBlocked: "no-allocator", status: "unsaved" });
+    expect([t.host.stores, text(t), seqs(t), t.host.spent]).toEqual([1, "ab", [MAX_SEQ - 2, MAX_SEQ - 1], []]);
+    t.pump.kick();
+    t.clock.advance(PROOF_RETRY_MS);
+    expect([t.host.stores, s.pushes().length, t.pump.reading().sizeBlocked]).toEqual([1, 0, "no-allocator"]);
+    t.host.freshOk = true;
+    t.clock.advance(PROOF_SPACING_MS);
+    t.pump.kick();
+    const fresh = `f${t.host.ids}`;
+    expect(queued(t)).toEqual([[fresh, 1]]);
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }]);
+    expect([t.host.stores, text(t), t.pump.reading().sizeBlocked]).toEqual([2, "ab", null]);
+    expect(t.net.socket.query.client).toBe(fresh);
+    answer(t);
+    expect(t.net.socket.lastPush().updates.map((u) => [u.clientID, u.seq])).toEqual([[fresh, 1]]);
+  });
+
+  it("holds input at the last number while the host has no fresh allocator, storing T once, and numbers it under one once given", () => {
+    const t = rig(nearLimit(1));
+    t.host.freshOk = false;
+    const s = live(t);
+    type(t, "b");
+    type(t, "c");
+    land(s);
+    expect([text(t), seqs(t), t.host.r.clientId]).toEqual(["abc", [], "c1"]);
+    expect(t.pump.reading()).toMatchObject({ numberingHeld: true, sizeBlocked: "no-allocator", status: "unsaved" });
+    expect([t.host.stores, t.host.ids]).toEqual([1, 1]);
+    t.pump.kick();
+    t.pump.kick();
+    expect(t.host.ids).toBe(1);
+    t.clock.advance(PROOF_RETRY_MS);
+    expect([t.host.stores, seqs(t), s.pushes().length]).toEqual([1, [], 1]);
+    t.host.freshOk = true;
+    t.clock.advance(PROOF_SPACING_MS);
+    t.pump.kick();
+    const fresh = `f${t.host.ids}`;
+    expect(queued(t)).toEqual([[fresh, 1]]);
+    expect(t.pump.reading()).toMatchObject({ numberingHeld: false, sizeBlocked: null });
+    answer(t);
+    expect(t.net.socket.lastPush().updates.map((u) => [u.clientID, u.seq])).toEqual([[fresh, 1]]);
+    expect(text(t)).toBe("abc");
+  });
+
+  it("pushes Keep mine at the last number under a fresh allocator only once the retired run is proved spent, trying again every 30 s", () => {
+    const t = rig(nearLimit(1, "a\nb\nc"));
+    t.pump.start();
+    edit(t, { from: 0, to: 1, insert: "A" });
+    expect([seqs(t), t.host.r.nextSeq]).toEqual([[MAX_SEQ - 1], MAX_SEQ]);
+    // A clean merge with no number left to give it asks.
+    t.host.spentOk = false;
+    t.net.socket.deliver(hello(), snapshot("a\nb\nC", 2, "gap", "unknown"));
+    expect(t.host.r.question?.why).toBe("conflict");
+    t.host.apply(resolveQuestion(t.host.r, "mine", "f9"));
+    t.pump.kick();
+    expect(queued(t)).toEqual([["f9", 1]]);
+    const s = answer(t);
+    expect(s.query.client).toBe("f9");
+    expect(s.pushes()).toHaveLength(0);
+    expect(t.host.spent).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }]);
+    expect(t.pump.reading()).toMatchObject({ sizeBlocked: "unproved-spent", status: "unsaved" });
+    t.pump.kick();
+    t.pump.kick();
+    expect(t.host.spent).toHaveLength(1);
+    t.clock.advance(PROOF_SPACING_MS);
+    expect([t.host.spent.length, s.pushes().length]).toEqual([2, 0]);
+    t.clock.advance(PROOF_SPACING_MS);
+    t.pump.kick();
+    expect([t.host.spent.length, s.pushes().length]).toEqual([3, 0]);
+    t.host.spentOk = true;
+    t.clock.advance(PROOF_RETRY_MS - 2 * PROOF_SPACING_MS - 1);
+    expect([t.host.spent.length, s.pushes().length]).toEqual([3, 0]);
+    t.clock.advance(1);
+    expect(t.host.spent).toEqual(Array(4).fill({ id: "c1", upTo: MAX_SEQ - 1 }));
+    expect(s.lastPush()).toMatchObject({ version: 2, updates: [{ clientID: "f9", seq: 1 }] });
+    expect(t.pump.reading().sizeBlocked).toBeNull();
+    expect(text(t)).toBe("A\nb\nc");
+    // A retirement proved once stays proved: the next push proves nothing again.
+    land(s);
+    type(t, "!");
+    expect(s.lastPush().updates).toMatchObject([{ clientID: "f9", seq: 2 }]);
+    expect(t.host.spent).toHaveLength(4);
+  });
+
+  it("holds no Save back behind the block of a batch that left the queue, while the reading still names the retirement storage refused", async () => {
+    const t = rig(nearLimit(1, "a\nb\nc"));
+    t.pump.start();
+    edit(t, { from: 0, to: 1, insert: "A" });
+    t.host.spentOk = false;
+    t.net.socket.deliver(hello(), snapshot("a\nb\nC", 2, "gap", "unknown"));
+    t.host.apply(resolveQuestion(t.host.r, "mine", "f9"));
+    t.pump.kick();
+    const s = answer(t);
+    expect([s.pushes().length, t.pump.reading().sizeBlocked]).toEqual([0, "unproved-spent"]);
+    s.drop();
+    t.clock.advance(1000);
+    t.net.socket.deliver(hello(), snapshot("A\nb\nc", 3, "gap", 0));
+    expect([seqs(t), t.host.r.question]).toEqual([[], null]);
+    expect(t.pump.reading()).toMatchObject({ status: "unsaved", sizeBlocked: "unproved-spent" });
+    const saved = t.pump.save();
+    reply(t.net.sync, [hello(), resume(3), ...diskState(), flushFrame(false)]);
+    await settle();
+    expect(await saved).toBe("saved");
+  });
+});
+
+describe("held input below the last number", () => {
+  it("stays unnumbered and unsent while numbering is not allowed, and once it is takes one number, in order behind the queue, and goes", () => {
+    const t = rig();
+    t.host.numbering = false;
+    const s = live(t);
+    type(t, "b");
+    holdTyped(t, "c");
+    holdTyped(t, "d");
+    land(s);
+    t.clock.advance(60_000);
+    expect([text(t), seqs(t), s.pushes().length]).toEqual(["abcd", [], 1]);
+    expect(t.pump.reading()).toMatchObject({ numberingHeld: true, status: "unsaved" });
+    t.host.numbering = true;
+    t.pump.kick();
+    expect([seqs(t), t.host.r.heldInput]).toEqual([[2], null]);
+    expect(s.lastPush().updates).toMatchObject([{ clientID: "c1", seq: 2 }]);
+    type(t, "e");
+    t.host.numbering = false;
+    holdTyped(t, "f");
+    expect(seqs(t)).toEqual([2, 3]);
+    t.host.numbering = true;
+    t.pump.kick();
+    t.pump.kick();
+    expect(seqs(t)).toEqual([2, 3, 4]);
+    land(s);
+    expect(s.lastPush().updates.map((u) => u.seq)).toEqual([3, 4]);
+    land(s);
+    expect([text(t), seqs(t), s.pushes().length]).toEqual(["abcdef", [], 3]);
+  });
+});
+
+describe("retirements", () => {
+  it("proves a run an answer retired at once, with nothing to push, and reads saved then", () => {
+    const adopted = rig();
+    adopted.pump.start();
+    type(adopted, "b");
+    adopted.net.socket.deliver(hello(), snapshot("ab", 2, "gap", 0));
+    expect([seqs(adopted), adopted.host.spent, adopted.net.socket.pushes().length]).toEqual([[], [{ id: "c1", upTo: 1 }], 0]);
+    expect([adopted.pump.reading().status, adopted.pump.settledNow()]).toEqual(["saved", true]);
+
+    const theirs = rig();
+    const s = live(theirs);
+    type(theirs, "b");
+    s.drop();
+    theirs.clock.advance(1000);
+    theirs.net.socket.deliver(hello(), snapshot("z", 4, "lineage", 0, {}, L2));
+    expect(theirs.host.r.question?.why).toBe("lineage");
+    expect(theirs.host.spent).toEqual([{ id: "c1", upTo: 1 }]);
+    theirs.host.apply(resolveQuestion(theirs.host.r, "theirs"));
+    theirs.pump.kick();
+    expect([text(theirs), theirs.pump.reading().status, sentPushes(theirs)]).toEqual(["z", "saved", 1]);
+  });
+
+  it("keeps a tab unsaved while a retired run is not proved, trying again at most once a second and every 30 s", () => {
+    const t = rig();
+    t.host.spentOk = false;
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(hello(), snapshot("ab", 2, "gap", 0));
+    expect([t.host.spent.length, t.pump.reading().status, t.pump.settledNow()]).toEqual([1, "unsaved", false]);
+    // Nothing is queued, and the reading still says why the tab is not saved.
+    expect([seqs(t), t.pump.reading().sizeBlocked, t.pump.reading().awaitingOwner]).toEqual([[], "unproved-spent", null]);
+    t.pump.kick();
+    t.pump.kick();
+    expect(t.host.spent).toHaveLength(1);
+    t.clock.advance(PROOF_SPACING_MS);
+    expect(t.host.spent).toHaveLength(2);
+    t.clock.advance(PROOF_RETRY_MS - PROOF_SPACING_MS - 1);
+    expect([t.host.spent.length, t.pump.reading().status]).toEqual([2, "unsaved"]);
+    t.host.spentOk = true;
+    t.clock.advance(1);
+    expect([t.host.spent.length, t.pump.reading().status, t.pump.settledNow()]).toEqual([3, "saved", true]);
+    expect(t.pump.reading().sizeBlocked).toBeNull();
+    expect(t.net.socket.pushes()).toHaveLength(0);
+  });
+
+  it("gives every try in a drive that is due its turn, a retired run's record and an oversize repair alike, and a failure in it books no other drive", () => {
+    const t = rig();
+    t.host.maxEditableBytes = 4;
+    t.host.spentOk = false;
+    t.pump.start();
+    type(t, "x");
+    // Another lineage with another text: the reset asks and retires c1:1, whose record does not prove.
+    t.net.socket.deliver(hello(), snapshot("z", 4, "lineage", 0, {}, L2));
+    t.host.apply(resolveQuestion(t.host.r, "theirs"));
+    t.pump.kick();
+    // An unsent run whose first text is over the budget: a repair would replace it, its record first.
+    type(t, "xxxx");
+    edit(t, { from: 1, to: 5 });
+    expect([text(t), seqs(t), unprovedRetirements(t.host.r)]).toEqual(["z", [2, 3], [{ id: "c1", upTo: 1 }]]);
+    const tries = (): number[] => [1, 3].map((upTo) => t.host.spent.filter((s) => s.upTo === upTo).length);
+    const before = tries();
+    // With nothing kicking: the try the kicks booked for the spacing's end, then the retry timer at 30 s and at 60 s.
+    t.clock.advance(60_000);
+    expect(tries().map((n, i) => n - before[i])).toEqual([3, 3]);
+    expect(t.pump.reading().sizeBlocked).toBe("unproved-spent");
+    t.clock.advance(5000);
+    t.pump.kick();
+    expect(tries().map((n, i) => n - before[i])).toEqual([4, 4]);
+  });
+
+  it("books no try for the kick its own step brings back, as the app's hub sends one for every step", async () => {
+    const t = rig();
+    t.host.onApply = () => queueMicrotask(() => t.pump.kick());
+    t.host.maxEditableBytes = 10;
+    t.host.storeOk = false;
+    const s = live(t);
+    type(t, "x".repeat(12));
+    edit(t, { from: 1, to: 13, insert: "b" });
+    await settle();
+    expect([t.host.spent, t.host.stores, t.pump.reading().sizeBlocked]).toEqual([[{ id: "c1", upTo: 2 }], 1, "unproved-store"]);
+    for (let i = 0; i < 60; i += 1) {
+      t.clock.advance(1000);
+      await settle();
+    }
+    // The spacing's end the first step's kick booked, then the retry timer at 30 s and at 60 s.
+    expect([t.host.stores, s.pushes().length, seqs(t)]).toEqual([4, 0, [1, 2]]);
+  });
+
+  it("drops a retirement's block once it is proved, before the batch it held back goes", () => {
+    const t = rig(nearLimit(1, "a\nb\nc"));
+    t.host.spentOk = false;
+    t.pump.start();
+    edit(t, { from: 0, to: 1, insert: "A" });
+    t.net.socket.deliver(hello(), snapshot("a\nb\nC", 2, "gap", "unknown"));
+    t.host.apply(resolveQuestion(t.host.r, "mine", "f9"));
+    t.pump.kick();
+    const s = answer(t);
+    expect([s.pushes().length, t.pump.reading().sizeBlocked]).toEqual([0, "unproved-spent"]);
+    s.drop();
+    t.host.spentOk = true;
+    t.clock.advance(PROOF_SPACING_MS);
+    expect([t.pump.reading().sizeBlocked, t.net.sockets.length, t.net.socket.pushes().length]).toEqual([null, 3, 0]);
+    answer(t);
+    expect(t.net.socket.lastPush().updates).toMatchObject([{ clientID: "f9", seq: 1 }]);
   });
 });

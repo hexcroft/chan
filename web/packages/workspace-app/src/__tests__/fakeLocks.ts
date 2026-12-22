@@ -1,11 +1,4 @@
-// A deterministic stand-in for the Web Locks API shared by several simulated
-// windows of one origin. Each window gets its own client view; `kill` ends a
-// window the way a closed or crashed page ends: every lock it holds is
-// released and its pending requests are dropped without settling. `evict`
-// takes a living window's locks back the way WebKit does for a page entering
-// the back/forward cache, and `evictQueued` drops its queued requests the
-// same way. Only the exclusive mode is modelled; the recovery liveness code
-// uses no other.
+// A deterministic stand-in for the Web Locks API shared by several simulated windows of one origin. Each window gets its own client view; `kill` ends a window the way a closed or crashed page ends: every lock it holds is released and its pending requests are dropped without settling. `evict` takes a living window's locks back the way WebKit does for a page entering the back/forward cache, and `evictQueued` drops its queued requests the same way. `hideFromQuery` makes a window's `query()` list nothing while its locks stay held, as WebKit answers a page back from that cache. A request with `steal` takes a held name from its holder, whose grant rejects with an `AbortError`. Only the exclusive mode is modelled; the recovery liveness code uses no other.
 //
 // Grants run their callback in a microtask, as the browser runs it in a later
 // task, so a test observes a grant only after awaiting. Nothing here reads a
@@ -43,6 +36,7 @@ export class FakeLockManager {
   #held = new Map<string, Held>();
   #queues = new Map<string, Pending[]>();
   #dead = new Set<string>();
+  #hidden = new Set<string>();
 
   /// The lock manager one simulated window sees.
   client(id: string): FakeLockClient {
@@ -51,7 +45,13 @@ export class FakeLockManager {
       const callback = (typeof a === "function" ? a : b) as Callback;
       return this.#request(id, name, options, callback);
     }) as LockManager["request"];
-    return { request, query: async () => this.#snapshot() };
+    return { request, query: async () => (this.#hidden.has(id) ? { held: [], pending: [] } : this.#snapshot()) };
+  }
+
+  /// While `hidden`, the window `clientId`'s `query()` answers empty held and pending lists, as WebKit answers a page back from the back/forward cache that still holds its locks. Nothing else changes: its locks stay held, and every `ifAvailable` request for a held name, its own included, is still refused.
+  hideFromQuery(clientId: string, hidden = true): void {
+    if (hidden) this.#hidden.add(clientId);
+    else this.#hidden.delete(clientId);
   }
 
   /// Ends the window `id`: its held locks are released, its queued requests
@@ -159,6 +159,16 @@ export class FakeLockManager {
       const queue = this.#queues.get(name) ?? [];
       if (options.ifAvailable && (this.#held.has(name) || queue.length > 0)) {
         queueMicrotask(() => this.#run(pending, null));
+        return;
+      }
+      if (options.steal) {
+        // The holder's grant ends and rejects, and the thief goes first.
+        const held = this.#held.get(name);
+        this.#held.delete(name);
+        held?.pending.reject(new DOMException("The lock was stolen", "AbortError"));
+        queue.unshift(pending);
+        this.#queues.set(name, queue);
+        this.#grantNext(name);
         return;
       }
       if (options.signal) {

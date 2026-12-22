@@ -254,7 +254,7 @@ describe("writes", () => {
     const key = keyHolding(SAVED);
 
     expect({ status: status(p), form: form(key) }).toEqual({
-      status: { needed: true, stored: true, proved: true, pending: false, form: "text", failure: null, suspended: false },
+      status: { needed: true, stored: true, proved: true, pending: false, form: "text", failure: null, suspended: false, stranded: false },
       form: "protected",
     });
   });
@@ -327,7 +327,7 @@ describe("writes", () => {
     expect({ pending: pending.stored, early: form(early), status: status(p), kept: recoveryKeys() }).toEqual({
       pending: true,
       early: "unprotected",
-      status: { needed: true, stored: false, proved: false, pending: false, form: null, failure: "quota", suspended: false },
+      status: { needed: true, stored: false, proved: false, pending: false, form: null, failure: "quota", suspended: false, stranded: false },
       kept: [early],
     });
   });
@@ -598,7 +598,7 @@ describe("keys and proofs", () => {
     type(p, "three");
     freeze(p);
     const first = idOf(keysOf().find((k) => form(k) === "protected")!);
-    manager.release(`chan:copy:${first}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${first}`);
     pageshow(p, true);
     await settle(p);
@@ -766,7 +766,7 @@ describe("the doubt's end", () => {
     type(p, "typed while in doubt");
     freeze(p);
     const doubtKey = keyHolding("typed while in doubt");
-    manager.release(`chan:copy:${idOf(key)}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${idOf(key)}`);
     pageshow(p, true);
     await settle(p);
@@ -821,7 +821,7 @@ describe("the doubt's end", () => {
     pagehide(p, true);
     tab(p).saved = "unsaved one";
     p.flush();
-    manager.release(`chan:copy:${lostId}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${lostId}`);
     pageshow(p, true);
     await settle(p);
@@ -846,7 +846,7 @@ describe("the doubt's end", () => {
     type(p, "typed while in doubt");
     freeze(p);
     const doubtKey = keyHolding("typed while in doubt");
-    manager.release(`chan:copy:${idOf(key)}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${idOf(key)}`);
     writeFault = (k) => (k.startsWith(PREFIX) ? quota() : undefined);
     pageshow(p, true);
@@ -936,11 +936,12 @@ describe("the wake check", () => {
     ["focus", (p: Page) => focus(p)],
   ])("%s runs a check", async (_name, event) => {
     const { p } = await proved();
-    const before = p.locks.queries;
+    const probes = (): number => p.locks.requests.filter((r) => r.ifAvailable && r.name.startsWith("chan:page:")).length;
+    const before = probes();
     event(p);
     await settle(p);
 
-    expect(p.locks.queries).toBe(before + 1);
+    expect(probes()).toBe(before + 1);
   });
 
   test("a copy id lost while asleep re-keys the lifetime: the next write uses a new id, names the lost key, and the lost key stays", async () => {
@@ -949,7 +950,7 @@ describe("the wake check", () => {
     const lostGen = stored(key)!.gen as number;
     const lostId = idOf(key);
     pagehide(p, true);
-    manager.release(`chan:copy:${lostId}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${lostId}`);
     const mark = ops.length;
     pageshow(p, true);
@@ -1275,10 +1276,10 @@ describe("no lock manager", () => {
     await settle(p);
     const before = [keyHolding("first"), keyHolding("second", OTHER)];
     const bytes = before.map((k) => localStorage.getItem(k));
-    p.faults.query = "reject";
-    const asked = p.locks.requests.length;
+    p.faults.request = "throw";
     focus(p);
     await settle(p);
+    const asked = p.locks.requests.length;
     type(p, "first again");
     type(p, "second again", "t2");
     vi.advanceTimersByTime(500);
@@ -1299,8 +1300,8 @@ describe("no lock manager", () => {
   });
 
   test.each([
-    ["its wake check's query is refused", (p: Page) => {
-      p.faults.query = "reject";
+    ["its wake check's probe throws", (p: Page) => {
+      p.faults.request = "throw";
       pageshow(p, true);
     }],
     ["a request throws while the doubt is armed", (p: Page) => {
@@ -1309,7 +1310,7 @@ describe("no lock manager", () => {
       p.harness.resetLayout([tab(p), p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED })]);
       p.flush();
     }],
-    ["a request throws while the wake check waits on its query", (p: Page) => {
+    ["a request throws while the wake check waits on its probes", (p: Page) => {
       pageshow(p, true);
       p.faults.request = "throw";
       p.harness.resetLayout([tab(p), p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED })]);
@@ -1732,7 +1733,7 @@ describe("a close's discard", () => {
       const { p, key: lost } = await proved();
       const lostBytes = localStorage.getItem(lost);
       pagehide(p, true);
-      manager.release(`chan:copy:${idOf(lost)}`);
+      manager.releaseAll("a");
       holdName(manager, "w", `chan:copy:${idOf(lost)}`);
       pageshow(p, true);
       await settle(p);
@@ -1933,7 +1934,7 @@ describe("a close's discard", () => {
       freezeFor(p);
       const targets = targetsOf(p);
       pagehide(p, true);
-      manager.release(`chan:copy:${idOf(lost)}`);
+      manager.releaseAll("a");
       holdName(manager, "w", `chan:copy:${idOf(lost)}`);
       pageshow(p, true);
       await settle(p);
@@ -1954,7 +1955,7 @@ describe("a close's discard", () => {
     test.each([
       ["a wake check that finds the id lost", async (p: Page, key: string) => {
         pagehide(p, true);
-        manager.release(`chan:copy:${idOf(key)}`);
+        manager.releaseAll("a");
         holdName(manager, "w", `chan:copy:${idOf(key)}`);
         pageshow(p, true);
       }],
@@ -1965,7 +1966,7 @@ describe("a close's discard", () => {
       }],
       ["the lock manager failing", async (p: Page) => {
         vi.spyOn(console, "warn").mockImplementation(() => {});
-        p.faults.query = "reject";
+        p.faults.request = "throw";
         focus(p);
       }],
       ["a doubt's fresh id", async (p: Page) => {
@@ -2073,14 +2074,14 @@ describe("a close's discard", () => {
         pageshow(p, false);
       }, false],
       ["a wake check that finds the copy id lost", (p, key) => {
-        manager.release(`chan:copy:${idOf(key)}`);
+        manager.releaseAll("a");
         holdName(manager, "w", `chan:copy:${idOf(key)}`);
         pageshow(p, true);
       }, false],
       ["the browser taking the copy id's hold back", () => manager.evict("a"), false],
       ["the lock manager failing", (p) => {
         vi.spyOn(console, "warn").mockImplementation(() => {});
-        p.faults.query = "reject";
+        p.faults.request = "throw";
         focus(p);
       }, false],
     ];
@@ -2116,7 +2117,7 @@ describe("a close's discard", () => {
       const { p } = await discarded();
 
       expect(p.copies.storeCopyNow(life(p))).toEqual({
-        needed: true, stored: false, proved: false, pending: false, form: null, failure: null, suspended: false,
+        needed: true, stored: false, proved: false, pending: false, form: null, failure: null, suspended: false, stranded: false,
       });
     });
 

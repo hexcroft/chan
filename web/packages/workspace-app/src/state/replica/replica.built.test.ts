@@ -1,20 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
 import {
+  applyBuiltText,
   applyLocalTransaction,
   applyReset,
   applyResume,
   beginAttach,
   buildPushBatch,
   loadReplica,
+  MAX_SEQ,
   noteHello,
   noteServerFrame,
   queueOf,
   receiveUpdates,
+  rekey,
   replicaText,
   resolveQuestion,
   restoreFromRecovery,
   serializeForRecovery,
+  stopReplica,
   type Replica,
   type ResetOutcome,
   type Step,
@@ -31,9 +35,10 @@ function spelled(t: Text): void {
   expect(t.lines).toBe(t.toString().split("\n").length);
 }
 
-/// The replica's invariants: T is S with the queue applied in order, a
-/// replica with no S holds no queue, a question stays open only while T and
-/// theirs differ as text, and every text holds the lines it spells.
+/// The replica's invariants: T is S with the queue and then any held input
+/// applied in order, a replica with no S holds no queue, a question stays
+/// open only while T and theirs differ as text, and every text holds the
+/// lines it spells.
 function holds(r: Replica): Replica {
   spelled(r.state.doc);
   if (r.synced !== null) spelled(r.synced);
@@ -48,6 +53,7 @@ function holds(r: Replica): Replica {
   }
   let t = r.synced;
   for (const u of queue) t = u.changes.apply(t);
+  if (r.heldInput !== null) t = r.heldInput.apply(t);
   expect(t.toString()).toBe(replicaText(r));
   return r;
 }
@@ -84,6 +90,13 @@ function typeText(r: Replica, text: string): Replica {
   return ok(applyLocalTransaction(r, lineChange(replicaText(r), text))).replica;
 }
 
+/// `r` with `next - 1` numbers given out under its allocator, every one landed in L1.
+function numbered(r: Replica, next: number): Replica {
+  const held = new Map(r.held);
+  held.set(r.clientId, { minted: next - 1, sentUpTo: next - 1, landedUpTo: next - 1, landedEpoch: L1, inherited: false });
+  return holds({ ...r, nextSeq: next, held });
+}
+
 function peer(text: string, spec: ChangeSpec, id = "p"): UpdateJson {
   return { clientID: id, changes: ChangeSet.of(spec, text.length).toJSON() };
 }
@@ -112,8 +125,18 @@ function keptMine(): Replica {
   return res.replica;
 }
 
+/// A whole text written over S `a\nb\nX\nY` at (L1, 3) after one number
+/// given out: `A\nb\nX\nY` is queued as c1/2, built, as the merge's is.
+function written(): Replica {
+  const r = numbered(answer(live("q"), "a\nb\nX\nY", 3, "gap", 0).replica, 2);
+  const res = ok(applyBuiltText(r, "A\nb\nX\nY"));
+  expect(res.outcome).toBe("queued");
+  return res.replica;
+}
+
 const sources = [
   { name: "a row 12 merge", make: merged, n: "a\nb\nX\nY", t: "A\nb\nX\nY", inside: 1, abuts: 2, away: 5, mapped: "A\nb\nXz\nY" },
+  { name: "a whole-text write", make: written, n: "a\nb\nX\nY", t: "A\nb\nX\nY", inside: 1, abuts: 2, away: 5, mapped: "A\nb\nXz\nY" },
   { name: "Keep mine", make: keptMine, n: "a2\nb\nc\nd\nE", t: "A\nb\nC\nd\ne", inside: 1, abuts: 3, away: 4, mapped: "A\nbz\nC\nd\ne" },
 ];
 
@@ -360,5 +383,80 @@ describe("a peer line holding an LF over a built update", () => {
       expect(a.viewChange?.toJSON()).toEqual(b.viewChange?.toJSON());
       expect(serializeForRecovery(a.replica)).toEqual(serializeForRecovery(b.replica));
     }
+  });
+});
+
+describe("a whole text written over T", () => {
+  it("queues exactly one built update after the queue, T taking the text", () => {
+    const r = typeText(live("a\nb\nc"), "a\nb\ncX");
+    const res = ok(applyBuiltText(r, "A\nb\nZ"));
+    expect(res.outcome).toBe("queued");
+    expect(res.viewChange).toBeNull();
+    expect(replicaText(res.replica)).toBe("A\nb\nZ");
+    expect(queueOf(res.replica).map((u) => [u.client, u.seq, u.built])).toEqual([["c1", 1, false], ["c1", 2, true]]);
+    expect(queueOf(res.replica)[1].changes.toJSON()).toEqual(lineChange("a\nb\ncX", "A\nb\nZ").toJSON());
+    expect(res.replica.nextSeq).toBe(3);
+    expect(res.replica.revision).toBe(r.revision + 1);
+    expect(ok(buildPushBatch(res.replica, OPEN_BOUNDS)).batch?.updates.map((u) => u.seq)).toEqual([1, 2]);
+  });
+
+  it("takes held input into the update", () => {
+    // c1/MAX-1 settled by its echo; `!` typed over its `X` held; a rekey leaves the held input to c2.
+    let r = typeText(numbered(live("a\nb"), MAX_SEQ - 1), "a\nbX");
+    r = ok(buildPushBatch(r, OPEN_BOUNDS)).replica;
+    r = ok(applyLocalTransaction(r, ChangeSet.of({ from: 3, to: 4, insert: "!" }, 4))).replica;
+    r = ok(receiveUpdates(r, frame(1, L1, [{ clientID: "c1", seq: MAX_SEQ - 1, changes: queueOf(r)[0].changes.toJSON() }]))).replica;
+    r = ok(rekey(r, "c2")).replica;
+    expect([r.heldInput !== null, replicaText(r)]).toEqual([true, "a\nb!"]);
+    const res = ok(applyBuiltText(r, "z\nb!"));
+    expect(res.outcome).toBe("queued");
+    expect(res.replica.heldInput).toBeNull();
+    expect(queueOf(res.replica).map((u) => [u.client, u.seq, u.built])).toEqual([["c2", 1, true]]);
+    expect(queueOf(res.replica)[0].changes.apply(res.replica.synced!).toString()).toBe("z\nb!");
+  });
+
+  it("at the last number moves to a fresh id with nothing queued, and otherwise numbers nothing", () => {
+    const queued = typeText(numbered(live("abc"), MAX_SEQ - 1), "abcX");
+    expect(queued.nextSeq).toBe(MAX_SEQ);
+    const busy = ok(applyBuiltText(queued, "zzz", "c2"));
+    expect(busy.outcome).toBe("no-number");
+    expect(busy.replica).toBe(queued);
+
+    const idle = numbered(live("abc"), MAX_SEQ);
+    for (const fresh of [undefined, "c1"]) {
+      const res = ok(applyBuiltText(idle, "zzz", fresh));
+      expect(res.outcome, fresh).toBe("no-number");
+      expect(res.replica, fresh).toBe(idle);
+    }
+    const moved = ok(applyBuiltText(idle, "zzz", "c2"));
+    expect(moved.outcome).toBe("queued");
+    expect(moved.replica.clientId).toBe("c2");
+    expect(queueOf(moved.replica).map((u) => [u.client, u.seq, u.built])).toEqual([["c2", 1, true]]);
+    expect([moved.replica.attachingClient, moved.replica.attachedClient]).toEqual([null, null]);
+    expect(moved.replica.held.get("c1")).toMatchObject({ minted: MAX_SEQ - 1, inherited: false });
+  });
+
+  it("is taken as plain text asking or stopped, and ends a question when it equals theirs", () => {
+    const q = answer(typeText(live("a\nb"), "aX\nb"), "a\nB", 3, "first", "unknown").replica;
+    expect(q.question).not.toBeNull();
+    const plain = ok(applyBuiltText(q, "other"));
+    expect(plain.outcome).toBe("plain");
+    expect(replicaText(plain.replica)).toBe("other");
+    expect(plain.replica.question).toBe(q.question);
+    const withdrawn = ok(applyBuiltText(q, "a\nB"));
+    expect(withdrawn.outcome).toBe("withdrawn");
+    expect(withdrawn.replica.question).toBeNull();
+    expect(withdrawn.replica.synced?.toString()).toBe("a\nB");
+
+    const stopped = ok(stopReplica(live("a"), "moved")).replica;
+    const taken = ok(applyBuiltText(stopped, "b"));
+    expect([taken.outcome, replicaText(taken.replica)]).toEqual(["plain", "b"]);
+  });
+
+  it("changes nothing for T itself", () => {
+    const r = typeText(live("a"), "ab");
+    const res = ok(applyBuiltText(r, "ab"));
+    expect(res.outcome).toBe("none");
+    expect(res.replica).toBe(r);
   });
 });

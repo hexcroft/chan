@@ -40,7 +40,7 @@ import {
   noteFrame,
   watchFrozenInput,
 } from "../state/replica/cmInput";
-import { mirrored } from "../state/replica/mirror";
+import { mirrored, personWritten } from "../state/replica/mirror";
 
 export type ChanTheme = "light" | "dark";
 
@@ -261,28 +261,25 @@ export const externalValue = Annotation.define<boolean>();
 /// person's, so a count of local edits skips it.
 export const sessionChange = Annotation.define<boolean>();
 
-/// Whether `tr` is the person's own edit of the view's document: a change
-/// no peer update (`Transaction.remote`), outside value (`externalValue`),
-/// live session (`sessionChange`) or hub (`mirrored`) brought into it.
+/// Whether `tr` is the person's own edit of the view's document: a change no peer update (`Transaction.remote`), outside value (`externalValue`), live session (`sessionChange`) or hub (`mirrored`) brought into it.
+///
+/// A person's write a hub dispatches through the view (`personWritten`) is not one either: the caller of the write counts it itself where it is the person's edit, so a count of local edits that took it too would count it twice.
 export function isLocalEdit(tr: Transaction): boolean {
   return (
     tr.docChanged &&
     tr.annotation(Transaction.remote) !== true &&
     tr.annotation(externalValue) !== true &&
     tr.annotation(sessionChange) !== true &&
-    tr.annotation(mirrored) !== true
+    tr.annotation(mirrored) !== true &&
+    tr.annotation(personWritten) !== true
   );
 }
 
-/// Drops each of the person's own edits (`isLocalEdit`) while `frozen`
-/// answers true: a close has captured the editor's text and is about to keep
-/// or discard it, so a key that lands after that capture must not change the
-/// text it captured. Read-only mode alone does not stop a key CodeMirror reads
-/// late, nor a widget's dispatch. What a peer, the bound value, a live session
-/// or a hub brings still applies, and so does a change of the selection.
+/// Drops each of the person's own edits (`isLocalEdit`), and each write of the person's a hub dispatches through the view (`personWritten`), while `frozen` answers true: a close has captured the editor's text and is about to keep or discard it, so a key that lands after that capture must not change the text it captured. Read-only mode alone does not stop a key CodeMirror reads late, nor a widget's dispatch. What a peer, the bound value, a live session or a hub brings still applies, and so does a change of the selection.
 export function frozenEditFilter(frozen: () => boolean, blocked: () => void): Extension {
   return EditorState.transactionFilter.of((tr) => {
-    if (!isLocalEdit(tr) || !frozen()) return tr;
+    const byPerson = isLocalEdit(tr) || (tr.docChanged && tr.annotation(personWritten) === true);
+    if (!byPerson || !frozen()) return tr;
     blocked();
     return [];
   });

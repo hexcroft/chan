@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 //
-// Spent records over a fake store: a write proves only by reading back what it wrote, a bound never goes down, and every refusal, an unreadable record among them, answers false with the store left as it was.
+// Spent records over a fake store: a write proves only by reading back what it wrote, a bound never goes down, every refusal, an unreadable record among them, says which it was and leaves the store as it was, and a listing of every record answers null when any record cannot be read.
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { SPENT_PREFIX } from "../recoveryCodec";
-import { proveSpent, readSpent } from "./spent";
+import { proveSpent, readSpent, spentRecords, writeSpent } from "./spent";
 
 const NOW = 1_766_300_000_000;
 
@@ -16,15 +16,19 @@ class FakeStorage implements Storage {
   failSet: unknown = null;
   /// What a write stores in place of its value, for a store that answers a write it did not keep.
   mangle: ((value: string) => string | null) | null = null;
+  failKey: unknown = null;
+  /// Keys `key()` lists that the store does not hold, as a key another window removed after the listing.
+  phantoms: string[] = [];
 
   get length(): number {
-    return this.items.size;
+    return this.items.size + this.phantoms.length;
   }
   clear(): void {
     this.items.clear();
   }
   key(index: number): string | null {
-    return [...this.items.keys()][index] ?? null;
+    if (this.failKey !== null) throw this.failKey;
+    return [...this.items.keys(), ...this.phantoms][index] ?? null;
   }
   getItem(key: string): string | null {
     if (this.failGet !== null) throw this.failGet;
@@ -172,5 +176,125 @@ describe("proveSpent", () => {
 describe("readSpent", () => {
   test("an id with no record reads absent", () => {
     expect(readSpent("c1", new FakeStorage())).toEqual({ state: "absent" });
+  });
+});
+
+describe("writeSpent", () => {
+  test("a fresh write is proved, and a bound only goes up, the stored record kept for a lower or equal one", () => {
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const store = new FakeStorage();
+
+    const answers = [writeSpent("c1", 5, store), writeSpent("c1", 3, store), writeSpent("c1", 5, store)];
+    const kept = { writes: store.writes.length, record: readSpent("c1", store) };
+    const raised = writeSpent("c1", 9, store);
+
+    expect({ answers, kept, raised, record: readSpent("c1", store) }).toEqual({
+      answers: ["proved", "proved", "proved"],
+      kept: { writes: 1, record: { state: "spent", record: { format: 2, id: "c1", upTo: 5, writtenAt: NOW } } },
+      raised: "proved",
+      record: { state: "spent", record: { format: 2, id: "c1", upTo: 9, writtenAt: NOW } },
+    });
+  });
+
+  test("a stored record that cannot be read, or a read that fails, is unreadable and left as it is", () => {
+    const store = new FakeStorage();
+    store.items.set(`${SPENT_PREFIX}c1`, record("c9", 3));
+    const mismatched = writeSpent("c1", 9, store);
+    store.failGet = new DOMException("the read failed", "UnknownError");
+    const failed = writeSpent("c2", 9, store);
+
+    expect({ mismatched, failed, writes: store.writes, kept: store.items.get(`${SPENT_PREFIX}c1`) }).toEqual({
+      mismatched: "unreadable", failed: "unreadable", writes: [], kept: record("c9", 3),
+    });
+  });
+
+  test("a write the store refuses says why: quota, a closed store, or any other error", () => {
+    const answers: Record<string, string> = {};
+    for (const [what, error] of [
+      ["quota", new DOMException("full", "QuotaExceededError")],
+      ["closed", new DOMException("denied", "SecurityError")],
+      ["other", new DOMException("broken", "UnknownError")],
+    ] as const) {
+      const store = new FakeStorage();
+      store.items.set(`${SPENT_PREFIX}c1`, record("c1", 2));
+      store.failSet = error;
+      answers[what] = writeSpent("c1", 3, store);
+      expect(store.items.get(`${SPENT_PREFIX}c1`)).toBe(record("c1", 2));
+    }
+
+    expect(answers).toEqual({ quota: "quota", closed: "unavailable", other: "error" });
+  });
+
+  test("a store that answers a write it did not keep is an error", () => {
+    const store = new FakeStorage();
+    store.mangle = () => record("c1", 1);
+
+    expect(writeSpent("c1", 3, store)).toBe("error");
+  });
+
+  test("a store the page may not use is unavailable: a read closed to it, or local storage out of reach", () => {
+    const store = new FakeStorage();
+    store.failGet = new DOMException("denied", "SecurityError");
+    const closed = writeSpent("c1", 3, store);
+    vi.spyOn(globalThis, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+
+    expect({ closed, unreachable: writeSpent("c1", 3), writes: store.writes }).toEqual({ closed: "unavailable", unreachable: "unavailable", writes: [] });
+  });
+
+  test("a bound that is not a count is an error with nothing written", () => {
+    const store = new FakeStorage();
+
+    expect({ answers: [-1, 1.5, Number.NaN].map((upTo) => writeSpent("c1", upTo, store)), writes: store.writes }).toEqual({
+      answers: ["error", "error", "error"], writes: [],
+    });
+  });
+});
+
+describe("spentRecords", () => {
+  test("lists every spent record sorted by key with its id, bound and write time, and leaves other keys out", () => {
+    const store = new FakeStorage();
+    store.items.set(`${SPENT_PREFIX}c2`, record("c2", 4, 20));
+    store.items.set("chan:recovery:notes", "not a spent record");
+    store.items.set(`${SPENT_PREFIX}c1`, record("c1", 7, 10));
+
+    expect(spentRecords(store)).toEqual([
+      { key: `${SPENT_PREFIX}c1`, id: "c1", upTo: 7, writtenAt: 10 },
+      { key: `${SPENT_PREFIX}c2`, id: "c2", upTo: 4, writtenAt: 20 },
+    ]);
+  });
+
+  test("an empty store lists nothing, and a key gone by the time it is read is left out", () => {
+    const store = new FakeStorage();
+    const empty = spentRecords(store);
+    store.items.set(`${SPENT_PREFIX}c1`, record("c1", 7, 10));
+    store.phantoms.push(`${SPENT_PREFIX}c0`);
+
+    expect({ empty, listed: spentRecords(store) }).toEqual({ empty: [], listed: [{ key: `${SPENT_PREFIX}c1`, id: "c1", upTo: 7, writtenAt: 10 }] });
+  });
+
+  test("answers null when any record cannot be read, when a read or the listing fails, or when local storage is out of reach", () => {
+    const unreadable = new FakeStorage();
+    unreadable.items.set(`${SPENT_PREFIX}c1`, record("c1", 7));
+    unreadable.items.set(`${SPENT_PREFIX}c2`, "{oops");
+    const failedRead = new FakeStorage();
+    failedRead.items.set(`${SPENT_PREFIX}c1`, record("c1", 7));
+    failedRead.failGet = new DOMException("the read failed", "UnknownError");
+    const failedList = new FakeStorage();
+    failedList.items.set(`${SPENT_PREFIX}c1`, record("c1", 7));
+    failedList.failKey = new DOMException("the listing failed", "UnknownError");
+    const answers = [spentRecords(unreadable), spentRecords(failedRead), spentRecords(failedList)];
+    vi.spyOn(globalThis, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+
+    expect([...answers, spentRecords()]).toEqual([null, null, null, null]);
+  });
+
+  test("with no store named, lists local storage", () => {
+    globalThis.localStorage.setItem(`${SPENT_PREFIX}c1`, record("c1", 3, 5));
+
+    expect(spentRecords()).toEqual([{ key: `${SPENT_PREFIX}c1`, id: "c1", upTo: 3, writtenAt: 5 }]);
   });
 });

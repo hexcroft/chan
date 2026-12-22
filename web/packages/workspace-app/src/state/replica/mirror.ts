@@ -32,12 +32,34 @@ import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@code
 import { history, historyField } from "@codemirror/commands";
 import { cmDrainInput, cmInputPending, fallbackCounting, newInputWatch, noteComposing, noteFrame, type InputWatch } from "./cmInput";
 import { deletesOnly, narrowPerHunk, textChange, type PreeditSpan, type Span } from "./lines";
-import { applyLocalTransaction, holdInput, rekey, replicaDoc, replicaText, type Replica, type Step } from "./replica";
+import {
+  applyBuiltText,
+  applyLocalTransaction,
+  contentChanged,
+  holdInput,
+  queueOf,
+  rekey,
+  replicaDoc,
+  replicaText,
+  type Replica,
+  type Step,
+} from "./replica";
 
 /// Marks a transaction the hub dispatched into a view. Its change is already
 /// in T, so the view's update passes it by; without the mark it would read as
 /// the view's own edit and go round again.
 export const mirrored: AnnotationType<boolean> = Annotation.define<boolean>();
+
+/// Marks the owner view's transaction that carries a person's write (`personWrite`, `personBuiltWrite`, `personChange`). It is the view's own edit, in its history like typing, but the view's count of local edits leaves it out (`isLocalEdit` in `editor/base.ts`): the caller of the write counts it as the person's edit where it is one, so it is counted once, mounted or not.
+export const personWritten: AnnotationType<boolean> = Annotation.define<boolean>();
+
+/// Where a whole text the person writes takes its number: the allocator's next, or at the last number the first of `freshId`, the fresh allocator the write was granted.
+interface BuiltNumber {
+  readonly freshId: string | undefined;
+}
+
+/// Marks the owner view's transaction that carries `personBuiltWrite`, with the number it was granted, so its update numbers the change as one built update rather than as typing.
+const builtWrite: AnnotationType<BuiltNumber> = Annotation.define<BuiltNumber>();
 
 export type WriteResult = "applied" | "refused";
 
@@ -54,8 +76,10 @@ export interface MirrorOptions {
   /// False delivers every change at once, composing or not. Only a harness
   /// that shows what the hold prevents turns it off.
   hold?: boolean;
-  /// An id no replica has numbered under, for the allocator that takes over once the current one has given out its last number. Without it an edit at that limit is held unnumbered, in T, until something rekeys.
-  freshClientId?: () => string;
+  /// An id no replica has numbered under, for the allocator that takes over once the current one has given out its last number. Without it, or while it answers null, an edit at that limit is held unnumbered, in T, until something rekeys, and a `personBuiltWrite` there is refused.
+  freshClientId?: () => string | null;
+  /// Whether edits may be numbered now. While it answers false every typed change and every `personWrite` or `personChange` is held unnumbered in T and in every view, as at the last number, until something numbers the held input; a `personBuiltWrite` is refused, also where it turns false as the write asks for a fresh id.
+  numbering?: () => boolean;
 }
 
 export interface Mirror {
@@ -74,6 +98,8 @@ export interface Mirror {
   busy(): boolean;
   /// Grows by one at each change of the replica or of T: an engine step taken (even one that leaves T as it is), a view's update that carried its own edits, a person's write and an install. `changed` follows each.
   revision(): number;
+  /// Grows, over the hub's life, at each install and at each step, local change or person's write that changes what a recovery copy or its lineage is made from (`contentChanged`), T or not. Proof marks (a store, a proved spent record or retirement) and attach bookkeeping leave it as it is, so a proof bound to it outlives them. It has moved by the time `changed` is called.
+  contentRevision(): number;
   /// Takes an engine step: its replica, and its view change narrowed hunk
   /// by hunk around every live preedit.
   applyStep(step: Step<string>): void;
@@ -82,6 +108,8 @@ export interface Mirror {
   /// only when its change, narrowed around every live preedit, inserts
   /// nothing.
   personWrite(next: string): WriteResult;
+  /// `personWrite` for a text that replaces T as a whole, as a restore does: the same refusals, history and view dispatch, with the change numbered as one built update (`applyBuiltText`). Where no number can be given now (numbering held, or the last number with a run queued, no fresh id the engine can move to, or a fresh id that may not number yet) it is refused and nothing changes, in the replica or any view: held, it would be numbered later as typing, and a peer's edit inside the lines it replaces would merge into it unasked. The caller tries again later.
+  personBuiltWrite(next: string): WriteResult;
   /// A change by the person built over T (`change.length` is T's length;
   /// a `RangeError` otherwise), with the same history and refusals as
   /// `personWrite`, except that while a view is busy it is applied only when
@@ -102,7 +130,7 @@ export interface Mirror {
 }
 
 export function createMirror(replica: Replica, budget: number, sinks: MirrorSinks, options: MirrorOptions = {}): Mirror {
-  return new Hub(replica, budget, sinks, options.hold !== false, options.freshClientId ?? null);
+  return new Hub(replica, budget, sinks, options.hold !== false, options.freshClientId ?? null, options.numbering ?? null);
 }
 
 /// The history a fresh view starts with, which an install puts back.
@@ -150,8 +178,10 @@ class Hub implements Mirror {
   #replica: Replica;
   readonly #sinks: MirrorSinks;
   readonly #hold: boolean;
-  readonly #freshClientId: (() => string) | null;
+  readonly #freshClientId: (() => string | null) | null;
+  readonly #numbering: (() => boolean) | null;
   #revision = 0;
+  #contentRevision = 0;
   /// In registration order, so the last is the latest registered.
   readonly #members = new Map<EditorView, Member>();
   /// The view whose selection is the tab's caret: the latest to register or
@@ -160,12 +190,14 @@ class Hub implements Mirror {
   readonly #history = new Compartment();
   readonly #extension: Extension;
 
-  constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean, freshClientId: (() => string) | null) {
+  constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean, freshClientId: (() => string | null) | null,
+    numbering: (() => boolean) | null) {
     this.#replica = replica;
     this.#budget = budget;
     this.#sinks = sinks;
     this.#hold = hold;
     this.#freshClientId = freshClientId;
+    this.#numbering = numbering;
     // The plugin goes first, so that when a view is destroyed it leaves, and
     // drains, before any other plugin is gone that the drain's update reaches.
     this.#extension = [this.#history.of([]), Prec.highest(ViewPlugin.define((view) => new MirrorPlugin(this, this.join(view))))];
@@ -201,6 +233,10 @@ class Hub implements Mirror {
     return this.#revision;
   }
 
+  contentRevision(): number {
+    return this.#contentRevision;
+  }
+
   views(): readonly EditorView[] {
     return [...this.#members.keys()];
   }
@@ -213,7 +249,7 @@ class Hub implements Mirror {
     if (this.#retired) return;
     // A whole-text diff would fold two hunks and a preedit kept between them into one replacement, and a hunk replaced whole would delete and re-insert a preedit inside it. The view change is over T, held input included, not over the numbered text alone.
     const change = step.viewChange === null ? null : narrowPerHunk(step.viewChange, replicaDoc(this.#replica), this.#preedits());
-    this.#replica = step.replica;
+    this.#take(step.replica);
     if (change !== null) {
       this.#mapPreedits(change);
       for (const m of this.#members.values()) this.#deliver(m, change);
@@ -223,16 +259,11 @@ class Hub implements Mirror {
   }
 
   personWrite(next: string): WriteResult {
-    if (this.#retired) return "refused";
-    const busy = this.busy();
-    const change = textChange(this.text(), next, busy ? this.#preedits() : []);
-    if (change.empty) return "applied";
-    if (!busy) return this.#personEdit(change);
-    // Applied over a preedit, an insert would replay a stale text over the
-    // commit; a deletion is rebased at the commit like any held change.
-    if (!deletesOnly(change)) return "refused";
-    this.#applyPersonChange(change);
-    return "applied";
+    return this.#personWrite(next, false);
+  }
+
+  personBuiltWrite(next: string): WriteResult {
+    return this.#personWrite(next, true);
   }
 
   personChange(change: ChangeSet): WriteResult {
@@ -242,11 +273,11 @@ class Hub implements Mirror {
     }
     if (this.#retired) return "refused";
     if (change.empty) return "applied";
-    if (!this.busy()) return this.#personEdit(change);
+    if (!this.busy()) return this.#personEdit(change, null);
     // The caller's change says nothing of a preedit, so it may not delete
     // one: only the composition's own end replaces it.
     if (!deletesOnly(change) || touches(change, this.#preedits())) return "refused";
-    this.#applyPersonChange(change);
+    this.#applyPersonChange(change, null);
     return "applied";
   }
 
@@ -258,6 +289,7 @@ class Hub implements Mirror {
     if (this.#retired || this.busy()) return "refused";
     const change = textChange(this.text(), replicaText(replica));
     this.#replica = replica;
+    this.#contentRevision += 1;
     this.#budget = budget;
     for (const m of this.#members.values()) {
       m.view.dispatch(hubSpec(change, { effects: this.#history.reconfigure(freshHistory(m.view)) }));
@@ -318,7 +350,7 @@ class Hub implements Mirror {
         change = tr.changes.map(lag);
         m.lag = lag.map(tr.changes, true);
       }
-      this.#applyLocal(change);
+      this.#applyLocal(change, tr.annotation(builtWrite) ?? null);
       this.#mapPreedits(change);
       if (m.view.composing || tr.isUserEvent("input.type.compose")) notePreedit(m, change);
       for (const other of this.#members.values()) if (other !== m) this.#deliver(other, change);
@@ -329,35 +361,76 @@ class Hub implements Mirror {
     if (local) this.#bump();
   }
 
-  /// A person's change while no view is busy.
-  #personEdit(change: ChangeSet): WriteResult {
-    // An ordinary edit of the owner view, in its history like typing; its
-    // update carries the change to the replica and the other views.
-    if (this.#owner !== null) this.#owner.view.dispatch({ changes: change });
-    else this.#applyPersonChange(change);
+  #personWrite(next: string, built: boolean): WriteResult {
+    if (this.#retired) return "refused";
+    const busy = this.busy();
+    const change = textChange(this.text(), next, busy ? this.#preedits() : []);
+    if (change.empty) return "applied";
+    // Applied over a preedit, an insert would replay a stale text over the
+    // commit; a deletion is rebased at the commit like any held change.
+    if (busy && !deletesOnly(change)) return "refused";
+    const number = built ? this.#builtNumber(change) : null;
+    if (built && number === null) return "refused";
+    if (!busy) return this.#personEdit(change, number);
+    this.#applyPersonChange(change, number);
     return "applied";
   }
 
-  #applyPersonChange(change: ChangeSet): void {
-    this.#applyLocal(change);
+  /// A person's change while no view is busy, typed (`built` null) or a whole text with the number it was granted.
+  #personEdit(change: ChangeSet, built: BuiltNumber | null): WriteResult {
+    // An edit of the owner view, in its history like typing; its update carries the change to the replica and the other views. The mark leaves its count to the caller (`personWritten`).
+    const annotations = built === null ? [personWritten.of(true)] : [personWritten.of(true), builtWrite.of(built)];
+    if (this.#owner !== null) this.#owner.view.dispatch({ changes: change, annotations });
+    else this.#applyPersonChange(change, built);
+    return "applied";
+  }
+
+  /// The number a whole text written as `change` over T can take now, or null when none can be given: numbering is held, or at the last number the allocator has a run queued, the host has no fresh id the engine can move to, or the fresh id it gave may not number yet. A fresh id is asked for only where the engine can move to one, with nothing of the allocator's queued.
+  #builtNumber(change: ChangeSet): BuiltNumber | null {
+    if (this.#numbering !== null && !this.#numbering()) return null;
+    const r = this.#replica;
+    const target = change.apply(replicaDoc(r)).toString();
+    if (applyBuiltText(r, target).outcome !== "no-number") return { freshId: undefined };
+    if (queueOf(r).some((u) => u.client === r.clientId)) return null;
+    const freshId = this.#freshClientId?.() ?? null;
+    if (freshId === null || applyBuiltText(r, target, freshId).outcome === "no-number") return null;
+    // Asking for the fresh id may have moved the host onto it before the page holds it. Numbering is asked again, and where it is now held the write is refused whole rather than numbered under an id not yet the page's or held unnumbered as typing; the host answers the same id to the next try.
+    if (this.#numbering !== null && !this.#numbering()) return null;
+    return { freshId };
+  }
+
+  #applyPersonChange(change: ChangeSet, built: BuiltNumber | null): void {
+    this.#applyLocal(change, built);
     this.#mapPreedits(change);
     for (const m of this.#members.values()) this.#deliver(m, change);
     this.#sinks.text(this.text());
     this.#bump();
   }
 
-  /// Takes a local change of T, which a view or the person has already made, into the replica. At the last number the engine changes nothing and asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too.
-  #applyLocal(change: ChangeSet): void {
-    let r = this.#replica;
-    let step = applyLocalTransaction(r, change);
-    if (step.outcome === "rekey" && this.#freshClientId !== null) {
-      const rekeyed = rekey(r, this.#freshClientId());
-      if (rekeyed.outcome === "rekeyed") {
-        r = rekeyed.replica;
-        step = applyLocalTransaction(r, change);
-      }
+  /// Takes a local change of T, which a view or the person has already made, into the replica: typed, or `built` as one update that replaces T under the number `#builtNumber` granted it in this same turn, which the engine gives as granted. A typed change at the last number changes nothing in the engine, which asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too. While numbering is not allowed every typed change is held so.
+  #applyLocal(change: ChangeSet, built: BuiltNumber | null): void {
+    const r = this.#replica;
+    if (built !== null) {
+      this.#take(applyBuiltText(r, change.apply(replicaDoc(r)).toString(), built.freshId).replica);
+      return;
     }
-    this.#replica = step.outcome === "rekey" ? holdInput(r, change).replica : step.replica;
+    if (this.#numbering !== null && !this.#numbering()) {
+      this.#take(holdInput(r, change).replica);
+      return;
+    }
+    let step = applyLocalTransaction(r, change);
+    if (step.outcome === "rekey") {
+      const freshId = this.#freshClientId?.() ?? null;
+      const rekeyed = freshId === null ? null : rekey(r, freshId);
+      step = rekeyed?.outcome === "rekeyed" ? applyLocalTransaction(rekeyed.replica, change) : holdInput(r, change);
+    }
+    this.#take(step.replica);
+  }
+
+  /// Installs the replica a step or a local change made, counting a change of content.
+  #take(next: Replica): void {
+    if (contentChanged(this.#replica, next)) this.#contentRevision += 1;
+    this.#replica = next;
   }
 
   #bump(): void {

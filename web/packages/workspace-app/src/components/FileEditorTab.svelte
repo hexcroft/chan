@@ -9,7 +9,7 @@
   import Wysiwyg from "../editor/Wysiwyg.svelte";
   import Source from "../editor/Source.svelte";
   import { consumeLegacyEntry, watchRecoveryOffer, type RecoveryOffer } from "../state/editorBuffer";
-  import { COPY_FAILURE_SENTENCES, copyStatus, needsCopy, storeCopyNow } from "../state/recoveryCopies.svelte";
+  import { COPY_FAILURE_SENTENCES, copyStatus, needsCopy, storeCopyNow, type CopyFailure } from "../state/recoveryCopies.svelte";
   import {
     copyOffers,
     discardCopyOffer,
@@ -32,6 +32,7 @@
   import ClipboardPaste from "@lucide/svelte/icons/clipboard-paste";
   import CommandIcon from "@lucide/svelte/icons/command";
   import Copy from "@lucide/svelte/icons/copy";
+  import DownloadIcon from "@lucide/svelte/icons/download";
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import Eye from "@lucide/svelte/icons/eye";
   import Files from "@lucide/svelte/icons/files";
@@ -86,8 +87,19 @@
     exportReplicaCopy,
     offerReplicaCopy,
     replicaCopyGrounds,
+    answerReplicaQuestion,
+    shownReplicaQuestion,
+    saveMissingReplicaHere,
+    closeMissingReplicaTab,
+    keepReplicaTextAsCopy,
+    keepTabText,
+    missingTextFragment,
     tabLabel,
     type ReplicaExport,
+    type ReplicaAnswer,
+    type ReplicaSaveHere,
+    type SaveHereProbe,
+    type ShownQuestion,
     DOC_OVERWRITE_READ_ONLY,
     tabSendsNothing,
     dismissExternalChange,
@@ -203,7 +215,7 @@
   import { notify } from "../state/notify.svelte";
   import { downloadReplicaText, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
-  import type { StopReason } from "../state/replica/replica";
+  import type { AskWhy, Question, StopReason } from "../state/replica/replica";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
   import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
@@ -633,16 +645,19 @@
     held: "Another window still holds some of these edits; Restore is available once it lets them go.",
     changed: "The tab changed while Restore was getting ready; press Restore again to replace its text.",
     doubt: "This page is checking that it still holds its recovery copies; try again in a moment.",
+    refused: "This browser could not record what it needs before Restore, or this tab cannot take a new edit yet. The copy stays; try again in a moment.",
   };
 
   /// Puts an offer's text in the tab, as the person's edit. A live drawing
   /// takes it as a local change over the authority's scene (its own write
   /// puts the result in the tab's text) and says when it took nothing,
-  /// which keeps the offer; any other tab takes the text whole. A hub turns
-  /// that down while a view composes over the text it would replace. A
-  /// drawing's session is then told the text replaced the board, as a reload
-  /// does, so an appState pick made before Restore claims nothing over the
-  /// scene the authority sends after it.
+  /// which keeps the offer; any other tab takes the text whole
+  /// (`keepTabText`), a pumped tab's hub as one built update, which it
+  /// refuses where it cannot number one now. Any other hub turns the text
+  /// down while a view composes over the text it would replace. A drawing's
+  /// session is then told the text replaced the board, as a reload does, so
+  /// an appState pick made before Restore claims nothing over the scene the
+  /// authority sends after it.
   function applyOfferText(text: string): boolean {
     // A close that has captured this tab's text keeps or discards that text.
     if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] })) return false;
@@ -655,8 +670,8 @@
       return false;
     }
     if (taken === "applied") return true;
-    if (setTabContentByPerson(tab, text) === "refused") {
-      restoreNote = RESTORE_NOTES.busy!;
+    if (keepTabText(tab, text) === "refused") {
+      restoreNote = pumped ? RESTORE_NOTES.refused! : RESTORE_NOTES.busy!;
       return false;
     }
     sceneSession?.endAppStateClaim();
@@ -698,8 +713,12 @@
     if (discardCopyOffer(shown.offer) === "doubt") restoreNote = RESTORE_NOTES.doubt!;
   }
 
-  /// The banner's offer, by whether the writer is known gone.
-  function recoveryOfferText(writer: "gone" | "unknown", drawing: boolean): string {
+  /// The banner's offer: the side of an answered question that its answer did not keep, or another load's copy, by whether the writer is known gone.
+  function recoveryOfferText(shown: ShownOffer, drawing: boolean): string {
+    if (shown.kind === "copy" && shown.offer.alternative === true) {
+      return "This is the text you did not choose when a tab of this file asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
+    }
+    const writer = shown.offer.writer;
     if (writer === "unknown") {
       return drawing
         ? "Unsaved changes for this drawing were found, and the window that left them may still be open."
@@ -737,35 +756,86 @@
     crlf: "This file has Windows line endings, which live editing does not keep.",
   };
 
-  type ReplicaBanner = { text: string; reload?: true; copy?: true; download?: true; close?: true };
+  /// Why the tab asks which text to keep, by the engine's reason, in words of what differs. The choice itself is one sentence for every reason (`QUESTION_CHOICE`), matching the buttons.
+  const QUESTION_TEXT: Record<AskWhy, string> = {
+    "no-base": "The file on the server holds other text than this tab, with no earlier version the two share.",
+    lost: "The server no longer has the version of this file that this tab's edits build on, and the file now holds other text.",
+    "unknown-outcome": "The server could not confirm which of this tab's edits it received, and the file now holds other text.",
+    lineage: "The file was replaced on the server while this tab had edits to send.",
+    "mostly-replaced": "Most of the lines this tab's edits build on changed on the server.",
+    conflict: "This tab's edits and other changes to the file could not be combined.",
+    combine: "Someone else changed lines that this tab replaced as a whole, so the two could not be combined.",
+  };
+  /// Said beside any reason where some of the tab's edits may have landed: Keep my edits then publishes the tab's text over a text that may already hold some of them.
+  const UNKNOWN_OUTCOME = "Some of your edits may already be on the server.";
+  const QUESTION_CHOICE = "Keep your edits, or use the current text shown below.";
 
-  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then what holds its edits back from the server, then what only delays the disk write. A flush error and a conflict offer nothing: the server holds the edits either way, and a Save reports them again.
+  function questionText(q: Question): string {
+    return [QUESTION_TEXT[q.why], q.unknownOutcome ? UNKNOWN_OUTCOME : null, QUESTION_CHOICE].filter((s) => s !== null).join(" ");
+  }
+
+  /// What the tab says while it waits on another window or cannot number its edits. Each offers Keep my text as a copy, which keeps the text on this device and lets the tab load the file again; nothing sends the edits regardless.
+  const SUSPENDED_TEXT = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL_IN_TAB}`;
+  /// A tab is suspended with no other window to wait on once the browser's lock manager failed: the ids its edits are under can no longer be proved this page's, so nothing more of them is sent.
+  const STRANDED_TEXT = `This browser stopped granting the locks this tab needs to send its edits. ${STILL_IN_TAB}`;
+  const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
+  const NO_ALLOCATOR_TEXT = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL_IN_TAB}`;
+  const VERIFYING_TEXT = `Checking that the file on the server holds this tab's text. ${STILL_IN_TAB}`;
+
+  type ReplicaBanner = {
+    text: string;
+    /// The question the tab asks, as shown: the answer is bound to it.
+    question?: ShownQuestion;
+    reload?: true;
+    saveHere?: true;
+    find?: true;
+    keepCopy?: true;
+    copy?: true;
+    download?: true;
+    close?: true;
+  };
+
+  /// The question this pumped tab asks now, if any, with the other side's current text; it follows each refresh and ends when the texts agree or the question is answered.
+  const shownQuestion = $derived(replicaReading === null ? null : shownReplicaQuestion(tab.id));
+
+  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then a question, then what holds its edits back from the server, then what only delays the disk write. A flush error and a conflict offer nothing: the server holds the edits either way, and a Save reports them again.
   ///
   /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given: also beside a banner that ranks above that ground's own.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
     const r = replicaReading;
     if (r === null) return null;
+    const copyOffered: { copy?: true } = replicaCopyGrounds(r).length > 0 ? { copy: true } : {};
     if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
-    if (r.missing) return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, copy: true, download: true, close: true };
+    if (r.missing) {
+      return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, saveHere: true, find: true, copy: true, download: true, close: true };
+    }
     if (r.unchecked) {
       const text = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`;
-      return replicaCopyGrounds(r).length > 0 ? { text, copy: true, download: true } : { text, download: true };
+      return { text, ...copyOffered, download: true };
     }
+    const q = shownQuestion;
+    if (q !== null) return { text: questionText(q.question), question: q, ...copyOffered, download: true };
     if (r.recordFailure !== null) {
       return { text: `The server could not record your edits: ${r.recordFailure}. Retrying.`, copy: true, download: true };
     }
     if (r.sizeBlocked === "over-budget") {
       return { text: "This text is larger than the server keeps live. Shorten it, or save a copy.", copy: true, download: true };
     }
+    if (r.sizeBlocked === "no-allocator") return { text: NO_ALLOCATOR_TEXT, keepCopy: true, copy: true, download: true };
     if (r.sizeBlocked !== null) {
       return { text: `This browser could not store what it needs to send this change. ${STILL_IN_TAB}`, download: true };
     }
     if (r.exchangeRefused !== null) {
       return { text: `The server refused this tab's edits (HTTP ${r.exchangeRefused}). ${STILL_IN_TAB}`, copy: true, download: true };
     }
+    // A wait on another window's names ranks over the numbering limit: numbering held for want of the allocator's name is that wait, not the limit.
+    // A tab the lock manager's failure stranded reads suspended too, and says why in words of its own.
+    if (copy.suspended) return { text: copy.stranded ? STRANDED_TEXT : SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
+    if (r.awaitingOwner !== null && r.status !== "saved") return { text: AWAITING_TEXT, keepCopy: true, ...copyOffered, download: true };
     if (r.numberingHeld) {
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
     }
+    if (r.verifying) return { text: VERIFYING_TEXT, download: true };
     if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
     if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
     return null;
@@ -824,6 +894,172 @@
   async function downloadReplica(): Promise<void> {
     const failure = await downloadReplicaText(tab.id);
     if (failure !== null) notify(`Download of ${tabLabel(tab)} failed: ${failure}.`);
+  }
+
+  const QUESTION_REFUSALS: Record<Extract<ReplicaAnswer, { kind: "refused" }>["why"], string> = {
+    "no-replica": "Nothing was chosen: this tab no longer holds live text.",
+    held: "Nothing was chosen: a close holds this tab's writes.",
+    unowned: "Nothing was chosen: this browser has not confirmed that this tab may send its edits.",
+    input: "Nothing was chosen: the editor is still taking input. Try again in a moment.",
+    changed: "Nothing was chosen: the texts changed as you chose. Check them and choose again.",
+    "no-number": "Nothing was chosen: this tab cannot take a new edit yet. Try again in a moment.",
+    unproved: "Nothing was chosen: this browser could not record what it needs first. Try again in a moment.",
+  };
+
+  /// Said where Use the current text could not keep the tab's own text, the text it would drop.
+  const YOURS_NOT_KEPT = "Your text could not be kept on this device; choose again, or copy it first.";
+
+  /// Why the last answer to the question took nothing, said in its banner while the question it was read against stands, with the text the answer could not keep where that was why; `yours` where that text is the tab's own (Use the current text), not the other side.
+  type QuestionNote = { readonly question: Question; readonly text: string; readonly line: string; readonly other: string | null; readonly yours: boolean };
+  // Raw: the note is compared with the question shown by identity, which a deep state proxy would not keep.
+  let questionNote = $state.raw<QuestionNote | null>(null);
+  const questionLine = $derived(
+    questionNote !== null && shownQuestion !== null && questionNote.question === shownQuestion.question && questionNote.text === shownQuestion.text
+      ? questionNote
+      : null,
+  );
+
+  /// Answers the question shown with "mine" (Keep my edits) or "theirs" (Use the current text). The answer is bound to the question and text read here: one that moved since takes nothing and says so. A refusal or an unchosen text that could not be kept leaves the question and both texts as they are; the note it leaves stands until the question or the tab's text moves again.
+  function answerQuestion(choice: "mine" | "theirs"): void {
+    const shown = shownQuestion;
+    if (shown === null) return;
+    const answer = answerReplicaQuestion(choice, shown);
+    const now = shownReplicaQuestion(tab.id);
+    if (answer.kind === "answered" || now === null) {
+      questionNote = null;
+      return;
+    }
+    questionNote = {
+      question: now.question,
+      text: now.text,
+      line: answer.kind === "refused" ? QUESTION_REFUSALS[answer.why] : choice === "theirs" ? YOURS_NOT_KEPT : COPY_FAILURE_SENTENCES.alternative,
+      other: answer.kind === "not-kept" ? answer.other : null,
+      yours: choice === "theirs",
+    };
+  }
+
+  /// Puts the text an answer could not keep on the clipboard, so the person can keep it themselves before choosing again: the tab's own text where `yours`, else the other side.
+  async function copyNotKept(text: string, yours: boolean): Promise<void> {
+    const what = yours ? "your text" : "the other text";
+    await copyTextToClipboard(text, {
+      onSuccess: () => setTransientStatus(`Copied ${what}`),
+      onError: (msg) => notify(`Copy of ${what} failed: ${msg}.`),
+    });
+  }
+
+  const SAVE_HERE_REFUSALS: Record<Extract<ReplicaSaveHere, { kind: "refused" }>["why"], string> = {
+    "no-replica": "this tab no longer holds live text",
+    busy: "another save of this tab's text is still out",
+    held: "a close holds this tab's writes",
+    input: "the editor is still taking input",
+    "not-missing": "the server no longer reports this file gone",
+    unproved: "this browser could not record what it needs before writing",
+    "not-stored": "this tab's text could not be kept on this device first",
+    "other-not-stored": "the other text this tab was asked about could not be kept on this device first",
+    changed: "this tab changed while the save was getting ready",
+  };
+
+  function saveHereOutcome(path: string, result: ReplicaSaveHere): string {
+    switch (result.kind) {
+      case "verified":
+        return `Saved ${tabLabel(tab)} to ${path}.`;
+      case "asked":
+        return `Saved to ${path}, and the file and this tab now hold different text. ${STILL_IN_TAB}`;
+      case "not-loaded":
+        return `Saved to ${path}, but this tab could not load it again: ${result.reason}. ${STILL_IN_TAB}`;
+      case "exists":
+        return existsOutcome(path, result.probe);
+      case "too-large":
+        return "Not saved: this text is too large for this server. Nothing was written.";
+      case "uncertain":
+        return uncertainOutcome(path, result.probe);
+      case "failed":
+        return `Save to ${path} failed: ${result.reason}. ${STILL_IN_TAB}`;
+      case "refused":
+        return `Not saved: ${SAVE_HERE_REFUSALS[result.why]}. Nothing was written.`;
+    }
+  }
+
+  /// A create refused because the name is taken: what the read of the path after it found. Never that nothing was written, since an earlier Save here whose answer was lost may have created the file with this tab's text.
+  function existsOutcome(path: string, probe: SaveHereProbe): string {
+    switch (probe.found) {
+      case "absent":
+        return `The server said ${path} was taken, but no file is there now. ${STILL_IN_TAB}`;
+      case "verified":
+        return `${path} already holds this tab's text. The tab now edits that file.`;
+      case "asked":
+        return `${path} already exists with other text. ${STILL_IN_TAB}`;
+      case "unread":
+        return `${path} already exists, but this tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
+    }
+  }
+
+  /// A create whose answer was lost, so it may have created the file: what the read of the path after it found. Where the tab could not load the file, the read may still have found one, so the sentence says only what the lost answer leaves open.
+  function uncertainOutcome(path: string, probe: SaveHereProbe): string {
+    switch (probe.found) {
+      case "absent":
+        return `The server did not answer, and ${path} is not there now. ${STILL_IN_TAB}`;
+      case "verified":
+        return `The server did not answer, but ${path} holds this tab's text. The tab now edits that file.`;
+      case "asked":
+        return `The server did not answer, and ${path} now holds other text. ${STILL_IN_TAB}`;
+      case "unread":
+        return `The server did not answer, so this save may or may not have written ${path}. This tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
+    }
+  }
+
+  /// A Save here of this tab is running: its buttons show it, and a second press waits for it to end.
+  let savingHere = $state(false);
+  /// A Close of this tab whose file is gone is running: its buttons show it, and a second press waits for it to end.
+  let closingMissing = $state(false);
+
+  /// Save here writes the tab's text to its own path again by one exclusive create, and says what came of it. The tab keeps its text and recovery copy whatever happens, and nothing is retried. A press while one runs does nothing.
+  async function saveReplicaHere(): Promise<void> {
+    if (savingHere) return;
+    savingHere = true;
+    try {
+      const path = tab.path;
+      notify(saveHereOutcome(path, await saveMissingReplicaHere(tab.id)));
+    } finally {
+      savingHere = false;
+    }
+  }
+
+  /// Find looks for the file's text across the workspace. No re-open is armed, so opening a result leaves this tab and its text as they are.
+  function findMissingReplica(): void {
+    const fragment = missingTextFragment(tab.id);
+    if (fragment) searchPanel.query = fragment;
+    searchPanel.open = true;
+  }
+
+  /// Close of a pumped tab whose file is gone keeps its text on this device, so reopening the file in this window offers it again; where that copy cannot be kept the close says why and the tab stays. A press while one runs does nothing.
+  function closeMissingReplica(): void {
+    closeTabMenu();
+    if (closingMissing) return;
+    const paneId = paneIdForTab();
+    if (!paneId) return;
+    closingMissing = true;
+    void closeMissingReplicaTab(paneId, tab.id).finally(() => {
+      closingMissing = false;
+    });
+  }
+
+  function keepCopyOutcome(answer: "kept" | "waiting" | CopyFailure | "refused"): string {
+    switch (answer) {
+      case "kept":
+        return `Kept the text of ${tabLabel(tab)} on this device. The tab loads the file from the server again.`;
+      case "waiting":
+        return `Kept the text of ${tabLabel(tab)} on this device, but another window of this browser still holds some of its earlier edits. Press Keep my text as a copy again in a moment.`;
+      case "refused":
+        return `Nothing was kept: ${tabLabel(tab)} no longer waits, or a close or the editor's input holds it. ${STILL_IN_TAB}`;
+      default:
+        return `${COPY_FAILURE_SENTENCES[answer]} ${STILL_IN_TAB}`;
+    }
+  }
+
+  /// Keep my text as a copy keeps the tab's text on this device and lets the tab load the file again, as the way out of a wait no edit can end.
+  function keepReplicaCopy(): void {
+    notify(keepCopyOutcome(keepReplicaTextAsCopy(tab.id)));
   }
 
   /// The line a pumped tab's reading gives, where no Save's outcome stands ahead of it (`saveOutcome`): none while saved; otherwise the reason a held Save left, or, with no transport to the server usable, that there is none. A stop, a missing file and an unchecked one read offline by themselves, and their banners say why.
@@ -1609,7 +1845,9 @@
   /// holds (a push of the tab's last session has no answer, and no session
   /// takes a missing file to judge it) it writes nothing, and the state says
   /// so with the hold's own sentence in place of the promise.
-  const missingSaveHeld = $derived(missingHoldsEdits && isDocSavePaused(tab));
+  ///
+  /// A pumped tab is never held so: its Save here is one exclusive create of the text its pump holds (`saveMissingReplicaHere`), which no classic gate holds, and which says itself why it wrote nothing.
+  const missingSaveHeld = $derived(!pumped && missingHoldsEdits && isDocSavePaused(tab));
   /// The hold of a push the tab's last session left with no answer ends only
   /// where a session takes the tab and judges that push, which first needs
   /// the file back. The state says so with the push's sentence, and with any
@@ -1623,7 +1861,14 @@
   );
 
   function doSaveMissingHere(): void {
-    void saveMissingTabHere(tab.id);
+    if (pumped) void saveReplicaHere();
+    else void saveMissingTabHere(tab.id);
+  }
+
+  /// A pumped tab's Close keeps its text on this device while its file is gone, by its pump's word or the page's own missing state (a reload that found no file), as its Save here does; otherwise it is the ordinary close, which asks before it lets unsaved text go.
+  function doCloseMissing(): void {
+    if (replicaReading !== null && (replicaReading.missing || tab.fileMissing !== null)) closeMissingReplica();
+    else doCloseTab();
   }
 
   /// A tab whose draft is gone shows the text it holds and offers to save it
@@ -1725,7 +1970,7 @@
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
         {restoreNote ??
-          recoveryOfferText(shownOffer.offer.writer, isExcalidraw(tab.path))}
+          recoveryOfferText(shownOffer, isExcalidraw(tab.path))}
       </span>
       <button
         type="button"
@@ -1751,12 +1996,30 @@
   {/if}
   {#if replicaBanner}
     <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text. Reuses the recovery-banner palette + layout. -->
-    <div class="recovery-banner" role="alert">
-      <span class="recovery-banner-text">{replicaBanner.text}</span>
+    <div class="recovery-banner" class:recovery-banner-question={replicaBanner.question !== undefined} role="alert">
+      <span class="recovery-banner-text">{replicaBanner.text}{#if replicaBanner.question && questionLine}{" "}<span class="recovery-banner-note">{questionLine.line}</span>{/if}</span>
+      {#if replicaBanner.question}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => answerQuestion("mine")}>Keep my edits</button>
+        <button type="button" class="recovery-banner-btn" onclick={() => answerQuestion("theirs")}>Use the current text</button>
+        {#if questionLine?.other != null}
+          {@const other = questionLine.other}
+          {@const yours = questionLine.yours}
+          <button type="button" class="recovery-banner-btn" onclick={() => void copyNotKept(other, yours)}>{yours ? "Copy your text" : "Copy the other text"}</button>
+        {/if}
+      {/if}
       {#if replicaBanner.reload}
         <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>
           Reload
         </button>
+      {/if}
+      {#if replicaBanner.saveHere}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" disabled={savingHere} aria-busy={savingHere} onclick={() => void saveReplicaHere()}>Save here</button>
+      {/if}
+      {#if replicaBanner.find}
+        <button type="button" class="recovery-banner-btn" onclick={findMissingReplica}>Find</button>
+      {/if}
+      {#if replicaBanner.keepCopy}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={keepReplicaCopy}>Keep my text as a copy</button>
       {/if}
       {#if replicaBanner.copy}
         <button type="button" class="recovery-banner-btn" onclick={() => void saveReplicaCopy()}>Save a copy</button>
@@ -1765,7 +2028,17 @@
         <button type="button" class="recovery-banner-btn" onclick={() => void downloadReplica()}>Download</button>
       {/if}
       {#if replicaBanner.close}
-        <button type="button" class="recovery-banner-btn" onclick={doCloseTab}>Close</button>
+        <button type="button" class="recovery-banner-btn" disabled={closingMissing} aria-busy={closingMissing} onclick={closeMissingReplica}>Close</button>
+      {/if}
+      {#if replicaBanner.question}
+        <!-- The other side's text as it stands now, read-only: a peer's edit while the tab asks shows here at once, and Use the current text takes exactly this. -->
+        <textarea
+          class="missing-text question-other"
+          readonly
+          spellcheck="false"
+          aria-label="The current text of the file"
+          value={replicaBanner.question.question.theirs.text.toString()}
+        ></textarea>
       {/if}
     </div>
   {/if}
@@ -2261,7 +2534,7 @@
       {/if}
       <div class="missing-actions">
         {#if missingHoldsEdits || missingHoldsText}
-          <button type="button" onclick={doSaveMissingHere}>
+          <button type="button" disabled={pumped && savingHere} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
           </button>
@@ -2272,7 +2545,8 @@
             <span>Save as new draft</span>
           </button>
         {/if}
-        {#if !missingHoldsEdits}
+        <!-- A re-open loads another read over the tab; a pumped tab's text is its pump's, which only Save here, Download or a kept copy carry on. -->
+        {#if !missingHoldsEdits && !pumped}
           {#if tab.fileMissing.suggestedPath}
             <button
               type="button"
@@ -2288,11 +2562,18 @@
             <span>Re-open</span>
           </button>
         {/if}
-        <button type="button" onclick={doFindMissing}>
+        <button type="button" onclick={pumped ? findMissingReplica : doFindMissing}>
           <SearchIcon size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Find</span>
         </button>
-        <button type="button" onclick={doCloseTab}>
+        {#if pumped}
+          <!-- The server's copy can lack edits the pump has not settled: Download saves the tab's own text. -->
+          <button type="button" onclick={() => void downloadReplica()}>
+            <DownloadIcon size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>Download</span>
+          </button>
+        {/if}
+        <button type="button" disabled={pumped && closingMissing} aria-busy={pumped && closingMissing} onclick={pumped ? doCloseMissing : doCloseTab}>
           <X size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Close</span>
         </button>
@@ -2700,6 +2981,20 @@
   .recovery-banner-restore:hover {
     opacity: 0.9;
     border-color: var(--warn-text);
+  }
+  /* A question's banner puts the other side's text on a row of its own under
+     the sentence and the buttons. */
+  .recovery-banner-question {
+    flex-wrap: wrap;
+  }
+  .recovery-banner-note {
+    font-weight: 600;
+  }
+  .missing-text.question-other {
+    flex: 1 1 100%;
+    width: 100%;
+    min-height: 4rem;
+    max-height: 12rem;
   }
   /* Tab menu bubble. Fixed-position so it anchors to the trigger
      button regardless of which pane the user clicked in; the

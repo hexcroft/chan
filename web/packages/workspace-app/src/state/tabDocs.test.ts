@@ -56,6 +56,7 @@ import {
   paneMode,
   reconcileLayout,
   refreshTabFromDisk,
+  registerPendingEditFlush,
   reorderTab,
   restoreLayout,
   saveTab,
@@ -604,6 +605,31 @@ describe("an entry lives exactly while its id is a file tab of the layout", () =
 
     expect(readTab("keep")).toBeDefined();
     expect({ doc: tabDocFor("keep"), held: held(keep) }).toEqual({ doc: keep, held: kept });
+  });
+
+  test("a move to another window whose editor holds input it could not read keeps the tab, its hub and its queue, and sends nothing", async () => {
+    let paneId = "";
+    const { a } = await three((tabs) => (paneId = resetLayout(tabs).id));
+    const kept = held(a);
+    const send = vi.fn();
+    const unregister = registerPendingEditFlush("a", { send, hold: () => true });
+
+    await closeFileTabAfterMove(paneId, "a");
+    unregister();
+
+    expect({ open: readTab("a") !== undefined, doc: tabDocFor("a") === a, held: held(a), sent: send.mock.calls.length, note: notes.at(-1) })
+      .toEqual({ open: true, doc: true, held: kept, sent: 0, note: "a.md was not saved and stays in this window." });
+  });
+
+  test("a move to another window whose editor read all its input into the hub closes the tab", async () => {
+    let paneId = "";
+    const { a } = await three((tabs) => (paneId = resetLayout(tabs).id));
+    const unregister = registerPendingEditFlush("a", { send: () => {}, hold: () => false });
+
+    await closeFileTabAfterMove(paneId, "a");
+    unregister();
+
+    expect({ open: readTab("a") !== undefined, retired: a.retired }).toEqual({ open: false, retired: true });
   });
 
   test.each([

@@ -69,6 +69,8 @@ const mounted: Array<Record<string, unknown>> = [];
 const stops: Array<() => void> = [];
 let timers: TimerTrack;
 let refuse = false;
+/// Device storage refuses every spent record while this holds.
+let refuseSpent = false;
 
 beforeEach(async () => {
   timers = trackTimers();
@@ -80,9 +82,11 @@ beforeEach(async () => {
   localStorage.clear();
   localStorage.setItem("chan.docsync", "0");
   refuse = false;
+  refuseSpent = false;
   const realSet = Storage.prototype.setItem;
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
     if (refuse && key.startsWith("chan:recovery:")) throw new DOMException("full", "QuotaExceededError");
+    if (refuseSpent && key.startsWith("chan:recovery-spent:")) throw new DOMException("full", "QuotaExceededError");
     realSet.call(this, key, value);
   });
 });
@@ -132,15 +136,30 @@ function warning(target: HTMLElement): { text: string; role: string | null; inTo
 }
 
 /// A copy another page load left for PATH under its protected key, its
-/// writer gone.
-function plantGone(id: string, text: string): string {
+/// writer gone, carrying the numbered edits `lineage` names.
+function plantGone(id: string, text: string, lineage: Array<{ id: string; upTo: number }> = []): string {
   const path = { root: workspace.info!.root, draft: false, part: PATH };
   const key = copyKey(path, id, null);
   localStorage.setItem(key, encodeCopy({
     format: 2, kind: "text", ...path, id, history: `h-${id}`, gen: 1, preds: [], writtenAt: Date.now(),
-    lock: true, lineage: [], unverifiedLost: [], text,
+    lock: true, lineage, unverifiedLost: [], text,
   }));
   return key;
+}
+
+/// The side of an answered question its answer did not keep, as the answering page stored it: unprotected, written at `writtenAt`.
+function plantAlternative(id: string, text: string, writtenAt: number): string {
+  const path = { root: workspace.info!.root, draft: false, part: PATH };
+  const key = copyKey(path, id, 1);
+  localStorage.setItem(key, encodeCopy({
+    format: 2, kind: "not-chosen", ...path, id, history: `h-${id}`, gen: 1, preds: [], writtenAt,
+    lock: false, lineage: [], unverifiedLost: [], text,
+  }));
+  return key;
+}
+
+function bannerText(target: HTMLElement): string | null {
+  return banner(target)?.querySelector(".recovery-banner-text")?.textContent?.trim() ?? null;
 }
 
 function banner(target: HTMLElement): HTMLElement | null {
@@ -272,5 +291,38 @@ describe("the offer of another load's copy", () => {
     await settle();
 
     expect({ whileAlive, after: banner(target) !== null }).toEqual({ whileAlive: false, after: true });
+  });
+});
+
+describe("the offer of a text an answer did not choose", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  test("is worded as that text, kept on this device for seven days, and one older than that is gone at load", async () => {
+    const old = plantAlternative("alt-old", "# Plan\n\nolder words\n", Date.now() - 8 * DAY);
+    plantAlternative("alt-new", "# Plan\n\nother words\n", Date.now() - DAY);
+    install();
+    const { target } = await host(fileTab({ id: "o1", path: PATH, content: DISK, saved: DISK }));
+
+    expect({ offered: bannerText(target), old: localStorage.getItem(old) }).toEqual({
+      offered: "This is the text you did not choose when a tab of this file asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.",
+      old: null,
+    });
+  });
+});
+
+describe("a Restore that is refused", () => {
+  test("for edits it carries that no record could be kept for says why, and the offer stays", async () => {
+    const key = plantGone("gone3", "# Plan\n\ntheir words\n", [{ id: "gone3", upTo: 2 }]);
+    refuseSpent = true;
+    install();
+    const { target, tab } = await host(fileTab({ id: "o1", path: PATH, content: DISK, saved: DISK }));
+    banner(target)?.querySelector<HTMLButtonElement>(".recovery-banner-restore")?.click();
+    await settle();
+
+    expect({ said: bannerText(target), content: tab.content, kept: localStorage.getItem(key) !== null }).toEqual({
+      said: "This browser could not record what it needs before Restore, or this tab cannot take a new edit yet. The copy stays; try again in a moment.",
+      content: DISK,
+      kept: true,
+    });
   });
 });

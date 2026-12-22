@@ -577,13 +577,10 @@ type CheckResult =
   | { kind: "input" }
   | { kind: "moved"; reading: CloseReading }
   | { kind: "storage"; reading: CloseReading; failure: CopyFailure }
+  | { kind: "policy"; reading: CloseReading }
   | { kind: "ok"; reading: CloseReading };
 
-/// The capture check of a close the person answered, in one turn: the input
-/// read and checked before any barrier, the barrier raised over the scope,
-/// the page compared with the consent, and with `needStored` every target's
-/// copy proved now. Every failure past the barrier lowers it again, also the
-/// barrier an earlier check of this close left up.
+/// The capture check of a close the person answered, in one turn: the input read and checked before any barrier, the barrier raised over the scope, the page compared with the consent, and with `needStored` the Keep policy of this shell and every target's copy proved now. A policy that withholds Keep refuses with no copy failure claimed, since none happened. Every failure past the barrier lowers it again, also the barrier an earlier check of this close left up.
 function checkLocal(op: LocalOp, consent: Consent, needStored: boolean, departed?: ReadonlySet<string>, allowUncapturedInput = false): CheckResult {
   checking = true;
   try {
@@ -600,6 +597,10 @@ function checkLocal(op: LocalOp, consent: Consent, needStored: boolean, departed
     }
     for (const lifetime of reading.atRisk) storeCopyNow(lifetime);
     const proved = readClose(readingScope(op.scope));
+    if (needStored && !proved.policy) {
+      lowerCloseBarrier(op.id);
+      return { kind: "policy", reading: proved };
+    }
     if (needStored && proved.atRisk.some((l) => !copyStatus(l).stored)) {
       lowerCloseBarrier(op.id);
       const failure = proved.proofFailures[0]?.failure ?? "error";
@@ -1589,6 +1590,11 @@ async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent
     showWindowQuestion(op, snapshot(check.reading, consent.occupancy, consent.decision), COPY_FAILURE_SENTENCES[check.failure]);
     return;
   }
+  if (check.kind === "policy") {
+    // The question read again offers no Keep and says why in the policy's own sentence.
+    showWindowQuestion(op, snapshot(check.reading, consent.occupancy, consent.decision), null);
+    return;
+  }
   const decision = consent.decision!;
   op.phase = "admitting";
   op.gate = { decisionId: decision.id, until: Date.now() + NO_PROOF_MS };
@@ -1984,6 +1990,7 @@ export type LocalCheck =
   | { kind: "input" }
   | { kind: "moved"; reading: CloseReading }
   | { kind: "storage"; reading: CloseReading; failure: CopyFailure }
+  | { kind: "policy"; reading: CloseReading }
   | { kind: "ok"; reading: CloseReading }
   | { kind: "gone" };
 

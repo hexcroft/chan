@@ -23,6 +23,7 @@ import { keptLines, lineChange, lineCount } from "./lines";
 import { merge3 } from "./merge3";
 import { sha256Hex } from "./sha256";
 import {
+  isSeq,
   isUpdatesFrame,
   isVersion,
   isWireChanges,
@@ -69,8 +70,8 @@ export interface Held {
   /// The highest number confirmed landed, counted in `landedEpoch`.
   readonly landedUpTo: number;
   readonly landedEpoch: string | null;
-  /// Brought by a restored copy: it resends only its own queued numbers and
-  /// numbers nothing new.
+  /// Brought by a restored copy, or an id whose lock the page lost: it
+  /// resends only its own queued numbers and numbers nothing new.
   readonly inherited: boolean;
 }
 
@@ -109,8 +110,10 @@ export interface Replica {
   readonly stopped: StopReason | null;
   /// While numbering is halted at the last number: the local change from the numbered text (`state.doc`) to T, which no number covers yet. Null otherwise.
   readonly heldInput: ChangeSet | null;
-  /// The highest number retired unsent under each id: an oversize run replaced by one built update never goes out under these numbers.
+  /// The highest number dropped unconfirmed under each id: by an ask, an adopt or a rebuild over a queue, a combine, a stop, or an oversize run replaced by one built update. No push carries these numbers again, and the id's lineage counts them whether proved or not.
   readonly retired: ReadonlyMap<string, number>;
+  /// The bound through which storage proves each id's numbers spent (`markRetirementSpent`). A retirement above its id's bound is unproved, and nothing may be published until storage holds it.
+  readonly retiredProved: ReadonlyMap<string, number>;
   /// Ids whose queued run may have reached the server in a form no push can carry again. Until a snapshot answers, nothing is pushed or stepped, and a reset asks unless a receipt or equality settles them.
   readonly distrusted: ReadonlySet<string>;
   /// Proved spent bounds by id, from `markSpent`: storage holds a record that no number under the id through the bound is ever pushed again, so neither is any queued update under it. A bound stays while a queued update under its id is at or under it.
@@ -149,6 +152,8 @@ export type ResetOutcome = "ignored" | "resync" | "stopped" | "adopted" | "push"
 export type LocalOutcome = "queued" | "plain" | "withdrawn" | "none" | "held" | "rekey";
 export type ErrorOutcome = "detached" | "mismatch";
 export type ResolveOutcome = "adopted" | "push" | "ignored";
+export type BuiltOutcome = "queued" | "plain" | "withdrawn" | "none" | "no-number";
+export type AgainstOutcome = "asked" | "adopted" | "stopped" | "resync" | "ignored";
 export type PushOutcome = "sent" | "none" | "too-large-text" | "too-large-frame" | "spent";
 
 /// What a push may carry, in UTF-8 bytes.
@@ -309,6 +314,7 @@ export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
     stopped: null,
     heldInput: null,
     retired: NO_RETIRED,
+    retiredProved: NO_RETIRED,
     distrusted: NO_IDS,
     spent: NO_SPENT,
     revision: 0,
@@ -317,13 +323,19 @@ export function loadReplica(load: ReplicaLoad, clientId: string): Replica {
   return unsafe ? stop(r, "version-overflow") : r;
 }
 
-function copyChanged(a: Replica, b: Replica): boolean {
+/// Whether `b` differs from `a` in anything its recovery copy (`serializeForRecovery`) or its lineage (`lineageOf`) is made from: T, S and its base, the queue, held input, the held counters, the allocator and its next number, the file time, the question, a pending or poisoned reset, a stop, retirements and distrust. Proof marks (spent bounds, proved retirements, the stored revision) and the attachment are not content. Compared by reference, like `finish`.
+export function contentChanged(a: Replica, b: Replica): boolean {
+  if (a === b) return false;
   const queueA = a.synced === null ? null : sendableUpdates(a.state);
   const queueB = b.synced === null ? null : sendableUpdates(b.state);
   return a.state.doc !== b.state.doc || queueA !== queueB || a.synced !== b.synced || a.base !== b.base ||
-    a.held !== b.held || a.nextSeq !== b.nextSeq || a.token !== b.token || a.pendingReset !== b.pendingReset ||
-    a.poisoned !== b.poisoned || a.question !== b.question || a.heldInput !== b.heldInput ||
-    a.retired !== b.retired || a.distrusted !== b.distrusted || a.spent !== b.spent;
+    a.clientId !== b.clientId || a.held !== b.held || a.nextSeq !== b.nextSeq || a.token !== b.token ||
+    a.pendingReset !== b.pendingReset || a.poisoned !== b.poisoned || a.question !== b.question ||
+    a.heldInput !== b.heldInput || a.stopped !== b.stopped || a.retired !== b.retired || a.distrusted !== b.distrusted;
+}
+
+function copyChanged(a: Replica, b: Replica): boolean {
+  return contentChanged(a, b) || a.spent !== b.spent || a.retiredProved !== b.retiredProved;
 }
 
 // Compared by reference: a spurious bump costs one extra store, a missed one
@@ -391,14 +403,27 @@ function dropInherited(r: Replica): Replica {
   return next === null ? r : { ...r, held: next };
 }
 
-/// Stopping keeps T and drops everything that would sync it: the copy
-/// becomes text only and nothing is pushed again.
-function stop(r: Replica, why: StopReason): Replica {
-  return { ...r, state: plainState(replicaDoc(r)), heldInput: null, base: null, synced: null, question: null, stopped: why };
+/// Records `dropped`, queued updates leaving the queue unconfirmed, as retired: each id's highest number merged into `retired`. An echo or a receipt confirms what it settles, so callers pass only what is left after them.
+function retire(r: Replica, dropped: readonly QueuedUpdate[]): Replica {
+  let next: Map<string, number> | null = null;
+  for (const u of dropped) {
+    if (u.seq <= ((next ?? r.retired).get(u.client) ?? 0)) continue;
+    next ??= new Map(r.retired);
+    next.set(u.client, u.seq);
+  }
+  return next === null ? r : { ...r, retired: next };
 }
 
-/// Entering a question retires the queue's numbers: T stays as typed over a
-/// plain state, and held watermarks stay for the receipts to come.
+/// Stopping keeps T and drops everything that would sync it: the copy
+/// becomes text only, nothing is pushed again, and the queue's numbers retire.
+function stop(r: Replica, why: StopReason): Replica {
+  const stopped: Replica = { ...r, state: plainState(replicaDoc(r)), heldInput: null, base: null, synced: null, question: null, stopped: why };
+  return retire(stopped, queueOf(r));
+}
+
+/// Entering a question drops the queue: T stays as typed over a plain
+/// state, and held watermarks stay for the receipts to come. The caller
+/// retires the numbers it drops.
 function ask(r: Replica, why: AskWhy, base: Text | null, theirs: Question["theirs"], unknownOutcome: boolean): Replica {
   return {
     ...r, state: plainState(replicaDoc(r)), heldInput: null, base: null, synced: null,
@@ -507,9 +532,16 @@ export function stopReplica(r: Replica, why: StopReason): Step<"stopped" | "igno
 }
 
 /// Hands numbering to a fresh allocator, from 1, once the current one has nothing queued: the way on past `MAX_SEQ`.
-export function rekey(r: Replica, freshId: string): Step<"rekeyed" | "ignored"> {
-  if (r.held.has(freshId) || allocatorQueued(r)) return finish(r, r, null, "ignored");
-  return finish(r, withAllocator(r, freshId), null, "rekeyed");
+///
+/// `lost` names ids whose lock the page no longer holds. Each held one becomes inherited, every number it gave out counted as sent, so it resends only its queued run and numbers nothing new; the queue, T and every other bound stay. A lost allocator moves to `freshId` even with its run queued, which stays queued ahead of anything the fresh one numbers. An allocator that is not lost still moves only once nothing of it is queued.
+export function rekey(r: Replica, freshId: string, lost: readonly string[] = []): Step<"rekeyed" | "ignored"> {
+  if (r.held.has(freshId) || (!lost.includes(r.clientId) && allocatorQueued(r))) return finish(r, r, null, "ignored");
+  let held = r.held;
+  for (const id of lost) {
+    const h = held.get(id);
+    if (h !== undefined) held = withHeld(held, id, { inherited: true, sentUpTo: h.minted });
+  }
+  return finish(r, withAllocator({ ...r, held }, freshId), null, "rekeyed");
 }
 
 /// Every error closes the socket. `bad-seq` and `behind-receipt` also mean
@@ -568,6 +600,28 @@ export function holdInput(r: Replica, changes: ChangeSet): Step<LocalOutcome> {
   if (changes.empty || r.synced === null) return applyLocalTransaction(r, changes);
   const heldInput = r.heldInput === null ? changes : r.heldInput.compose(changes);
   return finish(r, { ...r, heldInput }, null, "held");
+}
+
+/// Replaces T with `target` (LF only, as the caller normalizes it) as one update under the allocator built from the two texts, as a restore does: built, it says only which whole lines differ, so no peer's edit is rebased into the lines it replaces. Held input is taken into it, since the update ends at `target` from the numbered text. As with a local edit, the caller has made or makes the change in its views, so `viewChange` is null.
+///
+/// Asking, stopped or holding only its text, the replica takes `target` as plain text, and asking, the question ends if `target` equals theirs. At `MAX_SEQ` with nothing of the allocator's queued, numbering moves to `freshId` from 1; with a run queued, or no usable `freshId`, the outcome is `no-number` and nothing changes.
+export function applyBuiltText(r: Replica, target: string, freshId?: string): Step<BuiltOutcome> {
+  if (target === replicaText(r)) return finish(r, r, null, "none");
+  if (r.synced === null) {
+    const plain: Replica = { ...r, state: plainState(textOf(target)) };
+    const withdrawn = withdrawIfEqual(plain);
+    return withdrawn === null ? finish(r, plain, null, "plain") : finish(r, withdrawn, null, "withdrawn");
+  }
+  let from = r;
+  if (r.nextSeq >= MAX_SEQ) {
+    if (allocatorQueued(r) || freshId === undefined || r.held.has(freshId)) return finish(r, r, null, "no-number");
+    from = withAllocator(r, freshId);
+  }
+  const seq = mint(from);
+  const changes = lineChange(from.state.doc.toString(), target);
+  const state = from.state.update({ changes, effects: queuedId.of({ client: from.clientId, seq, built: true }) }).state;
+  const next: Replica = { ...from, state, heldInput: null, nextSeq: seq + 1, held: withHeld(from.held, from.clientId, { minted: seq }) };
+  return finish(r, next, null, "queued");
 }
 
 /// Whether nothing may be published: an open question, a pending or poisoned reset, a distrusted id or a stop each wait on the person or on a snapshot first.
@@ -831,15 +885,18 @@ function combine(r: Replica, answered: Replica, state: EditorState, input: Chang
     text = cs.apply(text);
   }
   const outcome = resume ? "resumed" : "applied";
-  if (replicaDoc(r).eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), null, outcome);
+  // The echoes before the touch confirmed their numbers; what is still queued retires with the queue.
+  const left = queueIn(state);
+  if (replicaDoc(r).eq(text)) return finish(r, adopt(retire(answered, left), text, at.epoch, at.version, landed), null, outcome);
   const local = input === null ? state.doc : input.apply(state.doc);
-  if (local.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), view, outcome);
-  const head = queueIn(state)[0];
+  if (local.eq(text)) return finish(r, adopt(retire(answered, left), text, at.epoch, at.version, landed), view, outcome);
+  const head = left[0];
   const h = r.held.get(head.client);
   const unknownOutcome = r.pendingReset || r.poisoned || (h !== undefined && h.inherited && head.seq <= h.sentUpTo);
   const held = landed.size === 0 ? r.held : settle(r.held, at.epoch, landed);
   const theirs = { epoch: at.epoch, version: at.version, text };
-  return finish(r, ask({ ...answered, state, heldInput: input, held }, "combine", synced, theirs, unknownOutcome), view, "asked");
+  const asking = retire({ ...answered, state, heldInput: input, held }, left);
+  return finish(r, ask(asking, "combine", synced, theirs, unknownOutcome), view, "asked");
 }
 
 /// A receipt for `c`, read in the snapshot's epoch: the prior watermark, or
@@ -874,6 +931,8 @@ function readReceipt(r: Replica, c: string, epoch: string, landed: Landed): numb
 /// 12. the clean merge R: adopt N if R equals it and no input is held; ask with input held or no number left to mint; else rebuild at N with one update to R.
 ///
 /// Held input has no number, so only rows that keep T's numbered text in place (8) or end at T (6) can keep or settle it; every other row asks.
+///
+/// A row that leaves the queue (an adopt, an ask, a merge's rebuild, a stop) retires what is still queued once a receipt has taken off its prefix.
 export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
   const snap = readNamedReset(frame);
@@ -894,10 +953,14 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   const theirs = { epoch, version, text: N };
   const receipt = readReceipt(r, c, epoch, snap.landed);
   const landed: ReadonlyMap<string, number> = receipt === null ? NO_LANDED : new Map([[c, receipt]]);
-  const adopted = (from: Replica): Step<ResetOutcome> =>
-    finish(r, adopt(from, N, epoch, version, landed), lineChange(T, snap.doc), "adopted");
+  // What is queued when a row leaves the queue retires: the closures read `queue` as it stands at that row, after a receipt has taken off the prefix it confirms. An adopt also settles `c` as landed through the receipt, so those numbers are confirmed even where no prefix came off.
+  let queue = queueOf(r);
+  const adopted = (from: Replica): Step<ResetOutcome> => {
+    const dropped = receipt === null ? queue : queue.filter((u) => u.client !== c || u.seq > receipt);
+    return finish(r, adopt(retire(from, dropped), N, epoch, version, landed), lineChange(T, snap.doc), "adopted");
+  };
   const asked = (from: Replica, why: AskWhy, base: Text | null, unknownOutcome: boolean): Step<ResetOutcome> =>
-    finish(r, ask(from, why, base, theirs, unknownOutcome), null, "asked");
+    finish(r, ask(retire(from, queue), why, base, theirs, unknownOutcome), null, "asked");
 
   const q = r.question;
   if (q !== null) {
@@ -916,7 +979,6 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   // names a position in the page's own history.
   const onBase = snap.reset === "gap" && r.base !== null && r.base.epoch === epoch;
   let S = r.synced;
-  let queue = queueOf(r);
   let cur = at;
   if (!r.poisoned && onBase && receipt !== null && receipt > 0) {
     let off = 0;
@@ -951,7 +1013,35 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   if (merged.conflicts > 0) return asked(cur, "conflict", S, carried);
   if (merged.text === snap.doc && r.heldInput === null) return adopted(cur);
   if (r.heldInput !== null || r.nextSeq >= MAX_SEQ) return asked(cur, "conflict", S, carried);
-  return finish(r, rebuildOver(cur, N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
+  return finish(r, rebuildOver(retire(cur, queue), N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
+}
+
+/// The answer to a verification attach, the first after a load that wrote `expected` itself, when it is a snapshot of another text: someone else's text came back, and the page cannot tell which is current. It consumes the attach as `applyReset` does and asks with no base, theirs the snapshot's text and pair, keeping T whatever the queue holds: an empty queue or an empty T is no reason to take theirs. The queue's effect stays in T and its numbers retire, as at every question. Whether an edit may already have landed is unknown only for a poisoned history, a question already unsure, or a queued number a push may have carried: a snapshot asked for by `requestSnapshot` alone, as the pump asks for one to judge a resume, says nothing of what landed.
+///
+/// Outcomes: `asked`; `adopted` when T already equals the snapshot (local edits reached it), which then asks nothing; `stopped` for a carriage return in it or a version that is not a safe position; `resync` for a malformed snapshot, or one that answers no pending attach on an attached replica; `ignored` when stopped, when no attach is pending or attached, or when the snapshot holds `expected` itself, which is `applyReset`'s case and changes nothing here.
+export function askAgainst(r: Replica, frame: SnapshotFrame, expected: string): Step<AgainstOutcome> {
+  if (r.stopped !== null) return finish(r, r, null, "ignored");
+  const snap = readNamedReset(frame);
+  if (snap === null) return finish(r, r, null, "resync");
+  if (!isVersion(snap.version)) return overflow(r);
+  const c = r.attachingClient;
+  if (c === null) return finish(r, r, null, r.attachedClient !== null ? "resync" : "ignored");
+  if (snap.doc === expected) return finish(r, r, null, "ignored");
+  const carried = r.poisoned || r.question?.unknownOutcome === true;
+  const at: Replica = {
+    ...r, attachedClient: c, attachingClient: null, pendingReset: false, poisoned: false, distrusted: NO_IDS,
+  };
+  if (snap.doc.includes("\r")) return finish(r, stop(at, "crlf"), null, "stopped");
+  const queue = queueOf(r);
+  const N = textOf(snap.doc);
+  if (replicaText(r) === snap.doc) return finish(r, adopt(retire(at, queue), N, snap.epoch, snap.version, NO_LANDED), null, "adopted");
+  // Only a number a push may have carried can have landed.
+  const unknownOutcome = carried || queue.some((u) => {
+    const h = r.held.get(u.client);
+    return h === undefined || h.inherited || u.seq <= h.sentUpTo;
+  });
+  const theirs = { epoch: snap.epoch, version: snap.version, text: N };
+  return finish(r, ask(retire(at, queue), "no-base", null, theirs, unknownOutcome), null, "asked");
 }
 
 /// Push replies only pace; one from another lineage than the replica's target (theirs while asking, else the base) means the attachment no longer stands where the replica thinks. A push that a peer's entry overtook and turned into a question is answered `push-stale` in the lineage the question names. A `push-failed` on the target recorded nothing and proves no receipt, so it changes nothing here either: the queue, its sent bound and the attachment stay for the retry.
@@ -974,11 +1064,13 @@ export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame 
 /// theirs and hands back T. Either choice settles on theirs.
 ///
 /// With no number left, Keep mine numbers its update under `freshId` from 1: asking holds no queue, so the allocator can move. Without a fresh id it does nothing and the question stays.
-export function resolveQuestion(r: Replica, choice: "mine" | "theirs", freshId?: string):
+///
+/// `asked` is the question the person answered. An answer to a question that has since been refreshed or replaced is ignored, so a choice is never applied to another side than the one shown.
+export function resolveQuestion(r: Replica, choice: "mine" | "theirs", freshId?: string, asked?: Question):
   Step<ResolveOutcome> & { notChosen: string | null } {
   const q = r.question;
   const ignored = { ...finish(r, r, null, "ignored" as const), notChosen: null };
-  if (q === null) return ignored;
+  if (q === null || (asked !== undefined && asked !== q)) return ignored;
   const T = replicaText(r);
   const theirs = q.theirs.text.toString();
   const { epoch, version, text } = q.theirs;
@@ -1027,7 +1119,10 @@ export function planOversizeRepair(r: Replica, maxEditableBytes: number, freshId
   const spent: Spent = { id: r.clientId, upTo: queue[queue.length - 1].seq };
   const retired = new Map(r.retired);
   retired.set(spent.id, Math.max(r.retired.get(spent.id) ?? 0, spent.upTo));
-  let from: Replica = { ...r, retired };
+  // The step goes in only once storage proves `spent`, so its retirement is proved as it is made.
+  const retiredProved = new Map(r.retiredProved);
+  retiredProved.set(spent.id, Math.max(r.retiredProved.get(spent.id) ?? 0, spent.upTo));
+  let from: Replica = { ...r, retired, retiredProved };
   if (r.nextSeq >= MAX_SEQ) {
     if (freshId === undefined || r.held.has(freshId)) return { kind: "rekey" };
     from = withAllocator(from, freshId);
@@ -1058,6 +1153,49 @@ export function markSpent(r: Replica, spent: Spent): Step<"marked" | "ignored"> 
   const next = new Map(r.spent);
   next.set(id, upTo);
   return finish(r, { ...r, spent: next }, null, "marked");
+}
+
+function byId(a: { readonly id: string }, b: { readonly id: string }): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/// Every retirement storage does not yet prove, as the spent record to prove: per id, its highest retired number, sorted by id.
+export function unprovedRetirements(r: Replica): Spent[] {
+  const out: Spent[] = [];
+  for (const [id, upTo] of r.retired) if (upTo > (r.retiredProved.get(id) ?? 0)) out.push({ id, upTo });
+  return out.sort(byId);
+}
+
+/// Records that storage proves `s.id`'s numbers spent through `s.upTo` (`proveSpent`). Ignored when nothing unproved of that id's retirement is at or below `s.upTo`. The retirement itself stays, so lineage still counts it.
+export function markRetirementSpent(r: Replica, s: Spent): Step<"marked" | "ignored"> {
+  const proved = r.retiredProved.get(s.id) ?? 0;
+  if (!isVersion(s.upTo) || s.upTo <= proved || (r.retired.get(s.id) ?? 0) <= proved) return finish(r, r, null, "ignored");
+  const next = new Map(r.retiredProved);
+  next.set(s.id, s.upTo);
+  return finish(r, { ...r, retiredProved: next }, null, "marked");
+}
+
+/// The highest number each id may have put on the wire, for a recovery copy's envelope: per id, the most of its queued numbers, its retirements (proved or not), the allocator's minted numbers, and the number held input will take, which is never past the last one the allocator can give. Ids with no number are left out; sorted by id.
+export function lineageOf(r: Replica): { id: string; upTo: number }[] {
+  const top = new Map<string, number>();
+  const raise = (id: string, n: number): void => {
+    if (n > (top.get(id) ?? 0)) top.set(id, n);
+  };
+  for (const u of queueOf(r)) raise(u.client, u.seq);
+  for (const [id, upTo] of r.retired) raise(id, upTo);
+  raise(r.clientId, r.held.get(r.clientId)?.minted ?? 0);
+  if (r.heldInput !== null) raise(r.clientId, Math.min(r.nextSeq, MAX_SEQ - 1));
+  return [...top].map(([id, upTo]) => ({ id, upTo })).sort(byId);
+}
+
+/// The ids whose lock the page still needs: the allocator, every id with a queued run or an unproved retirement, and the id an attach stands or is pending under.
+export function actingIds(r: Replica): ReadonlySet<string> {
+  const ids = new Set<string>([r.clientId]);
+  for (const u of queueOf(r)) ids.add(u.client);
+  for (const s of unprovedRetirements(r)) ids.add(s.id);
+  if (r.attachingClient !== null) ids.add(r.attachingClient);
+  if (r.attachedClient !== null) ids.add(r.attachedClient);
+  return ids;
 }
 
 /// A store finished for revision `rev`. A revision the replica has not
@@ -1104,7 +1242,10 @@ export function serializeForRecovery(r: Replica): ReplicaCopy {
 /// comes back as a plain state over its text, so T is never replaced by S.
 /// A question whose text already equals theirs ends there, as it would at
 /// the next edit: nothing is left to ask.
-export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): Replica {
+///
+/// `lineage` is the copy's envelope lineage. Each entry above the highest number the restored replica queues under that id names numbers the lost page may have sent that no queue carries any more, so it comes back as an unproved retirement.
+export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string,
+  lineage: readonly { readonly id: string; readonly upTo: number }[] = []): Replica {
   const held = new Map<string, Held>();
   for (const [id, h] of Object.entries(copy.held)) {
     held.set(id, { minted: h.minted, sentUpTo: h.minted, landedUpTo: h.landedUpTo, landedEpoch: h.landedEpoch, inherited: true });
@@ -1130,6 +1271,7 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
     stopped: null,
     heldInput: null,
     retired: NO_RETIRED,
+    retiredProved: NO_RETIRED,
     distrusted: NO_IDS,
     spent: NO_SPENT,
     revision: 0,
@@ -1138,17 +1280,30 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
   };
   if (copy.synced === null || q !== null) {
     if (copy.text === null) throw new TypeError("replica copy holds no text to restore");
-    const plain: Replica = { ...common, state: plainState(textOf(copy.text)), base: null, synced: null };
+    const plain = retireLineage({ ...common, state: plainState(textOf(copy.text)), base: null, synced: null }, lineage);
     return withdrawIfEqual(plain) ?? plain;
   }
   const synced = textOf(copy.synced);
   const queue = copy.queue.map((u) => ({
     client: u.client, seq: u.seq, changes: ChangeSet.fromJSON(u.changes), built: u.built === true,
   }));
-  return {
+  return retireLineage({
     ...common,
     state: liveState(synced, copy.base?.version ?? 0, queue),
     base: copy.base === null ? null : { epoch: copy.base.epoch, version: copy.base.version },
     synced,
-  };
+  }, lineage);
+}
+
+/// `r` with every `lineage` entry above its id's highest queued number retired, unproved. An entry that is not a number the wire can carry says nothing.
+function retireLineage(r: Replica, lineage: readonly { readonly id: string; readonly upTo: number }[]): Replica {
+  const queued = new Map<string, number>();
+  for (const u of queueOf(r)) queued.set(u.client, Math.max(queued.get(u.client) ?? 0, u.seq));
+  let retired: Map<string, number> | null = null;
+  for (const { id, upTo } of lineage) {
+    if (!isSeq(upTo) || upTo <= (queued.get(id) ?? 0) || upTo <= ((retired ?? r.retired).get(id) ?? 0)) continue;
+    retired ??= new Map(r.retired);
+    retired.set(id, upTo);
+  }
+  return retired === null ? r : { ...r, retired };
 }

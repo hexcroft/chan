@@ -19,8 +19,7 @@ import { createSocket, withTokenQuery } from "../api/transport";
 import { installResumeWakeListeners } from "../wakeGap";
 import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
-import { newUuid } from "./ids";
-import { storeCopyNowForTab } from "./recoveryCopies.svelte";
+import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, wantName } from "./recoveryCopies.svelte";
 import type { Mirror } from "./replica/mirror";
 import {
   createPump,
@@ -34,7 +33,6 @@ import {
   type SaveResult,
 } from "./replica/pump";
 import type { StopReason } from "./replica/replica";
-import { proveSpent } from "./replica/spent";
 import type { AttachQuery } from "./replica/wire";
 import {
   boundPumps,
@@ -111,7 +109,11 @@ function stillServes(pump: ReplicaPump): boolean {
   return s !== undefined && untrack(() => s.bound() && renamesFollowed(s.binding.tabId) === s.renames);
 }
 
-function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }): PumpHost {
+/// The host of the pump made for `binding`. `kick` reaches that pump once it exists: a name it waited for was granted.
+function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
+  const lifetime = binding.tabLifetimeId;
+  // The text a load reserved to verify a saved file must find there, until the first attach answer settles the check.
+  let expected = binding.verify ?? null;
   return {
     replica: () => hub.replica(),
     apply: (step) => hub.applyStep(step),
@@ -120,8 +122,18 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     alive: () => untrack(() => hooks.alive()),
     // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
     frozen: () => held(binding),
-    freshClientId: newUuid,
-    proveSpent: (id, upTo) => proveSpent(id, upTo),
+    // Every id the load numbers, attaches or pushes under is a name its lifetime holds: the allocator it leased, a fresh one the registry leases at the last number, or a name taken one at a time for the wait.
+    freshClientId: () => untrack(() => freshAllocator(lifetime)),
+    owns: (id) => untrack(() => ownsName(lifetime, id)),
+    want: (id) => untrack(() => wantName(lifetime, id, kick)),
+    numberingAllowed: () => untrack(() => numberingAllowed(lifetime)),
+    // A load after Save here may not stand on the file until its first attach answer holds the text it saved, or a question holds both texts: an empty string is a text to verify too.
+    verify: () => expected,
+    verified: () => {
+      expected = null;
+    },
+    // A spent record is written only under the name it bounds.
+    proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
     // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at its path, with no rename followed since (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
     probeFile: async (signal: AbortSignal) => {
@@ -321,7 +333,10 @@ configureReplicaSync({
   create(binding, hub, hooks) {
     watchOnce();
     const renames = untrack(() => renamesFollowed(binding.tabId));
-    const pump = createPump(hostFor(binding, hub, renames, hooks), netFor(binding), clock);
+    // A grant can land inside the turn that asked for the name, so the kick it brings runs after that turn.
+    let made: ReplicaPump | null = null;
+    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock);
+    made = pump;
     served.set(pump, { binding, renames, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
     if (held(binding)) queueMicrotask(followHolds);
