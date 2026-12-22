@@ -1138,6 +1138,53 @@ mod tests {
         server.abort();
     }
 
+    /// A dial of a live drawing, which another page holds attached, is
+    /// admitted to its path as a first dial is: while the path's key is held
+    /// it hears its hello, a `path-busy` error and a 1008 close naming it; a
+    /// redial once the key is let go hears the drawing's snapshot.
+    #[tokio::test]
+    async fn a_dial_of_a_live_drawing_whose_path_is_held_hears_path_busy_and_a_redial_attaches() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let mut first = dial(address, "b.excalidraw").await;
+        assert_eq!(next_frame(&mut first).await["type"], "hello");
+        assert_eq!(next_frame(&mut first).await["type"], "snapshot");
+        assert!(
+            state.scene_sessions.get("b.excalidraw").is_some(),
+            "fixture: the drawing is live"
+        );
+
+        let key = state.gate.test_hold_key("b.excalidraw").await;
+        let mut busy = dial(address, "b.excalidraw").await;
+        let hello = next_frame(&mut busy).await;
+        let refused = next_frame(&mut busy).await;
+        assert_eq!(
+            (
+                hello["type"].as_str(),
+                refused["type"].as_str(),
+                refused["reason"].as_str(),
+                refused["message"].as_str(),
+            ),
+            (
+                Some("hello"),
+                Some("error"),
+                Some("path-busy"),
+                Some("path busy")
+            ),
+            "the dial of a live drawing whose path is held: {hello} {refused}"
+        );
+        assert_eq!(
+            policy_close(&mut busy).await,
+            (1008, "path-busy".to_string())
+        );
+        drop(key);
+
+        let mut client = dial(address, "b.excalidraw").await;
+        assert_eq!(next_frame(&mut client).await["type"], "hello");
+        assert_eq!(next_frame(&mut client).await["type"], "snapshot");
+        server.abort();
+    }
+
     #[test]
     fn hello_is_the_first_message_while_the_snapshot_is_not_built_yet() {
         tokio::runtime::Builder::new_current_thread()

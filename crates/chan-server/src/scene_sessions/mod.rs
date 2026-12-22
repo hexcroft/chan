@@ -1004,6 +1004,13 @@ impl SceneSession {
         recovery::fits(&Self::record_of(&self.path, &st, RecoveryState::Dirty))
     }
 
+    /// [`Self::persist_record_under`] under no lease, for a test that drives
+    /// the session outside its registry's gate.
+    #[cfg(test)]
+    async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
+        self.persist_record_under(workspace, None).await
+    }
+
     /// Write or remove this session's record for its state now, under
     /// `record_lock` from the capture through the IO. The only place a
     /// session's record is written or removed. A write or removal that fails
@@ -1014,7 +1021,17 @@ impl SceneSession {
     /// close set `closed` under this lock after its own last record write.
     /// The lock's guard is the blocking job's until its IO lands, as a
     /// document session's is, so a dropped caller lets no close or reap past.
-    async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
+    ///
+    /// The write runs under `cover`, a lease its caller holds that covers the
+    /// session's path: it goes with the lock's guard into the blocking job
+    /// and drops after the guard when the job returns, so a dropped caller
+    /// lets the path go only once the IO has landed. None only for a test's
+    /// write outside its registry's gate ([`Self::persist_record`]).
+    async fn persist_record_under(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        cover: Option<Lease>,
+    ) -> Result<(), String> {
         let record_lock = Arc::clone(&self.record_lock).lock_owned().await;
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
@@ -1031,7 +1048,8 @@ impl SceneSession {
             .unwrap_or_else(|error| error.into_inner())
             .take();
         tokio::task::spawn_blocking(move || {
-            let _record = record_lock;
+            // The guard drops first, then the share of the lease.
+            let _record = (record_lock, cover);
             #[cfg(test)]
             if let Some(gate) = &store_gate {
                 gate.hold();
@@ -1161,16 +1179,17 @@ impl SceneSession {
     }
 
     /// The flusher tick's record write, under `record_lock` alone, and under
-    /// `_cover`, a lease that covers the session's path, to its end.
+    /// `cover`, a lease that covers the session's path, to its end: the
+    /// write's job holds it to the end of its IO.
     async fn persist_pending_recovery_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
-        _cover: Lease,
+        cover: Lease,
     ) {
         if !self.lock_state().recovery_pending {
             return;
         }
-        if let Err(error) = self.persist_record(workspace).await {
+        if let Err(error) = self.persist_record_under(workspace, Some(cover)).await {
             tracing::warn!(
                 path = self.path,
                 %error,
@@ -1661,7 +1680,7 @@ impl SceneSession {
         chosen: &ChosenOver,
         cover: Lease,
     ) -> Resolution {
-        let _io = self.lock_io(cover).await;
+        let io = self.lock_io(cover).await;
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
         let disk = tokio::task::spawn_blocking(move || match ws.read_text_with_stat(&path) {
@@ -1679,7 +1698,7 @@ impl SceneSession {
         if resolution == Resolution::Resolved {
             #[cfg(test)]
             self.wait_at_resolve_gate().await;
-            if let Err(error) = self.persist_record(workspace).await {
+            if let Err(error) = self.persist_record_under(workspace, Some(io.cover())).await {
                 tracing::warn!(error = %error, path = %self.path, "persist scene recovery failed");
             }
         }
@@ -1842,7 +1861,7 @@ impl SceneSession {
             st.flush_now = true;
             (conflict, kept.0, kept.1, kept.2)
         };
-        let (written, _io) = flush_session_locked(self, workspace, self_writes, io).await;
+        let (written, io) = flush_session_locked(self, workspace, self_writes, io).await;
         if !written {
             let mut st = self.lock_state();
             // Dirty still, or observing the disk the failed write met, as
@@ -1864,7 +1883,7 @@ impl SceneSession {
                 st.flush_now = false;
             }
         }
-        if let Err(error) = self.persist_record(workspace).await {
+        if let Err(error) = self.persist_record_under(workspace, Some(io.cover())).await {
             tracing::warn!(error = %error, path = %self.path, "persist scene recovery failed");
         }
         if !written {
@@ -2388,25 +2407,15 @@ impl SceneRegistry {
         let path =
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         loop {
-            // Fast path: live session. A removed one is attached to only
-            // under the path's lock, once the disk has been looked at.
-            {
-                let sessions = self.lock_sessions();
-                if let Some(session) = sessions.get(path).filter(|session| !session.is_removed()) {
-                    if let Some(handle) = self.register_attach(session.clone(), window_id) {
-                        return Ok(handle);
-                    }
-                    // Closed but not yet removed: fall through and
-                    // seed a replacement.
-                }
-            }
-
-            // First attach: the path's admission from before the disk read
-            // through the insert (see the doc_sessions module doc). The
-            // read itself runs outside every other lock (it enforces the
-            // text gate and valid UTF-8; the scene cap is checked here
-            // since a session must never hold a scene its flush could not
-            // represent).
+            // Every attach is admitted to its path, a live session's as a
+            // first one's, as a document's is, and registers on a live
+            // session only under the lease; a removed one is attached to
+            // once the disk has been looked at. A first attach holds the
+            // admission from before the disk read through the insert (see
+            // the doc_sessions module doc). The read itself runs outside
+            // every other lock (it enforces the text gate and valid UTF-8;
+            // the scene cap is checked here since a session must never hold
+            // a scene its flush could not represent).
             let lease = self
                 .gate
                 .admit(Op::Attach, vec![path.to_owned()], None)
@@ -2437,10 +2446,14 @@ impl SceneRegistry {
             self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
+            let job = lease.share();
             // The session is built where the disk was read, on the pool, as a
             // document's is: the parse, a record's merge and the record's
-            // size check grow with the drawing.
+            // size check grow with the drawing. The job holds a share of the
+            // lease until it returns, so a caller dropped meanwhile lets the
+            // path go only once the read and the record's work have ended.
             let (built, set_aside) = tokio::task::spawn_blocking(move || {
+                let _job = job;
                 let recovery::Load {
                     record: recovery,
                     aside: mut set_aside,
@@ -2521,7 +2534,10 @@ impl SceneRegistry {
     /// recovery, also through a closed gate, is awaited without a thread, and
     /// only then is that record's filesystem work a job of the blocking pool,
     /// as the document registry's load does. An admission that ends busy
-    /// leaves its record for a later open, as a load that fails does.
+    /// leaves its record for a later open, as a load that fails does. The
+    /// job holds a share of the path's lease until it returns, so an open
+    /// whose task is aborted meanwhile lets no other work on the path past
+    /// the key while the job can still write.
     async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let listed = Arc::clone(workspace);
         let paths =
@@ -2543,7 +2559,7 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let _path = match self.gate.admit(Op::Recover, vec![path.clone()], None).await {
+            let lease = match self.gate.admit(Op::Recover, vec![path.clone()], None).await {
                 Ok(lease) => lease,
                 Err(Busy) => {
                     tracing::warn!(
@@ -2556,16 +2572,19 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let (loading, at) = (Arc::clone(workspace), path.clone());
-            let loaded =
-                match tokio::task::spawn_blocking(move || load_recovery(&loading, &at, gone)).await
-                {
-                    Ok(loaded) => loaded,
-                    Err(error) => {
-                        tracing::warn!(path, %error, "loading a scene recovery record failed");
-                        continue;
-                    }
-                };
+            let (loading, at, job) = (Arc::clone(workspace), path.clone(), lease.share());
+            let loaded = match tokio::task::spawn_blocking(move || {
+                let _job = job;
+                load_recovery(&loading, &at, gone)
+            })
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(path, %error, "loading a scene recovery record failed");
+                    continue;
+                }
+            };
             if let Some(session) = loaded.session {
                 self.lock_sessions().insert(path, Arc::new(session));
             }
@@ -2680,32 +2699,55 @@ impl SceneRegistry {
     /// window and hold nothing unflushed. Marks them closed under the
     /// map lock so a concurrent attach either finds them gone or sees
     /// the closed flag and reseeds.
+    ///
+    /// As the document registry's reaper
+    /// ([`DocRegistry::reap_pass`](crate::doc_sessions::DocRegistry::reap_pass)),
+    /// in the path gate's order: each session the pass looked at is tried at
+    /// the gate without waiting, then its `io_lock` and record lock, and one
+    /// whose path is busy or whose write is in flight is left for a later
+    /// pass. Under the map lock the session must still be the map's at its
+    /// path, and under its state lock it is judged as before: detached past
+    /// the grace, clean, and with a record that says its state.
     pub fn reap_pass(&self) {
+        path_gate::entry_now(|| self.reap_detached());
+    }
+
+    fn reap_detached(&self) {
         let now = now_unix_millis();
-        let mut sessions = self.lock_sessions();
-        sessions.retain(|_, session| {
-            let st = session.lock_state();
-            let detached_at = session.detached_at.load(Ordering::Relaxed);
-            // Not while its record does not yet say its state, as the
-            // document registry's reaper leaves one.
-            let reap = st.attaches.is_empty()
-                && !st.session_state.is_dirty()
-                && !st.recovery_pending
-                && detached_at > 0
-                && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64;
-            if !reap {
-                return true;
-            }
+        for session in self.sessions_snapshot() {
+            // A reader or writer can still be between lookup and use; the
+            // next pass looks again.
+            let Some(_path) = self.gate.try_admit(Op::Reap, &session.path) else {
+                continue;
+            };
             // Left for a later pass while a write of it is in flight, as
             // the document registry's reaper leaves one.
             let (Ok(_io), Ok(_record)) =
                 (session.io_lock.try_lock(), session.record_lock.try_lock())
             else {
-                return true;
+                continue;
             };
-            session.closed.store(true, Ordering::SeqCst);
-            false
-        });
+            let mut sessions = self.lock_sessions();
+            if !sessions
+                .get(&session.path)
+                .is_some_and(|live| Arc::ptr_eq(live, &session))
+            {
+                continue;
+            }
+            let st = session.lock_state();
+            let detached_at = session.detached_at.load(Ordering::Relaxed);
+            // Not while its record does not yet say its state, as the
+            // document registry's reaper leaves one.
+            if st.attaches.is_empty()
+                && !st.session_state.is_dirty()
+                && !st.recovery_pending
+                && detached_at > 0
+                && now.saturating_sub(detached_at) >= SCENE_DETACH_GRACE.as_millis() as i64
+            {
+                session.closed.store(true, Ordering::SeqCst);
+                sessions.remove(&session.path);
+            }
+        }
     }
 
     /// Registry-initiated close of a tenant that lives on (a storage reset,
@@ -2891,11 +2933,11 @@ impl SceneRegistry {
     ) -> Vec<String> {
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(_cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path).await else {
                 busy.push(session.path.clone());
                 continue;
             };
-            if let Err(error) = session.persist_record(workspace).await {
+            if let Err(error) = session.persist_record_under(workspace, Some(cover)).await {
                 tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
             }
         }
@@ -3088,7 +3130,11 @@ impl SceneRegistry {
                 break MoveWrite::Unwritten;
             }
         };
-        if let Err(error) = session.persist_record(workspace).await {
+        // Under the move's own lease, which the io guard is held under.
+        if let Err(error) = session
+            .persist_record_under(workspace, Some(held.share()))
+            .await
+        {
             tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
         }
         Ok(written)
@@ -3405,7 +3451,8 @@ impl Drop for Leaving {
 /// the PUT divert turns those into an honest non-200 response.
 ///
 /// The flush runs under `cover`, a lease that covers the session's path,
-/// which goes with the io guard into the write's job, as a document
+/// which goes with the io guard into the write's job, and a share of it with
+/// the record lock's guard into the record write's job, as a document
 /// session's flush runs ([`crate::doc_sessions::flush_session_under`]).
 pub(crate) async fn flush_session_under(
     session: &Arc<SceneSession>,
@@ -3414,10 +3461,14 @@ pub(crate) async fn flush_session_under(
     cover: Lease,
 ) -> bool {
     let io = session.lock_io(cover).await;
-    let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
-    if let Err(error) = session.persist_record(workspace).await {
+    let (durable, io) = flush_session_locked(session, workspace, self_writes, io).await;
+    if let Err(error) = session
+        .persist_record_under(workspace, Some(io.cover()))
+        .await
+    {
         tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
     }
+    drop(io);
     durable
 }
 
@@ -3458,7 +3509,10 @@ async fn flush_and_record(
         io = flush_session_locked(session, workspace, self_writes, io)
             .await
             .1;
-        if let Err(error) = session.persist_record(workspace).await {
+        if let Err(error) = session
+            .persist_record_under(workspace, Some(io.cover()))
+            .await
+        {
             tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
             return (false, io);
         }
@@ -3631,9 +3685,12 @@ pub(crate) async fn reconcile_session_under(
     workspace: &Arc<Workspace>,
     cover: Lease,
 ) {
-    let _io = session.lock_io(cover).await;
+    let io = session.lock_io(cover).await;
     reconcile_session_locked(session, workspace).await;
-    if let Err(error) = session.persist_record(workspace).await {
+    if let Err(error) = session
+        .persist_record_under(workspace, Some(io.cover()))
+        .await
+    {
         tracing::warn!(error = %error, path = %session.path, "persist scene recovery failed");
     }
 }
@@ -5731,6 +5788,428 @@ mod tests {
             ),
             (false, "dirty kept".to_string()),
             "(reaped while a dropped caller's removal was in flight, the record after it landed)"
+        );
+    }
+
+    // ---- a drawing's attach, load, record write and reap under its path ----
+
+    /// What an attach changes in `session`: its count of attachments, its
+    /// sinks and its detach stamp.
+    fn attachment_marks(session: &SceneSession) -> (usize, usize, i64) {
+        (
+            session.attach_count.load(Ordering::Relaxed),
+            session.lock_state().attaches.len(),
+            session.detached_at.load(Ordering::Relaxed),
+        )
+    }
+
+    /// An attach of `path` the gate does not admit: whether it answered
+    /// busy, how long it waited, and whether `session` is as it was.
+    async fn refused_attach(
+        fx: &Fixture,
+        path: &str,
+        session: &SceneSession,
+    ) -> (bool, Duration, bool) {
+        let before = attachment_marks(session);
+        let start = tokio::time::Instant::now();
+        let answer = fx.registry.attach(&fx.workspace, path, "w2").await;
+        (
+            matches!(answer, Err(AttachError::Busy)),
+            start.elapsed(),
+            attachment_marks(session) == before,
+        )
+    }
+
+    /// Whether an attach of `path` attaches; its handle is let go.
+    async fn attaches(fx: &Fixture, path: &str) -> bool {
+        fx.registry.attach(&fx.workspace, path, "w3").await.is_ok()
+    }
+
+    /// Every attach of a drawing is admitted to its path, a live session's
+    /// as a first one's: while the path's key is held, while a fence covers
+    /// it at its path or at a folder above it, and while the gate is closed,
+    /// an attach of a live drawing, attached or detached, answers busy, at
+    /// the admission's deadline where it waits, and changes nothing in the
+    /// session; once the path is free the same attach attaches.
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_of_a_live_drawing_is_admitted_to_its_path() {
+        let fx = fixture(&[
+            ("d/attached.excalidraw", &body(json!([]))),
+            ("d/detached.excalidraw", &body(json!([]))),
+        ]);
+        let (attached, _frames) = attach(&fx, "d/attached.excalidraw", "w1").await;
+        let (detached, _gone) = attach(&fx, "d/detached.excalidraw", "w1").await;
+        let detached_session = Arc::clone(detached.session());
+        drop(detached);
+        let gate = Arc::clone(&fx.registry.gate);
+        let waited = path_gate::ADMISSION_WAIT;
+        for (path, session) in [
+            ("d/attached.excalidraw", Arc::clone(attached.session())),
+            ("d/detached.excalidraw", detached_session),
+        ] {
+            let key = gate.test_hold_key(path).await;
+            let while_held = refused_attach(&fx, path, &session).await;
+            drop(key);
+            let once_let_go = attaches(&fx, path).await;
+
+            let mut while_fenced = Vec::new();
+            for prefix in [path, "d"] {
+                let fence = vec![prefix.to_owned()];
+                assert!(gate.fences().try_raise(&fence), "fixture: the fence");
+                let refused = refused_attach(&fx, path, &session).await;
+                gate.fences().lower(&fence);
+                while_fenced.push((refused, attaches(&fx, path).await));
+            }
+
+            let root = path_gate::top_level(gate.fence(None))
+                .await
+                .expect("fixture: a free tree");
+            root.close();
+            drop(root);
+            let while_closed = refused_attach(&fx, path, &session).await;
+            let root = path_gate::top_level(gate.fence(None))
+                .await
+                .expect("fixture: a free tree");
+            root.open();
+            drop(root);
+            let once_open = attaches(&fx, path).await;
+
+            assert_eq!(
+                (
+                    (while_held, once_let_go),
+                    while_fenced,
+                    (while_closed, once_open)
+                ),
+                (
+                    ((true, waited, true), true),
+                    vec![((true, waited, true), true), ((true, waited, true), true)],
+                    ((true, Duration::ZERO, true), true)
+                ),
+                "{path}: ((busy, waited, unchanged), attached once free) with its key held, \
+                 with a fence at its path and at its folder, with the gate closed"
+            );
+        }
+    }
+
+    /// The blocking pool's one thread, held by a job of the test's until the
+    /// returned sender lets it go ([`on_a_pool_of_one`]).
+    async fn hold_the_pool() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let job = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            // Ends too when a failed assertion drops the sender.
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        started
+            .await
+            .expect("the pool's thread runs the test's job");
+        (release, job)
+    }
+
+    /// Run `test` on a current-thread runtime whose blocking pool has one
+    /// thread: with that thread held ([`hold_the_pool`]), a blocking job
+    /// waits for it, and a task that handed its job to the pool is parked
+    /// once the test runs again. Its clock is paused, and does not move while
+    /// a blocking job runs or a task is ready to run, so no admission's
+    /// deadline passes while the test takes its steps.
+    fn on_a_pool_of_one(test: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    /// Wait until `done` holds, yielding to the runtime's other tasks, and
+    /// fail where it does not within ten seconds of the wall clock: a paused
+    /// clock does not move while a blocking job runs, so no wait here stands
+    /// on it.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{what} within ten seconds"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Whether `gate` holds no key within ten seconds.
+    async fn every_key_let_go(gate: &PathGate) -> bool {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.test_keys_in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A first attach whose caller is dropped while its load waits for the
+    /// blocking pool keeps a share of the path's lease with the load's job:
+    /// the path stays held, by the job alone, until the job has run, and
+    /// then no key is held.
+    #[test]
+    fn a_first_attach_whose_caller_is_dropped_holds_its_path_until_its_load_ends() {
+        on_a_pool_of_one(async {
+            let fx = Arc::new(fixture(&[("b.excalidraw", &body(json!([])))]));
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (read_release, read_released) = tokio::sync::oneshot::channel();
+            fx.registry
+                .test_hold_next_read(crate::doc_sessions::RecordGate {
+                    entered: entered_tx,
+                    release: read_released,
+                });
+            let caller = tokio::spawn(path_gate::top_level({
+                let fx = Arc::clone(&fx);
+                async move {
+                    fx.registry
+                        .attach(&fx.workspace, "b.excalidraw", "w1")
+                        .await
+                        .map(drop)
+                }
+            }));
+            entered.await.expect("fixture: the attach reached its read");
+            let (pool, held_pool) = hold_the_pool().await;
+            let handles = Arc::strong_count(&fx.workspace);
+            let _ = read_release.send(());
+            // The load's job takes a handle of the workspace as the attach
+            // hands it to the pool, and waits there for the pool's thread.
+            until("the load's job is handed to the pool", || {
+                Arc::strong_count(&fx.workspace) > handles
+            })
+            .await;
+            caller.abort();
+            assert!(
+                caller.await.unwrap_err().is_cancelled(),
+                "fixture: the caller was dropped"
+            );
+            let holders = fx.registry.gate.test_users("b.excalidraw");
+            pool.send(()).unwrap();
+            held_pool.await.unwrap();
+            assert_eq!(
+                (holders, every_key_let_go(&fx.registry.gate).await),
+                (1, true),
+                "(the path's holders while the dropped attach's load waited, every key let go \
+                 once it ran)"
+            );
+        });
+    }
+
+    /// The open's load of a drawing's record whose caller is dropped while
+    /// the record's job waits for the blocking pool keeps a share of the
+    /// path's lease with the job: the path stays held, by the job alone,
+    /// until the job has run, and then no key is held. The load waits for
+    /// its admission behind the test's hold on the key, on the paused clock
+    /// of [`on_a_pool_of_one`], so its deadline cannot pass meanwhile.
+    #[test]
+    fn a_record_load_whose_caller_is_dropped_holds_its_path_until_its_job_ends() {
+        on_a_pool_of_one(async {
+            let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+            leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 1, 5, "a1")).await;
+            let restarted = Arc::new(SceneRegistry::new());
+            let key = restarted.gate.test_hold_key("b.excalidraw").await;
+            let loader = tokio::spawn({
+                let (restarted, workspace) = (Arc::clone(&restarted), Arc::clone(&fx.workspace));
+                async move { restarted.load_recoveries(&workspace).await }
+            });
+            until("the load waits for the path, its records listed", || {
+                restarted.gate.test_users("b.excalidraw") == 2
+            })
+            .await;
+            let (pool, held_pool) = hold_the_pool().await;
+            let handles = Arc::strong_count(&fx.workspace);
+            drop(key);
+            until("the record's job is handed to the pool", || {
+                Arc::strong_count(&fx.workspace) > handles
+            })
+            .await;
+            loader.abort();
+            assert!(
+                loader.await.unwrap_err().is_cancelled(),
+                "fixture: the caller was dropped"
+            );
+            let holders = restarted.gate.test_users("b.excalidraw");
+            pool.send(()).unwrap();
+            held_pool.await.unwrap();
+            assert_eq!(
+                (holders, every_key_let_go(&restarted.gate).await),
+                (1, true),
+                "(the path's holders while the dropped load's job waited, every key let go once \
+                 it ran)"
+            );
+        });
+    }
+
+    /// A record pass's write of a drawing's record whose caller is dropped
+    /// while its I/O runs keeps a share of the path's lease with the job that
+    /// owns the record lock: the path stays held, by the job alone, until the
+    /// I/O has landed, and then no key is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_record_write_whose_caller_is_dropped_holds_its_path_until_it_lands() {
+        let fx = Arc::new(fixture(&[("b.excalidraw", &body(json!([])))]));
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        handle
+            .push(vec![elem("x", 1, 5, "a1")], None, None)
+            .unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (landed_tx, landed) = std::sync::mpsc::channel();
+        handle
+            .session()
+            .test_hold_next_store(crate::doc_sessions::StoreGate {
+                entered: entered_tx,
+                release: release_rx,
+                landed: landed_tx,
+            });
+        let caller = tokio::spawn(path_gate::top_level({
+            let fx = Arc::clone(&fx);
+            async move { fx.registry.record_all_admitted(&fx.workspace).await }
+        }));
+        assert!(
+            heard_within(entered).await,
+            "fixture: the record write was held"
+        );
+        caller.abort();
+        assert!(
+            caller.await.unwrap_err().is_cancelled(),
+            "fixture: the caller was dropped"
+        );
+        let holders = fx.registry.gate.test_users("b.excalidraw");
+        let _ = release.send(());
+        assert!(
+            heard_within(landed).await,
+            "fixture: the record write landed"
+        );
+        assert_eq!(
+            (holders, every_key_let_go(&fx.registry.gate).await),
+            (1, true),
+            "(the path's holders while the dropped caller's record write was in flight, every \
+             key let go once it landed)"
+        );
+    }
+
+    /// The record write of a flush-and-record pass, here the removal a clean
+    /// drawing's record step makes, whose caller is dropped while its I/O
+    /// runs keeps a share of the io guard's lease with the job that owns the
+    /// record lock: the path stays held, by the job alone, until the I/O has
+    /// landed, and then no key is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_flush_and_record_pass_whose_caller_is_dropped_holds_its_path_until_it_lands(
+    ) {
+        let fx = Arc::new(fixture(&[("b.excalidraw", &body(json!([])))]));
+        let (handle, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (landed_tx, landed) = std::sync::mpsc::channel();
+        handle
+            .session()
+            .test_hold_next_store(crate::doc_sessions::StoreGate {
+                entered: entered_tx,
+                release: release_rx,
+                landed: landed_tx,
+            });
+        let caller = tokio::spawn(path_gate::top_level({
+            let fx = Arc::clone(&fx);
+            async move {
+                fx.registry
+                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                    .await
+            }
+        }));
+        assert!(
+            heard_within(entered).await,
+            "fixture: the record write was held"
+        );
+        caller.abort();
+        assert!(
+            caller.await.unwrap_err().is_cancelled(),
+            "fixture: the caller was dropped"
+        );
+        let holders = fx.registry.gate.test_users("b.excalidraw");
+        let _ = release.send(());
+        assert!(
+            heard_within(landed).await,
+            "fixture: the record write landed"
+        );
+        assert_eq!(
+            (holders, every_key_let_go(&fx.registry.gate).await),
+            (1, true),
+            "(the path's holders while the dropped pass's record write was in flight, every key \
+             let go once it landed)"
+        );
+    }
+
+    /// The reaper asks the gate for a drawing's path before it closes the
+    /// session, as the document registry's reaper does: a detached clean
+    /// drawing past its grace is spared while its key is held and while a
+    /// fence covers it, and the next pass once its path is free reaps it.
+    #[tokio::test]
+    async fn the_reaper_spares_a_drawing_whose_path_is_held_or_fenced() {
+        let fx = fixture(&[("d/b.excalidraw", &body(json!([])))]);
+        let (handle, _frames) = attach(&fx, "d/b.excalidraw", "w1").await;
+        let session = Arc::clone(handle.session());
+        drop(handle);
+        backdate_detach(&session);
+        let gate = Arc::clone(&fx.registry.gate);
+        let key = gate.test_hold_key("d/b.excalidraw").await;
+        fx.registry.reap_pass();
+        let reaped_while_held = session.closed.load(Ordering::SeqCst);
+        drop(key);
+        let fence = vec!["d".to_owned()];
+        assert!(gate.fences().try_raise(&fence), "fixture: the fence");
+        fx.registry.reap_pass();
+        let reaped_while_fenced = session.closed.load(Ordering::SeqCst);
+        gate.fences().lower(&fence);
+        fx.registry.reap_pass();
+        assert_eq!(
+            (
+                reaped_while_held,
+                reaped_while_fenced,
+                session.closed.load(Ordering::SeqCst),
+                fx.registry.get("d/b.excalidraw").is_none(),
+            ),
+            (false, false, true, true),
+            "(reaped while its key was held, reaped while a fence covered it, reaped once its \
+             path was free, gone from the registry)"
+        );
+    }
+
+    /// The reaper closes only the session its map holds at the path: a
+    /// session the pass looked at that the map no longer holds at its path,
+    /// here a replaced one left in the map beside its replacement as a
+    /// pass's snapshot of the sessions still holds it, is not closed, and
+    /// the replacement stays in the map at the path.
+    #[tokio::test]
+    async fn the_reaper_closes_no_drawing_its_map_no_longer_holds_at_the_path() {
+        let fx = fixture(&[("b.excalidraw", &body(json!([])))]);
+        let (first, _frames) = attach(&fx, "b.excalidraw", "w1").await;
+        let replaced = Arc::clone(first.session());
+        drop(first);
+        backdate_detach(&replaced);
+        fx.registry.lock_sessions().remove("b.excalidraw");
+        let (current, _current_frames) = attach(&fx, "b.excalidraw", "w2").await;
+        assert!(
+            !Arc::ptr_eq(current.session(), &replaced),
+            "fixture: replaced"
+        );
+        fx.registry
+            .lock_sessions()
+            .insert("a pass's snapshot".to_owned(), Arc::clone(&replaced));
+        fx.registry.reap_pass();
+        assert_eq!(
+            (
+                replaced.closed.load(Ordering::SeqCst),
+                fx.registry
+                    .get("b.excalidraw")
+                    .is_some_and(|live| Arc::ptr_eq(&live, current.session())),
+            ),
+            (false, true),
+            "(the replaced session closed, its replacement the map's session at the path)"
         );
     }
 

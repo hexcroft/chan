@@ -1739,6 +1739,9 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// the slot owes anything, so a guard dropped with its step in flight is met
 /// by the flusher's next tick, and tells the state whether the slot holds an
 /// intent (`intent_outstanding`) and whether it owes a look (`look_owed`).
+/// A step its caller runs under a lease that covers the path holds a share of
+/// it here ([`DocSession::record_step_under`]), which goes wherever the guard
+/// goes and drops after it.
 struct SlotHeld {
     /// The mark of a push's step from before its first I/O until the step is
     /// known `NotDone` or committed, and of a reload's invalidation that lets
@@ -1758,6 +1761,9 @@ struct SlotHeld {
     /// load the pair before the mark is in the set.
     _workspace: Option<Arc<Workspace>>,
     session: Arc<DocSession>,
+    /// The share of the lease the step runs under, where its caller has one:
+    /// declared last, so the path is let go only after the guard.
+    _cover: Option<Lease>,
 }
 
 impl SlotHeld {
@@ -1769,6 +1775,7 @@ impl SlotHeld {
             slot,
             _workspace: None,
             session,
+            _cover: None,
         }
     }
 
@@ -4784,7 +4791,9 @@ impl DocSession {
     }
 
     /// Record the session's state now, whatever its slot holds
-    /// ([`Recording::Always`]). See [`Self::record_step`].
+    /// ([`Recording::Always`]), under no lease: a test's record step outside
+    /// its registry's gate ([`Self::record_step_under`]).
+    #[cfg(test)]
     async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
         self.record_step(workspace, Recording::Always).await
     }
@@ -4816,6 +4825,25 @@ impl DocSession {
     /// request, a task aborted at a grace's end) lets no close and no reap
     /// past the slot before the I/O has returned, and leaves the slot
     /// `in_flight`, which the next step takes as unsettled.
+    ///
+    /// The step runs under `cover`, a lease its caller holds that covers the
+    /// session's path: the slot's guard holds it, so it goes with the guard
+    /// into each of the step's blocking jobs, and a caller dropped while one
+    /// runs lets the path go only once the I/O has returned.
+    async fn record_step_under(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        recording: Recording,
+        cover: Lease,
+    ) -> Result<(), String> {
+        let mut held = self.hold_slot().await;
+        held._cover = Some(cover);
+        self.step_and_clean(held, workspace, recording).await.1
+    }
+
+    /// [`Self::record_step_under`] under no lease, for a test that drives the
+    /// session outside its registry's gate.
+    #[cfg(test)]
     async fn record_step(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -4906,9 +4934,9 @@ impl DocSession {
     }
 
     /// The record step under `held`, a guard on this session's slot its
-    /// caller holds: all [`Self::record_step`] does once it has the guard,
-    /// but the removal of an owed journal, which `record_step` runs after
-    /// it. A push repairs an unsettled slot with it under the guard it
+    /// caller holds: all [`Self::record_step_under`] does once it has the
+    /// guard, but the removal of an owed journal, which `record_step_under`
+    /// runs after it. A push repairs an unsettled slot with it under the guard it
     /// already holds and leaves that removal owed: cleanup fails no caller,
     /// so it never runs inside a push's deadline, and the push's own
     /// creation of a journal replaces what is at the name, or the tick
@@ -5597,7 +5625,8 @@ impl DocSession {
     /// [`OWED_LOOK_AGAIN_AFTER`] has passed ([`OwedLookTries`]).
     ///
     /// Under `cover`, a lease that covers the session's path, held to the end
-    /// of the step.
+    /// of the step, by the step's blocking jobs to the end of their I/O
+    /// ([`Self::record_step_under`]).
     async fn persist_pending_recovery_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -5622,14 +5651,16 @@ impl DocSession {
                 tracing::debug!(path = self.path, ?settled, "a pair owed a look was settled");
             }
         }
-        if let Err(error) = self.record_step(workspace, Recording::Owed).await {
+        if let Err(error) = self
+            .record_step_under(workspace, Recording::Owed, cover)
+            .await
+        {
             tracing::warn!(
                 path = self.path,
                 %error,
                 "document recovery persistence degraded"
             );
         }
-        drop(cover);
     }
 
     /// [`Self::persist_pending_recovery_under`] for a test that drives the
@@ -13067,11 +13098,14 @@ impl DocRegistry {
     ) -> Vec<String> {
         let mut busy = Vec::new();
         for session in sessions {
-            let Some(_cover) = self.close_admission(&session.path).await else {
+            let Some(cover) = self.close_admission(&session.path).await else {
                 busy.push(session.path.clone());
                 continue;
             };
-            if let Err(error) = session.persist_record(workspace).await {
+            if let Err(error) = session
+                .record_step_under(workspace, Recording::Always, cover)
+                .await
+            {
                 tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
             }
         }
@@ -13340,7 +13374,11 @@ impl DocRegistry {
             }
         };
         if !matches!(written, MoveWrite::Leaving(_)) {
-            if let Err(error) = session.persist_record(workspace).await {
+            // Under the move's own lease, which the io guard is held under.
+            if let Err(error) = session
+                .record_step_under(workspace, Recording::Always, held.share())
+                .await
+            {
                 tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
             }
         }
@@ -13626,8 +13664,9 @@ fn load_recovery(
 /// The flush runs under `cover`, a lease that covers the session's path:
 /// the flusher's tick's, a lifecycle pass's, or one its caller holds
 /// ([`DocRegistry::covering`]). The io lock is taken under it, and a share
-/// goes with the io guard into the flush's task, so the path stays covered
-/// until the flush's I/O ends, whoever drops the caller meanwhile.
+/// goes with the io guard into the flush's task, and another with the record
+/// slot's guard into the record step's jobs, so the path stays covered until
+/// the flush's and the record's I/O ends, whoever drops the caller meanwhile.
 pub(crate) async fn flush_session_under(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -13635,10 +13674,14 @@ pub(crate) async fn flush_session_under(
     cover: Lease,
 ) -> bool {
     let io = session.lock_io(cover).await;
-    let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
-    if let Err(error) = session.record_step(workspace, Recording::Owed).await {
+    let (durable, io) = flush_session_locked(session, workspace, self_writes, io).await;
+    if let Err(error) = session
+        .record_step_under(workspace, Recording::Owed, io.cover())
+        .await
+    {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
+    drop(io);
     durable
 }
 
@@ -13698,8 +13741,11 @@ async fn forced_flush_frame(
             return flush_frame(&st);
         }
     }
-    let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
-    if let Err(error) = session.record_step(workspace, Recording::Owed).await {
+    let (durable, io) = flush_session_locked(session, workspace, self_writes, io).await;
+    if let Err(error) = session
+        .record_step_under(workspace, Recording::Owed, io.cover())
+        .await
+    {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
     let st = session.lock_state();
@@ -13747,7 +13793,10 @@ async fn flush_and_record(
         io = flush_session_locked(session, workspace, self_writes, io)
             .await
             .1;
-        if let Err(error) = session.persist_record(workspace).await {
+        if let Err(error) = session
+            .record_step_under(workspace, Recording::Always, io.cover())
+            .await
+        {
             tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
             break;
         }
@@ -20925,6 +20974,106 @@ mod tests {
             (reaped_while_in_flight, record_on_disk(&fx, "a.md")),
             (false, "dirty base typed".to_string()),
             "(reaped while a dropped caller's removal was in flight, the record after it landed)"
+        );
+    }
+
+    /// A record pass's step whose caller is dropped while its I/O runs keeps
+    /// a share of the path's lease with the job that owns the record slot:
+    /// the path stays held, by the job alone, until the I/O has landed, and
+    /// then no key is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_step_whose_caller_is_dropped_holds_its_path_until_it_lands() {
+        let fx = Arc::new(fixture(&[("a.md", "base")]));
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        handle.session().apply_replace("c1", "base!").unwrap();
+        let (gate, entered, release, landed) = store_gate();
+        handle.session().test_hold_next_store(gate);
+        let caller = tokio::spawn(path_gate::top_level({
+            let fx = Arc::clone(&fx);
+            async move { fx.registry.record_all_admitted(&fx.workspace).await }
+        }));
+        assert!(
+            heard_within(entered).await,
+            "fixture: the record step was held"
+        );
+        caller.abort();
+        assert!(
+            caller.await.unwrap_err().is_cancelled(),
+            "fixture: the caller was dropped"
+        );
+        let gate = fx.registry.gate();
+        let holders = gate.test_users("a.md");
+        let _ = release.send(());
+        assert!(
+            heard_within(landed).await,
+            "fixture: the record step landed"
+        );
+        let let_go = tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.test_keys_in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (holders, let_go),
+            (1, true),
+            "(the path's holders while the dropped caller's record step was in flight, every key \
+             let go once it landed)"
+        );
+    }
+
+    /// The record step of a flush-and-record pass, here over a conflicted
+    /// session whose flush writes nothing, whose caller is dropped while its
+    /// I/O runs keeps a share of the io guard's lease with the job that owns
+    /// the record slot: the path stays held, by the job alone, until the I/O
+    /// has landed, and then no key is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flush_and_record_pass_whose_caller_is_dropped_holds_its_path_until_it_lands() {
+        let fx = Arc::new(fixture(&[("a.md", "base")]));
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        handle.session().apply_replace("c1", "base!").unwrap();
+        fx.external_write("a.md", "theirs");
+        let stat = fx.workspace.stat("a.md").unwrap();
+        handle.session().test_force_conflict("theirs".into(), &stat);
+        let (gate, entered, release, landed) = store_gate();
+        handle.session().test_hold_next_store(gate);
+        let caller = tokio::spawn(path_gate::top_level({
+            let fx = Arc::clone(&fx);
+            async move {
+                fx.registry
+                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                    .await
+            }
+        }));
+        assert!(
+            heard_within(entered).await,
+            "fixture: the record step was held"
+        );
+        caller.abort();
+        assert!(
+            caller.await.unwrap_err().is_cancelled(),
+            "fixture: the caller was dropped"
+        );
+        let gate = fx.registry.gate();
+        let holders = gate.test_users("a.md");
+        let _ = release.send(());
+        assert!(
+            heard_within(landed).await,
+            "fixture: the record step landed"
+        );
+        let let_go = tokio::time::timeout(Duration::from_secs(10), async {
+            while gate.test_keys_in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(
+            (holders, let_go),
+            (1, true),
+            "(the path's holders while the dropped pass's record step was in flight, every key \
+             let go once it landed)"
         );
     }
 
