@@ -18,7 +18,7 @@ import { newUuid } from "./ids";
 import { freshAllocator, numberingAllowed } from "./recoveryCopies.svelte";
 import { createMirror, type Mirror } from "./replica/mirror";
 import type { PumpReading, ReplicaPump } from "./replica/pump";
-import { isReplicaEligible, loadReplica, queueOf, unprovedRetirements, type Replica, type ReplicaLoad } from "./replica/replica";
+import { isReplicaEligible, loadReplica, queueOf, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
 import { readStorageFlag } from "./storage";
 import type { FileTab } from "./tabs.svelte";
 import { windowCaps } from "./windowCaps";
@@ -663,6 +663,8 @@ interface ProbeHub {
   views: number;
   /// The hub's pump, with the load counter it is bound to; absent for a classic hub, whose entry reads as it always has.
   pump?: { load: number; reading: PumpReading };
+  /// The question the tab's editor asks of its pumped text, read where its banner reads it (`shownReplicaQuestion`): the question of the replica whose pump is bound to the life of the tab the layout holds for the id now, null where none is open. A stop, a missing file or an unchecked one outranks the question in that banner, and `pump.reading` says which. Absent with `pump`.
+  readonly question?: { why: AskWhy; unknownOutcome: boolean } | null;
 }
 
 interface ProbeTab {
@@ -702,9 +704,15 @@ function installProbe(): void {
   };
 }
 
-function probePump(tabId: string): Pick<ProbeHub, "pump"> {
+function probePump(tabId: string): Pick<ProbeHub, "pump" | "question"> {
   const b = boundOf(tabId);
-  return b === undefined ? {} : { pump: { load: b.binding.version, reading: readingOf(b) } };
+  return b === undefined ? {} : { pump: { load: b.binding.version, reading: readingOf(b) }, question: probeQuestion(tabId) };
+}
+
+function probeQuestion(tabId: string): ProbeHub["question"] {
+  const tab = deps?.liveTab(tabId);
+  const q = tab === undefined ? null : replicaOf(tab)?.hub.replica().question ?? null;
+  return q === null ? null : { why: q.why, unknownOutcome: q.unknownOutcome };
 }
 
 /// The storage key a browser check sets to have the tab text probe: no page
