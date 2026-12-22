@@ -1002,6 +1002,40 @@ describe("Close of a tab whose file is gone", () => {
     });
   });
 
+  test("from the page's own missing-file state of a reload that found no file, asks nothing either, and keeps the text", async () => {
+    const target = await pumpedTab();
+    await edit("hello!\n");
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
+    await reloadTabFromDisk(TAB);
+    await settle();
+    const before = { panel: target.querySelector(".missing-file-state") !== null, pumpSaw: replicaReading(TAB)?.missing };
+    [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
+    for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
+
+    expect({ before, asked: confirmState.open, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
+      before: { panel: true, pumpSaw: false }, asked: false, open: false, kept: true,
+    });
+  });
+
+  test.each([".recovery-banner", ".missing-actions"])("pressed twice in %s refuses the second press and shows it busy while the close runs", async (where) => {
+    const target = await pumpedTab();
+    await edit("hello!\n");
+    await deliver({ type: "removed" });
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    await settle();
+    const button = () => [...target.querySelectorAll<HTMLButtonElement>(`${where} button`)].find((b) => b.textContent?.trim() === "Close");
+
+    // Two presses in one turn, before the page shows the first: the second is refused, and leaves the first its busy state.
+    button()!.click();
+    button()!.click();
+    await turns(5);
+    flushSync();
+    const busy = { disabled: button()?.disabled, busy: button()?.getAttribute("aria-busy") };
+    for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
+
+    expect({ busy, asked: confirmState.open, open: readTab(TAB) !== undefined }).toEqual({ busy: { disabled: true, busy: "true" }, asked: false, open: false });
+  });
+
   test("where its text cannot be kept on this device, says why and leaves the tab open", async () => {
     const allow = refuseCopies();
     try {
@@ -1351,20 +1385,34 @@ describe("a pumped tab whose file is gone", () => {
     return target;
   }
 
+  const taken = () => new ApiError(409, "exists");
+  const lost = () => new UncertainOutcomeError("POST", "/api/fs", 10_000);
+  const absent = () => new ApiError(404, "not found");
+  const unreadable = () => new ApiError(500, "disk full");
+
   test.each([
-    ["created and read back holding the tab's text", "hello!\n", null, "Saved a.md to notes/a.md."],
-    ["created and read back holding other text", "other\n", null, `Saved to ${PATH}, and the file and this tab now hold different text. ${STILL}`],
-    ["refused as taken (409)", null, new ApiError(409, "exists"), `${PATH} already exists. Nothing was written.`],
-    ["refused as too large (413)", null, new ApiError(413, "too large"), "Not saved: this text is too large for this server. Nothing was written."],
-    ["whose answer was lost", null, new UncertainOutcomeError("POST", "/api/fs", 10_000), `${PATH} may or may not exist now: the server did not answer. ${STILL}`],
-    ["that failed", null, new ApiError(500, "disk full"), `Save to ${PATH} failed: disk full. ${STILL}`],
-  ] as const)("Save here %s says so, after one create carrying the tab's text", async (_what, back, error, note) => {
+    ["created and read back holding the tab's text", null, "hello!\n", "Saved a.md to notes/a.md."],
+    ["created and read back holding other text", null, "other\n", `Saved to ${PATH}, and the file and this tab now hold different text. ${STILL}`],
+    ["refused as taken (409) where no file is there now", taken, absent, `${PATH} was there when this tab tried to save, but is gone now. ${STILL}`],
+    ["refused as taken (409) where the file holds the tab's text", taken, "hello!\n", `${PATH} already holds this tab's text. The tab now edits that file.`],
+    ["refused as taken (409) where the file holds other text", taken, "other\n", `${PATH} already exists with other text. ${STILL}`],
+    ["refused as taken (409) where the file cannot be read", taken, unreadable, `${PATH} already exists, but this tab could not load it: reading it failed (disk full). ${STILL}`],
+    ["refused as too large (413)", () => new ApiError(413, "too large"), null, "Not saved: this text is too large for this server. Nothing was written."],
+    ["whose answer was lost where no file is there", lost, absent, `The server did not answer, and ${PATH} is not there now. ${STILL}`],
+    ["whose answer was lost where the file holds the tab's text", lost, "hello!\n", `The server did not answer, but ${PATH} holds this tab's text. The tab now edits that file.`],
+    ["whose answer was lost where the file holds other text", lost, "other\n", `The server did not answer, and ${PATH} now holds other text. ${STILL}`],
+    ["whose answer was lost where the file cannot be read", lost, unreadable, `${PATH} may or may not exist now. The server did not answer, and this tab could not load it: reading it failed (disk full). ${STILL}`],
+    ["that failed", () => new ApiError(500, "disk full"), null, `Save to ${PATH} failed: disk full. ${STILL}`],
+  ] as const)("Save here %s says so, after one create carrying the tab's text", async (_what, error, file, note) => {
     const target = await gone();
     const create = vi.spyOn(api, "create");
     if (error === null) create.mockResolvedValue(undefined);
-    else create.mockRejectedValue(error);
-    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, back ?? ""));
-    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, back ?? ""));
+    else create.mockRejectedValue(error());
+    // What the path holds when it is read after the create: a text, or the error its read meets.
+    const read = vi.spyOn(api, "read");
+    if (typeof file === "function") read.mockRejectedValue(file());
+    else read.mockResolvedValue(answer(PATH, file ?? ""));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, typeof file === "string" ? file : ""));
     const write = vi.spyOn(api, "write");
 
     const pressed = await press(target, "Save here");
@@ -1373,6 +1421,57 @@ describe("a pumped tab whose file is gone", () => {
 
     expect({ pressed, note: notes.at(-1), creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({
       pressed: true, note, creates: [[PATH, false, "hello!\n"]], writes: 0,
+    });
+  });
+
+  test("Save here pressed again after a lost answer, which finds the file the first press made, never says nothing was written", async () => {
+    const target = await gone();
+    let landed = false;
+    vi.spyOn(api, "create").mockImplementation(async () => {
+      if (landed) throw new ApiError(409, "exists");
+      landed = true;
+      throw new UncertainOutcomeError("POST", "/api/fs", 10_000);
+    });
+    vi.spyOn(api, "read").mockRejectedValueOnce(new ApiError(503, "unavailable")).mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+
+    await press(target, "Save here");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    await press(target, "Save here");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+
+    expect(notes).toEqual([
+      `${PATH} may or may not exist now. The server did not answer, and this tab could not load it: reading it failed (unavailable). ${STILL}`,
+      `${PATH} already holds this tab's text. The tab now edits that file.`,
+    ]);
+  });
+
+  test("Save here while one runs shows it busy, and a second press, in the same turn or later, sends nothing and says nothing", async () => {
+    const target = await gone();
+    let finish = (): void => {};
+    const create = vi.spyOn(api, "create").mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+    const button = () => [...target.querySelectorAll<HTMLButtonElement>(".recovery-banner button")].find((b) => b.textContent?.trim() === "Save here")!;
+
+    // Two presses in one turn, before the page shows the first: the second meets the running save.
+    button().click();
+    button().click();
+    await settle();
+    const busy = { disabled: button().disabled, busy: button().getAttribute("aria-busy") };
+    button().click();
+    await settle();
+    const whileOut = { creates: create.mock.calls.length, notes: [...notes] };
+    finish();
+    await settle();
+
+    expect({ busy, whileOut, notes, after: button() === undefined || !button().disabled }).toEqual({
+      busy: { disabled: true, busy: "true" },
+      whileOut: { creates: 1, notes: [] },
+      notes: ["Saved a.md to notes/a.md."],
+      after: true,
     });
   });
 
@@ -1427,7 +1526,7 @@ describe("a pumped tab whose file is gone", () => {
 
     expect({ pressed, checking, checked: { verifying: replicaReading(TAB)?.verifying, banners: banners(target) } }).toEqual({
       pressed: true,
-      checking: { verifying: true, banners: [{ text: `Checking that the saved file holds this tab's text. ${STILL}`, role: "alert", buttons: ["Download"] }] },
+      checking: { verifying: true, banners: [{ text: `Checking that the file on the server holds this tab's text. ${STILL}`, role: "alert", buttons: ["Download"] }] },
       checked: { verifying: false, banners: [] },
     });
   });
@@ -1507,6 +1606,28 @@ describe("a pumped tab whose file is gone", () => {
     await settle();
 
     expect({ pumpSaw, creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({ pumpSaw: false, creates: [[PATH, false, "hello!\n"]], writes: 0 });
+  });
+
+  test("the page's own missing-file state shows its Save here busy while one runs, and a second press sends nothing", async () => {
+    const target = await gone();
+    let finish = (): void => {};
+    const create = vi.spyOn(api, "create").mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)));
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+    await marked(target);
+    const button = () => [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Save here")!;
+
+    button().click();
+    button().click();
+    await settle();
+    const busy = { disabled: button().disabled, busy: button().getAttribute("aria-busy") };
+    button().click();
+    await settle();
+    const whileOut = { creates: create.mock.calls.length, notes: [...notes] };
+    finish();
+    await settle();
+
+    expect({ busy, whileOut }).toEqual({ busy: { disabled: true, busy: "true" }, whileOut: { creates: 1, notes: [] } });
   });
 
   test("the page's own missing-file state's Save here creates the file with the tab's text and writes nothing over it", async () => {

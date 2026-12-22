@@ -98,6 +98,7 @@
     type ReplicaExport,
     type ReplicaAnswer,
     type ReplicaSaveHere,
+    type SaveHereProbe,
     type ShownQuestion,
     DOC_OVERWRITE_READ_ONLY,
     tabSendsNothing,
@@ -777,7 +778,7 @@
   const SUSPENDED_TEXT = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL_IN_TAB}`;
   const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
   const NO_ALLOCATOR_TEXT = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL_IN_TAB}`;
-  const VERIFYING_TEXT = `Checking that the saved file holds this tab's text. ${STILL_IN_TAB}`;
+  const VERIFYING_TEXT = `Checking that the file on the server holds this tab's text. ${STILL_IN_TAB}`;
 
   type ReplicaBanner = {
     text: string;
@@ -963,11 +964,11 @@
       case "not-loaded":
         return `Saved to ${path}, but this tab could not load it again: ${result.reason}. ${STILL_IN_TAB}`;
       case "exists":
-        return `${path} already exists. Nothing was written.`;
+        return existsOutcome(path, result.probe);
       case "too-large":
         return "Not saved: this text is too large for this server. Nothing was written.";
       case "uncertain":
-        return `${path} may or may not exist now: the server did not answer. ${STILL_IN_TAB}`;
+        return uncertainOutcome(path, result.probe);
       case "failed":
         return `Save to ${path} failed: ${result.reason}. ${STILL_IN_TAB}`;
       case "refused":
@@ -975,10 +976,49 @@
     }
   }
 
-  /// Save here writes the tab's text to its own path again by one exclusive create, and says what came of it. The tab keeps its text and recovery copy whatever happens, and nothing is retried.
+  /// A create refused because the name is taken: what the read of the path after it found. Never that nothing was written, since an earlier Save here whose answer was lost may have created the file with this tab's text.
+  function existsOutcome(path: string, probe: SaveHereProbe): string {
+    switch (probe.found) {
+      case "absent":
+        return `${path} was there when this tab tried to save, but is gone now. ${STILL_IN_TAB}`;
+      case "verified":
+        return `${path} already holds this tab's text. The tab now edits that file.`;
+      case "asked":
+        return `${path} already exists with other text. ${STILL_IN_TAB}`;
+      case "unread":
+        return `${path} already exists, but this tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
+    }
+  }
+
+  /// A create whose answer was lost, so it may have created the file: what the read of the path after it found.
+  function uncertainOutcome(path: string, probe: SaveHereProbe): string {
+    switch (probe.found) {
+      case "absent":
+        return `The server did not answer, and ${path} is not there now. ${STILL_IN_TAB}`;
+      case "verified":
+        return `The server did not answer, but ${path} holds this tab's text. The tab now edits that file.`;
+      case "asked":
+        return `The server did not answer, and ${path} now holds other text. ${STILL_IN_TAB}`;
+      case "unread":
+        return `${path} may or may not exist now. The server did not answer, and this tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
+    }
+  }
+
+  /// A Save here of this tab is running: its buttons show it, and a second press waits for it to end.
+  let savingHere = $state(false);
+  /// A Close of this tab whose file is gone is running: its buttons show it, and a second press waits for it to end.
+  let closingMissing = $state(false);
+
+  /// Save here writes the tab's text to its own path again by one exclusive create, and says what came of it. The tab keeps its text and recovery copy whatever happens, and nothing is retried. A press while one runs does nothing.
   async function saveReplicaHere(): Promise<void> {
-    const path = tab.path;
-    notify(saveHereOutcome(path, await saveMissingReplicaHere(tab.id)));
+    if (savingHere) return;
+    savingHere = true;
+    try {
+      const path = tab.path;
+      notify(saveHereOutcome(path, await saveMissingReplicaHere(tab.id)));
+    } finally {
+      savingHere = false;
+    }
   }
 
   /// Find looks for the file's text across the workspace. No re-open is armed, so opening a result leaves this tab and its text as they are.
@@ -988,11 +1028,16 @@
     searchPanel.open = true;
   }
 
-  /// Close of a pumped tab whose file is gone keeps its text on this device, so reopening the file in this window offers it again; where that copy cannot be kept the close says why and the tab stays.
+  /// Close of a pumped tab whose file is gone keeps its text on this device, so reopening the file in this window offers it again; where that copy cannot be kept the close says why and the tab stays. A press while one runs does nothing.
   function closeMissingReplica(): void {
     closeTabMenu();
+    if (closingMissing) return;
     const paneId = paneIdForTab();
-    if (paneId) void closeMissingReplicaTab(paneId, tab.id);
+    if (!paneId) return;
+    closingMissing = true;
+    void closeMissingReplicaTab(paneId, tab.id).finally(() => {
+      closingMissing = false;
+    });
   }
 
   function keepCopyOutcome(answer: "kept" | "waiting" | CopyFailure | "refused"): string {
@@ -1816,9 +1861,9 @@
     else void saveMissingTabHere(tab.id);
   }
 
-  /// A pumped tab's Close keeps its text on this device while its pump says the file is gone; otherwise it is the ordinary close, which asks before it lets unsaved text go.
+  /// A pumped tab's Close keeps its text on this device while its file is gone, by its pump's word or the page's own missing state (a reload that found no file), as its Save here does; otherwise it is the ordinary close, which asks before it lets unsaved text go.
   function doCloseMissing(): void {
-    if (replicaReading?.missing === true) closeMissingReplica();
+    if (replicaReading !== null && (replicaReading.missing || tab.fileMissing !== null)) closeMissingReplica();
     else doCloseTab();
   }
 
@@ -1964,7 +2009,7 @@
         </button>
       {/if}
       {#if replicaBanner.saveHere}
-        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void saveReplicaHere()}>Save here</button>
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" disabled={savingHere} aria-busy={savingHere} onclick={() => void saveReplicaHere()}>Save here</button>
       {/if}
       {#if replicaBanner.find}
         <button type="button" class="recovery-banner-btn" onclick={findMissingReplica}>Find</button>
@@ -1979,7 +2024,7 @@
         <button type="button" class="recovery-banner-btn" onclick={() => void downloadReplica()}>Download</button>
       {/if}
       {#if replicaBanner.close}
-        <button type="button" class="recovery-banner-btn" onclick={closeMissingReplica}>Close</button>
+        <button type="button" class="recovery-banner-btn" disabled={closingMissing} aria-busy={closingMissing} onclick={closeMissingReplica}>Close</button>
       {/if}
       {#if replicaBanner.question}
         <!-- The other side's text as it stands now, read-only: a peer's edit while the tab asks shows here at once, and Use the current text takes exactly this. -->
@@ -2485,7 +2530,7 @@
       {/if}
       <div class="missing-actions">
         {#if missingHoldsEdits || missingHoldsText}
-          <button type="button" onclick={doSaveMissingHere}>
+          <button type="button" disabled={pumped && savingHere} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
           </button>
@@ -2524,7 +2569,7 @@
             <span>Download</span>
           </button>
         {/if}
-        <button type="button" onclick={pumped ? doCloseMissing : doCloseTab}>
+        <button type="button" disabled={pumped && closingMissing} aria-busy={pumped && closingMissing} onclick={pumped ? doCloseMissing : doCloseTab}>
           <X size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Close</span>
         </button>

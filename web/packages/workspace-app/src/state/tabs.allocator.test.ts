@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 //
-// The allocator a pumped tab's load numbers under, in a page with Web Locks. Each load that installs a replica leases a fresh id, held by this window before the pump attaches or pushes under it, that becomes the tab lifetime's copy id once the install took it; a load that installs nothing gives it back. Edits made while that lock is pending are held unnumbered and go out once, in order, after it lands. A Reload that throws away unconfirmed numbers proves them spent under the old id's lock where its copy cannot be removed. A full replica copy is stored for unconfirmed edits, the last number moves to a fresh leased allocator, and a tab closed by force lets go of its ids in the step that removes it.
+// The allocator a pumped tab's load numbers under, in a page with Web Locks. Each load that installs a replica leases a fresh id, held by this window before the pump attaches or pushes under it, that becomes the tab lifetime's copy id once the install took it; a load that installs nothing gives it back. Edits made while that lock is pending are held unnumbered and go out once, in order, after it lands. A Reload that throws away unconfirmed numbers proves them spent under the old id's lock where its copy cannot be removed, and proves the runs it inherited from a resumed copy spent under their own ids; one it cannot prove gets no record. A full replica copy is stored for unconfirmed edits, the last number moves to a fresh leased allocator, and a tab closed by force lets go of its ids in the step that removes it.
 
 import { vi } from "vitest";
 
-// The page's lock manager is one window of a FakeLockManager, installed before the registry loads. Every request is recorded by name, and the page's callback of a granted request whose name `late.names` matches is held back until `late.until` settles, as a browser that runs the grant's task after the page's other tasks.
-const { manager, requested, late } = await vi.hoisted(async () => {
+// The page's lock manager is one window of a FakeLockManager, installed before the registry loads; each test gets a manager of its own (`locks`, renewed in `beforeEach`), so no lock or waiter of one test reaches the next. Every request is recorded by name, and the page's callback of a granted request whose name `late.names` matches is held back until `late.until` settles, as a browser that runs the grant's task after the page's other tasks.
+const { locks, requested, late } = await vi.hoisted(async () => {
   const { FakeLockManager } = await import("../__tests__/fakeLocks");
-  const manager = new FakeLockManager();
-  const inner = manager.client("this-window");
+  const first = new FakeLockManager();
+  const locks = { manager: first, inner: first.client("this-window") };
   const requested: string[] = [];
   const late: { names: (name: string) => boolean; until: Promise<void> } = { names: () => false, until: Promise.resolve() };
   type Granted = (lock: Lock | null) => unknown;
@@ -18,15 +18,17 @@ const { manager, requested, late } = await vi.hoisted(async () => {
     requested.push(name);
     const until = late.names(name) ? late.until : null;
     const run: Granted = until === null ? callback : (lock) => (lock === null ? callback(lock) : until.then(() => callback(lock)));
-    return inner.request(name, options, run as LockGrantedCallback<unknown>);
+    return locks.inner.request(name, options, run as LockGrantedCallback<unknown>);
   }) as LockManager["request"];
-  Object.defineProperty(globalThis.navigator, "locks", { value: { request, query: inner.query }, configurable: true });
-  return { manager, requested, late };
+  const query = (() => locks.inner.query()) as LockManager["query"];
+  Object.defineProperty(globalThis.navigator, "locks", { value: { request, query }, configurable: true });
+  return { locks, requested, late };
 });
 
+import { ChangeSet } from "@codemirror/state";
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { settleLocks } from "../__tests__/fakeLocks";
+import { FakeLockManager, settleLocks } from "../__tests__/fakeLocks";
 
 vi.mock("./caretIndex");
 // While `fault.install` is set, the install of a load's text throws, as a fault inside it would.
@@ -49,10 +51,11 @@ import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
-import { parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
+import { copyKey, encodeCopy, parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, installRecoveryCopies, isOwnCopyId, pageLockManager } from "./recoveryCopies.svelte";
+import { installRecoveryOffers } from "./recoveryOffers.svelte";
 import type { PumpReading } from "./replica/pump";
-import { MAX_SEQ, queueOf, type Replica } from "./replica/replica";
+import { applyLocalTransaction, loadReplica, MAX_SEQ, queueOf, serializeForRecovery, type Replica } from "./replica/replica";
 import { readSpent } from "./replica/spent";
 import { hubFor, pumpBindingOf, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
@@ -79,8 +82,13 @@ const OTHER_PATH = "notes/b.md";
 
 let stop: () => void = () => {};
 let stopPreflight: () => void = () => {};
+/// The lock manager of the running test.
+let manager: FakeLockManager = locks.manager;
 
 beforeEach(() => {
+  locks.manager = new FakeLockManager();
+  locks.inner = locks.manager.client("this-window");
+  manager = locks.manager;
   vi.useFakeTimers();
   localStorage.clear();
   localStorage.setItem("chan.replica", "1");
@@ -461,6 +469,109 @@ describe("Reload from disk over a missing file's unconfirmed edits", () => {
       spent: spent.state === "spent" ? spent.record.upTo : spent.state,
       writtenUnderLock: spentWrites.length > 0 && spentWrites.every((holder) => holder === "this-window"),
     }).toEqual({ text: "disk text\n", fresh: true, keptOld: true, spent: 1, writtenUnderLock: true });
+  });
+});
+
+describe("Reload from disk over a missing file's edits that include a resumed copy's run", () => {
+  let stopOffers: () => void = () => {};
+  beforeEach(() => {
+    stopOffers = installRecoveryOffers();
+  });
+  afterEach(() => {
+    stopOffers();
+  });
+
+  /// A copy another page left of "hello\n" with "typed\n" appended, numbered 1 under `id` and not confirmed, its lock free.
+  function plantQueued(id: string): void {
+    const loaded = loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: "hello\n",
+      authorityEpoch: L1, authorityVersion: 1, mtimeNs: "2000", maxEditableBytes: 2_097_152,
+    }, id);
+    const copy = serializeForRecovery(applyLocalTransaction(loaded, ChangeSet.of({ from: 6, insert: "typed\n" }, 6)).replica);
+    const at = { root: "/w", draft: false, part: PATH };
+    localStorage.setItem(copyKey(at, id, null), encodeCopy({
+      format: 2, kind: "replica", ...at, id, history: `h-${id}`, gen: 1, preds: [], writtenAt: Date.now(), lock: true,
+      lineage: [{ id, upTo: 1 }], unverifiedLost: [], copy,
+    }));
+  }
+
+  /// The tab loaded over "hello\n", which resumes the copy of `inherited`; the person types on; the file goes. The tab's own allocator.
+  async function resumedThenGone(inherited: string): Promise<string> {
+    plantQueued(inherited);
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    await settle();
+    goLive(lastDocSocket(), 1);
+    await settle();
+    await edit("hello\ntyped\nmore\n");
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    const own = clientOf();
+    expect(queueOf(hubFor(TAB)!.replica()).map((u) => [u.client === own ? "own" : u.client, u.seq])).toEqual([[inherited, 1], ["own", 1]]);
+    return own;
+  }
+
+  /// Reload from disk, answered yes, over "disk text\n".
+  async function reloadFromDisk(): Promise<void> {
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n", { authority_version: 2 }));
+    const reloading = forceReloadFromDisk(TAB);
+    await settle();
+    resolveConfirm(true);
+    await reloading;
+    await settle();
+  }
+
+  test("proves the inherited run spent under its own id's lock, beside the old allocator's, when the copy cannot be removed", async () => {
+    const own = await resumedThenGone("x");
+    const ownKey = (key: string) => key.startsWith(RECOVERY_PREFIX) && parseCopyKey(key)?.id === own && parseCopyKey(key)?.gen === null;
+    const removeItem = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+      if (ownKey(key)) throw new DOMException("refused", "InvalidStateError");
+      removeItem.call(this, key);
+    });
+    const spentWrites: Array<string | null> = [];
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === `${SPENT_PREFIX}x`) spentWrites.push(manager.holder(lockOf("x")));
+      setItem.call(this, key, value);
+    });
+
+    await reloadFromDisk();
+    const spent = (id: string) => {
+      const read = readSpent(id);
+      return read.state === "spent" ? read.record.upTo : read.state;
+    };
+
+    expect({
+      text: hubFor(TAB)!.text(),
+      keptOld: storedCopies().some((c) => c.id === own && c.protectedKey),
+      spent: { own: spent(own), inherited: spent("x") },
+      writtenUnderLock: spentWrites.length > 0 && spentWrites.every((holder) => holder === "this-window"),
+    }).toEqual({ text: "disk text\n", keptOld: true, spent: { own: 1, inherited: 1 }, writtenUnderLock: true });
+  });
+
+  test("records nothing for an inherited run it cannot prove spent, and still proves the old allocator's numbers spent where the copy cannot be removed", async () => {
+    const own = await resumedThenGone("x");
+    const ownKey = (key: string) => key.startsWith(RECOVERY_PREFIX) && parseCopyKey(key)?.id === own && parseCopyKey(key)?.gen === null;
+    const removeItem = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+      if (ownKey(key)) throw new DOMException("refused", "InvalidStateError");
+      removeItem.call(this, key);
+    });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === `${SPENT_PREFIX}x`) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+
+    await reloadFromDisk();
+    const ownSpent = readSpent(own);
+
+    expect({
+      text: hubFor(TAB)!.text(),
+      keptOld: storedCopies().some((c) => c.id === own && c.protectedKey),
+      spent: { own: ownSpent.state === "spent" ? ownSpent.record.upTo : ownSpent.state, inherited: readSpent("x").state },
+    }).toEqual({ text: "disk text\n", keptOld: true, spent: { own: 1, inherited: "absent" } });
   });
 });
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Reload from disk of a live pumped tab that reads clean, which asks no question: where its editor still holds input once the flush has run (an editor body with input pending, or a view of its hub that composes), the reload would replace that input unseen, so nothing is sent, the status line says so and the tab keeps its text; with no input held the reload goes through the resolve route at once. The document socket is a fake behind the transport's factory.
+// Reload from disk of a live pumped tab that reads clean, which asks no question: where its editor still holds input once the flush has run (an editor body with input pending, or a view of its hub that composes), the reload would replace that input unseen, so nothing is sent, the status line says so and the tab keeps its text; with no input held the reload goes through the resolve route at once. A tab no pump holds is reloaded as before, input held or not. The document socket is a fake behind the transport's factory.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -157,5 +157,23 @@ describe("Reload from disk of a live pumped tab that reads clean", () => {
       chosen: [["reload", { version: 1, epoch: L1 }]],
       said: false,
     });
+  });
+});
+
+describe("Reload from disk of a clean tab no pump holds", () => {
+  // A guard: the input check is a pumped tab's; a classic tab's reload reads the disk as it always has.
+  test("reads the file again while its editor holds input, and the status line says nothing of that input", async () => {
+    localStorage.removeItem("chan.replica");
+    localStorage.removeItem("chan.replica.sync");
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));
+    read.mockClear();
+    cleanups.push(registerPendingEditFlush(TAB, { send: vi.fn(), hold: () => true, pending: () => true }));
+
+    const asked = await reloadUnasked();
+
+    expect({ asked, reads: read.mock.calls.length, said: notes.includes(HELD), pumped: hubFor(TAB) !== undefined && docSockets.length > 0 })
+      .toEqual({ asked: false, reads: 1, said: false, pumped: false });
   });
 });

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A pumped tab's load and the sweep of the recovery copies at its path, in a page with Web Locks. The load takes its turn as it starts, installs the hub and writes the tab's fields with the tab still loading, waits for the sweep, and only then stops loading and starts its pump: nothing dials while the sweep runs. A copy the sweep resumes replaces the loaded replica under the load's own allocator, and the tab first attaches under the id that minted the copy's queue. A load a newer one superseded during its sweep never starts its pump; the newer load starts the one the tab's hub is bound to, however it ends. With replica sync off a load takes no turn and sweeps nothing. The sweep itself is a stand-in that the test ends.
+// A pumped tab's load and the sweep of the recovery copies at its path, in a page with Web Locks. The load takes its turn as it starts, installs the hub and writes the tab's fields with the tab still loading, waits for the sweep, and only then stops loading and starts its pump: nothing dials while the sweep runs. A copy the sweep resumes replaces the loaded replica under the load's own allocator, and the tab first attaches under the id that minted the copy's queue. A load a newer one superseded during its sweep never starts its pump; the newer load starts the one the tab's hub is bound to, however it ends, but never before the sweep of the load that bound it has ended. A load that verifies a Save here takes its turn reserved to verify. With replica sync off a load takes no turn and sweeps nothing. The sweep itself is a stand-in that the test ends.
 
 import { vi } from "vitest";
 
@@ -13,7 +13,7 @@ await vi.hoisted(async () => {
 
 /// Every slot taken and given back, with what `seen` read as it was given back, and every sweep begun, which waits until the test ends it.
 const sweeps = vi.hoisted(() => ({
-  begun: [] as Array<{ tabId: string; lifetime: string; version: number; path: string }>,
+  begun: [] as Array<{ tabId: string; lifetime: string; version: number; path: string; opts?: { verify?: boolean } }>,
   ended: [] as Array<{ tabId: string; version: number; seen: unknown }>,
   seen: (): unknown => undefined,
   runs: [] as Array<{ sweep: SweepLike; end: (how?: string) => void }>,
@@ -30,8 +30,8 @@ vi.mock("./recoveryOffers.svelte", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./recoveryOffers.svelte")>();
   return {
     ...actual,
-    beginLoadSlot: (tabId: string, lifetime: string, version: number, path: string) => {
-      sweeps.begun.push({ tabId, lifetime, version, path });
+    beginLoadSlot: (tabId: string, lifetime: string, version: number, path: string, opts?: { verify?: boolean }) => {
+      sweeps.begun.push({ tabId, lifetime, version, path, opts });
       return { tabId, lifetime, version, prefix: path };
     },
     endLoadSlot: (slot: { tabId: string; version: number }) => {
@@ -58,7 +58,7 @@ import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { applyLocalTransaction, loadReplica, queueOf, restoreFromRecovery, serializeForRecovery, unprovedRetirements } from "./replica/replica";
 import type { ReplicaCopy } from "./replica/wire";
 import { hubFor, pumpBindingOf, pumpFor, replicaSynced, resetTabDocsForTests, resumeTabDoc } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, reloadTabFromDisk, setTabContentByPerson } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, reloadTabFromDisk, saveMissingReplicaHere, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -192,10 +192,11 @@ describe("a pumped load sweeps the copies at its path before its pump dials", ()
     });
   });
 
-  test("a newer load that fails starts the pump a load it superseded during that load's sweep had bound", async () => {
+  test("a newer load that fails while a load it superseded still sweeps leaves that load's pump undialed until that sweep ends", async () => {
     resetLayout([blank(TAB)]);
     const first = reload("one\n");
     await settle();
+    const bound = hubFor(TAB)!.replica().clientId;
     vi.spyOn(api, "readStream").mockRejectedValue(new Error("connection reset"));
     await reloadTabFromDisk(TAB);
     await settle();
@@ -206,10 +207,56 @@ describe("a pumped load sweeps the copies at its path before its pump dials", ()
     await first;
     await settle();
 
-    expect({ afterFailure, sockets: docSockets.length }).toEqual({
-      afterFailure: { sockets: 1, loading: false, content: "one\n", error: null },
+    expect({ afterFailure, sockets: docSockets.length, attachedAs: docSockets.at(-1)?.param("client") === bound }).toEqual({
+      afterFailure: { sockets: 0, loading: false, content: "one\n", error: null },
       sockets: 1,
+      attachedAs: true,
     });
+  });
+
+  test("a newer load that fails once the sweep of the load it superseded has ended starts that load's pump at once", async () => {
+    resetLayout([blank(TAB)]);
+    let failRead = (): void => {};
+    const first = reload("one\n");
+    await settle();
+    vi.spyOn(api, "readStream").mockReturnValue(new Promise((_, reject) => (failRead = () => reject(new Error("connection reset")))));
+    const second = reloadTabFromDisk(TAB);
+    await settle();
+    sweeps.runs[0]?.end();
+    await first;
+    await settle();
+    const afterSweep = docSockets.length;
+
+    failRead();
+    await second;
+    await settle();
+
+    expect({ afterSweep, sockets: docSockets.length, loading: readTab(TAB)!.loading }).toEqual({ afterSweep: 0, sockets: 1, loading: false });
+  });
+
+  test("a load that verifies a Save here takes its turn reserved to verify, and a Reload an ordinary one", async () => {
+    resetLayout([blank(TAB)]);
+    const loading = reload("hello\n");
+    await settle();
+    sweeps.runs[0]?.end();
+    await loading;
+    await settle();
+    goLive();
+    await settle();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await settle();
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+
+    const saving = saveMissingReplicaHere(TAB);
+    await settle();
+    sweeps.runs[1]?.end();
+    const result = await saving;
+
+    expect({ result, turns: sweeps.begun.map((s) => s.opts?.verify === true) }).toEqual({ result: { kind: "verified" }, turns: [false, true] });
   });
 
   // A guard: with replica sync off a load is what it always was.

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Save here of a pumped tab whose file the server removed, through the real tab, registry and sync modules in a page with Web Locks. Every run the tab holds is proved spent and its copy stored before one exclusive create carrying all of T goes out; nothing is ever written over the files route. On 201 the file is read back, and the tab reloads with its text kept under a fresh allocator and a load reserved to verify the file: its first attach answer must hold T, and any other answer asks with T kept, even where T is empty or nothing was queued. A refused or unknown create keeps the tab, its hub and its text as they were.
+// Save here of a pumped tab whose file the server removed, through the real tab, registry and sync modules in a page with Web Locks. Every run the tab holds is proved spent and its copy stored before one exclusive create carrying all of T goes out; nothing is ever written over the files route. On 201 the file is read back, and the tab reloads with its text kept under a fresh allocator and a load reserved to verify the file: what that reload's own read found decides the outcome, its first attach answer must hold T, and any other answer asks with T kept, even where T is empty or nothing was queued. A create refused because the name is taken, or whose answer was lost, reads the path once: no file there keeps the tab missing with T and its copy, and a file there is verified as a created one is. Any other refusal keeps the tab, its hub and its text as they were, with nothing read.
 
 import { vi } from "vitest";
 
@@ -30,7 +30,15 @@ import { RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, copyStatus, installRecoveryCopies } from "./recoveryCopies.svelte";
 import type { Mirror } from "./replica/mirror";
 import { hubFor, replicaReadingOf, replicaRisks, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, registerPendingEditFlush, saveMissingReplicaHere, setTabContentByPerson, shownReplicaQuestion } from "./tabs.svelte";
+import {
+  clearRecentlyClosedTabsForTest,
+  registerPendingEditFlush,
+  rekeyTabsForRename,
+  reloadTabFromDisk,
+  saveMissingReplicaHere,
+  setTabContentByPerson,
+  shownReplicaQuestion,
+} from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -299,12 +307,41 @@ describe("Save here of a gone file", () => {
       .toEqual({ end: { kind: "asked" }, named: null, text: "hello!!\n", why: "no-base", theirs: "hello!\n" });
   });
 
+  test("whose reload read other text than the read back found asks, by what the reload read", async () => {
+    await missing();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n", { authority_epoch: L2 }));
+    // The file changed between the read back and the reload's own read.
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "other\n", { authority_epoch: L2 }));
+    const since = docSockets.length;
+
+    const result = await saveHere();
+    const socket = dialed(since).at(-1)!;
+    const named = socket.param("version");
+    socket.deliver(hello(), snapshot("other\n", 1, "first", 0, {}, L2));
+    await settle();
+    const shown = shownReplicaQuestion(TAB);
+
+    expect({ result, named, why: shown?.question.why, theirs: shown?.question.theirs.text.toString(), text: hubFor(TAB)!.text(), copies: protectedTexts() })
+      .toEqual({ result: { kind: "asked" }, named: null, why: "no-base", theirs: "other\n", text: "hello!\n", copies: ["hello!\n"] });
+  });
+
+  test("whose reload read T where the read back found other text stands as verified, by what the reload read", async () => {
+    await missing();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "other\n", { authority_epoch: L2 }));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n", { authority_epoch: L2 }));
+
+    const result = await saveHere();
+
+    expect({ result, verifying: replicaReadingOf(readTab(TAB)!)?.verifying, text: hubFor(TAB)!.text() })
+      .toEqual({ result: { kind: "verified" }, verifying: true, text: "hello!\n" });
+  });
+
   test.each([
-    ["a name taken", new ApiError(409, "exists"), { kind: "exists" }],
     ["a text too large", new ApiError(413, "too large"), { kind: "too-large" }],
-    ["a lost answer", new UncertainOutcomeError("POST", "/api/fs", 10_000), { kind: "uncertain" }],
     ["an I/O failure", new ApiError(500, "disk full"), { kind: "failed", reason: "disk full" }],
-  ] as const)("%s keeps the tab, its hub and T, and nothing is tried again or written another way", async (_what, error, expected) => {
+  ] as const)("%s keeps the tab, its hub and T, reads nothing, and nothing is tried again or written another way", async (_what, error, expected) => {
     const { hub, client } = await missing();
     const create = vi.spyOn(api, "create").mockRejectedValue(error);
     const write = vi.spyOn(api, "write");
@@ -473,8 +510,221 @@ describe("Save here of a gone file whose tab asks which text to keep", () => {
     const hub = await askingThenGone();
     const question = hub.replica().question;
     vi.spyOn(api, "create").mockRejectedValue(new ApiError(409, "exists"));
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
 
     expect({ result: await saveHere(), same: hub.replica().question === question, kept: notChosen() })
-      .toEqual({ result: { kind: "exists" }, same: true, kept: [] });
+      .toEqual({ result: { kind: "exists", probe: { found: "absent" } }, same: true, kept: [] });
+  });
+
+  test("whose create is refused but finds T at the path keeps the other side, which the reload dropped with the question", async () => {
+    await askingThenGone();
+    vi.spyOn(api, "create").mockRejectedValue(new ApiError(409, "exists"));
+    fileHolds("hello!\n");
+
+    expect({ result: await saveHere(), question: shownReplicaQuestion(TAB), kept: notChosen() })
+      .toEqual({ result: { kind: "exists", probe: { found: "verified" } }, question: null, kept: ["theirs\n"] });
+  });
+});
+
+describe.each([
+  ["is refused because the name is taken", () => new ApiError(409, "exists"), "exists"],
+  ["loses its answer", () => new UncertainOutcomeError("POST", "/api/fs", 10_000), "uncertain"],
+] as const)("Save here of a gone file whose create %s", (_what, error, kind) => {
+  test("reads the path once, and where no file is there keeps the tab missing with its hub, T and its copy, creating nothing again", async () => {
+    const { hub, client } = await missing();
+    const create = vi.spyOn(api, "create").mockRejectedValue(error());
+    const write = vi.spyOn(api, "write");
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const stream = vi.spyOn(api, "readStream");
+    stream.mockClear();
+
+    const result = await saveHere();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle();
+
+    expect({
+      result,
+      creates: create.mock.calls.length,
+      writes: write.mock.calls.length,
+      reads: read.mock.calls,
+      loads: stream.mock.calls.length,
+      hub: hubFor(TAB) === hub && hub.replica().clientId === client,
+      text: hubFor(TAB)!.text(),
+      missing: replicaReadingOf(readTab(TAB)!)?.missing,
+      stored: copyStatus(lifetime()).stored,
+      copies: protectedTexts(),
+    }).toEqual({
+      result: { kind, probe: { found: "absent" } },
+      creates: 1,
+      writes: 0,
+      reads: [[PATH]],
+      loads: 0,
+      hub: true,
+      text: "hello!\n",
+      missing: true,
+      stored: true,
+      copies: ["hello!\n"],
+    });
+  });
+
+  test("where the file there holds T, reloads under a fresh allocator verifying it and stands once the first attach answer holds T", async () => {
+    const { hub, client } = await missing();
+    const create = vi.spyOn(api, "create").mockRejectedValue(error());
+    fileHolds("hello!\n");
+    const since = docSockets.length;
+
+    const result = await saveHere();
+    const fresh = hubFor(TAB)!.replica().clientId;
+    const verifying = replicaReadingOf(readTab(TAB)!)?.verifying;
+    const socket = dialed(since).at(-1);
+    socket?.deliver(hello(), resume(1, L2));
+    await settle();
+    const reading = replicaReadingOf(readTab(TAB)!);
+
+    expect({
+      result,
+      creates: create.mock.calls.length,
+      sameHub: hubFor(TAB) === hub,
+      fresh: fresh !== client && copyFieldsOf(lifetime()).copyId === fresh,
+      attachedAs: socket?.param("client") === fresh,
+      verifying,
+      after: { verifying: reading?.verifying, status: reading?.status, missing: reading?.missing, text: hubFor(TAB)!.text() },
+      question: shownReplicaQuestion(TAB),
+    }).toEqual({
+      result: { kind, probe: { found: "verified" } },
+      creates: 1,
+      sameHub: true,
+      fresh: true,
+      attachedAs: true,
+      verifying: true,
+      after: { verifying: false, status: "saved", missing: false, text: "hello!\n" },
+      question: null,
+    });
+  });
+
+  test("where the file there holds other text, reloads keeping T and its copy over no server base and asks at the first attach", async () => {
+    await missing();
+    vi.spyOn(api, "create").mockRejectedValue(error());
+    fileHolds("other\n");
+    const since = docSockets.length;
+
+    const result = await saveHere();
+    const socket = dialed(since).at(-1);
+    const named = socket === undefined ? "no attach" : socket.param("version");
+    const kept = { text: hubFor(TAB)!.text(), copies: protectedTexts() };
+    socket?.deliver(hello(), snapshot("other\n", 1, "first", 0, {}, L2));
+    await settle();
+    const shown = shownReplicaQuestion(TAB);
+
+    expect({ result, named, kept, why: shown?.question.why, theirs: shown?.question.theirs.text.toString(), text: hubFor(TAB)!.text(), copies: protectedTexts() })
+      .toEqual({
+        result: { kind, probe: { found: "asked" } },
+        named: null,
+        kept: { text: "hello!\n", copies: ["hello!\n"] },
+        why: "no-base",
+        theirs: "other\n",
+        text: "hello!\n",
+        copies: ["hello!\n"],
+      });
+  });
+
+  test("whose read of the path fails says why and keeps the tab missing with its hub, T and its copy", async () => {
+    const { hub } = await missing();
+    vi.spyOn(api, "create").mockRejectedValue(error());
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(500, "disk full"));
+    const stream = vi.spyOn(api, "readStream");
+    stream.mockClear();
+
+    const result = await saveHere();
+
+    expect({ result, loads: stream.mock.calls.length, hub: hubFor(TAB) === hub, text: hub.text(), missing: replicaReadingOf(readTab(TAB)!)?.missing, copies: protectedTexts() })
+      .toEqual({
+        result: { kind, probe: { found: "unread", reason: "reading it failed (disk full)" } },
+        loads: 0,
+        hub: true,
+        text: "hello!\n",
+        missing: true,
+        copies: ["hello!\n"],
+      });
+  });
+
+  /// The tab moves on while the read of its path is out: a reload of it, which finds no file either, or a rename away and back, after which the path names the file the second rename moved there. The loads it ran.
+  const movesOn = {
+    "began another load": async () => {
+      await reloadTabFromDisk(TAB);
+      return 1;
+    },
+    "was renamed away and back": async () => {
+      rekeyTabsForRename(PATH, "notes/b.md");
+      rekeyTabsForRename("notes/b.md", PATH);
+      return 0;
+    },
+  } as const;
+
+  test.each([
+    ["finds a file", "began another load"],
+    ["finds no file", "began another load"],
+    ["finds a file", "was renamed away and back"],
+    ["finds no file", "was renamed away and back"],
+  ] as const)("whose read of the path %s only after the tab %s changes nothing", async (found, moved) => {
+    const { hub, client } = await missing();
+    vi.spyOn(api, "create").mockRejectedValue(error());
+    let answerRead = (): void => {};
+    const answers = () => (found === "finds a file" ? Promise.resolve(answer(PATH, "hello!\n", { authority_epoch: L2 })) : Promise.reject(new ApiError(404, "not found")));
+    vi.spyOn(api, "read").mockImplementation(() => new Promise((resolve, reject) => (answerRead = () => void answers().then(resolve, reject))));
+    const stream = vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
+    stream.mockClear();
+
+    const saving = saveMissingReplicaHere(TAB);
+    await settle();
+    const loads = await movesOn[moved]();
+    await settle();
+    answerRead();
+    const result = await saving;
+    await settle();
+
+    expect({
+      result,
+      loads: stream.mock.calls.length,
+      hub: hubFor(TAB) === hub && hub.replica().clientId === client,
+      text: hub.text(),
+      copies: protectedTexts(),
+    }).toEqual({
+      result: { kind, probe: { found: "unread", reason: "the tab changed meanwhile" } },
+      loads,
+      hub: true,
+      text: "hello!\n",
+      copies: ["hello!\n"],
+    });
+  });
+});
+
+describe("Save here of a gone file after a create whose answer was lost", () => {
+  test("a second press that meets the file the first one made takes it, verified against T", async () => {
+    await missing();
+    let landed = false;
+    const create = vi.spyOn(api, "create").mockImplementation(async () => {
+      if (landed) throw new ApiError(409, "exists");
+      landed = true;
+      throw new UncertainOutcomeError("POST", "/api/fs", 10_000);
+    });
+    // The first read of the path fails; by the second the file answers with T.
+    const read = vi.spyOn(api, "read").mockRejectedValueOnce(new ApiError(503, "unavailable")).mockResolvedValue(answer(PATH, "hello!\n", { authority_epoch: L2 }));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n", { authority_epoch: L2 }));
+
+    const first = await saveHere();
+    const between = { missing: replicaReadingOf(readTab(TAB)!)?.missing, copies: protectedTexts() };
+    const second = await saveHere();
+
+    expect({ first, between, second, creates: create.mock.calls.length, reads: read.mock.calls.length, missing: replicaReadingOf(readTab(TAB)!)?.missing, text: hubFor(TAB)!.text() })
+      .toEqual({
+        first: { kind: "uncertain", probe: { found: "unread", reason: "reading it failed (unavailable)" } },
+        between: { missing: true, copies: ["hello!\n"] },
+        second: { kind: "exists", probe: { found: "verified" } },
+        creates: 2,
+        reads: 2,
+        missing: false,
+        text: "hello!\n",
+      });
   });
 });

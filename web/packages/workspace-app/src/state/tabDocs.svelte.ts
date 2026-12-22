@@ -338,6 +338,17 @@ export function unconfirmedUnderAllocator(tab: FileTab): { upTo: number } | null
   return upTo > 0 ? { upTo } : null;
 }
 
+/// The runs the pump bound to `tab`'s lifetime still has unconfirmed under ids other than its replica's allocator (a resumed copy's), queued or retired and not yet proved spent, each id by its highest number: what an install that replaces that replica throws away beside `unconfirmedUnderAllocator`. Empty where nothing is, or no pump holds the tab. Untracked.
+export function unconfirmedInherited(tab: FileTab): Array<{ id: string; upTo: number }> {
+  const b = untrack(() => boundOf(tab.id));
+  if (b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId) return [];
+  const r = b.hub.replica();
+  const top = new Map<string, number>();
+  for (const u of queueOf(r)) if (u.client !== r.clientId && u.seq > (top.get(u.client) ?? 0)) top.set(u.client, u.seq);
+  for (const s of unprovedRetirements(r)) if (s.id !== r.clientId && s.upTo > (top.get(s.id) ?? 0)) top.set(s.id, s.upTo);
+  return [...top].map(([id, upTo]) => ({ id, upTo }));
+}
+
 /// The hub of the pump bound to `tab`'s lifetime, with the load generation that pump serves; null where none is. What the recovery registry stores a full copy from. Tracked as `replicaReading` is.
 export function replicaOf(tab: FileTab): { hub: Mirror; load: number } | null {
   entryOf(tab.id).followReading();
