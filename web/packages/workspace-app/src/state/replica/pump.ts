@@ -2,15 +2,18 @@
 ///
 /// Headless: the hub, the network and the clock come in through `PumpHost`, `PumpNet` and `PumpClock`. One pump serves one hub load and never outlives it. Every socket callback, timer, probe and sync continuation carries the generation it was issued under and does nothing once a newer attempt, an invalidation or a freeze has replaced it, and each first checks that the host's binding still stands.
 ///
-/// What it never does: send while the host is frozen or the replica blocks publication, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
+/// What it never does: send while the host is frozen or the replica blocks publication, attach or push under a name the page does not hold, push before every retired number is proved spent, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
 
 import {
   applyReset,
   applyResume,
+  askAgainst,
   beginAttach,
   blocksPublication,
   buildPushBatch,
   distrust,
+  headRun,
+  markRetirementSpent,
   markSpent,
   MAX_SEQ,
   needsReattach,
@@ -25,6 +28,7 @@ import {
   rekey,
   requestSnapshot,
   stopReplica,
+  unprovedRetirements,
   type PushBounds,
   type PushOutcome,
   type Replica,
@@ -68,8 +72,10 @@ export const WS_TARGET = 8 * 1024 * 1024;
 export const WS_CEILING = 16 * 1024 * 1024 - 1;
 /// A whole sync request, inclusive.
 export const HTTP_LIMIT = 64 * 1024 * 1024;
-/// A size repair whose spent record or store did not prove tries again at most this often, however often the pump is kicked.
-export const PROOF_RETRY_MS = 1000;
+/// A spent record, a store or a fresh allocator that could not be had is tried again on the next kick (each local edit kicks), and after this long when nothing kicks.
+export const PROOF_RETRY_MS = 30_000;
+/// No such try comes sooner than this after the last one failed, however much is typed: a failing store serializes the whole text. A kick inside it brings one try at its end.
+export const PROOF_SPACING_MS = 1000;
 
 /// A server that lacks either cap drops `seq` or answers without durable receipts, so nothing may be sent to it.
 const REQUIRED_CAPS = ["durable-ack", "lineage"] as const;
@@ -99,7 +105,18 @@ export interface PumpHost {
   alive(): boolean;
   /// Whether the close barrier is raised: nothing may be sent.
   frozen(): boolean;
-  freshClientId(): string;
+  /// A fresh allocator id, asked for only at the last number; null when none can be had now.
+  freshClientId(): string | null;
+  /// Whether the page holds `id`'s name: nothing attaches or pushes under an id it does not.
+  owns(id: string): boolean;
+  /// Asks for `id`'s name, once per wait. The host takes one name at a time and kicks the pump on the grant.
+  want(id: string): void;
+  /// Whether held input may take numbers now: false while the allocator's ownership is pending or in doubt.
+  numberingAllowed(): boolean;
+  /// The text the file must hold before this load may stand on it, or null when nothing is to be verified.
+  verify(): string | null;
+  /// The first attach answer settled the check: it matched, or a question now holds both texts.
+  verified(): void;
   /// Writes and reads back the spent record for `id` through `upTo`.
   proveSpent(id: string, upTo: number): boolean;
   /// Stores a recovery copy of the current T synchronously; true once proved.
@@ -160,8 +177,8 @@ export interface PumpClock {
   clearTimeout(id: unknown): void;
 }
 
-/// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, or a repair could not prove its record or store.
-export type SizeBlock = "over-budget" | "unproved-spent" | "unproved-store";
+/// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, a repair or a retired run could not prove its record, a repair could not prove its store, or the last number needs a fresh allocator the host cannot give now.
+export type SizeBlock = "over-budget" | "unproved-spent" | "unproved-store" | "no-allocator";
 
 export interface PumpReading {
   readonly status: "saved" | "unsaved" | "offline";
@@ -177,8 +194,12 @@ export interface PumpReading {
   readonly sizeBlocked: SizeBlock | null;
   /// The status of a refused sync request (400, 401, 403, 413, 415, 422).
   readonly exchangeRefused: number | null;
-  /// Input is held unnumbered: the allocator is at the last number and its run has not settled, so no fresh allocator can take it yet.
+  /// Input is held unnumbered: numbering waits on the allocator's ownership, or the allocator is at the last number and its run has not settled, so no fresh allocator can take it yet.
   readonly numberingHeld: boolean;
+  /// The id whose name the pump waits for before it attaches or pushes. Outstanding work reads unsaved meanwhile, never offline; with none the reading stays saved.
+  readonly awaitingOwner: string | null;
+  /// The first attach answer is still to be checked against the text the file must hold; the reading is not saved meanwhile.
+  readonly verifying: boolean;
 }
 
 /// `unsettled`: the exchange answered and flushed, but local work is still queued (a stale or skipped push, or an attach-only Save). `refused`: the sync route refused the request before acting on it.
@@ -302,7 +323,7 @@ type Built = Step<PushOutcome> & { batch: PushFrame | null; blocking: UpdateId |
 type Next = "now" | "backoff" | "none";
 /// How an exchange ended: its reply read through, cut short by a frame, lost (timeout, network, 503 or a malformed body), refused by status, or replaced by a newer attempt.
 type Ending = "complete" | "dropped" | "unknown" | "refused" | "overtaken";
-type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "silence";
+type TimerName = "ws-retry" | "attach-retry" | "push-retry" | "proof-retry" | "proof-spacing" | "silence";
 
 function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
@@ -315,6 +336,16 @@ function hasWork(r: Replica): boolean {
 /// Frames that only a new attach moves past: under a cleared or settled attachment, a pending reset or a distrusted run.
 function needsAttach(r: Replica): boolean {
   return r.attachedClient === null || needsReattach(r) || r.pendingReset || r.distrusted.size > 0;
+}
+
+/// The id the next attach names, as `beginAttach` picks it: the head run's, else the allocator's.
+function attachIdOf(r: Replica): string {
+  return headRun(r)?.client ?? r.clientId;
+}
+
+/// A resume that names no update: the server's text at the attach's position is S.
+function isEmptyResume(f: Record<string, unknown>): boolean {
+  return Array.isArray(f.updates) && f.updates.length === 0;
 }
 
 function targetVersion(r: Replica): number {
@@ -363,7 +394,8 @@ function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null
 function sameReading(a: PumpReading, b: PumpReading): boolean {
   return a.status === b.status && a.recordFailure === b.recordFailure && a.flushError === b.flushError &&
     a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
-    a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld;
+    a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld &&
+    a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying;
 }
 
 class Pump implements ReplicaPump {
@@ -410,7 +442,16 @@ class Pump implements ReplicaPump {
   #recordFailure: RecordFailure | null = null;
   #flushError: string | null = null;
   #conflict = false;
-  #sizeBlock: { readonly reason: SizeBlock; readonly entry: UpdateId } | null = null;
+  /// A queued update's block, or with no entry the block of held input that waits for a fresh allocator.
+  #sizeBlock: { readonly reason: SizeBlock; readonly entry: UpdateId | null } | null = null;
+  /// The head of a batch held back because a retired run's spent record did not prove.
+  #retireBlock: UpdateId | null = null;
+  /// The id whose name was last asked for and not yet seen held.
+  #awaiting: string | null = null;
+  /// When a spent record, a store or a fresh allocator last failed to be had.
+  #proofFailedAt: number | null = null;
+  /// Whether the tries of the current drive may run, decided at its first try; null until one asks.
+  #proofTurn: boolean | null = null;
   /// The server refused the document as too large; an answered attach lifts it.
   #serverTooLarge = false;
   #exchangeRefused: number | null = null;
@@ -546,6 +587,8 @@ class Pump implements ReplicaPump {
       return;
     }
     this.#busy = true;
+    // A socket or exchange callback may try before the first drive; it decides its own turn, not the last transition's.
+    this.#proofTurn = null;
     try {
       fn();
       this.#rekick = true;
@@ -560,15 +603,19 @@ class Pump implements ReplicaPump {
     this.#settle();
   }
 
-  /// After every transition: number held input, push or dial as the state allows, and dispatch a waiting Save once no exchange is in flight.
+  /// After every transition: number held input, prove retirements, push or dial as the state allows, and dispatch a waiting Save once no exchange is in flight.
   #drive(): void {
     if (!this.#started || this.#retired) return;
+    this.#proofTurn = null;
     // A refusal or failure whose work this transition settled holds nothing back from the push it decides on.
     this.#clearSettledFailure();
     // A stop the engine took in any step, the pump's or another's, ends the pump with the engine's reason.
     if (!this.#halted && this.#host.replica().stopped !== null) this.#halt();
     const halted = this.#isHalted();
-    if (!halted && !this.#isFrozen()) this.#numberHeld();
+    if (!halted && !this.#isFrozen()) {
+      this.#numberHeld();
+      this.#proveRetirements();
+    }
     // A Save on a stopped or frozen pump still answers, at dispatch.
     if (this.#saveWaiting !== null && this.#http === null) {
       this.#dispatchSave();
@@ -607,12 +654,18 @@ class Pump implements ReplicaPump {
     return this.#exchange("carry", null);
   }
 
-  /// At the last number the allocator moves once nothing of it is queued, and the input held behind the queue takes the fresh allocator's first number.
+  /// Held input takes one number, in order behind the queue, only once the host allows numbering. Below the last number it takes the allocator's next; at the last number the allocator moves once nothing of it is queued, and the input takes the fresh allocator's first number, or waits, named, while the host has none to give.
   #numberHeld(): void {
     let r = this.#host.replica();
-    if (r.heldInput === null || queueOf(r).some((u) => u.client === r.clientId)) return;
+    if (r.heldInput === null || !this.#host.numberingAllowed()) return;
     if (r.nextSeq >= MAX_SEQ) {
-      this.#host.apply(rekey(r, this.#host.freshClientId()));
+      if (queueOf(r).some((u) => u.client === r.clientId) || !this.#proofDue()) return;
+      const fresh = this.#host.freshClientId();
+      if (fresh === null) {
+        this.#noAllocator(null);
+        return;
+      }
+      this.#host.apply(rekey(r, fresh));
       r = this.#host.replica();
     }
     this.#host.apply(numberHeldInput(r));
@@ -660,23 +713,60 @@ class Pump implements ReplicaPump {
   #build(via: Via, bounds: () => PushBounds): Built | null {
     for (let tries = 0; tries < 2; tries += 1) {
       const built = buildPushBatch(this.#host.replica(), bounds());
-      if (built.outcome === "sent" || (built.outcome === "too-large-frame" && via === "ws")) return built;
+      if (built.outcome === "sent") return this.#cleared(built);
+      if (built.outcome === "too-large-frame" && via === "ws") return built;
       if (built.outcome === "none") return null;
       if (!this.#repair(built.blocking!)) return null;
     }
     return null;
   }
 
-  /// An update whose intermediate text is over the budget: replace an unsent run once its record and T are proved stored, distrust a sent or inherited one once its record is proved, or hold it and say so. True when the run was replaced, so the queue can be planned again.
+  /// A batch goes only under names the page holds, and only once every number a step retired is proved spent: storage then holds that none of them goes out again, whatever a later page restores. The drive proves retirements before it pushes; one still unproved holds the batch back, named.
+  #cleared(built: Built): Built | null {
+    const updates = built.batch!.updates;
+    for (const id of new Set(updates.map((u) => u.clientID))) {
+      if (!this.#owned(id)) return null;
+    }
+    if (unprovedRetirements(this.#host.replica()).length > 0) {
+      this.#retireBlock = { client: updates[0].clientID, seq: updates[0].seq };
+      return null;
+    }
+    this.#retireBlock = null;
+    return built;
+  }
+
+  /// Every retirement is outstanding work until storage proves its numbers spent, pushed or not, so each drive tries, at most once a second after a failure and on the retry timer.
+  #proveRetirements(): void {
+    const unproved = unprovedRetirements(this.#host.replica());
+    if (unproved.length === 0 || !this.#proofDue()) return;
+    for (const spent of unproved) {
+      if (!this.#host.proveSpent(spent.id, spent.upTo)) {
+        this.#proofFailed();
+        return;
+      }
+      this.#host.apply(markRetirementSpent(this.#host.replica(), spent));
+    }
+    // Proved, the batch it held back is no longer blocked, whether or not it goes now.
+    this.#retireBlock = null;
+  }
+
+  /// An update whose intermediate text is over the budget: replace an unsent run once its record and T are proved stored, distrust a sent or inherited one once its record is proved, or hold it and say so. True when the run was replaced, so the queue can be planned again. A try that failed is tried again on a kick or a timer, at most once a second, and the block it set stands until then.
   #repair(blocking: UpdateId): boolean {
     const max = this.#host.maxEditableBytes;
-    let plan = planOversizeRepair(this.#host.replica(), max, this.#host.freshClientId());
+    let fresh: string | undefined;
+    let plan = planOversizeRepair(this.#host.replica(), max);
+    // Every plan but a hold tries storage or the host; the block a failed try set stands until the next one is due.
+    if (plan.kind !== "none" && plan.kind !== "wait" && !this.#proofDue()) return false;
     if (plan.kind === "rekey") {
-      this.#host.apply(rekey(this.#host.replica(), this.#host.freshClientId()));
-      plan = planOversizeRepair(this.#host.replica(), max, this.#host.freshClientId());
+      // Only a replacement at the last number needs a fresh allocator, whose first number the built update takes: the host is asked for one then, and never for a repair below it.
+      const id = this.#host.freshClientId();
+      if (id === null) {
+        this.#noAllocator(blocking);
+        return false;
+      }
+      fresh = id;
+      plan = planOversizeRepair(this.#host.replica(), max, fresh);
     }
-    // A proof that failed is tried again when its timer runs out, not on every keystroke: each try writes storage. The block it set stands.
-    if ((plan.kind === "replace" || plan.kind === "distrust") && this.#timers.has("proof-retry")) return false;
     switch (plan.kind) {
       case "replace": {
         if (!this.#proveSpent(plan.spent, blocking)) return false;
@@ -685,7 +775,7 @@ class Pump implements ReplicaPump {
           return false;
         }
         // The store may have installed a step of its own: plan again on the replica as it is now, for the same numbers.
-        const again = planOversizeRepair(this.#host.replica(), max, this.#host.freshClientId());
+        const again = planOversizeRepair(this.#host.replica(), max, fresh);
         if (again.kind !== "replace" || again.spent.id !== plan.spent.id || again.spent.upTo !== plan.spent.upTo) return false;
         this.#sizeBlock = null;
         this.#host.apply(again.step);
@@ -711,28 +801,68 @@ class Pump implements ReplicaPump {
       this.#unproved("unproved-spent", blocking);
       return false;
     }
-    this.#host.apply(markSpent(this.#host.replica(), spent));
+    // A bound already marked, as at each try again after a failed store, changes nothing. Installed anyway, it would come back as a kick (the app's hub kicks its pump for every step), booking the next try a second later for as long as the store fails.
+    const marked = markSpent(this.#host.replica(), spent);
+    if (marked.outcome === "marked") this.#host.apply(marked);
     return true;
   }
 
-  #blockSize(reason: SizeBlock, entry: UpdateId): void {
+  #blockSize(reason: SizeBlock, entry: UpdateId | null): void {
     this.#sizeBlock = { reason, entry };
   }
 
-  #unproved(reason: SizeBlock, entry: UpdateId): void {
+  #unproved(reason: SizeBlock, entry: UpdateId | null): void {
     this.#blockSize(reason, entry);
-    this.#arm("proof-retry", PROOF_RETRY_MS, null, () => {});
+    this.#proofFailed();
+  }
+
+  /// The retry timer runs from the first failure, and tries a kick brings meanwhile never move it.
+  #proofFailed(): void {
+    this.#proofFailedAt = this.#clock.now();
+    if (!this.#timers.has("proof-retry")) this.#arm("proof-retry", PROOF_RETRY_MS, null, () => {});
+  }
+
+  /// Whether a try may run now: none had failed within the spacing when the drive's first try asked. A drive decides once, so every try in a drive that is due gets its turn, whichever failed before it, and a failure in it books no other drive: only a drive that is not due books one try for the spacing's end, which later kicks join.
+  #proofDue(): boolean {
+    if (this.#proofTurn === null) {
+      const failedAt = this.#proofFailedAt;
+      const left = failedAt === null ? 0 : failedAt + PROOF_SPACING_MS - this.#clock.now();
+      this.#proofTurn = left <= 0;
+      if (left > 0 && !this.#timers.has("proof-spacing")) this.#arm("proof-spacing", left, null, () => {});
+    }
+    return this.#proofTurn;
+  }
+
+  /// No fresh allocator now: the work waits, named, with T stored once as the wait begins (the copy, Save a copy and Download stay the escapes), and the host is asked again on the next kick or the retry timer.
+  #noAllocator(entry: UpdateId | null): void {
+    if (this.#sizeBlock?.reason !== "no-allocator") this.#host.storeNow();
+    this.#unproved("no-allocator", entry);
   }
 
   #dropStaleSizeBlock(): void {
+    const r = this.#host.replica();
+    const queued = (e: UpdateId): boolean => queueOf(r).some((u) => u.client === e.client && u.seq === e.seq);
     const block = this.#sizeBlock;
-    if (block === null) return;
-    const queued = queueOf(this.#host.replica()).some((u) => u.client === block.entry.client && u.seq === block.entry.seq);
-    if (!queued) this.#sizeBlock = null;
+    if (block !== null && !(block.entry === null ? r.heldInput !== null : queued(block.entry))) this.#sizeBlock = null;
+    if (this.#retireBlock !== null && !queued(this.#retireBlock)) this.#retireBlock = null;
   }
 
   #sizeBlocked(): SizeBlock | null {
-    return this.#sizeBlock?.reason ?? (this.#serverTooLarge ? "over-budget" : null);
+    return this.#sizeBlock?.reason ?? (this.#retireBlock !== null ? "unproved-spent" : null) ??
+      (this.#serverTooLarge ? "over-budget" : null);
+  }
+
+  /// Whether the page holds `id`'s name. The first miss in a wait asks the host for it; any name seen held ends the wait, since the pump needs one name at a time.
+  #owned(id: string): boolean {
+    if (this.#host.owns(id)) {
+      this.#awaiting = null;
+      return true;
+    }
+    if (this.#awaiting !== id) {
+      this.#awaiting = id;
+      this.#host.want(id);
+    }
+    return false;
   }
 
   #wsBounds(): PushBounds {
@@ -781,9 +911,9 @@ class Pump implements ReplicaPump {
 
   // The socket.
 
-  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange.
+  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange. Nothing is dialed under a name the page does not hold; the host's grant kicks the pump to dial.
   #dial(): void {
-    if (!this.#canSend()) return;
+    if (!this.#canSend() || !this.#owned(attachIdOf(this.#host.replica()))) return;
     this.#invalidate();
     this.#wsDue = false;
     const gen = ++this.#generation;
@@ -890,12 +1020,18 @@ class Pump implements ReplicaPump {
     return true;
   }
 
+  /// While the host verifies, the answer is judged against the text the file must hold before T may move: only an empty resume over an S equal to it, or a snapshot of it, passes; a snapshot of any other text asks with both texts kept; any other resume could move T unseen, so a snapshot is asked for and judged instead.
   #answer(conn: Conn, f: Record<string, unknown>): boolean {
     const r = this.#host.replica();
+    const expected = this.#host.verify();
     let step: Step<string>;
-    if (f.type === "updates") step = applyResume(r, f as unknown as UpdatesFrame);
-    else if (f.type === "snapshot") step = applyReset(r, f as unknown as SnapshotFrame);
-    else return this.#invalid(conn);
+    if (f.type === "updates") {
+      if (expected !== null && !(isEmptyResume(f) && r.synced?.toString() === expected)) return this.#forceSnapshot(conn);
+      step = applyResume(r, f as unknown as UpdatesFrame);
+    } else if (f.type === "snapshot") {
+      const frame = f as unknown as SnapshotFrame;
+      step = expected === null || frame.doc === expected ? applyReset(r, frame) : askAgainst(r, frame, expected);
+    } else return this.#invalid(conn);
     this.#host.apply(step);
     switch (step.outcome) {
       case "resync":
@@ -908,8 +1044,18 @@ class Pump implements ReplicaPump {
         return true;
     }
     if (!ANSWERED.has(step.outcome)) return this.#invalid(conn);
+    if (expected !== null) this.#host.verified();
     this.#answered(conn, f);
     return true;
+  }
+
+  /// Ends the attempt and attaches again for a snapshot at once; a snapshot already asked for and answered otherwise is a server the pump cannot follow, so that attempt ends in backoff.
+  #forceSnapshot(conn: Conn): boolean {
+    const r = this.#host.replica();
+    if (r.pendingReset) return this.#invalid(conn);
+    this.#host.apply(requestSnapshot(r));
+    this.#drop(conn, "now");
+    return false;
   }
 
   #answered(conn: Conn, f: Record<string, unknown>): void {
@@ -941,6 +1087,8 @@ class Pump implements ReplicaPump {
   #live(conn: Conn, f: Record<string, unknown>): boolean {
     switch (f.type) {
       case "updates": {
+        // A live frame before the check clears would move T unverified.
+        if (this.#host.verify() !== null) return this.#forceSnapshot(conn);
         const step = receiveUpdates(this.#host.replica(), f as unknown as UpdatesFrame);
         this.#host.apply(step);
         switch (step.outcome) {
@@ -1198,15 +1346,26 @@ class Pump implements ReplicaPump {
       save?.resolve(this.#haltVerdict() ?? "unavailable");
       return false;
     }
+    // Under a name the page does not hold nothing attaches, so a Save meanwhile is held back, not lost.
+    if (!this.#owned(attachIdOf(this.#host.replica()))) {
+      save?.resolve("blocked");
+      return false;
+    }
     const fields = this.#net.syncFields();
     const flush = kind === "save";
-    let push: PushFrame | null = null;
+    let built: Built | null = null;
     if (this.#slot === null && !this.#pushHeld() && (kind === "save" || this.#exchangeRefused === null)) {
-      const built = this.#build("http", () => this.#syncBounds(fields, flush));
-      if (built !== null) {
-        this.#host.apply(built);
-        push = built.batch;
-      }
+      built = this.#build("http", () => this.#syncBounds(fields, flush));
+    }
+    // A repair in the build can move the allocator at the last number, and the attach then names the fresh id: its name is waited for as any attach's, before anything is marked sent.
+    if (!this.#owned(attachIdOf(this.#host.replica()))) {
+      save?.resolve("blocked");
+      return false;
+    }
+    let push: PushFrame | null = null;
+    if (built !== null) {
+      this.#host.apply(built);
+      push = built.batch;
     }
     if (kind === "carry" && push === null) return false;
     const retryAt = this.#wsRetryAt;
@@ -1262,6 +1421,8 @@ class Pump implements ReplicaPump {
         ex.final = null;
         this.#frame(ex.conn, frame);
       }
+      // The last frame may have ended the exchange as any earlier one could: then nothing of it is read as whole.
+      if (this.#http !== ex) return;
       // A Save the server answered whole lifts any refusal, whether or not it carried the refused work.
       if (ex.flush && this.#whole(ex)) {
         this.#exchangeRefused = null;
@@ -1371,6 +1532,8 @@ class Pump implements ReplicaPump {
   /// Terminal for this load: both transports and every timer end, nothing is dialed or pushed again, and T is stored at once.
   #halt(): void {
     this.#halted = true;
+    // Nothing attaches again, so no name is waited for.
+    this.#awaiting = null;
     this.#invalidate();
     this.#disarmAll();
     this.#saveWaiting?.resolve(this.#haltVerdict() ?? "stopped");
@@ -1437,12 +1600,13 @@ class Pump implements ReplicaPump {
     this.#wsDue = false;
   }
 
-  /// One clock from the first pending work, including before any socket opens. Only a valid inbound frame for the current attempt restarts it (by disarming it, so this arms a fresh one); typing, sending, opening and an invalid frame never do. Work the pump holds back itself, behind a push deadline or a size block, waits on nothing from the server, so it counts only while a push is in flight: a quiet server there is no reason to give up a socket that answered.
+  /// One clock from the first pending work, including before any socket opens. Only a valid inbound frame for the current attempt restarts it (by disarming it, so this arms a fresh one); typing, sending, opening and an invalid frame never do. Work the pump holds back itself, behind a push deadline, a size block, a name it waits for or numbering the host does not allow, waits on nothing from the server, so it counts only while a push is in flight: a quiet server there is no reason to give up a socket that answered.
   #syncSilence(): void {
     const r = this.#host.replica();
     const pushWaits = this.#pushRetryAt !== null && this.#clock.now() < this.#pushRetryAt;
-    const heldBack = this.#sizeBlocked() !== null || pushWaits;
-    const pending = this.#slot !== null || this.#saveOpen() || (hasWork(r) && !heldBack);
+    const heldBack = this.#sizeBlocked() !== null || pushWaits || this.#awaiting !== null;
+    const owed = queueOf(r).length > 0 || (r.heldInput !== null && this.#host.numberingAllowed());
+    const pending = this.#slot !== null || this.#saveOpen() || (owed && !heldBack);
     if (!pending || !this.#started || this.#isHalted() || this.#isFrozen()) {
       this.#disarm("silence");
       return;
@@ -1475,10 +1639,11 @@ class Pump implements ReplicaPump {
     return this.#ws?.conn.phase === "live" || this.#http !== null;
   }
 
-  /// An unchecked file, its probe out or not, counts with the rest.
+  /// An unchecked file, its probe out or not, counts with the rest, and so does a text still to be verified (until the first answer matches it, T may be the file's only copy) and a retirement not yet proved spent (a restored copy could send those numbers again).
   #outstanding(r: Replica): boolean {
     return hasWork(r) || r.question !== null || r.pendingReset || r.poisoned || r.distrusted.size > 0 ||
-      r.stopped !== null || this.#halted || this.#missing || this.#unchecked || this.#saveOpen();
+      r.stopped !== null || this.#halted || this.#missing || this.#unchecked || this.#saveOpen() ||
+      this.#host.verify() !== null || unprovedRetirements(r).length > 0;
   }
 
   #read(): PumpReading {
@@ -1487,7 +1652,9 @@ class Pump implements ReplicaPump {
     const failure = this.#recordFailure !== null || this.#flushError !== null || this.#conflict || sizeBlocked !== null;
     // Live protocol progress on either leg: a socket that answered its attach, the sync route while it is the transport that last answered, or this pump's own Save exchange on its way.
     const usable = this.#ws?.conn.phase === "live" || this.#syncLed || this.#http?.save != null;
-    const status = !this.#outstanding(r) && !failure ? "saved" : usable ? "unsaved" : "offline";
+    // A wait for a name holds back only work there is: with none the tab is saved; with some it is the page's own wait, not the network's, so unsaved, never offline.
+    const awaiting = this.#awaiting;
+    const status = !this.#outstanding(r) && !failure ? "saved" : usable || awaiting !== null ? "unsaved" : "offline";
     return {
       status,
       recordFailure: this.#recordFailure?.message ?? null,
@@ -1499,6 +1666,8 @@ class Pump implements ReplicaPump {
       sizeBlocked,
       exchangeRefused: this.#exchangeRefused,
       numberingHeld: r.heldInput !== null,
+      awaitingOwner: awaiting,
+      verifying: this.#host.verify() !== null,
     };
   }
 }

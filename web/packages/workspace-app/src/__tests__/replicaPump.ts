@@ -154,16 +154,29 @@ export class FakeHost implements PumpHost {
   barrier = false;
   storeOk = true;
   spentOk = true;
+  /// Whether a fresh allocator id can be had; asked for or not, `ids` counts each request.
+  freshOk = true;
+  /// The ids whose names the page holds; null holds every id.
+  ownsIds: Set<string> | null = null;
+  /// Whether held input may take numbers.
+  numbering = true;
+  /// The text the file must hold, until the pump says the check is settled.
+  verifyText: string | null = null;
+  verifiedCalls = 0;
   stores = 0;
   changes = 0;
   drains = 0;
   ids = 0;
   maxEditableBytes = 2097152;
   readonly spent: { id: string; upTo: number }[] = [];
+  /// Each name the pump asked for, in order.
+  readonly wanted: string[] = [];
   /// Each file probe the pump started, with the signal it handed over.
   readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
   /// Runs on each drain, as a view handing over the input it held.
   onDrain: (() => void) | null = null;
+  /// Runs after each step installed, as the app's hub tells its pump of every step by a kick at the end of the turn.
+  onApply: (() => void) | null = null;
 
   constructor(r: Replica) {
     this.r = r;
@@ -175,6 +188,7 @@ export class FakeHost implements PumpHost {
 
   apply(step: Step<string>): void {
     this.r = step.replica;
+    this.onApply?.();
   }
 
   drainInput(): void {
@@ -190,9 +204,30 @@ export class FakeHost implements PumpHost {
     return this.barrier;
   }
 
-  freshClientId(): string {
+  freshClientId(): string | null {
     this.ids += 1;
-    return `f${this.ids}`;
+    return this.freshOk ? `f${this.ids}` : null;
+  }
+
+  owns(id: string): boolean {
+    return this.ownsIds === null || this.ownsIds.has(id);
+  }
+
+  want(id: string): void {
+    this.wanted.push(id);
+  }
+
+  numberingAllowed(): boolean {
+    return this.numbering;
+  }
+
+  verify(): string | null {
+    return this.verifyText;
+  }
+
+  verified(): void {
+    this.verifiedCalls += 1;
+    this.verifyText = null;
   }
 
   proveSpent(id: string, upTo: number): boolean {

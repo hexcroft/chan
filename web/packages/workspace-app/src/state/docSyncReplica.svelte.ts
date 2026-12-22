@@ -121,6 +121,12 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     // Between a pump's making and its first hold (`followHolds`) this alone keeps it from sending.
     frozen: () => held(binding),
     freshClientId: newUuid,
+    // No name is taken yet: every id this load numbers or attaches under is its own, numbering is always allowed and nothing is verified.
+    owns: () => true,
+    want: () => {},
+    numberingAllowed: () => true,
+    verify: () => null,
+    verified: () => {},
     proveSpent: (id, upTo) => proveSpent(id, upTo),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
     // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at its path, with no rename followed since (the file may have gone and come back by two), and while no move of this page's is taking the path away, whose own rename leaves nothing there. Any other answer is no proof either way.
