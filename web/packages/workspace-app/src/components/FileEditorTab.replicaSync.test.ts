@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 //
-// The body of a tab whose text a pump holds: the one banner its reading shows, by rank, with the ways out that keep the tab's text (Reload of a stopped load, Save a copy to another file, Download of the tab's own text, Close of a tab whose file is gone), and a save line read from the reading alone. A classic tab and a hub with replica sync off show the legacy banners and line as before. The pump runs over a fake document socket behind the transport's factory; the files route and the download helper are spies.
+// The body of a tab whose text a pump holds: the one banner its reading shows, by rank, with the ways out that keep the tab's text (Reload of a stopped load, Save a copy to another file, Download of the tab's own text, Save here, Find and Close of a tab whose file is gone, Keep my text as a copy of a tab that waits), the question that asks which text to keep with the other side's current text, Restore of an earlier release's entry as one built update, and a save line read from the reading alone. A classic tab and a hub with replica sync off show the legacy banners and line as before. The pump runs over a fake document socket behind the transport's factory; the files route, the download helpers and the registry's name and status answers are spies.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../state/caretIndex");
 vi.mock("../api/download", () => ({ downloadBytes: vi.fn(), downloadBlob: vi.fn() }));
-// Each store of a tab's recovery copy by its lifetime, with whether a question was open when it ran; `stored` overrides what every store answers, the pump's by tab id included (null: as it is).
-const stores = vi.hoisted(() => ({ calls: [] as Array<{ lifetime: string; asking: boolean }>, stored: null as boolean | null }));
+// Each store of a tab's recovery copy by its lifetime, with whether a question was open when it ran; `stored` overrides what every store answers, the pump's by tab id included (null: as it is). `suspended` makes every tab read as waiting on another window's name, `disowned` lists names this page reads as another window's (asked for, never granted), and `noFresh` makes every fresh allocator refused.
+const stores = vi.hoisted(() => ({
+  calls: [] as Array<{ lifetime: string; asking: boolean }>,
+  stored: null as boolean | null,
+  suspended: false,
+  disowned: new Set<string>(),
+  noFresh: false,
+}));
 vi.mock("../state/recoveryCopies.svelte", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../state/recoveryCopies.svelte")>();
   const { confirmState } = await import("../state/confirm.svelte");
@@ -20,11 +26,34 @@ vi.mock("../state/recoveryCopies.svelte", async (importOriginal) => {
       return answer(actual.storeCopyNow(lifetime));
     },
     storeCopyNowForTab: (tabId: string) => answer(actual.storeCopyNowForTab(tabId)),
+    copyStatus: (lifetime: string) => {
+      const status = actual.copyStatus(lifetime);
+      return stores.suspended ? { ...status, suspended: true } : status;
+    },
+    ownsName: (lifetime: string, id: string) => !stores.disowned.has(id) && actual.ownsName(lifetime, id),
+    wantName: (lifetime: string, id: string, granted: () => void) => {
+      if (!stores.disowned.has(id)) actual.wantName(lifetime, id, granted);
+    },
+    freshAllocator: (lifetime: string) => (stores.noFresh ? null : actual.freshAllocator(lifetime)),
   };
 });
+// The desktop's transfer helper: `transfer` makes the host run the generated download, which saves into `desktop`.
+const shell = vi.hoisted(() => ({ transfer: false, desktop: [] as Array<[string, string]> }));
+vi.mock("../api/nativeVocabulary", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/nativeVocabulary")>()),
+  hostRunsTransfer: (command: string) => shell.transfer && command === "begin_generated_download",
+}));
+vi.mock("../api/desktop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/desktop")>()),
+  saveBytesToDownloads: async (bytes: Uint8Array, filename: string) => {
+    shell.desktop.push([new TextDecoder().decode(bytes), filename]);
+    return `/home/me/Downloads/${filename}`;
+  },
+}));
 
+import { ChangeSet, Text } from "@codemirror/state";
 import FileEditorTab from "./FileEditorTab.svelte";
-import { diskState, errorFrame, flushFrame, hello, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
+import { diskState, errorFrame, flushFrame, hello, peer, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
 import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -32,21 +61,25 @@ import { downloadBytes } from "../api/download";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
+import { lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
+import { bufferKey } from "../state/editorBuffer";
 import { setNotifyHandler } from "../state/notify.svelte";
 import type { Mirror } from "../state/replica/mirror";
-import { queueOf } from "../state/replica/replica";
-import { MAX_SEQ } from "../state/replica/wire";
-import { fileOps, promptState, resolvePrompt } from "../state/store.svelte";
+import { queueOf, type AskWhy } from "../state/replica/replica";
+import { MAX_SEQ, type PushFrame } from "../state/replica/wire";
+import { fileOps, promptState, resolvePrompt, searchPanel } from "../state/store.svelte";
 import { pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
 import { workspace } from "../state/workspace.svelte";
-import { classifyStored, RECOVERY_PREFIX } from "../state/recoveryCodec";
-import { installRecoveryCopies } from "../state/recoveryCopies.svelte";
+import { classifyStored, copyKey, encodeCopy, RECOVERY_PREFIX } from "../state/recoveryCodec";
+import { installRecoveryCopies, localEditRevision } from "../state/recoveryCopies.svelte";
+import { installRecoveryOffers } from "../state/recoveryOffers.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   DOC_SAVE_SENTENCES,
   forceReloadFromDisk,
   formatSaveErrorLine,
+  openInActivePane,
   reloadTabFromDisk,
   saveTab,
   setTabContentByPerson,
@@ -94,6 +127,22 @@ const NUMBERING = `Your newest edits are held at the numbering limit until the s
 const UNKNOWN_LINE = "Not saved: the server's answer was lost, so the outcome is unknown";
 const UNPROVED_LINE = "Saved. Other edits reached the server meanwhile, so the write to disk is not confirmed.";
 const COPY_CHANGED = "The copy was not saved: this tab changed since the copy was offered. Nothing was sent.";
+/// Why the tab asks which text to keep, by the engine's reason, then what the person may do.
+const ASKS: Record<AskWhy, string> = {
+  "no-base": "The file on the server holds other text than this tab, with no earlier version the two share.",
+  lost: "The server no longer has the version of this file that this tab's edits build on, and the file now holds other text.",
+  "unknown-outcome": "The server could not confirm which of this tab's edits it received, and the file now holds other text.",
+  lineage: "The file was replaced on the server while this tab had edits to send.",
+  "mostly-replaced": "Most of the lines this tab's edits build on changed on the server.",
+  conflict: "This tab's edits and other changes to the file could not be combined.",
+  combine: "Someone else changed lines that this tab replaced as a whole, so the two could not be combined.",
+};
+const MAY_HAVE_LANDED = "Some of your edits may already be on the server.";
+const CHOICE = "Keep your edits, or use the current text shown below.";
+const ASKING = ["Keep my edits", "Use the current text", "Download"];
+const NOT_KEPT_OTHER = "The other text could not be kept on this device; choose again, or copy it first.";
+const RESTORE_REFUSED = "This browser could not record what it needs before Restore, or this tab cannot take a new edit yet. The copy stays; try again in a moment.";
+const RESTORE = "Restore copy (may overwrite others' edits)";
 
 const mounted: Array<Record<string, unknown>> = [];
 let notes: string[] = [];
@@ -105,6 +154,11 @@ beforeEach(() => {
   notes = [];
   stores.calls.length = 0;
   stores.stored = null;
+  stores.suspended = false;
+  stores.disowned.clear();
+  stores.noFresh = false;
+  shell.transfer = false;
+  shell.desktop.length = 0;
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();
   vi.mocked(downloadBytes).mockReset();
@@ -207,6 +261,107 @@ async function answerPrompt(name: string | null): Promise<void> {
   await settle();
 }
 
+/// Clicks the banner button `label` where the tab shows one; whether it did.
+async function press(target: HTMLElement, label: string): Promise<boolean> {
+  const button = [...target.querySelectorAll<HTMLButtonElement>(".recovery-banner button")]
+    .find((b) => b.textContent?.trim() === label);
+  if (button === undefined) return false;
+  button.click();
+  await settle();
+  return true;
+}
+
+/// The other side's text a question's banner shows, or null where none shows.
+function otherText(target: HTMLElement): string | null {
+  return target.querySelector<HTMLTextAreaElement>(".recovery-banner textarea")?.value ?? null;
+}
+
+/// The text a push's updates make of `over`.
+function pushed(p: PushFrame, over: string): string {
+  let text = Text.of(over.split("\n"));
+  for (const u of p.updates) text = ChangeSet.fromJSON(u.changes).apply(text);
+  return text.toString();
+}
+
+/// The texts of every stored copy that holds the side of a question its answer did not keep, sorted.
+function notChosen(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i)!;
+    if (!key.startsWith(RECOVERY_PREFIX)) continue;
+    const c = classifyStored(key, { raw: localStorage.getItem(key) });
+    if (c.class === "valid" && c.value.kind === "not-chosen") out.push(c.value.text);
+  }
+  return out.sort();
+}
+
+/// Every stored text copy's text, sorted.
+function textCopies(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i)!;
+    if (!key.startsWith(RECOVERY_PREFIX)) continue;
+    const c = classifyStored(key, { raw: localStorage.getItem(key) });
+    if (c.class === "valid" && c.value.kind === "text") out.push(c.value.text);
+  }
+  return out.sort();
+}
+
+/// Makes device storage refuse every recovery copy; the returned function lets it take them again.
+function refuseCopies(): () => void {
+  const realSet = Storage.prototype.setItem;
+  const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+    if (key.startsWith(RECOVERY_PREFIX)) throw new DOMException("full", "QuotaExceededError");
+    realSet.call(this, key, value);
+  });
+  return () => spy.mockRestore();
+}
+
+/// Installs the real recovery registry under a workspace root for each test of the describe it is called in, so copies are stored and proved.
+function withCopies(): void {
+  let stop: () => void = () => {};
+  beforeEach(() => {
+    workspace.info = { root: "/w", label: "w" } as never;
+    stop = installRecoveryCopies();
+  });
+  afterEach(() => {
+    stop();
+    workspace.info = null as never;
+  });
+}
+
+/// The tab's edit went out and its answer was lost with the socket; at the redial the server's snapshot holds other text and cannot say what of the edit landed, so the tab asks.
+async function askAfterLostAnswer(): Promise<void> {
+  await edit("hello!\n");
+  const before = docSockets.length;
+  lastDocSocket().onclose?.({ code: 1006 });
+  await settle();
+  for (let spent = 0; docSockets.length === before && spent < 30_000; spent += 50) await vi.advanceTimersByTimeAsync(50);
+  await deliver(hello(), snapshot("other\n", 2, "gap", "unknown"));
+}
+
+/// Puts in the tab's replica the question the engine asks for `why`, over `other` at the load's version, sure of what landed.
+async function ask(why: AskWhy, other = "other\n"): Promise<void> {
+  const h = hub();
+  const r = h.replica();
+  const theirs = { epoch: L1, version: 1, text: Text.of(other.split("\n")) };
+  h.applyStep({ replica: { ...r, question: { why, base: r.synced, theirs, unknownOutcome: false } }, outcome: "asked", viewChange: null });
+  await settle();
+}
+
+/// The allocator gave out its last number and the server settled its run; no fresh allocator is to be had.
+function exhaustNumbers(): void {
+  stores.noFresh = true;
+  const h = hub();
+  const r = h.replica();
+  const last = MAX_SEQ - 1;
+  h.applyStep({
+    replica: { ...r, nextSeq: MAX_SEQ, held: new Map([[r.clientId, { ...r.held.get(r.clientId)!, minted: last, sentUpTo: last, landedUpTo: last, landedEpoch: L1 }]]) },
+    outcome: "primed",
+    viewChange: null,
+  });
+}
+
 /// Answers every question asked, in turn, with `yes`; the messages asked.
 async function answerQuestions(yes: boolean): Promise<string[]> {
   const asked: string[] = [];
@@ -242,12 +397,12 @@ describe("the banner of a pumped tab, by its reading", () => {
     });
   });
 
-  test("a file gone from the server offers Save a copy, Download and Close", async () => {
+  test("a file gone from the server offers Save here, Find, Save a copy, Download and Close", async () => {
     const target = await pumpedTab();
     await deliver({ type: "removed" });
 
     expect({ banners: banners(target), line: saveLine(target) }).toEqual({
-      banners: [{ text: MISSING, role: "alert", buttons: ["Save a copy", "Download", "Close"] }],
+      banners: [{ text: MISSING, role: "alert", buttons: ["Save here", "Find", "Save a copy", "Download", "Close"] }],
       line: null,
     });
   });
@@ -773,21 +928,80 @@ describe("Download", () => {
 
     expect(notes.at(-1)).toBe("Download of a.md failed: no space left.");
   });
+
+  // Control: the banner's Download took the transfer helper before; the desktop's branch of it is pinned here.
+  test("on the desktop saves the tab's own text to its Downloads folder through the host's transfer", async () => {
+    const target = await pumpedTab();
+    await recordFailed();
+    shell.transfer = true;
+
+    await click(target, "Download");
+
+    expect({ desktop: shell.desktop, browser: vi.mocked(downloadBytes).mock.calls.length, notes }).toEqual({
+      desktop: [["hello!\n", "a.md"]], browser: 0, notes: [],
+    });
+  });
 });
 
 describe("Close of a tab whose file is gone", () => {
-  test("takes the close path, which asks before it lets the text go", async () => {
+  withCopies();
+
+  /// The texts every stored copy holds: a text copy's, a whole replica copy's own text where it keeps one, else its synced text.
+  function keptTexts(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (!key.startsWith(RECOVERY_PREFIX)) continue;
+      const c = classifyStored(key, { raw: localStorage.getItem(key) });
+      if (c.class !== "valid") continue;
+      const v = c.value;
+      out.push(v.kind === "replica" ? (v.copy.text ?? v.copy.synced ?? "") : v.text);
+    }
+    return out.sort();
+  }
+
+  async function closeGone(): Promise<{ pressed: boolean; asked: boolean }> {
     const target = await pumpedTab();
     await edit("hello!\n");
     await deliver({ type: "removed" });
+    const pressed = await press(target, "Close");
+    for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open && notes.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
+    return { pressed, asked: confirmState.open };
+  }
 
-    await click(target, "Close");
-    for (let i = 0; i < 40 && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
-    const asked = confirmState.open;
-    resolveConfirm(false);
+  test("asks nothing, closes the tab and keeps its text on this device", async () => {
+    const closed = await closeGone();
+
+    expect({ ...closed, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
+      pressed: true, asked: false, open: false, kept: true,
+    });
+  });
+
+  test("from the page's own missing-file state asks nothing either, and keeps the text", async () => {
+    const target = await pumpedTab();
+    await edit("hello!\n");
+    await deliver({ type: "removed" });
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     await settle();
+    [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
+    for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
 
-    expect({ asked, open: readTab(TAB) !== undefined }).toEqual({ asked: true, open: true });
+    expect({ asked: confirmState.open, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
+      asked: false, open: false, kept: true,
+    });
+  });
+
+  test("where its text cannot be kept on this device, says why and leaves the tab open", async () => {
+    const allow = refuseCopies();
+    try {
+      const closed = await closeGone();
+
+      expect({ ...closed, open: readTab(TAB) !== undefined, said: notes.at(-1)?.includes("Recovery copy not kept: this device's storage is full.") ?? false }).toEqual({
+        pressed: true, asked: false, open: true, said: true,
+      });
+    } finally {
+      allow();
+    }
   });
 });
 
@@ -906,5 +1120,439 @@ describe("a tab no pump holds", () => {
       banners: ["The live document and the file on disk differ. Writing the live document to disk is paused."],
       line: formatSaveErrorLine(DOC_SAVE_SENTENCES.diskConflict),
     });
+  });
+});
+
+describe("the question of a pumped tab", () => {
+  withCopies();
+
+  test("asked after a lost answer says some edits may already be on the server, shows the current text and offers Keep my edits, Use the current text and Download", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+
+    expect({ why: hub().replica().question?.why, banners: banners(target), other: otherText(target) }).toEqual({
+      why: "unknown-outcome",
+      banners: [{ text: `${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE}`, role: "alert", buttons: ASKING }],
+      other: "other\n",
+    });
+  });
+
+  test.each(Object.keys(ASKS) as AskWhy[])("asked for %s says why in words of its own", async (why) => {
+    const target = await pumpedTab();
+    await ask(why);
+
+    expect({ banners: banners(target), other: otherText(target) }).toEqual({
+      banners: [{ text: `${ASKS[why]} ${CHOICE}`, role: "alert", buttons: ASKING }],
+      other: "other\n",
+    });
+  });
+
+  test("Keep my edits publishes the tab's text over the current text as one update, and keeps the current text on this device", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const before = lastDocSocket().pushes().length;
+
+    const pressed = await press(target, "Keep my edits");
+    const pushes = lastDocSocket().pushes().slice(before);
+    if (pushes.length > 0) land();
+    await settle();
+
+    expect({
+      pressed,
+      pushes: pushes.map((p) => ({ version: p.version, updates: p.updates.length, text: pushed(p, "other\n") })),
+      text: hub().text(),
+      question: hub().replica().question,
+      banners: banners(target),
+      kept: notChosen(),
+    }).toEqual({
+      pressed: true,
+      pushes: [{ version: 2, updates: 1, text: "hello!\n" }],
+      text: "hello!\n",
+      question: null,
+      banners: [],
+      kept: ["other\n"],
+    });
+  });
+
+  test("Use the current text takes it, sends nothing and keeps the tab's text on this device", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const before = lastDocSocket().pushes().length;
+
+    const pressed = await press(target, "Use the current text");
+
+    expect({
+      pressed, text: hub().text(), question: hub().replica().question, pushes: lastDocSocket().pushes().length - before, banners: banners(target), kept: notChosen(),
+    }).toEqual({ pressed: true, text: "other\n", question: null, pushes: 0, banners: [], kept: ["hello!\n"] });
+  });
+
+  test("a peer's edit while it asks shows in the current text, and Keep my edits publishes over that text", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const asked = otherText(target);
+    await deliver(peer(6, { from: 0, insert: "more " }, 2));
+    const refreshed = otherText(target);
+    const before = lastDocSocket().pushes().length;
+
+    await press(target, "Keep my edits");
+    const pushes = lastDocSocket().pushes().slice(before);
+
+    expect({ asked, refreshed, pushes: pushes.map((p) => ({ version: p.version, text: pushed(p, "more other\n") })) }).toEqual({
+      asked: "other\n",
+      refreshed: "more other\n",
+      pushes: [{ version: 3, text: "hello!\n" }],
+    });
+  });
+
+  test.each([
+    ["an edit of the tab", () => edit("other\n")],
+    ["a peer's edit", () => deliver(peer(6, { from: 0, to: 5, insert: "hello!" }, 2))],
+  ])("%s that makes the two texts agree ends it", async (_what, converge) => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const asking = shown(target).length;
+    await converge();
+
+    expect({ asking, question: hub().replica().question, banners: banners(target) }).toEqual({ asking: 1, question: null, banners: [] });
+  });
+
+  test("where the text it would drop cannot be kept on this device, keeps the question and both texts, says so and offers to copy that text", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const before = lastDocSocket().pushes().length;
+    const write = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: write }, configurable: true });
+    const allow = refuseCopies();
+    try {
+      await press(target, "Keep my edits");
+      const refused = banners(target);
+      await press(target, "Copy the other text");
+
+      expect({
+        refused, text: hub().text(), other: otherText(target), why: hub().replica().question?.why, pushes: lastDocSocket().pushes().length - before,
+        copied: write.mock.calls.map(([t]) => t),
+      }).toEqual({
+        refused: [{
+          text: `${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE} ${NOT_KEPT_OTHER}`,
+          role: "alert",
+          buttons: ["Keep my edits", "Use the current text", "Copy the other text", "Download"],
+        }],
+        text: "hello!\n",
+        other: "other\n",
+        why: "unknown-outcome",
+        pushes: 0,
+        copied: ["other\n"],
+      });
+    } finally {
+      allow();
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  test("an answer while a close holds the tab's writes takes nothing and says why", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    raiseCloseBarrier("closing", { kind: "targets", lifetimes: new Set([readTab(TAB)!.tabLifetimeId]), panes: new Set() });
+    try {
+      await press(target, "Use the current text");
+
+      expect({ text: hub().text(), why: hub().replica().question?.why, shown: shown(target) }).toEqual({
+        text: "hello!\n",
+        why: "unknown-outcome",
+        shown: [`${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE} Nothing was chosen: a close holds this tab's writes.`],
+      });
+    } finally {
+      lowerCloseBarrier("closing");
+    }
+  });
+
+  test("Download saves the tab's own text", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+
+    await press(target, "Download");
+
+    expect(vi.mocked(downloadBytes).mock.calls.map(([bytes, name]) => [new TextDecoder().decode(bytes), name])).toEqual([["hello!\n", "a.md"]]);
+  });
+
+  test("ranks under a file gone from the server", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    await deliver({ type: "removed" });
+
+    expect(shown(target)).toEqual([MISSING]);
+  });
+});
+
+describe("a pumped tab whose file is gone", () => {
+  withCopies();
+
+  async function gone(text = "hello!\n"): Promise<HTMLElement> {
+    const target = await pumpedTab();
+    await edit(text);
+    await deliver({ type: "removed" });
+    return target;
+  }
+
+  test.each([
+    ["created and read back holding the tab's text", "hello!\n", null, "Saved a.md to notes/a.md."],
+    ["created and read back holding other text", "other\n", null, `Saved to ${PATH}, and the file and this tab now hold different text. ${STILL}`],
+    ["refused as taken (409)", null, new ApiError(409, "exists"), `${PATH} already exists. Nothing was written.`],
+    ["refused as too large (413)", null, new ApiError(413, "too large"), "Not saved: this text is too large for this server. Nothing was written."],
+    ["whose answer was lost", null, new UncertainOutcomeError("POST", "/api/fs", 10_000), `${PATH} may or may not exist now: the server did not answer. ${STILL}`],
+    ["that failed", null, new ApiError(500, "disk full"), `Save to ${PATH} failed: disk full. ${STILL}`],
+  ] as const)("Save here %s says so, after one create carrying the tab's text", async (_what, back, error, note) => {
+    const target = await gone();
+    const create = vi.spyOn(api, "create");
+    if (error === null) create.mockResolvedValue(undefined);
+    else create.mockRejectedValue(error);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, back ?? ""));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, back ?? ""));
+    const write = vi.spyOn(api, "write");
+
+    const pressed = await press(target, "Save here");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle();
+
+    expect({ pressed, note: notes.at(-1), creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({
+      pressed: true, note, creates: [[PATH, false, "hello!\n"]], writes: 0,
+    });
+  });
+
+  test("Save here that the tab refuses says why and sends nothing", async () => {
+    const target = await gone();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    raiseCloseBarrier("closing", { kind: "targets", lifetimes: new Set([readTab(TAB)!.tabLifetimeId]), panes: new Set() });
+    try {
+      const pressed = await press(target, "Save here");
+
+      expect({ pressed, note: notes.at(-1), creates: create.mock.calls.length }).toEqual({
+        pressed: true, note: "Not saved: a close holds this tab's writes. Nothing was written.", creates: 0,
+      });
+    } finally {
+      lowerCloseBarrier("closing");
+    }
+  });
+
+  test("a load that checks the saved file says so until the server's text matches", async () => {
+    const target = await gone();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+
+    const pressed = await press(target, "Save here");
+    const checking = { verifying: replicaReading(TAB)?.verifying, banners: banners(target) };
+    await deliver(hello(), snapshot("hello!\n", 1, "first", 0));
+
+    expect({ pressed, checking, checked: { verifying: replicaReading(TAB)?.verifying, banners: banners(target) } }).toEqual({
+      pressed: true,
+      checking: { verifying: true, banners: [{ text: `Checking that the saved file holds this tab's text. ${STILL}`, role: "alert", buttons: ["Download"] }] },
+      checked: { verifying: false, banners: [] },
+    });
+  });
+
+  test("Find seeds search with the tab's text, and opening a result leaves the tab and its text as they are", async () => {
+    const target = await gone("a line long enough to look for\n");
+    searchPanel.open = false;
+    searchPanel.query = "";
+    try {
+      const pressed = await press(target, "Find");
+      const search = { open: searchPanel.open, query: searchPanel.query };
+      vi.spyOn(api, "readStream").mockResolvedValue(answer("notes/b.md", "b\n"));
+      await openInActivePane("notes/b.md");
+      await settle();
+
+      expect({ pressed, search, open: readTab(TAB) !== undefined, missing: replicaReading(TAB)?.missing, text: hub().text() }).toEqual({
+        pressed: true,
+        search: { open: true, query: "a line long enough to look for" },
+        open: true,
+        missing: true,
+        text: "a line long enough to look for\n",
+      });
+    } finally {
+      searchPanel.open = false;
+      searchPanel.query = "";
+    }
+  });
+
+  /// The page's own missing-file state of the tab, as a root reconcile marks a pumped tab too.
+  async function marked(target: HTMLElement) {
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    await settle();
+    const panel = target.querySelector<HTMLElement>(".missing-file-state");
+    return {
+      lines: [...(panel?.querySelectorAll<HTMLElement>(".missing-suggest") ?? [])].map((d) => d.textContent?.trim()),
+      actions: [...(panel?.querySelectorAll<HTMLButtonElement>(".missing-actions button") ?? [])],
+    };
+  }
+
+  test("the page's own missing-file state of a saved tab whose pump has not seen the file go offers no re-open either", async () => {
+    const target = await pumpedTab();
+    const { lines, actions } = await marked(target);
+
+    expect({ lines, actions: actions.map((b) => b.textContent?.trim()) }).toEqual({
+      lines: ["This tab may hold the only copy of the file's text. Save here writes it to this path again."],
+      actions: ["Save here", "Find", "Download", "Close"],
+    });
+  });
+
+  test("the page's own missing-file state offers no re-open or held save, and its Download saves the tab's own text", async () => {
+    const target = await gone();
+    const { lines, actions } = await marked(target);
+    actions.find((b) => b.textContent?.trim() === "Download")?.click();
+    await settle();
+
+    expect({
+      lines,
+      actions: actions.map((b) => b.textContent?.trim()),
+      saved: vi.mocked(downloadBytes).mock.calls.map(([bytes, name]) => [new TextDecoder().decode(bytes), name]),
+    }).toEqual({
+      lines: ["The unsaved edits are still in this tab. Save here writes them to this path again."],
+      actions: ["Save here", "Find", "Download", "Close"],
+      saved: [["hello!\n", "a.md"]],
+    });
+  });
+
+  test("the page's own missing-file state's Save here creates the file with the tab's text and writes nothing over it", async () => {
+    const target = await gone();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+    const write = vi.spyOn(api, "write").mockResolvedValue(undefined as never);
+    const { actions } = await marked(target);
+    actions.find((b) => b.textContent?.trim() === "Save here")?.click();
+    await settle();
+
+    expect({ creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({ creates: [[PATH, false, "hello!\n"]], writes: 0 });
+  });
+});
+
+describe("a pumped tab that waits", () => {
+  withCopies();
+  const SUSPENDED = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL}`;
+  const AWAITING = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL}`;
+  const NO_ALLOCATOR = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL}`;
+
+  test("on another window's hold of its earlier edits says so, and Keep my text as a copy keeps the text and loads the file again", async () => {
+    stores.suspended = true;
+    const target = await pumpedTab();
+    await edit("hello!\n");
+    const waiting = banners(target);
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello\n"));
+
+    const pressed = await press(target, "Keep my text as a copy");
+
+    expect({ waiting, pressed, note: notes.at(-1), kept: textCopies(), text: hub().text() }).toEqual({
+      waiting: [{ text: SUSPENDED, role: "alert", buttons: ["Keep my text as a copy", "Download"] }],
+      pressed: true,
+      note: "Kept the text of a.md on this device. The tab loads the file from the server again.",
+      kept: ["hello!\n"],
+      text: "hello\n",
+    });
+  });
+
+  test("for a name another window holds says so and offers Keep my text as a copy, never a send", async () => {
+    const target = await pumpedTab();
+    const allocator = hub().replica().clientId;
+    stores.disowned.add(allocator);
+    await edit("hello!\n");
+
+    expect({ awaiting: replicaReading(TAB)?.awaitingOwner, banners: banners(target) }).toEqual({
+      awaiting: allocator,
+      banners: [{ text: AWAITING, role: "alert", buttons: ["Keep my text as a copy", "Download"] }],
+    });
+  });
+
+  test("where no fresh count can be started says so and offers Keep my text as a copy", async () => {
+    const target = await pumpedTab();
+    exhaustNumbers();
+    await edit("hello!\n");
+
+    expect({ block: replicaReading(TAB)?.sizeBlocked, banners: banners(target) }).toEqual({
+      block: "no-allocator",
+      banners: [{ text: NO_ALLOCATOR, role: "alert", buttons: ["Keep my text as a copy", "Save a copy", "Download"] }],
+    });
+  });
+
+  test("Keep my text as a copy that cannot keep the text says why, and the tab keeps it", async () => {
+    const target = await pumpedTab();
+    stores.disowned.add(hub().replica().clientId);
+    await edit("hello!\n");
+    const allow = refuseCopies();
+    try {
+      await press(target, "Keep my text as a copy");
+
+      expect({ note: notes.at(-1), text: hub().text(), shown: shown(target) }).toEqual({
+        note: `Recovery copy not kept: this device's storage is full. ${STILL}`,
+        text: "hello!\n",
+        shown: [AWAITING],
+      });
+    } finally {
+      allow();
+    }
+  });
+});
+
+describe("Restore of an earlier release's entry in a pumped tab", () => {
+  function plantLegacy(content: string): void {
+    localStorage.setItem(bufferKey(PATH), JSON.stringify({ content, updatedAt: 1, path: PATH, sessionId: "earlier" }));
+  }
+
+  test("puts its text in the tab as one built update, counted as one edit of the person's", async () => {
+    plantLegacy("restored\n");
+    const target = await pumpedTab();
+    const offered = shown(target).length;
+    const edits = localEditRevision(readTab(TAB)!.tabLifetimeId);
+
+    await click(target, RESTORE);
+
+    expect({
+      offered, text: hub().text(), built: queueOf(hub().replica()).map((u) => u.built), edits: localEditRevision(readTab(TAB)!.tabLifetimeId) - edits, banners: shown(target),
+    }).toEqual({ offered: 1, text: "restored\n", built: [true], edits: 1, banners: [] });
+  });
+
+  test("that the tab cannot number now says why and keeps the offer", async () => {
+    plantLegacy("restored\n");
+    const target = await pumpedTab();
+    exhaustNumbers();
+    await settle();
+
+    await click(target, RESTORE);
+
+    expect({ text: hub().text(), banners: banners(target) }).toEqual({
+      text: "hello\n",
+      banners: [{ text: RESTORE_REFUSED, role: "alert", buttons: [RESTORE, "Discard recovery copy"] }],
+    });
+  });
+});
+
+describe("Restore of another load's copy in a pumped tab", () => {
+  withCopies();
+  let stopOffers: () => void = () => {};
+  beforeEach(() => {
+    stopOffers = installRecoveryOffers();
+  });
+  afterEach(() => stopOffers());
+
+  /// A copy another page load left for PATH, unprotected.
+  function plantLoose(id: string, text: string): void {
+    const path = { root: "/w", draft: false, part: PATH };
+    localStorage.setItem(copyKey(path, id, 1), encodeCopy({
+      format: 2, kind: "text", ...path, id, history: `h-${id}`, gen: 1, preds: [], writtenAt: Date.now(),
+      lock: false, lineage: [], unverifiedLost: [], text,
+    }));
+  }
+
+  test("puts its text in the tab as one built update, counted as one edit of the person's", async () => {
+    plantLoose("loose1", "restored\n");
+    const target = await pumpedTab();
+    const offered = shown(target).length;
+    const edits = localEditRevision(readTab(TAB)!.tabLifetimeId);
+
+    const pressed = await press(target, RESTORE);
+
+    expect({
+      offered, pressed, text: hub().text(), built: queueOf(hub().replica()).map((u) => u.built), edits: localEditRevision(readTab(TAB)!.tabLifetimeId) - edits,
+    }).toEqual({ offered: 1, pressed: true, text: "restored\n", built: [true], edits: 1 });
   });
 });

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Download of a pumped tab on each shell, through the cross-shell transfer helper: the desktop saves the tab's own text to its Downloads folder and says why where that fails, the Android app, which cannot save bytes the page made, says so and saves nothing, and a pump that stopped still downloads the tab's text. None of them reads the server's copy.
+// Download of a pumped tab on each shell, through the cross-shell transfer helper: the desktop saves the tab's own text to its Downloads folder and says why where that fails, the Android app, which cannot save bytes the page made, says so and saves nothing, and a pump that stopped still downloads the tab's text. None of them reads the server's copy. A pump bound to an earlier life of the tab's id is not the tab's: its text is never downloaded for the tab.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -120,5 +120,23 @@ describe("Download of a pumped tab", () => {
     expect({ stop, ...(await downloadEdited()) }).toEqual({
       stop: "older-server", desktop: [], browser: [["hello, local\n", "a.md"]], server: 0, notes: [],
     });
+  });
+
+  test("whose pump serves an earlier life of its id saves none of that pump's text", async () => {
+    goLive();
+    setTabContentByPerson(readTab(TAB)!, "hello, local\n");
+    await turns();
+    // The tab took a new life under the same id, as a reopen does; the pump bound to its earlier life is still there.
+    readTab(TAB)!.tabLifetimeId = "another-life";
+    const server = vi.spyOn(fileOps, "downloadPathWithProgress").mockImplementation(() => {});
+
+    await downloadFile(readTab(TAB)!);
+
+    expect({
+      bound: replicaReading(TAB) !== null,
+      browser: vi.mocked(downloadBytes).mock.calls.map(([bytes, name]) => [new TextDecoder().decode(bytes), name]),
+      desktop: h.desktop,
+      server: server.mock.calls.map(([path]) => path),
+    }).toEqual({ bound: true, browser: [], desktop: [], server: ["notes/a.md"] });
   });
 });
