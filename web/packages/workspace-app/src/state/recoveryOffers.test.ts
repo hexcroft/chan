@@ -658,13 +658,8 @@ describe("under every grant", () => {
     });
   });
 
-  // The grant runs right after the tab changed, before the page looked at
-  // its tabs again: the claim is let go, and its copy is not compared with
-  // the text of a file it was not claimed for.
-  test.each([
-    ["moved to another path", (b: Page) => void (tab(b).path = OTHER)],
-    ["started a reload", (b: Page) => void (tab(b).loading = true)],
-  ])("a claim granted as its tab %s is let go, not decided", async (_name, change) => {
+  /// Seats PATH's tab over a protected copy equal to SAVED whose grant runs right after `change`, before the page looked at its tabs again.
+  async function grantedAfter(change: (b: Page) => void): Promise<{ b: Page; key: string }> {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text: SAVED });
     const b = await load();
     let grant!: () => void;
@@ -675,8 +670,28 @@ describe("under every grant", () => {
     await seat(b);
     grant();
     await settle(b);
+    return { b, key };
+  }
+
+  // The claim is let go, and its copy is not compared with the text of a file it was not claimed for.
+  test("a claim granted as its tab moved to another path is let go, not decided", async () => {
+    const { b, key } = await grantedAfter((p) => void (tab(p).path = OTHER));
 
     expect({ kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) }).toEqual({ kept: SAVED, holder: null, offers: [] });
+  });
+
+  // The claim keeps the lock for the tab, so no other window takes the copy while the reload runs, and its copy is compared only with the text the reload brought, never with the text it replaces.
+  test("a claim granted as its tab started a reload keeps its lock and is decided once the tab has loaded", async () => {
+    const { b, key } = await grantedAfter((p) => void (tab(p).loading = true));
+    const reloading = { kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) };
+    // The reload brought SAVED again: the equal copy names no edit, so it goes.
+    tab(b).loading = false;
+    await settle(b);
+
+    expect({ reloading, loaded: { kept: stored(key)?.text ?? null, holder: manager.holder(name("x")), offers: shown(b) } }).toEqual({
+      reloading: { kept: SAVED, holder: "b", offers: [] },
+      loaded: { kept: null, holder: null, offers: [] },
+    });
   });
 
   // An equal copy of the file the tab showed when the claim was made says

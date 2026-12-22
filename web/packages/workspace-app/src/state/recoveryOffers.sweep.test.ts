@@ -246,7 +246,7 @@ describe("the sweep at a pumped load", () => {
     });
   });
 
-  // Control: the base never resumes, so this holds there too.
+  // Control: the base never resumes, so this holds there too. The codec reads a replica copy that numbers under an id other than its key's as one it cannot check, so that copy is offered behind the confirmation; no copy read as valid numbers under another id.
   test("a copy whose replica numbers under another id, or whose lineage does not cover its queue, is offered and never resumed", async () => {
     const mismatch = copyKey({ root: "/w", draft: false, part: PATH }, "m", null);
     plantReplica({ path: PATH, id: "m", copy: queued("y", "M"), lineage: [{ id: "y", upTo: 1 }], writtenAt: Date.now() - 1_000 });
@@ -465,6 +465,50 @@ describe("a copy another window held at the load", () => {
     expect({ text: b.tabDocs.hubFor("t1")!.text(), offered: offered(b) }).toEqual({ text: `typed ${DISK}`, offered: [`X${DISK}`] });
   });
 
+  // Control: the person's edit counted by the tab's editor is all that changed; the hub numbered nothing, so only that count keeps the copy out.
+  test("is only offered once the tab counted an edit of the person's that numbered nothing", async () => {
+    const b = await heldAtLoad();
+    b.tabs.noteLocalEdit("t1");
+    await settle(b);
+    const numbered = b.replica.lineageOf(b.tabDocs.hubFor("t1")!.replica()).length;
+    manager.kill("w");
+    await settle(b);
+
+    expect({ numbered, hub: contents(b), offered: offered(b) }).toEqual({ numbered: 0, hub: NOT_RESUMED, offered: [`X${DISK}`] });
+  });
+
+  test("is only offered when its window goes after a close captured the tab", async () => {
+    const b = await heldAtLoad();
+    // The page's own barrier module: `openPage` loaded a fresh module graph, whose tabs module imported this one.
+    const barrier = await import("./closeBarrier.svelte");
+    barrier.raiseCloseBarrier("op-close", { kind: "targets", lifetimes: new Set([tab(b).tabLifetimeId]), panes: new Set() });
+    vi.advanceTimersByTime(2_000);
+    manager.kill("w");
+    await settle(b);
+    const seen = { hub: contents(b), offered: offered(b), content: tab(b).content };
+    barrier.lowerCloseBarrier("op-close");
+
+    expect(seen).toEqual({ hub: NOT_RESUMED, offered: [`X${DISK}`], content: DISK });
+  });
+
+  test("is only offered when its window goes after a close discarded the tab's copies", async () => {
+    const b = await heldAtLoad();
+    const lifetime = tab(b).tabLifetimeId;
+    // The close froze the page for its operation and committed the discard; its barrier covers nothing here, so the discard's fence alone holds the tab.
+    b.copies.registerCloseBarrier({ frozenFor: () => ({ operationId: "op-close", documentId: "doc" }), covers: () => false });
+    const commit = b.copies.commitDiscard("op-close", "doc", b.copies.documentEditRevision(), b.copies.prepareDiscard("op-close", [lifetime]));
+    vi.advanceTimersByTime(2_000);
+    manager.kill("w");
+    await settle(b);
+
+    expect({ aborted: commit.aborted, fenced: b.copies.isWriteFenced(lifetime), hub: contents(b), offered: offered(b) }).toEqual({
+      aborted: null,
+      fenced: true,
+      hub: NOT_RESUMED,
+      offered: [`X${DISK}`],
+    });
+  });
+
   test("is only offered while the tab asks a question", async () => {
     vi.useFakeTimers({ toFake: [...TIMERS.toFake] });
     plantQueued("x");
@@ -484,5 +528,130 @@ describe("a copy another window held at the load", () => {
     await settle(b);
 
     expect({ asking, queue: b.replica.queueOf(hub.replica()).length, offered: offered(b) }).toEqual({ asking: true, queue: 0, offered: [`X${DISK}`] });
+  });
+});
+
+describe("a grant while the load still runs", () => {
+  const TIMERS = { toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] as const };
+
+  /// Holds back this page's grant of `id`'s name until the returned step lets it go, as a browser that runs the grant's task late.
+  function grantLate(p: Page, id: string): () => void {
+    let letGo!: () => void;
+    p.faults.late = { names: (n) => n === name(id), until: new Promise<void>((resolve) => (letGo = resolve)) };
+    return letGo;
+  }
+
+  test("of a copy refused at the sweep, coming while the tab still loads, resumes it once the load ends", async () => {
+    vi.useFakeTimers({ toFake: [...TIMERS.toFake] });
+    plantQueued("x");
+    holdName(manager, "w", name("x"));
+    // A free protected text copy whose grant comes late: the sweep waits on it.
+    plantText({ path: PATH, id: "y", keyGen: null, text: "other\n" });
+    const b = await pumped();
+    const letGo = grantLate(b, "y");
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    const during = { loading: tab(b).loading, sockets: attaches(b).length };
+    manager.kill("w");
+    await settle(b);
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ during, hub: contents(b), offered: offered(b), holder: manager.holder(name("x")) }).toEqual({
+      during: { loading: true, sockets: 0 },
+      hub: { text: `X${DISK}`, queue: ["x:1"] },
+      offered: ["other\n"],
+      holder: "b",
+    });
+  });
+
+  test("of a copy the tab waited for, coming while the sweep waits on another name, keeps its hold and resumes it once the load ends", async () => {
+    vi.useFakeTimers({ toFake: [...TIMERS.toFake] });
+    plantQueued("x");
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout([loadedTab(b, "t1")]);
+    await settle(b);
+    const waiting = manager.waiting(name("x"));
+    // Stored with no event: the reload's sweep is the first to ask for it, and its grant comes late.
+    plantText({ path: PATH, id: "y", keyGen: null, text: "other\n" });
+    const letGo = grantLate(b, "y");
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    manager.kill("w");
+    await settle(b);
+    const midSweep = { loading: tab(b).loading, holder: manager.holder(name("x")) };
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ waiting, midSweep, hub: contents(b), offered: offered(b), asked: asks(b, "x") }).toEqual({
+      waiting: 1,
+      midSweep: { loading: true, holder: "b" },
+      hub: { text: `X${DISK}`, queue: ["x:1"] },
+      offered: ["other\n"],
+      asked: 2,
+    });
+  });
+
+  test("of a copy that cannot resume, coming while its tab reloads, keeps the copy's lock with the page until the tab shows the load's text", async () => {
+    vi.useFakeTimers({ toFake: [...TIMERS.toFake] });
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    holdName(manager, "w", name("x"));
+    const b = await pumped();
+    b.harness.resetLayout([loadedTab(b, "t1")]);
+    await settle(b);
+    const slow = slowRead();
+    vi.spyOn(b.client.api, "readStream").mockImplementationOnce(() => slow.read);
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    manager.kill("w");
+    await settle(b);
+    const midLoad = { loading: tab(b).loading, holder: manager.holder(name("x")) };
+    slow.release();
+    await loading;
+    await settle(b);
+
+    expect({ midLoad, offered: offered(b), holder: manager.holder(name("x")), asked: asks(b, "x") }).toEqual({
+      midLoad: { loading: true, holder: "b" },
+      offered: ["theirs\n"],
+      holder: "b",
+      asked: 2,
+    });
+  });
+});
+
+describe("a claim the sweep holds", () => {
+  test("is not resumed once another window took its lock while the sweep waited on another name", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    plantQueued("x");
+    const b = await pumped();
+    b.harness.resetLayout([loadedTab(b, "t1")]);
+    await settle(b);
+    const shown = { holder: manager.holder(name("x")), offered: offered(b) };
+    // Stored with no event: the reload's sweep is the first to ask for it, and its grant comes late.
+    plantText({ path: PATH, id: "y", keyGen: null, text: "other\n" });
+    let letGo!: () => void;
+    b.faults.late = { names: (n) => n === name("y"), until: new Promise<void>((resolve) => (letGo = resolve)) };
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    // Another window takes x's lock from this page while the sweep waits on y.
+    manager.client("w2").request(name("x"), { steal: true }, () => new Promise<void>(() => {})).catch(() => {});
+    await settle(b);
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ shown, hub: contents(b), holder: manager.holder(name("x")) }).toEqual({
+      shown: { holder: "b", offered: [`X${DISK}`] },
+      hub: NOT_RESUMED,
+      holder: "w2",
+    });
   });
 });

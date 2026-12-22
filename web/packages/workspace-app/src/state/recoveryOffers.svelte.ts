@@ -43,6 +43,7 @@ import {
   doubtArmed,
   failedMidLife,
   isOwnCopyId,
+  isWriteFenced,
   lifeGen,
   lifetimeTabs,
   localEditRevision,
@@ -52,7 +53,9 @@ import {
   onLocksLost,
   onRecoveryKeyChange,
   ownedByThisPage,
+  ownsName,
   pageLockManager,
+  proveSpentHeld,
   removeHeldKey,
   removeKey,
   storeCopyNow,
@@ -130,8 +133,8 @@ interface Claim {
 
 const claims = new Map<string, Claim>();
 const offers = new SvelteMap<string, readonly CopyOffer[]>();
-/// Offers whose Restore was refused by a name another window holds, by key.
-const blocked = new SvelteMap<string, string>();
+/// Offers whose Restore was refused by a name another window holds, by key, with the lineage entry that needed the name: a spent record that comes to cover that entry lifts the block, as the name's release does.
+const blocked = new SvelteMap<string, LineageEntry>();
 /// Protected keys a claim decided to leave as they are (nothing to show, or
 /// an equal copy whose removal failed), with the bytes it read: not claimed
 /// again until storage holds other bytes there or none.
@@ -439,6 +442,7 @@ function refresh(): void {
       offers.set(lifetime, list);
     }
   }
+  liftCovered();
 }
 
 /// Whether `claim` holds its lock for a tab that is reloading the same path now.
@@ -568,13 +572,21 @@ function granted(claim: Claim, hold: Hold, gen: number): void {
   // reads under the hold: nothing read before the arm is acted on.
   void gen;
   if (doubtArmed()) return;
-  if (claim.late !== null && resumeLate(claim)) return;
+  settleGrant(claim);
+}
+
+/// Acts on a held claim: a copy a load could not take at once resumes into that load if it still may, else the claim is decided. While that load still runs (sweeping, or its tab still loading), the claim keeps its hold and waits for the load's end (`endLoadSlot`), which tries the resume again.
+function settleGrant(claim: Claim): void {
+  if (claim.late !== null) {
+    if (slotStates.has(claim.late.slot)) return;
+    if (resumeLate(claim)) return;
+  }
   decide(claim);
 }
 
 /// Decides a held claim on the value its key holds now: never while a doubt
 /// is armed, and only for a loaded tab that still shows the claim's path (a
-/// tab that reloads or moved compares its text with another file's copy).
+/// tab that moved compares its text with another file's copy). A tab still loading that path keeps the claim, held, to be decided once it shows the text its load brought, or taken by that load's sweep.
 function decide(claim: Claim): void {
   if (!claim.hold || claim.ended || doubtArmed()) return;
   const entry = readEntry(claim.key);
@@ -586,6 +598,11 @@ function decide(claim: Claim): void {
     return;
   }
   const tab = claim.lifetime === null ? null : tabOfLifetime(claim.lifetime);
+  if (tab !== null && tab.loading && prefixOf(tab) === claim.prefix) {
+    claim.offer = null;
+    claim.redecide = true;
+    return;
+  }
   if (!tab || !loaded(tab) || prefixOf(tab) !== claim.prefix) {
     dropClaim(claim);
     scheduleRefresh();
@@ -635,7 +652,7 @@ const UNKNOWN_LINEAGE_CONFIRM = {
 /// Lifetimes with a Restore under way: a second press waits for nothing and answers "busy".
 const restoring = new Set<string>();
 
-/// Restores `offer` into the tab of `lifetime`: one attempt that never waits, and one at a time per tab. It refuses while the tab's editor is mid-input or the page is in doubt, and while another window holds an id the copy's text may carry (Restore then stays disabled until that id is free). Before it applies, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its record proved under that id's lock: the claim's own, or one taken at once and given back. A pumped tab takes the text as one built update; any other through `apply`, which puts it in the tab and reports whether it did. A refusal keeps the offer. Once the tab's own copy is proved, the offered key is removed and its claim let go.
+/// Restores `offer` into the tab of `lifetime`: one attempt that never waits, and one at a time per tab. It refuses while the tab's editor is mid-input or the page is in doubt, and while another window holds an id the copy's text may carry (Restore then stays disabled until that id is free, or until a spent record covers what the copy carries of it). Before it applies, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its record proved under that id's lock: the claim's own, the one the tab itself holds (its allocator, a copy it resumed, a name it took), or one taken at once and given back. The text goes in through `apply`, which writes it as the person's edit (a pumped tab's as one built update, `keepTabText`) and reports whether it did; nothing is applied while a close's barrier covers the tab. A refusal keeps the offer. Once the tab's own copy is proved, the offered key is removed and its claim let go.
 ///
 /// Whatever the press waited on, it applies only if the page did not sleep meanwhile, the tab is loaded and still shows the same path, text and content, a claimed offer's claim still holds its lock and shows that offer in this tab, and any other offer is still offered as it was read.
 export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply: () => boolean): Promise<RestoreAnswer> {
@@ -685,6 +702,11 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
         if (!recordSpent(entry)) return "refused";
         continue;
       }
+      if (ownsName(lifetime, entry.id)) {
+        // The tab holds this id itself, which an `ifAvailable` take would read as refused: its record is written under the tab's hold.
+        if (!proveSpentHeld(lifetime, entry.id, entry.upTo)) return "refused";
+        continue;
+      }
       const hold = await locks.take(copyLockName(entry.id), press, { ifAvailable: true });
       // A manager that failed during the take answers no probe.
       if (failedMidLife()) {
@@ -697,7 +719,7 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
         return "doubt";
       }
       if (!hold) {
-        probe(entry.id, offer.key);
+        probe(entry, offer.key);
         return "held";
       }
       try {
@@ -718,7 +740,7 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
     return "changed";
   }
   if (!claimed && !stillOffered(lifetime, offer)) return "gone";
-  if (!applyText(now, offer.text, apply)) return "refused";
+  if (!applyText(now, apply)) return "refused";
   retire(lifetime, offer, claim);
   return "applied";
 }
@@ -746,13 +768,11 @@ function recordSpent(entry: LineageEntry): boolean {
   return written === "proved" || written === "unavailable";
 }
 
-/// Puts a Restore's text in `tab`: a pumped tab's hub takes it, LF line ends, as one built update, which no peer's edit of the same lines is merged into, and refuses where it cannot number one now; any other tab takes it through `apply`.
-function applyText(tab: FileTab, text: string, apply: () => boolean): boolean {
-  const bound = untrack(() => replicaOf(tab));
-  if (bound === null) return apply();
+/// Puts a Restore's text in `tab` through the caller's `apply`, which writes it as the person's edit and reports whether it did: a pumped tab's hub takes it through `keepTabText`, LF line ends, as one built update that no peer's edit of the same lines is merged into, counted as the person's, and refuses where it cannot number one now.
+function applyText(tab: FileTab, apply: () => boolean): boolean {
   // A close that has captured this tab's text keeps or discards that text.
   if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] })) return false;
-  return bound.hub.personBuiltWrite(text.replace(/\r\n?/g, "\n")) === "applied";
+  return apply();
 }
 
 function holding(claim: Claim | null): claim is Claim {
@@ -856,12 +876,14 @@ export function discardCopyOffer(offer: CopyOffer): "discarded" | "doubt" {
 const probes = new Set<string>();
 
 /// Waits, through the page's one request for the name, until the id that
-/// refused a Restore is free, then lets it go and re-enables Restore.
-/// A page with no manager has no probe to run, so it disables nothing.
-function probe(id: string, key: string): void {
+/// refused a Restore of `entry` is free, then lets it go and re-enables
+/// Restore. A page with no manager has no probe to run, so it disables
+/// nothing.
+function probe(entry: LineageEntry, key: string): void {
   const locks = pageLockManager();
   if (!locks) return;
-  blocked.set(key, id);
+  const id = entry.id;
+  blocked.set(key, entry);
   if (probes.has(id)) return;
   probes.add(id);
   const owner = {};
@@ -869,10 +891,18 @@ function probe(id: string, key: string): void {
     (hold) => {
       hold?.release();
       probes.delete(id);
-      for (const [k, v] of [...blocked]) if (v === id) blocked.delete(k);
+      for (const [k, v] of [...blocked]) if (v.id === id) blocked.delete(k);
     },
     () => probes.delete(id),
   );
+}
+
+/// Re-enables each Restore whose blocking entry a spent record now covers: the press needs that id's lock no more, however long its holder keeps it. Read untracked: a store that calls it from an effect does not come to follow the blocks.
+function liftCovered(): void {
+  for (const [key, entry] of untrack(() => [...blocked])) {
+    const read = readSpent(entry.id);
+    if (read.state === "spent" && read.record.upTo >= entry.upTo) blocked.delete(key);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -949,7 +979,7 @@ export function beginLoadSlot(tabId: string, lifetime: string, version: number, 
   return slot;
 }
 
-/// The load of `slot` ended, however it ended. A copy held for it that it did not resume goes to the next load of its path still to sweep, or is offered; once no load of the path runs, its offers are decided again.
+/// The load of `slot` ended, however it ended. A copy held for it that it did not resume goes to the next load of its path still to sweep, or is offered; a copy its sweep could not take at once, granted while the load still ran, resumes into it now if it still may, or is decided; once no load of the path runs, its offers are decided again.
 export function endLoadSlot(slot: LoadSlot): void {
   const state = slotStates.get(slot);
   if (state === undefined) return;
@@ -961,6 +991,11 @@ export function endLoadSlot(slot: LoadSlot): void {
   if (at >= 0) list.splice(at, 1);
   if (list.length === 0) slotsOf.delete(slot.prefix);
   handOn(state);
+  if (!doubtArmed()) {
+    for (const claim of [...claims.values()]) {
+      if (claim.late?.slot === slot && claim.hold !== null && !claim.ended) settleGrant(claim);
+    }
+  }
   scheduleRefresh();
 }
 
@@ -1027,8 +1062,11 @@ export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
     const revision = localEditRevision(s.slot.lifetime);
     for (const claim of late) {
       if (claim.late?.slot !== s.slot) continue;
-      if (end === "ended" || end === "resumed") claim.late = null;
-      else {
+      if (end === "ended" || end === "resumed") {
+        claim.late = null;
+        // One granted while the sweep ran waited for it: it is decided as any other grant.
+        if (claim.hold !== null) decide(claim);
+      } else {
         claim.late.endedAt = at;
         claim.late.editRevision = revision;
       }
@@ -1103,6 +1141,8 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
   const fresh = scan();
   const full: Array<{ claim: Claim; value: ReplicaValue; raw: string }> = [];
   for (const claim of held) {
+    // A claim that ended or lost its hold while the sweep waited speaks for its key no more: another window may hold that id now.
+    if (claim.ended || claim.hold === null) continue;
     const entry = readEntry(claim.key);
     if (entry === null || fresh.superseded.has(claim.key) || isOwnCopyId(claim.id)) continue;
     const value = state.verify ? null : fullCopy(entry);
@@ -1212,7 +1252,7 @@ function adopt(slot: LoadSlot, claim: Claim, value: ReplicaValue, raw: string): 
   storeCopyNow(slot.lifetime);
 }
 
-/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
+/// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
 function resumeLate(claim: Claim): boolean {
   const late = claim.late!;
   claim.late = null;
@@ -1240,9 +1280,10 @@ function resumeLate(claim: Claim): boolean {
   return true;
 }
 
-/// Whether the tab of a load is as that load left it: the load's pump still serves an idle hub that holds no number and asks nothing, with no save running, failed or stopped.
+/// Whether the tab of a load is as that load left it: the load's pump still serves an idle hub that holds no number and asks nothing, with no save running, failed or stopped, and no close has captured the tab's text (its barrier) or discarded its copies (the write fence).
 function untouched(tab: FileTab, slot: LoadSlot): boolean {
   if (tab.loading || tab.saveError) return false;
+  if (closeBarrierRefuses({ lifetimes: [slot.lifetime] }) || isWriteFenced(slot.lifetime)) return false;
   return untrack(() => {
     if (pumpBindingOf(tab)?.version !== slot.version) return false;
     const hub = hubFor(tab.id);
@@ -1271,8 +1312,7 @@ export function installRecoveryOffers(): () => void {
       if (event === "doubt-ended") {
         for (const claim of [...claims.values()]) {
           if (!claim.hold || claim.offer) continue;
-          if (claim.late !== null && resumeLate(claim)) continue;
-          decide(claim);
+          settleGrant(claim);
         }
         const waiting = new Set<string>();
         for (const entry of hiddenLoose.values()) if (entry.lifetime !== null) waiting.add(entry.lifetime);
@@ -1298,6 +1338,8 @@ export function installRecoveryOffers(): () => void {
       }
       if (event === "stored") {
         retireAnswered(lifetime);
+        // A tab's copy is stored again once a record of its own is proved.
+        liftCovered();
         return;
       }
       scheduleRefresh();

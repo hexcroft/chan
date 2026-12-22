@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Restore of an offered copy: one press at a time per tab; before the text goes in, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its spent record proved under that id's lock, taken at once and given back; a record that cannot be proved refuses the Restore and keeps the offer; a pumped tab takes the text as one built update under its allocator. A page without Web Locks never resumes a copy, restores it as a built update, and removes no protected copy.
+// Restore of an offered copy: one press at a time per tab; before the text goes in, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its spent record proved under that id's lock, taken at once and given back; a record that cannot be proved refuses the Restore and keeps the offer; a pumped tab takes the text through the tab's own write, as one built update under its allocator counted as the person's, never under a close's barrier; an id the tab itself holds is proved under the tab's hold; a Restore disabled by an id another window holds is enabled once a spent record covers it. A page without Web Locks never resumes a copy, restores it as a built update, and removes no protected copy.
 //
 // Each page is loaded through `openPage` (fresh module instances over the one jsdom localStorage and one FakeLockManager), with pumped loads on where a test needs a replica.
 
@@ -8,7 +8,7 @@ import { ChangeSet } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { FakeLockManager } from "../__tests__/fakeLocks";
-import { closePages, openPage, plantReplica, plantText, settle, storageEvent, stored, watchStorage, type Page, type PageOptions } from "../__tests__/recoveryHarness";
+import { closePages, holdName, openPage, plantReplica, plantText, settle, storageEvent, stored, watchStorage, type Page, type PageOptions } from "../__tests__/recoveryHarness";
 import { L1 } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -83,9 +83,9 @@ function arrives(p: Page, plant: () => string): string {
   return key;
 }
 
-/// The person's Restore of `offer`, the text put in as the tab puts it.
+/// The person's Restore of `offer`, the text put in as the tab puts it: as the person's whole text (`keepTabText`), a pumped tab's as one built update.
 function restore(p: Page, offer: CopyOffer) {
-  return p.offers.restoreCopyOffer(tab(p).tabLifetimeId, offer, () => p.tabs.setTabContentByPerson(tab(p), offer.text) === "applied");
+  return p.offers.restoreCopyOffer(tab(p).tabLifetimeId, offer, () => p.tabs.keepTabText(tab(p), offer.text) === "applied");
 }
 
 function name(id: string): string {
@@ -191,6 +191,100 @@ describe("Restore", () => {
 
     expect({ resumed, answer, records: { a: spentUpTo("a"), x: spentUpTo("x") }, asked: asks(b, "x") - asked, queue: queueOf(b) }).toEqual({
       resumed: ["x:1"], answer: "applied", records: { a: 2, x: null }, asked: 0, queue: ["x:1", "F:1:built"],
+    });
+  });
+});
+
+describe("Restore into a pumped tab", () => {
+  /// A copy another window left at PATH after the load whose text carries the edits of `a` through 1.
+  async function offeredAfterLoad(p: Page): Promise<CopyOffer> {
+    await seatPumped(p);
+    arrives(p, () => plantText({ path: PATH, id: "l", keyGen: 1, text: "theirs\n", lineage: [{ id: "a", upTo: 1 }] }));
+    await settle(p);
+    return offers(p)[0]!;
+  }
+
+  test("puts the text in through the tab's own write once, after the spent records are proved, counted as the person's edit", async () => {
+    const b = await open({ sync: true });
+    const offer = await offeredAfterLoad(b);
+    const lifetime = tab(b).tabLifetimeId;
+    const before = b.copies.localEditRevision(lifetime);
+    // The record of `a` as each call of the tab's write finds it.
+    const calls: Array<number | null> = [];
+    const answer = await b.offers.restoreCopyOffer(lifetime, offer, () => {
+      calls.push(spentUpTo("a"));
+      return b.tabs.keepTabText(tab(b), offer.text) === "applied";
+    });
+    await settle(b);
+
+    expect({ answer, calls, counted: b.copies.localEditRevision(lifetime) - before, text: b.tabDocs.hubFor("t1")!.text(), queue: queueOf(b) }).toEqual({
+      answer: "applied", calls: [1], counted: 1, text: "theirs\n", queue: ["F:1:built"],
+    });
+  });
+
+  // Control: the barrier refused the hub's own write before; it still refuses before the tab's write is called.
+  test("is refused under a close's barrier over the tab before the tab's write is called, and keeps the offer", async () => {
+    const b = await open({ sync: true });
+    const offer = await offeredAfterLoad(b);
+    const lifetime = tab(b).tabLifetimeId;
+    // The page's own barrier module: `openPage` loaded a fresh module graph, whose tabs module imported this one.
+    const barrier = await import("./closeBarrier.svelte");
+    barrier.raiseCloseBarrier("op-close", { kind: "targets", lifetimes: new Set([lifetime]), panes: new Set() });
+    let calls = 0;
+    const answer = await b.offers.restoreCopyOffer(lifetime, offer, () => {
+      calls += 1;
+      return b.tabs.keepTabText(tab(b), offer.text) === "applied";
+    });
+    await settle(b);
+    const seen = { answer, calls, text: b.tabDocs.hubFor("t1")!.text(), queue: queueOf(b), offered: offers(b).map((o) => o.key) };
+    barrier.lowerCloseBarrier("op-close");
+
+    expect(seen).toEqual({ answer: "refused", calls: 0, text: DISK, queue: [], offered: [offer.key] });
+  });
+
+  test("into a tab that resumed a copy proves a lineage id the tab holds under the tab's own hold, past what its queue carries", async () => {
+    plantReplica({ path: PATH, id: "x", copy: queued("x"), lineage: [{ id: "x", upTo: 1 }] });
+    const b = await open({ sync: true });
+    await seatPumped(b);
+    const resumed = queueOf(b);
+    arrives(b, () => plantText({ path: PATH, id: "l", keyGen: 1, text: "theirs\n", lineage: [{ id: "x", upTo: 2 }] }));
+    await settle(b);
+    const offer = offers(b)[0]!;
+    const asked = asks(b, "x");
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({
+      resumed,
+      answer,
+      record: spentUpTo("x"),
+      asked: asks(b, "x") - asked,
+      blocked: b.offers.offerBlocked(offer),
+      holder: manager.holder(name("x")),
+      queue: queueOf(b),
+    }).toEqual({ resumed: ["x:1"], answer: "applied", record: 2, asked: 0, blocked: false, holder: "b", queue: ["x:1", "F:1:built"] });
+  });
+});
+
+describe("a Restore another window's id disabled", () => {
+  test("is enabled once a spent record covers what the copy carries of that id, while that window still holds it", async () => {
+    holdName(manager, "w", name("a"));
+    plantText({ path: PATH, id: "x", keyGen: 1, text: "theirs\n", lineage: [{ id: "a", upTo: 2 }] });
+    const b = await open();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const first = await restore(b, offer);
+    const blocked = b.offers.offerBlocked(offer);
+    // Window w proves the run of `a` spent, then stores a copy of its own at another path, which this page hears of.
+    localStorage.setItem(SPENT + "a", JSON.stringify({ format: 2, id: "a", upTo: 2, writtenAt: Date.now() }));
+    arrives(b, () => plantText({ path: "notes/other.md", id: "a", keyGen: null, text: "w's own\n" }));
+    await settle(b);
+    const enabled = !b.offers.offerBlocked(offer);
+    const second = await restore(b, offer);
+    await settle(b);
+
+    expect({ first, blocked, enabled, second, content: tab(b).content, holder: manager.holder(name("a")) }).toEqual({
+      first: "held", blocked: true, enabled: true, second: "applied", content: "theirs\n", holder: "w",
     });
   });
 });
