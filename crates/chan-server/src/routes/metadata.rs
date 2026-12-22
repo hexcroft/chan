@@ -1464,8 +1464,9 @@ pub(super) enum Keep {
 /// one session at a time; the passes take no lease across one another, and
 /// none reads the cell. A session whose path is not admitted in time is left
 /// as it is, its text and its record with it, and the close is not complete
-/// ([`Busy`]): a record pass that met one writes no file after it, and the
-/// caller restores the cell, opens the gate again and answers busy.
+/// ([`Busy`]): a record pass that met one writes no file after it, a close
+/// that met one closes no terminal, and the caller restores the cell, opens
+/// the gate again and answers busy.
 pub(super) async fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
@@ -1541,11 +1542,13 @@ pub(super) async fn close_workspace_sessions(
             .close_all_admitted(reason, Some(workspace), &state.self_writes)
             .await,
     );
-    let terminals = Arc::clone(&state.terminal_sessions);
-    let _ = tokio::task::spawn_blocking(move || terminals.close_all(CloseReason::Workspace)).await;
+    // A close refused busy closes no terminal: the caller restores the cell
+    // and the tenant goes on as it was.
     if !(documents_busy.is_empty() && drawings_busy.is_empty()) {
         return Err(Busy);
     }
+    let terminals = Arc::clone(&state.terminal_sessions);
+    let _ = tokio::task::spawn_blocking(move || terminals.close_all(CloseReason::Workspace)).await;
     let kept: Vec<&String> = documents.kept.iter().chain(&drawings.kept).collect();
     if !kept.is_empty() {
         tracing::warn!(

@@ -2440,6 +2440,89 @@ mod tests {
         }));
     }
 
+    /// A workspace-mode reset whose close cannot take a document, its path
+    /// taken by another holder as the record pass lets it go, answers busy
+    /// and closes no terminal: the busy answer comes before the terminals'
+    /// close. The terminal roster is what it was, and the document's session
+    /// is open in its registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_whose_close_meets_a_held_path_answers_busy_and_closes_no_terminal() {
+        let bound = Duration::from_secs(10);
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let _frames = doc.take_frames();
+        let terminal = terminal(&state);
+        let roster = |state: &AppState| -> Vec<String> {
+            state
+                .terminal_sessions
+                .roster()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect()
+        };
+        let before = roster(&state);
+        assert!(
+            before.iter().any(|id| id == terminal.id()),
+            "fixture: the terminal is open"
+        );
+        drop(workspace);
+        let (entered, at_record) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        doc.session()
+            .test_hold_next_record(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        let resetting = {
+            let state = state.clone();
+            tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
+        };
+        tokio::time::timeout(bound, at_record)
+            .await
+            .expect("fixture: the record pass reaches the document")
+            .unwrap();
+        // Queued behind the record pass's admission, a holder takes the
+        // path's key as the pass lets it go, so the close meets it held.
+        let behind = tokio::spawn({
+            let gate = Arc::clone(&state.gate);
+            async move { gate.test_hold_key("live.md").await }
+        });
+        tokio::time::timeout(bound, async {
+            while state.gate.test_users("live.md") < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture: the holder waits behind the record pass");
+        let _ = release.send(());
+        let key = tokio::time::timeout(bound, behind)
+            .await
+            .expect("fixture: the holder takes the path")
+            .unwrap();
+        let (status, body) = tokio::time::timeout(bound, resetting)
+            .await
+            .expect("the reset answers")
+            .unwrap();
+        drop(key);
+        assert_eq!(
+            (
+                status,
+                roster(&state) == before,
+                state.doc_sessions.get("live.md").is_some(),
+            ),
+            (StatusCode::CONFLICT, true, true),
+            "(the reset's answer, the terminal roster as it was, the document's session open): \
+             {body}"
+        );
+    }
+
     /// A page's push during an Everything reset, here as it reaches its
     /// close, is refused, for a document and a drawing alike: nothing enters
     /// the sessions the closing flush finds written, so the close loses
