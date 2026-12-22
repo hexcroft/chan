@@ -1645,7 +1645,7 @@ function onDoubtEnded(): void {
   for (const listener of lifetimeListeners) listener("doubt-ended", "");
 }
 
-/// The manager refused in a way that proves nothing: it is asked nothing more, the doubt it armed ends, and every lifetime moves to a page-private id whose copies are written unprotected. Retired allocators and taken names are let go, their keys left to whoever holds them. A pumped tab with nothing left to settle (no queued run, no held input, no retirement to prove) moves its replica to the private id, so it keeps syncing. One with any of those is stranded: the page can no longer prove the ids that work is under, so nothing more is numbered, attached or pushed under them, and once every listener has heard of the failure the lifetime's listeners are told it is `stranded`, for the tab layer to keep its text as a copy and reload it under a private allocator. With no such listener, or where that copy cannot be proved, the tab stays as it is, its text stored unprotected with its lineage and its status suspended, which offers the same way out by hand.
+/// The manager refused in a way that proves nothing: it is asked nothing more, the doubt it armed ends, and every lifetime moves to a page-private id whose copies are written unprotected. Retired allocators and taken names are let go, their keys left to whoever holds them, and each request still out for a name is withdrawn. A pumped tab with nothing left to settle (no queued run, no held input, no retirement to prove) moves its replica to the private id, so it keeps syncing. One with any of those is stranded: the page can no longer prove the ids that work is under, so nothing more is numbered, attached or pushed under them, and once every listener has heard of the failure the lifetime's listeners are told it is `stranded`, for the tab layer to keep its text as a copy and reload it under a private allocator. With no such listener, or where that copy cannot be proved, the tab stays as it is, its text stored unprotected with its lineage and its status suspended, which offers the same way out by hand.
 function onLockFailure(failure: LockManagerFailure): void {
   if (noLock) return;
   console.warn("[chan] recovery copies: the lock manager failed; copies are kept without locks", failure.cause);
@@ -1660,6 +1660,8 @@ function onLockFailure(failure: LockManagerFailure): void {
     l.hold = null;
     for (const id of [...l.retired.keys()]) keysToPreds(l, id);
     l.retired.clear();
+    // A request still out would be granted to a page that no longer wants the name, in its turn among the other windows' requests.
+    for (const w of l.wants.values()) w.take?.abort();
     l.wants.clear();
     l.waiting.clear();
     for (const id of l.escapedNames.keys()) l.escapedNames.set(id, null);
