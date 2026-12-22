@@ -345,7 +345,7 @@ describe("a load that threw away what its allocator had not confirmed", () => {
     const lease = p.copies.leaseAllocator(life(p));
     await settle(p);
     const mark = watch.ops.length;
-    lease.commit({ upTo: 1 });
+    lease.commit({ id: prior, upTo: 1 });
 
     expect({ removed: removalsOf(key, mark), gone: localStorage.getItem(key), record: localStorage.getItem(SPENT + prior) }).toEqual({
       removed: ["a"], gone: null, record: null,
@@ -358,7 +358,7 @@ describe("a load that threw away what its allocator had not confirmed", () => {
     watch.removeFault = (k) => k === key;
     const lease = p.copies.leaseAllocator(life(p));
     await settle(p);
-    lease.commit({ upTo: 1 });
+    lease.commit({ id: prior, upTo: 1 });
     const writes = watch.ops.filter((o) => o.op === "set" && o.key === SPENT + prior).map((o) => o.holder);
     const record = JSON.parse(localStorage.getItem(SPENT + prior) ?? "null") as { id: string; upTo: number } | null;
 

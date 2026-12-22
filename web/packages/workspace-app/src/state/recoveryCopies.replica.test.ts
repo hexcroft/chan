@@ -143,12 +143,13 @@ async function loseToW(t: Pumped): Promise<string> {
   return t.id;
 }
 
-/// A load of `text` that installs a fresh replica under an allocator it leased and commits it, as a reload's install does: `discarded` names what it threw away of the allocator before.
+/// A load of `text` that installs a fresh replica under an allocator it leased and commits it, as a reload's install does: `discarded` names what it threw away under the allocator the replica before numbered under.
 function reload(t: Pumped, text: string, discarded: { upTo: number } | null = null, load = 2): Mirror {
   const lease = t.p.copies.leaseAllocator(t.lifetime);
+  const under = t.hub.replica().clientId;
   const hub = t.host.bind("t1", liveReplica(t.p, text, lease.id), {}, load);
   t.p.tabs.setTabContent(tab(t.p), text);
-  lease.commit(discarded);
+  lease.commit(discarded === null ? null : { id: under, upTo: discarded.upTo });
   return hub;
 }
 

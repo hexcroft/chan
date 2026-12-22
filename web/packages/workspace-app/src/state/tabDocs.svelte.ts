@@ -335,15 +335,15 @@ export function replicaSynced(tabId: string): string | null | undefined {
   });
 }
 
-/// The highest number the pump bound to `tab`'s lifetime still has unconfirmed under its replica's allocator, queued or retired and not yet proved spent: what an install that replaces that replica throws away. Null where nothing is, or no pump holds the tab. Untracked.
-export function unconfirmedUnderAllocator(tab: FileTab): { upTo: number } | null {
+/// The allocator the replica of the pump bound to `tab`'s lifetime numbers under, with the highest number it still has unconfirmed under it, queued or retired and not yet proved spent: what an install that replaces that replica throws away. The id is named because it need not be the lifetime's copy id: a lifetime that moved to a fresh allocator its replica has not taken still holds the run under the allocator before. Null where nothing is, or no pump holds the tab. Untracked.
+export function unconfirmedUnderAllocator(tab: FileTab): { id: string; upTo: number } | null {
   const b = untrack(() => boundOf(tab.id));
   if (b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId) return null;
   const r = b.hub.replica();
   let upTo = 0;
   for (const u of queueOf(r)) if (u.client === r.clientId && u.seq > upTo) upTo = u.seq;
   for (const s of unprovedRetirements(r)) if (s.id === r.clientId && s.upTo > upTo) upTo = s.upTo;
-  return upTo > 0 ? { upTo } : null;
+  return upTo > 0 ? { id: r.clientId, upTo } : null;
 }
 
 /// The runs the pump bound to `tab`'s lifetime still has unconfirmed under ids other than its replica's allocator (a resumed copy's), queued or retired and not yet proved spent, each id by its highest number: what an install that replaces that replica throws away beside `unconfirmedUnderAllocator`. Empty where nothing is, or no pump holds the tab. Untracked.

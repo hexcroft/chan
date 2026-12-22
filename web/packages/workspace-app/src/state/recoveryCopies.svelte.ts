@@ -461,7 +461,7 @@ interface Lifetime {
   escapedNames: Map<string, Hold | null>;
   /// Spent records a load that threw away its allocator's queue still owes, by the protected key it could not remove: the id and the highest number thrown away. Each is tried again at every write trigger and every 30 s until the key reads gone or the record is proved, and the id's retired hold is kept meanwhile.
   owed: Map<string, { id: string; upTo: number }>;
-  /// Spent records a load still owes for runs it threw away under ids other than its allocator's (a resumed copy's inherited runs), by id: the highest number thrown away. A copy that names such a run may stay stored, so the record is owed whatever became of the keys. Each is tried with the rest of what is owed until it is proved, and the id's name, a resumed claim's hold or a name the tab took, is kept meanwhile.
+  /// Spent records a load still owes for runs it threw away under ids no key of the lifetime's answers for (a resumed copy's inherited runs, the run of an allocator the lifetime lost), by id: the highest number thrown away. A copy that names such a run may stay stored, so the record is owed whatever became of the keys. Each is tried with the rest of what is owed until it is proved, and the id's name, a resumed claim's hold or a name the tab took, is kept meanwhile.
   owedRuns: Map<string, number>;
   owedTimer: ReturnType<typeof setTimeout> | null;
   history: string | null;
@@ -1080,8 +1080,8 @@ function replaceLost(l: Lifetime): void {
 export interface AllocatorLease {
   /// F: a fresh id minted for this load; `chan:copy:F` is requested at once (never blocking the caller).
   readonly id: string;
-  /// The load installed. F becomes the lifetime's copy id, keeping its history and generation. A prior allocator that was held is retired with its hold (its protected key stays owned until a proved successor names it in `preds` and its exact bytes are removed and observed absent; then its hold is released). A prior allocator whose take is still pending is aborted, never parked. With `discarded`, the prior load's unconfirmed queue under the prior allocator was thrown away by an explicit reload: its protected key is removed under its retired hold, and if that fails with no successor naming the key in `preds`, the prior allocator's spent record is proved through `discarded.upTo` (written under its hold). `inherited` names the unconfirmed runs the same reload threw away under other ids, each through its highest number (queued or retired and unproved): the spent record of each id the lifetime holds is proved under that hold at once, and one storage refuses stays owed, tried again at every write trigger and every 30 s, with the id's name kept until it is proved. A run under an id the lifetime does not hold is none of this page's to record.
-  commit(discarded: { upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
+  /// The load installed. F becomes the lifetime's copy id, keeping its history and generation. A prior allocator that was held is retired with its hold (its protected key stays owned until a proved successor names it in `preds` and its exact bytes are removed and observed absent; then its hold is released). A prior allocator whose take is still pending is aborted, never parked. With `discarded`, an explicit reload threw away the queue the prior load's replica had not confirmed under its own allocator, `discarded.id`: the lifetime's prior allocator, or the one before it where the lifetime had moved to a fresh allocator that replica never took. The keys of `discarded.id` are removed, a protected one under its retired hold, and if that fails with no successor naming the key in `preds`, its spent record is proved through `discarded.upTo` (written under its hold). Where the lifetime lost `discarded.id` and so holds none of its keys, the run is owed as an inherited one is. The keys of a prior allocator the replica never took are removed too: they hold the thrown-away text. `inherited` names the unconfirmed runs the same reload threw away under other ids, each through its highest number (queued or retired and unproved): the spent record of each id the lifetime holds is proved under that hold at once, and one storage refuses stays owed, tried again at every write trigger and every 30 s, with the id's name kept until it is proved. A run under an id the lifetime does not hold is none of this page's to record.
+  commit(discarded: { id: string; upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
   /// The load failed, was superseded or its install was refused: F's request is withdrawn or its grant released; nothing else changes.
   cancel(): void;
 }
@@ -1136,7 +1136,7 @@ class Lease implements AllocatorLease {
     );
   }
 
-  commit(discarded: { upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = []): void {
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = []): void {
     if (this.#state !== "open") return;
     this.#state = "committed";
     forgetLease(this);
@@ -1157,7 +1157,13 @@ class Lease implements AllocatorLease {
     for (const w of l.wants.values()) w.granted = [];
     l.waiting.clear();
     releaseEscaped(l);
-    if (discarded !== null) discardPrior(l, prior, discarded.upTo);
+    if (discarded !== null) {
+      // The run's record is tried before the copies under `prior` go: while one of them is stored it names the run's key as superseded.
+      discardPrior(l, discarded.id, discarded.upTo);
+      // An id the lifetime lost keeps no key of its own here, so nothing above owes its record: the run is owed as an inherited one is, and proved where the tab took the name again.
+      if (!heldBy(l, discarded.id)) oweRun(l, discarded.id, discarded.upTo);
+      if (prior !== discarded.id) removeKeysOf(l, prior);
+    }
     for (const run of inherited) oweRun(l, run.id, run.upTo);
     settleOwed(l);
     settleRetired(l);
@@ -1193,22 +1199,30 @@ export function leaseAllocator(lifetime: string): AllocatorLease {
   return lease;
 }
 
-/// The prior load's unconfirmed queue under `prior` was thrown away: its keys go, a protected one under `prior`'s retired hold (none while a doubt is armed). A protected key that stays could still let a claimer resume the thrown-away run, so `prior`'s numbers through `upTo` are owed as spent under its hold (`settleOwed`), tried at once and again until the key reads gone or the record is proved.
-function discardPrior(l: Lifetime, prior: string, upTo: number): void {
+/// The prior load's unconfirmed queue under `id`, the allocator its replica numbered under, was thrown away: its keys go, a protected one under `id`'s retired hold (none while a doubt is armed). A protected key that stays could still let a claimer resume the thrown-away run, so `id`'s numbers through `upTo` are owed as spent under its hold (`settleOwed`), tried at once and again until the key reads gone or the record is proved.
+function discardPrior(l: Lifetime, id: string, upTo: number): void {
   for (const [key, entry] of [...l.owned]) {
     const parts = parseCopyKey(key);
-    if (!parts || parts.id !== prior) continue;
+    if (!parts || parts.id !== id) continue;
     if (!doubtArmed() && removeOwned(l, key, entry.value)) {
       forgetOwned(l, key);
       continue;
     }
-    if (parts.gen !== null || !heldBy(l, prior) || pageLockManager() === null) continue;
-    l.owed.set(key, { id: prior, upTo: Math.max(upTo, l.owed.get(key)?.upTo ?? 0) });
+    if (parts.gen !== null || !heldBy(l, id) || pageLockManager() === null) continue;
+    l.owed.set(key, { id, upTo: Math.max(upTo, l.owed.get(key)?.upTo ?? 0) });
   }
   settleOwed(l);
 }
 
-/// A reload threw away an unconfirmed run under `id`, not the allocator's, through `upTo`: its spent record is owed (`settleOwed`), which proves it under `id`'s name and drops it where the lifetime has no such name. A page with no lock manager writes no record and owes none.
+/// Removes the keys of `id`, an allocator the lifetime was on that its tab's replica never numbered under, once a reload threw that replica's text away (none while a doubt is armed). Each holds that text and no run of `id`'s, so no record is owed for one that stays: it stays owned, and goes as any other key the lifetime no longer needs.
+function removeKeysOf(l: Lifetime, id: string): void {
+  if (doubtArmed()) return;
+  for (const [key, entry] of [...l.owned]) {
+    if (parseCopyKey(key)?.id === id && removeOwned(l, key, entry.value)) forgetOwned(l, key);
+  }
+}
+
+/// A reload threw away an unconfirmed run under `id`, through `upTo`, that no key of the lifetime's answers for: a resumed copy's run, or one under an allocator the lifetime lost. Its spent record is owed (`settleOwed`), which proves it under `id`'s name and drops it where the lifetime has no such name. A page with no lock manager writes no record and owes none.
 function oweRun(l: Lifetime, id: string, upTo: number): void {
   if (pageLockManager() === null) return;
   l.owedRuns.set(id, Math.max(upTo, l.owedRuns.get(id) ?? 0));
