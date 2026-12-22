@@ -5806,12 +5806,15 @@ async function keepMissingOwned(owned: OwnedClose, tab: FileTab): Promise<boolea
   const move = noteMoveOut(tab);
   const binding = untrack(() => pumpBindingOf(tab));
   const loads = tabLoadVersions.get(tab.id);
-  // The same missing file of the same life, load and pump the person pressed Close on.
+  // Where the tab is as its close begins, and the renames it has followed: a pump stays bound to the path its load read, which a tab that followed a move since has left, so the binding's path says nothing of whether the tab moved during the close.
+  const path = tab.path;
+  const renames = renamesFollowed(tab.id);
+  // The same missing file of the same life, load and pump the person pressed Close on: at the same path, with no rename followed since (a tab renamed away and back is at the file the second rename moved there).
   const sameTarget = (): FileTab | null => {
     const live = liveTarget(tab);
     if (live === null || live.kind !== "file" || binding === null) return null;
-    const stands = live.path === binding.path && tabLoadVersions.get(live.id) === loads && pumpBindingOf(live) === binding &&
-      untrack(() => replicaFileMissing(live));
+    const stands = live.path === path && renamesFollowed(live.id) === renames && tabLoadVersions.get(live.id) === loads &&
+      pumpBindingOf(live) === binding && untrack(() => replicaFileMissing(live));
     return stands ? live : null;
   };
   const reading = await drainClose(owned, [tab], false);
@@ -13437,11 +13440,18 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
 /// session that takes the tab asks, and a close asks.
 ///
 /// A tab with no buffer of its own (`holdsOwnBuffer`) stays missing, as one whose read failed stays failed: it holds none of the file the move brought, and without the state it would show an empty editor for a file nothing read. Its Re-open reads the file where the tab now is.
+///
+/// A tab a pump holds stays missing too while that pump says its file is gone, or while a create of the tab's text is out (`replicaExports`: a Save here until its read of the path has ended, or a copy). Its text is its pump's, which takes nothing from the file the move brought, and a Save here's read that the move displaced ends with nothing installed: the missing state is what still offers Save here, Find and Close. The classic unsaved mark says nothing of a pump's text and is not set. The state names the path the tab is now at, which is where its Save here writes.
 export function clearMovedTabMissing(tabId: string): void {
   const found = findFileTabById(tabId);
   if (!found?.tab.fileMissing) return;
   const t = found.tab;
   if (!holdsOwnBuffer(t)) return;
+  const reading = replicaReadingOf(t);
+  if (reading !== null && (reading.missing || replicaExports.has(t.tabLifetimeId))) {
+    found.tab.fileMissing.path = t.path;
+    return;
+  }
   const onlyCopy = holdsOnlyCopyText(t);
   t.fileMissing = null;
   if (onlyCopy) withholdLiveSave(t, MOVED_UNDER_TEXT_REASON);
