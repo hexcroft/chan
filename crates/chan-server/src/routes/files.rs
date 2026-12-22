@@ -26,7 +26,7 @@ use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, WritePreconditionError,
     WritePreconditions,
 };
-use crate::state::AppState;
+use crate::state::{AppState, MutationPaths};
 use crate::static_assets::content_type_for;
 
 enum ReadFileResult {
@@ -4497,13 +4497,16 @@ fn write_unrecorded_response() -> Response {
 /// a flush, answer with the post-flush token. Status shapes match the
 /// disk path. An unresolved session conflict takes precedence and
 /// answers 409 with the conflicting disk token; otherwise a body that
-/// is not a usable scene is a 400 and never touches the session. `None`
-/// when a close took the session first, or it turned removed, as for a
-/// document session. The body's parse and the replace run on the pool,
-/// since both grow with the drawing; the body comes back beside the
-/// answer, for the caller to judge again on `None`. The forced flush is
-/// admitted to the path for its work: one not admitted in time leaves the
-/// applied scene unwritten, answered as a flush that did not land.
+/// is not a usable scene is a 400 and never touches the session.
+///
+/// The write is admitted to its path before the session takes it: one not
+/// admitted in time answers 503 `path_busy`, the session as it was. Under
+/// the lease the session must still be the live one at its path, and the
+/// forced flush runs under the same lease, never admitted again. `None` when
+/// a close took the session first, or it turned removed, as for a document
+/// session. The body's parse and the replace run on the pool, since both
+/// grow with the drawing; the body comes back beside the answer, for the
+/// caller to judge again on `None`.
 async fn write_via_scene_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4511,6 +4514,24 @@ async fn write_via_scene_session(
     preconditions: WritePreconditions,
     content: String,
 ) -> (Option<Response>, String) {
+    let Ok(lease) = state
+        .gate
+        .admit(
+            crate::path_gate::Op::Write,
+            vec![session.path.clone()],
+            None,
+        )
+        .await
+    else {
+        return (Some(crate::error::path_busy_response()), content);
+    };
+    if !state
+        .scene_sessions
+        .get(&session.path)
+        .is_some_and(|live| Arc::ptr_eq(session, &live))
+    {
+        return (None, content);
+    }
     let replaced = run_blocking("scene write", {
         let (state, session) = (Arc::clone(state), Arc::clone(session));
         move || {
@@ -4539,18 +4560,7 @@ async fn write_via_scene_session(
         let response = session_replace_response(outcome, None, || session.http_write_view());
         return (response, content);
     };
-    let admitted = state
-        .gate
-        .admit(
-            crate::path_gate::Op::Flush,
-            vec![session.path.clone()],
-            None,
-        )
-        .await;
-    let flushed = match admitted {
-        Ok(cover) => flush_scene_session_under(session, workspace, &state.self_writes, cover).await,
-        Err(crate::path_gate::Busy) => false,
-    };
+    let flushed = flush_scene_session_under(session, workspace, &state.self_writes, lease).await;
     let response =
         session_write_flush_response(flushed, applied, || session.http_write_view(), None);
     (Some(response), content)
@@ -4687,7 +4697,7 @@ pub async fn api_create_file(
         Err(error) => return err_from(&error),
     };
     crate::routes::run_to_end("create file", async move {
-        let paths = match MutationPaths::acquire(
+        let paths = match admit_mutation(
             &state,
             &workspace,
             crate::path_gate::Op::Create,
@@ -10319,7 +10329,7 @@ async fn delete_file(
     path: String,
     query: DeleteFileQuery,
 ) -> Response {
-    let paths = match MutationPaths::acquire(
+    let paths = match admit_mutation(
         &state,
         &workspace,
         crate::path_gate::Op::Delete,
@@ -10456,98 +10466,76 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
-/// The path gate's lease on the exact keys serializes existing writers. The
-/// prefix claim, raised in the gate's fences, keeps a new admission from
-/// adding a descendant after the final inventory check. The lease also holds
-/// the key of each prefix itself, so the work on a named path, a session's or
-/// a history's that its caller hands the lease to, finds the path covered.
-struct MutationPaths {
-    keys: Vec<String>,
-    _claim: crate::doc_sessions::Claim,
-    lease: crate::path_gate::Lease,
+/// Admit `op` to a mutation of `prefixes` through the tenant's one entry
+/// ([`AppState::admit_mutation`]), answering its refusal: 503 `path_busy`
+/// where the gate did not admit it in time, the workspace's error where its
+/// inventory failed.
+async fn admit_mutation(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    op: crate::path_gate::Op,
+    prefixes: &[String],
+) -> Result<MutationPaths, Response> {
+    state
+        .admit_mutation(workspace, op, prefixes)
+        .await
+        .map_err(|refused| match refused {
+            crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
+            crate::path_gate::Refused::Failed(error) => err_from(&error),
+        })
 }
 
-impl MutationPaths {
-    fn keys(state: &AppState, prefixes: &[String], indexed: &[String]) -> Vec<String> {
-        let mut paths = indexed.to_vec();
-        for prefix in prefixes {
-            paths.extend(state.doc_sessions.paths_at_or_under(prefix));
-            paths.extend(state.scene_sessions.paths_at_or_under(prefix));
-        }
-        paths.sort();
-        paths.dedup();
-        paths
-    }
-
-    /// The keys the lease takes: [`Self::keys`] and the prefixes themselves.
-    fn locked(state: &AppState, prefixes: &[String], indexed: &[String]) -> Vec<String> {
-        let mut locked = Self::keys(state, prefixes, indexed);
-        locked.extend(prefixes.iter().cloned());
-        locked.sort();
-        locked.dedup();
-        locked
-    }
-
-    /// Admit `op` to the keys of `prefixes` and claim them. A claimant, or a
-    /// set that changed under the keys, lets go of everything and the gate
-    /// tries again, every 10 ms until the admission's deadline: then 503
-    /// `path_busy`. An inventory error answers as the workspace error.
-    async fn acquire(
-        state: &AppState,
-        workspace: &Arc<chan_workspace::Workspace>,
-        op: crate::path_gate::Op,
-        prefixes: &[String],
-    ) -> Result<Self, Response> {
-        let docs = &state.doc_sessions;
-        docs.ensure_inventory(workspace).await;
-        let plan = || {
-            let indexed = docs.indexed_paths(prefixes)?;
-            Ok(Self::locked(state, prefixes, &indexed))
-        };
-        let claim = |locked: &[String]| {
-            let indexed = docs.indexed_paths(prefixes)?;
-            if locked != Self::locked(state, prefixes, &indexed) {
-                return Ok(None);
-            }
-            let Some(claim) = docs.try_claim(prefixes, &indexed)? else {
-                return Ok(None);
-            };
-            let checked = docs.indexed_paths(prefixes)?;
-            Ok(
-                (indexed == checked && locked == Self::locked(state, prefixes, &checked))
-                    .then(|| (claim, Self::keys(state, prefixes, &checked))),
-            )
-        };
-        match state.gate.admit_fenced(op, None, plan, claim).await {
-            Ok((lease, (claim, keys))) => Ok(Self {
-                keys,
-                _claim: claim,
-                lease,
-            }),
-            Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
-            Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
+/// Prepare each path of `paths` at or under a destination of `items` for
+/// what lands there, under the mutation's lease
+/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)).
+async fn prepare_destinations(
+    paths: &MutationPaths,
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    items: &[TransferItem],
+) -> chan_workspace::Result<()> {
+    for path in &paths.keys {
+        if items
+            .iter()
+            .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
+        {
+            state
+                .doc_sessions
+                .prepare_destination(path, workspace, &paths.lease)
+                .await?;
         }
     }
+    Ok(())
+}
 
-    async fn prepare_destinations(
-        &self,
-        state: &AppState,
-        workspace: &Arc<chan_workspace::Workspace>,
-        items: &[TransferItem],
-    ) -> chan_workspace::Result<()> {
-        for path in &self.keys {
-            if items
-                .iter()
-                .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
-            {
-                state
-                    .doc_sessions
-                    .prepare_destination(path, workspace, &self.lease)
-                    .await?;
-            }
-        }
-        Ok(())
+/// Write every live document and drawing at or under a source of a copy,
+/// under the copy's lease and before its bytes are read, so the copy takes
+/// what the pages typed. One that still holds text its file lacks after that
+/// (a conflict, a write that failed) refuses nothing: the copy takes the file
+/// as it is, and the session keeps its text and its conflict. The sources
+/// stay live; none is marked, removed or retired.
+async fn write_sessions_a_copy_reads(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    items: &[TransferItem],
+    paths: &MutationPaths,
+) -> chan_workspace::Result<()> {
+    let sources = paths.keys.iter().filter(|path| {
+        items
+            .iter()
+            .any(|item| crate::collab_sessions::at_or_under(path, &item.from))
+    });
+    for path in sources {
+        state
+            .doc_sessions
+            .flush_path(path, workspace, &state.self_writes, &paths.lease)
+            .await?;
+        state
+            .scene_sessions
+            .flush_path(path, workspace, &state.self_writes, &paths.lease)
+            .await?;
     }
+    Ok(())
 }
 
 use chan_workspace::workspace::RenameDestination;
@@ -10690,8 +10678,7 @@ async fn write_sessions_a_move_takes(
     // When paths overlap, evicting a destination can take the same
     // session's io lock that write_for_move holds through the rename.
     if destination == RenameDestination::Absent {
-        hold.paths
-            .prepare_destinations(state, workspace, items)
+        prepare_destinations(&hold.paths, state, workspace, items)
             .await
             .map_err(|error| err_from(&error))?;
     }
@@ -10810,7 +10797,7 @@ pub async fn api_move(
         (Err(error), _) | (_, Err(error)) => return err_from(&error),
     };
     crate::routes::run_to_end("move", async move {
-        let paths = match MutationPaths::acquire(
+        let paths = match admit_mutation(
             &state,
             &workspace,
             crate::path_gate::Op::Move,
@@ -10992,8 +10979,8 @@ pub async fn api_fs_transfer(
     match op {
         TransferOp::Copy => {
             use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
-            // Keep one admission through publication, releasing the worker
-            // while the exact locks and session slots are acquired.
+            // One admission, over the sources and the destinations, is kept
+            // through publication; the worker is released while it is made.
             let job = match state.bulk_transfer.submit_parking({
                 let workspace = Arc::clone(&workspace);
                 let body = Arc::clone(&body);
@@ -11038,14 +11025,15 @@ pub async fn api_fs_transfer(
                 return editors_frozen_response("copy");
             }
             // A disconnected caller may cancel the parked copy, but the
-            // retirement already under way must finish under its claim.
+            // sources' writes and the retirement already under way finish
+            // under its claim. The sources' keys and claims go on with the
+            // destinations' into the copy's job, until it ends.
             let preparation = crate::routes::run_to_end("prepare copy", {
                 let state = Arc::clone(&state);
                 let workspace = Arc::clone(&workspace);
                 async move {
-                    paths
-                        .prepare_destinations(&state, &workspace, &plan.items)
-                        .await?;
+                    write_sessions_a_copy_reads(&state, &workspace, &plan.items, &paths).await?;
+                    prepare_destinations(&paths, &state, &workspace, &plan.items).await?;
                     Ok::<_, chan_workspace::ChanError>((plan, paths))
                 }
             })
@@ -11193,6 +11181,12 @@ impl TransferPlan {
             .map_err(|error| err_from(&error))
     }
 
+    /// Admit the transfer to its names, a move's and a copy's alike: each
+    /// source and each destination is a prefix of one mutation
+    /// ([`admit_mutation`]), and the names are planned again under it. Where
+    /// one was taken meanwhile the transfer lets go and is admitted on the
+    /// new names, once: a name taken again by then answers 503 `path_busy`,
+    /// with nothing changed.
     async fn checked(
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
@@ -11204,21 +11198,21 @@ impl TransferPlan {
             let planned = next.as_ref().unwrap_or(initial);
             let mut prefixes = Vec::new();
             for item in &planned.items {
-                if body.op == TransferOp::Move {
-                    prefixes.push(item.from.clone());
-                }
+                prefixes.push(item.from.clone());
                 prefixes.push(item.to.clone());
             }
             prefixes.sort();
             prefixes.dedup();
             let paths =
-                MutationPaths::acquire(state, workspace, crate::path_gate::Op::Transfer, &prefixes)
-                    .await?;
+                admit_mutation(state, workspace, crate::path_gate::Op::Transfer, &prefixes).await?;
             let checked = Self::resolve_async(workspace, body).await?;
             if &checked == planned {
                 return Ok((checked, paths));
             }
             drop(paths);
+            if next.is_some() {
+                return Err(crate::error::path_busy_response());
+            }
             next = Some(checked);
         }
     }
@@ -14671,6 +14665,42 @@ mod doc_divert_tests {
         assert!(!workspace.try_exists("notes/a.md").unwrap());
     }
 
+    /// A mutation's lease holds the key of each of its prefixes, also of one
+    /// that no history row and no live session names: a create's
+    /// destination, which its preparation works on under that lease. The
+    /// prefix is claimed while the mutation holds, and nothing is left once
+    /// it drops.
+    #[tokio::test]
+    async fn a_mutations_lease_holds_the_key_of_a_prefix_nothing_names_yet() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let paths = crate::path_gate::top_level(state.admit_mutation(
+            &workspace,
+            crate::path_gate::Op::Create,
+            &["new.md".to_owned()],
+        ))
+        .await
+        .expect("a free path admits");
+        assert_eq!(
+            (
+                paths.keys.clone(),
+                paths.lease.holds("new.md"),
+                state.gate.test_users("new.md"),
+                state.gate.fences().covers("new.md"),
+            ),
+            (vec!["new.md".to_owned()], true, 1, true),
+            "(the inventory, the lease holds the key, the key's users, the prefix claimed)"
+        );
+        drop(paths);
+        assert_eq!(
+            (
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty()
+            ),
+            (0, true)
+        );
+    }
+
     /// Yield until `path`'s key in `state`'s gate has `count` holders and
     /// waiters, within ten seconds.
     async fn until_users(state: &AppState, path: &str, count: usize) {
@@ -15444,6 +15474,482 @@ mod scene_divert_tests {
             ),
             (json!("conflicted"), json!("conflicted")),
             "the records after a failed overwrite"
+        );
+    }
+
+    /// A conflict's resolve on a path another admission holds answers 503
+    /// `path_busy` with `Retry-After: 1` and leaves the conflict as it was,
+    /// for a document and a drawing; once the path is free the same resolve
+    /// completes.
+    #[tokio::test]
+    async fn a_resolve_on_a_held_path_answers_path_busy_and_leaves_the_conflict() {
+        let bound = std::time::Duration::from_secs(10);
+        let (_cfg, _root, state) = divert_app();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let seen = |path: &str| {
+            let view = if path == "n.md" {
+                doc.session().http_read_view()
+            } else {
+                canvas.session().http_read_view()
+            };
+            (view.disk_conflicted, view.content, view.authority_version)
+        };
+        let until_users = |path: &'static str, count: usize| {
+            let state = state.clone();
+            async move {
+                tokio::time::timeout(bound, async {
+                    while state.gate.test_users(path) < count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{path} never had {count} holders and waiters"));
+            }
+        };
+        for path in ["n.md", "b.excalidraw"] {
+            let before = seen(path);
+            assert!(before.0, "{path}: the fixture holds a conflict");
+            let held = state.gate.test_hold_key(path).await;
+            let resolving = tokio::spawn({
+                let state = state.clone();
+                async move { resolve(&state, path, "overwrite").await }
+            });
+            until_users(path, 2).await;
+            // A drawing's resolve first looks for a document at its path,
+            // under an admission of its own: the path is taken again behind
+            // that look, so the drawing's own admission meets the holder.
+            let held = if path == "b.excalidraw" {
+                let behind = tokio::spawn({
+                    let gate = std::sync::Arc::clone(&state.gate);
+                    async move { gate.test_hold_key(path).await }
+                });
+                until_users(path, 3).await;
+                drop(held);
+                tokio::time::timeout(bound, behind)
+                    .await
+                    .expect("the holder behind the look takes the path")
+                    .unwrap()
+            } else {
+                held
+            };
+            let answer = tokio::time::timeout(bound, resolving)
+                .await
+                .expect("the resolve answers")
+                .unwrap();
+            let status = answer.status();
+            let retry = answer
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap().to_string());
+            let body = body_json(answer).await;
+            assert_eq!(
+                (status, retry.as_deref(), body["code"].as_str()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1"),
+                    Some("path_busy")
+                ),
+                "{path}: {body}"
+            );
+            assert_eq!(
+                seen(path),
+                before,
+                "{path}: (conflicted, the text, the version) as they were"
+            );
+            drop(held);
+            assert_eq!(
+                resolve(&state, path, "overwrite").await.status(),
+                StatusCode::OK,
+                "{path}: the same resolve once the path is free"
+            );
+            assert!(!seen(path).0, "{path}: resolved");
+        }
+    }
+
+    /// A document's whole-file write whose forced flush is not admitted in
+    /// time answers 503 `write_unflushed` naming the version and the history
+    /// it applied, never `path_busy`: the session holds the text, and the
+    /// next flusher tick once the path is free writes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_documents_write_whose_forced_flush_is_busy_answers_write_unflushed() {
+        let bound = std::time::Duration::from_secs(10);
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "win-1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        let session = std::sync::Arc::clone(page.session());
+        let token = session.token().expect("seeded token").to_string();
+        let version = session.http_write_view().authority_version;
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_push_commit(crate::doc_sessions::RecordGate {
+            entered,
+            release: released,
+        });
+        let writing = tokio::spawn({
+            let state = state.clone();
+            async move {
+                raw_put(
+                    State(state),
+                    AxumPath("a.md".into()),
+                    "two\n".into(),
+                    None,
+                    Some(token),
+                    Some(version),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(bound, at_commit)
+            .await
+            .expect("the write reaches its commit")
+            .unwrap();
+        // The write let its lease go after its identity check: the path is
+        // taken before its forced flush is admitted to it again.
+        let held = tokio::time::timeout(bound, state.gate.test_hold_key("a.md"))
+            .await
+            .expect("the write holds no key at its commit");
+        release.send(()).unwrap();
+        let answer = tokio::time::timeout(bound, writing)
+            .await
+            .expect("the write answers")
+            .unwrap();
+        let status = answer.status();
+        let body = body_json(answer).await;
+        let view = session.http_read_view();
+        assert_eq!(
+            (
+                status,
+                body["code"].as_str(),
+                body["authority_version"].as_u64(),
+                body["authority_epoch"].as_str().map(str::to_string),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("write_unflushed"),
+                Some(view.authority_version),
+                view.epoch.clone(),
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            (
+                view.authority_version > version,
+                view.content.as_str(),
+                workspace.read_text("a.md").unwrap(),
+            ),
+            (true, "two\n", "one\n".to_string()),
+            "(the write applied, the session's text, the file)"
+        );
+        drop(held);
+        crate::path_gate::top_level(
+            state
+                .doc_sessions
+                .flush_pass(&workspace, &state.self_writes),
+        )
+        .await;
+        assert_eq!(
+            workspace.read_text("a.md").unwrap(),
+            "two\n",
+            "the next tick writes the text"
+        );
+    }
+
+    /// A drawing's whole-file write is admitted to its path before the
+    /// session takes it: on a held path it answers 503 `path_busy` with the
+    /// scene as it was, and once the path is free the same write lands and
+    /// is flushed under one admission, its apply's and its flush's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawings_write_on_a_held_path_answers_path_busy_and_applies_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace
+            .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+        let token = canvas.session().token().expect("seeded token").to_string();
+        let seen = || {
+            let view = canvas.session().http_read_view();
+            (view.authority_version, view.content)
+        };
+        let before = seen();
+        let put = || {
+            raw_put(
+                State(state.clone()),
+                AxumPath("b.excalidraw".into()),
+                scene_body(json!([elem("x", 2, 2, "a1")])),
+                None,
+                Some(token.clone()),
+                Some(before.0),
+            )
+        };
+        let held = state.gate.test_hold_key("b.excalidraw").await;
+        let busy = put().await;
+        let status = busy.status();
+        let body = body_json(busy).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("path_busy")),
+            "{body}"
+        );
+        assert_eq!(seen(), before, "the session took nothing of the write");
+        drop(held);
+        let attempts = state.gate.test_attempts();
+        let landed = put().await;
+        assert_eq!(landed.status(), StatusCode::OK);
+        let file: Value =
+            serde_json::from_str(&workspace.read_text("b.excalidraw").unwrap()).unwrap();
+        assert_eq!(
+            (
+                state.gate.test_attempts() - attempts,
+                file["elements"][0]["version"].clone(),
+            ),
+            (1, json!(2)),
+            "(the admissions the write made, the element's version in the file)"
+        );
+    }
+
+    // ---- a copy of live sources -----------------------------------------
+
+    /// A copy takes what the pages typed: a document and a drawing whose
+    /// live sessions hold edits their files lack are copied with those
+    /// edits, their own files hold them too, and the sessions stay attached
+    /// and hold nothing their files lack.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_of_live_sources_takes_what_their_pages_typed() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        workspace
+            .write_text("b.excalidraw", &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        workspace.create_dir("to").unwrap();
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "n.md", "win-1", None)
+            .await
+            .unwrap();
+        let _doc_frames = doc.take_frames();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-1")
+            .await
+            .unwrap();
+        let _canvas_frames = canvas.take_frames();
+        doc.session().apply_replace("page", "one typed\n").unwrap();
+        canvas
+            .push(vec![elem("x", 2, 2, "a1")], None, None)
+            .unwrap();
+        let body = json!({"op": "copy", "sources": ["n.md", "b.excalidraw"], "dest_dir": "to"})
+            .to_string();
+        let (status, answer) = http(&state, "POST", "/api/fs/transfer", &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let element = |path: &str| {
+            let scene: Value = serde_json::from_str(&workspace.read_text(path).unwrap()).unwrap();
+            scene["elements"][0]["version"].clone()
+        };
+        assert_eq!(
+            (
+                workspace.read_text("to/n.md").unwrap(),
+                workspace.read_text("n.md").unwrap(),
+                element("to/b.excalidraw"),
+                element("b.excalidraw"),
+            ),
+            (
+                "one typed\n".to_string(),
+                "one typed\n".to_string(),
+                json!(2),
+                json!(2)
+            ),
+            "(the document's copy, its file, the drawing's copy's element version, its file's)"
+        );
+        let file_time = |path: &str| workspace.stat(path).unwrap().mtime_ns;
+        let (doc_view, scene_view) = (
+            doc.session().http_read_view(),
+            canvas.session().http_read_view(),
+        );
+        assert_eq!(
+            (
+                doc.session().attach_count(),
+                doc.session().is_removed(),
+                doc_view.disk_conflicted,
+                doc_view.disk_mtime_ns == file_time("n.md"),
+            ),
+            (1, false, false, true),
+            "the document's session: (attachments, removed, conflicted, holds its file's time)"
+        );
+        assert_eq!(
+            (
+                canvas.session().attach_count(),
+                canvas.session().is_removed(),
+                scene_view.disk_conflicted,
+                scene_view.disk_mtime_ns == file_time("b.excalidraw"),
+            ),
+            (1, false, false, true),
+            "the drawing's session: (attachments, removed, conflicted, holds its file's time)"
+        );
+    }
+
+    /// A copy whose live sources hold conflicts takes their files as they
+    /// are, and each source keeps its conflict and its text: a copy refuses
+    /// nothing for a source it could not write, documents and drawings
+    /// alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_of_conflicted_sources_takes_their_files_and_leaves_the_conflicts() {
+        let (_cfg, _root, state) = divert_app();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("to").unwrap();
+        let disk_scene = workspace.read_text("b.excalidraw").unwrap();
+        let seen = || {
+            let (doc_view, scene_view) = (
+                doc.session().http_read_view(),
+                canvas.session().http_read_view(),
+            );
+            (
+                (doc_view.disk_conflicted, doc_view.content),
+                (scene_view.disk_conflicted, scene_view.content),
+            )
+        };
+        let before = seen();
+        let body = json!({"op": "copy", "sources": ["n.md", "b.excalidraw"], "dest_dir": "to"})
+            .to_string();
+        let (status, answer) = http(&state, "POST", "/api/fs/transfer", &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            (
+                workspace.read_text("to/n.md").unwrap(),
+                workspace.read_text("to/b.excalidraw").unwrap(),
+            ),
+            ("theirs\n".to_string(), disk_scene),
+            "(the document's copy, the drawing's copy): the files as they were"
+        );
+        assert_eq!(
+            (seen(), before.0 .0, before.1 .0),
+            (before.clone(), true, true),
+            "(the sessions as they were, the document conflicted, the drawing conflicted)"
+        );
+        assert_eq!(doc.session().authority_view().0, "mine\n");
+    }
+
+    /// A copy holds its sources from before it reads their bytes until its
+    /// job ends. Paused inside its byte copy, the source's key has the copy
+    /// as its one user and the source is fenced; a delete of the source
+    /// answers 503 `path_busy`; a flusher tick leaves the source's newer
+    /// edit unwritten and owed. Once the copy ends no key or fence is left,
+    /// the next tick writes the edit, and the copy holds the text the source
+    /// held when the copy began.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_holds_its_sources_through_its_byte_copy() {
+        use chan_workspace::fs_ops::durability_hooks::{self, Op};
+        const SOURCE: &str = "held-by-its-copy.md";
+        let bound = std::time::Duration::from_secs(10);
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(SOURCE, "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, SOURCE, "win-1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        let session = std::sync::Arc::clone(page.session());
+        session.apply_replace("page", "one typed\n").unwrap();
+        // The copy's write of the bytes, paused where it publishes them in
+        // its stage; a publication in the root (the source's own write)
+        // passes.
+        let root_node = durability_hooks::node(root.path()).unwrap();
+        let (entered, at_bytes) = tokio::sync::oneshot::channel::<()>();
+        let entered = std::sync::Mutex::new(Some(entered));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let _paused = durability_hooks::observe(move |op| {
+            if let Op::Publish { dir, leaf } = op {
+                if *dir != root_node && leaf == SOURCE {
+                    if let Some(entered) = entered.lock().unwrap().take() {
+                        let _ = entered.send(());
+                        let _ = released.lock().unwrap().recv();
+                    }
+                }
+            }
+            Ok(())
+        });
+        let copying = tokio::spawn({
+            let state = state.clone();
+            let body = json!({"op": "copy", "sources": [SOURCE], "dest_dir": "to"}).to_string();
+            async move { http(&state, "POST", "/api/fs/transfer", &body).await }
+        });
+        tokio::time::timeout(bound, at_bytes)
+            .await
+            .expect("the copy reaches its byte copy")
+            .unwrap();
+        assert_eq!(
+            (
+                state.gate.test_users(SOURCE),
+                state.gate.fences().covers(SOURCE)
+            ),
+            (1, true),
+            "(the source key's users, the source fenced) inside the byte copy"
+        );
+        let (status, refused) = http(&state, "DELETE", &format!("/api/fs/{SOURCE}"), "").await;
+        assert_eq!(
+            (status, refused["code"].as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("path_busy")),
+            "a delete of the source: {refused}"
+        );
+        session.apply_replace("page", "one typed twice\n").unwrap();
+        // The last page leaves: the session's flush is owed now.
+        drop(page);
+        crate::path_gate::top_level(
+            state
+                .doc_sessions
+                .flush_pass(&workspace, &state.self_writes),
+        )
+        .await;
+        assert_eq!(
+            workspace.read_text(SOURCE).unwrap(),
+            "one typed\n",
+            "a tick inside the byte copy leaves the source as the copy found it"
+        );
+        release.send(()).unwrap();
+        let (status, answer) = tokio::time::timeout(bound, copying)
+            .await
+            .expect("the copy answers")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            (
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty()
+            ),
+            (0, true),
+            "(keys in use, no fence) once the copy ends"
+        );
+        crate::path_gate::top_level(
+            state
+                .doc_sessions
+                .flush_pass(&workspace, &state.self_writes),
+        )
+        .await;
+        assert_eq!(
+            (
+                workspace.read_text(SOURCE).unwrap(),
+                workspace.read_text(&format!("to/{SOURCE}")).unwrap(),
+            ),
+            ("one typed twice\n".to_string(), "one typed\n".to_string()),
+            "(the source after the next tick, the copy)"
         );
     }
 
@@ -19688,6 +20194,75 @@ mod text_safety_tests {
             assert_eq!(workspace.read_text("to/a.md").unwrap(), "theirs");
             assert_eq!(workspace.read_text("to/a copy.md").unwrap(), "same");
             assert_eq!(stale(), None);
+        }
+    }
+
+    /// A transfer plans its names again once, where one was taken by the time
+    /// it held them, and no more: a new name taken by the time it holds that
+    /// plan answers 503 `path_busy`, and nothing is moved or copied.
+    #[tokio::test]
+    async fn a_transfer_whose_new_name_is_taken_too_answers_path_busy_and_changes_nothing() {
+        for op in ["move", "copy"] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "same").unwrap();
+            workspace.create_dir("to").unwrap();
+            let held = [
+                ("to/a.md", state.gate.test_hold_key("to/a.md").await),
+                (
+                    "to/a copy.md",
+                    state.gate.test_hold_key("to/a copy.md").await,
+                ),
+            ];
+            let request = tokio::spawn({
+                let state = Arc::clone(&state);
+                let body = json!({"op": op, "sources": ["a.md"], "dest_dir": "to"}).to_string();
+                async move { http(&state, "POST", "/api/fs/transfer", &body).await }
+            });
+            let deadline = std::time::Duration::from_secs(10);
+            // Each plan's name is taken while the transfer waits for it.
+            for (name, key) in held {
+                tokio::time::timeout(deadline, async {
+                    while state.gate.test_users(name) < 2 {
+                        assert!(!request.is_finished(), "{op}: did not wait for {name}");
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{op}: the transfer never planned {name}"));
+                workspace.write_text(name, "theirs").unwrap();
+                drop(key);
+            }
+            let (status, body) = tokio::time::timeout(deadline, request)
+                .await
+                .expect("the transfer answers")
+                .unwrap();
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (StatusCode::SERVICE_UNAVAILABLE, Some("path_busy")),
+                "{op}: {body}"
+            );
+            let mut listed: Vec<String> = std::fs::read_dir(root.path().join("to"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            listed.sort();
+            assert_eq!(
+                (workspace.read_text("a.md").unwrap(), listed),
+                (
+                    "same".to_string(),
+                    vec!["a copy.md".to_string(), "a.md".to_string()]
+                ),
+                "{op}: (the source, the destination folder) after the refusal"
+            );
+            assert_eq!(
+                (
+                    state.gate.test_keys_in_use(),
+                    state.gate.fences().is_empty()
+                ),
+                (0, true),
+                "{op}: nothing is held after the refusal"
+            );
         }
     }
 

@@ -285,6 +285,20 @@ pub struct WorkspaceCell {
 /// pool always finds a thread.
 pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 
+/// What a mutation of a set of prefixes holds from its admission
+/// ([`AppState::admit_mutation`]) to its end: the keys of every path it may
+/// touch, the claim whose fences keep a new admission from adding a path
+/// under the prefixes, and the lease it hands to the session and history
+/// work it does on those paths. The claim goes first when it drops, then the
+/// keys and the tree.
+pub(crate) struct MutationPaths {
+    /// The paths whose keys the lease holds, sorted: the prefixes, and every
+    /// indexed history and live document and drawing at or under them.
+    pub(crate) keys: Vec<String>,
+    _claim: crate::doc_sessions::Claim,
+    pub(crate) lease: crate::path_gate::Lease,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]
@@ -343,6 +357,58 @@ impl AppState {
         } else {
             StateAccessError::Missing
         }
+    }
+
+    /// The sorted unique paths a mutation of `prefixes` must hold: the
+    /// prefixes themselves and every indexed history at or under them, as the
+    /// document index names them
+    /// ([`DocRegistry::indexed_paths`](crate::doc_sessions::DocRegistry::indexed_paths)),
+    /// and every live document and drawing at or under them. An index whose
+    /// inventory is incomplete is the error.
+    fn mutation_inventory(
+        &self,
+        prefixes: &[String],
+    ) -> Result<Vec<String>, chan_workspace::ChanError> {
+        let mut paths = self.doc_sessions.indexed_paths(prefixes)?;
+        for prefix in prefixes {
+            paths.extend(self.doc_sessions.paths_at_or_under(prefix));
+            paths.extend(self.scene_sessions.paths_at_or_under(prefix));
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Admit `op` to a mutation of `prefixes`, the one entry of every route
+    /// that creates, deletes, moves or transfers paths: the gate's mutation
+    /// admission
+    /// ([`PathGate::admit_mutation`](crate::path_gate::PathGate::admit_mutation))
+    /// over this tenant's inventory ([`Self::mutation_inventory`]), the
+    /// prefixes claimed in the document index over the histories it names. A
+    /// standing claim lets go of everything and the gate tries again until
+    /// the admission's deadline, where it answers busy. An inventory that
+    /// changed under the keys is planned again once, and a second change
+    /// answers busy at once. An inventory that fails is the admission's
+    /// failure.
+    pub(crate) async fn admit_mutation(
+        &self,
+        workspace: &Arc<Workspace>,
+        op: crate::path_gate::Op,
+        prefixes: &[String],
+    ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
+        let docs = &self.doc_sessions;
+        docs.ensure_inventory(workspace).await;
+        let inventory = || self.mutation_inventory(prefixes);
+        let claim = |_: &[String]| {
+            let indexed = docs.indexed_paths(prefixes)?;
+            docs.try_claim(prefixes, &indexed)
+        };
+        let admitted = self.gate.admit_mutation(op, None, inventory, claim).await?;
+        Ok(MutationPaths {
+            keys: admitted.keys,
+            _claim: admitted.claim,
+            lease: admitted.lease,
+        })
     }
 }
 

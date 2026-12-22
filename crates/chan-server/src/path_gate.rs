@@ -29,6 +29,26 @@
 //! The flusher's tick tries each path without waiting ([`PathGate::try_admit`])
 //! and leaves a busy one, its debt kept, to its next tick.
 //!
+//! An admission plans its keys at each attempt, and its plan may change once
+//! between attempts: each attempt's sorted keys are compared with the
+//! attempt's before, the first that differs is its one replan, and a second
+//! that differs answers [`Busy`] at once, before it takes the tree. An
+//! attempt whose plan is the one before's, met by contention at a key, a
+//! fence or its fence step, tries again on the pace until the deadline.
+//!
+//! A mutation of a set of prefixes (a create, a delete, a move, a transfer)
+//! is admitted in one order ([`PathGate::admit_mutation`]). It plans from its
+//! inventory, the sorted paths it must hold: the prefixes, and every indexed
+//! history and live document and drawing at or under them. With the tree and
+//! those keys held and no fence over them, it takes the inventory again and
+//! requires it equal, claims the prefixes without waiting, which raises
+//! their fences, takes the inventory a third time and requires it equal, and
+//! checks its life. A difference or a refused claim lets go of everything,
+//! the claim first, for the next attempt; an inventory or a claim that fails
+//! is the admission's failure, with nothing held. The tenant composes the
+//! inventory and the claim from its registries
+//! ([`crate::state::AppState::admit_mutation`]); the gate knows neither.
+//!
 //! Work on a session's path holds a lease that covers the path from before
 //! the session's `io_lock` to the end of its I/O, and comes by it one of two
 //! ways: admitted for the work, or under a lease its caller holds, which is
@@ -161,6 +181,24 @@ pub(crate) enum Refused<E> {
     Busy,
     /// The plan or the fence step failed; nothing is held.
     Failed(E),
+}
+
+/// What a mutation's admission hands back ([`PathGate::admit_mutation`]): its
+/// claim, the inventory whose keys it holds, and its lease. The claim goes
+/// first when it drops, then the keys and the tree.
+#[must_use]
+pub(crate) struct Mutation<C> {
+    pub(crate) claim: C,
+    /// The inventory, sorted: the keys the lease holds.
+    pub(crate) keys: Vec<String>,
+    pub(crate) lease: Lease,
+}
+
+/// `keys` in sorted unique order, the order an admission takes them in.
+fn sorted(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// Whether `path` is `prefix` or lies under it at a component boundary. The
@@ -311,6 +349,45 @@ impl PathGate {
         self.enter(op, cutoff, plan, fence).await
     }
 
+    /// Admit `op` to a mutation of a set of prefixes, in the order the module
+    /// doc gives: `inventory` names the paths the mutation must hold, and
+    /// `claim`, given them sorted, claims the prefixes over exactly those
+    /// paths without waiting, answering None where a claim stands in its way.
+    /// The admission plans from the inventory; with the tree and its keys
+    /// held and no fence over them it takes the inventory again, claims, and
+    /// takes the inventory a third time, and holds only where both equal its
+    /// plan. Otherwise it lets the claim go, then the keys and the tree, and
+    /// the next attempt plans again ([`Self::enter`]). An inventory or a
+    /// claim that fails is [`Refused::Failed`], with nothing held.
+    pub(crate) async fn admit_mutation<C, E>(
+        self: &Arc<Self>,
+        op: Op,
+        cutoff: Option<Instant>,
+        inventory: impl Fn() -> Result<Vec<String>, E>,
+        mut claim: impl FnMut(&[String]) -> Result<Option<C>, E>,
+    ) -> Result<Mutation<C>, Refused<E>> {
+        let unchanged = |keys: &[String]| inventory().map(|again| sorted(again) == keys);
+        let fence = |keys: &[String]| -> Result<Option<(C, Vec<String>)>, E> {
+            // Under the keys, before the claim: a path added or gone since
+            // the plan is planned again.
+            if !unchanged(keys)? {
+                return Ok(None);
+            }
+            let Some(claimed) = claim(keys)? else {
+                return Ok(None);
+            };
+            // After the claim: one added or gone meanwhile lets the claim go
+            // before the keys.
+            if !unchanged(keys)? {
+                drop(claimed);
+                return Ok(None);
+            }
+            Ok(Some((claimed, keys.to_vec())))
+        };
+        let (lease, (claim, keys)) = self.enter(op, cutoff, &inventory, fence).await?;
+        Ok(Mutation { claim, keys, lease })
+    }
+
     /// Admit `op` to `path` now, or not at all: the reaper's probe and the
     /// flusher's tick. The tree is taken before the gate's life is judged:
     /// while it is held shared no root fence changes the life, so the lease
@@ -398,13 +475,22 @@ impl PathGate {
         };
         let mut pace = tokio::time::interval_at(start + RETRY_PACE, RETRY_PACE);
         pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // The keys the attempt before planned, and whether the plan changed
+        // once already.
+        let mut last: Option<Vec<String>> = None;
+        let mut replanned = false;
         loop {
             #[cfg(test)]
             self.attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut keys = plan().map_err(Refused::Failed)?;
-            keys.sort_unstable();
-            keys.dedup();
+            let keys = sorted(plan().map_err(Refused::Failed)?);
+            if last.as_ref().is_some_and(|last| *last != keys) {
+                // A plan that keeps changing is not admitted by waiting.
+                if replanned {
+                    return Err(Refused::Busy);
+                }
+                replanned = true;
+            }
             let tree = tokio::time::timeout_at(deadline, Arc::clone(&self.tree).read_owned())
                 .await
                 .map_err(|_| Refused::Busy)?;
@@ -442,6 +528,7 @@ impl PathGate {
             }
             drop(held);
             drop(tree);
+            last = Some(keys);
             let next = tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => None,
@@ -1300,5 +1387,259 @@ mod tests {
             .await
             .expect("admitted");
         assert_eq!(lease.generation(), 1);
+    }
+
+    /// An admission's plan may change once between its attempts: one whose
+    /// first attempt met contention and whose plan then changed is admitted
+    /// on the changed keys.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_that_changes_once_is_admitted_on_the_changed_plan() {
+        let gate = PathGate::enabled();
+        let planned = AtomicUsize::new(0);
+        let plan = || {
+            let given: &[&str] = if planned.fetch_add(1, Ordering::SeqCst) == 0 {
+                &["a.md"]
+            } else {
+                &["b.md", "a.md"]
+            };
+            Ok::<_, Infallible>(keys(given))
+        };
+        let fenced = AtomicUsize::new(0);
+        let fence = |_: &[String]| {
+            let contended = fenced.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok::<_, Infallible>((!contended).then_some(()))
+        };
+        let (lease, ()) = top_level(gate.admit_fenced(Op::Delete, None, plan, fence))
+            .await
+            .expect("the changed plan admits");
+        assert_eq!(
+            (lease.keys(), planned.load(Ordering::SeqCst)),
+            (vec!["a.md", "b.md"], 2),
+            "(the keys held, the plans made)"
+        );
+    }
+
+    /// A plan that changes again after its one change answers busy at once,
+    /// at its third attempt and long before the deadline: the third attempt
+    /// takes neither the tree nor a key nor its fence step, and nothing is
+    /// held after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_that_changes_twice_answers_busy_at_its_third_attempt() {
+        let gate = PathGate::enabled();
+        let planned = AtomicUsize::new(0);
+        let plan = || {
+            let attempt = planned.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok::<_, Infallible>(vec![format!("{attempt}.md")])
+        };
+        let fenced = AtomicUsize::new(0);
+        let fence = |_: &[String]| {
+            fenced.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, Infallible>(None::<()>)
+        };
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let answer = top_level(gate.admit_fenced(Op::Delete, None, plan, fence)).await;
+        assert!(
+            matches!(answer, Err(Refused::Busy)),
+            "a second change answers busy"
+        );
+        assert_eq!(
+            (
+                gate.test_attempts() - before,
+                planned.load(Ordering::SeqCst),
+                fenced.load(Ordering::SeqCst),
+                start.elapsed(),
+            ),
+            (3, 3, 2, RETRY_PACE * 2),
+            "(attempts, plans, fence steps, the time it took): busy at the third attempt's \
+             tick"
+        );
+        assert_eq!(gate.test_keys_in_use(), 0);
+        assert!(gate.test_tree_free());
+    }
+
+    /// A mutation's inventory before any change.
+    const PLANNED: &[&str] = &["notes", "notes/a.md"];
+    /// The inventory once a path was added under the prefix.
+    const ADDED: &[&str] = &["notes", "notes/a.md", "notes/b.md"];
+    /// The inventory once another changed.
+    const CHANGED: &[&str] = &["notes", "notes/b.md"];
+
+    /// A fake inventory step: its answers in turn, the last one again once
+    /// they run out, counting its calls in `calls`.
+    fn inventory<'a>(
+        answers: &'a [Result<&'a [&'a str], &'static str>],
+        calls: &'a AtomicUsize,
+    ) -> impl Fn() -> Result<Vec<String>, &'static str> + 'a {
+        move || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            answers[call.min(answers.len() - 1)].map(keys)
+        }
+    }
+
+    /// A fake claim: the fence at `notes`, lowered when it drops.
+    struct Claimed(Arc<Fences>);
+
+    impl Drop for Claimed {
+        fn drop(&mut self) {
+            self.0.lower(&keys(&["notes"]));
+        }
+    }
+
+    /// A fake claim step: it raises the fence at `notes` in `gate`'s fences,
+    /// counting its calls in `claims`.
+    fn claim<'a>(
+        gate: &'a PathGate,
+        claims: &'a AtomicUsize,
+    ) -> impl FnMut(&[String]) -> Result<Option<Claimed>, &'static str> + 'a {
+        move |_| {
+            claims.fetch_add(1, Ordering::SeqCst);
+            Ok(gate
+                .fences()
+                .try_raise(&keys(&["notes"]))
+                .then(|| Claimed(Arc::clone(gate.fences()))))
+        }
+    }
+
+    /// Whether `gate` holds nothing: no key, no fence, not the tree.
+    fn holds_nothing(gate: &PathGate) -> bool {
+        gate.test_keys_in_use() == 0 && gate.fences().is_empty() && gate.test_tree_free()
+    }
+
+    /// A mutation whose inventory is the same under its keys and after its
+    /// claim is admitted: it holds the inventory's keys and the claim's
+    /// fence, having taken the inventory three times and claimed once, and
+    /// lets both go when it drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_whose_inventory_holds_still_is_admitted_with_its_claim() {
+        let gate = PathGate::enabled();
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let admitted = top_level(gate.admit_mutation(
+            Op::Delete,
+            None,
+            inventory(&[Ok(ADDED)], &calls),
+            claim(&gate, &claims),
+        ))
+        .await
+        .expect("an inventory that holds still admits");
+        assert_eq!(
+            (
+                admitted.keys.clone(),
+                admitted.lease.keys(),
+                calls.load(Ordering::SeqCst),
+                claims.load(Ordering::SeqCst),
+                gate.fences().covers("notes/c.md"),
+            ),
+            (keys(ADDED), ADDED.to_vec(), 3, 1, true),
+            "(the keys, the lease's keys, inventories taken, claims, the prefix fenced)"
+        );
+        drop(admitted);
+        assert!(holds_nothing(&gate), "the mutation lets everything go");
+    }
+
+    /// A mutation whose inventory differs under its keys claims nothing and
+    /// plans again from what it found, its one replan; one that differs
+    /// again answers busy at its third attempt, holding nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_whose_inventory_changes_under_its_keys_claims_nothing() {
+        let gate = PathGate::enabled();
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let before = gate.test_attempts();
+        // Each attempt plans from one inventory and finds the next under its
+        // keys.
+        let script = [Ok(PLANNED), Ok(ADDED), Ok(ADDED), Ok(CHANGED), Ok(CHANGED)];
+        let answer = top_level(gate.admit_mutation(
+            Op::Delete,
+            None,
+            inventory(&script, &calls),
+            claim(&gate, &claims),
+        ))
+        .await;
+        assert!(matches!(answer, Err(Refused::Busy)), "a second change");
+        assert_eq!(
+            (
+                claims.load(Ordering::SeqCst),
+                calls.load(Ordering::SeqCst),
+                gate.test_attempts() - before,
+            ),
+            (0, 5, 3),
+            "(claims, inventories taken, attempts)"
+        );
+        assert!(holds_nothing(&gate));
+    }
+
+    /// A mutation whose inventory differs after its claim lets the claim go
+    /// and plans again, its one replan; one that differs after its next
+    /// claim too answers busy at its third attempt, and no fence is left.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_whose_inventory_changes_after_its_claim_lets_the_claim_go() {
+        let gate = PathGate::enabled();
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let before = gate.test_attempts();
+        // Each attempt finds its plan under its keys and the next inventory
+        // after its claim.
+        let script = [
+            Ok(PLANNED),
+            Ok(PLANNED),
+            Ok(ADDED),
+            Ok(ADDED),
+            Ok(ADDED),
+            Ok(CHANGED),
+            Ok(CHANGED),
+        ];
+        let answer = top_level(gate.admit_mutation(
+            Op::Delete,
+            None,
+            inventory(&script, &calls),
+            claim(&gate, &claims),
+        ))
+        .await;
+        assert!(matches!(answer, Err(Refused::Busy)), "a second change");
+        assert_eq!(
+            (
+                claims.load(Ordering::SeqCst),
+                calls.load(Ordering::SeqCst),
+                gate.test_attempts() - before,
+            ),
+            (2, 7, 3),
+            "(claims, inventories taken, attempts): each claim let go before the next"
+        );
+        assert!(holds_nothing(&gate));
+    }
+
+    /// An inventory or a claim that fails is the mutation's failure, at
+    /// whichever step it fails, and nothing is held after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_whose_inventory_or_claim_fails_is_refused_holding_nothing() {
+        let gate = PathGate::enabled();
+        let failed: Result<&[&str], &str> = Err("no inventory");
+        for (step, script) in [
+            ("its plan", vec![failed]),
+            ("under its keys", vec![Ok(PLANNED), failed]),
+            ("after its claim", vec![Ok(PLANNED), Ok(PLANNED), failed]),
+        ] {
+            let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let answer = top_level(gate.admit_mutation(
+                Op::Move,
+                None,
+                inventory(&script, &calls),
+                claim(&gate, &claims),
+            ))
+            .await;
+            assert!(
+                matches!(answer, Err(Refused::Failed("no inventory"))),
+                "an inventory that fails at {step}"
+            );
+            assert!(holds_nothing(&gate), "an inventory that fails at {step}");
+        }
+        let calls = AtomicUsize::new(0);
+        let answer = top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(PLANNED)], &calls),
+            |_: &[String]| Err::<Option<Claimed>, _>("no claim"),
+        ))
+        .await;
+        assert!(matches!(answer, Err(Refused::Failed("no claim"))));
+        assert!(holds_nothing(&gate), "a claim that fails");
     }
 }
