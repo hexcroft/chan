@@ -8483,6 +8483,9 @@ impl DocSession {
     /// Decided before the slot and again under it, then the invalidation,
     /// then the commit, as [`Self::reload_from_disk`] says. A maybe-published
     /// intent captured over absence (`superseding`) goes with the commit.
+    /// Every page hears the conflict end where the session held one, then a
+    /// `flush` with no error where the session held a flush error, which ends
+    /// the one the pages were told, then `removed`.
     async fn reload_gone(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -8538,6 +8541,7 @@ impl DocSession {
                 return Resolution::Stale;
             }
             let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
+            let told_error = st.last_flush_error.is_some();
             st.flushed_mtime_ns = None;
             st.flushed_size = None;
             st.write_budget.set(TEXT_WRITE_LIMIT);
@@ -8546,6 +8550,13 @@ impl DocSession {
             st.clear_flush_failures();
             if was_conflicted {
                 let frame = ended_conflict_frame(None);
+                st.fan(&frame);
+            }
+            if told_error {
+                // A page keeps a flush error until a `flush` with none, and
+                // `removed` is not one: this one says the session is clean
+                // over no file, as an attach's answer says before `removed`.
+                let frame = flush_frame(&st);
                 st.fan(&frame);
             }
             st.fan(&serialize(&ServerFrame::Removed));
@@ -15537,7 +15548,10 @@ fn converged_locked(
 /// flusher resumes writing the authority under the observed token, which
 /// is adopted with the baseline left where it is ([`DocState::adopt_token`]),
 /// `disk` being the read's text, its line ends folded, and whether none
-/// was folded.
+/// was folded. Every page hears the conflict end and then a `flush` with no
+/// error, which says the session is dirty and ends any flush error the
+/// conflict told: the flusher's next write may never land to say so, as
+/// when another program writes the session's text first.
 fn restored_locked(
     st: &mut DocState,
     disk: Option<&(String, bool)>,
@@ -15553,6 +15567,8 @@ fn restored_locked(
     st.flush_now = true;
     st.clear_flush_failures();
     let frame = ended_conflict_frame(disk_stat.mtime_ns);
+    st.fan(&frame);
+    let frame = flush_frame(st);
     st.fan(&frame);
 }
 
@@ -21641,6 +21657,118 @@ mod tests {
         assert_eq!(frames.len(), 1, "no actor silently wins; the conflict fans");
         assert_eq!(frames[0]["type"], "conflict");
         assert_eq!(frames[0]["active"], true);
+    }
+
+    /// Enter a conflict over "external" inside a flush of "base typed" over
+    /// the baseline "base": the write the changed file refused parks the
+    /// read, and once the read has held, the next flush's refused write takes
+    /// it in as the conflict, and that flush, which then writes nothing,
+    /// latches the conflict's error and tells the page of it.
+    async fn conflict_entered_in_a_flush(
+        fx: &Fixture,
+    ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+        let (handle, mut frames) = attach(fx, "a.md", "w1", None).await;
+        drain(&mut frames);
+        handle
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, " typed"]]))],
+            )
+            .await
+            .unwrap();
+        drain(&mut frames);
+        fx.external_write("a.md", "external");
+        assert!(!flush_session(handle.session(), &fx.workspace, &fx.self_writes).await);
+        backdate_pending_fold(handle.session());
+        assert!(!flush_session(handle.session(), &fx.workspace, &fx.self_writes).await);
+        {
+            let st = handle.session().lock_state();
+            assert!(
+                matches!(st.session_state, SessionState::Conflicted(_)),
+                "fixture: the flush enters the conflict"
+            );
+            assert_eq!(
+                st.last_flush_error.as_deref(),
+                Some(CONFLICT_FLUSH_ERROR),
+                "fixture: the flush latches the conflict's error"
+            );
+        }
+        let heard = drain(&mut frames);
+        assert!(
+            heard.contains(&json!({"type": "flush", "dirty": true, "error": CONFLICT_FLUSH_ERROR})),
+            "fixture: the page hears the conflict's error: {heard:?}"
+        );
+        (handle, frames)
+    }
+
+    /// A reload over a file that went ends a conflict a flush entered, and
+    /// the error that flush told: the page hears the conflict end, a `flush`
+    /// with no error that ends the one it was told, and then the removal,
+    /// and the session keeps no error to say again to an attach.
+    #[tokio::test]
+    async fn a_reload_over_a_gone_file_ends_the_flush_error_of_its_conflict() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, mut frames) = conflict_entered_in_a_flush(&fx).await;
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        assert_eq!(
+            handle
+                .session()
+                .reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED
+                )
+                .await,
+            Resolution::Resolved
+        );
+        let heard = drain(&mut frames);
+        assert_eq!(
+            heard,
+            [
+                json!({"type": "conflict", "active": false}),
+                json!({"type": "flush", "dirty": false}),
+                json!({"type": "removed"}),
+            ],
+            "the page hears the conflict and its flush error end before the removal"
+        );
+        let st = handle.session().lock_state();
+        assert!(matches!(st.session_state, SessionState::Removed));
+        assert_eq!(st.last_flush_error, None);
+    }
+
+    /// A file written back to the baseline outside chan ends a conflict a
+    /// flush entered, and the error that flush told: the page hears the
+    /// conflict end and then a `flush` with no error, which says the session
+    /// is dirty and ends the error it was told, with no write of the
+    /// session's needed to land first.
+    #[tokio::test]
+    async fn a_conflict_restored_to_its_baseline_ends_the_flush_error_it_told() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, mut frames) = conflict_entered_in_a_flush(&fx).await;
+        fx.external_write("a.md", "base");
+        reconcile_session(handle.session(), &fx.workspace).await;
+        backdate_conflict_observation(handle.session());
+        fx.registry.reconcile_pending(&fx.workspace).await;
+        {
+            let st = handle.session().lock_state();
+            assert!(
+                matches!(st.session_state, SessionState::Dirty { .. }),
+                "fixture: the restore collapses the conflict to dirty"
+            );
+            assert_eq!(st.last_flush_error, None);
+        }
+        let heard = drain(&mut frames);
+        assert_eq!(
+            types(&heard),
+            ["conflict", "flush"],
+            "the page hears the conflict and its flush error end: {heard:?}"
+        );
+        assert_eq!(heard[0]["active"], false);
+        assert_eq!(heard[1]["dirty"], true);
+        assert!(heard[1].get("error").is_none(), "{heard:?}");
     }
 
     #[tokio::test]
