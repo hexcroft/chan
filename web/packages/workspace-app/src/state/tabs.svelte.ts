@@ -4056,15 +4056,15 @@ const openCaretClaims = new Map<string, symbol>();
 /// load names it, where the tab's own path says nothing of it.
 const tabLoadReopens = new Map<string, string>();
 
-/// Whether `t` holds a buffer that a load must not touch before its read is
-/// whole: text, a saved text, a file token, the unsaved mark, a missing
-/// state or the text of a load it installed, empty as that may be. A tab
-/// opened to load (a first open, a restored layout) holds none of these until
-/// its load installs them.
-function holdsBuffer(t: FileTab): boolean {
+/// Whether `t` holds a buffer of its own: text, a saved text, a file token, the unsaved mark or the text of a load it installed, empty as that may be. A tab opened to load (a first open, a restored layout) holds none of these until its load installs them, whether or not it was told meanwhile that its file is gone.
+function holdsOwnBuffer(t: FileTab): boolean {
   return t.content !== "" || t.saved !== "" || t.savedMtimeNs != null || t.savedMtime != null ||
-    t.authorityVersion != null || t.unresolvedLiveSave === true || t.fileMissing !== null ||
-    t.openedEmpty !== undefined;
+    t.authorityVersion != null || t.unresolvedLiveSave === true || t.openedEmpty !== undefined;
+}
+
+/// Whether `t` holds a buffer that a load must not touch before its read is whole: one of its own (`holdsOwnBuffer`) or a missing state.
+function holdsBuffer(t: FileTab): boolean {
+  return holdsOwnBuffer(t) || t.fileMissing !== null;
 }
 
 /// Whether `t` holds text the file is not known to have: text past the base
@@ -4189,7 +4189,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// marks nothing, and nothing of the tab is touched, neither its session nor
 /// a load that is reading the tab's own path.
 ///
-/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing, and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
+/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing where the tab holds a buffer of its own (one that holds none is read again where the file now is, `rekeyTabsForRename`), and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
 ///
 /// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
 ///
@@ -13435,10 +13435,13 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
 /// is kept unsaved, as a load that finds a file back under it keeps it
 /// (`fileBackUnderText`): a save meets the file as the write conflict, a
 /// session that takes the tab asks, and a close asks.
+///
+/// A tab with no buffer of its own (`holdsOwnBuffer`) stays missing, as one whose read failed stays failed: it holds none of the file the move brought, and without the state it would show an empty editor for a file nothing read. Its Re-open reads the file where the tab now is.
 export function clearMovedTabMissing(tabId: string): void {
   const found = findFileTabById(tabId);
   if (!found?.tab.fileMissing) return;
   const t = found.tab;
+  if (!holdsOwnBuffer(t)) return;
   const onlyCopy = holdsOnlyCopyText(t);
   t.fileMissing = null;
   if (onlyCopy) withholdLiveSave(t, MOVED_UNDER_TEXT_REASON);
@@ -14478,7 +14481,9 @@ export function rekeyTabsForRename(from: string, to: string): void {
       // A load the move itself cut short, by renaming before its read
       // arrived, is taken up where a load still reading is.
       const cut = loadsCutByOwnMove.delete(t.id);
-      if (t.loading || cut) followRenameWhileLoading(t, before, cut);
+      // So is a read still out for a tab with no buffer of its own, loading or not. A word that its file is gone stops such a tab reading as loading and ends no read, and the read of the path it left installs nothing once it answers (`loadTabContent`): left alone, the tab would show an empty editor for a file nothing read.
+      const unread = tabLoadControllers.has(t.id) && !holdsOwnBuffer(t);
+      if (t.loading || cut || unread) followRenameWhileLoading(t, before, cut);
     }
   }
 }
@@ -14503,6 +14508,11 @@ function followRenameWhileLoading(t: FileTab, before: string, cut = false): void
     return;
   }
   if (picked !== undefined) notify(ended);
+  // A tab with no buffer of its own starts over as its open did. A missing state it was given is a word about the path it left and guards no text, and a load counts it as a buffer to keep, so a read that then failed would leave an empty editor where the error belongs. Loading, the read is a first load again, which may finish under a close that froze the tab.
+  if (!holdsOwnBuffer(t)) {
+    t.fileMissing = null;
+    t.loading = true;
+  }
   void loadTabContent(t.id, t.path);
 }
 
