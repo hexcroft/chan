@@ -1380,12 +1380,20 @@ function fireGranted(l: Lifetime): void {
   }
 }
 
-/// Drops the loss evidence and the records no longer owed (`dropSettledLost`), then gives back each name that owes no record, for a lost run or one a reload threw away (`owedRuns`), and that the tab's replica does not act under, held or still asked for, whoever waits for it: a request for a name nothing needs any more would only keep the names behind it from their turn, and a caller that needs the name later asks again. With no replica to say what acts, a name a caller waits for is kept. Then it proves the records still owed under names held, and asks for the next name wanted.
+/// Drops the loss evidence and the records no longer owed (`dropSettledLost`), and proves the records still owed under names held. Then it gives back each name that owes no record, for a lost run or one a reload threw away (`owedRuns`), and that the tab's replica does not act under, held or still asked for, whoever waits for it: a request for a name nothing needs any more would only keep the names behind it from their turn, and a caller that needs the name later asks again. With no replica to say what acts, a name a caller waits for is kept. Then it asks for the next name wanted. The proofs come before the names are given back because nothing settles the names again where a proof leaves the tab nothing to store: a name whose record this turn proved goes in this turn, and the name behind it is asked for.
 function settleWants(l: Lifetime): void {
   if (l.ended || l.wants.size === 0) return;
   const r = replicaOfLifetime(l);
   if (r !== null) dropSettledLost(l, r);
-  const acting = r === null ? null : actingIds(r);
+  if (!doubtArmed() && pageLockManager() !== null) {
+    // A record owed for a resumed claim's id is proved under the hold the lifetime keeps for it.
+    for (const w of [...l.wants.values()]) if (w.record && (w.hold !== null || heldBy(l, w.id))) proveLost(l, w);
+    // A proof stores the tab's copy and tells the lifetime's listeners of it: one of them may have ended the lifetime.
+    if (l.ended) return;
+  }
+  // Read after the proofs: the store one of them triggered may have moved the replica.
+  const now = replicaOfLifetime(l);
+  const acting = now === null ? null : actingIds(now);
   for (const w of [...l.wants.values()]) {
     if (w.record || l.owedRuns.has(w.id)) continue;
     if (acting === null && w.granted.length > 0) continue;
@@ -1395,10 +1403,6 @@ function settleWants(l: Lifetime): void {
     w.hold?.release();
     l.wants.delete(w.id);
     tick(l.id);
-  }
-  if (!doubtArmed() && pageLockManager() !== null) {
-    // A record owed for a resumed claim's id is proved under the hold the lifetime keeps for it.
-    for (const w of [...l.wants.values()]) if (w.record && (w.hold !== null || heldBy(l, w.id))) proveLost(l, w);
   }
   advanceWants(l);
 }
