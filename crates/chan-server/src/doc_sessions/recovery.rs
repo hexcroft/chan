@@ -53,7 +53,7 @@ use chan_workspace::{
 use serde::{Deserialize, Serialize};
 
 use super::changes::utf16_len;
-use super::journal::{self, Intent, Judgement, RecordView, Replayed};
+use super::journal::{self, Intent, JudgedUpload, Judgement, RecordView, Replayed};
 use super::lineage;
 use crate::collab_sessions::RecoveryNotice;
 
@@ -148,7 +148,10 @@ pub(crate) struct RecoveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<String>,
     /// The intent a flush of a document holds as the record is written
-    /// ([`Intent`]); a drawing's record never carries one.
+    /// ([`Intent`]); a drawing's record never carries one. An intent that
+    /// carries a guard ([`JudgedUpload`]) is a judged publication's, in a
+    /// record of unwritten text that names a journal, or the mark of a
+    /// protected conflict, in a conflicted record whose authority it names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<Intent>,
 }
@@ -269,6 +272,31 @@ impl RecoveryRecord {
                 ));
             }
             _ => {}
+        }
+        if let Some(intent) = &self.intent {
+            let conflicted = matches!(self.lifecycle, RecoveryState::Conflicted { .. });
+            let unwritten = conflicted || matches!(self.lifecycle, RecoveryState::Dirty);
+            match intent.judged_upload {
+                None => {}
+                Some(JudgedUpload::Pending) if unwritten && self.journal.is_some() => {}
+                Some(JudgedUpload::Pending) => {
+                    return Err(ChanError::Io(
+                        "editor-session recovery carries a guarded intent in a record that holds \
+                         no unwritten text or names no journal"
+                            .into(),
+                    ));
+                }
+                Some(JudgedUpload::Held)
+                    if conflicted
+                        && intent.names(self.authority.version, &self.authority.content) => {}
+                Some(JudgedUpload::Held) => {
+                    return Err(ChanError::Io(
+                        "editor-session recovery carries a protected conflict's mark that does \
+                         not name a conflicted record's authority"
+                            .into(),
+                    ));
+                }
+            }
         }
         if self.authority.content.len() as u64 > self.authority.write_budget {
             return Err(ChanError::Io(
@@ -2344,7 +2372,8 @@ fn document_fits(record: &RecoveryRecord, budget: u64, authority: &str, baseline
 
 /// A document's `record` in the shape whose serialization is the longest a
 /// write of its texts can take, with both texts left empty: a journal id,
-/// an intent and a conflict present, and every number at its longest form.
+/// an intent and a conflict present, every number at its longest form and
+/// the intent's guard at its longest spelling.
 fn worst_frame(record: &RecoveryRecord) -> RecoveryRecord {
     let id = match &record.lifecycle {
         RecoveryState::Conflicted { conflict } if conflict.id.len() > WORST_CONFLICT_ID.len() => {
@@ -2382,6 +2411,7 @@ fn worst_frame(record: &RecoveryRecord) -> RecoveryRecord {
             version: u64::MAX,
             len: u64::MAX,
             sha256: "f".repeat(64),
+            judged_upload: Some(JudgedUpload::Pending),
         }),
     }
 }
@@ -2879,6 +2909,178 @@ mod tests {
             matches!(refused, ChanError::WriteTooLarge { limit: 1024, .. }),
             "{refused:?}"
         );
+    }
+
+    /// A guard is accepted only where it means something: `pending` in a
+    /// record of unwritten text (dirty or conflicted) that names a journal,
+    /// `held` in a conflicted record whose authority it names by version,
+    /// length and SHA-256. Any other record is one this reader cannot use,
+    /// at a write and at a read alike. An intent with no guard is accepted
+    /// in a record of any lifecycle.
+    #[test]
+    fn a_guard_is_accepted_only_where_its_record_gives_it_meaning() {
+        let id = || super::super::journal::new_id();
+        let conflict = || RecoveryState::Conflicted {
+            conflict: RecoveryConflict {
+                id: "doc-1".into(),
+                baseline_version: crate::disk_echo::content_hash("disk"),
+                disk_version: 7,
+                authority_version: 2,
+                disk_mtime_ns: None,
+            },
+        };
+        let with = |lifecycle: RecoveryState, journal: bool, intent: Intent| {
+            let mut made = record("local".into(), "disk".into(), 1024, lifecycle);
+            if journal {
+                made = made.with_journal(id());
+            }
+            made.intent = Some(intent);
+            made
+        };
+        let verdict = |made: &RecoveryRecord| {
+            made.validate_identity(RecoveryKind::Document, "a.md")
+                .map_err(|error| error.to_string())
+        };
+        let accepted = [
+            (
+                "pending, dirty",
+                with(RecoveryState::Dirty, true, Intent::pending(2, "local")),
+            ),
+            (
+                "pending, conflicted",
+                with(conflict(), true, Intent::pending(2, "local")),
+            ),
+            (
+                "pending below the head",
+                with(RecoveryState::Dirty, true, Intent::pending(1, "loca")),
+            ),
+            (
+                "held, conflicted",
+                with(conflict(), true, Intent::held(2, "local")),
+            ),
+            (
+                "plain, clean",
+                with(RecoveryState::Clean, false, Intent::of(2, "local")),
+            ),
+        ];
+        for (row, made) in &accepted {
+            assert_eq!(verdict(made), Ok(()), "{row}");
+        }
+        let refused = [
+            (
+                "pending, clean",
+                with(RecoveryState::Clean, true, Intent::pending(2, "local")),
+            ),
+            (
+                "pending, removed",
+                with(RecoveryState::Removed, true, Intent::pending(2, "local")),
+            ),
+            (
+                "pending, no journal",
+                with(RecoveryState::Dirty, false, Intent::pending(2, "local")),
+            ),
+            (
+                "held, dirty",
+                with(RecoveryState::Dirty, true, Intent::held(2, "local")),
+            ),
+            (
+                "held, clean",
+                with(RecoveryState::Clean, true, Intent::held(2, "local")),
+            ),
+            (
+                "held, another text",
+                with(conflict(), true, Intent::held(2, "other")),
+            ),
+            (
+                "held, another version",
+                with(conflict(), true, Intent::held(1, "local")),
+            ),
+            (
+                "held, not bound",
+                with(conflict(), true, Intent::held_unbound()),
+            ),
+        ];
+        for (row, made) in &refused {
+            let said = verdict(made).expect_err(row);
+            let why = if row.starts_with("pending") {
+                "editor-session recovery carries a guarded intent in a record that holds no \
+                 unwritten text or names no journal"
+            } else {
+                "editor-session recovery carries a protected conflict's mark that does not name \
+                 a conflicted record's authority"
+            };
+            assert!(said.ends_with(why), "{row}: {said}");
+        }
+
+        // At a write the record is not published, and at a read it is one
+        // the reader cannot use.
+        let (_config, _root, workspace) = fixture();
+        let held_dirty = &refused[3].1;
+        assert!(matches!(
+            store_reported(&workspace, held_dirty),
+            Outcome::NotDone(_)
+        ));
+        assert!(matches!(
+            read(&workspace, RecoveryKind::Document, "a.md"),
+            Ok(Stored::Missing)
+        ));
+        write_raw(&workspace, &serde_json::to_vec(held_dirty).unwrap());
+        assert!(matches!(
+            read(&workspace, RecoveryKind::Document, "a.md"),
+            Ok(Stored::Unusable(_))
+        ));
+        let held = &accepted[3].1;
+        assert!(matches!(
+            store_reported(&workspace, held),
+            Outcome::Done(())
+        ));
+        let Ok(Stored::Record(back)) = read(&workspace, RecoveryKind::Document, "a.md") else {
+            panic!("the held record reads back");
+        };
+        assert_eq!(back.intent, Some(Intent::held(2, "local")));
+    }
+
+    /// The worst shape a record is admitted in carries the intent's guard at
+    /// its longest spelling: a record that fits with a journal id, an intent
+    /// with no guard and a conflict, each at its longest, by fewer bytes than
+    /// the guard takes, is not admitted.
+    #[test]
+    fn the_worst_frame_counts_the_intents_guard_at_its_longest() {
+        let size = |record: &RecoveryRecord| serde_json::to_vec(record).unwrap().len() as u64;
+        let plain = record(String::new(), String::new(), 1024, RecoveryState::Dirty);
+        let worst = worst_frame(&plain);
+        let mut unguarded = worst.clone();
+        let guard = unguarded
+            .intent
+            .as_mut()
+            .and_then(|intent| intent.judged_upload.take());
+        assert_eq!(guard, Some(JudgedUpload::Pending));
+        let spelled = r#","judged_upload":"pending""#.len() as u64;
+        assert_eq!(size(&worst), size(&unguarded) + spelled);
+        assert!(
+            r#""pending""#.len() > r#""held""#.len(),
+            "pending is the longer spelling"
+        );
+
+        // Two copies of a text that fill the budget of the frame with no
+        // guard to the byte, or one short of it, each between its quotes: with
+        // the guard counted they do not fit.
+        let write_budget = 8 * 1024 * 1024;
+        let limit = record_budget(write_budget);
+        let room = limit + 4 - size(&unguarded) - 4;
+        let text = "a".repeat((room / 2) as usize);
+        let sized = record(text.clone(), text, write_budget, RecoveryState::Dirty);
+        let mut counter = SizeCounter {
+            bytes: 0,
+            budget: limit + 4,
+        };
+        assert!(
+            serde_json::to_writer(&mut counter, &unguarded).is_ok()
+                && serde_json::to_writer(&mut counter, &sized.authority.content).is_ok()
+                && serde_json::to_writer(&mut counter, &sized.baseline.content).is_ok(),
+            "the record fits its budget in the worst shape with no guard"
+        );
+        assert!(!fits(&sized), "and not with the guard counted");
     }
 
     /// A record an older release wrote, with neither a journal id nor an

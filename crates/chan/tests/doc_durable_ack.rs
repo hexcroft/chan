@@ -1385,6 +1385,180 @@ async fn lineage_a_same_stat_offline_edit_advances_once_across_kills() {
     .await;
 }
 
+/// Send `text` as a multipart upload that replaces [`DOC`] on the server at
+/// `endpoint`, and answer its status and its body, as JSON where it is JSON.
+async fn upload_replacing(endpoint: &Endpoint, text: &str) -> (u16, Value) {
+    const BOUNDARY: &str = "durable-ack-upload";
+    let token = endpoint
+        .token
+        .as_deref()
+        .map(|token| format!("?t={token}"))
+        .unwrap_or_default();
+    let url = format!(
+        "http://{}{}/api/fs/upload{token}",
+        endpoint.authority, endpoint.prefix
+    );
+    let body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{DOC}\r\n\
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+         filename=\"{DOC}\"\r\n\r\n{text}\r\n--{BOUNDARY}--\r\n"
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(FRAME_BOUND)
+        .build()
+        .expect("an HTTP client");
+    let response = client
+        .post(&url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .expect("POST the upload");
+    let status = response.status().as_u16();
+    let body = response.text().await.expect("the upload's answer");
+    // An answer that is not JSON is kept as its text, for a failure's words.
+    let answer = serde_json::from_str(&body).unwrap_or(Value::String(body));
+    (status, answer)
+}
+
+/// A replacing upload of the document's file that was answered 200 is in
+/// the store and in the file before its answer: a kill right after the
+/// answer loses nothing of it, and the restart serves the upload's text at
+/// the upload's version of the same history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_replacing_upload_answered_ok_survives_a_kill() {
+    bounded(1, async {
+        let mut run = Run::start().await;
+        let text = format!("{FIRST_TEXT}uploaded\n");
+        let (status, answer) = upload_replacing(&run.live.endpoint, &text).await;
+        assert_eq!(
+            (status, &answer["path"], &answer["size"]),
+            (200, &json!(DOC), &json!(text.len())),
+            "{answer}"
+        );
+        // The attached page hears the upload as its history's next version.
+        let heard = next_frame(&mut run.page.socket).await;
+        assert_eq!(
+            (
+                &heard["type"],
+                &heard["version"],
+                &heard["updates"][0]["clientID"]
+            ),
+            (&json!("updates"), &json!(0), &json!("$http")),
+            "{heard}"
+        );
+        run.page.epoch = heard["epoch"]
+            .as_str()
+            .expect("the update names its history")
+            .to_string();
+        run.page.version = 1;
+        run.page.text.clone_from(&text);
+        run.kill_server().await;
+        check_clean(&run, 1, &text);
+        let snapshot = run.restart(None).await;
+        assert_eq!(
+            (
+                run.page.version,
+                run.page.text.as_str(),
+                served_text(&snapshot)
+            ),
+            (1, text.as_str(), text.as_str()),
+            "the restart serves the upload's text at the upload's version"
+        );
+        run.end().await;
+        run.verdict(1);
+    })
+    .await;
+}
+
+/// Post `body` to the sync route of the server at `endpoint`: its status and
+/// its answer, as JSON where it is JSON.
+async fn sync(endpoint: &Endpoint, body: &Value) -> (u16, Value) {
+    let token = endpoint
+        .token
+        .as_deref()
+        .map(|token| format!("?t={token}"))
+        .unwrap_or_default();
+    let url = format!(
+        "http://{}{}/api/doc/sync{token}",
+        endpoint.authority, endpoint.prefix
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(FRAME_BOUND)
+        .build()
+        .expect("an HTTP client");
+    let response = client
+        .post(&url)
+        .json(body)
+        .send()
+        .await
+        .expect("POST the sync");
+    let status = response.status().as_u16();
+    let body = response.text().await.expect("the sync's answer");
+    // An answer that is not JSON is kept as its text, for a failure's words.
+    let answer = serde_json::from_str(&body).unwrap_or(Value::String(body));
+    (status, answer)
+}
+
+/// A push sent over the sync route and answered 200 is in the store before
+/// its answer: a kill right after the answer loses nothing of it, and a named
+/// attach of the same client at the version before the push hears the push
+/// as landed, its own entry on a resume and its number as the receipt on a
+/// reset, with nothing left to ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lineage_a_push_over_sync_answered_ok_survives_a_kill() {
+    bounded(1, async {
+        let mut run = Run::start().await;
+        let epoch = run.page.epoch.clone();
+        let edit = numbered(1, append_changes(FIRST_TEXT, "synced\n"));
+        let hash = Sha256::digest(FIRST_TEXT.as_bytes());
+        let (status, answer) = sync(
+            &run.live.endpoint,
+            &json!({
+                "path": DOC, "w": "durable-sync", "client": CLIENT_ID,
+                "epoch": epoch, "version": 0, "base_sha256": format!("{hash:x}"),
+                "push": {"type": "push", "version": 0, "epoch": epoch, "updates": [edit]},
+            }),
+        )
+        .await;
+        let frames = answer["frames"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            (
+                status,
+                frames.first(),
+                frames.last(),
+                frames
+                    .iter()
+                    .filter(|frame| frame["type"] == "error")
+                    .count()
+            ),
+            (
+                200,
+                Some(&json!({"type": "hello", "caps": ["durable-ack", "lineage"]})),
+                Some(&json!({"type": "push-ok", "version": 1, "epoch": epoch})),
+                0
+            ),
+            "{answer}"
+        );
+        run.kill_server().await;
+        run.reopen().await;
+        let text = format!("{FIRST_TEXT}synced\n");
+        let _resumed = run
+            .resume(&epoch, 0, FIRST_TEXT, std::slice::from_ref(&edit))
+            .await;
+        let query = named_base(&epoch, 0, FIRST_TEXT) + "&snapshot=1";
+        let page = run.reset(&query, "gap", json!(1), 1, &text).await;
+        assert_eq!(page.epoch, epoch);
+        run.end().await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lineage_legacy_unwritten_records_never_select_a_stale_clean_image() {
     // Stable recovery hashes for "hello" and the empty string.

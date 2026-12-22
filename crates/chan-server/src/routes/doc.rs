@@ -1,4 +1,5 @@
-//! Live co-editing document sessions: the `/api/doc/ws` WebSocket route.
+//! Live co-editing document sessions: the `/api/doc/ws` WebSocket route and
+//! its HTTP twin, `POST /api/doc/sync`.
 //!
 //! One duplex socket per (editor mount, document) attachment, modeled on
 //! the terminal route rather than the tenant-wide `/ws` broadcast: doc
@@ -20,6 +21,11 @@
 //! settle an unanswered push. Unnamed clients may still omit the epoch on
 //! a push.
 //!
+//! A page that cannot hold a socket runs one exchange of it over
+//! `POST /api/doc/sync`: one named attach, at most one push and, when
+//! asked, a flush, answered with the frames the socket would have sent, in
+//! its order, with no close.
+//!
 //! The frame enums below ARE the wire contract the SPA's docSync layer
 //! builds against; the serde tests in this module pin every tag, field
 //! name, and shape. Change a pin only together with the client.
@@ -30,17 +36,21 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::extract::State;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{Sink, SinkExt, Stream};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
 use crate::doc_sessions::{
-    AttachError, AttachRequest, DocAttachHandle, OutItem, PushError, RefusedPush, Resume,
+    forced_flush_frame, AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError,
+    RefusedPush, Resume,
 };
-use crate::extract::Query;
+use crate::error::{err, err_state};
+use crate::extract::{Json, Query};
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
 use crate::state::{AppState, StateAccessError};
@@ -147,6 +157,17 @@ pub(crate) struct PeerCursor {
 /// acknowledgement leaves a record that replays to the edit.
 const DURABLE_ACK: &str = "durable-ack";
 
+/// The word a `hello` names for numbered pushes settled by receipt: a named
+/// attach on a later socket hears what landed of the edits its client pushed
+/// before, its own entries on a resume and its last number as a snapshot's
+/// `landed`, and `POST /api/doc/sync` runs one exchange of the socket for a
+/// page that cannot hold one.
+const LINEAGE: &str = "lineage";
+
+/// What every document `hello` names, a socket's and a sync answer's, in
+/// this order.
+pub(crate) const CAPS: &[&str] = &[DURABLE_ACK, LINEAGE];
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerFrame {
@@ -156,10 +177,11 @@ pub(crate) enum ServerFrame {
     /// takes long to build or to send is not read as a dial that failed.
     ///
     /// `caps` names what the server promises of this socket: [`DURABLE_ACK`]
-    /// alone. A page that does not know the field reads `type` and ignores
-    /// it. A page that knows it takes a `hello` with no `caps`, or without
-    /// [`DURABLE_ACK`] in them, as one from a server that makes no such
-    /// promise: an older server's socket and a drawing's send such a `hello`.
+    /// and [`LINEAGE`] ([`CAPS`]). A page that does not know the field reads
+    /// `type` and ignores it. A page that knows it takes a `hello` with no
+    /// `caps`, or without a word it relies on, as one from a server that
+    /// makes no such promise: an older server's socket and a drawing's send
+    /// such a `hello`.
     #[serde(rename = "hello")]
     Hello { caps: &'static [&'static str] },
     /// Full document state: answers an attach without a usable
@@ -480,8 +502,11 @@ fn spawn_push(
     })
 }
 
-/// Tests can hold a push between the socket reading its frame and the task
-/// starting, until a deadline or a competing attach has passed.
+/// Holds a test sets, one per tenant root: the signal that the hold is
+/// reached, and its release. Tests hold a push between the socket reading
+/// its frame and the task starting, until a deadline or a competing attach
+/// has passed, and a sync exchange right after its attach and between the
+/// end of its attachment and its forced flush.
 #[cfg(test)]
 type PushTaskWaits = std::collections::HashMap<
     std::path::PathBuf,
@@ -496,6 +521,18 @@ type PushTaskWaits = std::collections::HashMap<
 static TEST_PUSH_TASK_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Test seam: holds of a sync exchange whose attachment has ended, before
+/// its forced flush, keyed by the tenant's root as [`PushTaskWaits`] are.
+#[cfg(test)]
+static TEST_FORCED_FLUSH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Test seam: holds of a sync exchange whose attach has just succeeded,
+/// keyed by the tenant's root as [`PushTaskWaits`] are.
+#[cfg(test)]
+static TEST_SYNC_ATTACH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Signal the read of the next push on this tenant, then wait for release.
 #[cfg(test)]
 fn test_wait_before_next_push_task(
@@ -504,10 +541,47 @@ fn test_wait_before_next_push_task(
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    test_hold_next(&TEST_PUSH_TASK_WAITS, root)
+}
+
+/// Signal the next sync exchange on this tenant that ends its attachment
+/// and is about to force its flush, then hold it there until released.
+#[cfg(test)]
+fn test_wait_before_next_forced_flush(
+    root: &std::path::Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    test_hold_next(&TEST_FORCED_FLUSH_WAITS, root)
+}
+
+/// Signal the next sync exchange on this tenant whose attach succeeds, then
+/// hold it there, attached, until released.
+#[cfg(test)]
+fn test_wait_after_next_sync_attach(
+    root: &std::path::Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    test_hold_next(&TEST_SYNC_ATTACH_WAITS, root)
+}
+
+/// Set a hold in `waits` for the tenant at `root`: the receiver hears when
+/// it is reached, and the sender lets it go.
+#[cfg(test)]
+fn test_hold_next(
+    waits: &std::sync::Mutex<PushTaskWaits>,
+    root: &std::path::Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let (signal, read) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
-    TEST_PUSH_TASK_WAITS
+    waits
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(root, (signal, released));
@@ -518,9 +592,30 @@ fn test_wait_before_next_push_task(
 /// taken once.
 #[cfg(test)]
 async fn wait_before_push_task(state: &AppState) {
+    wait_if_held(&TEST_PUSH_TASK_WAITS, state).await;
+}
+
+/// The hold [`test_wait_before_next_forced_flush`] set for `state`'s tenant,
+/// taken once.
+#[cfg(test)]
+async fn wait_before_forced_flush(state: &AppState) {
+    wait_if_held(&TEST_FORCED_FLUSH_WAITS, state).await;
+}
+
+/// The hold [`test_wait_after_next_sync_attach`] set for `state`'s tenant,
+/// taken once.
+#[cfg(test)]
+async fn wait_after_sync_attach(state: &AppState) {
+    wait_if_held(&TEST_SYNC_ATTACH_WAITS, state).await;
+}
+
+/// The hold `waits` has for `state`'s tenant, taken once: say it is reached,
+/// then wait until it is let go or dropped.
+#[cfg(test)]
+async fn wait_if_held(waits: &std::sync::Mutex<PushTaskWaits>, state: &AppState) {
     let root = std::fs::canonicalize(&state.workspace_root)
         .unwrap_or_else(|_| state.workspace_root.clone());
-    let taken = TEST_PUSH_TASK_WAITS
+    let taken = waits
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .remove(&root);
@@ -868,6 +963,357 @@ async fn doc_ws<S>(
     // detach grace and requests a prompt flush.
 }
 
+/// Body of `POST /api/doc/sync`: a socket's dial, named, at most one of its
+/// `push` frames, and whether to force a flush after them.
+#[derive(Debug, Deserialize)]
+pub struct SyncBody {
+    /// Workspace-relative POSIX path of the document.
+    path: String,
+    /// The window the attachment labels.
+    w: String,
+    /// The client the attachment is named for: an exchange settles as a
+    /// named socket's does.
+    client: String,
+    /// The page's client session, as a socket's dial names it. The exchange
+    /// ends with its request, so it holds no connection for one.
+    #[serde(rename = "h")]
+    _holder: Option<String>,
+    epoch: Option<String>,
+    version: Option<u64>,
+    base_sha256: Option<String>,
+    /// A hint of the file's time, as a socket's dial carries it: checked,
+    /// not used.
+    mtime_ns: Option<String>,
+    /// `1` asks for a snapshot.
+    snapshot: Option<u64>,
+    root: Option<String>,
+    draft_id: Option<String>,
+    /// One socket `push` frame, held raw: only its header, and that its
+    /// updates are an array, are read before the attach, and its updates are
+    /// decoded only after a resume.
+    push: Option<Box<RawValue>>,
+    #[serde(default)]
+    flush: bool,
+}
+
+/// What a sync's `push` says of itself before its updates are read.
+#[derive(Deserialize)]
+struct PushHeader {
+    #[serde(rename = "type")]
+    kind: String,
+    version: u64,
+    epoch: Option<String>,
+    /// The updates, required and an array: each element is skipped unread,
+    /// so none is decoded or kept here.
+    #[serde(rename = "updates")]
+    _updates: Vec<serde::de::IgnoredAny>,
+}
+
+impl SyncBody {
+    /// Why no exchange can start from this body, decided before the registry
+    /// is asked for anything, in this order: another file root, a snapshot
+    /// flag other than 1, half a base, a hash with no base, a time hint that
+    /// is not a non-negative 64-bit integer, a push beside a forced snapshot
+    /// or with no base, and a push that is not a `push` naming exactly the
+    /// request's base with an array of updates. The header, and that its
+    /// updates are an array, are all of the push read here: the updates are
+    /// decoded only after a resume.
+    fn refusal(&self) -> Option<&'static str> {
+        if self.draft_id.is_some() || !matches!(self.root.as_deref(), None | Some("workspace")) {
+            return Some(WORKSPACE_FILES_ONLY);
+        }
+        if self.snapshot.is_some_and(|flag| flag != 1) {
+            return Some("snapshot must be 1");
+        }
+        if self.epoch.is_some() != self.version.is_some() {
+            return Some("epoch and version name a base only together");
+        }
+        if self.base_sha256.is_some() && self.epoch.is_none() {
+            return Some("base_sha256 needs the base it hashes: epoch and version");
+        }
+        if self
+            .mtime_ns
+            .as_deref()
+            .is_some_and(|hint| !non_negative_i64(hint))
+        {
+            return Some("mtime_ns must be the decimal string of a non-negative 64-bit integer");
+        }
+        let push = self.push.as_deref()?;
+        if self.snapshot.is_some() {
+            return Some("a push cannot go with a forced snapshot");
+        }
+        let (Some(epoch), Some(version)) = (self.epoch.as_deref(), self.version) else {
+            return Some("a push needs the base it was made on: epoch and version");
+        };
+        // A struct also decodes from an array: only an object is a frame.
+        let header = Some(push.get())
+            .filter(|raw| raw.trim_start().starts_with('{'))
+            .and_then(|raw| serde_json::from_str::<PushHeader>(raw).ok());
+        match header {
+            Some(header)
+                if header.kind == "push"
+                    && header.version == version
+                    && header.epoch.as_deref() == Some(epoch) =>
+            {
+                None
+            }
+            _ => Some(
+                "push must be a push frame naming the request's epoch and version, with an array \
+                 of updates",
+            ),
+        }
+    }
+}
+
+/// Whether `text` is the decimal digits of a non-negative 64-bit integer.
+fn non_negative_i64(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) && text.parse::<i64>().is_ok()
+}
+
+/// What a sync with no answer is told: what it did is not known, and an
+/// attach of its client tells it.
+const SYNC_UNANSWERED: &str = "the document sync did not answer in time; what it did is not \
+     known, and an attach of the same client at the same base tells it";
+
+/// What a sync is told whose session closed as the server stopped, before
+/// its attachment ended: the close told the attachment nothing, so what the
+/// exchange did is not known, and an attach of its client tells it.
+const SYNC_CLOSED_AT_EXIT: &str = "the document session closed as the server stopped; what the \
+     sync did is not known, and an attach of the same client at the same base tells it";
+
+/// One exchange of a document socket over HTTP: `POST /api/doc/sync`. A body
+/// no exchange can start from is refused 400 before the registry is asked
+/// for anything ([`SyncBody::refusal`]). The exchange itself runs in a task
+/// of its own ([`sync_exchange`]), so a request its client drops, or whose
+/// answer is late, cancels nothing the exchange began: its attach, its push
+/// and its flush settle, and its attachment ends. The answer is owed within
+/// [`PUSH_ANSWER_LIMIT`] of the instant the body was read, as a socket owes a
+/// push's from the read of its frame; past it, and for a task that did not
+/// return, the route answers 503.
+pub async fn api_doc_sync(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SyncBody>,
+) -> Response {
+    doc_sync(state, body, PUSH_ANSWER_LIMIT).await
+}
+
+/// The sync route of [`api_doc_sync`], which owes its answer within
+/// `answer_limit` of the instant it is called, the body read by then, so a
+/// test can choose a bound.
+async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) -> Response {
+    let read = Instant::now();
+    if let Some(refusal) = body.refusal() {
+        return err(StatusCode::BAD_REQUEST, refusal.to_string());
+    }
+    let exchange = tokio::spawn(sync_exchange(state, body, read));
+    match tokio::time::timeout_at(read + answer_limit, exchange).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(failed)) => {
+            tracing::warn!(error = %failed, "a document sync's task did not return");
+            err(StatusCode::SERVICE_UNAVAILABLE, SYNC_UNANSWERED.to_string())
+        }
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, SYNC_UNANSWERED.to_string()),
+    }
+}
+
+/// The exchange of [`api_doc_sync`], in a socket's order: the `hello`, a dial
+/// the attach can never take refused before the workspace is looked at, the
+/// named attach and its answer, the push after a resume, the attachment
+/// ended and its frames taken, then the forced flush. A refusal a socket
+/// hears as an `error` frame is the answer's last frame; a missing workspace
+/// and a rotation a later attach of the same request can take are 503, and
+/// so is a session that a close at the process's exit took before the
+/// attachment ended, which tells the attachment nothing, neither `closed`
+/// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
+/// with nothing saying why.
+async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) -> Response {
+    state
+        .last_activity
+        .store(now_unix_secs(), Ordering::Relaxed);
+    let mut frames = vec![hello_frame()];
+    // An id is read only beside a version, as on the socket.
+    let resume = body.version.map(|version| Resume {
+        version,
+        epoch: body.epoch.as_deref(),
+    });
+    // A permanent refusal comes before the workspace's absence, which
+    // passes, as on the socket.
+    let request = match AttachRequest::wire(
+        resume,
+        Some(&body.client),
+        body.base_sha256.as_deref(),
+        body.snapshot.is_some(),
+    ) {
+        Ok(request) => request,
+        Err(e) => {
+            frames.push(error_frame(&e.to_string(), "attach-failed"));
+            return frames_answer(&frames);
+        }
+    };
+    let workspace = match state.try_workspace() {
+        Ok(workspace) => workspace,
+        Err(e) => return workspace_unavailable(&e),
+    };
+    let handle = match state
+        .doc_sessions
+        .attach_request(&workspace, &body.path, &body.w, request, &state.self_writes)
+        .await
+    {
+        Ok(handle) => handle,
+        // A rotation a later attach of the same request can take, blocked by
+        // a cause met once the attach settled the session's publication: the
+        // publication still unresolved or owed, the registry's freeze taken
+        // meanwhile, an intent standing in the repaired slot, or an owed
+        // look. No identity changed and nothing was registered. A freeze or a
+        // move's mark met at the attach's start, and a failed repair at
+        // arrival, are task failures, `attach-failed` below as on the socket.
+        Err(AttachError::Unsettled(sentence)) => {
+            return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
+        }
+        Err(e) => {
+            let reason = match e {
+                AttachError::RecordTooLarge => "doc-too-large",
+                _ => "attach-failed",
+            };
+            frames.push(error_frame(&e.to_string(), reason));
+            return frames_answer(&frames);
+        }
+    };
+    #[cfg(test)]
+    wait_after_sync_attach(&state).await;
+    // Only a forced flush reads the workspace past the attach.
+    let workspace = body.flush.then_some(workspace);
+    // A reset names no base the push was made on: the push is not tried. The
+    // raw push is let go here, decoded or skipped.
+    let decoded = body
+        .push
+        .take()
+        .filter(|_| handle.resumed())
+        .map(|raw| decode_push(&raw));
+    // The position of the push's answer in the attachment's stream.
+    let mut answered_at = None;
+    match decoded {
+        Some(Ok((version, epoch, updates))) => {
+            state
+                .last_activity
+                .store(now_unix_secs(), Ordering::Relaxed);
+            #[cfg(test)]
+            wait_before_push_task(&state).await;
+            // As a socket's push, given what the state answers for the
+            // workspace now.
+            let current = state.try_workspace();
+            let current = match current {
+                Ok(ref workspace) => Ok(workspace),
+                Err(e) => Err(e),
+            };
+            let pushed = handle
+                .push_wire_at(read.into_std(), current, version, epoch.as_deref(), updates)
+                .await;
+            match pushed {
+                Ok(position) => answered_at = Some(position),
+                Err(refused) => {
+                    let reason = push_error_reason(refused.error());
+                    // The state lock chooses whichever error ended this
+                    // attachment first.
+                    handle.error_close(error_frame(refused.told(), reason), 1008, reason);
+                }
+            }
+        }
+        Some(Err(message)) => {
+            handle.error_close(
+                error_frame(&message, "malformed-frame"),
+                1008,
+                "malformed-frame",
+            );
+        }
+        None => {}
+    }
+    let Ended {
+        items,
+        session,
+        live,
+    } = handle.end();
+    // The exchange is over where the session ended the attachment first, by
+    // a supersede, a rotation or a close, or where a terminal item ended its
+    // stream: no flush follows, as none would on the socket.
+    let mut over = !live;
+    let mut failed = false;
+    // Whether the stream says why it ended: a terminal item, or a close's
+    // `closed`.
+    let mut told = false;
+    for (position, item) in (1..).zip(items) {
+        match item {
+            OutItem::Frame(frame) => {
+                failed |= answered_at == Some(position) && frame_is(&frame, "push-failed");
+                told |= !live && frame_is(&frame, "closed");
+                frames.push(frame);
+            }
+            OutItem::ErrorClose { frame, .. } => {
+                frames.push(frame);
+                over = true;
+                told = true;
+                break;
+            }
+        }
+    }
+    // Only a close at the process's exit ends an attachment telling it
+    // nothing: what the exchange did is not known.
+    if !live && !told {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SYNC_CLOSED_AT_EXIT.to_string(),
+        );
+    }
+    // The attachment is gone, so no flush waits with one registered.
+    if let Some(workspace) = workspace.filter(|_| !over && !failed) {
+        #[cfg(test)]
+        wait_before_forced_flush(&state).await;
+        frames.push(forced_flush_frame(&session, &workspace, &state.self_writes).await);
+    }
+    frames_answer(&frames)
+}
+
+/// A sync's push decoded as a socket decodes a frame: its base and its
+/// updates, or the words of the socket's `malformed-frame`.
+fn decode_push(raw: &RawValue) -> Result<(u64, Option<String>, Vec<WireUpdate>), String> {
+    match serde_json::from_str::<ClientFrame>(raw.get()) {
+        Ok(ClientFrame::Push {
+            version,
+            epoch,
+            updates,
+        }) => Ok((version, epoch, updates)),
+        // The header says `push`, which decodes as no other frame.
+        Ok(_) => Err("invalid doc frame: a sync carries a push".to_string()),
+        Err(e) => Err(format!("invalid doc frame: {e}")),
+    }
+}
+
+/// The 503 of a sync that finds no workspace: a reset's or an import's hold
+/// as every route answers it, or none at all.
+fn workspace_unavailable(e: &StateAccessError) -> Response {
+    match e {
+        StateAccessError::Missing => err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        StateAccessError::Busy | StateAccessError::Reopening => err_state(e),
+    }
+}
+
+/// Whether `frame`, a serialized server frame, is of type `kind`.
+fn frame_is(frame: &str, kind: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Typed {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_str::<Typed>(frame).is_ok_and(|typed| typed.kind == kind)
+}
+
+/// `200 {"frames":[...]}`, each frame embedded as the JSON text it was
+/// serialized to, in order.
+fn frames_answer(frames: &[String]) -> Response {
+    let body = format!(r#"{{"frames":[{}]}}"#, frames.join(","));
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
 /// Map a rejected push onto the contract's `error.reason` values.
 fn push_error_reason(e: &PushError) -> &'static str {
     match e {
@@ -887,15 +1333,17 @@ fn push_error_reason(e: &PushError) -> &'static str {
     }
 }
 
-/// Send the opening `hello`, naming [`DURABLE_ACK`]. False when the peer is
-/// already gone. A frame that cannot be serialized falls back to a bare
-/// `hello`, which promises nothing.
+/// The opening `hello`, naming [`CAPS`]. A frame that cannot be serialized
+/// falls back to a bare `hello`, which promises nothing.
+fn hello_frame() -> String {
+    serde_json::to_string(&ServerFrame::Hello { caps: CAPS })
+        .unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string())
+}
+
+/// Send the opening `hello` ([`hello_frame`]). False when the peer is
+/// already gone.
 async fn send_hello<S: Sink<Message> + Unpin>(socket: &mut S) -> bool {
-    let hello = ServerFrame::Hello {
-        caps: &[DURABLE_ACK],
-    };
-    let frame = serde_json::to_string(&hello).unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string());
-    socket.send(Message::text(frame)).await.is_ok()
+    socket.send(Message::text(hello_frame())).await.is_ok()
 }
 
 /// Before registration there is no outbox. A failed dial sends the error
@@ -1073,7 +1521,7 @@ pub(crate) mod tests {
         }
 
         /// One document socket of the route on `a.md`, over a [`Pipe`].
-        struct Route {
+        pub(super) struct Route {
             page: mpsc::UnboundedSender<Message>,
             seen: mpsc::UnboundedReceiver<Seen>,
             ended: tokio::task::JoinHandle<()>,
@@ -1089,12 +1537,6 @@ pub(crate) mod tests {
                 first: Option<String>,
                 limit: Duration,
             ) -> Self {
-                let (page, from_page) = mpsc::unbounded_channel();
-                if let Some(frame) = first {
-                    let _ = page.send(Message::text(frame));
-                }
-                let (told, seen) = mpsc::unbounded_channel();
-                let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(credit)));
                 let query = DocQuery {
                     h: None,
                     path: "a.md".to_string(),
@@ -1107,6 +1549,30 @@ pub(crate) mod tests {
                     root: None,
                     draft_id: None,
                 };
+                Self::with_query(state, credit, first, query, limit)
+            }
+
+            /// Open the socket of a page that dials with `query`, over a
+            /// transport that takes every frame, `limit` its bound on an
+            /// answer.
+            pub(super) fn dial(state: &Arc<AppState>, query: DocQuery, limit: Duration) -> Self {
+                Self::with_query(state, TAKES_ALL, None, query, limit)
+            }
+
+            /// [`Route::open`], the page dialing with `query`.
+            fn with_query(
+                state: &Arc<AppState>,
+                credit: usize,
+                first: Option<String>,
+                query: DocQuery,
+                limit: Duration,
+            ) -> Self {
+                let (page, from_page) = mpsc::unbounded_channel();
+                if let Some(frame) = first {
+                    let _ = page.send(Message::text(frame));
+                }
+                let (told, seen) = mpsc::unbounded_channel();
+                let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(credit)));
                 let workspace = state.try_workspace().expect("the state's workspace");
                 let ended =
                     tokio::spawn(doc_ws(pipe, Arc::clone(state), Ok(workspace), query, limit));
@@ -1114,13 +1580,13 @@ pub(crate) mod tests {
             }
 
             /// Send a frame of the page. A socket that has ended reads none.
-            fn send(&self, frame: String) {
+            pub(super) fn send(&self, frame: String) {
                 let _ = self.page.send(Message::text(frame));
             }
 
             /// What the transport saw next, [`named`]; `none` when nothing
             /// came within [`WAIT`] or the socket ended.
-            async fn next(&mut self) -> String {
+            pub(super) async fn next(&mut self) -> String {
                 match tokio::time::timeout(WAIT, self.seen.recv()).await {
                     Ok(Some(seen)) => named(&seen),
                     _ => "none".to_string(),
@@ -1196,14 +1662,14 @@ pub(crate) mod tests {
         /// store, the record step of a first push: the stage says it is
         /// there, then waits until the hold is let go or dropped, within ten
         /// seconds.
-        struct StepHold {
+        pub(super) struct StepHold {
             entered: std::sync::mpsc::Receiver<()>,
             release: std::sync::mpsc::Sender<()>,
             _observing: stages::Observing,
         }
 
         impl StepHold {
-            fn new(state: &AppState) -> Self {
+            pub(super) fn new(state: &AppState) -> Self {
                 let workspace = state.try_workspace().expect("the state's workspace");
                 let root = workspace
                     .editor_sessions()
@@ -1239,11 +1705,11 @@ pub(crate) mod tests {
             /// Whether the step was reached within [`WAIT`]. It blocks the
             /// calling worker, so a test that asks runs on a multi-threaded
             /// runtime.
-            fn entered(&self) -> bool {
+            pub(super) fn entered(&self) -> bool {
                 tokio::task::block_in_place(|| self.entered.recv_timeout(WAIT).is_ok())
             }
 
-            fn release(&self) {
+            pub(super) fn release(&self) {
                 let _ = self.release.send(());
             }
         }
@@ -1570,7 +2036,7 @@ pub(crate) mod tests {
 
         /// The next thing the transport saw, as [`named`], with an error
         /// frame's reason; `none` when nothing came within [`WAIT`].
-        async fn next_with_reason(route: &mut Route) -> String {
+        pub(super) async fn next_with_reason(route: &mut Route) -> String {
             match tokio::time::timeout(WAIT, route.seen.recv()).await {
                 Ok(Some(Seen::Wrote(Message::Text(text)))) => {
                     let frame: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
@@ -2706,11 +3172,10 @@ pub(crate) mod tests {
     #[test]
     fn server_lifecycle_frames_pin_the_wire_shape() {
         assert_eq!(
-            enc(&ServerFrame::Hello {
-                caps: &[DURABLE_ACK]
-            }),
-            r#"{"type":"hello","caps":["durable-ack"]}"#
+            enc(&ServerFrame::Hello { caps: CAPS }),
+            r#"{"type":"hello","caps":["durable-ack","lineage"]}"#
         );
+        assert_eq!(hello_frame(), enc(&ServerFrame::Hello { caps: CAPS }));
         assert_eq!(enc(&ServerFrame::Removed), r#"{"type":"removed"}"#);
         assert_eq!(
             enc(&ServerFrame::Error {
@@ -2748,7 +3213,7 @@ pub(crate) mod tests {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    const HELLO: &str = r#"{"type":"hello","caps":["durable-ack"]}"#;
+    const HELLO: &str = r#"{"type":"hello","caps":["durable-ack","lineage"]}"#;
 
     /// The page's attach window: how long it waits for a socket's first
     /// frame before it counts the dial as failed.
@@ -2904,9 +3369,10 @@ pub(crate) mod tests {
     }
 
     /// A document socket's first frame is its `hello`, whose `caps` name
-    /// `durable-ack` and nothing else, and the frame carries no other field.
+    /// `durable-ack` then `lineage` and nothing else, and the frame carries
+    /// no other field.
     #[tokio::test]
-    async fn a_document_socket_opens_with_a_hello_whose_caps_are_durable_ack() {
+    async fn a_document_socket_opens_with_a_hello_whose_caps_are_durable_ack_and_lineage() {
         let (_cfg, _root, state) = note_state();
         let (address, server) = serve(state).await;
         let mut page = dial(address, "a.md").await;
@@ -2918,7 +3384,7 @@ pub(crate) mod tests {
         .expect("server frames are JSON");
         assert_eq!(
             first,
-            serde_json::json!({"type": "hello", "caps": ["durable-ack"]}),
+            serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
             "the first frame of a document socket, whole"
         );
         server.abort();
@@ -3231,8 +3697,14 @@ pub(crate) mod tests {
         (client, opening)
     }
 
+    /// A socket's dial of a lost base on the note refused `attach-failed`
+    /// with words holding `detail`, then closed: its error's whole message.
     #[cfg(unix)]
-    pub(crate) async fn refused_rotation(state: Arc<AppState>, epoch: &str, detail: &str) {
+    pub(crate) async fn refused_rotation(
+        state: Arc<AppState>,
+        epoch: &str,
+        detail: &str,
+    ) -> String {
         let (address, server) = serve(state).await;
         let query = format!(
             "client=c1&epoch={epoch}&version=1&snapshot=1&base_sha256={}",
@@ -3241,12 +3713,44 @@ pub(crate) mod tests {
         let (mut client, error) = open_note_with(address, &query).await;
         assert_eq!(error["type"], "error", "{error}");
         assert_eq!(error["reason"], "attach-failed", "{error}");
-        assert!(
-            error["message"].as_str().unwrap().contains(detail),
-            "{error}"
-        );
+        let message = error["message"].as_str().unwrap_or_default().to_string();
+        assert!(message.contains(detail), "{error}");
         assert_policy_close(&mut client, "attach-failed").await;
         server.abort();
+        message
+    }
+
+    /// Post `body` as JSON to `/api/doc/sync` through the tenant's whole
+    /// router: the status and the answer's body.
+    pub(crate) async fn post_sync(
+        state: &Arc<AppState>,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
+        post_sync_raw(state, Some("application/json"), body.to_string()).await
+    }
+
+    /// Post `body` to `/api/doc/sync` with `content_type`, or with no content
+    /// type: the status and the answer's body.
+    async fn post_sync_raw(
+        state: &Arc<AppState>,
+        content_type: Option<&str>,
+        body: String,
+    ) -> (axum::http::StatusCode, Value) {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::post("/api/doc/sync");
+        if let Some(content_type) = content_type {
+            request = request.header(axum::http::header::CONTENT_TYPE, content_type);
+        }
+        let response = crate::router(Arc::clone(state))
+            .oneshot(request.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer = serde_json::from_slice(&bytes).expect("the sync route answers JSON");
+        (status, answer)
     }
 
     async fn assert_push_refused(client: &mut Client, push: &Value, reason: &str) {
@@ -4551,5 +5055,1716 @@ pub(crate) mod tests {
              answer, a close, the other socket's update, the session's text)"
         );
         server.abort();
+    }
+
+    /// The HTTP twin of one socket exchange, `POST /api/doc/sync`, through
+    /// the tenant's whole router.
+    mod sync {
+        use super::*;
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        /// The frames of a sync's answer.
+        fn frames(answer: &Value) -> Vec<Value> {
+            answer["frames"].as_array().cloned().unwrap_or_default()
+        }
+
+        /// The types of `frames`, in order.
+        fn kinds(frames: &[Value]) -> Vec<String> {
+            frames
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
+        /// The hex SHA-256 of `text`, a named base's hash.
+        fn sha(text: &str) -> String {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+        }
+
+        /// The `hello` every exchange opens with.
+        fn hello() -> Value {
+            json!({"type": "hello", "caps": ["durable-ack", "lineage"]})
+        }
+
+        /// `body` with `field` set to `value`.
+        fn with(mut body: Value, field: &str, value: Value) -> Value {
+            body[field] = value;
+            body
+        }
+
+        /// A sync of client `c1` on the note, resumed at `version` of `epoch`
+        /// over `text`.
+        fn at(epoch: &str, version: u64, text: &str) -> Value {
+            json!({
+                "path": "a.md", "w": "win-1", "client": "c1",
+                "epoch": epoch, "version": version, "base_sha256": sha(text),
+            })
+        }
+
+        /// A push of client `c1` at `version` of `epoch`: one update numbered
+        /// `seq` of `changes`.
+        fn push(epoch: &str, version: u64, seq: u64, changes: Value) -> Value {
+            json!({
+                "type": "push", "version": version, "epoch": epoch,
+                "updates": [{"clientID": "c1", "seq": seq, "changes": changes}],
+            })
+        }
+
+        /// A first sync of client `c0` on the note: the id of its history and
+        /// its file's time.
+        async fn opened(state: &Arc<AppState>) -> (String, Value) {
+            let (status, answer) =
+                post_sync(state, json!({"path": "a.md", "w": "win-1", "client": "c0"})).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "fixture: the opening sync: {answer}"
+            );
+            let snapshot = frames(&answer)
+                .get(1)
+                .cloned()
+                .expect("fixture: a snapshot after the hello");
+            (epoch_of(&snapshot), snapshot["mtime_ns"].clone())
+        }
+
+        /// The note's text as its session holds it.
+        fn text(state: &AppState) -> String {
+            state
+                .doc_sessions
+                .get("a.md")
+                .expect("the note's session")
+                .http_read_view()
+                .content
+        }
+
+        /// A bound no held exchange runs out of: the answer limit of an
+        /// exchange a test holds, and the record deadline of a push a test
+        /// lets go late.
+        const HELD: Duration = Duration::from_secs(600);
+
+        /// The route's exchange of `body`, past the extractor, owing its
+        /// answer within `answer_limit`: the status and the answer's body.
+        async fn sync_within(
+            state: &Arc<AppState>,
+            body: Value,
+            answer_limit: Duration,
+        ) -> (StatusCode, Value) {
+            let body: SyncBody = serde_json::from_value(body).expect("fixture: a sync body");
+            let response = doc_sync(Arc::clone(state), body, answer_limit).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer = serde_json::from_slice(&bytes).expect("the sync route answers JSON");
+            (status, answer)
+        }
+
+        /// Whether `session` comes to hold `count` attachments within ten
+        /// seconds, for an exchange that tells nothing when it ends.
+        async fn attachments_reach(
+            session: &crate::doc_sessions::DocSession,
+            count: usize,
+        ) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while session.attach_count() != count {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            true
+        }
+
+        /// An attach alone is answered with what a socket opens with, the
+        /// `hello` and a named snapshot, and with `flush` the flush state
+        /// after them. The temporary attachment is gone by the answer, so a
+        /// second sync of the same client ends no attachment of the first.
+        #[tokio::test]
+        async fn an_attach_alone_answers_the_hello_and_a_snapshot_and_leaves_no_attachment() {
+            let (_cfg, _root, state) = note_state();
+            let attach = json!({"path": "a.md", "w": "win-1", "client": "c1"});
+            let (status, answer) = post_sync(&state, attach.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let first = frames(&answer);
+            let snapshot = first.get(1).cloned().unwrap_or_default();
+            let epoch = epoch_of(&snapshot);
+            assert_eq!(
+                first,
+                vec![
+                    hello(),
+                    json!({
+                        "type": "snapshot", "path": "a.md", "version": 0, "epoch": epoch,
+                        "doc": "one note\n", "dirty": false, "conflicted": false,
+                        "mtime_ns": snapshot["mtime_ns"], "size": 9, "cursors": [],
+                        "reset": "first", "landed": 0,
+                    }),
+                ],
+            );
+            assert!(snapshot["mtime_ns"].is_string(), "{snapshot}");
+            let session = state
+                .doc_sessions
+                .get("a.md")
+                .expect("the sync loads the note");
+            assert_eq!(
+                session.attach_count(),
+                0,
+                "the first sync's attachment is gone"
+            );
+            let (status, answer) = post_sync(&state, with(attach, "flush", json!(true))).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let second = frames(&answer);
+            assert_eq!(kinds(&second), ["hello", "snapshot", "flush"], "{answer}");
+            assert_eq!(
+                second[2],
+                json!({"type": "flush", "dirty": false, "mtime_ns": snapshot["mtime_ns"], "size": 9}),
+            );
+            assert_eq!(
+                session.attach_count(),
+                0,
+                "the second sync's attachment is gone"
+            );
+        }
+
+        /// A push at the head is attempted after the resume's answer: the
+        /// `updates` it opens with, the conflict and flush state, then the
+        /// push's own echo and its `push-ok`. The push's number is the
+        /// client's receipt, and with `flush` the last frame is the flush
+        /// that wrote it.
+        #[tokio::test]
+        async fn a_push_at_the_head_is_answered_after_the_resume_and_its_echo() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, token) = opened(&state).await;
+            let edit = push(&epoch, 0, 1, json!([9, [0, "x"]]));
+            let body = with(at(&epoch, 0, "one note\n"), "push", edit.clone());
+            let (status, answer) = post_sync(&state, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(
+                frames(&answer),
+                vec![
+                    hello(),
+                    json!({"type": "updates", "version": 0, "epoch": epoch, "updates": []}),
+                    json!({"type": "conflict", "active": false}),
+                    json!({"type": "flush", "dirty": false, "mtime_ns": token, "size": 9}),
+                    json!({"type": "updates", "version": 0, "epoch": epoch, "updates": edit["updates"]}),
+                    json!({"type": "push-ok", "version": 1, "epoch": epoch}),
+                ],
+            );
+            let reset = with(at(&epoch, 1, "one note\nx"), "snapshot", json!(1));
+            let (status, answer) = post_sync(&state, reset).await;
+            let snapshot = frames(&answer).get(1).cloned().unwrap_or_default();
+            assert_eq!(
+                (
+                    status,
+                    &snapshot["reset"],
+                    &snapshot["landed"],
+                    &snapshot["version"]
+                ),
+                (StatusCode::OK, &json!("gap"), &json!(1), &json!(1)),
+                "the receipt names the push's number: {answer}"
+            );
+            let next = push(&epoch, 1, 2, json!([10, [0, "y"]]));
+            let body = with(
+                with(at(&epoch, 1, "one note\nx"), "push", next),
+                "flush",
+                json!(true),
+            );
+            let (status, answer) = post_sync(&state, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "updates", "push-ok", "flush"],
+                "{answer}"
+            );
+            assert_eq!(
+                heard[3]["dirty"], true,
+                "the resume's flush state: {answer}"
+            );
+            assert_eq!(
+                (
+                    &heard[6]["dirty"],
+                    &heard[6]["size"],
+                    heard[6]["mtime_ns"].is_string()
+                ),
+                (&json!(false), &json!(11), true),
+                "the forced flush: {answer}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                "one note\nxy"
+            );
+        }
+
+        /// A push a peer's commit made stale is answered `push-stale` and none
+        /// of it is taken. Neither a stale push nor a reset answer keeps the
+        /// forced flush from following.
+        #[tokio::test]
+        async fn a_stale_push_and_a_reset_answer_are_still_followed_by_the_forced_flush() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            peer.push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![UpdateJson {
+                    client_id: "p".to_string(),
+                    changes: serde_json::from_value(json!([9, [0, "y"]])).unwrap(),
+                }],
+            )
+            .await
+            .expect("fixture: the peer's push commits");
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let (status, answer) = post_sync(&state, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                [
+                    "hello",
+                    "updates",
+                    "conflict",
+                    "flush",
+                    "push-stale",
+                    "flush"
+                ],
+                "{answer}"
+            );
+            assert_eq!(heard[1]["updates"][0]["clientID"], "p", "{answer}");
+            assert_eq!(
+                heard[4],
+                json!({"type": "push-stale", "version": 1, "epoch": epoch})
+            );
+            assert_eq!(heard[5]["dirty"], false, "{answer}");
+            assert_eq!(text(&state), "one note\ny");
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                "one note\ny"
+            );
+            for (what, body, reset) in [
+                (
+                    "another history",
+                    at(ANOTHER_EPOCH, 0, "one note\n"),
+                    "lineage",
+                ),
+                (
+                    "a forced snapshot at the head",
+                    with(at(&epoch, 1, "one note\ny"), "snapshot", json!(1)),
+                    "gap",
+                ),
+            ] {
+                let (status, answer) = post_sync(&state, with(body, "flush", json!(true))).await;
+                let heard = frames(&answer);
+                assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+                assert_eq!(kinds(&heard), ["hello", "snapshot", "flush"], "{what}");
+                assert_eq!(heard[1]["reset"], reset, "{what}: {answer}");
+                assert_eq!(heard[2]["dirty"], false, "{what}: {answer}");
+            }
+        }
+
+        /// A body no exchange can start from is refused 400 before the
+        /// registry is asked for its path: no session loads, where the same
+        /// attach without the refused field loads one.
+        #[tokio::test]
+        async fn a_body_no_exchange_starts_from_is_refused_400_before_the_registry_is_asked() {
+            let (_cfg, _root, state) = note_state();
+            let attach = json!({"path": "a.md", "w": "win-1", "client": "c1"});
+            let base = at(ANOTHER_EPOCH, 0, "one note\n");
+            let head = push(ANOTHER_EPOCH, 0, 1, json!([9, [0, "x"]]));
+            for (what, body) in [
+                ("another root", with(attach.clone(), "root", json!("draft"))),
+                ("a draft id", with(attach.clone(), "draft_id", json!("d1"))),
+                (
+                    "a draft id beside the workspace root",
+                    with(
+                        with(attach.clone(), "root", json!("workspace")),
+                        "draft_id",
+                        json!("d1"),
+                    ),
+                ),
+                ("snapshot 2", with(attach.clone(), "snapshot", json!(2))),
+                ("snapshot 0", with(attach.clone(), "snapshot", json!(0))),
+                (
+                    "an epoch alone",
+                    with(attach.clone(), "epoch", json!(ANOTHER_EPOCH)),
+                ),
+                ("a version alone", with(attach.clone(), "version", json!(0))),
+                (
+                    "a hash alone",
+                    with(attach.clone(), "base_sha256", json!(sha("one note\n"))),
+                ),
+                (
+                    "a hash beside a version alone",
+                    with(
+                        with(attach.clone(), "version", json!(0)),
+                        "base_sha256",
+                        json!(sha("one note\n")),
+                    ),
+                ),
+                (
+                    "a negative time",
+                    with(attach.clone(), "mtime_ns", json!("-1")),
+                ),
+                (
+                    "a time past a 64-bit integer",
+                    with(attach.clone(), "mtime_ns", json!("9223372036854775808")),
+                ),
+                (
+                    "a time with a sign",
+                    with(attach.clone(), "mtime_ns", json!("+1")),
+                ),
+                ("an empty time", with(attach.clone(), "mtime_ns", json!(""))),
+                (
+                    "a fractional time",
+                    with(attach.clone(), "mtime_ns", json!("1.5")),
+                ),
+                (
+                    "a push beside a forced snapshot",
+                    with(
+                        with(base.clone(), "snapshot", json!(1)),
+                        "push",
+                        head.clone(),
+                    ),
+                ),
+                (
+                    "a push with no base",
+                    with(attach.clone(), "push", head.clone()),
+                ),
+            ] {
+                let (status, answer) = post_sync(&state, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+                assert!(
+                    answer["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                    "{what}: {answer}"
+                );
+                assert!(
+                    state.doc_sessions.get("a.md").is_none(),
+                    "{what}: the registry was asked for the path"
+                );
+            }
+            let (status, answer) = post_sync(
+                &state,
+                with(attach, "mtime_ns", json!("1700000000000000000")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(
+                state.doc_sessions.get("a.md").is_some(),
+                "fixture: the attach the refusals stand for loads the note"
+            );
+        }
+
+        /// A push whose header names another base, another frame or no frame
+        /// at all is refused 400 before the attach, here one whose base is
+        /// above the head, which would rotate the history: it does not. The
+        /// same request with the request's own header rotates it, and the
+        /// push is skipped on that reset.
+        #[tokio::test]
+        async fn a_push_header_off_the_requests_base_is_refused_400_before_a_lost_base_rotates() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let lost = at(&epoch, 5, "one note\n");
+            let head = push(&epoch, 5, 1, json!([9, [0, "x"]]));
+            let mut no_epoch = head.clone();
+            no_epoch.as_object_mut().unwrap().remove("epoch");
+            let mut no_type = head.clone();
+            no_type.as_object_mut().unwrap().remove("type");
+            for (what, header) in [
+                ("another version", with(head.clone(), "version", json!(4))),
+                (
+                    "another epoch",
+                    with(head.clone(), "epoch", json!(ANOTHER_EPOCH)),
+                ),
+                ("no epoch", no_epoch),
+                ("another type", with(head.clone(), "type", json!("pull"))),
+                ("no type", no_type),
+                (
+                    "a version as a string",
+                    with(head.clone(), "version", json!("5")),
+                ),
+                ("an array", json!(["push", 5, epoch])),
+                ("a string", json!("push")),
+                ("a number", json!(5)),
+            ] {
+                let (status, answer) = post_sync(&state, with(lost.clone(), "push", header)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+                assert_eq!(session.epoch(), epoch, "{what}: the history rotated");
+            }
+            assert_eq!(session.attach_count(), 0);
+            let (status, answer) = post_sync(&state, with(lost, "push", head)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(kinds(&heard), ["hello", "snapshot"], "{answer}");
+            assert_eq!(heard[1]["reset"], "lost", "{answer}");
+            assert_ne!(session.epoch(), epoch, "fixture: the lost base rotates");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// Pushes of client `c1` at `version` of `epoch` whose `updates` is
+        /// not an array, each named: missing, null, a string, an object and a
+        /// number.
+        fn updates_not_an_array(epoch: &str, version: u64) -> Vec<(&'static str, Value)> {
+            let head = push(epoch, version, 1, json!([9, [0, "x"]]));
+            let mut missing = head.clone();
+            missing.as_object_mut().unwrap().remove("updates");
+            vec![
+                ("no updates", missing),
+                ("null updates", with(head.clone(), "updates", Value::Null)),
+                ("a string", with(head.clone(), "updates", json!("bad"))),
+                ("an object", with(head.clone(), "updates", json!({}))),
+                ("a number", with(head, "updates", json!(7))),
+            ]
+        }
+
+        /// A push whose `updates` is not an array is refused 400 before the
+        /// attach: at a base above the head, which would rotate the history,
+        /// it does not, and at the head a live attachment of the same client,
+        /// which the attach would supersede, stands.
+        #[tokio::test]
+        async fn a_push_whose_updates_are_not_an_array_is_refused_400_before_a_lost_base_rotates() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let live = state
+                .doc_sessions
+                .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
+                .await
+                .unwrap();
+            for (base, version) in [("a lost base", 5), ("the head", 0)] {
+                for (what, header) in updates_not_an_array(&epoch, version) {
+                    let body = with(at(&epoch, version, "one note\n"), "push", header);
+                    let (status, answer) = post_sync(&state, body).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{base}, {what}: {answer}");
+                    assert_eq!(
+                        session.epoch(),
+                        epoch,
+                        "{base}, {what}: the history rotated"
+                    );
+                }
+            }
+            assert!(!live.terminated(), "the live attachment was ended");
+            assert_eq!(session.attach_count(), 1, "the live attachment's alone");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// A push whose `updates` is not an array, on a path no session holds,
+        /// is refused 400 before the registry is asked for the path: none
+        /// loads.
+        #[tokio::test]
+        async fn a_push_whose_updates_are_not_an_array_is_refused_400_and_loads_no_session() {
+            let (_cfg, _root, state) = note_state();
+            for (what, header) in updates_not_an_array(ANOTHER_EPOCH, 0) {
+                let body = with(at(ANOTHER_EPOCH, 0, "one note\n"), "push", header);
+                let (status, answer) = post_sync(&state, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+                assert!(
+                    state.doc_sessions.get("a.md").is_none(),
+                    "{what}: the registry was asked for the path"
+                );
+            }
+        }
+
+        /// The check before the attach reads that `updates` is an array, not
+        /// what it holds: a push whose one element is no update passes it,
+        /// ends a resume's answer with `malformed-frame` and no flush, and is
+        /// skipped undecoded on a reset.
+        #[tokio::test]
+        async fn a_push_whose_updates_array_holds_no_update_passes_the_check_before_the_attach() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let undecodable = |epoch: &str| {
+                with(
+                    push(epoch, 0, 1, json!([9, [0, "x"]])),
+                    "updates",
+                    json!([7]),
+                )
+            };
+            let resume = with(
+                with(at(&epoch, 0, "one note\n"), "push", undecodable(&epoch)),
+                "flush",
+                json!(true),
+            );
+            let (status, answer) = post_sync(&state, resume).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "error"],
+                "{answer}"
+            );
+            assert_eq!(heard[4]["reason"], "malformed-frame", "{answer}");
+            let reset = with(
+                at(ANOTHER_EPOCH, 0, "one note\n"),
+                "push",
+                undecodable(ANOTHER_EPOCH),
+            );
+            let (status, answer) = post_sync(&state, reset).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(kinds(&heard), ["hello", "snapshot"], "{answer}");
+            assert_eq!(heard[1]["reset"], "lineage", "{answer}");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// The framework's refusals of a body stand: a field of the wrong type
+        /// or a missing one 422, a body that is not JSON 400, and another media
+        /// type or none 415.
+        #[tokio::test]
+        async fn a_mistyped_body_is_refused_422_one_not_json_400_another_media_type_415() {
+            let (_cfg, _root, state) = note_state();
+            let attach = json!({"path": "a.md", "w": "win-1", "client": "c1"});
+            for (what, body) in [
+                (
+                    "a time as a number",
+                    with(attach.clone(), "mtime_ns", json!(1)),
+                ),
+                (
+                    "flush as a string",
+                    with(attach.clone(), "flush", json!("true")),
+                ),
+                (
+                    "a version as a string",
+                    with(attach.clone(), "version", json!("0")),
+                ),
+                (
+                    "a snapshot as a string",
+                    with(attach.clone(), "snapshot", json!("1")),
+                ),
+                ("a holder as a number", with(attach.clone(), "h", json!(1))),
+                ("no client", json!({"path": "a.md", "w": "win-1"})),
+                ("no window", json!({"path": "a.md", "client": "c1"})),
+            ] {
+                let (status, answer) = post_sync(&state, body).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {answer}");
+            }
+            for (what, content_type, body, refused) in [
+                (
+                    "not JSON",
+                    Some("application/json"),
+                    "{".to_string(),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "another media type",
+                    Some("text/plain"),
+                    attach.to_string(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ),
+                (
+                    "no media type",
+                    None,
+                    attach.to_string(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ),
+            ] {
+                let (status, answer) = post_sync_raw(&state, content_type, body).await;
+                assert_eq!(status, refused, "{what}: {answer}");
+            }
+            assert!(state.doc_sessions.get("a.md").is_none());
+        }
+
+        /// The route's body limit is 64 MiB, inclusive: an attach padded to
+        /// exactly that length with JSON whitespace is taken, and one byte
+        /// more is refused 413.
+        #[tokio::test]
+        async fn a_body_of_64_mib_is_taken_and_one_byte_more_is_refused_413() {
+            const LIMIT: usize = 64 * 1024 * 1024;
+            let (_cfg, _root, state) = note_state();
+            let padded = |len: usize| {
+                let head = r#"{"path":"a.md","w":"win-1","client":"c1""#;
+                format!("{head}{}}}", " ".repeat(len - head.len() - 1))
+            };
+            let at_limit = padded(LIMIT);
+            assert_eq!(at_limit.len(), LIMIT, "fixture: the body's length");
+            let (status, answer) = post_sync_raw(&state, Some("application/json"), at_limit).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(kinds(&frames(&answer)), ["hello", "snapshot"], "{answer}");
+            let past = padded(LIMIT + 1);
+            assert_eq!(past.len(), LIMIT + 1, "fixture: the body's length");
+            let (status, answer) = post_sync_raw(&state, Some("application/json"), past).await;
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "the request body is too large"})
+                )
+            );
+        }
+
+        /// On a resume, a push whose changes break the grammar ends the answer
+        /// with `malformed-frame`, in the socket's words, and one whose number
+        /// is invalid with `bad-seq`; no flush follows either and nothing is
+        /// taken. On a reset the push is skipped undecoded.
+        #[tokio::test]
+        async fn a_malformed_or_misnumbered_push_ends_the_answer_with_its_error_and_no_flush() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let resume = with(at(&epoch, 0, "one note\n"), "flush", json!(true));
+            for (what, seq, line, reason) in [
+                (
+                    "a line feed in an insert",
+                    json!(1),
+                    "x\ny",
+                    "malformed-frame",
+                ),
+                (
+                    "a carriage return in an insert",
+                    json!(1),
+                    "x\ry",
+                    "malformed-frame",
+                ),
+                ("a number of zero", json!(0), "x", "bad-seq"),
+                ("a number as a string", json!("1"), "x", "bad-seq"),
+            ] {
+                let header = json!({
+                    "type": "push", "version": 0, "epoch": epoch,
+                    "updates": [{"clientID": "c1", "seq": seq, "changes": [9, [0, line]]}],
+                });
+                let (status, answer) =
+                    post_sync(&state, with(resume.clone(), "push", header)).await;
+                assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+                let heard = frames(&answer);
+                assert_eq!(
+                    kinds(&heard),
+                    ["hello", "updates", "conflict", "flush", "error"],
+                    "{what}: {answer}"
+                );
+                assert_eq!(heard[4]["reason"], reason, "{what}: {answer}");
+                if reason == "malformed-frame" {
+                    assert!(
+                        heard[4]["message"]
+                            .as_str()
+                            .is_some_and(|message| message.starts_with("invalid doc frame: ")),
+                        "{what}: {answer}"
+                    );
+                }
+                assert_eq!(text(&state), "one note\n", "{what}");
+            }
+            let reset = with(
+                at(ANOTHER_EPOCH, 0, "one note\n"),
+                "push",
+                json!({
+                    "type": "push", "version": 0, "epoch": ANOTHER_EPOCH,
+                    "updates": [{"clientID": "c1", "seq": 1, "changes": [9, [0, "x\ny"]]}],
+                }),
+            );
+            let (status, answer) = post_sync(&state, reset).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(kinds(&heard), ["hello", "snapshot"], "{answer}");
+            assert_eq!(heard[1]["reset"], "lineage", "{answer}");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// A dial the attach refuses is answered 200 with the hello and the
+        /// refusal as the socket hears them, whatever `flush` asks: a full
+        /// base with no hash or a malformed one, an invalid client, a missing
+        /// file and a document too large to keep a record of. The route never
+        /// answers 404.
+        #[tokio::test]
+        async fn an_attach_refusal_is_the_answers_last_frame_and_a_missing_file_is_one() {
+            let (_cfg, root, state) = note_state();
+            std::fs::write(root.path().join("big.md"), "\u{1}".repeat(5 * 1024 * 1024)).unwrap();
+            let named = |path: &str| json!({"path": path, "w": "win-1", "client": "c1"});
+            let full = with(
+                with(named("a.md"), "epoch", json!(ANOTHER_EPOCH)),
+                "version",
+                json!(0),
+            );
+            for (what, body, reason) in [
+                ("a full base with no hash", full.clone(), "attach-failed"),
+                (
+                    "a full base with a malformed hash",
+                    with(full.clone(), "base_sha256", json!("xyz")),
+                    "attach-failed",
+                ),
+                (
+                    "a full base with a hash that is not hex",
+                    with(full.clone(), "base_sha256", json!("z".repeat(64))),
+                    "attach-failed",
+                ),
+                (
+                    "an invalid client",
+                    with(named("a.md"), "client", json!("a.b")),
+                    "attach-failed",
+                ),
+                ("a missing file", named("missing.md"), "attach-failed"),
+                ("a document too large", named("big.md"), "doc-too-large"),
+            ] {
+                let (status, answer) = post_sync(&state, with(body, "flush", json!(true))).await;
+                assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+                let heard = frames(&answer);
+                assert_eq!(kinds(&heard), ["hello", "error"], "{what}: {answer}");
+                assert_eq!(heard[0], hello(), "{what}");
+                assert_eq!(heard[1]["reason"], reason, "{what}: {answer}");
+            }
+        }
+
+        /// With no workspace a sync the attach could take is answered 503,
+        /// in the words of the missing workspace, and no frame.
+        #[tokio::test]
+        async fn a_sync_with_no_workspace_is_answered_503() {
+            let state = crate::state::test_support::make_test_state(false);
+            let (status, answer) = post_sync(
+                &state,
+                json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+            )
+            .await;
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "workspace cell missing outside a reset or import window"})
+                )
+            );
+        }
+
+        /// A dial the attach can never take is refused as on the socket,
+        /// before the workspace is looked at: with no workspace, an invalid
+        /// client or a full base with no valid hash is 200 with the hello and
+        /// `attach-failed`.
+        #[tokio::test]
+        async fn a_permanent_refusal_comes_before_a_missing_workspace() {
+            let state = crate::state::test_support::make_test_state(false);
+            for (what, body) in [
+                (
+                    "an invalid client",
+                    json!({"path": "a.md", "w": "win-1", "client": "a.b"}),
+                ),
+                (
+                    "a full base with no hash",
+                    json!({
+                        "path": "a.md", "w": "win-1", "client": "c1",
+                        "epoch": ANOTHER_EPOCH, "version": 0,
+                    }),
+                ),
+            ] {
+                let (status, answer) = post_sync(&state, body).await;
+                assert_eq!(status, StatusCode::OK, "{what}: {answer}");
+                let heard = frames(&answer);
+                assert_eq!(kinds(&heard), ["hello", "error"], "{what}: {answer}");
+                assert_eq!(heard[1]["reason"], "attach-failed", "{what}: {answer}");
+            }
+        }
+
+        /// A push the editor-session store does not record is answered
+        /// `push-failed` as the answer's last frame, with no flush after it,
+        /// and none of it is taken.
+        #[tokio::test]
+        async fn a_push_the_store_does_not_record_ends_the_answer_push_failed_with_no_flush() {
+            use chan_workspace::sidecar_store::stages::{self, Stage};
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let store = state
+                .try_workspace()
+                .unwrap()
+                .editor_sessions()
+                .unwrap()
+                .root()
+                .to_path_buf();
+            let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&failed);
+            let _failing = stages::observe(move |at, named, reached| {
+                if at == store.as_path()
+                    && named == "v1/documents/a.md.json"
+                    && reached == Stage::PublishEnd
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::other("the record's directory sync failed"));
+                }
+                Ok(())
+            });
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let (status, answer) = post_sync(&state, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "push-failed"],
+                "{answer}"
+            );
+            assert_eq!(
+                (&heard[4]["version"], &heard[4]["epoch"]),
+                (&json!(0), &json!(epoch)),
+                "{answer}"
+            );
+            assert!(
+                failed.load(Ordering::SeqCst) >= 1,
+                "fixture: the store failed"
+            );
+            assert_eq!(text(&state), "one note\n");
+            // The same request again while the fault stands: its attach finds
+            // the record slot unsettled and the repair at arrival fails on the
+            // same fault, so it is answered `attach-failed` in the repair's
+            // words, and nothing is applied.
+            let (status, again) = post_sync(&state, body).await;
+            assert_eq!(
+                (status, frames(&again)),
+                (
+                    StatusCode::OK,
+                    vec![
+                        hello(),
+                        json!({
+                            "type": "error", "reason": "attach-failed",
+                            "message": "doc session read task failed: document history repair failed",
+                        }),
+                    ]
+                ),
+                "{again}"
+            );
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// A push held from the read until past the answer's limit is answered
+        /// 503, no earlier than the limit; the exchange still runs to its end
+        /// once let go, and its attachment is gone after it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_held_past_the_answer_limit_is_answered_503_and_its_exchange_still_ends() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let sent = Instant::now();
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { post_sync(&state, body).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            let (status, answer) =
+                tokio::time::timeout(PUSH_ANSWER_LIMIT + ATTACH_WINDOW, answering)
+                    .await
+                    .expect("the sync answers")
+                    .unwrap();
+            let waited = sent.elapsed();
+            let held = session.attach_count();
+            release.send(()).unwrap();
+            let ended = attachments_reach(&session, 0).await;
+            assert_eq!(
+                (status, waited >= PUSH_ANSWER_LIMIT, held, ended),
+                (StatusCode::SERVICE_UNAVAILABLE, true, 1, true),
+                "(the answer, not before the limit, the attachment while the push is held, \
+                 gone once it is let go): {answer} after {waited:?}"
+            );
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// A newer attach of the same client while the sync's push waits ends
+        /// the sync's attachment: its answer's last frame is `superseded`, no
+        /// flush follows, and the push is not taken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_newer_attach_of_the_client_while_the_push_waits_ends_the_answer_superseded() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            let newer = state
+                .doc_sessions
+                .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "error"],
+                "{answer}"
+            );
+            assert_eq!(heard[4]["reason"], "superseded", "{answer}");
+            assert!(!newer.terminated(), "the newer attachment stands");
+            assert_eq!(text(&state), "one note\n");
+            assert_eq!(
+                state.doc_sessions.get("a.md").unwrap().attach_count(),
+                1,
+                "the newer attachment's alone"
+            );
+        }
+
+        /// A socket of the same client that attaches while the sync's forced
+        /// flush waits on the file meets no attachment of the sync: the sync
+        /// ended it before the flush. Neither is superseded: the sync's
+        /// answer ends with the flush, and the socket hears no error.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_socket_of_the_client_attached_while_the_forced_flush_waits_supersedes_nothing() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            peer.push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![UpdateJson {
+                    client_id: "p".to_string(),
+                    changes: serde_json::from_value(json!([9, [0, "y"]])).unwrap(),
+                }],
+            )
+            .await
+            .expect("fixture: the peer's push commits");
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    sync_within(
+                        &state,
+                        json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+                        HELD,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, entered)
+                .await
+                .expect("the forced flush reaches its write")
+                .expect("the gate says so");
+            let (address, server) = serve(Arc::clone(&state)).await;
+            let (mut socket, opening) = open_note_with(address, "client=c1").await;
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            let heard = frames(&answer);
+            let socket_heard = frames_until_quiet(&mut socket).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(kinds(&heard), ["hello", "snapshot", "flush"], "{answer}");
+            assert_eq!(heard[2]["dirty"], false, "{answer}");
+            assert_eq!(opening["type"], "snapshot", "{opening}");
+            assert!(
+                socket_heard.iter().all(|frame| frame["type"] != "error"),
+                "the socket was ended: {socket_heard:?}"
+            );
+            assert_eq!(session.attach_count(), 2, "the peer and the socket");
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                "one note\ny"
+            );
+            drop(peer);
+            server.abort();
+        }
+
+        /// A lost base on a session whose file is gone is no rotation a later
+        /// attach can take: the sync answers as the socket does, 200 with the
+        /// hello and `attach-failed` in the socket's words, and the session
+        /// stays removed in the history it had.
+        #[tokio::test]
+        async fn a_lost_base_on_a_removed_session_is_answered_attach_failed() {
+            let (_cfg, root, state) = note_state();
+            opened(&state).await;
+            let session = remove_the_note(&state, root.path()).await;
+            let epoch = session.epoch();
+            let lost = with(at(&epoch, 5, "one note\n"), "flush", json!(true));
+            let (status, answer) = post_sync(&state, lost).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(
+                frames(&answer),
+                vec![
+                    hello(),
+                    json!({
+                        "type": "error", "reason": "attach-failed",
+                        "message": "doc session read task failed: document cannot be rotated",
+                    }),
+                ],
+            );
+            assert!(session.is_removed(), "the session stays removed");
+            assert_eq!(session.epoch(), epoch, "the history did not rotate");
+            assert_eq!(session.attach_count(), 0);
+        }
+
+        /// A close of the registry while the sync's push is held ends the
+        /// exchange: the session's `closed` is the answer's last frame, and
+        /// no flush follows it with `flush: true`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_close_while_the_push_is_held_ends_the_answer_closed_with_no_flush() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            let _closed = state
+                .doc_sessions
+                .close_all("reset", Some(&workspace), &state.self_writes)
+                .await;
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "closed"],
+                "{answer}"
+            );
+            assert_eq!(heard[4], json!({"type": "closed", "reason": "reset"}));
+        }
+
+        /// The tenant's shutdown close of its documents as a shutdown runs
+        /// it: every record written first, then the close of `stop`.
+        async fn shut_down(
+            state: &AppState,
+            workspace: &Arc<Workspace>,
+            stop: chan_library::StopKind,
+        ) {
+            state.doc_sessions.record_all(workspace).await;
+            let _closed = state
+                .doc_sessions
+                .close_all_at_shutdown(Some(workspace), &state.self_writes, stop)
+                .await;
+        }
+
+        /// A close at the process's exit while the sync's push is held tells
+        /// the attachment nothing, neither `closed` nor an `error`, so the
+        /// list would stop short of the push's answer and the forced flush
+        /// with nothing saying why: the answer is 503 in words of its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_exit_while_the_push_is_held_is_answered_503() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            shut_down(&state, &workspace, chan_library::StopKind::Exit).await;
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": SYNC_CLOSED_AT_EXIT})
+                )
+            );
+        }
+
+        /// A sync with `flush: true` and no push, on a session holding a
+        /// failed write's error, which its attach restates after the snapshot,
+        /// held right after the attach while the tenant shuts down with
+        /// `stop`: the status and the answer's body. The error is a real
+        /// failed flush's, whose file became a folder once its preflight
+        /// passed.
+        async fn closed_after_a_restated_flush_error(
+            stop: chan_library::StopKind,
+        ) -> (StatusCode, Value) {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            peer.push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![UpdateJson {
+                    client_id: "p".to_string(),
+                    changes: serde_json::from_value(json!([9, [0, "y"]])).unwrap(),
+                }],
+            )
+            .await
+            .expect("fixture: the peer's push commits");
+            let session = state.doc_sessions.get("a.md").unwrap();
+            session.test_fail_after_preflight();
+            assert!(
+                !flush_session(&session, &workspace, &state.self_writes).await,
+                "fixture: the flush fails"
+            );
+            assert!(
+                session.test_flush_failures().1.is_some(),
+                "fixture: the session holds the failed write's error"
+            );
+            let (attached, release) = test_wait_after_next_sync_attach(root.path());
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    sync_within(
+                        &state,
+                        json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+                        HELD,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, attached)
+                .await
+                .expect("the sync attaches within the window")
+                .expect("the hold says so");
+            shut_down(&state, &workspace, stop).await;
+            let _ = release.send(());
+            let answered = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            drop(peer);
+            answered
+        }
+
+        /// A close at the process's exit that takes the session once the
+        /// sync attached, its attach having restated a standing flush error:
+        /// the list would end with that error, a whole answer's form for a
+        /// forced flush that failed, though no forced flush ran. The answer
+        /// is 503 in words of its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_exit_after_an_attach_restating_a_flush_error_is_answered_503() {
+            let (status, answer) =
+                closed_after_a_restated_flush_error(chan_library::StopKind::Exit).await;
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": SYNC_CLOSED_AT_EXIT})
+                )
+            );
+        }
+
+        /// The same close for good tells the attachment `closed`, which ends
+        /// the list: 200, after the restated error, with no forced flush.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_close_for_good_after_an_attach_restating_a_flush_error_ends_the_answer_closed() {
+            let (status, answer) =
+                closed_after_a_restated_flush_error(chan_library::StopKind::Close).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                (
+                    &heard[1]["type"],
+                    heard[2]["type"] == "flush" && heard[2]["error"].is_string()
+                ),
+                (&json!("snapshot"), true),
+                "the attach's snapshot and its restated error: {answer}"
+            );
+            assert_eq!(
+                heard.last(),
+                Some(&json!({"type": "closed", "reason": "shutdown"})),
+                "{answer}"
+            );
+        }
+
+        /// A close of the registry that lands once the exchange's attachment
+        /// ended and before its forced flush, the session's text unwritten
+        /// and recorded: the forced flush asks nothing of the closed session,
+        /// so nothing is counted as a failed write and no file is written
+        /// after the close, and the answer ends with the flush state the close
+        /// left, which says the session is dirty.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_close_before_the_forced_flush_writes_nothing_and_answers_the_flush_state() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, token) = opened(&state).await;
+            state.doc_sessions.test_set_push_deadline(HELD);
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let (reached, release) = test_wait_before_next_forced_flush(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, reached)
+                .await
+                .expect("the exchange reaches its forced flush within the window")
+                .expect("the hold says so");
+            // With no workspace the close writes nothing: the pushed text
+            // stays unwritten, kept in its record.
+            let closed = state
+                .doc_sessions
+                .close_all("reset", None, &state.self_writes)
+                .await;
+            let file = root.path().join("a.md");
+            let on_disk = || {
+                (
+                    std::fs::read(&file).unwrap(),
+                    std::fs::metadata(&file).unwrap().modified().unwrap(),
+                )
+            };
+            let at_the_close = on_disk();
+            let failures_at_the_close = session.test_flush_failures();
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "updates", "push-ok", "flush"],
+                "{answer}"
+            );
+            assert_eq!(
+                (
+                    closed.unwritten,
+                    session.http_read_view().content,
+                    &heard[6],
+                    session.test_flush_failures()
+                ),
+                (
+                    vec!["a.md".to_string()],
+                    "one note\nx".to_string(),
+                    &json!({"type": "flush", "dirty": true, "mtime_ns": token, "size": 9}),
+                    failures_at_the_close
+                ),
+                "(what the close left unwritten, the session's text, the answer's last frame, \
+                 the failed writes counted)"
+            );
+            assert_eq!(
+                on_disk(),
+                at_the_close,
+                "a file was written after the close"
+            );
+        }
+
+        /// A request dropped while its push is held cancels nothing: once let
+        /// go, the push lands, the attachment ends, and a named attach of the
+        /// same client at the base before the push hears its own numbered
+        /// entry. The record's deadline is long, so the landing does not hang
+        /// on the clock.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_request_cancels_nothing_its_exchange_began() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            state.doc_sessions.test_set_push_deadline(HELD);
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let workspace = state.try_workspace().unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let edit = push(&epoch, 0, 1, json!([9, [0, "x"]]));
+            let body = with(at(&epoch, 0, "one note\n"), "push", edit.clone());
+            let request = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            request.abort();
+            assert!(
+                request.await.is_err_and(|e| e.is_cancelled()),
+                "fixture: the request is dropped"
+            );
+            let _ = release.send(());
+            let ended = attachments_reach(&session, 0).await;
+            let base = sha("one note\n");
+            let mut newer = state
+                .doc_sessions
+                .attach_wire(
+                    &workspace,
+                    "a.md",
+                    "win-2",
+                    Some(Resume {
+                        version: 0,
+                        epoch: Some(&epoch),
+                    }),
+                    Some("c1"),
+                    Some(&base),
+                    false,
+                )
+                .await
+                .unwrap();
+            let first = match newer.take_items().try_recv() {
+                Ok(OutItem::Frame(frame)) => serde_json::from_str::<Value>(&frame).unwrap(),
+                _ => Value::Null,
+            };
+            assert_eq!(
+                (ended, text(&state), first),
+                (
+                    true,
+                    "one note\nx".to_string(),
+                    json!({"type": "updates", "version": 0, "epoch": epoch, "updates": edit["updates"]})
+                ),
+                "(the attachment ended, the text, the newer attach's answer)"
+            );
+        }
+
+        /// A deadline that passes while the forced flush waits on the file:
+        /// the answer is 503 at the exchange's limit; let go, the flush still
+        /// completes, the file holds the text, and no attachment of the sync
+        /// is left.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_deadline_passed_during_the_forced_flush_is_503_and_the_flush_completes() {
+            const LIMIT: Duration = Duration::from_millis(300);
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let mut peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            let mut peer_frames = peer.take_frames();
+            peer.push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![UpdateJson {
+                    client_id: "p".to_string(),
+                    changes: serde_json::from_value(json!([9, [0, "y"]])).unwrap(),
+                }],
+            )
+            .await
+            .expect("fixture: the peer's push commits");
+            while peer_frames.try_recv().is_ok() {}
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let sent = Instant::now();
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    sync_within(
+                        &state,
+                        json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+                        LIMIT,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, entered)
+                .await
+                .expect("the forced flush reaches its write")
+                .expect("the gate says so");
+            let (status, answer) = tokio::time::timeout(LIMIT + ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            let waited = sent.elapsed();
+            let _ = release.send(());
+            // Nothing but the exchange's own forced flush writes here: once let
+            // go, it commits and tells the peer the session is clean.
+            let committed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(raw) = peer_frames.recv().await {
+                    let frame: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    if frame["type"] == "flush" {
+                        return frame;
+                    }
+                }
+                Value::Null
+            })
+            .await
+            .unwrap_or(Value::Null);
+            assert_eq!(
+                (&committed["dirty"], committed["error"].is_null()),
+                (&json!(false), true),
+                "the forced flush completes: {committed}"
+            );
+            assert_eq!(
+                (status, &answer, waited >= LIMIT),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"error": SYNC_UNANSWERED}),
+                    true
+                ),
+                "after {waited:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                "one note\ny"
+            );
+            assert_eq!(session.attach_count(), 1, "the peer's alone");
+            drop(peer);
+        }
+
+        /// A socket's push that waits is superseded by a sync of the same
+        /// client sending the same numbered push: the socket hears
+        /// `superseded` once and its close, the sync's answer ends `push-ok`,
+        /// the text holds the edit once, and no attachment of either is left.
+        /// The socket's answer limit and the record deadline cannot run out
+        /// while the sync runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sync_superseding_a_socket_whose_same_push_waits_lands_the_edit_once() {
+            use super::answer_bound::{next_with_reason, Route};
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            state.doc_sessions.test_set_push_deadline(HELD);
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let query = DocQuery {
+                h: None,
+                path: "a.md".to_string(),
+                w: "win-1".to_string(),
+                client: Some("c1".to_string()),
+                base_sha256: Some(sha("one note\n")),
+                snapshot: None,
+                version: Some(0),
+                epoch: Some(epoch.clone()),
+                root: None,
+                draft_id: None,
+            };
+            let mut socket = Route::dial(&state, query, HELD);
+            let opening = (
+                socket.next().await,
+                socket.next().await,
+                socket.next().await,
+            );
+            let edit = push(&epoch, 0, 1, json!([9, [0, "x"]]));
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            socket.send(edit.to_string());
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the socket reads its push")
+                .expect("the hold says so");
+            let (status, answer) =
+                post_sync(&state, with(at(&epoch, 0, "one note\n"), "push", edit)).await;
+            let _ = release.send(());
+            let heard = (
+                socket.next().await,
+                next_with_reason(&mut socket).await,
+                socket.next().await,
+                socket.next().await,
+            );
+            let ended = attachments_reach(&session, 0).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(
+                kinds(&frames(&answer)),
+                ["hello", "updates", "conflict", "flush", "updates", "push-ok"],
+                "{answer}"
+            );
+            assert_eq!(
+                (opening, heard, text(&state), ended),
+                (
+                    (
+                        "updates".to_string(),
+                        "conflict".to_string(),
+                        "flush".to_string()
+                    ),
+                    (
+                        "read".to_string(),
+                        "error superseded".to_string(),
+                        "close 1008".to_string(),
+                        "none".to_string()
+                    ),
+                    "one note\nx".to_string(),
+                    true
+                ),
+                "(the socket's opening, what its transport saw from its push on, the text, \
+                 no attachment left)"
+            );
+        }
+
+        /// A newer attach of the same client while the sync's push is being
+        /// recorded waits for the record, so the edit lands once and the
+        /// newer attachment hears it as landed; the sync's answer holds
+        /// `push-ok`, with at most `superseded` after it, and the newer
+        /// attachment is the one left counted.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_newer_attach_while_the_push_is_recorded_hears_it_landed_once() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            state.doc_sessions.test_set_push_deadline(HELD);
+            let workspace = state.try_workspace().unwrap();
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let hold = super::answer_bound::StepHold::new(&state);
+            let body = with(
+                at(&epoch, 0, "one note\n"),
+                "push",
+                push(&epoch, 0, 1, json!([9, [0, "x"]])),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            assert!(hold.entered(), "fixture: the push's record is held");
+            let newer = tokio::spawn({
+                let state = Arc::clone(&state);
+                let workspace = Arc::clone(&workspace);
+                async move {
+                    state
+                        .doc_sessions
+                        .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
+                        .await
+                }
+            });
+            assert!(
+                path_lock_users_reach(&state, "a.md", 1).await,
+                "fixture: the newer attach is under way"
+            );
+            hold.release();
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            let mut newer = tokio::time::timeout(ATTACH_WINDOW, newer)
+                .await
+                .expect("the newer attach answers")
+                .unwrap()
+                .unwrap();
+            let first = match newer.take_items().try_recv() {
+                Ok(OutItem::Frame(frame)) => serde_json::from_str::<Value>(&frame).unwrap(),
+                _ => Value::Null,
+            };
+            let heard = frames(&answer);
+            let ok = heard.iter().position(|frame| frame["type"] == "push-ok");
+            let after: Vec<Value> = ok.map_or_else(Vec::new, |ok| heard[ok + 1..].to_vec());
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(ok.is_some(), "{answer}");
+            assert!(
+                after.len() <= 1
+                    && after
+                        .iter()
+                        .all(|frame| frame["type"] == "error" && frame["reason"] == "superseded"),
+                "{answer}"
+            );
+            assert_eq!(
+                (&first["type"], &first["landed"], text(&state)),
+                (&json!("snapshot"), &json!(1), "one note\nx".to_string()),
+                "{first}"
+            );
+            assert_eq!(session.attach_count(), 1, "the newer attachment's alone");
+        }
+
+        /// The answer is the frames as the serializer wrote them, embedded
+        /// byte for byte, not parsed and written again in another key order.
+        #[tokio::test]
+        async fn the_answers_frames_are_embedded_as_the_serializer_wrote_them() {
+            use tower::ServiceExt;
+            let (_cfg, _root, state) = note_state();
+            let response = crate::router(Arc::clone(&state))
+                .oneshot(
+                    axum::http::Request::post("/api/doc/sync")
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            json!({"path": "a.md", "w": "win-1", "client": "c1"}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(
+                (status, content_type.as_deref()),
+                (StatusCode::OK, Some("application/json"))
+            );
+            assert!(
+                body.starts_with(
+                    r#"{"frames":[{"type":"hello","caps":["durable-ack","lineage"]},{"type":"snapshot","path":"a.md","#
+                ),
+                "{body}"
+            );
+        }
     }
 }

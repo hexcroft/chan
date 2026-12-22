@@ -22,17 +22,15 @@ use chan_workspace::{Library, WatchEvent, WatchKind, WorkspaceGeneration};
 use futures::{Sink, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 use super::tests::{crashed_copy, fixture, Fixture};
-use super::{changes::ChangeSetJson, flush_session, lineage, recovery};
-use crate::routes::doc::{schedule_ws, DocQuery};
+use super::{attach_load, changes::ChangeSetJson, flush_session, lineage, recovery};
+use crate::routes::doc::{schedule_ws, DocQuery, CAPS};
 use crate::state::{test_support::workspace_app_state, AppState};
 
 const FIXTURE: &[u8] = include_bytes!("../../../../fixtures/doc-schedules/schedules.json");
-const SINGLE_CAP_FIXTURE: &str = "e171ca1edd38e41ce42a6b568eb41724c40219220285b67a7b2aa57784e6213a";
 const IGNORE: [&str; 4] = ["cursor", "cursor-gone", "flush", "conflict"];
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -53,12 +51,17 @@ struct Schedule {
     steps: Vec<Value>,
 }
 
-fn fixture_caps() -> Value {
-    if format!("{:x}", Sha256::digest(FIXTURE)) == SINGLE_CAP_FIXTURE {
-        json!(["lineage"])
-    } else {
-        json!(["durable-ack", "lineage"])
-    }
+/// The `hello` every document socket of this server opens with, from the
+/// capabilities the route sends.
+fn production_hello() -> Value {
+    json!({"type": "hello", "caps": CAPS})
+}
+
+/// A server `hello` as the page received it, compared whole with the one the
+/// fixture lists: a capability missing, an extra one or another order fails.
+fn check_hello(want: &Value, got: &Value) -> Result<()> {
+    ensure!(got == want, "hello expected {want}, got {got}");
+    Ok(())
 }
 
 fn fields(value: &Value, required: &[&str], optional: &[&str]) -> Result<()> {
@@ -150,7 +153,7 @@ fn kind(step: &Value) -> Result<&'static str> {
 }
 
 impl Book {
-    fn validate(&self, caps: &Value) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             !self.format.is_empty() && self.schedules.len() == 68,
             "expected 68 schedules"
@@ -181,7 +184,7 @@ impl Book {
                     "event" => *events.entry(string(step, "event")?).or_insert(0) += 1,
                     "server" if step["frame"]["type"] == "hello" => {
                         ensure!(
-                            step["frame"] == json!({"type":"hello", "caps":caps}),
+                            step["frame"] == production_hello(),
                             "{name} step {i} fixture hello.caps"
                         );
                         hellos += 1;
@@ -195,6 +198,7 @@ impl Book {
                     _ => {}
                 }
             }
+            check_evictions(case).with_context(|| name.to_owned())?;
         }
         ensure!(hellos == 135, "expected 135 server hellos");
         ensure!(
@@ -230,24 +234,48 @@ impl Book {
     }
 }
 
-// The sole permitted difference is a capability that the server cannot
-// announce before both document transports support it. Count only observed
-// mismatches. An unexpected match must retire the deferral.
-#[derive(Default)]
-struct Deferrals {
-    hello_caps: usize,
-}
+/// The events that end, replace or copy the registry's memory state, which
+/// an eviction no push has recorded does not survive.
+const UNRECORDED: [&str; 6] = [
+    "restart",
+    "crash",
+    "reap",
+    "rewind",
+    "store-save",
+    "drop-lineage",
+];
 
-impl Deferrals {
-    fn hello(&mut self, want: &Value, got: &Value) -> Result<()> {
-        ensure!(got["caps"] != want["caps"], "passing deferral hello.caps");
-        ensure!(
-            got == &json!({"type":"hello","caps":["durable-ack"]}),
-            "production hello {got}"
-        );
-        self.hello_caps += 1;
-        Ok(())
+/// The `evict-receipt` event evicts in memory alone, where production evicts
+/// inside a push's record step, so a schedule records each eviction with a
+/// push before any event of [`UNRECORDED`] and before it ends. A push is a
+/// peer step, or a send step the page does not drop, whose frame is a
+/// `push`. The event names no path and the runner evicts from the only
+/// session, so an evicting schedule has one file, which every push is to.
+fn check_evictions(case: &Schedule) -> Result<()> {
+    let mut unrecorded = None;
+    for (i, step) in case.steps.iter().enumerate() {
+        let event = step.get("event").and_then(Value::as_str);
+        if event == Some("evict-receipt") {
+            ensure!(
+                case.files.len() == 1,
+                "evict-receipt in a schedule of {} files",
+                case.files.len()
+            );
+            unrecorded.get_or_insert(i);
+        } else if step["send"]["type"] == "push" && step.get("drop").is_none() {
+            unrecorded = None;
+        } else if let (Some(at), Some(event)) =
+            (unrecorded, event.filter(|e| UNRECORDED.contains(e)))
+        {
+            bail!(
+                "evict-receipt at step {at} is not recorded by a push before {event} at step {i}"
+            );
+        }
     }
+    if let Some(at) = unrecorded {
+        bail!("evict-receipt at step {at} is not recorded by a push before the schedule ends");
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -402,10 +430,7 @@ impl Socket {
             bail!("missing opening hello")
         };
         let hello: Value = serde_json::from_str(&text)?;
-        ensure!(
-            hello == json!({"type":"hello","caps":["durable-ack"]}),
-            "production hello {hello}"
-        );
+        ensure!(hello == production_hello(), "production hello {hello}");
         Ok(socket)
     }
 
@@ -546,34 +571,63 @@ fn check_push(push: &Value, peer: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn check_frame(frame: &Value) -> Result<()> {
-    let required: &[&str] = match string(frame, "type")? {
-        "snapshot" => {
-            ensure!(
-                matches!(
-                    string(frame, "reset")?,
-                    "gap" | "lineage" | "first" | "lost"
-                ),
-                "invalid reset"
-            );
-            if frame["reset"] == "lost" {
-                ensure!(
-                    frame["landed"] == "unknown" && frame["version"] == 0,
-                    "invalid lost"
-                );
-            }
-            &["doc", "epoch", "version", "reset", "landed"]
-        }
-        "updates" => &["epoch", "version", "updates"],
-        "push-ok" | "push-stale" => &["epoch", "version"],
-        "hello" => &["caps"],
-        "error" => &["reason"],
+/// The keys a fixture's server frame of type `kind` names, from the wire
+/// shape of `ServerFrame` in `routes/doc.rs`: those every such frame names,
+/// then those it may name. The runner compares a frame on the keys it names
+/// alone, so a wire key outside the first list is optional.
+fn frame_keys(kind: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
+    let keys: (&'static [&'static str], &'static [&'static str]) = match kind {
+        "snapshot" => (
+            &["type", "doc", "epoch", "version", "reset", "landed"],
+            &[
+                "path",
+                "dirty",
+                "conflicted",
+                "conflict_disk_mtime_ns",
+                "conflict_disk_side",
+                "mtime_ns",
+                "size",
+                "cursors",
+            ],
+        ),
+        "updates" => (&["type", "epoch", "version", "updates"], &[]),
+        "push-ok" | "push-stale" => (&["type", "epoch", "version"], &[]),
+        "hello" => (&["type", "caps"], &[]),
+        "error" => (&["type", "reason"], &["message"]),
         other => bail!("unexpected server frame {other}"),
     };
-    for key in required {
-        ensure!(frame.get(key).is_some(), "missing frame field {key}");
+    Ok(keys)
+}
+
+fn check_frame(frame: &Value) -> Result<()> {
+    let kind = string(frame, "type")?;
+    let (required, optional) = frame_keys(kind)?;
+    fields(frame, required, optional)?;
+    if kind == "snapshot" {
+        ensure!(
+            matches!(
+                string(frame, "reset")?,
+                "gap" | "lineage" | "first" | "lost"
+            ),
+            "invalid reset"
+        );
+        if frame["reset"] == "lost" {
+            ensure!(
+                frame["landed"] == "unknown" && frame["version"] == 0,
+                "invalid lost"
+            );
+        }
     }
     Ok(())
+}
+
+/// A fault frame stands for one a faulty server sends: it may omit any key
+/// of its type, even one every real frame of the type names, as the fault
+/// hellos `Book::validate` pins do, but it names no key the type lacks.
+fn check_fault_frame(frame: &Value) -> Result<()> {
+    let (required, optional) = frame_keys(string(frame, "type")?)?;
+    let known: Vec<&str> = required.iter().chain(optional).copied().collect();
+    fields(frame, &["type"], &known)
 }
 
 fn app(fx: &Fixture) -> Result<Arc<AppState>> {
@@ -605,6 +659,8 @@ struct Run {
     copies: BTreeMap<String, String>,
     stores: BTreeMap<String, Fixture>,
     bindings: Bindings,
+    /// The server hellos checked whole so far.
+    hellos: usize,
 }
 
 impl Run {
@@ -636,6 +692,7 @@ impl Run {
             copies: BTreeMap::new(),
             stores: BTreeMap::new(),
             bindings: Bindings::default(),
+            hellos: 0,
         })
     }
 
@@ -849,11 +906,22 @@ impl Run {
         let session = match registry.get(path) {
             Some(session) => session,
             None => {
+                // The load an attach makes (`load_guarded`), kept out of the
+                // registry: a session left there would serve the next
+                // attach, which then makes no load of its own. The job holds
+                // the path's guard and the history pin through the load and
+                // lets go of both as it ends. A session holds nothing that
+                // writes when dropped, so this one goes with no store write.
                 let (guard, pin) = registry.pin_path(path).await;
-                registry
-                    .load_guarded(&self.fx.workspace, path, guard, pin)
-                    .await?
-                    .1
+                let (workspace, at) = (Arc::clone(&self.fx.workspace), path.to_owned());
+                let (notices, index) = (Arc::clone(&registry.notices), registry.histories.clone());
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let loaded = attach_load(&workspace, &at, &notices, &index);
+                    drop((guard, pin));
+                    loaded
+                })
+                .await?;
+                Arc::new(loaded?)
             }
         };
         let st = session.lock_state();
@@ -866,7 +934,7 @@ impl Run {
         Ok(())
     }
 
-    async fn frame(&mut self, step: &Value, deferred: &mut Deferrals) -> Result<()> {
+    async fn frame(&mut self, step: &Value) -> Result<()> {
         let page = string(step, "server")?;
         let socket = self
             .sockets
@@ -894,9 +962,8 @@ impl Run {
             .unwrap_or_default();
         let got = socket.next().await?;
         if want["type"] == "hello" {
-            deferred.hello(want, &got)?;
-            self.bindings
-                .compare(&json!({"type":"hello"}), &got, &absent)?;
+            check_hello(want, &got)?;
+            self.hellos += 1;
         } else {
             self.bindings.compare(want, &got, &absent)?;
         }
@@ -907,12 +974,7 @@ impl Run {
         Ok(())
     }
 
-    async fn step(
-        &mut self,
-        case: &Schedule,
-        mut step: Value,
-        deferred: &mut Deferrals,
-    ) -> Result<()> {
+    async fn step(&mut self, case: &Schedule, mut step: Value) -> Result<()> {
         let operation = kind(&step)?;
         if !matches!(operation, "load" | "server") {
             self.bindings.expand(&mut step)?;
@@ -980,7 +1042,7 @@ impl Run {
                 );
                 socket.finish().await?;
             }
-            "server" => self.frame(&step, deferred).await?,
+            "server" => self.frame(&step).await?,
             "detach" => {
                 ensure!(step["detach"] == true, "invalid detach");
                 self.sockets
@@ -1019,13 +1081,7 @@ impl Run {
                     self.pages.contains_key(string(&step, "fault")?),
                     "unknown fault page"
                 );
-                ensure!(
-                    matches!(
-                        string(&step["frame"], "type")?,
-                        "hello" | "snapshot" | "updates" | "push-ok" | "push-stale" | "error"
-                    ),
-                    "unknown fault frame"
-                );
+                check_fault_frame(&step["frame"])?;
             }
             other => bail!("unsupported operation {other}"),
         }
@@ -1033,52 +1089,51 @@ impl Run {
     }
 }
 
-async fn replay(case: &Schedule, deferred: &mut Deferrals) -> Result<()> {
+/// Replay `case` against a server of its own: the count of server hellos it
+/// checked whole.
+async fn replay(case: &Schedule) -> Result<usize> {
     let mut run = Run::start(case).await?;
     for (i, step) in case.steps.iter().enumerate() {
-        tokio::time::timeout(WAIT, run.step(case, step.clone(), deferred))
+        tokio::time::timeout(WAIT, run.step(case, step.clone()))
             .await
             .with_context(|| format!("step {i} timed out"))?
             .with_context(|| format!("step {i}"))?;
     }
+    let hellos = run.hellos;
     for (page, socket) in run.sockets {
         tokio::time::timeout(WAIT, socket.finish())
             .await?
             .with_context(|| format!("unread frames on {page}"))?;
     }
-    Ok(())
+    Ok(hellos)
 }
 
 #[tokio::test]
 async fn shared_document_schedules() -> Result<()> {
     let book: Book = serde_json::from_slice(FIXTURE)?;
-    book.validate(&fixture_caps())?;
-    let mut deferred = Deferrals::default();
+    book.validate()?;
     let mut steps = 0;
+    let mut hellos = 0;
     for case in &book.schedules {
-        replay(case, &mut deferred)
-            .await
-            .with_context(|| case.name.clone())?;
+        hellos += replay(case).await.with_context(|| case.name.clone())?;
         steps += case.steps.len();
     }
     ensure!(steps == 1296, "unexpected step count {steps}");
     ensure!(
-        deferred.hello_caps == 135,
-        "expected 135 observed hello.caps deferrals, got {}",
-        deferred.hello_caps
+        hellos == 135,
+        "expected 135 server hellos checked whole, got {hellos}"
     );
-    eprintln!("68 schedules, 1296 steps. DEFERRED hello.caps on 135 page attaches");
+    eprintln!("68 schedules, 1296 steps, 135 server hellos checked whole");
     Ok(())
 }
 
 #[test]
 fn fixture_rejects_missing_cases_and_changed_hellos() -> Result<()> {
     let mut book: Book = serde_json::from_slice(FIXTURE)?;
-    let caps = fixture_caps();
-    book.validate(&caps)?;
+    book.validate()?;
     let omitted = book.schedules.pop().unwrap();
     assert!(book
-        .validate(&caps)
+        .validate()
         .unwrap_err()
         .to_string()
         .contains("68 schedules"));
@@ -1095,7 +1150,7 @@ fn fixture_rejects_missing_cases_and_changed_hellos() -> Result<()> {
         .unwrap();
     book.schedules[crash].steps[index]["event"] = json!("restart");
     assert!(book
-        .validate(&caps)
+        .validate()
         .unwrap_err()
         .to_string()
         .contains("server events"));
@@ -1111,15 +1166,57 @@ fn fixture_rejects_missing_cases_and_changed_hellos() -> Result<()> {
             .unwrap();
         let frame = book.schedules[0].steps[index]["frame"].clone();
         book.schedules[0].steps[index]["frame"]["caps"] = json!(["durable-ack"]);
-        assert!(book.validate(&caps).unwrap_err().to_string().contains(why));
+        assert!(book.validate().unwrap_err().to_string().contains(why));
         book.schedules[0].steps[index]["frame"] = frame;
     }
-    let got = json!({"type":"hello","caps":["durable-ack"]});
-    assert!(Deferrals::default()
-        .hello(&got, &got)
-        .unwrap_err()
-        .to_string()
-        .contains("passing deferral"));
+    Ok(())
+}
+
+/// A server `hello` passes only whole and equal to the one the fixture
+/// lists, which `Book::validate` pins to the production one: a hello with a
+/// capability missing, an extra one or another order fails the comparison,
+/// and a replay whose fixture lists such a hello fails against the server.
+#[tokio::test]
+async fn a_server_hello_with_another_array_fails_the_runner() -> Result<()> {
+    let production = production_hello();
+    check_hello(&production, &production)?;
+    let others = [
+        json!(["durable-ack"]),
+        json!(["lineage"]),
+        json!([]),
+        json!(["durable-ack", "lineage", "settlement"]),
+        json!(["lineage", "durable-ack"]),
+    ];
+    for caps in &others {
+        let other = json!({"type": "hello", "caps": caps});
+        let Err(err) = check_hello(&production, &other) else {
+            bail!("a server hello with caps {caps} passed");
+        };
+        ensure!(
+            err.to_string().contains("hello expected"),
+            "unexpected failure {err:#}"
+        );
+    }
+    let mut book: Book = serde_json::from_slice(FIXTURE)?;
+    let case = &mut book.schedules[0];
+    let at = case
+        .steps
+        .iter()
+        .position(|s| s.get("server").is_some() && s["frame"]["type"] == "hello")
+        .context("fixture: a server hello")?;
+    for caps in others {
+        case.steps[at]["frame"]["caps"] = caps;
+        let Err(err) = replay(case).await else {
+            bail!(
+                "a replay listing a hello with caps {} passed",
+                case.steps[at]["frame"]["caps"]
+            );
+        };
+        ensure!(
+            format!("{err:#}").contains("hello expected"),
+            "unexpected failure {err:#}"
+        );
+    }
     Ok(())
 }
 
@@ -1161,7 +1258,7 @@ async fn a_deleted_refusal_cannot_disappear_on_redial() -> Result<()> {
         .position(|s| s["frame"]["type"] == "error")
         .unwrap();
     case.steps.remove(index);
-    let err = replay(case, &mut Deferrals::default()).await.unwrap_err();
+    let err = replay(case).await.unwrap_err();
     ensure!(
         err.root_cause()
             .to_string()
@@ -1187,7 +1284,7 @@ async fn replay_rejects_a_changed_own_echo_and_an_extra_receipt() -> Result<()> 
     let seq = &mut case.steps[echo]["frame"]["updates"][0]["seq"];
     let original = seq.take();
     *seq = json!(42);
-    let err = replay(case, &mut Deferrals::default()).await.unwrap_err();
+    let err = replay(case).await.unwrap_err();
     ensure!(
         err.root_cause().to_string().contains("updates expected"),
         "unexpected failure {err:#}"
@@ -1199,11 +1296,190 @@ async fn replay_rejects_a_changed_own_echo_and_an_extra_receipt() -> Result<()> 
         .find(|s| s["expect"]["server"].is_object())
         .unwrap();
     state["expect"]["server"]["receipts"] = json!({});
-    let err = replay(case, &mut Deferrals::default()).await.unwrap_err();
+    let err = replay(case).await.unwrap_err();
     ensure!(
         err.root_cause()
             .to_string()
             .contains("server state expected"),
+        "unexpected failure {err:#}"
+    );
+    Ok(())
+}
+
+/// An expectation of the server's state on a path with no session compares
+/// what a load of the path yields and leaves no session behind: one left in
+/// the registry would serve the next attach, which then makes no load.
+#[tokio::test]
+async fn an_expectation_on_an_unloaded_path_leaves_no_session() -> Result<()> {
+    let book: Book = serde_json::from_slice(FIXTURE)?;
+    let case = book
+        .schedules
+        .iter()
+        .find(|case| case.name == "crash-after-acked-push-resumes")
+        .context("fixture: the crash schedule")?;
+    let detach = case
+        .steps
+        .iter()
+        .position(|s| s.get("detach").is_some())
+        .context("fixture: the detach")?;
+    let expect = case
+        .steps
+        .iter()
+        .find(|s| s["expect"]["server"]["path"] == "a.md")
+        .context("fixture: an expectation of a.md")?;
+    let mut run = Run::start(case).await?;
+    let steps = case.steps[..=detach]
+        .iter()
+        .cloned()
+        .chain([json!({"event": "reap", "path": "a.md"})]);
+    for step in steps {
+        tokio::time::timeout(WAIT, run.step(case, step)).await??;
+    }
+    ensure!(
+        run.fx.registry.get("a.md").is_none(),
+        "fixture: the reap leaves a.md with no session"
+    );
+    let mut wrong = expect.clone();
+    wrong["expect"]["server"]["text"] = json!("a\n");
+    let Err(err) = tokio::time::timeout(WAIT, run.step(case, wrong)).await? else {
+        bail!("a wrong expectation on an unloaded path passed");
+    };
+    ensure!(
+        format!("{err:#}").contains("server state expected"),
+        "unexpected failure {err:#}"
+    );
+    ensure!(
+        run.fx.registry.get("a.md").is_none(),
+        "a failed expectation left a session"
+    );
+    tokio::time::timeout(WAIT, run.step(case, expect.clone())).await??;
+    ensure!(
+        run.fx.registry.get("a.md").is_none(),
+        "an expectation left a session"
+    );
+    Ok(())
+}
+
+/// Every server frame of the fixture names only keys a frame of its type
+/// has, and the same frame with another key is refused.
+#[test]
+fn a_server_frame_with_an_unknown_key_is_refused() -> Result<()> {
+    let book: Book = serde_json::from_slice(FIXTURE)?;
+    let mut types = BTreeSet::new();
+    for step in book.schedules.iter().flat_map(|case| &case.steps) {
+        if step.get("server").is_none() {
+            continue;
+        }
+        let frame = &step["frame"];
+        check_frame(frame)?;
+        let mut extra = frame.clone();
+        extra["extra"] = json!(1);
+        let Err(err) = check_frame(&extra) else {
+            bail!("a server frame with an unknown key passed: {extra}");
+        };
+        ensure!(
+            err.to_string().contains("unknown field extra"),
+            "unexpected failure {err:#}"
+        );
+        types.insert(string(frame, "type")?.to_owned());
+    }
+    ensure!(
+        types.len() == 6,
+        "fixture: a server frame of every type, got {types:?}"
+    );
+    Ok(())
+}
+
+/// A fault frame may omit keys every real frame of its type carries, as the
+/// fault hellos `Book::validate` pins do, but a key no frame of its type
+/// has, or a frame that is not an object, is refused where the fault step is
+/// replayed.
+#[tokio::test]
+async fn a_fault_frame_with_an_unknown_key_is_refused() -> Result<()> {
+    let mut book: Book = serde_json::from_slice(FIXTURE)?;
+    for name in [
+        "stop-hello-without-caps-then-older-snapshot",
+        "stop-sync-route-404",
+        "reset-row1-crlf-snapshot",
+    ] {
+        let case = book
+            .schedules
+            .iter()
+            .find(|case| case.name == name)
+            .context("fixture: a schedule with a pinned fault hello")?;
+        replay(case).await.with_context(|| name.to_owned())?;
+    }
+    let case = book
+        .schedules
+        .iter_mut()
+        .find(|case| case.name == "error-bad-seq-poisons")
+        .context("fixture: a schedule with a fault error")?;
+    let at = case
+        .steps
+        .iter()
+        .position(|s| s.get("fault").is_some())
+        .context("fixture: the fault step")?;
+    for (frame, why) in [
+        (
+            json!({"type":"error","reason":"bad-seq","extra":1}),
+            "unknown field extra",
+        ),
+        (json!(["error"]), "expected string in type"),
+    ] {
+        case.steps[at]["frame"] = frame;
+        let Err(err) = replay(case).await else {
+            bail!("a fault frame replayed: {}", case.steps[at]["frame"]);
+        };
+        ensure!(
+            format!("{err:#}").contains(why),
+            "unexpected failure {err:#}"
+        );
+    }
+    Ok(())
+}
+
+/// An `evict-receipt` event evicts in memory alone, so a schedule records
+/// the eviction with a push before any event that ends or copies the memory
+/// state, and before it ends.
+#[test]
+fn an_eviction_not_recorded_by_a_push_is_refused() -> Result<()> {
+    let mut book: Book = serde_json::from_slice(FIXTURE)?;
+    book.validate()?;
+    let find = |book: &Book, event: &str| {
+        book.schedules
+            .iter()
+            .enumerate()
+            .find_map(|(case, schedule)| {
+                let at = schedule.steps.iter().position(|s| s["event"] == event)?;
+                Some((case, at))
+            })
+    };
+    let (case, at) = find(&book, "evict-receipt").context("fixture: an eviction")?;
+    let (restarting, from) = find(&book, "restart").context("fixture: a restart")?;
+    ensure!(
+        restarting != case,
+        "fixture: the restart is another schedule's"
+    );
+    // Moving the one restart keeps every count `validate` checks.
+    let restart = book.schedules[restarting].steps.remove(from);
+    book.schedules[case].steps.insert(at + 1, restart);
+    let Err(err) = book.validate() else {
+        bail!("an eviction followed by a restart validated");
+    };
+    ensure!(
+        format!("{err:#}").contains("not recorded by a push"),
+        "unexpected failure {err:#}"
+    );
+    let restart = book.schedules[case].steps.remove(at + 1);
+    book.schedules[restarting].steps.insert(from, restart);
+    book.validate()?;
+    let evict = book.schedules[case].steps.remove(at);
+    book.schedules[case].steps.push(evict);
+    let Err(err) = book.validate() else {
+        bail!("a schedule that ends in an eviction validated");
+    };
+    ensure!(
+        format!("{err:#}").contains("not recorded by a push"),
         "unexpected failure {err:#}"
     );
     Ok(())

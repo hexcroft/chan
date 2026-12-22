@@ -27,7 +27,8 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, Look, MoveRefused, PutBack, RootedFs, StagedWrite,
+    canonical_posix, describe_cap_file_kind, JudgedLook, Look, MoveRefused, PutBack, RootedFs,
+    StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -2436,6 +2437,58 @@ impl Workspace {
         self.fs.staged_folder_is_named(staged)
     }
 
+    /// The body `staged` holds, as text: read from its start through the
+    /// temporary's own handle, never by the path, and at most `limit` bytes.
+    /// A body over `limit` is [`ChanError::WriteTooLarge`], as a text write
+    /// over its budget is, and bytes that are not UTF-8 are
+    /// [`ChanError::NonUtf8EditableText`], as a body bound for an editable
+    /// text file is refused. The staged write is left as it was: it can
+    /// still be published or dropped.
+    pub fn read_staged_text(&self, staged: &StagedWrite, limit: u64) -> Result<String> {
+        self.fs.read_staged_text(staged, limit)
+    }
+
+    /// Publish `text` over the file `judgment` judged
+    /// ([`judge_file`](Self::judge_file)), from the temporary `staged` made,
+    /// which may hold another body: the temporary then holds `text` alone.
+    ///
+    /// `text` is held to what
+    /// [`write_text_if_unchanged_reported`](Self::write_text_if_unchanged_reported)
+    /// holds its text to: an editable-text name
+    /// ([`ChanError::NotEditableText`]) and the text budget of a write over
+    /// the judged file's length ([`ChanError::WriteTooLarge`]). The
+    /// temporary takes the judged file's mode and extended attributes, is
+    /// synced, and replaces the file only in the folder it was made in, only
+    /// while the root and that folder are the ones the path names, and only
+    /// while the path names the judged file, unwritten (the same file,
+    /// length and modification time), looked at just before the rename. The
+    /// file's folder and then every directory above it up to and with the
+    /// root are synced after, as the reported conditional write syncs them.
+    /// Success answers the file's stat, taken after the write.
+    ///
+    /// A failure carries its error and a [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of `text` can be at the name. The checks
+    ///   above, the temporary's write and sync, a folder or root no longer
+    ///   named, and a path that no longer names the judged file
+    ///   ([`ChanError::WriteConflict`], or the root's loss where the root is
+    ///   lost) all fail before the rename is made.
+    /// - [`Published::Unknown`]: the name may hold `text`. A rename that
+    ///   failed, and every failure after it: a sync, the root's check, the
+    ///   final stat.
+    ///
+    /// The temporary is removed on every failure. The last look and the
+    /// rename are two adjacent calls, and a rewrite in place that keeps the
+    /// length and puts the modification time back is not seen.
+    pub fn publish_staged_text_judged(
+        &self,
+        staged: StagedWrite,
+        judgment: crate::FileJudgment,
+        text: &str,
+    ) -> std::result::Result<FileStat, WriteFailure> {
+        self.fs.publish_staged_text_judged(staged, judgment, text)
+    }
+
     /// Atomically replace one workspace file from caller-fed chunks.
     ///
     /// The target is untouched unless `feed` returns success and every chunk
@@ -2483,6 +2536,31 @@ impl Workspace {
     /// file this process cannot open is refused too.
     pub fn judge_file(&self, rel: &str) -> Result<crate::FileJudgment> {
         self.fs.judge_file(rel)
+    }
+
+    /// Whether `rel` still names the file `judgment` judged, unwritten (the
+    /// same file, length and modification time), and if so that file's stat
+    /// and the SHA-256 of exactly its bytes. It writes nothing and never
+    /// judges the file anew.
+    ///
+    /// [`JudgedLook::Live`] only when the path, resolved as
+    /// [`judge_file`](Self::judge_file) resolves it, names the judged file,
+    /// unwritten, and the file is read whole through one handle opened
+    /// without following a link and checked to be that file: its stats before
+    /// and after the read agree in length and modification time, and a look
+    /// at the name after the read finds the identity the look before it
+    /// found, change time included. `stat` is that handle's stat and
+    /// `sha256` the digest of the raw bytes read (no UTF-8 check).
+    ///
+    /// [`JudgedLook::Moved`] for every other state of the name: another
+    /// file, the judged file with another length or modification time, no
+    /// file, a symlink, a directory, a folder on the way gone, or a file
+    /// written while it was read. A lost root is its error, never a moved
+    /// file. An I/O failure that prevents an answer is the error, and so is
+    /// a file over [`RECOVERY_RECORD_LIMIT`], the bound of
+    /// [`look`](Self::look).
+    pub fn judged_look(&self, rel: &str, judgment: &crate::FileJudgment) -> Result<JudgedLook> {
+        self.fs.judged_look(rel, judgment)
     }
 
     /// [`write_atomic_stream`](Self::write_atomic_stream), judged: the file
@@ -2758,6 +2836,21 @@ impl Workspace {
     ) -> std::result::Result<FileStat, WriteFailure> {
         self.fs
             .write_text_if_unchanged_reported(rel, expected_mtime_ns, expected_disk, content)
+    }
+
+    /// [`publish_staged_text_judged`](Self::publish_staged_text_judged)
+    /// with no staged write: `text` is checked as there, staged in a new
+    /// temporary beside the file as
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) stages a text body
+    /// (its gates and preflight, whose refusal is [`Published::No`]), and
+    /// published over the judged file with the same guarantees and answers.
+    pub fn write_text_judged_reported(
+        &self,
+        rel: &str,
+        judgment: crate::FileJudgment,
+        text: &str,
+    ) -> std::result::Result<FileStat, WriteFailure> {
+        self.fs.write_text_judged_reported(rel, judgment, text)
     }
 
     /// Atomically write raw bytes. Text-class targets still require
@@ -14626,6 +14719,69 @@ mod create_new_facade_tests {
             std::fs::read_to_string(root.path().join("streamed.md")).unwrap(),
             "third"
         );
+    }
+
+    /// A judged text publication through the facade: a staged upload read
+    /// as text, a judged look at the file it is staged over, the upload
+    /// published as another text over the judged file, and a text published
+    /// with no staged write, refused once the judged file was written and
+    /// landing over a file judged again.
+    #[test]
+    fn judged_text_publications_take_their_answers_through_the_facade() {
+        let (_cfg, root, workspace) = workspace();
+        let target = root.path().join("note.md");
+        std::fs::write(&target, "on disk\n").unwrap();
+        let judgment = workspace.judge_file("note.md").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("note.md", AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"uploaded\r\n")
+            })
+            .unwrap();
+
+        assert_eq!(
+            workspace
+                .read_staged_text(&staged, TEXT_WRITE_LIMIT)
+                .unwrap(),
+            "uploaded\r\n"
+        );
+        assert_eq!(
+            workspace.judged_look("note.md", &judgment).unwrap(),
+            crate::JudgedLook::Live {
+                stat: workspace.stat("note.md").unwrap(),
+                sha256: crate::loaded_text_sha256("on disk\n"),
+            }
+        );
+        let stat = workspace
+            .publish_staged_text_judged(staged, judgment, "uploaded\n")
+            .unwrap();
+        assert_eq!(
+            (stat, std::fs::read_to_string(&target).unwrap()),
+            (workspace.stat("note.md").unwrap(), "uploaded\n".to_string())
+        );
+
+        let judgment = workspace.judge_file("note.md").unwrap();
+        std::fs::write(&target, "theirs\n").unwrap();
+        assert_eq!(
+            workspace.judged_look("note.md", &judgment).unwrap(),
+            crate::JudgedLook::Moved
+        );
+        let failed = workspace
+            .write_text_judged_reported("note.md", judgment, "mine\n")
+            .unwrap_err();
+        assert!(
+            matches!(failed.error, ChanError::WriteConflict { .. }),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (failed.published, std::fs::read_to_string(&target).unwrap()),
+            (Published::No, "theirs\n".to_string())
+        );
+        let judgment = workspace.judge_file("note.md").unwrap();
+        workspace
+            .write_text_judged_reported("note.md", judgment, "mine\n")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine\n");
     }
 }
 

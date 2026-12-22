@@ -797,6 +797,77 @@ impl<S: Send + 'static> ParkedBulkJob<S> {
             state: handle_state,
         }
     }
+
+    /// Claim finalization on the calling thread, which waits for nothing:
+    /// the one transition
+    /// [`begin_finalization`](BulkCancel::begin_finalization) makes, on the
+    /// job's own state. For a second phase that waits for what no lane
+    /// worker may be held for, and so cannot run in
+    /// [`resume`](Self::resume). A cancel, a stall or a shutdown that ended
+    /// the job first keeps it ended: the job is abandoned as
+    /// [`abandon`](Self::abandon) abandons it, and `Err` says why it ended.
+    /// Won, the caller owns the slot and the staged value
+    /// ([`ClaimedBulkJob`]), and no cancel, dropped handle or shutdown
+    /// changes the job from then on.
+    pub(crate) fn claim<T>(mut self) -> Result<ClaimedBulkJob<S>, BulkOutcome<T>> {
+        let state = &self
+            .slot
+            .as_ref()
+            .expect("an unresumed job holds its slot")
+            .state;
+        if !end_job(state, FINALIZING) {
+            return Err(self.abandon());
+        }
+        Ok(ClaimedBulkJob {
+            slot: self.slot.take(),
+            staged: self.staged.take(),
+        })
+    }
+}
+
+/// A parked job that claimed finalization ([`ParkedBulkJob::claim`]): its
+/// slot and the value its first phase staged, for an owner that ends the
+/// job off the lane. Nothing cancels it. The slot stays taken until this is
+/// dropped, however its owner ends (an answer, a refusal, an unwind): the
+/// drop sends what is left of the staged value to a lane worker, which
+/// drops it there and only then releases the slot, so a job admitted
+/// meanwhile never stages beside a body that is not gone. The job is
+/// counted as finished.
+pub(crate) struct ClaimedBulkJob<S: Send + 'static> {
+    slot: Option<HeldSlot>,
+    staged: Option<S>,
+}
+
+impl<S: Send + 'static> ClaimedBulkJob<S> {
+    /// Take the staged value out, for the owner to publish or to work on;
+    /// none once it was taken.
+    pub(crate) fn take_staged(&mut self) -> Option<S> {
+        self.staged.take()
+    }
+
+    /// Give back the staged value taken out, or what is left of it, for
+    /// this job's drop to remove on a lane worker.
+    pub(crate) fn put_back(&mut self, staged: S) {
+        self.staged = Some(staged);
+    }
+}
+
+impl<S: Send + 'static> Drop for ClaimedBulkJob<S> {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let left = self.staged.take();
+        // What is left of the staged value is removed on a worker, on the
+        // slot the job still holds, and the worker releases the slot only
+        // once that work has returned. After a shutdown there is no worker:
+        // the slot's record goes, and the value is dropped right here.
+        let removal: ResumedWork = Box::new(move || {
+            drop(left);
+            Box::new(|| {})
+        });
+        drop(slot.run(removal));
+    }
 }
 
 impl<S: Send + 'static> Drop for ParkedBulkJob<S> {
@@ -1213,6 +1284,17 @@ pub(crate) mod test_support {
     pub(crate) fn lane_counts(tenant: &BulkTransferTenant) -> (usize, usize) {
         let inner = tenant.shared.lock();
         (inner.active.len(), inner.queue.len())
+    }
+
+    /// Jobs on `tenant`'s lane that claimed finalization and still hold
+    /// their slot.
+    pub(crate) fn finalizing_jobs(tenant: &BulkTransferTenant) -> usize {
+        let inner = tenant.shared.lock();
+        inner
+            .active
+            .iter()
+            .filter(|job| job.cancel.load(Ordering::SeqCst) == FINALIZING)
+            .count()
     }
 
     /// The lane total each watched job was counted in when it ended, keyed
@@ -2755,6 +2837,205 @@ mod tests {
         );
         assert_eq!(block_on(resumed.outcome()), BulkOutcome::Done(true));
         assert_eq!(test_support::lane_counts(&tenant), (0, 0));
+    }
+
+    /// Park `probe` under a job whose metrics are watched, and answer the
+    /// parked job with the job's cancel capability.
+    fn park_watched(
+        tenant: &BulkTransferTenant,
+        probe: DropProbe,
+    ) -> (ParkedBulkJob<DropProbe>, BulkClientCancel) {
+        let mut job = tenant
+            .submit_parking(move |_| Staging::<_, ()>::Park(probe))
+            .expect("within capacity");
+        let cancel = job.client_cancel();
+        test_support::watch_counted(&cancel);
+        match block_on(job.settled()) {
+            BulkOutcome::Done(Staged::Parked(parked)) => (parked, cancel),
+            _ => panic!("the job parks"),
+        }
+    }
+
+    /// Drop `lane`, which joins its workers: every job a worker released
+    /// has been counted by its metrics by the time this returns.
+    fn join_lane(lane: Arc<BulkTransferLane>) {
+        let (joined_tx, joined) = mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(lane);
+            let _ = joined_tx.send(());
+        });
+        joined
+            .recv_timeout(HANG_GUARD)
+            .expect("the lane's drop joins its workers");
+        dropping.join().unwrap();
+    }
+
+    /// A claim made after a cancel loses: it answers why the job ended, the
+    /// staged value is dropped on a lane worker, and the slot stays taken
+    /// until that drop has finished. The job is counted as cancelled.
+    #[test]
+    fn a_claim_after_a_cancel_loses_and_removes_the_value_before_the_slot_frees() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let (probe, dropped, release) = DropProbe::held();
+        let (parked, cancel) = park_watched(&tenant, probe);
+        assert_eq!(cancel.cancel(), ClientCancelResult::Requested);
+
+        let lost = parked.claim::<()>();
+        assert!(
+            matches!(lost, Err(BulkOutcome::ClientCancelled)),
+            "a claim after a client's cancel answers the cancel"
+        );
+        let name = dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the value of a lost claim is dropped");
+        assert!(is_worker(&name), "{name}");
+        assert_eq!(
+            test_support::lane_counts(&tenant),
+            (1, 0),
+            "the slot is held while the value's drop runs"
+        );
+        release.send(()).unwrap();
+        counts_reach(&tenant, (0, 0));
+        join_lane(lane);
+        assert_eq!(total_name(test_support::counted_in(&cancel)), "cancelled");
+    }
+
+    /// A claim that wins is not changed by what ends a parked job: a
+    /// client's cancel answers not cancellable, the job's handle dropped
+    /// ends nothing, and a lane that shuts down does not wait for the job
+    /// and does not end it. The owner still holds the staged value and the
+    /// slot after each; dropped after the shutdown, the value goes where it
+    /// stands, there being no worker left, and the job is counted as
+    /// finished.
+    #[test]
+    fn a_claimed_job_is_not_ended_by_a_cancel_a_dropped_handle_or_a_shutdown() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let (probe, dropped) = DropProbe::new();
+        let mut job = tenant
+            .submit_parking(move |_| Staging::<_, ()>::Park(probe))
+            .expect("an idle lane admits");
+        let cancel = job.client_cancel();
+        test_support::watch_counted(&cancel);
+        let parked = match block_on(job.settled()) {
+            BulkOutcome::Done(Staged::Parked(parked)) => parked,
+            _ => panic!("the job parks"),
+        };
+        let Ok(mut claimed) = parked.claim::<()>() else {
+            panic!("a running job's claim wins");
+        };
+
+        assert_eq!(cancel.cancel(), ClientCancelResult::NotCancellable);
+        drop(job);
+        let (joined_tx, joined) = mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(lane);
+            let _ = joined_tx.send(());
+        });
+        joined
+            .recv_timeout(HANG_GUARD)
+            .expect("the lane's drop does not wait for a claimed job");
+        dropping.join().unwrap();
+        assert_eq!(
+            (
+                dropped.try_recv().is_err(),
+                test_support::lane_counts(&tenant),
+                cancel.cancel(),
+            ),
+            (true, (1, 0), ClientCancelResult::NotCancellable),
+            "(the value is still held, the slot is still taken, a cancel after the shutdown)"
+        );
+
+        let staged = claimed
+            .take_staged()
+            .expect("the claimed job holds its value");
+        assert!(claimed.take_staged().is_none(), "the value is taken once");
+        claimed.put_back(staged);
+        let here = std::thread::current().name().unwrap_or("").to_string();
+        drop(claimed);
+        assert_eq!(dropped.try_recv().as_deref(), Ok(here.as_str()));
+        assert_eq!(test_support::lane_counts(&tenant), (0, 0));
+        assert_eq!(total_name(test_support::counted_in(&cancel)), "finished");
+    }
+
+    /// A claimed job holds its slot until it is dropped, and its drop sends
+    /// the staged value to a lane worker: the slot stays taken, and a job
+    /// submitted meanwhile waits, until that worker's drop of the value has
+    /// finished. The job is counted as finished, not cancelled.
+    #[test]
+    fn a_claimed_job_keeps_its_slot_until_its_value_is_dropped_on_a_worker() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let (probe, dropped, release) = DropProbe::held();
+        let (parked, cancel) = park_watched(&tenant, probe);
+        let other = park(&tenant, ());
+        let Ok(mut claimed) = parked.claim::<()>() else {
+            panic!("a running job's claim wins");
+        };
+        let follower = tenant.submit(|_| ()).expect("a waiting place is free");
+        assert_eq!(
+            (test_support::lane_counts(&tenant), follower.position()),
+            ((2, 1), Some(1)),
+            "a claimed job holds its slot"
+        );
+        let staged = claimed
+            .take_staged()
+            .expect("the claimed job holds its value");
+        assert_eq!(
+            test_support::lane_counts(&tenant),
+            (2, 1),
+            "the slot is the job's, with or without its value"
+        );
+        claimed.put_back(staged);
+
+        drop(claimed);
+        let name = dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the claimed job's value is dropped");
+        assert!(is_worker(&name), "{name}");
+        assert_eq!(
+            (test_support::lane_counts(&tenant), follower.position()),
+            ((2, 1), Some(1)),
+            "the slot is held while the value's drop runs"
+        );
+        release.send(()).unwrap();
+        assert_eq!(follower.wait(), BulkOutcome::Done(()));
+        drop(other);
+        counts_reach(&tenant, (0, 0));
+        join_lane(lane);
+        assert_eq!(total_name(test_support::counted_in(&cancel)), "finished");
+    }
+
+    /// A claimed job whose owner unwinds releases its slot all the same,
+    /// its value dropped on a worker first; one whose value its owner took
+    /// out and consumed releases the slot too.
+    #[test]
+    fn a_claimed_job_dropped_in_an_unwind_releases_its_slot() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let (probe, dropped) = DropProbe::new();
+        let Ok(claimed) = park(&tenant, probe).claim::<()>() else {
+            panic!("a running job's claim wins");
+        };
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _owned = claimed;
+            panic!("the owner of a claimed job unwinds");
+        }));
+        assert!(unwound.is_err());
+        let name = dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the value is dropped");
+        assert!(is_worker(&name), "{name}");
+        counts_reach(&tenant, (0, 0));
+
+        let Ok(mut emptied) = park(&tenant, ()).claim::<()>() else {
+            panic!("a running job's claim wins");
+        };
+        assert!(emptied.take_staged().is_some());
+        assert_eq!(test_support::lane_counts(&tenant), (1, 0));
+        drop(emptied);
+        counts_reach(&tenant, (0, 0));
     }
 
     #[test]
