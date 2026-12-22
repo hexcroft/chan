@@ -21,9 +21,14 @@ import {
   type CopyPath,
   type CopyValue,
   type Lineage,
+  type LostRef,
   type PredRef,
 } from "../state/recoveryCodec";
+import type { Mirror, MirrorOptions } from "../state/replica/mirror";
+import type { Replica } from "../state/replica/replica";
 import type { ReplicaCopy } from "../state/replica/wire";
+import type { FileTab } from "../state/tabs.svelte";
+import { OPEN_BOUNDS } from "./replicaBounds";
 
 export const ROOT = "/w";
 
@@ -83,7 +88,9 @@ export type ConfirmModule = typeof import("../state/confirm.svelte");
 export type WorkspaceModule = typeof import("../state/workspace.svelte");
 export type TabDocsModule = typeof import("../state/tabDocs.svelte");
 export type ReplicaModule = typeof import("../state/replica/replica");
+export type MirrorModule = typeof import("../state/replica/mirror");
 export type SvelteModule = typeof import("svelte");
+export type ReactivityModule = typeof import("svelte/reactivity");
 
 export interface Page {
   readonly id: string;
@@ -95,7 +102,10 @@ export interface Page {
   readonly workspace: WorkspaceModule;
   readonly tabDocs: TabDocsModule;
   readonly replica: ReplicaModule;
+  /// The page's own mirror module: a hub made with it numbers through the same engine instance as the page's registry reads.
+  readonly mirror: MirrorModule;
   readonly svelte: SvelteModule;
+  readonly reactivity: ReactivityModule;
   readonly win: PageWindow;
   readonly doc: PageDocument;
   readonly locks: LockRecord;
@@ -139,6 +149,8 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
   const workspace = await import("../state/workspace.svelte");
   const tabDocs = await import("../state/tabDocs.svelte");
   const replica = await import("../state/replica/replica");
+  const mirror = await import("../state/replica/mirror");
+  const reactivity = await import("svelte/reactivity");
   const root = options.root === undefined ? ROOT : options.root;
   workspace.workspace.info = root === null ? null : ({ root, label: "w" } as never);
   const doc = new PageDocument();
@@ -154,7 +166,9 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
     workspace,
     tabDocs,
     replica,
+    mirror,
     svelte,
+    reactivity,
     win,
     doc,
     locks: record,
@@ -282,7 +296,14 @@ export function plantText(spec: PlantText): string {
 
 /// Stores a replica copy under `id`'s protected key, as a page with a live
 /// replica would have written it.
-export function plantReplica(spec: { path: string; id: string; copy: ReplicaCopy; lineage: Lineage; writtenAt?: number }): string {
+export function plantReplica(spec: {
+  path: string;
+  id: string;
+  copy: ReplicaCopy;
+  lineage: Lineage;
+  writtenAt?: number;
+  unverifiedLost?: LostRef[];
+}): string {
   const path = copyPath(spec.path);
   const value: CopyValue = {
     format: 2,
@@ -295,7 +316,7 @@ export function plantReplica(spec: { path: string; id: string; copy: ReplicaCopy
     writtenAt: spec.writtenAt ?? Date.now(),
     lock: true,
     lineage: spec.lineage,
-    unverifiedLost: [],
+    unverifiedLost: spec.unverifiedLost ?? [],
     copy: spec.copy,
   };
   const key = copyKey(path, spec.id, null);
@@ -324,4 +345,147 @@ export function recoveryKeys(): string[] {
 export function stored(key: string): Record<string, unknown> | null {
   const raw = localStorage.getItem(key);
   return raw === null ? null : (JSON.parse(raw) as Record<string, unknown>);
+}
+
+// ---------------------------------------------------------------------------
+// Pumped tabs without a pump: a hub bound to a tab, which the registry reads
+// as the tabs module's host answers a pumped tab.
+
+/// The server's text budget the hubs here are made with.
+export const HUB_BUDGET = 2_097_152;
+/// The epoch every replica here is attached in.
+export const EPOCH = "1".repeat(32);
+
+export interface ReplicaHost {
+  /// Binds the tab `tabId` to a new hub over `replica`, made with the page's own mirror module, as a pumped load of load generation `load` would: from now on the registry reads the tab through it. The hub publishes its text to the tab.
+  bind(tabId: string, replica: Replica, options?: MirrorOptions, load?: number): Mirror;
+}
+
+/// Makes the registry of `page` read its tabs through a host of the test's own: the page's layout for its tabs, and for each tab bound here a hub with no pump, no session and no editor view. A bound tab needs a copy while its replica holds anything the server has not confirmed (a queue, held input, a question, a distrusted run); any other tab while its text differs from its saved text. Each move of a bound hub reaches the readers that follow it.
+export function replicaHost(page: Page): ReplicaHost {
+  const bound = new page.reactivity.SvelteMap<string, { hub: Mirror; load: number; moves: number }>();
+  const moved = (tabId: string): void => {
+    const b = bound.get(tabId);
+    if (b !== undefined) bound.set(tabId, { ...b, moves: b.moves + 1 });
+  };
+  const R = page.replica;
+  page.copies.registerRecoveryHost({
+    openFileTabs: page.tabs.openFileTabs,
+    tabById: page.tabs.liveFileTabById,
+    protects: (t: FileTab) => {
+      const b = bound.get(t.id);
+      if (b === undefined) return t.saved !== undefined && t.content !== t.saved;
+      const r = b.hub.replica();
+      return R.queueOf(r).length > 0 || r.heldInput !== null || r.question !== null || r.distrusted.size > 0;
+    },
+    flushTabIds: () => [],
+    holdEdits: () => false,
+    sendEdits: () => {},
+    busy: (tabId: string) => bound.get(tabId)?.hub.busy() === true,
+    replicaOf: (t: FileTab) => {
+      const b = bound.get(t.id);
+      return b === undefined ? null : { hub: b.hub, load: b.load };
+    },
+  });
+  return {
+    bind(tabId, replica, options = {}, load = 1) {
+      const hub = page.mirror.createMirror(replica, HUB_BUDGET, {
+        text: (text) => {
+          const t = page.tabs.liveFileTabById(tabId);
+          if (t !== null) page.tabs.setTabContent(t, text);
+        },
+        caret: () => {},
+        changed: () => moved(tabId),
+      }, options);
+      bound.set(tabId, { hub, load, moves: 0 });
+      return hub;
+    },
+  };
+}
+
+/// A replica of `content` numbering under `id`, attached in EPOCH at version 1, as a pumped load leaves it once its socket answered.
+export function liveReplica(page: Page, content: string, id: string): Replica {
+  const R = page.replica;
+  const loaded = R.loadReplica({
+    workspaceWindow: true, draft: false, editableText: true, content,
+    authorityEpoch: EPOCH, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: HUB_BUDGET,
+  }, id);
+  const attaching = R.noteHello(R.beginAttach(loaded).replica, ["lineage"]).replica;
+  return R.applyResume(attaching, { type: "updates", version: 1, epoch: EPOCH, updates: [] }).replica;
+}
+
+/// Marks the hub's head run sent, as its pump's push would.
+export function pushHead(page: Page, hub: Mirror): void {
+  hub.applyStep(page.replica.buildPushBatch(hub.replica(), OPEN_BOUNDS));
+}
+
+/// The server's echo of the hub's first queued update: it lands, and T stays as it is.
+export function echoHead(page: Page, hub: Mirror): void {
+  const r = hub.replica();
+  const u = page.replica.queueOf(r)[0]!;
+  hub.applyStep(page.replica.receiveUpdates(r, {
+    type: "updates", version: r.base!.version, epoch: r.base!.epoch,
+    updates: [{ clientID: u.client, changes: u.changes.toJSON(), seq: u.seq }],
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Storage, watched.
+
+/// Where spent records live, beside the copies.
+export const SPENT = "chan:recovery-spent:";
+
+export interface StorageOp {
+  op: "set" | "remove";
+  key: string;
+  /// The window that held the lock of the id the key names when it was written or removed.
+  holder: string | null;
+  value?: string;
+}
+
+export interface StorageWatch {
+  /// Every write and removal of a recovery copy or a spent record, in order.
+  readonly ops: StorageOp[];
+  /// What `setItem` throws for a key and value instead of storing it (undefined: it stores).
+  writeFault: ((key: string, value: string) => unknown) | null;
+  /// Whether `removeItem` of a key does nothing.
+  removeFault: ((key: string) => boolean) | null;
+  /// Whether `getItem` of a key throws.
+  readFault: ((key: string) => boolean) | null;
+}
+
+/// The id a recovery copy key or a spent record key names.
+function namedId(key: string): string | null {
+  if (key.startsWith(SPENT)) return key.slice(SPENT.length);
+  if (!key.startsWith("chan:recovery:")) return null;
+  const last = key.slice(key.lastIndexOf(":") + 1);
+  return last.split("~")[0] ?? null;
+}
+
+/// Watches the store through `Storage.prototype`, so every caller is seen: each write and removal of a recovery key or spent record is recorded with the window holding its id's lock in `manager` at that moment, and a test can make a write, a removal or a read fail. `vi.restoreAllMocks()` ends it.
+export function watchStorage(manager: FakeLockManager): StorageWatch {
+  const watch: StorageWatch = { ops: [], writeFault: null, removeFault: null, readFault: null };
+  const realSet = Storage.prototype.setItem;
+  const realRemove = Storage.prototype.removeItem;
+  const realGet = Storage.prototype.getItem;
+  const holderOf = (key: string): string | null => {
+    const id = namedId(key);
+    return id === null ? null : manager.holder(`chan:copy:${id}`);
+  };
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+    const fault = watch.writeFault?.(key, value);
+    if (fault !== undefined) throw fault;
+    if (namedId(key) !== null) watch.ops.push({ op: "set", key, holder: holderOf(key), value });
+    realSet.call(this, key, value);
+  });
+  vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+    if (namedId(key) !== null) watch.ops.push({ op: "remove", key, holder: holderOf(key) });
+    if (watch.removeFault?.(key)) return;
+    realRemove.call(this, key);
+  });
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
+    if (watch.readFault?.(key)) throw new DOMException("the read failed", "UnknownError");
+    return realGet.call(this, key);
+  });
+  return watch;
 }

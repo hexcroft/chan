@@ -1,26 +1,10 @@
 /// Recovery copies of the text an open file tab may hold alone.
 ///
-/// Each open life of a file tab (its `tabLifetimeId`) has one writer here and
-/// one copy id, minted per lifetime, whose Web Lock (`chan:copy:<id>`) the
-/// page asks for when the lifetime starts and keeps until it ends. A copy is
-/// written under its protected key (`chan:recovery:<path>:<id>`) only while
-/// the page holds that lock and no doubt is armed; before the grant, during a
-/// doubt and in a page without Web Locks it is written under an immutable key
-/// of its own generation (`...:<id>~<gen>`). Every write is read back into a
-/// proof that binds the key, the path, the key form and the text, so a tab
-/// counts as stored only while what it shows is what storage holds. A write
-/// that cannot be kept says why, on the tab.
+/// Each open life of a file tab (its `tabLifetimeId`) has one writer here and one copy id at a time, its allocator, whose Web Lock (`chan:copy:<id>`) the page asks for as soon as the id is minted and keeps while the lifetime writes under it. A classic tab keeps the id its lifetime started with. A pumped tab takes a fresh allocator for each load (`leaseAllocator`), at the last number and at a lost lock (`freshAllocator`), and its replica numbers under that same id, so a copy of the replica is written under the id that numbers it. An allocator the lifetime moves off is retired with its hold, which keeps the right to remove the copy it protected until a later write has superseded it. A copy is written under its protected key (`chan:recovery:<path>:<id>`) only while the page holds that lock and no doubt is armed; before the grant, during a doubt and in a page without Web Locks it is written under an immutable key of its own generation (`...:<id>~<gen>`). Every write is read back into a proof that binds the key, the path, the key form and the text, or for a pumped tab the hub, its load and its content revision, so a tab counts as stored only while what it shows is what storage holds. A write that cannot be kept says why, on the tab.
 ///
-/// A copy names in `preds` every key of its history it supersedes until that
-/// key is seen gone, so a reader never offers a superseded key even when its
-/// removal failed or belongs to another page. Nothing here deletes a key by a
-/// comparison of clocks, an id suffix, a storage event or a read failure;
-/// the 7-day TTL at app load is the only age rule.
+/// A copy names in `preds` every key of its history it supersedes until that key is seen gone, so a reader never offers a superseded key even when its removal failed or belongs to another page. Nothing here deletes a key by a comparison of clocks, an id suffix, a storage event or a read failure; the 7-day TTL at app load is the only age rule for copies, and the 30-day one for spent records.
 ///
-/// The page's sleep is watched through `PageLife`: a `pagehide` that may keep
-/// the page and a `freeze` arm a doubt after the hide's flush, and a wake
-/// check settles it; a copy id the page lost while asleep is replaced, and
-/// the copy is written again under the new one.
+/// The page's sleep is watched through `PageLife`: a `pagehide` that may keep the page and a `freeze` arm a doubt after the hide's flush, and a wake check settles it; a copy id the page lost while asleep is replaced, and the copy is written again under the new one. A pumped tab keeps what it numbered under a lost id under that id: the replica moves to a fresh allocator, the lost id's queued run is distrusted, and its spent record is proved under its own lock, taken one name at a time.
 ///
 /// A close that goes without a tab's edits removes that lifetime's copies
 /// through `commitDiscard`, all of them or none, only while the close's
@@ -57,8 +41,25 @@ import {
   RECOVERY_BUDGET_UNITS,
   RECOVERY_PREFIX,
   type CopyPath,
+  type LineageEntry,
+  type LostRef,
   type StorageRefusal,
 } from "./recoveryCodec";
+import type { Mirror } from "./replica/mirror";
+import {
+  actingIds,
+  distrust,
+  lineageOf,
+  markRecoveryStored,
+  numberHeldInput,
+  queueOf,
+  rekey as rekeyReplica,
+  replicaText,
+  serializeForRecovery,
+  unprovedRetirements,
+  type Replica,
+} from "./replica/replica";
+import { SPENT_TTL_MS, spentRecords, writeSpent } from "./replica/spent";
 import type { FileTab } from "./tabs.svelte";
 import { windowCaps } from "./windowCaps";
 import { workspace } from "./workspace.svelte";
@@ -79,12 +80,12 @@ export interface CopyStatus {
   proved: boolean;
   /// A write is scheduled, or waits for the workspace's root.
   pending: boolean;
-  /// The proved form; every copy this page writes is its text.
+  /// The proved form: "full" for a pumped tab's whole replica, "text" for its text alone or a classic tab's copy.
   form: "full" | "text" | null;
   /// Why the last write kept nothing, or "input" while the editor holds
   /// input it could not read; cleared by the next proved write.
   failure: CopyFailure | null;
-  /// Edits that wait on another window (never set by a text copy).
+  /// The tab waits for a name another window holds: a lost id whose spent record or run it must take.
   suspended: boolean;
 }
 
@@ -129,6 +130,8 @@ export interface RecoveryHost {
   /// Whether the tab's shared editor is mid-input (a composition, unread
   /// input, a lagging view), so a whole-text Restore must wait.
   busy(tabId: string): boolean;
+  /// The hub of a pumped tab and the load generation its pump serves, or null for any other tab. Read where a lifetime follows its copy, it should follow every move of the hub, so a change of what the copy is made of that leaves the text as it is (a queue that lands, a run that is numbered) still reaches the writer.
+  replicaOf(tab: FileTab): { hub: Mirror; load: number } | null;
 }
 
 let host: RecoveryHost | null = null;
@@ -137,6 +140,10 @@ export function registerRecoveryHost(next: RecoveryHost): void {
   host = next;
 }
 
+/// The hub and load of `tab`, when a pump holds it.
+function replicaOfTab(tab: FileTab): { hub: Mirror; load: number } | null {
+  return host?.replicaOf(tab) ?? null;
+}
 /// What the close controller answers for this one.
 export interface CloseBarrier {
   /// The close operation the page is frozen for now, with the document it
@@ -221,9 +228,10 @@ function readKey(key: string): { raw: string | null } | { error: unknown } {
   }
 }
 
-function storedKeys(): string[] {
+/// Every key the store lists, and whether it listed them all: a store that refuses the walk leaves what it listed.
+function walkKeys(): { keys: string[]; complete: boolean } {
   const s = store();
-  if (!s) return [];
+  if (!s) return { keys: [], complete: false };
   const keys: string[] = [];
   try {
     for (let i = 0; i < s.length; i++) {
@@ -231,9 +239,13 @@ function storedKeys(): string[] {
       if (key !== null) keys.push(key);
     }
   } catch {
-    // A store that refuses the walk leaves what it listed.
+    return { keys, complete: false };
   }
-  return keys;
+  return { keys, complete: true };
+}
+
+function storedKeys(): string[] {
+  return walkKeys().keys;
 }
 
 /// Units of every recovery key, by key, as this page last saw them.
@@ -340,6 +352,7 @@ export function removeHeldKey(key: string, expected: string): boolean {
   return removeKey(key);
 }
 
+
 // ---------------------------------------------------------------------------
 // Locks.
 
@@ -353,11 +366,10 @@ export function copyLockName(copyId: string): string {
   return `chan:copy:${copyId}`;
 }
 
-/// Copy ids this page minted: their copies are never claimed or offered here.
-const ownIds = new Set<string>();
-
+/// Whether a live lifetime of this page counts `id` as its own (its allocator, the allocators it retired and still holds, its doubt ids, the ids it lost while it lives, the copies it retained for itself): a copy under such an id is never claimed or offered here. A lifetime's ids stop counting when it ends, so a copy it left is offered to the next tab of its path, in this page too.
 export function isOwnCopyId(id: string): boolean {
-  return ownIds.has(id);
+  for (const l of lifetimes.values()) if (l.ids.has(id)) return true;
+  return false;
 }
 
 export function pageLockManager(): PageLocks | null {
@@ -398,6 +410,20 @@ interface Proof {
   lock: boolean;
   text: string;
   value: string;
+  form: "full" | "text";
+  /// For a pumped tab, the hub, load and content revision the copy was made from; null for a classic tab, whose proof binds its text.
+  replica: { hub: string; load: number; contentRevision: number } | null;
+}
+
+/// A name a lifetime takes, one at a time, to act under it: a lost id whose spent record it proves, or a run's id its pump attaches and pushes under.
+interface Want {
+  readonly id: string;
+  hold: Hold | null;
+  take: AbortController | null;
+  /// Callers told once the page owns the name, each once.
+  granted: Array<() => void>;
+  /// The lifetime still has to prove this lost id's spent record under it.
+  record: boolean;
 }
 
 interface Lifetime {
@@ -405,10 +431,27 @@ interface Lifetime {
   tabId: string;
   /// Start order among this page's lifetimes.
   readonly order: number;
+  /// The allocator: the id this lifetime's copies are written under, and the one a pumped tab's replica numbers under.
   copyId: string;
   idState: "pending" | "held" | "nolock";
   hold: Hold | null;
   take: AbortController | null;
+  /// Allocators this lifetime moved off, each with the hold it still keeps (null in a page without Web Locks): kept while a protected key of its is owned or the replica still acts under it.
+  retired: Map<string, Hold | null>;
+  /// Callers of `wantName` for the allocator or a retired allocator, by id.
+  waiting: Map<string, Array<() => void>>;
+  /// Names taken through `wantName` or for a lost id's record, in request order.
+  wants: Map<string, Want>;
+  /// The ids `isOwnCopyId` answers for while this lifetime lives.
+  ids: Set<string>;
+  /// Ids lost with numbers this tab may have sent, each with the tab's last protected write before the loss. Every copy carries them until the id's spent record is proved or it leaves the lineage.
+  unverifiedLost: LostRef[];
+  /// The tab's last proved write of a protected key.
+  lastProtected: { key: string; gen: number } | null;
+  /// The escape copy `keepTextAsCopy` proved, kept across its retries.
+  escape: { key: string; value: string; text: string; lineage: string } | null;
+  /// The text an escape copy keeps once the lifetime let its names go: nothing of its own is written while the tab still shows it.
+  escaped: string | null;
   history: string | null;
   gen: number;
   /// Keys of this history the lifetime wrote and has not seen gone, with the
@@ -436,6 +479,10 @@ const lifetimes = new Map<string, Lifetime>();
 let lifetimeCount = 0;
 /// Bumped when a lifetime starts or ends, so a reader of the set re-runs.
 let lifetimeEpoch = $state(0);
+/// Lifetimes `endTabLifetime` ended: the tracking effect never starts them again.
+const endedByCall = new Set<string>();
+/// Allocators leased or minted, by lifetime, while the registry is not installed and so tracks no lifetime: the page then has no lock it uses, and each counts as owned as a page without Web Locks counts its own.
+const looseIds = new Map<string, Set<string>>();
 
 /// Reads the set of live lifetimes reactively.
 export function trackLifetimeSet(): void {
@@ -481,19 +528,39 @@ function tabOf(l: Lifetime): FileTab | null {
   return tab && tab.tabLifetimeId === l.id ? tab : null;
 }
 
+/// The replica of `l`'s tab, when a pump holds it.
+function replicaOfLifetime(l: Lifetime): Replica | null {
+  const tab = tabOf(l);
+  return tab === null ? null : (replicaOfTab(tab)?.hub.replica() ?? null);
+}
+
+/// The text a write of `tab` stores: a pumped tab's T, held input included, or the tab's text.
+function textOf(tab: FileTab): string {
+  const bound = replicaOfTab(tab);
+  return bound === null ? tab.content : bound.hub.text();
+}
+
 /// The key form a write of `l` uses now: protected while its id is held
 /// and no doubt is armed.
 function protectedNow(l: Lifetime): boolean {
   return l.idState === "held" && !doubtArmed();
 }
 
-/// Whether `l`'s proof names what a write would store now: the same path,
-/// key form, copy id and text, and (when `verify`) bytes storage still holds.
-/// Under an armed doubt the tab's last proved key stands for the key a write
-/// would use, since nothing protected may be written then.
+/// Whether `l`'s proof names what a write would store now: the same path, key form and copy id, the same text for a classic tab, and for a pumped tab the same hub, load and content revision; and (when `verify`) bytes storage still holds. Under an armed doubt the tab's last proved key stands for the key a write would use, since nothing protected may be written then.
 function provedCurrent(l: Lifetime, tab: FileTab, verify: boolean): boolean {
   const p = l.proof;
-  if (!p || p.text !== tab.content) return false;
+  if (!p) return false;
+  const bound = replicaOfTab(tab);
+  if (bound === null) {
+    if (p.replica !== null || p.text !== tab.content) return false;
+  } else if (
+    p.replica === null ||
+    p.replica.hub !== bound.hub.key ||
+    p.replica.load !== bound.load ||
+    p.replica.contentRevision !== bound.hub.contentRevision()
+  ) {
+    return false;
+  }
   const path = copyPathOf(tab.path);
   if (!path || p.prefix !== copyPathPrefix(path)) return false;
   if (!doubtArmed()) {
@@ -507,8 +574,23 @@ function provedCurrent(l: Lifetime, tab: FileTab, verify: boolean): boolean {
   return false;
 }
 
+/// Whether an escape copy keeps what `tab` shows after the lifetime let its names go.
+function escapeCovers(l: Lifetime, tab: FileTab): boolean {
+  return l.escaped !== null && l.escaped === textOf(tab);
+}
+
+/// The envelope fields every copy of `l` carries, for one write.
+function lineageFields(l: Lifetime, r: Replica | null): { lineage: LineageEntry[]; unverifiedLost: LostRef[] } {
+  return {
+    lineage: r === null ? [] : lineageOf(r),
+    unverifiedLost: l.unverifiedLost.map((x) => ({ id: x.id, key: x.key, gen: x.gen })),
+  };
+}
+
 /// Writes `l`'s copy now. Returns whether a proof of the tab's current text
 /// stands after it.
+///
+/// A pumped tab whose replica numbers under the lifetime's allocator, with no input held, writes the replica whole under that id's protected key. Anything else, or a whole copy storage refuses, writes its text alone with the same lineage under the same key form; when that fails too, the first refusal is the one the tab shows.
 function writeCopy(l: Lifetime, tab: FileTab): boolean {
   const path = copyPathOf(tab.path);
   if (!path) return false;
@@ -518,7 +600,7 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   if (doubt) {
     if (l.doubtId === null) {
       l.doubtId = newUuid();
-      ownIds.add(l.doubtId);
+      l.ids.add(l.doubtId);
     }
     id = l.doubtId;
   }
@@ -531,9 +613,11 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   // A key this history left and comes back to (a rename and back) is the
   // copy itself, never its own predecessor.
   preds.delete(key);
-  const value = encodeCopy({
-    format: 2,
-    kind: "text",
+  const bound = replicaOfTab(tab);
+  const r = bound?.hub.replica() ?? null;
+  if (r !== null) dropSettledLost(l, r);
+  const envelope = {
+    format: 2 as const,
     root: path.root,
     draft: path.draft,
     part: path.part,
@@ -543,24 +627,51 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
     preds: [...preds].map(([k, g]) => ({ key: k, gen: g })),
     writtenAt: Date.now(),
     lock,
-    lineage: [],
-    unverifiedLost: [],
-    text: tab.content,
-  });
-  const refusal = put(key, value);
-  if (refusal) {
-    l.failure = refusal;
-    l.proof = null;
-    tick(l.id);
-    return false;
+    ...lineageFields(l, r),
+  };
+  const text = r === null ? tab.content : replicaText(r);
+  let value: string | null = null;
+  let first: WriteRefusal | null = null;
+  if (r !== null && lock && r.clientId === id && r.heldInput === null) {
+    const whole = encodeCopy({ ...envelope, kind: "replica", copy: serializeForRecovery(r) });
+    first = put(key, whole);
+    if (first === null) value = whole;
+  }
+  const form = value === null ? "text" : "full";
+  if (value === null) {
+    let reduced = encodeCopy({ ...envelope, kind: "text", text });
+    // A copy whose ids alone would not fit says it cannot name them.
+    if (envelope.lineage.length > 0 && copyUnits(key, reduced) > RECOVERY_BUDGET_UNITS) {
+      reduced = encodeCopy({ ...envelope, kind: "text", lineage: "unknown", text });
+    }
+    const second = put(key, reduced);
+    if (second !== null) {
+      l.failure = first ?? second;
+      l.proof = null;
+      tick(l.id);
+      return false;
+    }
+    value = reduced;
   }
   l.gen = gen;
   l.history = history;
   l.failure = null;
-  l.proof = { key, copyId: id, prefix: copyPathPrefix(path), lock, text: tab.content, value };
+  l.proof = {
+    key,
+    copyId: id,
+    prefix: copyPathPrefix(path),
+    lock,
+    text,
+    value,
+    form,
+    replica: bound === null ? null : { hub: bound.hub.key, load: bound.load, contentRevision: bound.hub.contentRevision() },
+  };
   l.lastGoodKey = key;
+  if (lock) l.lastProtected = { key, gen };
   l.owned.set(key, { gen, value });
   l.preds = preds;
+  // Only a copy that holds the replica whole may tell the hub its revision is stored: a text copy cannot be resumed.
+  if (form === "full" && bound !== null && r !== null) bound.hub.applyStep(markRecoveryStored(bound.hub.replica(), r.revision));
   removeSuperseded(l);
   tick(l.id);
   for (const listener of lifetimeListeners) listener("stored", l.id);
@@ -575,12 +686,7 @@ function pruneSeenPreds(l: Lifetime): void {
   }
 }
 
-/// Removes every key `l` owns but its proved one and its last good one:
-/// protected keys of its held id under that hold, unprotected keys by their
-/// exact key. Nothing is removed while a doubt is armed, or while a discard
-/// fences the lifetime (its discard removed what it owned). A removal that
-/// fails stays owned and is tried again at the next write, a clean settle
-/// and the close.
+/// Removes every key `l` owns but its proved one and its last good one: protected keys of an id it holds under that hold, unprotected keys by their exact key. Nothing is removed while a doubt is armed, or while a discard fences the lifetime (its discard removed what it owned). A removal that fails stays owned and is tried again at the next write, a clean settle and the close. A retired allocator left with nothing to protect is then let go.
 function removeSuperseded(l: Lifetime): void {
   if (doubtArmed() || isWriteFenced(l.id)) return;
   for (const [key, entry] of [...l.owned]) {
@@ -590,19 +696,60 @@ function removeSuperseded(l: Lifetime): void {
       l.preds.delete(key);
     }
   }
+  settleRetired(l);
 }
 
-/// Whether `l` may remove `key` itself: an unprotected key by its exact key,
-/// a protected key only under its held id.
+/// Whether the page holds `id` for `l` as its allocator or a retired one.
+function heldBy(l: Lifetime, id: string): boolean {
+  if (id === l.copyId) return l.idState === "held" && l.hold !== null;
+  return (l.retired.get(id) ?? null) !== null;
+}
+
+/// Whether `l` may remove `key` itself: an unprotected key by its exact key, a protected key only under the hold of the id it names, the allocator's or a retired one's.
 function mayRemove(l: Lifetime, key: string): boolean {
   const parts = parseCopyKey(key);
   if (!parts) return false;
-  return parts.gen !== null || (parts.id === l.copyId && l.idState === "held" && l.hold !== null);
+  return parts.gen !== null || heldBy(l, parts.id);
 }
 
 function removeOwned(l: Lifetime, key: string, value: string): boolean {
   if (!mayRemove(l, key)) return false;
   return parseCopyKey(key)?.gen === null ? removeHeldKey(key, value) : removeKey(key);
+}
+
+/// Whether `l` still owns a protected key of `id`.
+function ownsProtectedOf(l: Lifetime, id: string): boolean {
+  for (const key of l.owned.keys()) {
+    const parts = parseCopyKey(key);
+    if (parts !== null && parts.gen === null && parts.id === id) return true;
+  }
+  return false;
+}
+
+/// Lets go of each retired allocator whose protected keys are all gone and under which the tab's replica no longer acts: a later write superseded its copy and removed it, or the tab stopped needing one.
+function settleRetired(l: Lifetime): void {
+  if (l.retired.size === 0) return;
+  const r = replicaOfLifetime(l);
+  const acting = r === null ? null : actingIds(r);
+  for (const [id, hold] of [...l.retired]) {
+    if (acting?.has(id) || ownsProtectedOf(l, id)) continue;
+    hold?.release();
+    l.retired.delete(id);
+    l.waiting.delete(id);
+    l.ids.delete(id);
+  }
+}
+
+/// The protected keys of `id` leave `owned` for whoever holds `id` now, and every later copy of this history names them until they are seen gone.
+function keysToPreds(l: Lifetime, id: string): void {
+  for (const [key, entry] of [...l.owned]) {
+    const parts = parseCopyKey(key);
+    if (!parts || parts.gen !== null || parts.id !== id) continue;
+    l.owned.delete(key);
+    l.preds.set(key, entry.gen);
+    if (l.lastGoodKey === key) l.lastGoodKey = null;
+    if (l.proof?.key === key) l.proof = null;
+  }
 }
 
 /// The tab no longer needs a copy: its own keys go, never another's.
@@ -624,6 +771,7 @@ function removeOwnCopy(l: Lifetime): void {
   }
   l.proof = null;
   l.lastGoodKey = null;
+  settleRetired(l);
   tick(l.id);
 }
 
@@ -688,7 +836,7 @@ function writeTrigger(l: Lifetime, verify = false): void {
   if (uncaptured.has(l.id)) holdLifetime(l);
   const tab = tabOf(l);
   if (!tab) return;
-  if (needsCopy(tab)) {
+  if (needsCopy(tab) && !escapeCovers(l, tab)) {
     if (!provedCurrent(l, tab, verify)) writeCopy(l, tab);
   }
 }
@@ -702,6 +850,14 @@ function startLifetime(tab: FileTab): Lifetime {
     idState: noLock ? "nolock" : "pending",
     hold: null,
     take: null,
+    retired: new Map(),
+    waiting: new Map(),
+    wants: new Map(),
+    ids: new Set(),
+    unverifiedLost: [],
+    lastProtected: null,
+    escape: null,
+    escaped: null,
     history: null,
     gen: 0,
     owned: new Map(),
@@ -714,10 +870,10 @@ function startLifetime(tab: FileTab): Lifetime {
     ended: false,
     stop: () => {},
   };
-  ownIds.add(l.copyId);
+  l.ids.add(l.copyId);
   lifetimes.set(l.id, l);
   lifetimeEpoch += 1;
-  requestKept(l);
+  requestAllocator(l);
   let wasNeeded = false;
   l.stop = $effect.root(() => {
     $effect(() => {
@@ -727,10 +883,14 @@ function startLifetime(tab: FileTab): Lifetime {
       void t.content;
       void t.path;
       void workspace.info?.root;
+      // A pumped tab's copy is made of more than its text: a queue that lands or a run that is numbered leaves T as it is and still changes what the copy holds.
+      void replicaOfTab(t)?.hub.contentRevision();
       untrack(() => {
+        settleWants(l);
+        settleRetired(l);
         if (needed) {
           wasNeeded = true;
-          if (!provedCurrent(l, t, false)) schedule(l);
+          if (!provedCurrent(l, t, false) && !escapeCovers(l, t)) schedule(l);
           else cancelTimer(l);
         } else {
           cancelTimer(l);
@@ -743,15 +903,30 @@ function startLifetime(tab: FileTab): Lifetime {
   return l;
 }
 
+/// Gives up every name `l` holds or asks for: its allocator, the allocators it retired, the names it took.
+function releaseNames(l: Lifetime): void {
+  l.take?.abort();
+  l.take = null;
+  l.hold?.release();
+  l.hold = null;
+  for (const hold of l.retired.values()) hold?.release();
+  l.retired.clear();
+  for (const w of l.wants.values()) {
+    w.take?.abort();
+    w.hold?.release();
+  }
+  l.wants.clear();
+  l.waiting.clear();
+}
+
 function endLifetime(l: Lifetime): void {
+  if (l.ended) return;
   l.ended = true;
   l.stop();
   cancelTimer(l);
-  l.take?.abort();
-  l.take = null;
   removeSuperseded(l);
-  l.hold?.release();
-  l.hold = null;
+  releaseNames(l);
+  for (const lease of [...(openLeases.get(l.id) ?? [])]) lease.cancel();
   lifetimes.delete(l.id);
   lifetimeEpoch += 1;
   uncaptured.delete(l.id);
@@ -759,30 +934,30 @@ function endLifetime(l: Lifetime): void {
   for (const listener of lifetimeListeners) listener("ended", l.id);
 }
 
-/// Asks for `l`'s copy id lock and keeps it for the lifetime.
-function requestKept(l: Lifetime): void {
+/// Ends the lifetime of a tab the layout no longer holds, now, rather than when the tracking effect next runs: every name it holds is given back and every request it made withdrawn, its ids stop counting as this page's, and only then are its listeners told. A reopen in the same turn finds the copy it left free to claim. Idempotent; the tracking effect never starts the lifetime again.
+export function endTabLifetime(lifetime: string): void {
+  endedByCall.add(lifetime);
+  looseIds.delete(lifetime);
+  for (const lease of [...(openLeases.get(lifetime) ?? [])]) lease.cancel();
+  const l = lifetimes.get(lifetime);
+  if (l !== undefined) endLifetime(l);
+}
+
+/// Asks for `l`'s allocator lock; once granted it is kept while `l` writes under that id.
+function requestAllocator(l: Lifetime): void {
   const locks = pageLockManager();
   if (!locks) {
     l.idState = "nolock";
     return;
   }
+  l.idState = "pending";
   const copyId = l.copyId;
   const take = new AbortController();
   l.take = take;
   locks.take(copyLockName(copyId), l, { signal: take.signal }).then(
     (hold) => {
       if (l.take === take) l.take = null;
-      if (!hold) return;
-      if (l.ended || l.copyId !== copyId || noLock) {
-        hold.release();
-        return;
-      }
-      l.hold = hold;
-      l.idState = "held";
-      tick(l.id);
-      // A copy written while the id was pending is written again under its
-      // protected key, and the unprotected one goes once that is proved.
-      writeTrigger(l);
+      if (hold) allocatorGranted(l, copyId, hold);
     },
     () => {
       if (l.take === take) l.take = null;
@@ -790,16 +965,38 @@ function requestKept(l: Lifetime): void {
   );
 }
 
-/// Replaces `l`'s copy id: the page lost it, or lost its locks. The lost
-/// id's key stays for its new holder and stays named in `preds`.
-function rekey(l: Lifetime): void {
-  for (const [key, entry] of [...l.owned]) {
-    const parts = parseCopyKey(key);
-    if (parts && parts.gen === null && parts.id === l.copyId) {
-      l.owned.delete(key);
-      l.preds.set(key, entry.gen);
-    }
+/// The page holds `id`'s lock for `l`: kept while `id` is still `l`'s allocator, given back at once otherwise.
+function allocatorGranted(l: Lifetime, id: string, hold: Hold): void {
+  if (l.ended || l.copyId !== id || noLock) {
+    hold.release();
+    return;
   }
+  l.hold = hold;
+  l.idState = "held";
+  tick(l.id);
+  fireGranted(l);
+  // A copy written while the id was pending is written again under its
+  // protected key, and the unprotected one goes once that is proved.
+  writeTrigger(l);
+}
+
+/// Moves `l` onto the allocator `id`. The allocator it leaves is retired with its hold, or, while its take still waits, the take is withdrawn and never parked. History, generation and copies stay.
+function rotate(l: Lifetime, id: string, hold: Hold | null, take: AbortController | null): void {
+  const prior = l.copyId;
+  if (l.idState === "held" && l.hold !== null) l.retired.set(prior, l.hold);
+  else if (l.idState === "nolock") l.retired.set(prior, null);
+  l.take?.abort();
+  l.copyId = id;
+  l.hold = hold;
+  l.take = hold === null ? take : null;
+  l.idState = pageLockManager() === null ? "nolock" : hold !== null ? "held" : "pending";
+  l.ids.add(id);
+  tick(l.id);
+}
+
+/// Replaces `l`'s lost allocator with a fresh one. The lost id's key stays for its new holder and stays named in `preds`; the lost id stays one of the lifetime's own.
+function replaceLost(l: Lifetime): void {
+  keysToPreds(l, l.copyId);
   // A proof may name the lost id's key, which another window may now take
   // or remove; under a doubt it would still read current. The last good
   // key is kept only while this lifetime still owns it.
@@ -809,10 +1006,324 @@ function rekey(l: Lifetime): void {
   l.take = null;
   l.hold = null;
   l.copyId = newUuid();
-  ownIds.add(l.copyId);
+  l.ids.add(l.copyId);
   l.idState = noLock ? "nolock" : "pending";
   tick(l.id);
-  requestKept(l);
+  requestAllocator(l);
+}
+
+// ---------------------------------------------------------------------------
+// Allocators per load, and names taken one at a time.
+
+/// A fresh allocator for one load of a pumped tab, asked for before the load installs.
+export interface AllocatorLease {
+  /// F: a fresh id minted for this load; `chan:copy:F` is requested at once (never blocking the caller).
+  readonly id: string;
+  /// The load installed. F becomes the lifetime's copy id, keeping its history and generation. A prior allocator that was held is retired with its hold (its protected key stays owned until a proved successor names it in `preds` and its exact bytes are removed and observed absent; then its hold is released). A prior allocator whose take is still pending is aborted, never parked. With `discarded`, the prior load's unconfirmed queue under the prior allocator was thrown away by an explicit reload: its protected key is removed under its retired hold, and if that fails with no successor naming the key in `preds`, the prior allocator's spent record is proved through `discarded.upTo` (written under its hold).
+  commit(discarded: { upTo: number } | null): void;
+  /// The load failed, was superseded or its install was refused: F's request is withdrawn or its grant released; nothing else changes.
+  cancel(): void;
+}
+
+/// Leases not yet committed or cancelled, by lifetime: the lifetime's end cancels them.
+const openLeases = new Map<string, Set<Lease>>();
+
+function forgetLease(lease: Lease): void {
+  const set = openLeases.get(lease.lifetime);
+  set?.delete(lease);
+  if (set?.size === 0) openLeases.delete(lease.lifetime);
+}
+
+function addLoose(lifetime: string, id: string): void {
+  const set = looseIds.get(lifetime) ?? new Set<string>();
+  set.add(id);
+  looseIds.set(lifetime, set);
+}
+
+class Lease implements AllocatorLease {
+  #state: "open" | "committed" | "cancelled" = "open";
+  #hold: Hold | null = null;
+  #take: AbortController | null = null;
+
+  constructor(
+    readonly id: string,
+    readonly lifetime: string,
+  ) {}
+
+  ask(locks: PageLocks): void {
+    const take = new AbortController();
+    this.#take = take;
+    locks.take(copyLockName(this.id), this, { signal: take.signal }).then(
+      (hold) => {
+        if (this.#take === take) this.#take = null;
+        if (!hold) return;
+        if (this.#state === "open" && !noLock) {
+          this.#hold = hold;
+          return;
+        }
+        const l = this.#state === "committed" ? lifetimes.get(this.lifetime) : undefined;
+        if (l === undefined) {
+          hold.release();
+          return;
+        }
+        if (l.take === take) l.take = null;
+        allocatorGranted(l, this.id, hold);
+      },
+      () => {
+        if (this.#take === take) this.#take = null;
+      },
+    );
+  }
+
+  commit(discarded: { upTo: number } | null): void {
+    if (this.#state !== "open") return;
+    this.#state = "committed";
+    forgetLease(this);
+    if (!lifetimes.has(this.lifetime)) startUntracked();
+    const l = lifetimes.get(this.lifetime);
+    if (l === undefined || l.ended) {
+      this.#letGo();
+      if (!installed && !endedByCall.has(this.lifetime)) addLoose(this.lifetime, this.id);
+      return;
+    }
+    const prior = l.copyId;
+    rotate(l, this.id, this.#hold, this.#take);
+    this.#hold = null;
+    this.#take = null;
+    l.escape = null;
+    l.escaped = null;
+    if (discarded !== null) discardPrior(l, prior, discarded.upTo);
+    settleRetired(l);
+    fireGranted(l);
+    writeTrigger(l);
+  }
+
+  cancel(): void {
+    if (this.#state !== "open") return;
+    this.#state = "cancelled";
+    forgetLease(this);
+    this.#letGo();
+  }
+
+  #letGo(): void {
+    this.#take?.abort();
+    this.#take = null;
+    this.#hold?.release();
+    this.#hold = null;
+  }
+}
+
+/// Mints F for a load of the tab of `lifetime` and asks for its lock at once, starting the lifetime first if the tracking effect has not reached its tab. On a page without Web Locks F is a private id with no lock, owned as soon as it is committed.
+export function leaseAllocator(lifetime: string): AllocatorLease {
+  if (!lifetimes.has(lifetime)) startUntracked();
+  const lease = new Lease(newUuid(), lifetime);
+  const set = openLeases.get(lifetime) ?? new Set<Lease>();
+  set.add(lease);
+  openLeases.set(lifetime, set);
+  const locks = pageLockManager();
+  if (locks !== null) lease.ask(locks);
+  return lease;
+}
+
+/// The prior load's unconfirmed queue under `prior` was thrown away: its keys go, a protected one under `prior`'s retired hold. Where that removal fails and no proved successor names the key, a claimer could still resume the thrown-away run from it, so `prior`'s numbers through `upTo` are proved spent while the page holds it.
+function discardPrior(l: Lifetime, prior: string, upTo: number): void {
+  if (doubtArmed()) return;
+  for (const [key, entry] of [...l.owned]) {
+    const parts = parseCopyKey(key);
+    if (!parts || parts.id !== prior) continue;
+    if (removeOwned(l, key, entry.value)) {
+      l.owned.delete(key);
+      l.preds.delete(key);
+      if (l.proof?.key === key) l.proof = null;
+      if (l.lastGoodKey === key) l.lastGoodKey = null;
+      continue;
+    }
+    if (parts.gen !== null || !heldBy(l, prior) || pageLockManager() === null) continue;
+    const superseded = l.proof !== null && l.proof.key !== key && l.preds.has(key);
+    if (!superseded) writeSpent(prior, upTo);
+  }
+}
+
+/// A fresh allocator in the middle of a load (the last number, a lost lock): F2 is minted and its lock asked for, the allocator it replaces is retired as a commit retires it, and F2 is answered. Null when the lifetime is not tracked, a close fences or covers it, or a doubt is armed.
+export function freshAllocator(lifetime: string): string | null {
+  if (!lifetimes.has(lifetime)) startUntracked();
+  const l = lifetimes.get(lifetime);
+  if (l === undefined) {
+    if (installed || endedByCall.has(lifetime)) return null;
+    const id = newUuid();
+    addLoose(lifetime, id);
+    return id;
+  }
+  if (l.ended || isWriteFenced(l.id) || closeBarrier?.covers(l.id) === true || doubtArmed()) return null;
+  const id = newUuid();
+  rotate(l, id, null, null);
+  requestAllocator(l);
+  // The caller moves the replica onto the id once it has it: the copy is written after that.
+  queueMicrotask(() => writeTrigger(l));
+  return id;
+}
+
+/// Whether this page holds `id` for the tab of `lifetime` with no doubt armed: its allocator once granted, a retired allocator it still holds, or a name it took through `wantName`. On a page without Web Locks, true for the lifetime's own private allocators only.
+export function ownsName(lifetime: string, id: string): boolean {
+  const l = lifetimes.get(lifetime);
+  if (pageLockManager() === null) {
+    if (l !== undefined) return id === l.copyId || l.retired.has(id);
+    return looseIds.get(lifetime)?.has(id) ?? false;
+  }
+  if (l === undefined || l.ended || doubtArmed()) return false;
+  return heldBy(l, id) || (l.wants.get(id)?.hold ?? null) !== null;
+}
+
+/// Whether the tab of `lifetime` may number edits now: its allocator is granted and no doubt is armed. Always on a page without Web Locks.
+export function numberingAllowed(lifetime: string): boolean {
+  if (pageLockManager() === null) return true;
+  const l = lifetimes.get(lifetime);
+  return l !== undefined && !l.ended && !doubtArmed() && heldBy(l, l.copyId);
+}
+
+/// Asks for `id` for the tab of `lifetime` and calls `granted` once, when the page owns it. The allocator and a retired allocator are the lifetime's already: `granted` waits for their grant alone. Any other name is taken exclusively, with one request per name however many callers want it, one name waited for at a time, and none while the lifetime holds another such name: it is given back by `releaseName`, at its loss, at the lifetime's end, and once the tab's replica no longer acts under it.
+export function wantName(lifetime: string, id: string, granted: () => void): void {
+  const l = lifetimes.get(lifetime);
+  if (l === undefined || l.ended) {
+    if (ownsName(lifetime, id)) queueMicrotask(granted);
+    return;
+  }
+  if (pageLockManager() === null || id === l.copyId || l.retired.has(id)) {
+    const list = l.waiting.get(id) ?? [];
+    list.push(granted);
+    l.waiting.set(id, list);
+    queueMicrotask(() => fireGranted(l));
+    return;
+  }
+  let w = l.wants.get(id);
+  if (w === undefined) {
+    w = { id, hold: null, take: null, granted: [], record: false };
+    l.wants.set(id, w);
+  }
+  w.granted.push(granted);
+  if (w.hold !== null) queueMicrotask(() => fireGranted(l));
+  else settleWants(l);
+}
+
+/// Gives `id` back for the tab of `lifetime`, or withdraws its request; a lost id whose spent record is still to prove stays wanted for that.
+export function releaseName(lifetime: string, id: string): void {
+  const l = lifetimes.get(lifetime);
+  if (l === undefined) return;
+  l.waiting.delete(id);
+  const w = l.wants.get(id);
+  if (w === undefined) return;
+  w.granted = [];
+  if (w.record) return;
+  l.wants.delete(id);
+  w.take?.abort();
+  w.hold?.release();
+  tick(l.id);
+  settleWants(l);
+}
+
+/// Tells every caller waiting on a name `l` owns now. A wait on an allocator `l` moved off before its grant ends unanswered: nothing will grant it.
+function fireGranted(l: Lifetime): void {
+  if (l.ended) return;
+  for (const [id, list] of [...l.waiting]) {
+    if (id !== l.copyId && !l.retired.has(id)) {
+      l.waiting.delete(id);
+      continue;
+    }
+    if (!ownsName(l.id, id)) continue;
+    l.waiting.delete(id);
+    for (const granted of list) granted();
+  }
+  for (const w of l.wants.values()) {
+    if (w.hold === null || w.granted.length === 0 || !ownsName(l.id, w.id)) continue;
+    for (const granted of w.granted.splice(0)) granted();
+  }
+}
+
+/// Gives back each taken name the tab no longer acts under and no caller waits for, proves the records still owed under names held, and asks for the next name wanted.
+function settleWants(l: Lifetime): void {
+  if (l.ended || l.wants.size === 0) return;
+  const r = replicaOfLifetime(l);
+  const acting = r === null ? null : actingIds(r);
+  for (const w of [...l.wants.values()]) {
+    if (w.record || w.granted.length > 0 || w.take !== null) continue;
+    if (w.hold !== null && acting?.has(w.id)) continue;
+    w.hold?.release();
+    l.wants.delete(w.id);
+    tick(l.id);
+  }
+  if (!doubtArmed() && pageLockManager() !== null) {
+    for (const w of [...l.wants.values()]) if (w.record && w.hold !== null) proveLost(l, w);
+  }
+  advanceWants(l);
+}
+
+/// Asks for the first name `l` wants and does not hold, unless a request of its own is out, it holds another such name, a doubt is armed, or the page has no lock manager.
+function advanceWants(l: Lifetime): void {
+  const locks = pageLockManager();
+  if (l.ended || locks === null || doubtArmed()) return;
+  const wants = [...l.wants.values()];
+  if (wants.some((w) => w.take !== null || w.hold !== null)) return;
+  const next = wants.find((w) => w.record || w.granted.length > 0);
+  if (next === undefined) return;
+  const take = new AbortController();
+  next.take = take;
+  tick(l.id);
+  locks.take(copyLockName(next.id), next, { signal: take.signal }).then(
+    (hold) => {
+      if (next.take === take) next.take = null;
+      if (!hold) return;
+      if (l.ended || l.wants.get(next.id) !== next || noLock) {
+        hold.release();
+        return;
+      }
+      next.hold = hold;
+      tick(l.id);
+      // Under a doubt the grant may already be another's; the doubt's end acts on it.
+      if (doubtArmed()) return;
+      if (next.record) proveLost(l, next);
+      fireGranted(l);
+      settleWants(l);
+    },
+    () => {
+      if (next.take === take) next.take = null;
+      tick(l.id);
+    },
+  );
+}
+
+/// Under the lost id's own grant, proves its spent record through the highest number the tab's lineage gives it, so no copy of its run is pushed again; its loss evidence then clears and the next copy goes without it. A refused write is tried again at the next settle.
+function proveLost(l: Lifetime, w: Want): void {
+  const r = replicaOfLifetime(l);
+  const entry = r === null ? undefined : lineageOf(r).find((e) => e.id === w.id);
+  if (entry !== undefined) {
+    const written = writeSpent(w.id, entry.upTo);
+    if (written !== "proved" && written !== "unavailable") return;
+  }
+  w.record = false;
+  const before = l.unverifiedLost.length;
+  l.unverifiedLost = l.unverifiedLost.filter((x) => x.id !== w.id);
+  // The stored copy still names the loss: its envelope is no longer the one a write would store.
+  if (l.unverifiedLost.length !== before) l.proof = null;
+  tick(l.id);
+  writeTrigger(l);
+}
+
+/// Loss evidence of an id the replica's lineage no longer names is dropped: nothing of its run is left to push.
+function dropSettledLost(l: Lifetime, r: Replica): void {
+  if (l.unverifiedLost.length === 0) return;
+  const named = new Set(lineageOf(r).map((e) => e.id));
+  const kept = l.unverifiedLost.filter((x) => named.has(x.id));
+  if (kept.length === l.unverifiedLost.length) return;
+  l.unverifiedLost = kept;
+  for (const w of l.wants.values()) if (!named.has(w.id)) w.record = false;
+}
+
+/// Proves `id`'s numbers through `upTo` spent (`writeSpent`), only while the tab of `lifetime` owns `id`; otherwise false, with nothing written. A store the page may not use at all waives the record: no copy this page writes can be read by another page either. A page without Web Locks writes no record and is never held back by one: no other page can carry what its private ids numbered.
+export function proveSpentHeld(lifetime: string, id: string, upTo: number): boolean {
+  if (!ownsName(lifetime, id)) return false;
+  if (pageLockManager() === null) return true;
+  const written = writeSpent(id, upTo);
+  return written === "proved" || written === "unavailable";
 }
 
 const lostListeners = new Set<(names: ReadonlySet<string>) => void>();
@@ -826,12 +1337,69 @@ export function onLocksLost(listener: (names: ReadonlySet<string>) => void): () 
 function onLost(names: readonly string[]): void {
   const lost = new Set(names);
   for (const listener of lostListeners) listener(lost);
-  for (const l of lifetimes.values()) {
-    if (!lost.has(copyLockName(l.copyId))) continue;
-    rekey(l);
+  for (const l of [...lifetimes.values()]) {
+    if (!loseNames(l, lost)) continue;
     writeTrigger(l);
     for (const listener of lifetimeListeners) listener("lost", l.id);
   }
+}
+
+/// What `l` lost of `lost`. A retired allocator's protected keys are left to whoever holds it now and stay named in `preds`. A lost allocator is replaced. For a pumped tab every lost id keeps what it numbered under its own id: input held unnumbered goes under the lost allocator first, the replica moves to the fresh one, each lost id with queued work is distrusted even where its key looks intact, and each lost id the lineage still names is carried as loss evidence in every copy until its spent record is proved under its own grant, one name at a time.
+function loseNames(l: Lifetime, lost: ReadonlySet<string>): boolean {
+  const lostIds: string[] = [];
+  for (const id of [...l.retired.keys()]) {
+    if (!lost.has(copyLockName(id))) continue;
+    l.retired.delete(id);
+    keysToPreds(l, id);
+    lostIds.push(id);
+  }
+  for (const w of l.wants.values()) {
+    if (w.hold === null || !lost.has(copyLockName(w.id))) continue;
+    w.hold = null;
+    lostIds.push(w.id);
+  }
+  const lostAllocator = lost.has(copyLockName(l.copyId)) ? l.copyId : null;
+  if (lostAllocator === null && lostIds.length === 0) return false;
+  const tab = tabOf(l);
+  const bound = tab === null ? null : replicaOfTab(tab);
+  if (bound !== null && lostAllocator !== null) {
+    const r = bound.hub.replica();
+    if (r.clientId === lostAllocator && r.heldInput !== null) bound.hub.applyStep(numberHeldInput(r));
+  }
+  if (lostAllocator !== null) {
+    replaceLost(l);
+    lostIds.push(lostAllocator);
+  }
+  if (bound !== null) loseReplicaIds(l, bound.hub, lostIds, lostAllocator);
+  settleWants(l);
+  return true;
+}
+
+function loseReplicaIds(l: Lifetime, hub: Mirror, ids: readonly string[], lostAllocator: string | null): void {
+  let r = hub.replica();
+  const lost = ids.filter((id) => r.held.has(id));
+  if (lostAllocator !== null && r.clientId === lostAllocator) {
+    hub.applyStep(rekeyReplica(r, l.copyId, lost));
+    r = hub.replica();
+  }
+  const queued = new Set(queueOf(r).map((u) => u.client));
+  const withWork = lost.filter((id) => queued.has(id));
+  if (withWork.length > 0) {
+    hub.applyStep(distrust(r, withWork));
+    r = hub.replica();
+  }
+  const named = new Set(lineageOf(r).map((e) => e.id));
+  for (const id of lost) {
+    if (!named.has(id)) continue;
+    l.ids.add(id);
+    if (!l.unverifiedLost.some((x) => x.id === id)) {
+      l.unverifiedLost.push({ id, key: l.lastProtected?.key ?? null, gen: l.lastProtected?.gen ?? null });
+    }
+    const w = l.wants.get(id) ?? { id, hold: null, take: null, granted: [], record: false };
+    w.record = true;
+    l.wants.set(id, w);
+  }
+  tick(l.id);
 }
 
 /// The browser took back a hold it had granted (a page it put in the
@@ -843,25 +1411,21 @@ function onRevoked(name: string): void {
   pageLife?.check();
 }
 
-/// The doubt ended: each tab writes its copy in its normal form (its doubt
-/// keys go once that is proved), its proof read against storage, since
-/// another window may have removed its key while this page slept unseen;
-/// or, if it stopped needing one while the doubt held removals back,
-/// removes its keys and drops its proof now.
+/// The doubt ended: each tab writes its copy in its normal form (its doubt keys go once that is proved), its proof read against storage, since another window may have removed its key while this page slept unseen; or, if it stopped needing one while the doubt held removals back, removes its keys and drops its proof now. Names granted or wanted while it held are acted on now.
 function onDoubtEnded(): void {
-  for (const l of lifetimes.values()) {
+  for (const l of [...lifetimes.values()]) {
     l.doubtId = null;
     tick(l.id);
     const tab = tabOf(l);
     if (tab && !needsCopy(tab)) removeOwnCopy(l);
     else writeTrigger(l, true);
+    fireGranted(l);
+    settleWants(l);
   }
   for (const listener of lifetimeListeners) listener("doubt-ended", "");
 }
 
-/// The manager refused in a way that proves nothing: it is asked nothing
-/// more, the doubt it armed ends, and every lifetime moves to a
-/// page-private id whose copies are written unprotected.
+/// The manager refused in a way that proves nothing: it is asked nothing more, the doubt it armed ends, and every lifetime moves to a page-private id whose copies are written unprotected. Retired allocators and taken names are let go, their keys left to whoever holds them. A pumped tab with nothing of its allocator left to settle moves its replica to the private id, so it keeps syncing; one with work under ids it can no longer prove waits.
 function onLockFailure(failure: LockManagerFailure): void {
   if (noLock) return;
   console.warn("[chan] recovery copies: the lock manager failed; copies are kept without locks", failure.cause);
@@ -870,14 +1434,27 @@ function onLockFailure(failure: LockManagerFailure): void {
   failedLifeGen = (pageLife?.lifeGen ?? 0) + 1;
   pageLife = null;
   pageLocks = null;
-  for (const l of lifetimes.values()) {
-    // The manager's word on this hold is no longer trusted; its key stays.
+  for (const l of [...lifetimes.values()]) {
+    // The manager's word on these holds is no longer trusted; their keys stay.
     l.hold = null;
+    for (const id of [...l.retired.keys()]) keysToPreds(l, id);
+    l.retired.clear();
+    l.wants.clear();
+    l.waiting.clear();
     // A proof under the ended doubt or of a protected key proves nothing
     // now, and a doubt id names no doubt.
     l.proof = null;
     l.doubtId = null;
-    rekey(l);
+    const prior = l.copyId;
+    replaceLost(l);
+    const tab = tabOf(l);
+    const bound = tab === null ? null : replicaOfTab(tab);
+    if (bound !== null) {
+      const r = bound.hub.replica();
+      if (r.clientId === prior && queueOf(r).length === 0 && r.heldInput === null && unprovedRetirements(r).length === 0) {
+        bound.hub.applyStep(rekeyReplica(r, l.copyId, [prior]));
+      }
+    }
     writeTrigger(l);
   }
   for (const listener of lifetimeListeners) listener("lock-failed", "");
@@ -893,8 +1470,9 @@ function trackLifetimes(): void {
     untrack(() => {
       for (const [id, t] of open) {
         const l = lifetimes.get(id);
-        if (!l) startLifetime(t);
-        else l.tabId = t.id;
+        if (!l) {
+          if (!endedByCall.has(id)) startLifetime(t);
+        } else l.tabId = t.id;
       }
       for (const l of [...lifetimes.values()]) if (!open.has(l.id)) endLifetime(l);
     });
@@ -944,16 +1522,18 @@ export function copyStatus(lifetime: string): CopyStatus {
   const tab = tabOf(l);
   if (!tab) return NO_STATUS;
   const needed = needsCopy(tab);
-  const proved = provedCurrent(l, tab, false);
+  const current = provedCurrent(l, tab, false);
+  const escaped = !current && escapeCovers(l, tab);
+  const proved = current || escaped;
   const input = uncaptured.has(l.id);
   return {
     needed,
     stored: proved && !input,
     proved,
     pending: needed && !proved && (l.timer !== null || copyPathOf(tab.path) === null),
-    form: proved ? "text" : null,
+    form: current ? l.proof!.form : escaped ? "text" : null,
     failure: l.failure ?? (input ? "input" : null),
-    suspended: false,
+    suspended: [...l.wants.values()].some((w) => w.take !== null),
   };
 }
 
@@ -968,7 +1548,7 @@ export function copyStatusForTab(tabId: string): CopyStatus {
 function startUntracked(): void {
   if (!installed) return;
   for (const t of untrack(() => host?.openFileTabs() ?? [])) {
-    if (!lifetimes.has(t.tabLifetimeId)) startLifetime(t);
+    if (!lifetimes.has(t.tabLifetimeId) && !endedByCall.has(t.tabLifetimeId)) startLifetime(t);
   }
 }
 
@@ -983,7 +1563,7 @@ export function storeCopyNow(lifetime: string): CopyStatus {
   if (uncaptured.has(l.id)) holdLifetime(l);
   const tab = tabOf(l);
   if (!tab) return NO_STATUS;
-  if (needsCopy(tab) && !provedCurrent(l, tab, true)) {
+  if (needsCopy(tab) && !escapeCovers(l, tab) && !provedCurrent(l, tab, true)) {
     cancelTimer(l);
     writeCopy(l, tab);
   }
@@ -1002,13 +1582,12 @@ export interface RetainedCopy {
   readonly value: string;
 }
 
-/// Stores the text `tab` shows now as a copy of its own, for text the tab is about to give up while the person was told it stays available: a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. No lifetime owns it or names it, so nothing the tab's lifetime does later removes or supersedes it: not the clean settle after the tab takes other text, a close's discard, or a later write. The 7-day sweep at app load does. Its id is this page's, so this page offers it nowhere, as with every copy this page writes; another window and the next load of the page do. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
+/// Stores the text `tab` shows now as a copy of its own, for text the tab is about to give up while the person was told it stays available: a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. No lifetime owns it or names it, so nothing the tab's lifetime does later removes or supersedes it: not the clean settle after the tab takes other text, a close's discard, or a later write. The 7-day sweep at app load does. Its id counts as the tab's lifetime's own while that lifetime lives, so this page offers it nowhere until the tab closes; another window, the next load of the page, and this page after the close do. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
 export function retainCopy(tab: FileTab): RetainedCopy | null {
   if (isWriteFenced(tab.tabLifetimeId)) return null;
   const path = copyPathOf(tab.path);
   if (!path) return null;
   const id = newUuid();
-  ownIds.add(id);
   const gen = 1;
   const key = copyKey(path, id, gen);
   const value = encodeCopy({
@@ -1031,8 +1610,109 @@ export function retainCopy(tab: FileTab): RetainedCopy | null {
     removeKey(key);
     return null;
   }
+  lifetimes.get(tab.tabLifetimeId)?.ids.add(id);
   return { key, value };
 }
+
+/// Stores `text`, the side of a question its answer does not keep, as a copy of its own: `kind: "not-chosen"`, a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. It is no lifetime's own, so every tab of its path offers it, the answering tab's included, until a Restore or Discard of it or the 7-day sweep at app load. Null, with nothing left stored, where it could not be proved or a close discarded the tab's copies.
+export function storeAlternative(tab: FileTab, text: string, lineage: readonly { id: string; upTo: number }[]): RetainedCopy | null {
+  if (isWriteFenced(tab.tabLifetimeId)) return null;
+  const path = copyPathOf(tab.path);
+  if (!path) return null;
+  const id = newUuid();
+  const key = copyKey(path, id, 1);
+  const value = encodeCopy({
+    format: 2,
+    kind: "not-chosen",
+    root: path.root,
+    draft: path.draft,
+    part: path.part,
+    id,
+    history: newUuid(),
+    gen: 1,
+    preds: [],
+    writtenAt: Date.now(),
+    lock: false,
+    lineage: lineage.map((e) => ({ id: e.id, upTo: e.upTo })),
+    unverifiedLost: [],
+    text,
+  });
+  if (put(key, value) !== null) {
+    removeKey(key);
+    return null;
+  }
+  return { key, value };
+}
+
+/// Whether storage holds exactly `value` at `key`.
+function holdsBytes(key: string, value: string): boolean {
+  const read = readKey(key);
+  return "raw" in read && read.raw === value;
+}
+
+/// The way out for a tab that waits on another window: its text kept as a copy of its own, so the tab may let its names go and load the file afresh.
+///
+/// It proves a fresh text copy of T under an immutable key, with a history of its own and the tab's whole lineage, that no lifetime owns, so every tab of its path offers it, this one included. Then, under each name the tab holds, it proves that name's spent record through the lineage's number for it, so a Restore of the copy anywhere needs no name this tab kept; removes the tab's protected copies under their own holds; and gives every name back, the tab moving to a fresh allocator that its next load replaces. "waiting" while a record cannot be written yet (an allocator not yet granted, an armed doubt, a root not yet known): the copy stays proved, and the next call reuses it while the tab's text and lineage stay as they were. A refusal names why nothing was let go. It never offers to send the waiting edits anyway.
+export function keepTextAsCopy(lifetime: string): "kept" | "waiting" | CopyFailure {
+  const l = lifetimes.get(lifetime);
+  const tab = l === undefined ? null : tabOf(l);
+  if (l === undefined || tab === null || isWriteFenced(l.id)) return "error";
+  const path = copyPathOf(tab.path);
+  if (path === null) return "waiting";
+  const r = replicaOfTab(tab)?.hub.replica() ?? null;
+  const text = r === null ? tab.content : replicaText(r);
+  const { lineage, unverifiedLost } = lineageFields(l, r);
+  const spelled = JSON.stringify(lineage);
+  const kept = l.escape;
+  if (kept === null || kept.text !== text || kept.lineage !== spelled || !holdsBytes(kept.key, kept.value)) {
+    const id = newUuid();
+    const key = copyKey(path, id, 1);
+    const envelope = {
+      format: 2 as const, root: path.root, draft: path.draft, part: path.part, id, history: newUuid(), gen: 1,
+      preds: [], writtenAt: Date.now(), lock: false, lineage, unverifiedLost,
+    };
+    let value = encodeCopy({ ...envelope, kind: "text", text });
+    if (lineage.length > 0 && copyUnits(key, value) > RECOVERY_BUDGET_UNITS) value = encodeCopy({ ...envelope, kind: "text", lineage: "unknown", text });
+    const refusal = put(key, value);
+    if (refusal !== null) {
+      removeKey(key);
+      l.failure = refusal;
+      tick(l.id);
+      return refusal;
+    }
+    // An earlier escape of other text is superseded by this one.
+    if (kept !== null) removeKey(kept.key);
+    l.escape = { key, value, text, lineage: spelled };
+  }
+  if (doubtArmed()) return "waiting";
+  if (pageLockManager() !== null) {
+    for (const e of lineage) {
+      if (e.id === l.copyId && l.idState === "pending") return "waiting";
+      if (!ownsName(l.id, e.id)) continue;
+      const written = writeSpent(e.id, e.upTo);
+      if (written === "proved" || written === "unavailable") continue;
+      return written === "quota" ? "quota" : "error";
+    }
+  }
+  for (const [key, entry] of [...l.owned]) {
+    const parts = parseCopyKey(key);
+    if (!parts || parts.gen !== null || !heldBy(l, parts.id)) continue;
+    if (removeHeldKey(key, entry.value)) {
+      l.owned.delete(key);
+      l.preds.delete(key);
+    }
+  }
+  const prior = l.copyId;
+  for (const id of l.retired.keys()) keysToPreds(l, id);
+  releaseNames(l);
+  keysToPreds(l, prior);
+  l.escaped = text;
+  l.escape = null;
+  l.failure = null;
+  replaceLost(l);
+  return "kept";
+}
+
 
 export interface StoreAllResult {
   allCopiesStored: boolean;
@@ -1050,7 +1730,7 @@ export function storeAllCopiesNow(): StoreAllResult {
     if (uncaptured.has(l.id)) holdLifetime(l);
     const tab = tabOf(l);
     if (!tab || !needsCopy(tab)) continue;
-    if (!provedCurrent(l, tab, true)) {
+    if (!escapeCovers(l, tab) && !provedCurrent(l, tab, true)) {
       cancelTimer(l);
       writeCopy(l, tab);
     }
@@ -1168,10 +1848,7 @@ export function prepareDiscard(operationId: string, ids: readonly string[]): Ver
   return out;
 }
 
-/// Removes every key `l` owns (its proved key, superseded keys left to
-/// remove, doubt keys), each read back gone, and forgets what it proved. A
-/// protected key of an id `l` no longer holds is not among them: it belongs
-/// to that id's holder. Returns why a key stayed, or null.
+/// Removes every key `l` owns (its proved key, superseded keys left to remove, doubt keys), each read back gone, a protected one under the hold of its own id (the allocator's, or a retired allocator's, whose hold then goes), and forgets what it proved. A protected key of an id `l` no longer holds is not among them: it belongs to that id's holder. Returns why a key stayed, or null.
 function discardOwned(l: Lifetime): string | null {
   try {
     for (const [key, entry] of [...l.owned]) {
@@ -1181,6 +1858,7 @@ function discardOwned(l: Lifetime): string | null {
       if (l.proof?.key === key) l.proof = null;
       if (l.lastGoodKey === key) l.lastGoodKey = null;
     }
+    settleRetired(l);
     return null;
   } finally {
     tick(l.id);
@@ -1279,13 +1957,18 @@ function onStorage(event: Event): void {
 /// finds the same old value, and only when no arm came between the ask and
 /// the grant (a grant during a doubt, or across one, removes nothing); an
 /// unprotected key by its exact key; legacy, foreign and unreadable values
-/// never.
+/// never. Then the spent records (`sweepSpent`), only when every key read.
 function sweepAtLoad(now: number): void {
   rescanLedger();
-  for (const key of storedKeys()) {
+  const listed = walkKeys();
+  let complete = listed.complete;
+  const named = new Set<string>();
+  for (const key of listed.keys) {
     if (!key.startsWith(RECOVERY_PREFIX)) continue;
     const read = readKey(key);
+    if (!("raw" in read)) complete = false;
     if (!("raw" in read) || read.raw === null) continue;
+    for (const id of idsNamedIn(read.raw)) named.add(id);
     const c = classifyStored(key, read);
     const envelope = c.class === "valid" ? c.value : c.class === "unchecked" ? c.envelope : null;
     if (!envelope || now - envelope.writtenAt <= COPY_TTL_MS) continue;
@@ -1304,6 +1987,61 @@ function sweepAtLoad(now: number): void {
       if (!hold) return;
       try {
         if (!doubtArmed() && !noLock && lifeGen() === gen) removeHeldKey(key, raw);
+      } finally {
+        hold.release();
+      }
+    });
+  }
+  if (complete) sweepSpent(now, named);
+}
+
+/// Every id a stored copy names: its own, its lineage's, its loss evidence's, and its replica's held ids and queued clients. Read loosely, so a copy this version cannot check still keeps the records it names.
+function idsNamedIn(raw: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  const record = (x: unknown): Record<string, unknown> | null =>
+    typeof x === "object" && x !== null && !Array.isArray(x) ? (x as Record<string, unknown>) : null;
+  const add = (x: unknown): void => {
+    if (typeof x === "string") out.push(x);
+  };
+  const v = record(parsed);
+  if (v === null) return out;
+  add(v.id);
+  for (const list of [v.lineage, v.unverifiedLost]) {
+    if (Array.isArray(list)) for (const e of list) add(record(e)?.id);
+  }
+  const copy = record(v.copy);
+  if (copy !== null) {
+    add(copy.clientId);
+    const held = record(copy.held);
+    if (held !== null) out.push(...Object.keys(held));
+    if (Array.isArray(copy.queue)) for (const u of copy.queue) add(record(u)?.client);
+  }
+  return out;
+}
+
+/// At app load, after a scan of the copies that read every key: a spent record older than 30 days goes only when every record read too, no stored copy names its id, and the page takes the id's lock as no other holds it. The record is read again under that lock and removed only while it still holds the bytes listed, and the lock is given back. A record whose run a copy may still carry is kept.
+function sweepSpent(now: number, named: ReadonlySet<string>): void {
+  const locks = pageLockManager();
+  const records = spentRecords();
+  if (locks === null || records === null) return;
+  for (const record of records) {
+    if (now - record.writtenAt <= SPENT_TTL_MS || named.has(record.id)) continue;
+    const listed = readKey(record.key);
+    if (!("raw" in listed) || listed.raw === null) continue;
+    const raw = listed.raw;
+    const gen = lifeGen();
+    void locks.take(copyLockName(record.id), {}, { ifAvailable: true }).then((hold) => {
+      if (!hold) return;
+      try {
+        if (doubtArmed() || noLock || lifeGen() !== gen) return;
+        const again = readKey(record.key);
+        if ("raw" in again && again.raw === raw) removeKey(record.key);
       } finally {
         hold.release();
       }

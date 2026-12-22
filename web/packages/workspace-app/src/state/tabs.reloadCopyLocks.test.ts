@@ -26,6 +26,7 @@ import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { classifyStored, parseCopyKey, RECOVERY_PREFIX } from "./recoveryCodec";
 import { installRecoveryCopies } from "./recoveryCopies.svelte";
+import { replicaDoc, restoreFromRecovery } from "./replica/replica";
 import { hubFor, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
 import { clearRecentlyClosedTabsForTest, forceReloadFromDisk, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
@@ -69,14 +70,19 @@ async function settle(): Promise<void> {
   await turns();
 }
 
+/// The text a valid copy holds: a text copy's own, or the text a full replica copy rebuilds.
+function textOf(c: ReturnType<typeof classifyStored>): string {
+  if (c.class !== "valid") return `<${c.class}>`;
+  return c.value.kind === "replica" ? replicaDoc(restoreFromRecovery(c.value.copy, "reader")).toString() : c.value.text;
+}
+
 /// Every stored recovery copy: its text, and whether its key is a protected one (no generation), sorted by text.
 function stored(): Array<{ text: string; protectedKey: boolean }> {
   const out: Array<{ text: string; protectedKey: boolean }> = [];
   for (let i = 0; i < localStorage.length; i += 1) {
     const key = localStorage.key(i)!;
     if (!key.startsWith(RECOVERY_PREFIX)) continue;
-    const c = classifyStored(key, { raw: localStorage.getItem(key) });
-    out.push({ text: c.class === "valid" && c.value.kind === "text" ? c.value.text : `<${c.class}>`, protectedKey: parseCopyKey(key)?.gen === null });
+    out.push({ text: textOf(classifyStored(key, { raw: localStorage.getItem(key) })), protectedKey: parseCopyKey(key)?.gen === null });
   }
   return out.sort((a, b) => a.text.localeCompare(b.text));
 }
@@ -85,6 +91,8 @@ describe("Reload from disk of a stopped pumped tab with Web Locks", () => {
   test("keeps the replaced text in a stored copy once the lifetime's protected copy goes", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
+    // The pump attaches once the load's allocator is granted.
+    await settle();
     goLive();
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, UNSENT)).toBe("applied");

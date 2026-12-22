@@ -279,7 +279,8 @@ describe("what is offered", () => {
     expect(shown(b).map((o) => o.text).sort()).toEqual(["current", "still current"]);
   });
 
-  test("this page's own copies are never offered: a sibling's, a doubt copy and a closed tab's", async () => {
+  // A copy id counts as this page's own only while the lifetime that holds it lives: a closed tab's copy is the next tab's to recover, in this page too.
+  test("this page's own copies are never offered while their tab lives, a sibling's and a doubt copy; a closed tab's copy is offered to the next tab of its path", async () => {
     const b = await load();
     await seat(b, { content: "mine" }, { id: "t2" });
     b.copies.storeCopyNow(life(b));
@@ -290,15 +291,22 @@ describe("what is offered", () => {
     const inDoubt = { t2: shown(b, "t2"), t3: shown(b, "t3"), keys: recoveryKeys().length };
     pageshow(b, true);
     await settle(b);
+    const awake = { t2: shown(b, "t2"), t3: shown(b, "t3"), keys: recoveryKeys() };
     // The dirty tab closes; its copy stays in storage.
     const pane = b.tabs.layout.nodes[b.tabs.layout.rootId] as { tabs: FileTab[] };
     pane.tabs.splice(0, 1);
     await settle(b);
     await arrive(b, "t4");
+    const closedKey = awake.keys.length === 1 ? awake.keys[0] : null;
 
-    expect({ inDoubt, afterClose: { t2: shown(b, "t2"), t4: shown(b, "t4"), keys: recoveryKeys().length } }).toEqual({
+    expect({
+      inDoubt,
+      awake: { t2: awake.t2, t3: awake.t3, keys: awake.keys.length },
+      afterClose: { t2: shown(b, "t2"), t4: shown(b, "t4"), keys: recoveryKeys() },
+    }).toEqual({
       inDoubt: { t2: [], t3: [], keys: 2 },
-      afterClose: { t2: [], t4: [], keys: 1 },
+      awake: { t2: [], t3: [], keys: 1 },
+      afterClose: { t2: [{ key: closedKey, source: "claim", text: "mine in doubt", writer: "gone" }], t4: [], keys: [closedKey] },
     });
   });
 

@@ -84,16 +84,19 @@ import {
   configureTabDocs,
   hubFor,
   installTabDoc,
+  loadsPumped,
   pumpBindingOf,
   pumpFor,
   reapTabDocs,
   reinstallTabDoc,
   replicaBase,
   replicaBudget,
+  replicaOf,
   replicaReadingOf,
   replicaRisks,
   retireTabDoc,
   startReplicaSync,
+  unconfirmedUnderAllocator,
   type ReplicaRisk,
 } from "./tabDocs.svelte";
 import {
@@ -107,10 +110,12 @@ import { closeBarrierOp, closeBarrierRefuses } from "./closeBarrier.svelte";
 import {
   bumpLocalEdit,
   copyFieldsOf,
+  endTabLifetime,
   flushEditsBeforeLeave as leaveWithEditsKept,
   flushEditsToRecovery as storeEditsForRecovery,
   inputUncaptured,
   isWriteFenced,
+  leaseAllocator,
   localEditRevision,
   noteInputHold,
   registerRecoveryHost,
@@ -4320,11 +4325,20 @@ async function loadTabContent(
         return "kept";
       }
     }
+    // A pumped install numbers under an allocator of its own, leased here and locked before its pump attaches or pushes under it; it becomes the lifetime's copy id only once the install took it, and is given back otherwise. A replacement the person chose throws away what the pump before had not confirmed under its own allocator, which the commit says.
+    const discard = replacesOnlyCopy || reopen !== undefined;
+    const lease = loadsPumped() ? leaseAllocator(t.tabLifetimeId) : null;
+    const thrownAway = discard ? unconfirmedUnderAllocator(t) : null;
     const doc = installTabDoc(t, r, {
       version: loadVersion,
-      discard: replacesOnlyCopy || reopen !== undefined,
+      discard,
       unsaved: askedOver === undefined && !chosen && replicaReadingOf(t) === null && holdsUnsavedText(t),
+      clientId: lease?.id,
     });
+    if (lease !== null) {
+      if ((doc === "created" || doc === "reseeded") && pumpBindingOf(t)?.version === loadVersion) lease.commit(thrownAway);
+      else lease.cancel();
+    }
     if (doc === "busy") {
       // The tab keeps its text and its own copy: a copy kept for text that was not replaced would be a second, stale one.
       if (retained !== null) removeCopyKey(retained.key);
@@ -4929,6 +4943,7 @@ export function tabNamedInPane(paneId: string, tabId: string, side?: PaneSide): 
 /// close does: a forced close commits nothing, and a session that lingered
 /// would take the stroke a board hands over at its teardown.
 function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
+  const ended: string[] = [];
   for (const id of ids) {
     const found = locateTab(id);
     if (!found) continue;
@@ -4952,8 +4967,15 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
     }
     if (found.tab.kind === "file") draftLetsGoOfClosedFileTab(id);
     if (found.tab.kind === "file") noteBufferEnded(id);
+    if (found.tab.kind === "file") ended.push(found.tab.tabLifetimeId);
   }
   reapTabDocs(liveFileTabIds());
+  for (const lifetime of ended) endClosedLifetime(lifetime);
+}
+
+/// Ends the recovery lifetime of a file tab the layout no longer holds, in the step that removed it: its locks go and its copy ids stop reading as this page's before anything else runs, so a reopen in the same turn can recover what it kept. A lifetime another tab of the layout still carries goes on.
+function endClosedLifetime(lifetime: string): void {
+  if (!untrack(() => openFileTabs()).some((t) => t.tabLifetimeId === lifetime)) endTabLifetime(lifetime);
 }
 
 /// The ids of the file tabs the layout holds: a tab's hub lives exactly as
@@ -5494,6 +5516,7 @@ function spliceClosedTab(tabId: string, note: ClosedTabNote): boolean {
   if (now.tab.kind === "file") draftLetsGoOfClosedFileTab(tabId);
   if (now.tab.kind === "file") noteBufferEnded(tabId);
   reapTabDocs(liveFileTabIds());
+  if (now.tab.kind === "file") endClosedLifetime(now.tab.tabLifetimeId);
   // Do NOT auto-collapse an empty Hybrid pane. Closing the last tab
   // should leave the pane in place rendering the empty landing so the
   // Hybrid structure survives a transient empty state. Use the explicit
@@ -11829,7 +11852,7 @@ export type ReplicaExport =
 
 type ReplicaCopyRefusal = Extract<ReplicaExport, { kind: "refused" }>;
 
-/// What in a pumped tab's reading offers a copy of its text to another file, most pressing first: a stop, a file gone from the server, an edit the server could not record, a text larger than the server keeps live, a sync request the server refused, or input held at the numbering limit. Empty where nothing holds the tab's edits back from its file. The tab's banner offers Save a copy for exactly these.
+/// What in a pumped tab's reading offers a copy of its text to another file, most pressing first: a stop, a file gone from the server, an edit the server could not record, a text larger than the server keeps live, a sync request the server refused, the last number given out with no fresh allocator to take over, or input held at the numbering limit. Empty where nothing holds the tab's edits back from its file. The tab's banner offers Save a copy for exactly these.
 export function replicaCopyGrounds(r: NonNullable<ReturnType<typeof replicaReadingOf>>): string[] {
   const grounds: string[] = [];
   if (r.stop !== null) grounds.push(`stop:${r.stop}`);
@@ -11837,6 +11860,7 @@ export function replicaCopyGrounds(r: NonNullable<ReturnType<typeof replicaReadi
   if (r.recordFailure !== null) grounds.push("record-failure");
   if (r.sizeBlocked === "over-budget") grounds.push("size");
   if (r.exchangeRefused !== null) grounds.push("refused");
+  if (r.sizeBlocked === "no-allocator") grounds.push("no-allocator");
   if (r.numberingHeld) grounds.push("numbering");
   return grounds;
 }
@@ -14007,4 +14031,5 @@ registerRecoveryHost({
   holdEdits: holdTabEdits,
   sendEdits: sendTabEdits,
   busy: (tabId) => hubFor(tabId)?.busy() === true,
+  replicaOf,
 });
