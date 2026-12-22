@@ -5,15 +5,17 @@
 //! A gate owns the tenant's tree lock, the exact per-path keys
 //! ([`PathLocks`]), the fences ([`Fences`], component-prefix claims) and its
 //! life. A caller names its operation ([`Op`]) and the gate, not the caller,
-//! picks how it is admitted: every operation here is admitted shared. The gate
-//! takes, in this order, the tree lock, each key in sorted unique order, a
-//! check that no fence covers a key, the caller's own fence step (a history
-//! pin or a prefix claim, taken without waiting) and a check of its life. The
-//! whole order of a path operation is then: a snapshot of the workspace cell,
-//! taken without waiting and released; the tree; the sorted keys; fences and
-//! pins; a session's `io_lock`; a document's record slot or a drawing's record
-//! lock; lineage I/O; the registry map; the session state. An attached push
-//! takes the slot and the state only, never the tree.
+//! picks how it is admitted: every operation on paths is admitted shared, and
+//! the one exclusive admission, the root fence ([`PathGate::fence`]), takes
+//! no key. A shared admission takes, in this order, the tree lock, each key
+//! in sorted unique order, a check that no fence covers a key, the caller's
+//! own fence step (a history pin or a prefix claim, taken without waiting)
+//! and a check of its life. The whole order of a path operation is then: a
+//! snapshot of the workspace cell, taken without waiting and released; the
+//! tree; the sorted keys; fences and pins; a session's `io_lock`; a
+//! document's record slot or a drawing's record lock; lineage I/O; the
+//! registry map; the session state. An attached push takes the slot and the
+//! state only, never the tree.
 //!
 //! An admission has one deadline: [`ADMISSION_WAIT`] from its start, or the
 //! caller's earlier cutoff where a route owes its answer within a budget. The
@@ -24,19 +26,40 @@
 //! its deadline holds nothing and answers [`Busy`]: HTTP 503 `path_busy` with
 //! `Retry-After: 1`, a socket's hello, a `path-busy` error frame and a 1008
 //! close, and a watcher reconcile keeps its debt for its next event or tick.
+//! The flusher's tick tries each path without waiting ([`PathGate::try_admit`])
+//! and leaves a busy one, its debt kept, to its next tick.
+//!
+//! Work on a session's path holds a lease that covers the path from before
+//! the session's `io_lock` to the end of its I/O, and comes by it one of two
+//! ways: admitted for the work, or under a lease its caller holds, which is
+//! verified to be this gate's and to hold the path's key
+//! ([`Lease::covering`]) and is never admitted again. A share of the lease
+//! goes with the session's io guard ([`Covered`]) into the task or the
+//! blocking job that owns the I/O, so the key is held until the I/O ends,
+//! whoever dropped the caller meanwhile.
 //!
 //! A new gate is closed: an ordinary admission answers busy at once until
 //! [`PathGate::enable`], which the tenant calls once the records a previous
-//! process left are loaded. The load of those records admits through a closed
-//! gate. The gate's life carries a generation, which each lease records.
+//! process left are loaded. Lifecycle work (the load of those records, and the
+//! closes, record passes and flushes of a reset, an import, a hold on the
+//! editors or a shutdown) admits through a closed gate. The gate's life
+//! carries a generation: an admission records the one it began in and is
+//! refused if the generation changed by the time it holds everything. A
+//! storage reset or a metadata import fences a generation with two brief root
+//! fences: the first closes the gate and begins a new generation, the second,
+//! once the cell is filled again, opens it.
 //!
 //! In tests every admission checks the operation it runs for. A top-level
 //! operation ([`top_level`]) counts the leases it holds, and a task it spawns
 //! to own part of its work takes the same count with it ([`carry`]). An
-//! admission with no count to check fails, and so does one whose operation
-//! already holds a lease, at its start or when it acquires: an operation that
-//! waits for the gate while it holds a lease can wait for itself. A lease
-//! counts itself out when it drops, on whatever thread or task drops it.
+//! admission with no count to check fails, one that never waits
+//! ([`PathGate::try_admit`]) included. An admission that waits fails where
+//! its operation already holds a lease, one taken without waiting included,
+//! at its start or when it acquires: an operation that waits for the gate
+//! while it holds a lease can wait for itself. One that never waits cannot,
+//! and counts its lease in beside the operation's others. A lease counts
+//! itself out when its last share drops, on whatever thread or task drops
+//! it.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -45,7 +68,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::path_locks::{PathGuard, PathLocks};
@@ -56,7 +79,8 @@ pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
 /// How often a contended admission tries again.
 const RETRY_PACE: Duration = Duration::from_millis(10);
 
-/// What an admission is for. The gate admits each one shared.
+/// What an admission is for. The gate admits each one shared; the root fence
+/// ([`PathGate::fence`]) is an admission of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     /// A document's or a drawing's attach: the session's build from the disk.
@@ -78,25 +102,33 @@ pub(crate) enum Op {
     Transfer,
     /// The resolution of a session's conflict.
     Resolve,
-    /// The watcher's reconcile of a removed session whose file is back.
+    /// A session's flush, its settle of a standing intent or its record
+    /// step: the flusher's tick, or a flush asked for directly.
+    Flush,
+    /// The watcher's reconcile of a session: a live session's look at its
+    /// file, or a removed session's whose file is back.
     Reconcile,
     /// The reaper's look at a detached session.
     Reap,
     /// The load of the records a previous process left, at the tenant's start
     /// and at each fill of its workspace cell.
     Recover,
+    /// A session's part in a close of the editors: a reset's, an import's, a
+    /// hold's or a shutdown's record pass, flush pass or close.
+    Close,
 }
 
 impl Op {
     /// Whether the operation admits through a closed gate: the records are
-    /// loaded before the gate opens.
+    /// loaded before the gate opens, and a close runs while it is closed.
     fn lifecycle(self) -> bool {
-        matches!(self, Self::Recover)
+        matches!(self, Self::Recover | Self::Close)
     }
 }
 
-/// An admission that reached its deadline, or met a closed gate, before it
-/// held everything. It holds nothing and applied nothing.
+/// An admission that reached its deadline, or met a closed gate or a new
+/// generation, before it held everything. It holds nothing and applied
+/// nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Busy;
 
@@ -107,6 +139,20 @@ impl fmt::Display for Busy {
 }
 
 impl std::error::Error for Busy {}
+
+/// A lease handed to work on a path it does not cover: another tenant's, or
+/// one without the path's key ([`Lease::covering`]). The work is refused
+/// before it takes anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Uncovered;
+
+impl fmt::Display for Uncovered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the lease held does not cover the path")
+    }
+}
+
+impl std::error::Error for Uncovered {}
 
 /// Why an admission with a fallible plan or fence step did not admit.
 #[derive(Debug)]
@@ -175,8 +221,8 @@ impl Fences {
     }
 }
 
-/// The gate's life: closed until enabled, and the generation each lease
-/// records.
+/// The gate's life: closed until enabled and while a reset or an import
+/// fences its swap, and the generation each admission is made in.
 #[derive(Debug, Default)]
 struct Life {
     generation: u64,
@@ -228,6 +274,13 @@ impl PathGate {
         (op.lifecycle() || life.open).then_some(life.generation)
     }
 
+    /// The deadline of an admission that starts at `start`.
+    fn deadline(start: Instant, cutoff: Option<Instant>) -> Instant {
+        cutoff.map_or(start + ADMISSION_WAIT, |cutoff| {
+            cutoff.min(start + ADMISSION_WAIT)
+        })
+    }
+
     /// Admit `op` to `keys`.
     pub(crate) async fn admit(
         self: &Arc<Self>,
@@ -258,25 +311,75 @@ impl PathGate {
         self.enter(op, cutoff, plan, fence).await
     }
 
-    /// Admit `op` to `path` now, or not at all: the reaper's probe. A probe
-    /// never waits, so it can close no wait of an operation on itself and
-    /// takes no part in the tests' count of leases.
+    /// Admit `op` to `path` now, or not at all: the reaper's probe and the
+    /// flusher's tick. The tree is taken before the gate's life is judged:
+    /// while it is held shared no root fence changes the life, so the lease
+    /// holds in the generation it was judged in. Its lease counts in its
+    /// operation as any lease does, beside the operation's other leases,
+    /// since an admission that never waits cannot wait for its own operation.
     pub(crate) fn try_admit(self: &Arc<Self>, op: Op, path: &str) -> Option<Lease> {
-        let generation = self.admitted(op)?;
+        #[cfg(test)]
+        let depth = detector::scoped(op);
         let tree = Arc::clone(&self.tree).try_read_owned().ok()?;
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let generation = self.admitted(op)?;
         let key = self.keys.try_lock(path)?;
         if self.fences.covers(path) {
             return None;
         }
-        Some(Lease {
-            _keys: vec![key],
+        Some(Lease(Arc::new(Holding {
+            _guards: vec![key],
             _tree: tree,
+            keys: vec![path.to_owned()],
             gate: Arc::clone(self),
+            #[cfg(test)]
             op,
+            #[cfg(test)]
             generation,
             #[cfg(test)]
-            _held: None,
-        })
+            _held: detector::Held::count_in(depth),
+        })))
+    }
+
+    /// The root fence, for a reset's or an import's swap of the workspace:
+    /// the tree exclusive, with no key. It never queues a writer, which would
+    /// hold back every shared admission behind it: it tries at once, then
+    /// again on the [`RETRY_PACE`] cadence of the monotonic clock, ticks it
+    /// missed skipped, strictly before its deadline ([`ADMISSION_WAIT`], or
+    /// the caller's earlier `cutoff`), and answers [`Busy`] at it. Meanwhile
+    /// shared admissions come and go. It admits whether the gate is open or
+    /// closed.
+    pub(crate) async fn fence(
+        self: &Arc<Self>,
+        cutoff: Option<Instant>,
+    ) -> Result<RootFence, Busy> {
+        #[cfg(test)]
+        let depth = detector::entering(detector::Root);
+        let start = Instant::now();
+        let deadline = Self::deadline(start, cutoff);
+        let mut pace = tokio::time::interval_at(start + RETRY_PACE, RETRY_PACE);
+        pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            #[cfg(test)]
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(tree) = Arc::clone(&self.tree).try_write_owned() {
+                return Ok(RootFence {
+                    _tree: tree,
+                    gate: Arc::clone(self),
+                    #[cfg(test)]
+                    _held: detector::Held::acquire(depth, detector::Root),
+                });
+            }
+            let next = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => None,
+                at = pace.tick() => Some(at),
+            };
+            if next.is_none() || Instant::now() >= deadline {
+                return Err(Busy);
+            }
+        }
     }
 
     async fn enter<T, E>(
@@ -289,12 +392,10 @@ impl PathGate {
         #[cfg(test)]
         let depth = detector::entering(op);
         let start = Instant::now();
-        let deadline = cutoff.map_or(start + ADMISSION_WAIT, |cutoff| {
-            cutoff.min(start + ADMISSION_WAIT)
-        });
-        if self.admitted(op).is_none() {
+        let deadline = Self::deadline(start, cutoff);
+        let Some(generation) = self.admitted(op) else {
             return Err(Refused::Busy);
-        }
+        };
         let mut pace = tokio::time::interval_at(start + RETRY_PACE, RETRY_PACE);
         pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -316,21 +417,26 @@ impl PathGate {
             }
             if !keys.iter().any(|key| self.fences.covers(key)) {
                 if let Some(taken) = fence(&keys).map_err(Refused::Failed)? {
-                    let Some(generation) = self.admitted(op) else {
+                    // Closed meanwhile, or fenced into a new generation: the
+                    // work was admitted for a workspace that may be gone.
+                    if self.admitted(op) != Some(generation) {
                         drop(taken);
                         drop(held);
                         drop(tree);
                         return Err(Refused::Busy);
-                    };
-                    let lease = Lease {
-                        _keys: held,
+                    }
+                    let lease = Lease(Arc::new(Holding {
+                        _guards: held,
                         _tree: tree,
+                        keys,
                         gate: Arc::clone(self),
+                        #[cfg(test)]
                         op,
+                        #[cfg(test)]
                         generation,
                         #[cfg(test)]
-                        _held: Some(detector::Held::acquire(depth, op)),
-                    };
+                        _held: detector::Held::acquire(depth, op),
+                    }));
                     return Ok((lease, taken));
                 }
             }
@@ -387,29 +493,69 @@ impl PathGate {
     pub(crate) fn test_tree_free(&self) -> bool {
         self.tree.try_write().is_ok()
     }
+
+    /// The gate's generation now.
+    pub(crate) fn test_generation(&self) -> u64 {
+        self.life().generation
+    }
+
+    /// Whether the gate admits ordinary work now.
+    pub(crate) fn test_open(&self) -> bool {
+        self.life().open
+    }
+
+    /// Begin a new generation as a root fence does, without its tree.
+    pub(crate) fn test_advance_generation(&self) {
+        self.life().generation += 1;
+    }
 }
 
-/// What an admission holds: the tree lock shared and its keys, until it
-/// drops. The keys go first, then the tree.
+/// What an admission holds: the tree lock shared and its keys, until its last
+/// share drops ([`Lease::share`]). The keys go first, then the tree.
 #[must_use]
-pub(crate) struct Lease {
-    _keys: Vec<PathGuard>,
+pub(crate) struct Lease(Arc<Holding>);
+
+/// The holdings of a lease, shared by its shares.
+struct Holding {
+    _guards: Vec<PathGuard>,
     _tree: OwnedRwLockReadGuard<()>,
+    /// The paths of the keys held, sorted.
+    keys: Vec<String>,
     gate: Arc<PathGate>,
+    #[cfg(test)]
     op: Op,
+    #[cfg(test)]
     generation: u64,
     #[cfg(test)]
-    _held: Option<detector::Held>,
+    _held: detector::Held,
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        debug_assert_eq!(
-            self.gate.life().generation,
-            self.generation,
-            "a {:?} lease outlived the generation that admitted it",
-            self.op
-        );
+impl Lease {
+    /// A share of this lease: what it holds is let go once every share has
+    /// dropped. A task or a blocking job that owns part of the work a lease
+    /// covers takes a share with it, so the work stays covered once its
+    /// caller has dropped its own.
+    pub(crate) fn share(&self) -> Lease {
+        Lease(Arc::clone(&self.0))
+    }
+
+    /// A share of this lease for work on `path`, where it covers the path:
+    /// it is `gate`'s, and it holds the path's key. A lease is verified this
+    /// way and never admitted again, also for a read. Any other lease is
+    /// [`Uncovered`].
+    pub(crate) fn covering(&self, gate: &Arc<PathGate>, path: &str) -> Result<Lease, Uncovered> {
+        if !Arc::ptr_eq(&self.0.gate, gate) || !self.holds(path) {
+            return Err(Uncovered);
+        }
+        Ok(self.share())
+    }
+
+    /// Whether the lease holds `path`'s key.
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.0
+            .keys
+            .binary_search_by(|key| key.as_str().cmp(path))
+            .is_ok()
     }
 }
 
@@ -417,17 +563,71 @@ impl Drop for Lease {
 impl Lease {
     /// What the lease was admitted for.
     pub(crate) fn op(&self) -> Op {
-        self.op
+        self.0.op
     }
 
     /// The keys the lease holds, in the order it took them.
     pub(crate) fn keys(&self) -> Vec<&str> {
-        self._keys.iter().map(PathGuard::path).collect()
+        self.0._guards.iter().map(PathGuard::path).collect()
     }
 
     /// The generation the lease was admitted in.
     pub(crate) fn generation(&self) -> u64 {
-        self.generation
+        self.0.generation
+    }
+}
+
+/// A lock's guard held under a share of the lease that covers what the lock
+/// guards: the share goes wherever the guard goes, into a task or a blocking
+/// job that owns the guard, and the two drop together, the guard first. A
+/// session's io lock is held so ([`Lease::covering`]).
+pub(crate) struct Covered<G> {
+    guard: G,
+    cover: Lease,
+}
+
+impl<G> Covered<G> {
+    /// `guard`, taken under `cover`, which covers what it guards.
+    pub(crate) fn new(guard: G, cover: Lease) -> Self {
+        Self { guard, cover }
+    }
+
+    /// The guard.
+    pub(crate) fn guard(&self) -> &G {
+        &self.guard
+    }
+
+    /// A share of the lease the guard is held under: what a holder takes the
+    /// lock again under where a job it handed the guard to lost it.
+    pub(crate) fn cover(&self) -> Lease {
+        self.cover.share()
+    }
+}
+
+/// The root fence ([`PathGate::fence`]): the tree held exclusive, with no
+/// key, for as long as a reset or an import changes the gate's life around
+/// its swap of the workspace. Held briefly: it waits for nothing.
+#[must_use]
+pub(crate) struct RootFence {
+    _tree: OwnedRwLockWriteGuard<()>,
+    gate: Arc<PathGate>,
+    #[cfg(test)]
+    _held: detector::Held,
+}
+
+impl RootFence {
+    /// Close the gate to ordinary admissions and begin a new generation: no
+    /// admission made in the old one holds anything now, and one that began
+    /// in it is refused.
+    pub(crate) fn close(&self) {
+        let mut life = self.gate.life();
+        life.open = false;
+        life.generation += 1;
+    }
+
+    /// Open the gate to ordinary admissions, in the generation it is in.
+    pub(crate) fn open(&self) {
+        self.gate.life().open = true;
     }
 }
 
@@ -476,13 +676,24 @@ pub(crate) fn entry<F: Future>(operation: F) -> impl Future<Output = F::Output> 
     operation
 }
 
+/// [`entry`], for a registry entry that runs to its end without an await:
+/// the reaper's pass.
+pub(crate) fn entry_now<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let operation = || detector::SCOPE.sync_scope(detector::entered(), operation);
+    operation()
+}
+
 /// The tests' count of the leases an operation holds.
 #[cfg(test)]
 mod detector {
+    use std::fmt::Debug;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::Op;
+    /// The root fence's admission, as the checks name it.
+    #[derive(Debug)]
+    pub(super) struct Root;
 
     tokio::task_local! {
         /// How many leases the operation this task runs for holds.
@@ -493,14 +704,22 @@ mod detector {
         SCOPE.try_with(Arc::clone).ok()
     }
 
-    /// The operation's count, checked before an admission's first await.
-    pub(super) fn entering(op: Op) -> Arc<AtomicUsize> {
+    /// The operation's count, read before an admission takes anything: an
+    /// admission with none to read is missing its instrumentation.
+    pub(super) fn scoped(op: impl Debug) -> Arc<AtomicUsize> {
         let Some(depth) = current() else {
             panic!(
                 "a {op:?} admission ran with no operation scope: its entry needs \
                  path_gate::top_level and its spawn path_gate::carry"
             );
         };
+        depth
+    }
+
+    /// The operation's count, checked before an admission's first await: an
+    /// admission that waits is made in an operation that holds no lease.
+    pub(super) fn entering(op: impl Debug) -> Arc<AtomicUsize> {
+        let depth = scoped(&op);
         assert_eq!(
             depth.load(Ordering::SeqCst),
             0,
@@ -530,7 +749,7 @@ mod detector {
     pub(super) struct Held(Arc<AtomicUsize>);
 
     impl Held {
-        pub(super) fn acquire(depth: Arc<AtomicUsize>, op: Op) -> Self {
+        pub(super) fn acquire(depth: Arc<AtomicUsize>, op: impl Debug) -> Self {
             let before = depth.fetch_add(1, Ordering::SeqCst);
             let held = Self(depth);
             assert_eq!(
@@ -539,6 +758,14 @@ mod detector {
                  took another lease"
             );
             held
+        }
+
+        /// A lease taken without waiting, counted in beside the operation's
+        /// other leases: it waited for nothing, so it waited for none of
+        /// them.
+        pub(super) fn count_in(depth: Arc<AtomicUsize>) -> Self {
+            depth.fetch_add(1, Ordering::SeqCst);
+            Self(depth)
         }
     }
 
@@ -724,7 +951,9 @@ mod tests {
         let answer = top_level(gate.admit(Op::Attach, keys(&["a.md"]), None)).await;
         assert!(matches!(answer, Err(Busy)), "a closed gate refuses");
         assert_eq!(start.elapsed(), Duration::ZERO, "at once");
-        assert!(gate.try_admit(Op::Reap, "a.md").is_none());
+        assert!(top_level(async { gate.try_admit(Op::Reap, "a.md") })
+            .await
+            .is_none());
         let lease = top_level(gate.admit(Op::Recover, keys(&["a.md"]), None))
             .await
             .expect("recovery admits through a closed gate");
@@ -738,7 +967,9 @@ mod tests {
         assert!(top_level(gate.admit(Op::Attach, keys(&["a.md"]), None))
             .await
             .is_ok());
-        assert!(gate.try_admit(Op::Reap, "a.md").is_some());
+        assert!(top_level(async { gate.try_admit(Op::Reap, "a.md") })
+            .await
+            .is_some());
     }
 
     /// An admission outside any operation's scope is missing its
@@ -864,5 +1095,210 @@ mod tests {
             assert_eq!(owner.await.unwrap(), Ok(()));
         })
         .await;
+    }
+
+    /// An admission that never waits, outside any operation's scope, is
+    /// missing its instrumentation as one that waits is.
+    #[tokio::test]
+    #[should_panic(expected = "admission ran with no operation scope")]
+    async fn a_try_admission_with_no_operation_scope_fails() {
+        let gate = PathGate::enabled();
+        let _ = gate.try_admit(Op::Flush, "a.md");
+    }
+
+    /// A lease taken without waiting counts in its operation: an admission
+    /// that waits, or a root fence, made while the operation holds one fails
+    /// at its start as a nested admission does, and the same admission is
+    /// admitted once the lease has dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_waits_beside_its_operations_try_lease_fails() {
+        let gate = PathGate::enabled();
+        top_level(async {
+            let tried = gate.try_admit(Op::Flush, "a.md").expect("a free path");
+            let waits = || {
+                let gate = Arc::clone(&gate);
+                tokio::spawn(carry(async move {
+                    gate.admit(Op::Write, keys(&["b.md"]), None).await.map(drop)
+                }))
+            };
+            let failed = waits()
+                .await
+                .expect_err("an admission beside the try lease fails");
+            assert!(
+                panic_text(failed).contains("admission in an operation that holds a lease"),
+                "fails at its start as a nested admission does"
+            );
+            let fencing = tokio::spawn(carry({
+                let gate = Arc::clone(&gate);
+                async move { gate.fence(None).await.map(drop) }
+            }));
+            let failed = fencing
+                .await
+                .expect_err("a root fence beside the try lease fails");
+            assert!(
+                panic_text(failed).contains("admission in an operation that holds a lease"),
+                "the root fence fails at its start too"
+            );
+            drop(tried);
+            assert_eq!(
+                waits().await.unwrap(),
+                Ok(()),
+                "admitted once the try lease has dropped"
+            );
+        })
+        .await;
+    }
+
+    /// A lease taken without waiting counts itself out when its last share
+    /// drops, on a thread of its own too: its operation is then admitted
+    /// again, and so is a task it carries.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_lease_dropped_off_its_task_counts_out_of_its_operation() {
+        let gate = PathGate::enabled();
+        top_level(async {
+            let tried = gate.try_admit(Op::Flush, "a.md").expect("a free path");
+            let share = tried.share();
+            drop(tried);
+            std::thread::spawn(move || drop(share)).join().unwrap();
+            let again = gate.admit(Op::Write, keys(&["a.md"]), None).await;
+            assert!(
+                again.is_ok(),
+                "the operation holds no lease once its try lease drops"
+            );
+            drop(again);
+            let owner = tokio::spawn(carry({
+                let gate = Arc::clone(&gate);
+                async move { gate.admit(Op::Read, keys(&["b.md"]), None).await.map(drop) }
+            }));
+            assert_eq!(owner.await.unwrap(), Ok(()));
+        })
+        .await;
+    }
+
+    /// A held lease covers work on a path only where it is the gate's own
+    /// and holds the path's key: a lease of another gate, and one without
+    /// the key, are refused. A share it answers holds the keys until the
+    /// last share drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_lease_covers_only_its_own_gates_keys() {
+        let (gate, other) = (PathGate::enabled(), PathGate::enabled());
+        let lease = top_level(gate.admit(Op::Delete, keys(&["a.md", "b.md"]), None))
+            .await
+            .expect("admitted");
+        let theirs = top_level(other.admit(Op::Delete, keys(&["a.md"]), None))
+            .await
+            .expect("admitted");
+        assert_eq!(
+            theirs.covering(&gate, "a.md").err(),
+            Some(Uncovered),
+            "another gate's lease"
+        );
+        assert_eq!(
+            lease.covering(&gate, "c.md").err(),
+            Some(Uncovered),
+            "a lease without the key"
+        );
+        let share = lease.covering(&gate, "b.md").expect("the gate's key");
+        drop(lease);
+        assert_eq!(gate.test_users("a.md"), 1, "the share holds the keys");
+        drop(share);
+        assert_eq!(gate.test_keys_in_use(), 0, "the last share lets them go");
+        assert!(gate.test_tree_free());
+    }
+
+    /// The root fence takes the tree exclusive at once where it is free.
+    /// Beside a shared lease it tries again on the retry cadence, a bounded
+    /// number of times, and answers busy at its deadline, holding nothing,
+    /// while a new shared admission is admitted at once all along: it never
+    /// queues a writer.
+    #[tokio::test(start_paused = true)]
+    async fn the_root_fence_tries_on_the_pace_and_holds_back_no_shared_admission() {
+        let gate = PathGate::enabled();
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let fence = top_level(gate.fence(None)).await.expect("a free tree");
+        assert_eq!(start.elapsed(), Duration::ZERO, "at once");
+        assert_eq!(gate.test_attempts() - before, 1, "in one attempt");
+        assert!(!gate.test_tree_free(), "the fence holds the tree");
+        drop(fence);
+
+        let held = top_level(gate.admit(Op::Write, keys(&["a.md"]), None))
+            .await
+            .expect("admitted");
+        let before = gate.test_attempts();
+        let start = Instant::now();
+        let fencing = tokio::spawn(top_level({
+            let gate = Arc::clone(&gate);
+            async move { gate.fence(None).await.map(drop) }
+        }));
+        // A shared admission made while the fence tries, a few of its ticks
+        // in, is admitted at once.
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["b.md"]), None))
+            .await
+            .expect("a shared admission beside a fence that tries");
+        assert_eq!(asked.elapsed(), Duration::ZERO, "admitted at once");
+        drop(beside);
+        assert_eq!(fencing.await.unwrap(), Err(Busy));
+        assert_eq!(start.elapsed(), ADMISSION_WAIT, "busy at its deadline");
+        let made = gate.test_attempts() - before - 1;
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+        assert_eq!(gate.test_users("a.md"), 1, "the lease is as it was");
+
+        drop(held);
+        let start = Instant::now();
+        assert!(top_level(gate.fence(None)).await.is_ok());
+        assert_eq!(start.elapsed(), Duration::ZERO, "once the tree is free");
+    }
+
+    /// A root fence closes the gate to ordinary admissions and begins a new
+    /// generation; lifecycle work is admitted meanwhile, in the new one. A
+    /// second fence opens the gate, and ordinary work is admitted in the new
+    /// generation.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_fence_closes_the_gate_into_a_new_generation_and_opens_it() {
+        let gate = PathGate::enabled();
+        let fence = top_level(gate.fence(None)).await.expect("a free tree");
+        fence.close();
+        drop(fence);
+        assert_eq!((gate.test_open(), gate.test_generation()), (false, 1));
+        let start = Instant::now();
+        let refused = top_level(gate.admit(Op::Write, keys(&["a.md"]), None)).await;
+        assert!(matches!(refused, Err(Busy)), "ordinary work is refused");
+        assert_eq!(start.elapsed(), Duration::ZERO, "at once");
+        let closing = top_level(gate.admit(Op::Close, keys(&["a.md"]), None))
+            .await
+            .expect("lifecycle work is admitted");
+        assert_eq!(closing.generation(), 1);
+        drop(closing);
+
+        let fence = top_level(gate.fence(None)).await.expect("a free tree");
+        fence.open();
+        drop(fence);
+        let lease = top_level(gate.admit(Op::Write, keys(&["a.md"]), None))
+            .await
+            .expect("ordinary work is admitted again");
+        assert_eq!(lease.generation(), 1, "in the new generation");
+    }
+
+    /// An admission records the generation it began in: one whose generation
+    /// changed by the time it held everything is refused busy, holding
+    /// nothing, and the next is admitted in the new generation.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_whose_generation_changed_before_it_held_everything_is_refused() {
+        let gate = PathGate::enabled();
+        let plan = || Ok::<_, Infallible>(keys(&["a.md"]));
+        let fence = |_: &[String]| {
+            gate.test_advance_generation();
+            Ok(Some(()))
+        };
+        let answer = top_level(gate.admit_fenced(Op::Write, None, plan, fence)).await;
+        assert!(matches!(answer, Err(Refused::Busy)), "a changed generation");
+        assert_eq!(gate.test_keys_in_use(), 0);
+        assert!(gate.test_tree_free());
+        let lease = top_level(gate.admit(Op::Write, keys(&["a.md"]), None))
+            .await
+            .expect("admitted");
+        assert_eq!(lease.generation(), 1);
     }
 }

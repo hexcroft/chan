@@ -16,12 +16,12 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
-use crate::doc_sessions::{flush_session, DocSession, HttpWriteError, Unflushed};
+use crate::doc_sessions::{flush_session_under, DocSession, HttpWriteError, Unflushed};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::routes::run_blocking;
 use crate::scene_sessions::scene::SceneError;
-use crate::scene_sessions::{flush_session as flush_scene_session, SceneSession};
+use crate::scene_sessions::{flush_session_under as flush_scene_session_under, SceneSession};
 use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, WritePreconditionError,
     WritePreconditions,
@@ -2022,7 +2022,7 @@ pub async fn api_resolve_session_conflict(
             let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let session = &writer.session;
-                let Ok(_path) = state
+                let Ok(lease) = state
                     .gate
                     .admit(
                         crate::path_gate::Op::Resolve,
@@ -2056,12 +2056,26 @@ pub async fn api_resolve_session_conflict(
                     // retained capture that may lag further external writes.
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
+                    // Both run under the resolve's lease, which their io lock
+                    // and their flush take a share of.
                     ConflictResolutionAction::Reload => Some(Ok(session
-                        .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
+                        .reload_from_disk_under(
+                            &workspace,
+                            &state.self_writes,
+                            editors,
+                            &chosen,
+                            lease,
+                        )
                         .await)),
                     ConflictResolutionAction::Overwrite => Some(
                         session
-                            .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
+                            .overwrite_conflict_under(
+                                &workspace,
+                                &state.self_writes,
+                                editors,
+                                &chosen,
+                                lease,
+                            )
                             .await,
                     ),
                 }
@@ -2112,21 +2126,44 @@ pub async fn api_resolve_session_conflict(
             );
             let (action, chosen) = (body.action, chosen);
             async move {
+                // Admitted to the path for its io lock and its flush.
+                let Ok(lease) = state
+                    .gate
+                    .admit(
+                        crate::path_gate::Op::Resolve,
+                        vec![session.path.clone()],
+                        None,
+                    )
+                    .await
+                else {
+                    return None;
+                };
                 let editors = state.scene_sessions.freezes();
-                match action {
+                Some(match action {
                     ConflictResolutionAction::Reload => {
-                        session.reload_conflict(&workspace, editors, &chosen).await
+                        session
+                            .reload_conflict_under(&workspace, editors, &chosen, lease)
+                            .await
                     }
                     ConflictResolutionAction::Overwrite => {
                         session
-                            .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
+                            .overwrite_conflict_under(
+                                &workspace,
+                                &state.self_writes,
+                                editors,
+                                &chosen,
+                                lease,
+                            )
                             .await
                     }
-                }
+                })
             }
         });
+        // None: the path gate did not admit the resolve in time, and nothing
+        // was resolved.
         let resolved = match resolving.await {
-            Ok(resolved) => resolved,
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => return crate::error::path_busy_response(),
             Err(failed) => return failed.into_response(),
         };
         match resolved {
@@ -4301,10 +4338,9 @@ fn session_write_flush_response(
 /// that holds no file time judges the write against what it found: over a
 /// regular file the write is the 409 a changed disk answers
 /// (`disk_conflicted`, naming that file's time and the session's version
-/// and object), the session takes nothing and the file stays. The lock is
-/// let go before the flush. A file that appears after the look is met by
-/// the flush, which writes only where it expects one: the 503 below, or the
-/// conflict.
+/// and object), the session takes nothing and the file stays. A file that
+/// appears after the look is met by the flush, which writes only where it
+/// expects one: the 503 below, or the conflict.
 ///
 /// The session records a changed text before it applies it, settled by a
 /// deadline a push's length after the end of its diff of the text. A write
@@ -4314,12 +4350,15 @@ fn session_write_flush_response(
 /// `None`: once its step's I/O began the store may hold it, so it is not
 /// judged again and the disk path never writes the file behind it.
 ///
-/// A write to a session with no file time keeps the path guard through
-/// its final judgment. Other writes release it after the identity check
-/// and rely on the session slot and generation through the record step.
+/// A write to a session with no file time keeps the path's lease through
+/// its final judgment and its forced flush, which runs under it
+/// ([`flush_session_under`]). Other writes release it after the identity
+/// check and rely on the session slot and generation through the record
+/// step, and their forced flush is admitted to the path again: one not
+/// admitted in time answers `write_unflushed`, as a flush that did not land.
 /// A write that names nothing over a session with a stored history is
-/// merged by the session under its io lock, which the session lets go
-/// before the flush below takes it.
+/// merged by the session under its io lock, taken under a share of the
+/// lease, which the session lets go before the flush below takes it.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4367,6 +4406,7 @@ async fn write_via_session(
     }
     // Only an absent file needs protection through the session's step.
     // A concurrent attach may still fence an ephemeral session's write.
+    let cover = held.share();
     let path_lock = session
         .http_write_view()
         .disk_mtime_ns
@@ -4381,6 +4421,7 @@ async fn write_via_session(
             preconditions,
             state.doc_sessions.freezes(),
             state.doc_sessions.write_deadline_length(),
+            cover,
         )
         .await
     {
@@ -4396,7 +4437,6 @@ async fn write_via_session(
         }
         Err(HttpWriteError::Unrecorded) => return Some(write_unrecorded_response()),
     };
-    drop(path_lock);
     let (applied, epoch) = match outcome {
         DocReplaceOutcome::Applied {
             applied_version,
@@ -4406,7 +4446,24 @@ async fn write_via_session(
             return session_replace_response(outcome, Some(&epoch), || session.http_write_view());
         }
     };
-    let flushed = flush_session(session, workspace, &state.self_writes).await;
+    // The forced flush runs under the write's lease where it still holds the
+    // path, and is admitted to it again where the write let it go.
+    let cover = match path_lock {
+        Some(held) => Some(held),
+        None => state
+            .gate
+            .admit(
+                crate::path_gate::Op::Flush,
+                vec![session.path.clone()],
+                None,
+            )
+            .await
+            .ok(),
+    };
+    let flushed = match cover {
+        Some(cover) => flush_session_under(session, workspace, &state.self_writes, cover).await,
+        None => false,
+    };
     Some(session_write_flush_response(
         flushed && !session.is_removed(),
         applied,
@@ -4444,7 +4501,9 @@ fn write_unrecorded_response() -> Response {
 /// when a close took the session first, or it turned removed, as for a
 /// document session. The body's parse and the replace run on the pool,
 /// since both grow with the drawing; the body comes back beside the
-/// answer, for the caller to judge again on `None`.
+/// answer, for the caller to judge again on `None`. The forced flush is
+/// admitted to the path for its work: one not admitted in time leaves the
+/// applied scene unwritten, answered as a flush that did not land.
 async fn write_via_scene_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4480,7 +4539,18 @@ async fn write_via_scene_session(
         let response = session_replace_response(outcome, None, || session.http_write_view());
         return (response, content);
     };
-    let flushed = flush_scene_session(session, workspace, &state.self_writes).await;
+    let admitted = state
+        .gate
+        .admit(
+            crate::path_gate::Op::Flush,
+            vec![session.path.clone()],
+            None,
+        )
+        .await;
+    let flushed = match admitted {
+        Ok(cover) => flush_scene_session_under(session, workspace, &state.self_writes, cover).await,
+        Err(crate::path_gate::Busy) => false,
+    };
     let response =
         session_write_flush_response(flushed, applied, || session.http_write_view(), None);
     (Some(response), content)
@@ -4617,7 +4687,7 @@ pub async fn api_create_file(
         Err(error) => return err_from(&error),
     };
     crate::routes::run_to_end("create file", async move {
-        let _paths = match MutationPaths::acquire(
+        let paths = match MutationPaths::acquire(
             &state,
             &workspace,
             crate::path_gate::Op::Create,
@@ -4633,7 +4703,7 @@ pub async fn api_create_file(
         }
         if let Err(error) = state
             .doc_sessions
-            .prepare_destination(&path, &workspace)
+            .prepare_destination(&path, &workspace, &paths.lease)
             .await
         {
             return err_from(&error);
@@ -5690,6 +5760,12 @@ impl UploadFinalizer {
             let Some(body) = claimed.body() else {
                 break SessionUploadEnd::Session(UploadEnd::Failed);
             };
+            // Under the admission's lease, which goes with the session's io
+            // lock into the publication's job.
+            let Ok(cover) = documents.covering(admitted.lease(), &admitted.writer.session.path)
+            else {
+                break SessionUploadEnd::Session(UploadEnd::Failed);
+            };
             let end = admitted
                 .writer
                 .session
@@ -5699,6 +5775,7 @@ impl UploadFinalizer {
                     &commit.self_writes,
                     documents.freezes(),
                     documents.write_deadline_length(),
+                    cover,
                 )
                 .await;
             let gone = matches!(
@@ -7449,7 +7526,10 @@ mod write_tests {
                 page.push(Ok(&ws), 3, Some(&epoch), vec![update])
                     .await
                     .unwrap();
-                assert!(flush_session(page.session(), &ws, &state.self_writes).await);
+                assert!(
+                    crate::doc_sessions::flush_session(page.session(), &ws, &state.self_writes)
+                        .await
+                );
                 assert_eq!(ws.read_text(path).unwrap(), "changed\n");
                 drop(page);
                 docs.test_reap_detached(path);
@@ -10269,10 +10349,22 @@ async fn delete_file(
             .get(&path)
             .filter(|session| !session.is_removed() && session.http_read_view().content.is_empty())
         {
-            flush_session(&session, &workspace, &state.self_writes).await;
+            // Under the delete's own lease, which covers the path.
+            let cover = match state.doc_sessions.covering(&paths.lease, &path) {
+                Ok(cover) => cover,
+                Err(error) => return err_from(&error),
+            };
+            flush_session_under(&session, &workspace, &state.self_writes, cover).await;
         }
     }
-    let held = state.doc_sessions.hold_delete(&paths.keys).await;
+    let held = match state
+        .doc_sessions
+        .hold_delete(&paths.keys, &paths.lease)
+        .await
+    {
+        Ok(held) => held,
+        Err(error) => return err_from(&error),
+    };
     if if_empty && (!held.can_discard() || session_holds_text(&state, &path)) {
         return file_not_empty_response(None);
     }
@@ -10366,11 +10458,13 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
 
 /// The path gate's lease on the exact keys serializes existing writers. The
 /// prefix claim, raised in the gate's fences, keeps a new admission from
-/// adding a descendant after the final inventory check.
+/// adding a descendant after the final inventory check. The lease also holds
+/// the key of each prefix itself, so the work on a named path, a session's or
+/// a history's that its caller hands the lease to, finds the path covered.
 struct MutationPaths {
     keys: Vec<String>,
     _claim: crate::doc_sessions::Claim,
-    _lease: crate::path_gate::Lease,
+    lease: crate::path_gate::Lease,
 }
 
 impl MutationPaths {
@@ -10383,6 +10477,15 @@ impl MutationPaths {
         paths.sort();
         paths.dedup();
         paths
+    }
+
+    /// The keys the lease takes: [`Self::keys`] and the prefixes themselves.
+    fn locked(state: &AppState, prefixes: &[String], indexed: &[String]) -> Vec<String> {
+        let mut locked = Self::keys(state, prefixes, indexed);
+        locked.extend(prefixes.iter().cloned());
+        locked.sort();
+        locked.dedup();
+        locked
     }
 
     /// Admit `op` to the keys of `prefixes` and claim them. A claimant, or a
@@ -10399,11 +10502,11 @@ impl MutationPaths {
         docs.ensure_inventory(workspace).await;
         let plan = || {
             let indexed = docs.indexed_paths(prefixes)?;
-            Ok(Self::keys(state, prefixes, &indexed))
+            Ok(Self::locked(state, prefixes, &indexed))
         };
-        let claim = |keys: &[String]| {
+        let claim = |locked: &[String]| {
             let indexed = docs.indexed_paths(prefixes)?;
-            if keys != Self::keys(state, prefixes, &indexed) {
+            if locked != Self::locked(state, prefixes, &indexed) {
                 return Ok(None);
             }
             let Some(claim) = docs.try_claim(prefixes, &indexed)? else {
@@ -10411,15 +10514,15 @@ impl MutationPaths {
             };
             let checked = docs.indexed_paths(prefixes)?;
             Ok(
-                (indexed == checked && keys == Self::keys(state, prefixes, &checked))
-                    .then(|| (claim, keys.to_vec())),
+                (indexed == checked && locked == Self::locked(state, prefixes, &checked))
+                    .then(|| (claim, Self::keys(state, prefixes, &checked))),
             )
         };
         match state.gate.admit_fenced(op, None, plan, claim).await {
             Ok((lease, (claim, keys))) => Ok(Self {
                 keys,
                 _claim: claim,
-                _lease: lease,
+                lease,
             }),
             Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
             Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
@@ -10439,7 +10542,7 @@ impl MutationPaths {
             {
                 state
                     .doc_sessions
-                    .prepare_destination(path, workspace)
+                    .prepare_destination(path, workspace, &self.lease)
                     .await?;
             }
         }
@@ -10495,10 +10598,15 @@ impl MoveHold {
             let gone = self.gone.contains(leaving.path());
             leaving.settle(gone);
         }
-        // Finish all successful entries even when one history needs repair.
+        // Finish all successful entries even when one history needs repair,
+        // each under the move's lease.
         let mut result = Ok(());
         for path in self.gone {
-            if let Err(error) = state.doc_sessions.retire_removed(&path, workspace).await {
+            if let Err(error) = state
+                .doc_sessions
+                .retire_removed(&path, workspace, &self.paths.lease)
+                .await
+            {
                 result = Err(error);
             }
         }
@@ -10561,14 +10669,17 @@ async fn write_sessions_a_move_takes(
     let mut unwritten = Vec::new();
     let mut unproven = Vec::new();
     for path in &paths {
+        let lease = &hold.paths.lease;
         let doc_unwritten = state
             .doc_sessions
-            .flush_path(path, workspace, &state.self_writes)
-            .await;
+            .flush_path(path, workspace, &state.self_writes, lease)
+            .await
+            .map_err(|error| err_from(&error))?;
         let scene_unwritten = state
             .scene_sessions
-            .flush_path(path, workspace, &state.self_writes)
-            .await;
+            .flush_path(path, workspace, &state.self_writes, lease)
+            .await
+            .map_err(|error| err_from(&error))?;
         if doc_unwritten || scene_unwritten {
             unwritten.push(path.clone());
         }
@@ -10588,8 +10699,9 @@ async fn write_sessions_a_move_takes(
         let mut held_back = false;
         match state
             .doc_sessions
-            .write_for_move(path, workspace, &state.self_writes)
+            .write_for_move(path, workspace, &state.self_writes, &hold.paths.lease)
             .await
+            .map_err(|error| err_from(&error))?
         {
             crate::doc_sessions::MoveWrite::Leaving(leaving) => hold.documents.push(leaving),
             crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
@@ -10598,8 +10710,9 @@ async fn write_sessions_a_move_takes(
         }
         match state
             .scene_sessions
-            .write_for_move(path, workspace, &state.self_writes)
+            .write_for_move(path, workspace, &state.self_writes, &hold.paths.lease)
             .await
+            .map_err(|error| err_from(&error))?
         {
             crate::scene_sessions::MoveWrite::Leaving(leaving) => hold.drawings.push(leaving),
             crate::scene_sessions::MoveWrite::Unwritten => held_back = true,
@@ -14556,6 +14669,194 @@ mod doc_divert_tests {
         let (status, _, _) = answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(!workspace.try_exists("notes/a.md").unwrap());
+    }
+
+    /// Yield until `path`'s key in `state`'s gate has `count` holders and
+    /// waiters, within ten seconds.
+    async fn until_users(state: &AppState, path: &str, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.gate.test_users(path) < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{path} never had {count} holders and waiters"));
+    }
+
+    /// A dirty document's flush paused at its async seam, its io lock held
+    /// and its record slot free, holds its path: a classic PUT of the path
+    /// waits at its admission beside it, two users of the key, the session
+    /// takes nothing of the PUT meanwhile, and the sole thread of the
+    /// blocking pool stays free for other work. Released, the flush lands
+    /// the text it captured, the PUT, which names the file's time from
+    /// before the flush, is then judged against the file the flush left and
+    /// answers 409, and no key outlives them. One worker and one blocking
+    /// thread run it, under a watchdog thread of the test's own.
+    #[test]
+    fn a_paused_flush_holds_its_path_with_the_sole_blocking_thread_free() {
+        const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(60);
+        let (done, finished) = std::sync::mpsc::channel();
+        let body = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (_cfg, _root, state) = divert_app();
+                let workspace = state.try_workspace().unwrap();
+                workspace.write_text("a.md", "one\n").unwrap();
+                let page = state
+                    .doc_sessions
+                    .attach(&workspace, "a.md", "w1", None)
+                    .await
+                    .unwrap();
+                let session = Arc::clone(page.session());
+                session.apply_replace("c1", "one two\n").unwrap();
+                let version = session.http_write_view().authority_version;
+                let before = workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+                let (entered, at_gate) = tokio::sync::oneshot::channel();
+                let (release, released) = tokio::sync::oneshot::channel();
+                session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                    entered,
+                    release: released,
+                });
+                let flush = tokio::spawn(crate::path_gate::top_level({
+                    let (state, workspace, session) =
+                        (state.clone(), Arc::clone(&workspace), Arc::clone(&session));
+                    async move {
+                        let cutoff =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                        state
+                            .doc_sessions
+                            .forced_flush(&session, &workspace, &state.self_writes, cutoff)
+                            .await
+                    }
+                }));
+                at_gate.await.expect("the flush reached its write");
+                assert_eq!(state.gate.test_users("a.md"), 1, "the flush holds the path");
+
+                let put = tokio::spawn({
+                    let state = state.clone();
+                    async move {
+                        raw_put(
+                            State(state),
+                            AxumPath("a.md".to_string()),
+                            "two\n".to_string(),
+                            None,
+                            Some(before.to_string()),
+                            None,
+                        )
+                        .await
+                        .status()
+                    }
+                });
+                until_users(&state, "a.md", 2).await;
+                assert_eq!(
+                    (
+                        session.http_write_view().authority_version,
+                        session.http_read_view().content
+                    ),
+                    (version, "one two\n".to_string()),
+                    "the session took nothing of the PUT"
+                );
+                let ping = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    tokio::task::spawn_blocking(|| "pong"),
+                )
+                .await
+                .expect("the sole blocking thread is free while the flush waits");
+                assert_eq!(ping.unwrap(), "pong");
+
+                release.send(()).unwrap();
+                let frame: Value = serde_json::from_str(&flush.await.unwrap()).unwrap();
+                assert_eq!(
+                    (
+                        frame["type"].as_str(),
+                        frame["dirty"].as_bool(),
+                        frame["size"].as_u64()
+                    ),
+                    (Some("flush"), Some(false), Some("one two\n".len() as u64)),
+                    "the flush landed the text it captured: {frame}"
+                );
+                // Judged after the flush: over the file's new time a 409, the
+                // file as the flush left it; over a time the flush left as it
+                // was (a coarse clock), the write lands.
+                let expected = if frame["mtime_ns"].as_str() == Some(before.to_string().as_str()) {
+                    (StatusCode::OK, "two\n")
+                } else {
+                    (StatusCode::CONFLICT, "one two\n")
+                };
+                let status = put.await.unwrap();
+                assert_eq!(
+                    (status, workspace.read_text("a.md").unwrap().as_str()),
+                    expected
+                );
+                assert_eq!(state.gate.test_keys_in_use(), 0, "no key outlives them");
+            });
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(WATCHDOG) {
+            Ok(()) => body.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = body.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the paused flush's test outlived its watchdog")
+            }
+        }
+    }
+
+    /// The close's discard of an empty live document flushes the session's
+    /// empty text under the delete's own lease, handed to the flush: paused
+    /// at its write, the flush holds the path as the delete's only holder,
+    /// and the gate made no attempt past the delete's own admission. A
+    /// second admission there would fail the tests' nesting check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_discard_flushes_under_the_deletes_own_lease() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("e.md", "gone").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, "e.md", "w1", None)
+            .await
+            .unwrap();
+        page.session().apply_replace("c1", "").unwrap();
+        let (entered, at_gate) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        page.session()
+            .test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        let before = state.gate.test_attempts();
+        let mut deleting = tokio::spawn({
+            let state = state.clone();
+            async move { answered(&state, "DELETE", "/api/fs/e.md?if_empty=1", "").await }
+        });
+        tokio::select! {
+            reached = at_gate => reached.expect("the discard's flush reached its write"),
+            answer = &mut deleting => {
+                panic!("the discard answered before its flush reached its write: {answer:?}")
+            }
+        }
+        assert_eq!(
+            (
+                state.gate.test_users("e.md"),
+                state.gate.test_attempts() - before
+            ),
+            (1, 1),
+            "the flush runs under the delete's one admission"
+        );
+        release.send(()).unwrap();
+        let (status, _, body) = deleting.await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(!root.path().join("e.md").exists());
+        assert_eq!(state.gate.test_keys_in_use(), 0);
     }
 
     /// A document session over `n.md` holding `text`, with its snapshot

@@ -257,9 +257,19 @@ async fn perform_reset_with(
     // workspace cell.
     let search_aggression = workspace_search_aggression(state)?;
     let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    // The first root fence: with the tree exclusive, no admission of this
+    // generation holds anything, and the workspace leaves the cell as the
+    // gate closes to ordinary work and begins a new generation. The tree is
+    // let go before any wait below. A fence not had in time answers busy
+    // before anything changed.
+    let Ok(fence) = crate::path_gate::entry(state.gate.fence(None)).await else {
+        return Err(ResetError::Busy);
+    };
     let Some(cell) = cell_guard.take() else {
         return Err(ResetError::Busy);
     };
+    fence.close();
+    drop(fence);
     // Stop the watcher and the indexer first so neither keeps a Workspace
     // ref alive past our drop. The kept strong Arc is what the drain counts
     // against: whatever strong refs remain belong to in-flight handlers, MCP
@@ -301,7 +311,14 @@ async fn perform_reset_with(
     } else {
         Keep::Nothing
     };
-    let unwritten = close_workspace_sessions(state, &workspace_strong, "reset", keep).await;
+    // A session whose path was not admitted in time is not closed: it
+    // keeps its text and its record, the cell is restored and the gate
+    // opened again, and the reset answers busy.
+    let Ok(unwritten) = close_workspace_sessions(state, &workspace_strong, "reset", keep).await
+    else {
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        return Err(ResetError::Busy);
+    };
     if wipes_records && !unwritten.is_empty() {
         install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         // The reopen kept the text of a refused path whose file is gone as a
@@ -822,15 +839,13 @@ mod tests {
         }
     }
 
-    /// A reset that finds the workspace still held fills the cell again and
-    /// loads the records no session holds without a thread of the blocking
-    /// pool waiting for a path's lock: on a pool of one thread, beside an
-    /// attach of a path whose record is not loaded, which holds the path's
-    /// lock until its read, held until the reload waits for that path, gets
-    /// the one thread, the reset answers busy and the attach builds its
-    /// session from the record, which the reload, finding the path taken
-    /// once it has its lock, leaves as the path's session. Documents and
-    /// drawings.
+    /// A reset beside an attach of a path whose record is not loaded, the
+    /// attach holding the path's lease until its read, answers busy at its
+    /// first root fence, before it changes anything, without a thread of the
+    /// blocking pool: on a pool of one thread the reset answers busy while
+    /// the attach is held, and the attach, let go to read, gets the one
+    /// thread and builds its session from the record, which the registry
+    /// holds. Documents and drawings.
     #[cfg(unix)]
     #[test]
     fn a_busy_reset_beside_an_attach_of_an_unloaded_record_ends_on_a_pool_of_one() {
@@ -878,15 +893,6 @@ mod tests {
                     state.doc_sessions.get(path).is_none() && state.scene_sessions.get(path).is_none(),
                     "fixture: no session holds the record"
                 );
-                // A short first wait, so the reload comes well before the
-                // attach is let go to read.
-                super::super::metadata::set_test_wait_bounds(
-                    &workspace.paths().lock,
-                    super::super::metadata::TestWaitBounds {
-                        drain: Some(Duration::from_millis(200)),
-                        ..Default::default()
-                    },
-                );
                 let (entered_tx, entered) = tokio::sync::oneshot::channel();
                 let (release_read, release_rx) = tokio::sync::oneshot::channel();
                 let gate = crate::doc_sessions::RecordGate {
@@ -898,14 +904,6 @@ mod tests {
                 } else {
                     state.doc_sessions.test_hold_next_read(gate);
                 }
-                // The reset takes the pool's thread first and waits for the
-                // workspace's clones to drain: this one outlives its wait.
-                let held = Arc::clone(&workspace);
-                let reset_task = {
-                    let state = state.clone();
-                    tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await.0 })
-                };
-                tokio::time::sleep(Duration::from_millis(100)).await;
                 // The attach answers its session's text and the session it
                 // built, by address.
                 let attach_task = {
@@ -942,15 +940,18 @@ mod tests {
                     .await
                     .expect("fixture: the attach holds the path before its read")
                     .unwrap();
-                // The reset's first wait has run out and its reload of the
-                // records waits for the path the attach holds.
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                // The reset's first root fence waits for the attach's lease
+                // and answers busy at its deadline, the attach still held.
+                let reset = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    reset(&state, ResetModeView::Workspace),
+                )
+                .await;
                 let _ = release_read.send(());
                 let outcome = tokio::time::timeout(Duration::from_secs(20), async {
-                    (reset_task.await.unwrap(), attach_task.await.unwrap())
+                    (reset.map(|(status, _)| status), attach_task.await.unwrap())
                 })
                 .await;
-                drop(held);
                 // The session the registry holds for the path once both ended.
                 let holds = if drawing {
                     state
@@ -965,6 +966,8 @@ mod tests {
                 };
                 outcome.map(|(reset, attached)| (reset, attached, holds))
             });
+            let outcome = outcome
+                .and_then(|(reset, attached, holds)| reset.map(|reset| (reset, attached, holds)));
             runtime.shutdown_background();
             let (reset_status, attached, holds) = outcome.unwrap_or_else(|_| {
                 panic!(
@@ -3876,5 +3879,256 @@ mod tests {
             std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
             "oneY"
         );
+    }
+
+    /// A reset whose close of a session is not admitted to its path in time,
+    /// a holder keeping the path past every deadline, leaves that session
+    /// open with its unwritten text and its record as they were, restores
+    /// the cell, opens the path gate again and answers busy. Once the path
+    /// is free the same reset completes, writing the session's text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_whose_close_meets_a_busy_path_keeps_the_session_and_answers_busy() {
+        check_a_close_that_meets_a_busy_path(false).await;
+    }
+
+    /// An import whose close of a session is not admitted to its path in
+    /// time keeps the session and answers busy over the restored cell and an
+    /// open gate, as a reset's does, and completes once the path is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_whose_close_meets_a_busy_path_keeps_the_session_and_answers_busy() {
+        check_a_close_that_meets_a_busy_path(true).await;
+    }
+
+    async fn check_a_close_that_meets_a_busy_path(import: bool) {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "one").unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = import.then(|| {
+            let path = archive_dir.path().join("metadata.tar.zst");
+            state
+                .library
+                .export_metadata_archive(
+                    &state.workspace_root,
+                    &path,
+                    chan_workspace::MetadataExportOptions {
+                        chan_version: "test".into(),
+                    },
+                )
+                .unwrap();
+            std::fs::read(path).unwrap()
+        });
+        let doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        doc.session().apply_replace("c1", "oneY").unwrap();
+        doc.session().persist_recovery(&workspace).await;
+        let record = workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/live.md.json");
+        let recorded = std::fs::read(&record).expect("fixture: the text is recorded");
+        drop(workspace);
+
+        let held = state.gate.test_hold_key("live.md").await;
+        let busy = session_operation(state.clone(), archive.as_deref()).await;
+        assert_eq!(busy.status(), StatusCode::CONFLICT, "import {import}: busy");
+        assert!(
+            state
+                .doc_sessions
+                .get("live.md")
+                .is_some_and(|live| Arc::ptr_eq(&live, doc.session())),
+            "import {import}: the session stays open"
+        );
+        assert_eq!(doc.session().http_read_view().content, "oneY");
+        assert_eq!(
+            std::fs::read(&record).unwrap(),
+            recorded,
+            "import {import}: its record"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            "one"
+        );
+        assert!(
+            state.try_workspace().is_ok(),
+            "import {import}: the cell is restored"
+        );
+        assert!(
+            state.gate.test_open(),
+            "import {import}: the gate is open again"
+        );
+        assert!(crate::path_gate::top_level(state.gate.admit(
+            crate::path_gate::Op::Read,
+            vec!["other.md".to_owned()],
+            None,
+        ))
+        .await
+        .is_ok());
+
+        drop(held);
+        // The restored cell's fresh indexer may hold the workspace for a
+        // moment: the same request meanwhile answers busy, as the handler's
+        // own test of a restored cell retries.
+        let mut answer = session_operation(state.clone(), archive.as_deref()).await;
+        for _ in 0..10 {
+            if answer.status() == StatusCode::OK {
+                break;
+            }
+            assert_eq!(answer.status(), StatusCode::CONFLICT, "import {import}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer = session_operation(state.clone(), archive.as_deref()).await;
+        }
+        assert_eq!(answer.status(), StatusCode::OK, "import {import}");
+        assert!(state.doc_sessions.get("live.md").is_none());
+        assert_eq!(
+            std::fs::read_to_string(state.workspace_root.join("live.md")).unwrap(),
+            "oneY"
+        );
+    }
+
+    /// The root fence that fills the cell again and opens the path gate,
+    /// meeting a lifecycle lease that holds the tree past one admission's
+    /// deadline, tries again rather than leave the gate closed: the fill
+    /// waits, the cell held, until the lease lets go, then ends with the
+    /// cell filled and the gate open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refill_whose_root_fence_meets_a_held_tree_tries_again_until_it_is_had() {
+        use crate::path_gate::{top_level, Op, ADMISSION_WAIT};
+        let test = reset_test_state();
+        let state = test.state.clone();
+        // A swap's first fence closed the gate; a lifecycle close holds a
+        // path through it.
+        let fence = top_level(state.gate.fence(None))
+            .await
+            .expect("a free tree");
+        fence.close();
+        drop(fence);
+        let lease = top_level(state.gate.admit(Op::Close, vec!["a.md".to_owned()], None))
+            .await
+            .expect("lifecycle work is admitted through a closed gate");
+        let attempts = state.gate.test_attempts();
+        let filling = tokio::spawn(top_level({
+            let state = state.clone();
+            async move {
+                let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
+                let workspace = cell.take().expect("a filled cell").workspace;
+                let aggression = workspace_search_aggression(&state).unwrap();
+                install_workspace_cell(&state, &mut cell, workspace, aggression).await;
+            }
+        }));
+        // The fence's first try, then past its first deadline.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.gate.test_attempts() == attempts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fill reaches its root fence");
+        tokio::time::sleep(ADMISSION_WAIT * 2).await;
+        assert!(
+            !filling.is_finished(),
+            "the fill waits for its root fence past one deadline"
+        );
+        assert!(!state.gate.test_open(), "the gate stays closed meanwhile");
+        assert!(
+            matches!(
+                state.try_workspace(),
+                Err(crate::state::StateAccessError::Busy)
+            ),
+            "the cell stays held meanwhile"
+        );
+
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(10), filling)
+            .await
+            .expect("the fill ends once the tree is free")
+            .unwrap();
+        assert!(state.try_workspace().is_ok(), "the cell is filled");
+        assert!(state.gate.test_open(), "the gate is open");
+    }
+
+    /// While a reset or an import holds its workspace out of the cell, its
+    /// first root fence has closed the path gate to ordinary work and begun
+    /// a new generation: a request finds the cell held and answers before it
+    /// reaches the gate (the cell's own busy answer), and an admission made
+    /// meanwhile, as a request that took its workspace before the swap makes
+    /// it, is refused busy at once. Once the swap ends, the gate is open and
+    /// every admission is in the new generation.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_and_an_import_fence_a_generation_of_the_path_gate() {
+        for import in [false, true] {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let archive_dir = tempfile::tempdir().unwrap();
+            let archive = import.then(|| {
+                let path = archive_dir.path().join("metadata.tar.zst");
+                state
+                    .library
+                    .export_metadata_archive(
+                        &state.workspace_root,
+                        &path,
+                        chan_workspace::MetadataExportOptions {
+                            chan_version: "test".into(),
+                        },
+                    )
+                    .unwrap();
+                std::fs::read(path).unwrap()
+            });
+            let generation = state.gate.test_generation();
+            let (entered, at_close) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            install_test_session_close_gate(&state.workspace_root, entered, released);
+            let swapping = tokio::spawn({
+                let state = state.clone();
+                async move { session_operation(state, archive.as_deref()).await }
+            });
+            at_close.await.unwrap();
+            assert_eq!(
+                (state.gate.test_open(), state.gate.test_generation()),
+                (false, generation + 1),
+                "import {import}: the gate is closed into a new generation"
+            );
+            assert!(
+                matches!(
+                    state.try_workspace(),
+                    Err(crate::state::StateAccessError::Busy)
+                ),
+                "import {import}: a request meets the held cell"
+            );
+            let start = std::time::Instant::now();
+            let refused = crate::path_gate::top_level(state.gate.admit(
+                crate::path_gate::Op::Write,
+                vec!["a.md".to_owned()],
+                None,
+            ))
+            .await;
+            assert!(
+                matches!(refused, Err(crate::path_gate::Busy)),
+                "import {import}: an ordinary admission is refused"
+            );
+            assert!(start.elapsed() < Duration::from_millis(500), "at once");
+
+            release.send(()).unwrap();
+            let response = swapping.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "import {import}");
+            assert!(state.gate.test_open(), "import {import}: open again");
+            let lease = crate::path_gate::top_level(state.gate.admit(
+                crate::path_gate::Op::Read,
+                vec!["a.md".to_owned()],
+                None,
+            ))
+            .await
+            .expect("admitted once the swap ends");
+            assert_eq!(
+                lease.generation(),
+                generation + 1,
+                "import {import}: in the new generation"
+            );
+        }
     }
 }

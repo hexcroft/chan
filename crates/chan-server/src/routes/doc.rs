@@ -46,8 +46,7 @@ use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, ChangeSetJson};
 use crate::doc_sessions::{
-    forced_flush_frame, AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError,
-    RefusedPush, Resume,
+    AttachError, AttachRequest, DocAttachHandle, Ended, OutItem, PushError, RefusedPush, Resume,
 };
 use crate::error::{err, err_state};
 use crate::extract::{Json, Query};
@@ -1296,7 +1295,14 @@ async fn sync_exchange(
     if let Some(workspace) = workspace.filter(|_| !over && !failed) {
         #[cfg(test)]
         wait_before_forced_flush(&state).await;
-        frames.push(forced_flush_frame(&session, &workspace, &state.self_writes).await);
+        // The attach's admission went with its answer: the flush is admitted
+        // to the path again, by the exchange's answer deadline.
+        frames.push(
+            state
+                .doc_sessions
+                .forced_flush(&session, &workspace, &state.self_writes, answer_by)
+                .await,
+        );
     }
     frames_answer(&frames)
 }
@@ -6152,10 +6158,12 @@ pub(crate) mod tests {
             );
         }
 
-        /// A socket of the same client that attaches while the sync's forced
+        /// A socket of the same client that dials while the sync's forced
         /// flush waits on the file meets no attachment of the sync: the sync
-        /// ended it before the flush. Neither is superseded: the sync's
-        /// answer ends with the flush, and the socket hears no error.
+        /// ended it before the flush. The flush holds the path, so the
+        /// socket's attach waits for its admission until the flush ends, and
+        /// then attaches. Neither is superseded: the sync's answer ends with
+        /// the flush, and the socket hears no error.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_socket_of_the_client_attached_while_the_forced_flush_waits_supersedes_nothing() {
             let (_cfg, root, state) = note_state();
@@ -6200,8 +6208,19 @@ pub(crate) mod tests {
                 .expect("the forced flush reaches its write")
                 .expect("the gate says so");
             let (address, server) = serve(Arc::clone(&state)).await;
-            let (mut socket, opening) = open_note_with(address, "client=c1").await;
+            let dialing = tokio::spawn(open_note_with(address, "client=c1"));
+            tokio::time::timeout(ATTACH_WINDOW, async {
+                while state.gate.test_users("a.md") < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the socket's attach waits for the flush's path");
             let _ = release.send(());
+            let (mut socket, opening) = tokio::time::timeout(ATTACH_WINDOW, dialing)
+                .await
+                .expect("the socket attaches once the flush ends")
+                .unwrap();
             let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
                 .await
                 .expect("the sync answers")

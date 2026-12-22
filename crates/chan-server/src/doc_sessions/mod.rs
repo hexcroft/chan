@@ -79,6 +79,24 @@
 //! [`DocRegistry::load_recoveries`] turns the records a previous process left
 //! into detached sessions before the workspace serves a request, so no path
 //! whose text the file lacks is ever treated as free.
+//!
+//! Every other work on a session's file or record holds a lease that covers
+//! its path from before the session's `io_lock` to the end of its I/O: the io
+//! lock is only taken under one ([`DocSession::lock_io`]), and a share of the
+//! lease goes with the io guard into the flush's task and the blocking job
+//! that writes the file, so a caller dropped meanwhile ends only its wait.
+//! The work comes by its lease one of two ways. It is admitted for the work:
+//! the flusher's tick tries each path without waiting and leaves a busy one,
+//! its debt in the session's state, to the next tick; the watcher's
+//! reconcile waits until the admission's deadline and keeps its fold owed
+//! (`fold_owed`) on a busy path; a sync exchange's forced flush is admitted
+//! by the exchange's answer deadline; and the record passes, flushes and
+//! closes of a reset, an import, a hold on the editors and a shutdown are
+//! admitted as lifecycle work, one session at a time, a busy one left open
+//! as it is. Or it runs under a lease its caller holds (a write, a resolve,
+//! an upload, a create, a delete, a move), which is verified to be the gate's
+//! and to hold the path's key ([`DocRegistry::covering`]) and is never
+//! admitted again. An attached push takes no lease.
 
 pub mod changes;
 #[cfg(test)]
@@ -106,6 +124,7 @@ use chan_workspace::{
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 
+use crate::collab_sessions::FlushWrite;
 #[cfg(test)]
 use crate::collab_sessions::MergeOutcome;
 use crate::collab_sessions::{
@@ -114,13 +133,12 @@ use crate::collab_sessions::{
     SessionState, REMOVED_DISK_MARKER, UNREADABLE_DISK_MARKER,
 };
 pub(crate) use crate::collab_sessions::{ChosenOver, HttpReplaceOutcome, Resolution};
-use crate::collab_sessions::{FlushWrite, IoGuard};
 use crate::disk_echo::{content_hash, DiskEchoRing};
 use crate::doc_sessions::recovery::{
     GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
     RecoveryState,
 };
-use crate::path_gate::{self, Busy, Lease, Op, PathGate, Refused};
+use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
@@ -131,6 +149,12 @@ use crate::state::WorkspaceCellLock;
 use changes::{changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson};
 pub(crate) use lineage::index::Claim;
 use lineage::{Checkpoint, Image};
+
+/// A session's io lock, held under a share of the lease that covers the
+/// session's path ([`DocSession::lock_io`]): wherever the guard goes, a task
+/// or a blocking job that owns the I/O, the path stays covered until it
+/// drops.
+type IoGuard = Covered<crate::collab_sessions::IoGuard>;
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -269,7 +293,7 @@ pub(crate) fn seed_cold_checkpoint(
 
 pub(crate) struct ReadHold {
     _pin: lineage::index::Pin,
-    _lease: Lease,
+    lease: Lease,
 }
 
 /// A classic writer needs the same session through its flush. It has no
@@ -329,7 +353,15 @@ pub(crate) struct SessionUpload {
     /// The history pin the lookup took, where the session was live; a
     /// loaded session holds its own.
     _pin: Option<lineage::index::Pin>,
-    _lease: Lease,
+    lease: Lease,
+}
+
+impl SessionUpload {
+    /// The admission's lease on the session's path, which the upload's work
+    /// on the session runs under.
+    pub(crate) fn lease(&self) -> &Lease {
+        &self.lease
+    }
 }
 
 enum HttpHistory {
@@ -5563,7 +5595,14 @@ impl DocSession {
     /// for a later tick, the session's record still due. After a look not had
     /// or a sync that failed, the tick looks again only once
     /// [`OWED_LOOK_AGAIN_AFTER`] has passed ([`OwedLookTries`]).
-    async fn persist_pending_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
+    ///
+    /// Under `cover`, a lease that covers the session's path, held to the end
+    /// of the step.
+    async fn persist_pending_recovery_under(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        cover: Lease,
+    ) {
         if !self.lock_state().recovery_pending {
             return;
         }
@@ -5573,6 +5612,7 @@ impl DocSession {
         };
         if look_owed {
             if let Ok(io) = Arc::clone(&self.io_lock).try_lock_owned() {
+                let io = Covered::new(io, cover.share());
                 // A pair kept, or held back by an outstanding intent, leaves
                 // the record due, and a later tick asks again: after a look
                 // that failed only once its wait has passed, after an intent
@@ -5589,6 +5629,15 @@ impl DocSession {
                 "document recovery persistence degraded"
             );
         }
+        drop(cover);
+    }
+
+    /// [`Self::persist_pending_recovery_under`] for a test that drives the
+    /// session outside its registry's gate.
+    #[cfg(test)]
+    async fn persist_pending_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
+        let cover = test_cover(&self.path).await;
+        self.persist_pending_recovery_under(workspace, cover).await;
     }
 
     /// Settle the removal of this session's pair that its load left
@@ -5617,7 +5666,10 @@ impl DocSession {
         io: &IoGuard,
     ) -> OwedRemoval {
         debug_assert!(
-            Arc::ptr_eq(tokio::sync::OwnedMutexGuard::mutex(io), &self.io_lock),
+            Arc::ptr_eq(
+                tokio::sync::OwnedMutexGuard::mutex(io.guard()),
+                &self.io_lock
+            ),
             "the io lock held is this session's"
         );
         {
@@ -5800,10 +5852,22 @@ impl DocSession {
         self.lock_state().slot_fault.clone()
     }
 
-    /// Take this session's io lock, for as long as the caller, or a blocking
-    /// job it hands the guard to, keeps the guard.
-    async fn lock_io(&self) -> IoGuard {
-        Arc::clone(&self.io_lock).lock_owned().await
+    /// Take this session's io lock under `cover`, a lease that covers the
+    /// session's path, for as long as the caller, or a task or a blocking job
+    /// it hands the guard to, keeps the guard: the lease goes with it.
+    async fn lock_io(&self, cover: Lease) -> IoGuard {
+        debug_assert!(
+            cover.holds(&self.path),
+            "the io lock's lease covers its path"
+        );
+        Covered::new(Arc::clone(&self.io_lock).lock_owned().await, cover)
+    }
+
+    /// [`Self::lock_io`] for a test that holds the lock outside its
+    /// registry's gate ([`test_cover`]).
+    #[cfg(test)]
+    async fn test_lock_io(&self) -> IoGuard {
+        self.lock_io(test_cover(&self.path).await).await
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, DocState> {
@@ -5962,6 +6026,7 @@ impl DocSession {
                 preconditions,
                 editors,
                 length,
+                test_cover(&self.path).await,
             )
             .await?;
         Ok(match result {
@@ -6082,6 +6147,11 @@ impl DocSession {
     /// path's lock orders it with any other write that recreates the file,
     /// and a write applied here would give the session text the file lacks
     /// while that other write publishes the path, or answer 200 over no file.
+    ///
+    /// `cover` is a share of the caller's lease on the session's path, which
+    /// a merge takes the io lock under and holds as long as that lock; a write
+    /// that takes no io lock lets it go at once, so the path is held no longer
+    /// than its caller holds it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_document(
         self: &Arc<Self>,
@@ -6092,6 +6162,7 @@ impl DocSession {
         preconditions: WritePreconditions,
         editors: &Freezes,
         length: Duration,
+        cover: Lease,
     ) -> Result<DocReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
@@ -6114,7 +6185,7 @@ impl DocSession {
         let persisted = self.history_pin.is_some() && self.histories.persisted(&self.path);
         let merged;
         let (new_text, proof, _io) = if persisted && preconditions.names_nothing() {
-            let io = self.lock_io().await;
+            let io = self.lock_io(cover).await;
             let (answer, io) = self
                 .merge_whole_text(workspace, self_writes, new_text, editors, io)
                 .await;
@@ -6128,9 +6199,11 @@ impl DocSession {
                 }
             }
         } else if looks_at_the_file(persisted) {
+            drop(cover);
             let file = self.look_at_file(workspace).await;
             (new_text, Some(WriteProof::Looked(file)), None)
         } else {
+            drop(cover);
             (new_text, None, None)
         };
         let (generation, version, authority) = {
@@ -6697,6 +6770,9 @@ impl DocSession {
     /// lock at the commit, or where the upload is found to change nothing.
     /// Unless its publication consumed it, the body is in its home again
     /// when this returns, unwinds or is dropped ([`UploadBody`]).
+    ///
+    /// The upload runs under `cover`, a lease that covers the session's path,
+    /// which goes with the io lock into the publication's job.
     pub(crate) async fn replace_upload(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -6704,12 +6780,13 @@ impl DocSession {
         self_writes: &SelfWrites,
         editors: &Freezes,
         length: Duration,
+        cover: Lease,
     ) -> UploadEnd {
         let unrecorded = |missed| {
             self.unrecorded(missed);
             UploadEnd::Refused(UploadRefusal::Unrecorded)
         };
-        let mut io = self.lock_io().await;
+        let mut io = self.lock_io(cover).await;
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
             && !editors.held()
@@ -7176,6 +7253,7 @@ impl DocSession {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+        let cover = io.cover();
         let ran = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(gate) = &gate {
@@ -7191,7 +7269,7 @@ impl DocSession {
         .await;
         match ran {
             Ok((out, io)) => (Some(out), io),
-            Err(_) => (None, self.lock_io().await),
+            Err(_) => (None, self.lock_io(cover).await),
         }
     }
 
@@ -8071,7 +8149,7 @@ impl DocSession {
         disk_verbatim: bool,
         corroborated: bool,
     ) {
-        let io = self.lock_io().await;
+        let io = self.lock_io(test_cover(&self.path).await).await;
         let disk_text = normalize_lf(disk_text);
         let read = FileRead {
             hash: content_hash(&disk_text),
@@ -8260,14 +8338,18 @@ impl DocSession {
     /// nothing changed, as a file it cannot read does, once the reload's
     /// other refusals (frozen editors, a close, a stale choice) are checked:
     /// a frozen reload is told so, and may be sent again.
-    pub(crate) async fn reload_from_disk(
+    ///
+    /// The reload runs under `cover`, a lease that covers the session's path,
+    /// which its io lock is taken under.
+    pub(crate) async fn reload_from_disk_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
+        cover: Lease,
     ) -> Resolution {
-        let io = self.lock_io().await;
+        let io = self.lock_io(cover).await;
         let (resolution, _io) = self
             .reload_locked(workspace, self_writes, editors, chosen, io)
             .await;
@@ -8276,6 +8358,21 @@ impl DocSession {
             self.wait_at_resolve_gate().await;
         }
         resolution
+    }
+
+    /// [`Self::reload_from_disk_under`] for a test that drives the session
+    /// outside its registry's gate.
+    #[cfg(test)]
+    pub(crate) async fn reload_from_disk(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+    ) -> Resolution {
+        let cover = test_cover(&self.path).await;
+        self.reload_from_disk_under(workspace, self_writes, editors, chosen, cover)
+            .await
     }
 
     /// What refuses a reload of this session in `st`, before it takes
@@ -8723,14 +8820,18 @@ impl DocSession {
     /// write of the file did not land. A flush that failed before its
     /// guarded record was stored answers `Failed`, as every refusal before
     /// the record does.
-    pub(crate) async fn overwrite_conflict(
+    ///
+    /// The overwrite runs under `cover`, a lease that covers the session's
+    /// path, which goes with the io lock into its flush.
+    pub(crate) async fn overwrite_conflict_under(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         editors: &Freezes,
         chosen: &ChosenOver,
+        cover: Lease,
     ) -> Result<Resolution, Unflushed> {
-        let mut io = self.lock_io().await;
+        let mut io = self.lock_io(cover).await;
         let mut settled = Settle::Gone;
         if self.lock_state().intent_outstanding
             && !editors.held()
@@ -8816,14 +8917,15 @@ impl DocSession {
         };
         let judged = side.judged.is_some();
         let (written, io) = flush_with(self, workspace, self_writes, Some(side), io).await;
-        let (settled, _io) = if judged && !written {
+        let (settled, io) = if judged && !written {
             self.settle_unpublished(workspace, self_writes, io).await
         } else {
             (None, io)
         };
         // What the session's pair owes now, as the flusher's tick takes it: a
         // conflict its entry left unrecorded, a step the flush left unsettled.
-        self.persist_pending_recovery(workspace).await;
+        self.persist_pending_recovery_under(workspace, io.cover())
+            .await;
         // A judged overwrite on record whose one look found its bytes at the
         // name landed after all: the conflict ended where they were adopted.
         let landed = matches!(
@@ -8847,6 +8949,21 @@ impl DocSession {
                 })
             }
         }
+    }
+
+    /// [`Self::overwrite_conflict_under`] for a test that drives the session
+    /// outside its registry's gate.
+    #[cfg(test)]
+    pub(crate) async fn overwrite_conflict(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+    ) -> Result<Resolution, Unflushed> {
+        let cover = test_cover(&self.path).await;
+        self.overwrite_conflict_under(workspace, self_writes, editors, chosen, cover)
+            .await
     }
 
     /// Settle at once, under `io`, the guarded intent of a judged
@@ -9281,6 +9398,17 @@ const LOST_UNWRITTEN_ERROR: &str = "the workspace closed before this text reache
 const LOST_AT_EXIT_ERROR: &str = "the server shut down before this text reached its file or a \
      recovery copy: the text is lost on the server, and this page holds the only copy; copy it \
      out to keep it";
+
+/// What a shutdown's close that ends as `end` tells a page whose text it
+/// lets go: [`LOST_AT_EXIT_ERROR`] at the process's exit,
+/// [`LOST_UNWRITTEN_ERROR`] otherwise.
+fn lost_error(end: CloseEnd) -> &'static str {
+    if end == CloseEnd::Exit {
+        LOST_AT_EXIT_ERROR
+    } else {
+        LOST_UNWRITTEN_ERROR
+    }
+}
 
 struct FlushJob {
     /// The exact bytes the writer is handed: the head's text at `epoch`.
@@ -11584,6 +11712,14 @@ impl DocRegistry {
         self.histories.try_claim(prefixes, planned)
     }
 
+    /// A share of `held`, a lease its caller holds, for work on `path`: this
+    /// gate's lease, holding the path's key ([`Lease::covering`]). Any other
+    /// refuses the work with an error the caller reports.
+    pub(crate) fn covering(&self, held: &Lease, path: &str) -> Result<Lease, ChanError> {
+        held.covering(&self.gate, path)
+            .map_err(|error: Uncovered| ChanError::Io(error.to_string()))
+    }
+
     #[cfg(test)]
     pub(crate) fn test_reap_detached(&self, path: &str) {
         let session = self.get(path).unwrap();
@@ -11634,14 +11770,23 @@ impl DocRegistry {
         .map_err(|e| ChanError::Io(e.to_string()))?
     }
 
-    /// The caller holds the sorted path guards. Take all I/O guards
+    /// The caller holds `held`, a lease on the sorted path keys, which must
+    /// cover each of `paths` ([`Self::covering`]). Take all I/O guards
     /// before the first slot so each flush can finish while we wait.
-    pub(crate) async fn hold_delete(&self, paths: &[String]) -> DeleteHold {
+    pub(crate) async fn hold_delete(
+        &self,
+        paths: &[String],
+        held: &Lease,
+    ) -> Result<DeleteHold, ChanError> {
+        let covers = paths
+            .iter()
+            .map(|path| self.covering(held, path))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut live = Vec::new();
         let mut cold = Vec::new();
-        for path in paths {
+        for (path, cover) in paths.iter().zip(covers) {
             if let Some(session) = self.get(path) {
-                let io = session.lock_io().await;
+                let io = session.lock_io(cover).await;
                 if !session.closed.load(Ordering::SeqCst) {
                     live.push((session, io));
                     continue;
@@ -11653,31 +11798,36 @@ impl DocRegistry {
         for (session, io) in live {
             slots.push((session.hold_slot().await, io));
         }
-        DeleteHold {
+        Ok(DeleteHold {
             slots,
             cold,
             index: self.histories.clone(),
-        }
+        })
     }
 
+    /// Retire the history of `path`, whose file is gone, under `held`, a
+    /// lease its caller holds that covers the path.
     pub(crate) async fn retire_removed(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
+        held: &Lease,
     ) -> Result<(), ChanError> {
-        self.hold_delete(&[path.to_owned()])
-            .await
+        self.hold_delete(&[path.to_owned()], held)
+            .await?
             .retire_removed(workspace)
             .await
     }
 
+    /// Evict `session`, removed, under `cover`, a lease that covers its path.
     async fn evict_removed<G: Send + 'static>(
         &self,
         session: &Arc<DocSession>,
         workspace: &Arc<Workspace>,
+        cover: Lease,
         guards: G,
     ) -> Result<G, ChanError> {
-        let io = session.lock_io().await;
+        let io = session.lock_io(cover).await;
         let slot = session.hold_slot().await;
         if !slot.slot.reapable()
             || !session.is_removed()
@@ -11713,13 +11863,16 @@ impl DocRegistry {
         Ok(guards)
     }
 
-    /// Called under the path guard before exclusive publication. A dirty
-    /// deletion stays a conflict and cannot lend its name to a new file.
+    /// Called under `held`, a lease its caller holds that covers `path`,
+    /// before exclusive publication. A dirty deletion stays a conflict and
+    /// cannot lend its name to a new file.
     pub(crate) async fn prepare_destination(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
+        held: &Lease,
     ) -> Result<(), ChanError> {
+        let cover = self.covering(held, path)?;
         self.ensure_inventory(workspace).await;
         let (ws, at) = (Arc::clone(workspace), path.to_owned());
         tokio::task::spawn_blocking(move || {
@@ -11739,11 +11892,13 @@ impl DocRegistry {
         .map_err(|e| ChanError::Io(e.to_string()))??;
         if let Some(session) = self.get(path) {
             if !session.is_removed() {
-                self.retire_removed(path, workspace).await?;
+                self.retire_removed(path, workspace, held).await?;
             }
-            self.evict_removed(&session, workspace, ()).await
+            self.evict_removed(&session, workspace, cover, ()).await
         } else {
-            retire_history(workspace, &self.histories, path, ()).await
+            retire_history(workspace, &self.histories, path, cover)
+                .await
+                .map(drop)
         }
     }
 
@@ -11760,10 +11915,7 @@ impl DocRegistry {
     /// prefix claim refuses the pin, and the gate tries again outside it.
     pub(crate) async fn http_read(&self, path: &str) -> Result<DocRead, Busy> {
         let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, None)).await?;
-        let hold = ReadHold {
-            _lease: lease,
-            _pin: pin,
-        };
+        let hold = ReadHold { lease, _pin: pin };
         let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
         let sessions = self.lock_sessions();
         if let Some(session) = sessions.get(path) {
@@ -11996,10 +12148,7 @@ impl DocRegistry {
             .admit_pinned(Op::Write, path, None)
             .await
             .map_err(|Busy| Refused::Busy)?;
-        let hold = ReadHold {
-            _lease: lease,
-            _pin: pin,
-        };
+        let hold = ReadHold { lease, _pin: pin };
         let retired = match self.pin_writer(path) {
             Some(writer) if writer.session.is_removed() => Some(writer),
             Some(_) => return Ok(None),
@@ -12047,10 +12196,13 @@ impl DocRegistry {
         }
         let mut create_only = true;
         if let Some(writer) = retired {
-            self.evict_removed(&writer.session, workspace, ()).await?;
+            let cover = self.covering(&hold.lease, path)?;
+            self.evict_removed(&writer.session, workspace, cover, ())
+                .await?;
             create_only = !file_is_back(workspace, path).await;
         } else {
-            self.prepare_destination(path, workspace).await?;
+            self.prepare_destination(path, workspace, &hold.lease)
+                .await?;
         }
         Ok(Some(DiskWriter {
             _hold: hold,
@@ -12105,14 +12257,14 @@ impl DocRegistry {
                     return Ok(UploadWriter::Session(SessionUpload {
                         writer,
                         _pin: Some(pin),
-                        _lease: guard,
+                        lease: guard,
                     }));
                 }
                 None => None,
             };
             let hold = match retired {
                 Some(_) => ReadHold {
-                    _lease: guard,
+                    lease: guard,
                     _pin: pin,
                 },
                 None => {
@@ -12131,7 +12283,7 @@ impl DocRegistry {
                                     return Ok(UploadWriter::Session(SessionUpload {
                                         writer,
                                         _pin: None,
-                                        _lease: guard,
+                                        lease: guard,
                                     }));
                                 }
                                 // The load left no session to write through,
@@ -12143,14 +12295,14 @@ impl DocRegistry {
                         HttpHistory::None => {
                             return Ok(UploadWriter::Disk(DiskWriter {
                                 _hold: ReadHold {
-                                    _lease: guard,
+                                    lease: guard,
                                     _pin: pin,
                                 },
                                 create_only: false,
                             }));
                         }
                         HttpHistory::Gone => ReadHold {
-                            _lease: guard,
+                            lease: guard,
                             _pin: pin,
                         },
                     }
@@ -12220,11 +12372,14 @@ impl DocRegistry {
                 .map_err(|Busy| AttachError::Busy)?;
             if let Some(session) = self.get(path) {
                 if session.is_removed() && file_is_back(workspace, path).await {
-                    guards = self.evict_removed(&session, workspace, guards).await?;
+                    let cover = guards.0.share();
+                    guards = self
+                        .evict_removed(&session, workspace, cover, guards)
+                        .await?;
                 }
             }
             let (guard, pin) = guards;
-            let (_path, session) = match self.get(path) {
+            let (lease, session) = match self.get(path) {
                 Some(session) => (guard, session),
                 None => self.load_guarded(workspace, path, guard, pin).await?,
             };
@@ -12258,8 +12413,8 @@ impl DocRegistry {
             let mut lost = false;
             if request.lost(&session.lock_state()) {
                 drop(held);
-                let (settled, guard) =
-                    settle_first(&session, workspace, self_writes, session.lock_io().await).await;
+                let locked = session.lock_io(lease.share()).await;
+                let (settled, guard) = settle_first(&session, workspace, self_writes, locked).await;
                 io = Some(guard);
                 if settled.stands() {
                     return Err(AttachError::Unsettled("document publication is unresolved"));
@@ -12580,7 +12735,19 @@ impl DocRegistry {
     /// settled first, on every sweep and whatever its lifecycle; while the
     /// intent stands the sweep takes no capture of it and runs only its
     /// record step of what is owed.
+    ///
+    /// The sweep never waits for a path: a session that owes work is tried
+    /// at the path gate without waiting ([`PathGate::try_admit`]), and one
+    /// whose path is busy is left as it is for the next tick. What it owes
+    /// stays in its state, which only the work itself clears: its text's
+    /// change (`dirty_since`) or the flush asked for (`flush_now`), the
+    /// record step owed (`recovery_pending`, a look owed among it as
+    /// `look_owed`), and the intent its slot holds (`intent_outstanding`).
     pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
+        path_gate::entry(self.flush_due(workspace, self_writes)).await;
+    }
+
+    async fn flush_due(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
         for session in self.sessions_snapshot() {
             let owed = |session: &DocSession| {
                 let st = session.lock_state();
@@ -12595,12 +12762,20 @@ impl DocRegistry {
             };
             let (mut due, mut recovery_pending) = owed(&session);
             let intent = session.lock_state().intent_outstanding;
+            if !(intent || due || recovery_pending) {
+                continue;
+            }
+            let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
+                continue;
+            };
             if intent {
-                if settle_session(&session, workspace, self_writes)
+                if settle_session_under(&session, workspace, self_writes, cover.share())
                     .await
                     .stands()
                 {
-                    session.persist_pending_recovery(workspace).await;
+                    session
+                        .persist_pending_recovery_under(workspace, cover)
+                        .await;
                     continue;
                 }
                 // The settle may have moved the session: a supersession that
@@ -12609,9 +12784,11 @@ impl DocRegistry {
                 (due, recovery_pending) = owed(&session);
             }
             if due {
-                flush_session(&session, workspace, self_writes).await;
+                flush_session_under(&session, workspace, self_writes, cover).await;
             } else if recovery_pending {
-                session.persist_pending_recovery(workspace).await;
+                session
+                    .persist_pending_recovery_under(workspace, cover)
+                    .await;
             }
         }
     }
@@ -12632,6 +12809,10 @@ impl DocRegistry {
     /// and the one it would leave would bring back text the person chose
     /// against.
     pub fn reap_pass(&self) {
+        path_gate::entry_now(|| self.reap_detached());
+    }
+
+    fn reap_detached(&self) {
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
             // A reader or writer can still be between lookup and use; the
@@ -12690,18 +12871,40 @@ impl DocRegistry {
     /// to write a record to) is kept open in the registry, with its
     /// attachments, and told so: a close never lets go of text it could not
     /// keep. The answer names both.
+    ///
+    /// Each session is closed under its path's admission as lifecycle work,
+    /// through a closed gate, one at a time. A session whose path is not
+    /// admitted in time is kept open as it is, its text and its record with
+    /// it, and its path is answered apart: a reset or an import answers busy
+    /// over it.
+    pub(crate) async fn close_all_admitted(
+        &self,
+        reason: &'static str,
+        workspace: Option<&Arc<Workspace>>,
+        self_writes: &SelfWrites,
+    ) -> (ClosedSessions, Vec<String>) {
+        path_gate::entry(self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)).await
+    }
+
+    /// [`Self::close_all_admitted`], a path not admitted in time named among
+    /// the kept: the close as a test reads it, a top-level operation of the
+    /// path gate's checks wherever the test runs it.
+    #[cfg(test)]
     pub async fn close_all(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> ClosedSessions {
-        self.close_sessions(reason, workspace, self_writes, CloseEnd::Keep)
-            .await
+        let (mut closed, busy) =
+            path_gate::top_level(self.close_all_admitted(reason, workspace, self_writes)).await;
+        closed.kept.extend(busy);
+        closed.kept.sort();
+        closed
     }
 
     /// The close of a tenant that is shutting down, for good or to be torn
-    /// down (a process exit, a turn-off, a removal): as [`close_all`], but a
+    /// down (a process exit, a turn-off, a removal): as [`close_all_admitted`], but a
     /// session whose text reached neither its file nor its record cannot be
     /// kept, since nothing of the tenant outlives this. Every attachment of
     /// such a session is told that its text is lost on the server, so the
@@ -12722,7 +12925,13 @@ impl DocRegistry {
     ///
     /// [`RecordsFirst`]: crate::collab_sessions::RecordsFirst
     ///
-    /// [`close_all`]: Self::close_all
+    /// A session whose path is not admitted in time is not closed: it is
+    /// left as it is, its attachments and its record as they were, and the
+    /// answer names it nowhere, since the close learned nothing of it. Each
+    /// of its sockets tells its page, at the end of its shutdown grace, what
+    /// the session shows of its text (`DocAttachHandle::unconfirmed_at_shutdown`).
+    ///
+    /// [`close_all_admitted`]: Self::close_all_admitted
     pub async fn close_all_at_shutdown(
         &self,
         workspace: Option<&Arc<Workspace>>,
@@ -12733,36 +12942,47 @@ impl DocRegistry {
             StopKind::Close => CloseEnd::ForGood,
             StopKind::Exit => CloseEnd::Exit,
         };
-        self.close_sessions("shutdown", workspace, self_writes, end)
+        path_gate::entry(self.close_sessions("shutdown", workspace, self_writes, end))
             .await
+            .0
     }
 
     /// The body of both closes; `end` says whether a session whose text
     /// reached neither its file nor its record is kept open or let go with
     /// its loss told, whether the close writes every record first or its
     /// caller did, as a shutdown's does, and whether the pages hear `closed`.
+    /// Each session's record step and close is admitted to its path as
+    /// lifecycle work, one session at a time, and lets the path go before
+    /// the next. A session whose path is not admitted in time is left as it
+    /// is and its path answered apart: a close that keeps answers it, and a
+    /// shutdown names it nowhere.
     async fn close_sessions(
         &self,
         reason: &'static str,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
         end: CloseEnd,
-    ) -> ClosedSessions {
+    ) -> (ClosedSessions, Vec<String>) {
         let keep = end == CloseEnd::Keep;
         let _frozen = self.freeze();
         let sessions = self.sessions_snapshot();
         // A shutdown's caller wrote every session's record of both kinds
-        // before it.
+        // before it. A record step not admitted here is the close's to take.
         if keep {
             if let Some(ws) = workspace {
-                record_each(&sessions, ws).await;
+                self.record_each(&sessions, ws).await;
             }
         }
         let mut closed = ClosedSessions::default();
+        let mut busy = Vec::new();
         for session in sessions {
+            let Some(cover) = self.close_admission(&session.path).await else {
+                busy.push(session.path.clone());
+                continue;
+            };
             let failures_before = session.lock_state().flush_failures;
-            let _io =
-                flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
+            let io = session.lock_io(cover).await;
+            let _io = flush_and_record(&session, workspace, self_writes, io).await;
             // `closed` is set under the record slot, after the close's last
             // record step: a record step of the session that was waiting for
             // the slot finds it closed and writes nothing.
@@ -12773,11 +12993,7 @@ impl DocRegistry {
             // Selector debt blocks a reversible close even for a clean
             // session. Only unwritten text can be lost on shutdown.
             if unwritten && unrecorded && !keep {
-                st.fan(&flush_error_frame(if end == CloseEnd::Exit {
-                    LOST_AT_EXIT_ERROR
-                } else {
-                    LOST_UNWRITTEN_ERROR
-                }));
+                st.fan(&flush_error_frame(lost_error(end)));
                 closed.lost.push(session.path.clone());
             } else if unwritten && st.flush_failures == failures_before {
                 // A flush that failed has said why; one that stopped short of
@@ -12815,16 +13031,67 @@ impl DocRegistry {
         closed.unwritten.sort();
         closed.kept.sort();
         closed.lost.sort();
-        closed
+        busy.sort();
+        (closed, busy)
+    }
+
+    /// `path`'s admission for a session's part in a close of the editors,
+    /// as lifecycle work: None, told in the log, where the path was not
+    /// admitted in time, and the session is left as it is.
+    async fn close_admission(&self, path: &str) -> Option<Lease> {
+        match self
+            .gate
+            .admit(Op::Close, vec![path.to_owned()], None)
+            .await
+        {
+            Ok(lease) => Some(lease),
+            Err(Busy) => {
+                tracing::warn!(
+                    path,
+                    "a close of the editors was not admitted to the path in time; its document \
+                     session is left as it is, with its record"
+                );
+                None
+            }
+        }
+    }
+
+    /// Write or remove each of `sessions`' records for its state now, each
+    /// under its path's admission as lifecycle work, and answer the paths not
+    /// admitted in time, whose records are as they were. A failure is logged
+    /// and leaves the record pending.
+    async fn record_each(
+        &self,
+        sessions: &[Arc<DocSession>],
+        workspace: &Arc<Workspace>,
+    ) -> Vec<String> {
+        let mut busy = Vec::new();
+        for session in sessions {
+            let Some(_cover) = self.close_admission(&session.path).await else {
+                busy.push(session.path.clone());
+                continue;
+            };
+            if let Err(error) = session.persist_record(workspace).await {
+                tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
+            }
+        }
+        busy
     }
 
     /// Write or remove every session's record for its state now, before any
     /// file is written: the first step of a removal's or a turn-off's hold,
     /// taken for documents and drawings both before either kind is flushed,
     /// so a write to the workspace that stalls keeps no session of either
-    /// kind from its record.
+    /// kind from its record. A path not admitted in time keeps its record as
+    /// it was ([`Self::record_all_admitted`]).
     pub(crate) async fn record_all(&self, workspace: &Arc<Workspace>) {
-        record_each(&self.sessions_snapshot(), workspace).await;
+        self.record_all_admitted(workspace).await;
+    }
+
+    /// [`Self::record_all`], answering the paths whose record step was not
+    /// admitted in time.
+    pub(crate) async fn record_all_admitted(&self, workspace: &Arc<Workspace>) -> Vec<String> {
+        path_gate::entry(self.record_each(&self.sessions_snapshot(), workspace)).await
     }
 
     /// Flush every session and write or remove its record for the state the
@@ -12837,43 +13104,102 @@ impl DocRegistry {
     /// session is judged as the close judges it, under its record slot
     /// ([`RecordSlot::unrecorded`]): it holds unwritten text that no pair in
     /// the store is known to replay to. With no workspace, that is what the
-    /// last record step left.
+    /// last record step left. A session whose path is not admitted in time
+    /// is neither flushed nor recorded, and is named as the hold cannot say
+    /// its text is kept.
     pub(crate) async fn flush_and_record_all(
         &self,
         workspace: Option<&Arc<Workspace>>,
         self_writes: &SelfWrites,
     ) -> Vec<String> {
-        let mut unrecorded = Vec::new();
-        for session in self.sessions_snapshot() {
-            let _io =
-                flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
-            let slot = session.record_slot.lock().await;
-            if slot.unrecorded(&session.lock_state()) {
-                unrecorded.push(session.path.clone());
+        path_gate::entry(async {
+            let mut unrecorded = Vec::new();
+            for session in self.sessions_snapshot() {
+                let Some(cover) = self.close_admission(&session.path).await else {
+                    unrecorded.push(session.path.clone());
+                    continue;
+                };
+                let io = session.lock_io(cover).await;
+                let _io = flush_and_record(&session, workspace, self_writes, io).await;
+                let slot = session.record_slot.lock().await;
+                if slot.unrecorded(&session.lock_state()) {
+                    unrecorded.push(session.path.clone());
+                }
             }
-        }
-        unrecorded.sort();
-        unrecorded
+            unrecorded.sort();
+            unrecorded
+        })
+        .await
     }
 
-    /// Flush every session now, closing none: what a reset that wipes the
-    /// records asks first. Returns the paths whose text is still not on
-    /// disk (a failed write, or a conflict), which such a reset refuses on.
+    /// [`Self::flush_all_admitted`], a path not admitted in time named among
+    /// those still not on disk: the flush as a test reads it, a top-level
+    /// operation of the path gate's checks wherever the test runs it.
+    #[cfg(test)]
     pub async fn flush_all(
         &self,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
     ) -> Vec<String> {
-        let mut unwritten = Vec::new();
-        for session in self.sessions_snapshot() {
-            session.lock_state().flush_now = true;
-            flush_session(&session, workspace, self_writes).await;
-            if session.holds_unwritten_text() {
-                unwritten.push(session.path.clone());
-            }
-        }
+        let (mut unwritten, busy) =
+            path_gate::top_level(self.flush_all_admitted(workspace, self_writes)).await;
+        unwritten.extend(busy);
         unwritten.sort();
         unwritten
+    }
+
+    /// Flush every session now, closing none: what a reset that wipes the
+    /// records asks first. Returns the paths whose text is still not on
+    /// disk (a failed write, or a conflict), which such a reset refuses on,
+    /// and apart from them those whose path was not admitted in time, which
+    /// the flush left as they were: each session is flushed under its path's
+    /// admission as lifecycle work, one at a time.
+    pub(crate) async fn flush_all_admitted(
+        &self,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+    ) -> (Vec<String>, Vec<String>) {
+        path_gate::entry(async {
+            let (mut unwritten, mut busy) = (Vec::new(), Vec::new());
+            for session in self.sessions_snapshot() {
+                let Some(cover) = self.close_admission(&session.path).await else {
+                    busy.push(session.path.clone());
+                    continue;
+                };
+                session.lock_state().flush_now = true;
+                flush_session_under(&session, workspace, self_writes, cover).await;
+                if session.holds_unwritten_text() {
+                    unwritten.push(session.path.clone());
+                }
+            }
+            unwritten.sort();
+            busy.sort();
+            (unwritten, busy)
+        })
+        .await
+    }
+
+    /// A sync exchange's forced flush of `session` ([`forced_flush_frame`]),
+    /// admitted to the session's path for the work by `cutoff`, the
+    /// exchange's answer deadline: the attach that found the session let its
+    /// own admission go with its answer. A flush not admitted in time writes
+    /// nothing, and its asker alone hears the failure form with the gate's
+    /// words; nothing is fanned or counted.
+    pub(crate) async fn forced_flush(
+        &self,
+        session: &Arc<DocSession>,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+        cutoff: tokio::time::Instant,
+    ) -> String {
+        let admitted = self
+            .gate
+            .admit(Op::Flush, vec![session.path.clone()], Some(cutoff))
+            .await;
+        match admitted {
+            Ok(cover) => forced_flush_frame(session, workspace, self_writes, cover).await,
+            Err(Busy) => flush_error_frame(&Busy.to_string()),
+        }
     }
 
     /// The paths of the live sessions at `at` or under it as a folder: those
@@ -12890,26 +13216,31 @@ impl DocRegistry {
     }
 
     /// Flush the live session at `path` now, closing none, as
-    /// [`flush_all`](Self::flush_all) flushes each, and say whether its text
+    /// [`flush_all_admitted`](Self::flush_all_admitted) flushes each, and say whether its text
     /// is still not on disk: a write that failed, or text taken after it. A
     /// session in a conflict holds text its file lacks and writes nothing, so
     /// it is not asked to write, which would tell its pages of a failed write
     /// nobody asked them for.
+    ///
+    /// Under `held`, a lease its caller holds, which must cover `path`
+    /// ([`Self::covering`]): one that does not is the error.
     pub(crate) async fn flush_path(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
-    ) -> bool {
+        held: &Lease,
+    ) -> Result<bool, ChanError> {
+        let cover = self.covering(held, path)?;
         let Some(session) = self.get(path) else {
-            return false;
+            return Ok(false);
         };
         if session.conflict_baseline().is_some() {
-            return true;
+            return Ok(true);
         }
         session.lock_state().flush_now = true;
-        flush_session(&session, workspace, self_writes).await;
-        session.holds_unwritten_text()
+        flush_session_under(&session, workspace, self_writes, cover).await;
+        Ok(session.holds_unwritten_text())
     }
 
     /// Write the live session at `path` for a move of its file, under the
@@ -12925,19 +13256,25 @@ impl DocRegistry {
     /// the mark, behind a look of the move's own
     /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
     /// [`MoveWrite::Unproven`].
+    ///
+    /// Under `held`, the move's lease, which must cover `path`
+    /// ([`Self::covering`]): a share of it goes with the [`Leaving`]'s io
+    /// lock. One that does not cover the path is the error.
     pub(crate) async fn write_for_move(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
-    ) -> MoveWrite {
+        held: &Lease,
+    ) -> Result<MoveWrite, ChanError> {
+        let cover = self.covering(held, path)?;
         let Some(session) = self.get(path) else {
-            return MoveWrite::Nothing;
+            return Ok(MoveWrite::Nothing);
         };
         if session.conflict_baseline().is_some() {
-            return MoveWrite::Unwritten;
+            return Ok(MoveWrite::Unwritten);
         }
-        let mut io = session.lock_io().await;
+        let mut io = session.lock_io(cover).await;
         let mut rounds = 0;
         let written = loop {
             rounds += 1;
@@ -13007,7 +13344,24 @@ impl DocRegistry {
                 tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
             }
         }
-        written
+        Ok(written)
+    }
+
+    /// [`Self::write_for_move`] under a move's lease of the test's own on
+    /// `path`, let go once the answer is back: a [`Leaving`] keeps its share.
+    #[cfg(test)]
+    pub(crate) async fn test_write_for_move(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        self_writes: &SelfWrites,
+    ) -> MoveWrite {
+        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
+            .await
+            .expect("the test's move is admitted");
+        self.write_for_move(path, workspace, self_writes, &lease)
+            .await
+            .expect("the test's lease covers the path")
     }
 
     /// Route one raw watcher event into the affected session, if any.
@@ -13026,15 +13380,18 @@ impl DocRegistry {
         match event.kind {
             WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace).await;
+                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                        .await;
                 }
             }
             WatchKind::Renamed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace).await;
+                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                        .await;
                 }
                 if let Some(session) = event.to.as_deref().and_then(|p| self.get(p)) {
-                    self.reconcile_live(&session, workspace).await;
+                    self.reconcile_live(&session, workspace, Wait::Deadline)
+                        .await;
                 }
             }
             WatchKind::ProviderError => self.reconcile_every(workspace).await,
@@ -13049,15 +13406,18 @@ impl DocRegistry {
 
     async fn reconcile_every(&self, workspace: &Arc<Workspace>) {
         for session in self.sessions_snapshot() {
-            self.reconcile_live(&session, workspace).await;
+            self.reconcile_live(&session, workspace, Wait::Deadline)
+                .await;
         }
     }
 
     /// Re-observe sessions holding an uncorroborated disk observation
-    /// (a pending fold or a pending removal), or a removed session owing a
-    /// fold it could not take (`fold_owed`). Runs on the flusher tick
+    /// (a pending fold or a pending removal), or a session owing a fold it
+    /// could not take (`fold_owed`). Runs on the flusher tick
     /// so a stable observation settles within roughly CORROBORATE_AFTER
-    /// plus one tick, without the reconciler ever sleeping.
+    /// plus one tick, without the reconciler ever sleeping. Like the tick's
+    /// flushes it never waits for a path: a busy one keeps what it owes for
+    /// the next tick.
     pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
         path_gate::entry(self.reconcile_owed(workspace)).await;
     }
@@ -13069,21 +13429,53 @@ impl DocRegistry {
                 st.session_state.has_observation() || st.fold_owed
             };
             if pending {
-                self.reconcile_live(&session, workspace).await;
+                self.reconcile_live(&session, workspace, Wait::Never).await;
             }
         }
     }
 
+    /// Reconcile `session` with its file under its path's admission for the
+    /// work, made as `wait` says: the watcher's, by the admission's deadline,
+    /// since an event is not urgent but must not be lost, and the tick's,
+    /// without waiting. An admission that ends busy keeps the fold owed
+    /// (`fold_owed`), which the flusher's next tick reconciles again
+    /// ([`Self::reconcile_pending`]).
+    ///
     /// Re-entry for a replacement starts in path order. The watcher must
     /// release the old object's I/O lock before its admission to the path.
-    /// An admission that ends busy keeps the fold owed (`fold_owed`), which
-    /// the flusher's next tick reconciles again ([`Self::reconcile_pending`]).
-    async fn reconcile_live(&self, session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
+    async fn reconcile_live(
+        &self,
+        session: &Arc<DocSession>,
+        workspace: &Arc<Workspace>,
+        wait: Wait,
+    ) {
         if !session.is_removed() {
-            reconcile_session(session, workspace).await;
+            let admitted = match wait {
+                Wait::Deadline => self
+                    .gate
+                    .admit(Op::Reconcile, vec![session.path.clone()], None)
+                    .await
+                    .ok(),
+                Wait::Never => self.gate.try_admit(Op::Reconcile, &session.path),
+            };
+            let Some(cover) = admitted else {
+                session.lock_state().fold_owed = true;
+                return;
+            };
+            reconcile_session_under(session, workspace, cover).await;
             return;
         }
-        let Ok(guards) = self.admit_pinned(Op::Reconcile, &session.path, None).await else {
+        let admitted = match wait {
+            Wait::Deadline => self
+                .admit_pinned(Op::Reconcile, &session.path, None)
+                .await
+                .ok(),
+            Wait::Never => self
+                .gate
+                .try_admit(Op::Reconcile, &session.path)
+                .and_then(|lease| Some((lease, self.histories.try_pin(&session.path)?))),
+        };
+        let Some(guards) = admitted else {
             session.lock_state().fold_owed = true;
             return;
         };
@@ -13098,11 +13490,22 @@ impl DocRegistry {
             session.lock_state().fold_owed = false;
             return;
         }
-        if let Err(error) = self.evict_removed(session, workspace, guards).await {
+        let cover = guards.0.share();
+        if let Err(error) = self.evict_removed(session, workspace, cover, guards).await {
             session.lock_state().fold_owed = true;
             tracing::debug!(path = %session.path, %error, "the replacement awaits retirement");
         }
     }
+}
+
+/// How a reconcile's admission to its path waits
+/// ([`DocRegistry::reconcile_live`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// Until the admission's deadline: the watcher's reconcile.
+    Deadline,
+    /// Not at all: the flusher tick's.
+    Never,
 }
 
 /// What a move's write of the live session at a path left
@@ -13219,17 +13622,36 @@ fn load_recovery(
 /// The signal is race-free where a `dirty()` read would not be: a
 /// concurrent push re-dirtying the session cannot retract a commit
 /// that already happened.
-pub(crate) async fn flush_session(
+///
+/// The flush runs under `cover`, a lease that covers the session's path:
+/// the flusher's tick's, a lifecycle pass's, or one its caller holds
+/// ([`DocRegistry::covering`]). The io lock is taken under it, and a share
+/// goes with the io guard into the flush's task, so the path stays covered
+/// until the flush's I/O ends, whoever drops the caller meanwhile.
+pub(crate) async fn flush_session_under(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
+    cover: Lease,
 ) -> bool {
-    let io = session.lock_io().await;
+    let io = session.lock_io(cover).await;
     let (durable, _io) = flush_session_locked(session, workspace, self_writes, io).await;
     if let Err(error) = session.record_step(workspace, Recording::Owed).await {
         tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
     }
     durable
+}
+
+/// [`flush_session_under`] for a test that drives the session outside its
+/// registry's gate.
+#[cfg(test)]
+pub(crate) async fn flush_session(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+) -> bool {
+    let cover = test_cover(&session.path).await;
+    flush_session_under(session, workspace, self_writes, cover).await
 }
 
 /// Flush `session` now, as a whole-text write does ([`flush_session`]), and
@@ -13255,12 +13677,16 @@ pub(crate) async fn flush_session(
 ///   flush error; and a flush that failed and left no error, its capture
 ///   outrun or a standing intent unsettled, the flush state, which says the
 ///   session is dirty.
-pub(crate) async fn forced_flush_frame(
+///
+/// Under `cover`, a lease that covers the session's path, as
+/// [`flush_session_under`] runs.
+async fn forced_flush_frame(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
+    cover: Lease,
 ) -> String {
-    let io = session.lock_io().await;
+    let io = session.lock_io(cover).await;
     {
         let st = session.lock_state();
         if matches!(st.session_state, SessionState::Conflicted(_)) {
@@ -13285,17 +13711,6 @@ pub(crate) async fn forced_flush_frame(
         flush_error_frame(error)
     } else {
         flush_frame(&st)
-    }
-}
-
-/// Write or remove each session's record for its state now, before any file
-/// is written, so a write to the workspace that stalls keeps no text from
-/// its record. A failure is logged and leaves the record pending.
-async fn record_each(sessions: &[Arc<DocSession>], workspace: &Arc<Workspace>) {
-    for session in sessions {
-        if let Err(error) = session.persist_record(workspace).await {
-            tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
-        }
     }
 }
 
@@ -13458,6 +13873,7 @@ async fn flush_with(
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
         let expected_mtime_ns = job.expected_mtime_ns;
+        let cover = io.cover();
         let task = tokio::spawn(flush_task(
             Arc::clone(session),
             Arc::clone(workspace),
@@ -13479,7 +13895,7 @@ async fn flush_with(
                 // guard went with it, and the file may hold the text, so the
                 // reservation stays.
                 session.note_flush_failure(join.to_string());
-                return (false, session.lock_io().await);
+                return (false, session.lock_io(cover).await);
             }
         };
         match flushed {
@@ -13767,6 +14183,7 @@ async fn publish(
     ));
     #[cfg(test)]
     let job_gate = Arc::clone(&file_write_gate);
+    let cover = io.cover();
     let answered = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if writer.fail_after_preflight.swap(false, Ordering::Relaxed) {
@@ -13805,7 +14222,7 @@ async fn publish(
             session.note_flush_failure(join.to_string());
             return (
                 FlushWrite::Failed { committed: true },
-                session.lock_io().await,
+                session.lock_io(cover).await,
             );
         }
     };
@@ -13938,6 +14355,7 @@ async fn publish_staged(
 ) -> (FlushWrite, IoGuard) {
     let ws = Arc::clone(workspace);
     let content = Arc::clone(&handed.text);
+    let cover = io.cover();
     let answered = tokio::task::spawn_blocking(move || {
         let (JudgedBody { staged, judgment }, home) = body.into_published();
         let answer = ws.publish_staged_text_judged(staged, judgment, &content);
@@ -13955,7 +14373,7 @@ async fn publish_staged(
             session.note_flush_failure(join.to_string());
             return (
                 FlushWrite::Failed { committed: true },
-                session.lock_io().await,
+                session.lock_io(cover).await,
             );
         }
     };
@@ -14517,14 +14935,27 @@ async fn settle_for_reload(
 
 /// The flusher pass's settle of the intent `session`'s slot holds, under its
 /// io lock ([`settle_first`]), before the pass flushes the session or takes
-/// its record step.
+/// its record step, under `cover`, a lease that covers the session's path.
+async fn settle_session_under(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+    cover: Lease,
+) -> Settle {
+    let io = session.lock_io(cover).await;
+    settle_first(session, workspace, self_writes, io).await.0
+}
+
+/// [`settle_session_under`] for a test that drives the session outside its
+/// registry's gate.
+#[cfg(test)]
 async fn settle_session(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
     self_writes: &SelfWrites,
 ) -> Settle {
-    let io = session.lock_io().await;
-    settle_first(session, workspace, self_writes, io).await.0
+    let cover = test_cover(&session.path).await;
+    settle_session_under(session, workspace, self_writes, cover).await
 }
 
 /// Whether a regular file is at `path` now, for an attach that found a
@@ -14782,9 +15213,24 @@ mod owed_proof {
 /// record slot it commits under, so nothing is recorded after the
 /// reconcile: an observation or a token it keeps changes nothing a record
 /// says of the session's text, its lifecycle, its baseline or its budget.
-pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
-    let io = session.lock_io().await;
+///
+/// Under `cover`, a lease that covers the session's path, which its io lock
+/// is taken under.
+pub(crate) async fn reconcile_session_under(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    cover: Lease,
+) {
+    let io = session.lock_io(cover).await;
     drop(reconcile_session_locked(session, workspace, false, io).await);
+}
+
+/// [`reconcile_session_under`] for a test that drives the session outside
+/// its registry's gate.
+#[cfg(test)]
+pub(crate) async fn reconcile_session(session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
+    let cover = test_cover(&session.path).await;
+    reconcile_session_under(session, workspace, cover).await;
 }
 
 /// `force_read` skips the matching-token flush-echo guard below. Only the
@@ -15793,22 +16239,27 @@ pub fn spawn_flusher(
                         .await;
                         // The records of both kinds come before either
                         // kind's files; a flusher with no partner records
-                        // its own registry's.
-                        match &records_first {
-                            Some(first) => first.take(ws.as_ref()).await,
-                            None => {
-                                if let Some(ws) = &ws {
-                                    registry.record_all(ws).await;
+                        // its own registry's. Each session's part is
+                        // admitted to its path as lifecycle work, and the
+                        // wait for the partner's records holds no lease.
+                        let closed = path_gate::top_level(async {
+                            match &records_first {
+                                Some(first) => first.take(ws.as_ref()).await,
+                                None => {
+                                    if let Some(ws) = &ws {
+                                        registry.record_all(ws).await;
+                                    }
                                 }
                             }
-                        }
-                        // A flusher with no partner closes as at an exit.
-                        let stop = records_first
-                            .as_ref()
-                            .map_or(StopKind::Exit, |first| first.stop_kind());
-                        let closed = registry
-                            .close_all_at_shutdown(ws.as_ref(), &self_writes, stop)
-                            .await;
+                            // A flusher with no partner closes as at an exit.
+                            let stop = records_first
+                                .as_ref()
+                                .map_or(StopKind::Exit, |first| first.stop_kind());
+                            registry
+                                .close_all_at_shutdown(ws.as_ref(), &self_writes, stop)
+                                .await
+                        })
+                        .await;
                         if !closed.lost.is_empty() {
                             tracing::warn!(
                                 lost = ?closed.lost,
@@ -16051,6 +16502,17 @@ pub(crate) async fn characterization_http_trace(
 /// drives; one that does not come fails the test rather than hangs it.
 #[cfg(test)]
 pub(crate) const GATE_BOUND: Duration = Duration::from_secs(20);
+
+/// A lease on `path` for a test that drives a session's work directly,
+/// outside its registry's gate: admitted by a gate of its own, which nothing
+/// else admits through, so the work holds what it held before sessions took
+/// leases. Shared with the drawing sessions' tests.
+#[cfg(test)]
+pub(crate) async fn test_cover(path: &str) -> Lease {
+    path_gate::top_level(PathGate::enabled().admit(Op::Flush, vec![path.to_owned()], None))
+        .await
+        .expect("a gate of the test's own admits at once")
+}
 
 /// Run the task `start` spawns while each record write or removal of
 /// `session` is held at a gate, calling `at_gate` with the write's number,
@@ -18963,7 +19425,15 @@ mod tests {
         let rel = "lineage/f/a.md/record";
         let (fault, count) = pair_load::fail_stage(&fx, Stage::Unlink, rel);
         ws.remove("a.md").unwrap();
-        assert!(registry.retire_removed("a.md", ws).await.is_err());
+        let lease = path_gate::top_level(registry.gate().admit(
+            Op::Delete,
+            vec!["a.md".to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test's delete is admitted");
+        assert!(registry.retire_removed("a.md", ws, &lease).await.is_err());
+        drop(lease);
         assert!(session.is_removed());
         assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
         drop(fault);
@@ -20923,11 +21393,11 @@ mod tests {
         let close = {
             let registry = Arc::clone(&fx.registry);
             let workspace = Arc::clone(&fx.workspace);
-            tokio::spawn(async move {
+            tokio::spawn(path_gate::top_level(async move {
                 registry
                     .close_all_at_shutdown(Some(&workspace), &SelfWrites::new(), StopKind::Exit)
                     .await
-            })
+            }))
         };
         tokio::time::timeout(Duration::from_secs(10), close_entered)
             .await
@@ -23849,7 +24319,7 @@ mod tests {
             (st.flush_failures, st.last_flush_error.clone())
         };
         // The test holds the io lock, as a reconcile does while it reads.
-        let io = session.lock_io().await;
+        let io = session.test_lock_io().await;
         let answering = tokio::spawn({
             let state = Arc::clone(&state);
             async move {
@@ -28897,7 +29367,7 @@ mod tests {
             let fx = pair_over_its_baseline(name, "dirty").await;
             let (handle, mut frames) = attach(&fx, name, "w-after", None).await;
             let session = Arc::clone(handle.session());
-            let io = session.lock_io().await;
+            let io = session.test_lock_io().await;
             drop(bounded(reconcile_session_locked(&session, &fx.workspace, true, io)).await);
             let vouched = session.lock_state().baseline.verbatim;
             rewrite_within_the_same_tick(&fx, &session, name, "alpha\nbeta other\n");
@@ -29156,7 +29626,7 @@ mod tests {
                 let fx = fixture(&[("a.md", "hello")]);
                 let (_handle, session) = loaded_over_a_journal(&fx).await;
                 let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 assert!(
                     flush_session_locked(&session, &fx.workspace, &fx.self_writes, io)
                         .await
@@ -30229,7 +30699,7 @@ mod tests {
         /// Reconcile `session` with its file once, as a watcher event does.
         pub(super) async fn reconcile(session: &Arc<DocSession>, fx: &Fixture) {
             bounded(async {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 drop(reconcile_session_locked(session, &fx.workspace, false, io).await);
             })
             .await;
@@ -30253,7 +30723,7 @@ mod tests {
         ) -> tokio::task::JoinHandle<()> {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 drop(reconcile_session_locked(&session, &workspace, false, io).await);
             })
         }
@@ -30609,7 +31079,7 @@ mod tests {
             assert!(lost.is_err());
             assert_eq!(fired.load(Ordering::SeqCst), 1);
             let (refusing, attempts) = fail_every(&fx, Stage::PublishStart, KEY);
-            let blocked = bounded(fx.registry.write_for_move(
+            let blocked = bounded(fx.registry.test_write_for_move(
                 "a.md",
                 &fx.workspace,
                 &fx.self_writes,
@@ -30621,7 +31091,7 @@ mod tests {
             assert!(!session.is_removed());
             assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
 
-            let MoveWrite::Leaving(leaving) = bounded(fx.registry.write_for_move(
+            let MoveWrite::Leaving(leaving) = bounded(fx.registry.test_write_for_move(
                 "a.md",
                 &fx.workspace,
                 &fx.self_writes,
@@ -35019,7 +35489,7 @@ mod tests {
                     fx.external_write(PATH, "hello?");
                 }
                 let (watching, events) = watch_syncs_and_removals(&fx, arm == "sync fails");
-                let moved = bounded(fx.registry.write_for_move(
+                let moved = bounded(fx.registry.test_write_for_move(
                     PATH,
                     &fx.workspace,
                     &fx.self_writes,
@@ -35101,10 +35571,11 @@ mod tests {
                     .flush_and_record_all(Some(&fx.workspace), &fx.self_writes),
             )
             .await;
-            let moved = bounded(
-                fx.registry
-                    .write_for_move("a.md", &fx.workspace, &fx.self_writes),
-            )
+            let moved = bounded(fx.registry.test_write_for_move(
+                "a.md",
+                &fx.workspace,
+                &fx.self_writes,
+            ))
             .await;
             let leaving = matches!(moved, MoveWrite::Leaving(_));
             drop(moved);
@@ -35222,7 +35693,7 @@ mod tests {
                 );
                 assert!(recovery::marked(&fx.workspace, PATH));
                 assert_eq!(session.authority_view().0, "hello!");
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 assert_eq!(
                     bounded(session.settle_owed_removal(&fx.workspace, &io)).await,
                     OwedRemoval::Removed
@@ -35344,7 +35815,7 @@ mod tests {
                 let (watching, events) = watch_syncs_and_removals(&fx, false);
                 let answer = match arm {
                     "settle" => {
-                        let io = bounded(session.lock_io()).await;
+                        let io = bounded(session.test_lock_io()).await;
                         let settled =
                             bounded(session.settle_owed_removal(&fx.workspace, &io)).await;
                         drop(io);
@@ -35360,7 +35831,7 @@ mod tests {
                         )
                     }
                     _ => {
-                        let moved = bounded(fx.registry.write_for_move(
+                        let moved = bounded(fx.registry.test_write_for_move(
                             PATH,
                             &fx.workspace,
                             &fx.self_writes,
@@ -35674,7 +36145,7 @@ mod tests {
         /// it: what the store holds once the flush ends is the flush's own.
         #[cfg(unix)]
         pub(super) async fn flush_alone(session: &Arc<DocSession>, fx: &Fixture) -> bool {
-            let io = session.lock_io().await;
+            let io = session.test_lock_io().await;
             flush_session_locked(session, &fx.workspace, &fx.self_writes, io)
                 .await
                 .0
@@ -35751,7 +36222,7 @@ mod tests {
         ) -> tokio::task::JoinHandle<bool> {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 flush_session_locked(&session, &workspace, &SelfWrites::new(), io)
                     .await
                     .0
@@ -37436,7 +37907,7 @@ mod tests {
         /// runs it, without the record step that follows a watcher's.
         async fn reconcile_once(session: &Arc<DocSession>, fx: &Fixture) {
             bounded(async {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 drop(reconcile_session_locked(session, &fx.workspace, false, io).await);
             })
             .await;
@@ -37829,7 +38300,7 @@ mod tests {
         ) -> tokio::task::JoinHandle<()> {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 drop(reconcile_under_intent(&session, &workspace, standing, None, io).await);
             })
         }
@@ -38542,7 +39013,7 @@ mod tests {
                 "fixture: the push holds the slot at its commit"
             );
             let reconciled = tokio::time::timeout(Duration::from_secs(2), async {
-                let io = session.lock_io().await;
+                let io = session.test_lock_io().await;
                 drop(reconcile_session_locked(&session, &fx.workspace, false, io).await);
             })
             .await
@@ -40550,12 +41021,14 @@ mod tests {
                 body: UploadBody,
                 length: Duration,
             ) -> Ended {
+                let cover = test_cover(&session.path).await;
                 let end = bounded(session.replace_upload(
                     &fx.workspace,
                     body,
                     &fx.self_writes,
                     fx.registry.freezes(),
                     length,
+                    cover,
                 ))
                 .await;
                 let ours = session.epoch();
@@ -41147,7 +41620,7 @@ mod tests {
                 let mut other = Box::pin({
                     let session = Arc::clone(&session);
                     async move {
-                        let io = session.lock_io().await;
+                        let io = session.test_lock_io().await;
                         let slot = session.hold_slot().await;
                         drop((slot, io));
                     }
@@ -51243,5 +51716,268 @@ mod tests {
         );
         assert_eq!(pair_on_disk(&after, path), (None, false));
         before
+    }
+
+    /// A session's I/O under the tenant's path gate: the flusher's tick and
+    /// the watcher never wait out a busy path and keep what they owe, a
+    /// close over a busy path keeps its session, and a flush's lease goes
+    /// with its I/O.
+    mod gated_io {
+        use super::census::{attached, bounded, state_of};
+        use super::*;
+
+        /// A lease on `path` in `fx`'s gate, held as another operation holds
+        /// the path between its admission and its release.
+        async fn hold(fx: &Fixture, path: &str) -> Lease {
+            path_gate::top_level(
+                fx.registry
+                    .gate()
+                    .admit(Op::Attach, vec![path.to_owned()], None),
+            )
+            .await
+            .expect("the test holds the path")
+        }
+
+        /// Give `session`'s slot an outstanding intent its file already holds
+        /// (published), whose settlement the tick owes.
+        fn owe_a_settlement(session: &DocSession) {
+            let (intent, text) = {
+                let st = session.lock_state();
+                (
+                    journal::Intent::of(st.image.version, &st.text),
+                    st.text.clone(),
+                )
+            };
+            session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent = Some(Box::new(SlotIntent {
+                intent,
+                bytes: Arc::from(text.as_str()),
+                overwrite: false,
+                over: Over::Baseline(text),
+                note: IntentNote::Published,
+            }));
+            session.lock_state().intent_outstanding = true;
+        }
+
+        /// What the tick owes `session`: a flush asked for, its text's
+        /// change, the record step and the settlement of its slot's intent.
+        fn debts(session: &DocSession) -> (bool, bool, bool, bool) {
+            let st = session.lock_state();
+            (
+                st.flush_now,
+                st.session_state.is_dirty(),
+                st.recovery_pending,
+                st.intent_outstanding,
+            )
+        }
+
+        /// The flusher's tick over busy paths takes nothing and waits for
+        /// nothing: each session's debt stays as it was, a flush and its
+        /// record step owed by one, the settlement of an intent by another,
+        /// whose record step the tick does not reach. Once the paths are
+        /// free, the next tick writes and records the first and takes the
+        /// second's settlement to its record step.
+        #[tokio::test(start_paused = true)]
+        async fn a_tick_over_a_busy_path_keeps_every_debt_for_the_next_tick() {
+            let fx = Arc::new(fixture(&[("a.md", "hello"), ("b.md", "bye")]));
+            let (writing, _a) = attached(&fx, "a.md").await;
+            let (settling, _b) = attached(&fx, "b.md").await;
+            let (writing, settling) = (
+                Arc::clone(writing.session()),
+                Arc::clone(settling.session()),
+            );
+            writing.apply_replace("c1", "hello!").unwrap();
+            writing.lock_state().flush_now = true;
+            owe_a_settlement(&settling);
+            let (entered, mut at_record) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            settling.test_hold_next_record(RecordGate {
+                entered,
+                release: released,
+            });
+            let owed = (debts(&writing), debts(&settling));
+            assert_eq!(
+                owed,
+                ((true, true, true, false), (false, false, false, true)),
+                "fixture: a flush and its record step owed, and a settlement"
+            );
+
+            let held = (hold(&fx, "a.md").await, hold(&fx, "b.md").await);
+            let start = tokio::time::Instant::now();
+            path_gate::top_level(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::ZERO,
+                "the tick waits for no busy path"
+            );
+            assert_eq!(
+                (debts(&writing), debts(&settling)),
+                owed,
+                "every debt is kept"
+            );
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello");
+            assert!(
+                at_record.try_recv().is_err(),
+                "the settlement took no record step"
+            );
+
+            drop(held);
+            let tick = tokio::spawn(path_gate::top_level({
+                let fx = Arc::clone(&fx);
+                async move { fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await }
+            }));
+            bounded(at_record)
+                .await
+                .expect("the next tick settles the intent through its record step");
+            release.send(()).unwrap();
+            bounded(tick).await.unwrap();
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello!");
+            assert_eq!(
+                debts(&writing),
+                (false, false, false, false),
+                "the next tick writes and records the text"
+            );
+        }
+
+        /// A watcher's event for a live session whose path is busy waits for
+        /// the admission's deadline and keeps the fold owed, the change not
+        /// taken in; the flusher's next tick, the path free, folds it.
+        #[tokio::test(start_paused = true)]
+        async fn a_watcher_event_on_a_busy_path_keeps_its_fold_for_the_next_tick() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            fx.external_write("a.md", "changed");
+            let held = hold(&fx, "a.md").await;
+            let start = tokio::time::Instant::now();
+            fx.registry
+                .reconcile_event(&fx.workspace, modified("a.md"))
+                .await;
+            assert_eq!(start.elapsed(), path_gate::ADMISSION_WAIT);
+            assert!(session.lock_state().fold_owed, "the fold is owed");
+            assert_eq!(state_of(&session), ("hello".to_string(), "clean"));
+
+            drop(held);
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert!(!session.lock_state().fold_owed);
+            assert_eq!(state_of(&session), ("changed".to_string(), "clean"));
+        }
+
+        /// A close at a shutdown over paths held past their admission's
+        /// deadline does nothing to their sessions and names neither: each
+        /// stays in the registry, open, its attachment live and its text and
+        /// its record as they were, and its page hears nothing from the
+        /// close. What each socket tells its page at the end of its shutdown
+        /// grace follows from its session: that the unwritten text may be
+        /// lost, and nothing of the clean one. With the paths free the same
+        /// close writes and closes both.
+        #[tokio::test(start_paused = true)]
+        async fn a_shutdown_close_over_a_busy_path_keeps_the_session_and_its_record() {
+            let fx = fixture(&[("a.md", "hello"), ("b.md", "bye")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            let (clean, mut clean_frames) = attached(&fx, "b.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", "hello!").unwrap();
+            session.persist_recovery(&fx.workspace).await;
+            let record = sidecar_record(&fx, "a.md");
+            let recorded = std::fs::read(&record).expect("fixture: the text is recorded");
+            drain(&mut frames);
+            drain(&mut clean_frames);
+
+            let held = (hold(&fx, "a.md").await, hold(&fx, "b.md").await);
+            let start = tokio::time::Instant::now();
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Exit)
+                .await;
+            assert_eq!(start.elapsed(), path_gate::ADMISSION_WAIT * 2);
+            assert_eq!(
+                closed,
+                ClosedSessions::default(),
+                "the close names neither session"
+            );
+            assert_eq!(
+                (drain(&mut frames), drain(&mut clean_frames)),
+                (Vec::<Value>::new(), Vec::<Value>::new()),
+                "neither page hears a frame from the close"
+            );
+            for (path, attachment) in [("a.md", &handle), ("b.md", &clean)] {
+                let live = attachment.session();
+                assert!(
+                    fx.registry
+                        .get(path)
+                        .is_some_and(|found| Arc::ptr_eq(&found, live)),
+                    "{path}: the session stays open in the registry"
+                );
+                assert!(
+                    live.lock_state()
+                        .attaches
+                        .contains_key(&attachment.attach_id()),
+                    "{path}: its attachment is live"
+                );
+            }
+            assert_eq!(state_of(&session), ("hello!".to_string(), "dirty"));
+            assert_eq!(state_of(clean.session()), ("bye".to_string(), "clean"));
+            assert_eq!(std::fs::read(&record).unwrap(), recorded, "its record");
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello");
+            assert_eq!(
+                (
+                    handle.unconfirmed_at_shutdown(StopKind::Exit),
+                    clean.unconfirmed_at_shutdown(StopKind::Exit),
+                ),
+                (Some(flush_error_frame(UNCONFIRMED_AT_SHUTDOWN_ERROR)), None),
+                "what each socket tells its page at the end of its grace"
+            );
+
+            drop(held);
+            let closed = bounded(fx.registry.close_all_at_shutdown(
+                Some(&fx.workspace),
+                &fx.self_writes,
+                StopKind::Exit,
+            ))
+            .await;
+            assert_eq!(closed, ClosedSessions::default());
+            assert!(fx.registry.get("a.md").is_none());
+            assert!(fx.registry.get("b.md").is_none());
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello!");
+        }
+
+        /// A flush whose caller is dropped while its write is held in its job
+        /// still lands: the job owns the io lock and a share of the path's
+        /// lease, so the path stays held, by the job alone, until the I/O
+        /// ends, and then no key is held.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_flush_whose_caller_is_dropped_holds_its_path_until_its_write_ends() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", "hello!").unwrap();
+            session.lock_state().flush_now = true;
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let caller = tokio::spawn(path_gate::top_level({
+                let fx = Arc::clone(&fx);
+                async move { fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await }
+            }));
+            assert!(held.entered(), "the flush's write reached its job");
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            let gate = fx.registry.gate();
+            assert_eq!(gate.test_users("a.md"), 1, "the write's job holds the path");
+
+            assert!(held.release_and_end(), "the write lands");
+            assert!(io_free(&session.io_lock).await, "the flush ends");
+            bounded(async {
+                while gate.test_keys_in_use() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello!");
+            assert_eq!(state_of(&session), ("hello!".to_string(), "clean"));
+        }
     }
 }

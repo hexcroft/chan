@@ -1435,9 +1435,9 @@ impl Run {
             self.model.intent = Some(text.clone());
         }
         let fx = Arc::clone(&self.fx);
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(path_gate::top_level(async move {
             fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        });
+        }));
         let during = InFlight {
             step: None,
             flush: Some(self.model.confirmed.text.clone()),

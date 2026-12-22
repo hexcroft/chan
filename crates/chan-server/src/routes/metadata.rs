@@ -23,6 +23,7 @@ use crate::doc_sessions::recovery::{GoneFiles, Unsettled};
 use crate::error::{err, err_code, err_from};
 use crate::extract::Multipart;
 use crate::indexer::Indexer;
+use crate::path_gate::{Busy, PathGate, RootFence};
 use crate::routes::run_blocking;
 use crate::state::{AppState, WorkspaceCell};
 use crate::terminal_sessions::CloseReason;
@@ -726,9 +727,17 @@ async fn perform_metadata_import_with(
     // error returns below, and the tenant asks for its workspace again
     // ([`owe_a_reopen`]), answering that it is being reopened meanwhile.
     let mut cell_guard = Arc::clone(&state.workspace_cell).write_owned().await;
+    // The first root fence, as a reset's: the workspace leaves the cell as the
+    // gate closes and begins a new generation, and a fence not had in time
+    // answers busy before anything changed.
+    let Ok(fence) = crate::path_gate::entry(state.gate.fence(None)).await else {
+        return Err(MetadataImportError::Busy);
+    };
     let Some(cell) = cell_guard.take() else {
         return Err(MetadataImportError::Busy);
     };
+    fence.close();
+    drop(fence);
     let workspace_strong = let_the_cell_go(cell).await;
 
     let drain_bound = IMPORT_DRAIN_DEADLINE;
@@ -746,8 +755,15 @@ async fn perform_metadata_import_with(
     // text the closing flush cannot write closes nothing and refuses the
     // import, the sessions, their records and the terminals as they were.
     let _frozen = EditorFreeze::new(state);
-    let unwritten =
-        close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten).await;
+    // A session whose path was not admitted in time keeps its text and its
+    // record, and the import answers busy over the restored cell, as a reset
+    // does.
+    let Ok(unwritten) =
+        close_workspace_sessions(state, &workspace_strong, "import", Keep::Unwritten).await
+    else {
+        install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
+        return Err(MetadataImportError::Busy);
+    };
     if !unwritten.paths.is_empty() {
         install_workspace_cell(state, &mut cell_guard, workspace_strong, search_aggression).await;
         return Err(MetadataImportError::Unwritten(unwritten));
@@ -841,8 +857,10 @@ pub(super) type Reopen =
 /// again after [`REOPEN_ASK_FIRST`], then at twice the last wait up to
 /// [`REOPEN_ASK_MOST`], each ask the reopen the swap made within `bound`,
 /// with the cell's write guard held, until one fills the cell
-/// ([`install_workspace_cell`]). The asks end at the tenant's stop and once
-/// the tenant is dropped; the task holds the tenant only for an ask.
+/// ([`install_workspace_cell`]), which opens the path gate the swap's first
+/// root fence closed: until then it stays closed to ordinary work. The asks
+/// end at the tenant's stop and once the tenant is dropped; the task holds
+/// the tenant only for an ask.
 ///
 /// Called with the swap's write guard still held, so no request sees the cell
 /// empty before the tenant owes it.
@@ -1440,12 +1458,20 @@ pub(super) enum Keep {
 /// stays in its registry and every terminal open, and the paths of that text
 /// are returned for the caller to refuse on. Past that, the paths returned
 /// are those whose text the close could not write.
+///
+/// Each session's record step, flush and close is admitted to its path as
+/// lifecycle work, through the gate the caller's first root fence closed,
+/// one session at a time; the passes take no lease across one another, and
+/// none reads the cell. A session whose path is not admitted in time is left
+/// as it is, its text and its record with it, and the close is not complete
+/// ([`Busy`]): a record pass that met one writes no file after it, and the
+/// caller restores the cell, opens the gate again and answers busy.
 pub(super) async fn close_workspace_sessions(
     state: &AppState,
     workspace: &Arc<Workspace>,
     reason: &'static str,
     keep: Keep,
-) -> Unsettled {
+) -> Result<Unsettled, Busy> {
     #[cfg(all(test, unix))]
     {
         let gate = TEST_SESSION_CLOSE_GATES
@@ -1467,10 +1493,16 @@ pub(super) async fn close_workspace_sessions(
         // since) becomes a session the flush below writes, if it can.
         load_editor_recoveries_with(state, workspace, GoneFiles::Leave).await;
     }
-    record_every_session(state, workspace).await;
+    if !record_every_session(state, workspace).await.is_empty() {
+        return Err(Busy);
+    }
     if keep != Keep::Nothing {
+        let (paths, busy) = flush_workspace_sessions(state, workspace).await;
+        if !busy.is_empty() {
+            return Err(Busy);
+        }
         let mut unwritten = Unsettled {
-            paths: flush_workspace_sessions(state, workspace).await,
+            paths,
             ..Unsettled::default()
         };
         if keep == Keep::UnwrittenAndRecords {
@@ -1496,21 +1528,24 @@ pub(super) async fn close_workspace_sessions(
             unwritten.drafts = drafts;
         }
         if !unwritten.is_empty() {
-            return unwritten;
+            return Ok(unwritten);
         }
     }
-    let (documents, drawings) = (
+    let ((documents, documents_busy), (drawings, drawings_busy)) = (
         state
             .doc_sessions
-            .close_all(reason, Some(workspace), &state.self_writes)
+            .close_all_admitted(reason, Some(workspace), &state.self_writes)
             .await,
         state
             .scene_sessions
-            .close_all(reason, Some(workspace), &state.self_writes)
+            .close_all_admitted(reason, Some(workspace), &state.self_writes)
             .await,
     );
     let terminals = Arc::clone(&state.terminal_sessions);
     let _ = tokio::task::spawn_blocking(move || terminals.close_all(CloseReason::Workspace)).await;
+    if !(documents_busy.is_empty() && drawings_busy.is_empty()) {
+        return Err(Busy);
+    }
     let kept: Vec<&String> = documents.kept.iter().chain(&drawings.kept).collect();
     if !kept.is_empty() {
         tracing::warn!(
@@ -1528,7 +1563,7 @@ pub(super) async fn close_workspace_sessions(
     unsettled.paths.extend(drawings.kept);
     unsettled.paths.sort();
     unsettled.paths.dedup();
-    unsettled
+    Ok(unsettled)
 }
 
 /// How long a hold on the editors waits for the workspace's cell, which a
@@ -1597,19 +1632,27 @@ pub(crate) async fn hold_editors(
         return Err(chan_library::Error::EditorsStillWriting);
     };
     let workspace = cell.as_ref().map(|cell| Arc::clone(&cell.workspace));
-    if let Some(workspace) = &workspace {
-        record_every_session(&state, workspace).await;
-    }
-    let mut unrecorded = state
-        .doc_sessions
-        .flush_and_record_all(workspace.as_ref(), &state.self_writes)
-        .await;
-    unrecorded.extend(
-        state
-            .scene_sessions
+    // The hold is a top-level operation of the path gate's checks, whose
+    // every session's part is admitted as lifecycle work. A record step not
+    // admitted in time is the flush pass's to take, which names its path
+    // where it is not admitted either.
+    let mut unrecorded = crate::path_gate::top_level(async {
+        if let Some(workspace) = &workspace {
+            record_every_session(&state, workspace).await;
+        }
+        let mut unrecorded = state
+            .doc_sessions
             .flush_and_record_all(workspace.as_ref(), &state.self_writes)
-            .await,
-    );
+            .await;
+        unrecorded.extend(
+            state
+                .scene_sessions
+                .flush_and_record_all(workspace.as_ref(), &state.self_writes)
+                .await,
+        );
+        unrecorded
+    })
+    .await;
     unrecorded.sort();
     drop(cell);
     Ok((freeze, unrecorded))
@@ -1618,10 +1661,12 @@ pub(crate) async fn hold_editors(
 /// Write or remove the record of every document and every drawing session
 /// for its state now, both kinds before either is flushed to the workspace,
 /// so a file write that stalls keeps no session of either kind from its
-/// record.
-async fn record_every_session(state: &AppState, workspace: &Arc<Workspace>) {
-    state.doc_sessions.record_all(workspace).await;
-    state.scene_sessions.record_all(workspace).await;
+/// record. Answers the paths whose record step was not admitted in time,
+/// their records as they were.
+async fn record_every_session(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
+    let mut busy = state.doc_sessions.record_all_admitted(workspace).await;
+    busy.extend(state.scene_sessions.record_all_admitted(workspace).await);
+    busy
 }
 
 /// What the record store holds that no file does, or cannot be read,
@@ -1635,19 +1680,23 @@ fn unsettled_records(workspace: &Workspace) -> Unsettled {
 }
 
 /// Flush every document and drawing session of `workspace`, closing none,
-/// and return the paths whose text is still not on disk.
-async fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) -> Vec<String> {
-    let mut unwritten = state
+/// and return the paths whose text is still not on disk, beside those whose
+/// flush was not admitted in time.
+async fn flush_workspace_sessions(
+    state: &AppState,
+    workspace: &Arc<Workspace>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut unwritten, mut busy) = state
         .doc_sessions
-        .flush_all(workspace, &state.self_writes)
+        .flush_all_admitted(workspace, &state.self_writes)
         .await;
-    unwritten.extend(
-        state
-            .scene_sessions
-            .flush_all(workspace, &state.self_writes)
-            .await,
-    );
-    unwritten
+    let (drawings, drawings_busy) = state
+        .scene_sessions
+        .flush_all_admitted(workspace, &state.self_writes)
+        .await;
+    unwritten.extend(drawings);
+    busy.extend(drawings_busy);
+    (unwritten, busy)
 }
 
 /// A route's close of a stopped tenant's editors, as its flushers would
@@ -1657,15 +1706,25 @@ async fn flush_workspace_sessions(state: &AppState, workspace: &Arc<Workspace>) 
 /// `closed` only when the stop is a close.
 async fn close_editors_at_shutdown(state: &AppState, workspace: &Arc<Workspace>) {
     let _frozen = EditorFreeze::new(state);
+    // A record step not admitted in time leaves its session to the close. One
+    // the close is not admitted to either is left as it is and named nowhere,
+    // and each of its sockets tells its page, at the end of its shutdown
+    // grace, what the session shows of its text.
     record_every_session(state, workspace).await;
     let kind = state.tenant_stop.kind();
+    // Each kind's close is an operation of its own, as each flusher's is: the
+    // two run at once, each admitting its sessions' paths one at a time.
     let (documents, drawings) = futures::join!(
-        state
-            .doc_sessions
-            .close_all_at_shutdown(Some(workspace), &state.self_writes, kind),
-        state
-            .scene_sessions
-            .close_all_at_shutdown(Some(workspace), &state.self_writes, kind),
+        crate::path_gate::top_level(state.doc_sessions.close_all_at_shutdown(
+            Some(workspace),
+            &state.self_writes,
+            kind
+        )),
+        crate::path_gate::top_level(state.scene_sessions.close_all_at_shutdown(
+            Some(workspace),
+            &state.self_writes,
+            kind
+        )),
     );
     let lost: Vec<&String> = documents.lost.iter().chain(&drawings.lost).collect();
     if !lost.is_empty() {
@@ -1720,11 +1779,31 @@ async fn load_editor_recoveries_with(
     .await;
 }
 
+/// The root fence that fills a cell and opens the gate, tried again on a busy
+/// answer until it is had: the cell must be filled, and while the gate is
+/// closed only lifecycle work holds the tree, which ends.
+async fn reopening_fence(gate: &Arc<PathGate>) -> RootFence {
+    loop {
+        match crate::path_gate::entry(gate.fence(None)).await {
+            Ok(fence) => return fence,
+            Err(Busy) => tracing::warn!(
+                "the root fence that fills the workspace cell was not had in time; trying again"
+            ),
+        }
+    }
+}
+
 /// Fill the cell with `workspace`, whose recovery records are loaded into the
 /// registries first, and stand in for the flushers of a tenant told to stop:
 /// every fill a route makes, its swap's end, its busy restore and the restore
 /// after a refusal, and the tenant's own later ask for a workspace a swap
 /// could not reopen.
+///
+/// The records are loaded as lifecycle work and the watcher and indexer
+/// started, then the cell is filled and the path gate opened to ordinary
+/// work in one root fence ([`reopening_fence`]). Every reinstall of a cell a
+/// reset or an import let go, and every fill after one, so opens the gate
+/// that swap's first fence closed.
 ///
 /// A flusher told to stop closes the sessions once it can read the cell, but
 /// the tenant's task owner aborts a flusher that has not ended by the end of
@@ -1796,11 +1875,18 @@ pub(super) async fn install_workspace_cell(
     })
     .await
     .expect("starting the workspace's watcher and indexer");
-    *cell_slot = Some(WorkspaceCell {
+    let cell = WorkspaceCell {
         workspace: Arc::clone(&workspace),
         watch_handle,
         indexer,
-    });
+    };
+    // The second root fence: the cell is filled and the gate opened to
+    // ordinary work in one exclusive hold of the tree, in the generation the
+    // first began.
+    let fence = reopening_fence(&state.gate).await;
+    *cell_slot = Some(cell);
+    fence.open();
+    drop(fence);
     let stopped = *state.shutdown_rx.borrow();
     if stopped {
         close_editors_at_shutdown(state, &workspace).await;
