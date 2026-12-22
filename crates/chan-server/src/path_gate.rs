@@ -7,22 +7,24 @@
 //! life. A caller names its operation ([`Op`]) and the gate, not the caller,
 //! picks how it is admitted: every operation on paths is admitted shared, and
 //! the one exclusive admission, the root fence ([`PathGate::fence`]), takes
-//! no key. A shared admission takes, in this order, the tree lock, each key
-//! in sorted unique order, a check that no fence covers a key, the caller's
-//! own fence step (a history pin or a prefix claim, taken without waiting)
-//! and a check of its life. The whole order of a path operation is then: a
-//! snapshot of the workspace cell, taken without waiting and released; the
-//! tree; the sorted keys; fences and pins; a session's `io_lock`; a
-//! document's record slot or a drawing's record lock; lineage I/O; the
-//! registry map; the session state. An attached push takes the slot and the
-//! state only, never the tree.
+//! no key. A shared admission takes, in this order, the tree lock, a check
+//! of its life, each key in sorted unique order, a check that no fence covers
+//! a key, the caller's own fence step (a history pin or a prefix claim, taken
+//! without waiting) and a second check of its life. The whole order of a
+//! path operation is then: a snapshot of the workspace cell, taken without
+//! waiting and released; the tree; the sorted keys; fences and pins; a
+//! session's `io_lock`; a document's record slot or a drawing's record lock;
+//! lineage I/O; the registry map; the session state. An attached push takes
+//! the slot and the state only, never the tree.
 //!
 //! An admission has one deadline: [`ADMISSION_WAIT`] from its start, or the
 //! caller's earlier cutoff where a route owes its answer within a budget. The
-//! waits for the tree and for the keys end at it. Contention at a fence or at
-//! the caller's fence step lets go of everything held, the fence step's take,
-//! the keys, then the tree, and tries again on a [`RETRY_PACE`] cadence of the
-//! monotonic clock, never at or after the deadline. An admission that reaches
+//! waits for the tree and for the keys end at it, and a deadline not in the
+//! future at the admission's start, a cutoff already passed, answers [`Busy`]
+//! before any attempt. Contention at a fence or at the caller's fence step
+//! lets go of everything held, the fence step's take, the keys, then the
+//! tree, and tries again on a [`RETRY_PACE`] cadence of the monotonic clock,
+//! never at or after the deadline. An admission that reaches
 //! its deadline holds nothing and answers [`Busy`]: HTTP 503 `path_busy` with
 //! `Retry-After: 1`, a socket's hello, a `path-busy` error frame and a 1008
 //! close, and a watcher reconcile keeps its debt for its next event or tick.
@@ -64,10 +66,11 @@
 //! closes, record passes and flushes of a reset, an import, a hold on the
 //! editors or a shutdown) admits through a closed gate. The gate's life
 //! carries a generation: an admission records the one it began in and is
-//! refused if the generation changed by the time it holds everything. A
-//! storage reset or a metadata import fences a generation with two brief root
-//! fences: the first closes the gate and begins a new generation, the second,
-//! once the cell is filled again, opens it.
+//! refused if the generation changed by the time it holds the tree, before
+//! it takes a key or runs its fence step, and is judged again once it holds
+//! everything. A storage reset or a metadata import fences a generation with
+//! two brief root fences: the first closes the gate and begins a new
+//! generation, the second, once the cell is filled again, opens it.
 //!
 //! In tests every admission checks the operation it runs for. A top-level
 //! operation ([`top_level`]) counts the leases it holds, and a task it spawns
@@ -470,6 +473,12 @@ impl PathGate {
         let depth = detector::entering(op);
         let start = Instant::now();
         let deadline = Self::deadline(start, cutoff);
+        // A deadline not in the future admits nothing, though nothing
+        // contends: a wait for the tree or a key that ends at it is still
+        // polled once, and takes what it finds free.
+        if deadline <= start {
+            return Err(Refused::Busy);
+        }
         let Some(generation) = self.admitted(op) else {
             return Err(Refused::Busy);
         };
@@ -494,6 +503,14 @@ impl PathGate {
             let tree = tokio::time::timeout_at(deadline, Arc::clone(&self.tree).read_owned())
                 .await
                 .map_err(|_| Refused::Busy)?;
+            // Closed, or fenced into a new generation, while this waited for
+            // the tree: the work was admitted for a workspace that may be
+            // gone, and neither a key nor the fence step is taken for it.
+            // While the tree is held shared no root fence changes the life.
+            if self.admitted(op) != Some(generation) {
+                drop(tree);
+                return Err(Refused::Busy);
+            }
             let mut held = Vec::with_capacity(keys.len());
             for key in &keys {
                 let guard = tokio::time::timeout_at(deadline, self.keys.lock(key))
@@ -503,8 +520,8 @@ impl PathGate {
             }
             if !keys.iter().any(|key| self.fences.covers(key)) {
                 if let Some(taken) = fence(&keys).map_err(Refused::Failed)? {
-                    // Closed meanwhile, or fenced into a new generation: the
-                    // work was admitted for a workspace that may be gone.
+                    // Judged again with everything held, for a change of the
+                    // life made without the tree.
                     if self.admitted(op) != Some(generation) {
                         drop(taken);
                         drop(held);
@@ -1387,6 +1404,87 @@ mod tests {
             .await
             .expect("admitted");
         assert_eq!(lease.generation(), 1);
+    }
+
+    /// An admission whose cutoff is not in the future answers busy before
+    /// any attempt, though nothing contends: a cutoff at its start and one
+    /// before it take neither the tree nor a key, and nothing is held.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_whose_cutoff_has_passed_answers_busy_before_any_attempt() {
+        let gate = PathGate::enabled();
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let mut answers = Vec::new();
+        for cutoff in [start, start - RETRY_PACE] {
+            answers.push(
+                top_level(gate.admit(Op::Write, keys(&["a.md"]), Some(cutoff)))
+                    .await
+                    .map(drop),
+            );
+        }
+        assert_eq!(
+            (
+                answers,
+                gate.test_attempts() - before,
+                gate.test_keys_in_use(),
+                gate.test_tree_free(),
+                start.elapsed(),
+            ),
+            (vec![Err(Busy), Err(Busy)], 0, 0, true, Duration::ZERO),
+            "(the answers, the attempts made, the keys in use, the tree free, the time taken)"
+        );
+        assert!(top_level(gate.admit(Op::Write, keys(&["a.md"]), None))
+            .await
+            .is_ok());
+    }
+
+    /// An admission judges its generation as soon as it holds the tree,
+    /// before its keys and its fence step: one that waited for the tree while
+    /// a root fence closed the gate into a new generation and opened it again
+    /// is refused busy, its fence step never run, holding nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_waited_for_the_tree_across_a_new_generation_runs_no_fence_step() {
+        let gate = PathGate::enabled();
+        let root = top_level(gate.fence(None)).await.expect("a free tree");
+        let fenced = Arc::new(AtomicUsize::new(0));
+        let before = gate.test_attempts();
+        let admitting = tokio::spawn(top_level({
+            let (gate, fenced) = (Arc::clone(&gate), Arc::clone(&fenced));
+            async move {
+                let plan = || Ok::<_, Infallible>(keys(&["a.md"]));
+                let fence = |_: &[String]| {
+                    fenced.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(()))
+                };
+                gate.admit_fenced(Op::Write, None, plan, fence)
+                    .await
+                    .map(drop)
+            }
+        }));
+        for _ in 0..10_000 {
+            if gate.test_attempts() > before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            gate.test_attempts() > before,
+            "fixture: the admission waits for the tree"
+        );
+        root.close();
+        root.open();
+        drop(root);
+        let answer = admitting.await.unwrap();
+        assert_eq!(
+            (
+                matches!(answer, Err(Refused::Busy)),
+                fenced.load(Ordering::SeqCst),
+                gate.test_keys_in_use(),
+                gate.test_tree_free(),
+                gate.test_generation(),
+            ),
+            (true, 0, 0, true, 1),
+            "(refused, fence steps run, keys in use, the tree free, the generation)"
+        );
     }
 
     /// An admission's plan may change once between its attempts: one whose

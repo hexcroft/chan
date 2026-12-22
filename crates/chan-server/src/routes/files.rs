@@ -3729,15 +3729,11 @@ pub async fn api_write_file(
         if let Some(writer) = writer {
             let session = &writer.session;
             if session.diverts_http_write() {
-                let view = session.http_write_view();
-                if let Some(side) = view.conflict_mtime_ns {
-                    return session_disk_conflict_response(
-                        side,
-                        side,
-                        view.conflict_disk_side.clone(),
-                        view.authority(),
-                    );
-                }
+                let view =
+                    match unconflicted_view(&state, &path, || session.http_write_view()).await {
+                        Ok(view) => view,
+                        Err(response) => return response,
+                    };
                 let content = match session_write_text(
                     &state,
                     &mut body,
@@ -3800,15 +3796,11 @@ pub async fn api_write_file(
         // fall-through matches the doc divert above.
         if let Some(session) = state.scene_sessions.get(&path) {
             if session.diverts_http_write() {
-                let view = session.http_write_view();
-                if let Some(side) = view.conflict_mtime_ns {
-                    return session_disk_conflict_response(
-                        side,
-                        side,
-                        view.conflict_disk_side.clone(),
-                        view.authority(),
-                    );
-                }
+                let view =
+                    match unconflicted_view(&state, &path, || session.http_write_view()).await {
+                        Ok(view) => view,
+                        Err(response) => return response,
+                    };
                 let content = match session_write_text(
                     &state,
                     &mut body,
@@ -3960,6 +3952,44 @@ async fn document_writer(
         }
         Err(failed) => Err(failed.into_response()),
     }
+}
+
+/// The view a whole-text write to a live session goes on with, from `look`,
+/// the session's view now. A session in conflict refuses every whole-text
+/// write, and that refusal is answered under the path's admission
+/// ([`crate::path_gate::Op::Write`], no cutoff), from a second look taken
+/// under the lease: the 409 a conflicted session answers where the conflict
+/// still stands, 503 `path_busy` with `Retry-After: 1` where the path is not
+/// admitted in time, and where the conflict is gone by then the lease is let
+/// go and the write goes on with that second look. A session not in conflict
+/// takes no admission here, and none is held while the body is read.
+async fn unconflicted_view(
+    state: &AppState,
+    path: &str,
+    look: impl Fn() -> HttpWriteView,
+) -> Result<HttpWriteView, Response> {
+    let view = look();
+    if view.conflict_mtime_ns.is_none() {
+        return Ok(view);
+    }
+    let Ok(lease) = state
+        .gate
+        .admit(crate::path_gate::Op::Write, vec![path.to_owned()], None)
+        .await
+    else {
+        return Err(crate::error::path_busy_response());
+    };
+    let view = look();
+    if let Some(side) = view.conflict_mtime_ns {
+        return Err(session_disk_conflict_response(
+            side,
+            side,
+            view.conflict_disk_side.clone(),
+            view.authority(),
+        ));
+    }
+    drop(lease);
+    Ok(view)
 }
 
 /// How many times a classic write is dispatched to the session that holds
@@ -14535,7 +14565,7 @@ mod doc_divert_tests {
 
     /// One request through the tenant's router: its status, its
     /// `Retry-After` header and its JSON body.
-    async fn answered(
+    pub(super) async fn answered(
         state: &Arc<AppState>,
         method: &str,
         uri: &str,
@@ -14566,7 +14596,7 @@ mod doc_divert_tests {
     }
 
     /// The answer of a request the path gate did not admit in time.
-    fn path_busy() -> (StatusCode, Option<String>, Value) {
+    pub(super) fn path_busy() -> (StatusCode, Option<String>, Value) {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Some("1".to_string()),
@@ -15193,7 +15223,9 @@ mod scene_divert_tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::doc_divert_tests::{api_write_file, body_json, divert_app, http, raw_put};
+    use super::doc_divert_tests::{
+        answered, api_write_file, body_json, divert_app, http, path_busy, raw_put,
+    };
     use super::{api_read_file, ReadFileQuery, WriteBody};
 
     fn scene_body(elements: Value) -> String {
@@ -15716,6 +15748,107 @@ mod scene_divert_tests {
             ),
             (1, json!(2)),
             "(the admissions the write made, the element's version in the file)"
+        );
+    }
+
+    /// A whole-text write to a session in conflict is answered under the
+    /// path's admission, for a document and a drawing: while another holder
+    /// has the path it answers 503 `path_busy` with `Retry-After: 1` at the
+    /// admission's deadline and the conflict stands; once the path is free it
+    /// answers the conflict's 409 as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_to_a_conflicted_session_on_a_held_path_answers_path_busy() {
+        let (_cfg, _root, state) = divert_app();
+        let (doc, canvas) = conflicted_note_and_board(&state).await;
+        let conflicted = |path: &str| {
+            if path == "n.md" {
+                doc.session().http_read_view().disk_conflicted
+            } else {
+                canvas.session().http_read_view().disk_conflicted
+            }
+        };
+        for (path, body) in [
+            ("n.md", "two\n".to_owned()),
+            ("b.excalidraw", scene_body(json!([elem("x", 3, 4, "a1")]))),
+        ] {
+            let uri = format!("/api/fs/{path}");
+            let key = state.gate.test_hold_key(path).await;
+            let start = tokio::time::Instant::now();
+            let held = answered(&state, "PUT", &uri, &body).await;
+            let waited = start.elapsed();
+            let still = conflicted(path);
+            drop(key);
+            let (status, _, free) = answered(&state, "PUT", &uri, &body).await;
+            assert_eq!(
+                (
+                    held,
+                    waited,
+                    still,
+                    status,
+                    free["disk_conflicted"].as_bool()
+                ),
+                (
+                    path_busy(),
+                    crate::path_gate::ADMISSION_WAIT,
+                    true,
+                    StatusCode::CONFLICT,
+                    Some(true)
+                ),
+                "{path}: (the write on the held path, how long it waited, still conflicted, the \
+                 write once free, its disk_conflicted)"
+            );
+        }
+    }
+
+    /// A conflict that ends while a whole-text write to its session waits
+    /// for the path lets the write go on: the session is looked at again
+    /// under the admission, and the write is taken by the session as it now
+    /// stands, its conflict reloaded meanwhile. The write holds the text the
+    /// reload takes, which a session takes whatever conditions it names. The
+    /// clock is paused, and does not move while the reload's blocking jobs
+    /// run or a task is ready to run, so the write's admission cannot reach
+    /// its deadline while the test takes its steps.
+    #[tokio::test(start_paused = true)]
+    async fn a_conflict_ended_while_a_write_waits_for_its_path_lets_the_write_go_on() {
+        let bound = std::time::Duration::from_secs(10);
+        let (_cfg, _root, state) = divert_app();
+        let (_doc, canvas) = conflicted_note_and_board(&state).await;
+        let workspace = state.try_workspace().unwrap();
+        let key = state.gate.test_hold_key("b.excalidraw").await;
+        let written = scene_body(json!([elem("x", 2, 3, "a1")]));
+        let writing = tokio::spawn({
+            let (state, written) = (state.clone(), written.clone());
+            async move { answered(&state, "PUT", "/api/fs/b.excalidraw", &written).await }
+        });
+        tokio::time::timeout(bound, async {
+            while state.gate.test_users("b.excalidraw") < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture: the write waits for the path");
+        let reloaded = canvas
+            .session()
+            .reload_conflict(
+                &workspace,
+                &crate::collab_sessions::Freezes::default(),
+                &crate::collab_sessions::ChosenOver::UNNAMED,
+            )
+            .await;
+        assert_eq!(
+            (reloaded, canvas.session().http_read_view().disk_conflicted),
+            (crate::collab_sessions::Resolution::Resolved, false),
+            "fixture: the conflict ended while the write waited"
+        );
+        drop(key);
+        let (status, _, answer) = tokio::time::timeout(bound, writing)
+            .await
+            .expect("the write answers")
+            .unwrap();
+        assert_eq!(
+            (status, answer["disk_conflicted"].as_bool()),
+            (StatusCode::OK, Some(false)),
+            "(the write's answer, its disk_conflicted): {answer}"
         );
     }
 
