@@ -2956,12 +2956,12 @@ impl RootedFs {
     /// between those looks and the `mkdir`, as for a publication.
     /// The `mkdir`'s success alone makes [`MadeFolder::Made`], with the
     /// folder's identity read through the same handle right after it. A
-    /// name the `mkdir` finds taken is judged as [`judge_on_the_way`]
-    /// judges a folder on the way: [`MadeFolder::AlreadyADirectory`] for a
-    /// folder, [`ChanError::SymlinkEscape`] for a symlink out of the root,
-    /// and [`ChanError::PathAlreadyExists`] naming `rel` for any other
-    /// entry, as `create_dir_new` answers a taken leaf. No folder is
-    /// synced.
+    /// name the `mkdir` finds taken confers nothing: where
+    /// [`judge_on_the_way`] judges it a folder (a directory, or a symlink
+    /// inside the root to one) it is [`MadeFolder::AlreadyADirectory`], and
+    /// any other entry, a symlink out of the root included, is
+    /// [`ChanError::PathAlreadyExists`] naming `rel`, as `create_dir_new`
+    /// answers a taken leaf. No folder is synced.
     pub(crate) fn make_folder(&self, rel: &str) -> Result<MadeFolder> {
         self.ensure_root_available()?;
         let (dir, rel_path) = self.resolve_io(rel)?;
@@ -2988,8 +2988,9 @@ impl RootedFs {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return match judge_on_the_way(&dir, &rel_path, &rel_path)? {
                     OnTheWay::Folder => Ok(MadeFolder::AlreadyADirectory),
-                    OnTheWay::Other(escape @ ChanError::SymlinkEscape(_)) => Err(escape),
-                    // What took the name, gone again by the look or not.
+                    // What took the name, gone again by the look or not, a
+                    // link out of the root included: a taken name, as
+                    // `create_dir_new` answers a taken leaf.
                     OnTheWay::Other(_) | OnTheWay::Missing => {
                         Err(ChanError::PathAlreadyExists(rel.to_string()))
                     }
@@ -9195,36 +9196,51 @@ mod create_and_judged_tests {
     /// A taken name is judged as the folder look judges a folder on the
     /// way: a link inside the root to a directory is a directory, owning
     /// nothing; a link that leads nowhere is the taken name, kept, with
-    /// nothing made where it leads; a link out of the root is the escape.
+    /// nothing made where it leads.
     #[cfg(unix)]
     #[test]
     fn an_exclusive_mkdir_judges_a_taken_name_as_the_folder_look_judges_it() {
         let (root, rooted) = fixture();
-        let outside = tempfile::tempdir().expect("outside");
         std::fs::create_dir(root.path().join("real")).unwrap();
         std::os::unix::fs::symlink("real", root.path().join("link")).unwrap();
         std::os::unix::fs::symlink("nowhere", root.path().join("dangling")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.path().join("escaping")).unwrap();
         let before = names_under(root.path());
 
         let linked = rooted.make_folder("link");
         let dangling = rooted.make_folder("dangling");
-        let escaping = rooted.make_folder("escaping");
 
         assert!(
             matches!(linked, Ok(MadeFolder::AlreadyADirectory)),
             "{linked:?}"
         );
         assert_taken(&dangling, "dangling");
-        assert!(
-            matches!(&escaping, Err(ChanError::SymlinkEscape(path)) if path == Path::new("escaping")),
-            "{escaping:?}"
-        );
         assert_eq!(names_under(root.path()), before);
-        assert_eq!(names_under(outside.path()), Vec::<String>::new());
         assert_eq!(
             std::fs::read_link(root.path().join("dangling")).unwrap(),
             Path::new("nowhere")
+        );
+    }
+
+    /// A link out of the root at the name is a taken name like any entry
+    /// that is not a folder, as `create_dir_new` answers a taken leaf,
+    /// though the folder look judges it the escape on the way: the link is
+    /// kept and nothing is made where it leads.
+    #[cfg(unix)]
+    #[test]
+    fn an_exclusive_mkdir_answers_a_link_out_of_the_root_as_a_taken_name() {
+        let (root, rooted) = fixture();
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("escaping")).unwrap();
+        let before = names_under(root.path());
+
+        let escaping = rooted.make_folder("escaping");
+
+        assert_taken(&escaping, "escaping");
+        assert_eq!(names_under(root.path()), before);
+        assert_eq!(names_under(outside.path()), Vec::<String>::new());
+        assert_eq!(
+            std::fs::read_link(root.path().join("escaping")).unwrap(),
+            outside.path()
         );
     }
 

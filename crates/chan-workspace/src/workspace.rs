@@ -3219,8 +3219,8 @@ impl Workspace {
     /// The [`OwnedFolder`] holds the path and the folder's identity, read
     /// through the same handle right after the `mkdir`. A name the `mkdir`
     /// finds taken confers nothing: a directory there, or a symlink inside
-    /// the root to one, is [`MadeFolder::AlreadyADirectory`]; a symlink out
-    /// of the root is [`ChanError::SymlinkEscape`]; any other entry is
+    /// the root to one, is [`MadeFolder::AlreadyADirectory`]; any other
+    /// entry, a symlink out of the root included, is
     /// [`ChanError::PathAlreadyExists`] naming `rel`, as
     /// [`create_dir_new`](Self::create_dir_new) answers a taken leaf.
     ///
