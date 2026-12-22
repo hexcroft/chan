@@ -13441,14 +13441,13 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
 ///
 /// A tab with no buffer of its own (`holdsOwnBuffer`) stays missing, as one whose read failed stays failed: it holds none of the file the move brought, and without the state it would show an empty editor for a file nothing read. Its Re-open reads the file where the tab now is.
 ///
-/// A tab a pump holds stays missing too while that pump says its file is gone, or while a create of the tab's text is out (`replicaExports`: a Save here until its read of the path has ended, or a copy). Its text is its pump's, which takes nothing from the file the move brought, and a Save here's read that the move displaced ends with nothing installed: the missing state is what still offers Save here, Find and Close. The classic unsaved mark says nothing of a pump's text and is not set. The state names the path the tab is now at, which is where its Save here writes.
+/// A tab a pump holds stays missing too, whatever its pump or a Save here of it says. Its text is its pump's, which takes nothing from the file the move brought, and that pump stops once the tab has left the path it was bound to, so only a load takes the tab to the file: the missing state is what offers Save here, Find and Close until one does. The state names the path the tab is now at, which is where its Save here writes. The classic unsaved mark says nothing of a pump's text and is never set on such a tab.
 export function clearMovedTabMissing(tabId: string): void {
   const found = findFileTabById(tabId);
   if (!found?.tab.fileMissing) return;
   const t = found.tab;
   if (!holdsOwnBuffer(t)) return;
-  const reading = replicaReadingOf(t);
-  if (reading !== null && (reading.missing || replicaExports.has(t.tabLifetimeId))) {
+  if (replicaReadingOf(t) !== null) {
     found.tab.fileMissing.path = t.path;
     return;
   }

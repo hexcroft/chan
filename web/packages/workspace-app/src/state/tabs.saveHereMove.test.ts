@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// What a move of the page's does, at its answer, to the missing state of a tab it took along. A tab a pump holds keeps the state while its pump says the file is gone or while a Save here of it is out, its create or the read after it: the tab then names the path it is now at, takes no classic unsaved mark, and keeps its hub, pump, text and recovery copy, whichever of the move and the read answers first. A classic tab that holds text is no longer missing and keeps that text unsaved, and so does a tab whose pump has not seen the file go and has no Save here out. The Close of the missing state then closes the tab where it now is, with its text kept on this device and offered when that path opens again, and a move that lands while the close waits stops it. Through the real tab, registry and store modules in a page with Web Locks, with the move made by the file operations and every read answered by hand.
+// What a move of the page's does, at its answer, to the missing state of a tab it took along. A tab a pump holds keeps the state, whether or not its pump has seen the file go and whether a Save here of it is out, has ended or was never asked: the tab then names the path it is now at, takes no classic unsaved mark, and keeps its hub, pump, text and recovery copy, whichever of the move and a Save here's read answers first, and across a second move. A classic tab that holds text is no longer missing and keeps that text unsaved. The Close of the missing state then closes the tab where it now is, with its text kept on this device and offered when that path opens again, and a move that lands while the close waits stops it. Through the real tab, registry and store modules in a page with Web Locks, with the move made by the file operations and every read answered by hand.
 
 import { vi } from "vitest";
 
@@ -35,6 +35,7 @@ import {
   openFileTabs,
   openInPane,
   reopenClosedTab,
+  saveMayComplete,
   saveMissingReplicaHere,
   setTabContentByPerson,
   type ReplicaSaveHere,
@@ -58,6 +59,8 @@ let reads: Read[];
 let file: string;
 /// Ends a move held back by `holdMove`.
 let finishMove: () => void;
+/// Ends a listing held back by `holdListing`.
+let finishListing: () => void;
 let notes: string[];
 let stop: () => void = () => {};
 
@@ -68,6 +71,7 @@ beforeEach(async () => {
   reads = [];
   file = A;
   finishMove = () => {};
+  finishListing = () => {};
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();
@@ -120,13 +124,20 @@ function holdMove(): void {
   }));
 }
 
+/// The next listing the page asks for, the one a move makes once the server has answered it, is answered only at `finishListing`.
+function holdListing(): void {
+  vi.mocked(api.list).mockImplementationOnce(() => new Promise((resolve) => {
+    finishListing = () => resolve([{ path: file, is_dir: false, size: T.length, mtime: 3 }]);
+  }));
+}
+
 async function move(from: string, to: string): Promise<void> {
   await fileOps.moveTo(from, to);
   expect({ tab: readTab(TAB)!.path, file }).toEqual({ tab: to, file: to });
   await settle();
 }
 
-/// What the tab holds: its path, hub and pump, its text, both missing states, the classic unsaved mark with its line, and its recovery copies, wherever the registry keeps them.
+/// What the tab holds: its path, hub and pump, its text, both missing states, the classic unsaved mark with its line, whether a write of its text is out (a Save here until its read has ended), and its recovery copies, wherever the registry keeps them.
 function held() {
   const t = readTab(TAB)!;
   return {
@@ -139,6 +150,7 @@ function held() {
     pumpMissing: replicaReadingOf(t)?.missing,
     classicMark: t.unresolvedLiveSave === true,
     saveError: t.saveError ?? null,
+    writeOut: saveMayComplete(t.tabLifetimeId),
     copies: [...storedCopies(A), ...storedCopies(B)].filter((c) => c.lock).map((c) => c.text),
     loading: t.loading,
   };
@@ -323,7 +335,75 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
     expect(after.pump).toBe(before.pump);
   });
 
-  test("a pump that has not seen the file go, with no Save here out: the tab is no longer missing and keeps its text unsaved", async () => {
+  test.each([
+    [404, "the tab changed meanwhile"],
+    [500, "reading it failed (late failure)"],
+  ] as const)(
+    "a pump that has not seen the file go, the read of its Save here answering %i once the server has moved the file and before the page has followed: the tab stays missing where it now is",
+    async (old, reason) => {
+      await pumped(false);
+      vi.spyOn(api, "create").mockResolvedValue(undefined);
+      const { saving } = await saveHere();
+      const before = held();
+      holdListing();
+      const moving = fileOps.moveTo(A, B);
+      await settle();
+      // The server has made the move, and the page still lists before it follows.
+      const out = { moves: vi.mocked(api.move).mock.calls, file, tab: readTab(TAB)!.path };
+      reads[0]!.fail(new ApiError(old, old === 404 ? "not found" : "late failure"));
+      const result = await saving;
+      await settle();
+      const answered = held();
+
+      finishListing();
+      await moving;
+      await settle();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await settle();
+      const after = held();
+
+      expect({ out, result, answered }).toMatchObject({
+        out: { moves: [[A, B]], file: B, tab: A },
+        result: { kind: "not-loaded", reason },
+        answered: { path: A, pageMissing: { path: A }, pumpMissing: false, writeOut: false, text: T, copies: [T] },
+      });
+      expect({ reads: reads.map((r) => r.path), after }).toMatchObject({ reads: [A], after: { ...KEPT, pumpMissing: false, writeOut: false } });
+      expect(after.hub).toBe(before.hub);
+      expect(after.pump).toBe(before.pump);
+    },
+  );
+
+  test.each([200, 404, 500] as const)(
+    "a pump that has not seen the file go, the read of its Save here answering %i between a move away and the move back: the tab stays missing where it is again",
+    async (old) => {
+      await pumped(false);
+      vi.spyOn(api, "create").mockResolvedValue(undefined);
+      const { saving } = await saveHere();
+      const before = held();
+      await move(A, B);
+      if (old === 200) reads[0]!.answer(T);
+      else reads[0]!.fail(new ApiError(old, old === 404 ? "not found" : "late failure"));
+      const result = await saving;
+      await settle();
+      const between = held();
+
+      await move(B, A);
+      const after = held();
+
+      expect({ result, between }).toMatchObject({
+        result: { kind: "not-loaded", reason: "the tab changed meanwhile" },
+        between: { ...KEPT, pumpMissing: false, writeOut: false },
+      });
+      expect({ reads: reads.map((r) => r.path), after }).toMatchObject({
+        reads: [A],
+        after: { path: A, text: T, content: T, pageMissing: { path: A }, pumpMissing: false, classicMark: false, saveError: null, writeOut: false, copies: [T], loading: false },
+      });
+      expect(after.hub).toBe(before.hub);
+      expect(after.pump).toBe(before.pump);
+    },
+  );
+
+  test("a pump that has not seen the file go, with no Save here asked: the tab stays missing where it now is, with no classic unsaved mark", async () => {
     await pumped(false);
     markTabFileMissing(TAB);
     await settle();
@@ -332,8 +412,8 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
     await move(A, B);
     const after = held();
 
-    expect(before).toMatchObject({ pageMissing: { path: A }, pumpMissing: false, classicMark: false });
-    expect(after).toMatchObject({ path: B, text: T, content: T, pageMissing: null, pumpMissing: false, classicMark: true, saveError: MOVED_UNDER_TEXT });
+    expect(before).toMatchObject({ pageMissing: { path: A }, pumpMissing: false, classicMark: false, writeOut: false });
+    expect(after).toMatchObject({ path: B, text: T, content: T, pageMissing: { path: B }, pumpMissing: false, classicMark: false, saveError: null, writeOut: false, loading: false });
     expect(after.hub).toBe(before.hub);
     expect(after.pump).toBe(before.pump);
   });

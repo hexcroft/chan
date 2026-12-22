@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A tab a pump holds whose file went shows the missing-file state, with Save here, Find and Close. A Save here whose create landed reads the path once more, and a move of the page's can take the tab away, or away and back, while that read is out: the read is then of the path the file left, so its answer, whatever it is, installs nothing and the Save here says the file was saved and the tab could not load it again. The tab must still show the missing-file state then, naming the path it is now at with its actions offered, and never the editor alone over a pump that sends nothing. Its Save here writes where the tab now is, and its Close closes the tab with its text kept on this device. Mounted, through the real editor, store and tab modules in a page with Web Locks, with the move made by the file operations and every read answered by hand.
+// A tab a pump holds whose file went shows the missing-file state, with Save here, Find and Close. A Save here whose create landed reads the path once more, and a move of the page's can take the tab away, or away and back, while that read is out: the read is then of the path the file left, so its answer, whatever it is, installs nothing and the Save here says the file was saved and the tab could not load it again. The tab must still show the missing-file state then, naming the path it is now at with its actions offered, and never the editor alone over a pump that sends nothing. That holds whether or not the tab's pump has seen the file go, and where the read ends before the page has followed the move or between a move away and the move back. Its Save here writes where the tab now is, and its Close closes the tab with its text kept on this device. Mounted, through the real editor, store and tab modules in a page with Web Locks, with the move made by the file operations and every read answered by hand.
 
 import { vi } from "vitest";
 
@@ -49,6 +49,8 @@ let notes: string[];
 let file: string;
 let target: HTMLElement;
 let mounted: ReturnType<typeof mount> | null = null;
+/// Ends a listing held back by `holdListing`.
+let finishListing: () => void;
 let stop: () => void = () => {};
 
 beforeEach(async () => {
@@ -60,6 +62,7 @@ beforeEach(async () => {
   notes = [];
   reads = [];
   file = A;
+  finishListing = () => {};
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();
   stop = installRecoveryCopies();
@@ -109,8 +112,15 @@ function park(): void {
   }));
 }
 
-/// The tab live over "hello\n" and mounted, edited to T with the push unanswered, then told by its pump that its file is gone.
-async function gone(): Promise<void> {
+/// The next listing the page asks for, the one a move makes once the server has answered it, is answered only at `finishListing`.
+function holdListing(): void {
+  vi.mocked(api.list).mockImplementationOnce(() => new Promise((resolve) => {
+    finishListing = () => resolve([{ path: file, is_dir: false, size: T.length, mtime: 3 }]);
+  }));
+}
+
+/// The tab live over "hello\n" and mounted, edited to T with the push unanswered. `removed`: its pump is then told that its file is gone.
+async function edited(removed: boolean): Promise<void> {
   await load(TAB, "hello\n");
   await settle();
   goLive();
@@ -119,7 +129,7 @@ async function gone(): Promise<void> {
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
   await settle();
-  lastDocSocket().deliver({ type: "removed" });
+  if (removed) lastDocSocket().deliver({ type: "removed" });
   await settle();
 }
 
@@ -147,8 +157,8 @@ const WAYS = [
 ] as const;
 
 /// A Save here of the tab whose create landed and whose read of the path is out.
-async function savingHere(pressed: () => Promise<void>): Promise<void> {
-  await gone();
+async function savingHere(pressed: () => Promise<void>, removed = true): Promise<void> {
+  await edited(removed);
   vi.spyOn(api, "create").mockResolvedValue(undefined);
   park();
   await pressed();
@@ -183,6 +193,11 @@ function body() {
     },
     editor: content === null ? null : EditorView.findFromDOM(content)?.state.doc.toString() ?? null,
   };
+}
+
+/// The tab's save line, where one shows.
+function saveLine(): string | null {
+  return target.querySelector(".editor-toolbar .error")?.textContent?.trim() ?? null;
 }
 
 /// What the tab holds: its hub and pump, its text, both missing states, the classic unsaved mark, and its recovery copies, wherever the registry keeps them.
@@ -297,5 +312,77 @@ describe("a missing tab a pump holds, moved while its Save here reads the path",
     await settle();
 
     expect({ search, open: readTab(TAB) !== undefined, copies: storedCopies(A).map((c) => c.text) }).toEqual({ search: true, open: false, copies: [T] });
+  });
+});
+
+describe("a missing tab whose pump has not seen the file go, moved around the end of its Save here", () => {
+  /// What the Save here says once its read has ended with nothing installed.
+  const said = (reason: string) => `Saved to ${A}, but this tab could not load it again: ${reason}. ${STILL}`;
+  const KEPT = { text: T, content: T, pumpMissing: false, classicMark: false, saveError: null, copies: [T], loading: false };
+
+  /// A move of A to B whose listing waits, the Save here's read answering `old` meanwhile: the server has moved the file and the page has not followed yet.
+  async function readEndsBeforeThePageFollows(old: 404 | 500): Promise<void> {
+    await savingHere(WAYS[0][1], false);
+    holdListing();
+    const moving = fileOps.moveTo(A, B);
+    await settle();
+    expect({ moves: vi.mocked(api.move).mock.calls, file, tab: readTab(TAB)!.path }).toEqual({ moves: [[A, B]], file: B, tab: A });
+    reads[0]!.fail(new ApiError(old, old === 404 ? "not found" : "late failure"));
+    await settle();
+    finishListing();
+    await moving;
+    await settle();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+  }
+
+  test.each([
+    [404, "the tab changed meanwhile"],
+    [500, "reading it failed (late failure)"],
+  ] as const)("the read answering %i before the page has followed the move: the tab shows its file missing where it now is, with Save here, Find and Close", async (old, reason) => {
+    await readEndsBeforeThePageFollows(old);
+
+    expect({ notes: notes.filter((n) => n.startsWith("Saved")), reads: reads.map((r) => r.path), body: body(), line: saveLine() }).toEqual({
+      notes: [said(reason)],
+      reads: [A],
+      body: { missing: { path: B, actions: ACTIONS }, editor: null },
+      line: null,
+    });
+    expect(held()).toMatchObject({ ...KEPT, pageMissing: B });
+  });
+
+  test.each(OLD)("the read answering %i between a move away and the move back: the tab shows its file missing where it is again, with Save here, Find and Close", async (old) => {
+    await savingHere(WAYS[0][1], false);
+    await move(ONE);
+    await answerOld(old);
+    const between = { body: body(), held: held() };
+    await move([[B, A]]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+
+    expect(between).toMatchObject({ body: { missing: { path: B, actions: ACTIONS }, editor: null }, held: { ...KEPT, pageMissing: B } });
+    expect({ notes: notes.filter((n) => n.startsWith("Saved")), reads: reads.map((r) => r.path), body: body(), line: saveLine() }).toEqual({
+      notes: [said("the tab changed meanwhile")],
+      reads: [A],
+      body: { missing: { path: A, actions: ACTIONS }, editor: null },
+      line: null,
+    });
+    expect(held()).toMatchObject({ ...KEPT, pageMissing: A });
+  });
+
+  test("the read answering 404 before the page has followed the move: Close closes the tab, with its text kept on this device at the path the tab went to", async () => {
+    await readEndsBeforeThePageFollows(404);
+    expect(body()).toEqual({ missing: { path: B, actions: ACTIONS }, editor: null });
+
+    await press(".missing-actions", "Close");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+
+    expect({
+      open: readTab(TAB) !== undefined,
+      stopped: notes.filter((n) => n.startsWith("Close stopped")),
+      left: storedCopies(A).map((c) => c.text),
+      kept: storedCopies(B).filter((c) => c.lock).map((c) => c.text),
+    }).toEqual({ open: false, stopped: [], left: [], kept: [T] });
   });
 });
