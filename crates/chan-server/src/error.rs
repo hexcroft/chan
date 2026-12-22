@@ -207,6 +207,23 @@ pub fn err_state(e: &StateAccessError) -> Response {
     }
 }
 
+/// The answer to a request the tenant's path gate did not admit in time
+/// ([`crate::path_gate::Busy`]): 503 with the code `path_busy` and
+/// `Retry-After: 1`. Nothing of the request was applied, so it is safe to
+/// send again.
+pub(crate) fn path_busy_response() -> Response {
+    let mut response = err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        crate::path_gate::Busy.to_string(),
+        "path_busy",
+        serde_json::json!({}),
+    );
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
 /// Map chan-workspace errors to HTTP statuses. The JSON shape preserves the
 /// frontend error-handling contract.
 pub fn err_from(e: &chan_workspace::ChanError) -> Response {

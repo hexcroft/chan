@@ -1275,17 +1275,23 @@ pub(super) mod index {
 
     use super::super::recovery::{self, GoneFiles};
     use super::{invalid, Key, Metadata};
+    use crate::path_gate::{under, Fences};
 
     const KEY_LIMIT: usize = 10_000;
     const BYTE_LIMIT: u128 = 128 * 1024 * 1024;
 
+    /// The rows behind a lock of their own, and the tenant's fences, which
+    /// hold the prefix claims ([`Claim`]) the rows are checked against. The
+    /// state lock comes first where both are taken.
     #[derive(Clone, Debug, Default)]
-    pub(crate) struct Index(Arc<Mutex<State>>);
+    pub(crate) struct Index {
+        state: Arc<Mutex<State>>,
+        fences: Arc<Fences>,
+    }
 
     #[derive(Debug, Default)]
     struct State {
         rows: BTreeMap<String, Row>,
-        prefixes: BTreeSet<String>,
         complete: bool,
         scanning: bool,
         keys: usize,
@@ -1327,14 +1333,6 @@ pub(super) mod index {
         }
     }
 
-    fn under(path: &str, prefix: &str) -> bool {
-        prefix.is_empty()
-            || path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
-
     impl State {
         fn edit(&mut self, path: &str, change: impl FnOnce(&mut Row)) {
             let row = self.rows.entry(path.to_owned()).or_default();
@@ -1354,10 +1352,6 @@ pub(super) mod index {
             }
         }
 
-        fn covered(&self, path: &str) -> bool {
-            self.prefixes.iter().any(|p| under(path, p))
-        }
-
         fn paths(&self, prefixes: &[String]) -> Result<Vec<String>, ChanError> {
             if !self.complete {
                 return Err(invalid("incomplete history inventory"));
@@ -1374,13 +1368,18 @@ pub(super) mod index {
             Ok(paths)
         }
 
-        fn victim(&self, pressure: Pressure, skipped: &BTreeSet<String>) -> Option<String> {
+        fn victim(
+            &self,
+            fences: &Fences,
+            pressure: Pressure,
+            skipped: &BTreeSet<String>,
+        ) -> Option<String> {
             self.rows
                 .iter()
                 .filter(|(path, row)| {
                     row.available()
                         && (pressure != Pressure::Bytes || row.tail_bytes > 0)
-                        && !self.covered(path)
+                        && !fences.covers(path)
                         && !skipped.contains(*path)
                 })
                 .min_by_key(|(path, row)| (row.last_attach, *path))
@@ -1401,19 +1400,18 @@ pub(super) mod index {
         }
     }
 
+    /// Component-prefix fences raised in the tenant's [`Fences`], lowered
+    /// when the claim drops.
     #[derive(Debug)]
     #[must_use]
     pub(crate) struct Claim {
-        index: Index,
+        fences: Arc<Fences>,
         prefixes: Vec<String>,
     }
 
     impl Drop for Claim {
         fn drop(&mut self) {
-            let mut state = self.index.lock();
-            for prefix in &self.prefixes {
-                state.prefixes.remove(prefix);
-            }
+            self.fences.lower(&self.prefixes);
         }
     }
 
@@ -1537,8 +1535,16 @@ pub(super) mod index {
     }
 
     impl Index {
+        /// An index whose claims are raised in `fences`, the tenant gate's.
+        pub(crate) fn fenced_by(fences: Arc<Fences>) -> Self {
+            Self {
+                state: Arc::default(),
+                fences,
+            }
+        }
+
         fn lock(&self) -> MutexGuard<'_, State> {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         /// Blocking, before recovery. A failed scan leaves growth disabled.
@@ -1546,7 +1552,7 @@ pub(super) mod index {
             {
                 let mut state = self.lock();
                 if state.scanning
-                    || !state.prefixes.is_empty()
+                    || !self.fences.is_empty()
                     || state
                         .rows
                         .values()
@@ -1593,7 +1599,7 @@ pub(super) mod index {
         /// guard and retry outside all later locks.
         pub(crate) fn try_pin(&self, path: &str) -> Option<Pin> {
             let mut state = self.lock();
-            if state.covered(path) || state.rows.get(path).is_some_and(|row| row.claimed) {
+            if self.fences.covers(path) || state.rows.get(path).is_some_and(|row| row.claimed) {
                 return None;
             }
             state.edit(path, |row| row.pins += 1);
@@ -1720,28 +1726,27 @@ pub(super) mod index {
 
         /// The caller holds the planned exact guards. Existing session pins
         /// remain valid, but no new admission can enter a claimed subtree.
+        /// The fences are raised in the tenant's [`Fences`], so the gate
+        /// refuses every covered admission, with or without a row.
         pub(crate) fn try_claim(
             &self,
             prefixes: &[String],
             planned: &[String],
         ) -> Result<Option<Claim>, ChanError> {
-            let mut state = self.lock();
+            let state = self.lock();
             if state.paths(prefixes)? != planned
-                || prefixes
-                    .iter()
-                    .any(|p| state.covered(p) || state.prefixes.iter().any(|q| under(q, p)))
                 || planned.iter().any(|p| {
                     state
                         .rows
                         .get(p)
                         .is_some_and(|row| row.claimed || row.pending.is_some())
                 })
+                || !self.fences.try_raise(prefixes)
             {
                 return Ok(None);
             }
-            state.prefixes.extend(prefixes.iter().cloned());
             Ok(Some(Claim {
-                index: self.clone(),
+                fences: Arc::clone(&self.fences),
                 prefixes: prefixes.to_vec(),
             }))
         }
@@ -1765,7 +1770,7 @@ pub(super) mod index {
                     if state.scanning
                         || old
                             .is_some_and(|row| row.claimed || row.retiring || row.pending.is_some())
-                        || (state.covered(path) && old.is_none_or(|row| row.pins == 0))
+                        || (self.fences.covers(path) && old.is_none_or(|row| row.pins == 0))
                     {
                         return Err(invalid("history is busy"));
                     }
@@ -1783,9 +1788,11 @@ pub(super) mod index {
                     } else {
                         None
                     };
-                    let candidate = pressure
-                        .filter(|_| state.complete)
-                        .and_then(|reason| state.victim(reason, &skipped).map(|p| (p, reason)));
+                    let candidate = pressure.filter(|_| state.complete).and_then(|reason| {
+                        state
+                            .victim(&self.fences, reason, &skipped)
+                            .map(|p| (p, reason))
+                    });
                     if let Some((target, reason)) = candidate {
                         state.edit(&target, |row| row.claimed = true);
                         (
@@ -1837,7 +1844,7 @@ pub(super) mod index {
                 let victim = {
                     let mut state = self.lock();
                     if !state.complete
-                        || state.covered(&path)
+                        || self.fences.covers(&path)
                         || !state.rows.get(&path).is_some_and(Row::available)
                     {
                         continue;
@@ -2399,6 +2406,34 @@ pub(super) mod index {
             assert_eq!(totals(&index), (0, 0));
         }
 
+        /// The index's coverage is the tenant gate's fences, whoever raised
+        /// them: a fence refuses a pin under it and a new inventory, and a
+        /// claim through the index is raised in those fences until it drops.
+        #[test]
+        fn the_gates_fences_cover_the_index() {
+            let (_config, _root, ws, _) = fixture();
+            let fences = Arc::new(Fences::default());
+            let index = Index::fenced_by(Arc::clone(&fences));
+            let notes = ["notes".to_owned()];
+            assert!(fences.try_raise(&notes));
+            assert!(index.try_pin("notes/a.md").is_none(), "a fenced path");
+            assert!(index.try_pin("notespill/a.md").is_some(), "a sibling");
+            assert!(index.inventory(&ws).is_err(), "no inventory under a fence");
+            fences.lower(&notes);
+            index.inventory(&ws).unwrap();
+            assert!(index.try_pin("notes/a.md").is_some());
+
+            let to = ["to".to_owned()];
+            let claim = index
+                .try_claim(&to, &index.paths(&to).unwrap())
+                .unwrap()
+                .expect("a free prefix is claimed");
+            assert!(fences.covers("to/b.md"), "the claim is a fence of the gate");
+            assert!(!fences.try_raise(&["to/b".to_owned()]));
+            drop(claim);
+            assert!(!fences.covers("to/b.md"), "and goes with the claim");
+        }
+
         #[test]
         fn prefix_claim_rechecks_the_exact_plan_and_blocks_only_its_subtrees() {
             let (_config, _root, ws, index) = fixture();
@@ -2596,7 +2631,7 @@ pub(super) mod index {
             let seen = Arc::clone(&removed);
             let _watch = stages::observe(move |at, rel, stage| {
                 if at == root && stage == Stage::Unlink {
-                    assert!(observer.0.try_lock().is_ok());
+                    assert!(observer.state.try_lock().is_ok());
                     let other = observer.clone();
                     assert!(std::thread::spawn(move || other.try_pin("a.md"))
                         .join()

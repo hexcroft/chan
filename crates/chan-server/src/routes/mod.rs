@@ -127,12 +127,14 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
 /// panicked, or a stopping runtime cancelled it. A request dropped meanwhile
 /// (a closed connection, the page's own deadline, a tunnel substream that
 /// ended) drops only its wait for the answer, so an operation that takes the
-/// workspace out of the tenant's cell always ends with one in it.
+/// workspace out of the tenant's cell always ends with one in it. The task
+/// owns its part of the caller's path gate operation
+/// ([`crate::path_gate::carry_if_scoped`]).
 pub(crate) async fn run_to_end<T: Send + 'static>(
     label: &'static str,
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Result<T, BlockingTaskFailed> {
-    tokio::spawn(work)
+    tokio::spawn(crate::path_gate::carry_if_scoped(work))
         .await
         .map_err(|error| BlockingTaskFailed { label, error })
 }

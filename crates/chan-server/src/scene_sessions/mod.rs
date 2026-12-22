@@ -40,6 +40,13 @@
 //! removed only under the session's `record_lock`, after `io_lock` when both
 //! are held, from the state captured under it, and loaded at the open of the
 //! workspace before it serves a request; see the doc_sessions module doc.
+//!
+//! A drawing's session is built under its path's admission to the tenant's
+//! path gate ([`PathGate`]), shared with the document registry, in the same
+//! order: the tree, the sorted keys, the fences, then `io_lock`, the record
+//! lock, the registry map and the session state. A prefix claim covering the
+//! path refuses the admission until it lowers, and an admission that reaches
+//! its deadline answers busy: the socket hears `path-busy` and dials again.
 
 pub mod scene;
 
@@ -72,7 +79,7 @@ use crate::doc_sessions::recovery::{
 use crate::doc_sessions::{
     read_cell, read_cell_once_let_go, sweep_record, CellRead, CELL_RETRY, STOP_CELL_WARN_AFTER,
 };
-use crate::path_locks::PathLocks;
+use crate::path_gate::{self, Busy, Op, PathGate};
 use crate::routes::scene::{PeerSceneCursor, ServerFrame};
 use crate::self_writes::{
     check_write_preconditions, LiveAuthority, SelfWrites, WritePreconditionError,
@@ -116,9 +123,9 @@ pub struct SceneRegistry {
     /// Held by a removal, a reset, an import and every close for its span,
     /// as the document registry's.
     freezes: Arc<Freezes>,
-    /// The tenant's per-path locks, shared with the document registry and
-    /// the disk path of the files route.
-    path_locks: Arc<PathLocks>,
+    /// The tenant's path gate, shared with the document registry and the
+    /// files route.
+    gate: Arc<PathGate>,
     /// What the open-time loads of recovery records recovered as a
     /// conflict or a draft, for the person to be told.
     notices: Mutex<Vec<KeptNotice>>,
@@ -281,6 +288,10 @@ pub enum AttachError {
     Scene(#[from] SceneError),
     #[error("scene session read task failed: {0}")]
     Task(String),
+    /// The path gate did not admit the attach in time ([`Busy`]): the socket
+    /// hears `path-busy` and dials again.
+    #[error("path busy")]
+    Busy,
     /// The drawing's recovery record would not fit its budget.
     #[error(
         "this drawing is too large to keep a recovery copy of its unsaved changes; \
@@ -2145,18 +2156,21 @@ impl Default for SceneRegistry {
 }
 
 impl SceneRegistry {
+    /// A registry with an open gate of its own.
     pub fn new() -> Self {
-        Self::with_path_locks(Arc::default())
+        let gate = PathGate::new();
+        gate.enable();
+        Self::with_gate(gate)
     }
 
-    /// A registry that builds its sessions under the tenant's `path_locks`.
-    pub(crate) fn with_path_locks(path_locks: Arc<PathLocks>) -> Self {
+    /// A registry that builds its sessions under the tenant's `gate`.
+    pub(crate) fn with_gate(gate: Arc<PathGate>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
             freezes: Arc::default(),
-            path_locks,
+            gate,
             notices: Mutex::new(Vec::new()),
             #[cfg(test)]
             read_gate: Mutex::new(None),
@@ -2267,7 +2281,19 @@ impl SceneRegistry {
     /// first attachment. The returned handle's frame stream already
     /// carries the full snapshot, enqueued under the same lock that
     /// registers the attachment, so no update can slip in between.
+    ///
+    /// Run in the caller's operation, or as one of its own from a bare test
+    /// body.
     pub async fn attach(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        window_id: &str,
+    ) -> Result<SceneAttachHandle, AttachError> {
+        path_gate::entry(self.attach_admitted(workspace, path, window_id)).await
+    }
+
+    async fn attach_admitted(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
@@ -2290,13 +2316,17 @@ impl SceneRegistry {
                 }
             }
 
-            // First attach: the path's lock from before the disk read
+            // First attach: the path's admission from before the disk read
             // through the insert (see the doc_sessions module doc). The
             // read itself runs outside every other lock (it enforces the
             // text gate and valid UTF-8; the scene cap is checked here
             // since a session must never hold a scene its flush could not
             // represent).
-            let _path = self.path_locks.lock(path).await;
+            let _path = self
+                .gate
+                .admit(Op::Attach, vec![path.to_owned()], None)
+                .await
+                .map_err(|Busy| AttachError::Busy)?;
             let removed = self
                 .lock_sessions()
                 .get(path)
@@ -2383,20 +2413,30 @@ impl SceneRegistry {
     }
 
     /// The load every open makes ([`Self::load_recoveries_with`] and
-    /// [`GoneFiles::Draft`]).
+    /// [`GoneFiles::Draft`]): a test's stand-in for a workspace's open, a
+    /// top-level operation of the path gate's checks wherever the test runs
+    /// it.
     #[cfg(test)]
     pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        self.load_recoveries_with(workspace, GoneFiles::Draft).await;
+        path_gate::top_level(self.load_recoveries_with(workspace, GoneFiles::Draft)).await;
+    }
+
+    /// [`Self::load_records`], run in the caller's operation, or as one of
+    /// its own from a bare test body.
+    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+        path_gate::entry(self.load_records(workspace, gone)).await;
     }
 
     /// Load every drawing record a previous process left, before the
     /// workspace serves a request; the document registry's
     /// [`load_recoveries_with`](crate::doc_sessions::DocRegistry::load_recoveries_with)
     /// rule, for scenes. A record whose drawing this reader cannot read is
-    /// set aside as any record it cannot use. Each path's lock is awaited
-    /// without a thread, and only then is that record's filesystem work a
-    /// job of the blocking pool, as the document registry's load does.
-    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+    /// set aside as any record it cannot use. Each path's admission, as
+    /// recovery, also through a closed gate, is awaited without a thread, and
+    /// only then is that record's filesystem work a job of the blocking pool,
+    /// as the document registry's load does. An admission that ends busy
+    /// leaves its record for a later open, as a load that fails does.
+    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let listed = Arc::clone(workspace);
         let paths =
             match tokio::task::spawn_blocking(move || recovery::list(&listed, RecoveryKind::Scene))
@@ -2417,7 +2457,16 @@ impl SceneRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let _path = self.path_locks.lock(&path).await;
+            let _path = match self.gate.admit(Op::Recover, vec![path.clone()], None).await {
+                Ok(lease) => lease,
+                Err(Busy) => {
+                    tracing::warn!(
+                        path,
+                        "the path was busy; its scene recovery record waits for a later open"
+                    );
+                    continue;
+                }
+            };
             if self.get(&path).is_some() {
                 continue;
             }
@@ -3647,11 +3696,14 @@ pub fn spawn_flusher(
                     }
                 }
             }
-            if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
-                registry.flush_pass(&ws, &self_writes).await;
-                registry.reconcile_pending(&ws).await;
-            }
-            registry.reap_pass();
+            path_gate::top_level(async {
+                if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
+                    registry.flush_pass(&ws, &self_writes).await;
+                    registry.reconcile_pending(&ws).await;
+                }
+                registry.reap_pass();
+            })
+            .await;
         }
     })
 }
@@ -3699,9 +3751,9 @@ pub fn spawn_reconciler(
                 CellRead::Workspace(ws) => {
                     if owes_all {
                         owes_all = false;
-                        registry.reconcile_all(&ws).await;
+                        path_gate::top_level(registry.reconcile_all(&ws)).await;
                     } else if let Some(event) = event {
-                        registry.reconcile_event(&ws, event).await;
+                        path_gate::top_level(registry.reconcile_event(&ws, event)).await;
                     }
                 }
             }
@@ -7893,7 +7945,7 @@ mod tests {
         let fx = fixture(&[("b.excalidraw", &seed)]);
         leave_dirty_scene_record(&fx, "b.excalidraw", elem("x", 1, 5, "a1")).await;
         let restarted = Arc::new(SceneRegistry::new());
-        let held = restarted.path_locks.lock("b.excalidraw").await;
+        let held = restarted.gate.test_hold_key("b.excalidraw").await;
         let loader = {
             let restarted = Arc::clone(&restarted);
             let workspace = Arc::clone(&fx.workspace);

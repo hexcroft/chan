@@ -86,6 +86,10 @@ pub struct AppState {
     /// browser reload until explicit close, workspace close, shutdown,
     /// cap eviction, or idle prune.
     pub terminal_sessions: Arc<TerminalRegistry>,
+    /// The tenant's path gate, shared with both editor registries: every
+    /// registered path operation is admitted through it
+    /// ([`crate::path_gate`]).
+    pub gate: Arc<crate::path_gate::PathGate>,
     /// Live co-editing document sessions. The doc WebSocket route
     /// attaches editors here; the flusher and reconciler tasks keep
     /// the sessions and the disk in step. Survives `/api/storage/
@@ -498,7 +502,10 @@ pub(crate) mod test_support {
         // channel: the receiver stays on `false` while the state, which
         // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let path_locks = Arc::new(crate::path_locks::PathLocks::default());
+        // A test state serves at once, as a tenant serves once its records
+        // are loaded.
+        let gate = crate::path_gate::PathGate::new();
+        gate.enable();
         AppState {
             library,
             unserve: chan_library::UnserveScope::Unsupported,
@@ -521,12 +528,13 @@ pub(crate) mod test_support {
                 control_socket: chan_library::terminal_sessions::ControlSocketEnv::None,
                 terminal,
             })),
-            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_path_locks(
-                path_locks.clone(),
-            )),
-            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_path_locks(
-                path_locks,
-            )),
+            doc_sessions: Arc::new(crate::doc_sessions::DocRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            scene_sessions: Arc::new(crate::scene_sessions::SceneRegistry::with_gate(Arc::clone(
+                &gate,
+            ))),
+            gate,
             shutdown_rx,
             scope_registry: Arc::new(crate::bus::ScopeRegistry::new()),
             survey_bus: Arc::new(crate::survey::SurveyBus::new()),

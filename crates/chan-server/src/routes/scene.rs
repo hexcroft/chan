@@ -307,7 +307,12 @@ pub async fn api_scene_ws(
                         return;
                     }
                     match workspace {
-                        Ok(workspace) => scene_ws(socket, state, workspace, query).await,
+                        // The socket is a top-level operation of the path
+                        // gate's checks.
+                        Ok(workspace) => {
+                            crate::path_gate::top_level(scene_ws(socket, state, workspace, query))
+                                .await
+                        }
                         Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
                     }
                 },
@@ -335,9 +340,11 @@ async fn scene_ws(
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
             // attach, and names a drawing whose record cannot fit as the
-            // doc route names such a document.
+            // doc route names such a document. A busy path's tells the page
+            // to dial again.
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
+                AttachError::Busy => "path-busy",
                 _ => "attach-failed",
             };
             error_close(&mut socket, &e.to_string(), reason).await;
@@ -1089,6 +1096,48 @@ mod tests {
         assert_eq!(texts.len(), 2, "the hello and the error frame alone");
     }
 
+    /// A drawing's dial whose path the gate does not admit by the
+    /// admission's deadline, a held path or a prefix claim over it, hears its
+    /// hello, a `path-busy` error and a 1008 close naming it, never
+    /// `attach-failed`; a redial once the path is free attaches.
+    #[tokio::test]
+    async fn a_dial_of_a_busy_drawing_hears_path_busy_and_a_redial_attaches() {
+        let (_cfg, _root, state) = board_state();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let held = crate::path_gate::top_level(state.gate.admit(
+            crate::path_gate::Op::Attach,
+            vec!["b.excalidraw".to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test holds the path");
+        let (texts, close) = whole_exchange(address, "b.excalidraw").await;
+        assert_hello_then_refusal(&texts, close, "path-busy");
+        let error: Value = serde_json::from_str(&texts[1]).unwrap();
+        assert_eq!(error["message"], "path busy");
+        drop(held);
+
+        // A claim over the drawing's folder fences its cold attach too.
+        let workspace = state.try_workspace().unwrap();
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let prefixes = [String::new()];
+        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let claim = state
+            .doc_sessions
+            .try_claim(&prefixes, &planned)
+            .unwrap()
+            .expect("the test claims the workspace");
+        let (texts, close) = whole_exchange(address, "b.excalidraw").await;
+        assert_hello_then_refusal(&texts, close, "path-busy");
+        assert!(state.scene_sessions.get("b.excalidraw").is_none());
+        drop(claim);
+
+        let mut client = dial(address, "b.excalidraw").await;
+        assert_eq!(next_frame(&mut client).await["type"], "hello");
+        assert_eq!(next_frame(&mut client).await["type"], "snapshot");
+        server.abort();
+    }
+
     #[test]
     fn hello_is_the_first_message_while_the_snapshot_is_not_built_yet() {
         tokio::runtime::Builder::new_current_thread()
@@ -1830,7 +1879,7 @@ mod tests {
     /// take the tenant's one set of path locks.
     async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.doc_sessions.path_locks().users(path) < count {
+        while state.gate.test_users(path) < count {
             if std::time::Instant::now() >= deadline {
                 return false;
             }

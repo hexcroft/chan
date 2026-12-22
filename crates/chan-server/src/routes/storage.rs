@@ -600,27 +600,29 @@ mod tests {
             let mut body = b"--import\r\nContent-Disposition: form-data; name=\"rescan\"\r\n\r\nfalse\r\n--import\r\nContent-Disposition: form-data; name=\"file\"; filename=\"metadata.tar.zst\"\r\n\r\n".to_vec();
             body.extend_from_slice(archive);
             body.extend_from_slice(b"\r\n--import--\r\n");
-            axum::Router::new()
-                .route(
-                    "/import",
-                    axum::routing::post(super::super::metadata::api_metadata_import),
-                )
-                .with_state(state)
-                .oneshot(
-                    Request::post("/import")
-                        .header("content-type", "multipart/form-data; boundary=import")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
+            crate::path_gate::top_level(
+                axum::Router::new()
+                    .route(
+                        "/import",
+                        axum::routing::post(super::super::metadata::api_metadata_import),
+                    )
+                    .with_state(state)
+                    .oneshot(
+                        Request::post("/import")
+                            .header("content-type", "multipart/form-data; boundary=import")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    ),
+            )
+            .await
+            .unwrap()
         } else {
-            api_storage_reset(
+            crate::path_gate::top_level(api_storage_reset(
                 State(state),
                 Json(ResetBody {
                     mode: ResetModeView::Workspace,
                 }),
-            )
+            ))
             .await
         }
     }
@@ -908,7 +910,7 @@ mod tests {
                 // built, by address.
                 let attach_task = {
                     let state = state.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(crate::path_gate::top_level(async move {
                         if drawing {
                             state
                                 .scene_sessions
@@ -934,7 +936,7 @@ mod tests {
                                 })
                                 .map_err(|error| error.to_string())
                         }
-                    })
+                    }))
                 };
                 tokio::time::timeout(Duration::from_secs(10), entered)
                     .await
@@ -1589,12 +1591,12 @@ mod tests {
             .take()
             .expect("workspace cell");
 
-        let response = api_storage_reset(
+        let response = crate::path_gate::top_level(api_storage_reset(
             State(test.state),
             Json(ResetBody {
                 mode: ResetModeView::Workspace,
             }),
-        )
+        ))
         .await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1658,12 +1660,12 @@ mod tests {
     async fn handler_reset_completes_without_an_external_workspace_holder() {
         let test = reset_test_state();
 
-        let response = api_storage_reset(
+        let response = crate::path_gate::top_level(api_storage_reset(
             State(test.state),
             Json(ResetBody {
                 mode: ResetModeView::Workspace,
             }),
-        )
+        ))
         .await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -1676,12 +1678,12 @@ mod tests {
         let external = state.try_workspace().expect("external workspace holder");
         let old_workspace = Arc::downgrade(&external);
 
-        let busy = api_storage_reset(
+        let busy = crate::path_gate::top_level(api_storage_reset(
             State(state.clone()),
             Json(ResetBody {
                 mode: ResetModeView::Workspace,
             }),
-        )
+        ))
         .await;
 
         assert_eq!(busy.status(), StatusCode::CONFLICT);
@@ -1696,12 +1698,12 @@ mod tests {
         // that lands inside that window drains out and answers Busy again,
         // which is the documented contract the `Retry-After` above states.
         // Retry like a client instead of assuming one attempt is enough.
-        let mut success = api_storage_reset(
+        let mut success = crate::path_gate::top_level(api_storage_reset(
             State(state.clone()),
             Json(ResetBody {
                 mode: ResetModeView::Workspace,
             }),
-        )
+        ))
         .await;
         for _ in 0..10 {
             if success.status() == StatusCode::OK {
@@ -1709,12 +1711,12 @@ mod tests {
             }
             assert_eq!(success.status(), StatusCode::CONFLICT);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            success = api_storage_reset(
+            success = crate::path_gate::top_level(api_storage_reset(
                 State(state.clone()),
                 Json(ResetBody {
                     mode: ResetModeView::Workspace,
                 }),
-            )
+            ))
             .await;
         }
 
@@ -2385,7 +2387,11 @@ mod tests {
     }
 
     async fn reset(state: &Arc<AppState>, mode: ResetModeView) -> (StatusCode, serde_json::Value) {
-        let response = api_storage_reset(State(state.clone()), Json(ResetBody { mode })).await;
+        let response = crate::path_gate::top_level(api_storage_reset(
+            State(state.clone()),
+            Json(ResetBody { mode }),
+        ))
+        .await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -3853,12 +3859,12 @@ mod tests {
             frozen,
             || {
                 let state = state.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::path_gate::top_level(async move {
                     let mut cell = Arc::clone(&state.workspace_cell).write_owned().await;
                     let workspace = cell.take().expect("a filled cell").workspace;
                     let aggression = workspace_search_aggression(&state).unwrap();
                     install_workspace_cell(&state, &mut cell, workspace, aggression).await;
-                })
+                }))
             },
         )
         .await;

@@ -691,8 +691,21 @@ where
 
 /// The socket of one document attachment, generic over its transport so a
 /// test can drive it. Within `answer_limit` of reading a push frame it
-/// hands that push's answer to the transport, or ends the connection.
+/// hands that push's answer to the transport, or ends the connection. The
+/// socket is a top-level operation of the path gate's checks.
 async fn doc_ws<S>(
+    socket: S,
+    state: Arc<AppState>,
+    workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
+    query: DocQuery,
+    answer_limit: Duration,
+) where
+    S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    crate::path_gate::top_level(doc_socket(socket, state, workspace, query, answer_limit)).await;
+}
+
+async fn doc_socket<S>(
     mut socket: S,
     state: Arc<AppState>,
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
@@ -744,9 +757,10 @@ async fn doc_ws<S>(
         Err(e) => {
             // The error FRAME must precede the close: its reason is
             // what stops the page from redialing a path that cannot
-            // attach.
+            // attach, and a busy path's tells it to dial again.
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
+                AttachError::Busy => "path-busy",
                 _ => "attach-failed",
             };
             error_close(&mut socket, &e.to_string(), reason).await;
@@ -1105,7 +1119,12 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
     if let Some(refusal) = body.refusal() {
         return err(StatusCode::BAD_REQUEST, refusal.to_string());
     }
-    let exchange = tokio::spawn(sync_exchange(state, body, read));
+    let exchange = tokio::spawn(crate::path_gate::carry(sync_exchange(
+        state,
+        body,
+        read,
+        read + answer_limit,
+    )));
     match tokio::time::timeout_at(read + answer_limit, exchange).await {
         Ok(Ok(answer)) => answer,
         Ok(Err(failed)) => {
@@ -1126,7 +1145,12 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
 /// attachment ended, which tells the attachment nothing, neither `closed`
 /// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
 /// with nothing saying why.
-async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) -> Response {
+async fn sync_exchange(
+    state: Arc<AppState>,
+    mut body: SyncBody,
+    read: Instant,
+    answer_by: Instant,
+) -> Response {
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
@@ -1138,13 +1162,14 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
     });
     // A permanent refusal comes before the workspace's absence, which
     // passes, as on the socket.
+    // The attach's admission to its path ends with the answer's budget.
     let request = match AttachRequest::wire(
         resume,
         Some(&body.client),
         body.base_sha256.as_deref(),
         body.snapshot.is_some(),
     ) {
-        Ok(request) => request,
+        Ok(request) => request.admitted_by(answer_by),
         Err(e) => {
             frames.push(error_frame(&e.to_string(), "attach-failed"));
             return frames_answer(&frames);
@@ -1170,6 +1195,9 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
         Err(AttachError::Unsettled(sentence)) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
         }
+        // The path gate did not admit the attach before its budget ran out:
+        // nothing was attached, pushed or flushed.
+        Err(AttachError::Busy) => return crate::error::path_busy_response(),
         Err(e) => {
             let reason = match e {
                 AttachError::RecordTooLarge => "doc-too-large",
@@ -1518,6 +1546,89 @@ pub(crate) mod tests {
                 }
                 Seen::Wrote(other) => format!("{other:?}"),
             }
+        }
+
+        impl Route {
+            /// The socket of a page that dials `path` with no client, as an
+            /// upgrade runs it: its hello first.
+            fn upgraded(state: &Arc<AppState>, path: &str) -> Self {
+                let (page, from_page) = mpsc::unbounded_channel();
+                let (told, seen) = mpsc::unbounded_channel();
+                let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(TAKES_ALL)));
+                let query = DocQuery {
+                    h: None,
+                    path: path.to_string(),
+                    w: "win-1".to_string(),
+                    client: None,
+                    base_sha256: None,
+                    snapshot: None,
+                    version: None,
+                    epoch: None,
+                    root: None,
+                    draft_id: None,
+                };
+                let workspace = state.try_workspace();
+                let ended = tokio::spawn(upgraded_ws(pipe, Arc::clone(state), workspace, query));
+                Self { page, seen, ended }
+            }
+
+            /// The text frames the socket wrote up to its close, then the
+            /// close's code and reason; `None` when no close came.
+            async fn written_until_close(&mut self) -> (Vec<String>, Option<(u16, String)>) {
+                let mut texts = Vec::new();
+                while let Ok(Some(seen)) = tokio::time::timeout(WAIT, self.seen.recv()).await {
+                    match seen {
+                        Seen::Wrote(Message::Text(text)) => texts.push(text.to_string()),
+                        Seen::Wrote(Message::Close(frame)) => {
+                            let close = frame.map(|frame| (frame.code, frame.reason.to_string()));
+                            return (texts, close);
+                        }
+                        _ => {}
+                    }
+                }
+                (texts, None)
+            }
+        }
+
+        /// A dial whose path the gate does not admit by the admission's
+        /// deadline hears its hello, a `path-busy` error and a 1008 close
+        /// naming it, never `attach-failed`; a redial once the path is free
+        /// attaches.
+        #[tokio::test(start_paused = true)]
+        async fn a_dial_of_a_held_path_hears_path_busy_and_a_redial_attaches() {
+            let (_cfg, _root, state) = note_state();
+            let held = crate::path_gate::top_level(state.gate.admit(
+                crate::path_gate::Op::Attach,
+                vec!["a.md".to_owned()],
+                None,
+            ))
+            .await
+            .expect("the test holds the path");
+            let start = tokio::time::Instant::now();
+            let mut socket = Route::upgraded(&state, "a.md");
+            let (texts, close) = socket.written_until_close().await;
+            assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+            let frames: Vec<Value> = texts
+                .iter()
+                .map(|text| serde_json::from_str(text).expect("server frames are JSON"))
+                .collect();
+            assert_eq!(
+                frames,
+                [
+                    serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
+                    serde_json::json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+                ]
+            );
+            assert_eq!(close, Some((1008, "path-busy".to_string())));
+            assert!(state.doc_sessions.get("a.md").is_none(), "nothing attached");
+
+            drop(held);
+            let mut redial = Route::upgraded(&state, "a.md");
+            assert_eq!(
+                (redial.next().await, redial.next().await),
+                ("hello".to_string(), "snapshot".to_string()),
+                "a redial attaches once the path is free"
+            );
         }
 
         /// One document socket of the route on `a.md`, over a [`Pipe`].
@@ -4699,7 +4810,7 @@ pub(crate) mod tests {
     /// a dial that waits for a move counts beside the move.
     async fn path_lock_users_reach(state: &AppState, path: &str, count: usize) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.doc_sessions.path_locks().users(path) < count {
+        while state.gate.test_users(path) < count {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -5152,7 +5263,8 @@ pub(crate) mod tests {
             answer_limit: Duration,
         ) -> (StatusCode, Value) {
             let body: SyncBody = serde_json::from_value(body).expect("fixture: a sync body");
-            let response = doc_sync(Arc::clone(state), body, answer_limit).await;
+            let response =
+                crate::path_gate::top_level(doc_sync(Arc::clone(state), body, answer_limit)).await;
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

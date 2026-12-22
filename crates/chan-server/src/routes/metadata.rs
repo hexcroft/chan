@@ -872,7 +872,9 @@ pub(super) fn owe_a_reopen(
             let Some(state) = tenant.upgrade() else {
                 return;
             };
-            if ask_for_the_workspace(&state, bound, &lock_dir, &open, search_aggression).await {
+            // Each ask is a top-level operation of the path gate's checks.
+            let asked = ask_for_the_workspace(&state, bound, &lock_dir, &open, search_aggression);
+            if crate::path_gate::top_level(asked).await {
                 return;
             }
             wait = (wait * 2).min(REOPEN_ASK_MOST);
@@ -1697,20 +1699,25 @@ pub(crate) async fn load_editor_recoveries(state: &AppState, workspace: &Arc<Wor
     load_editor_recoveries_with(state, workspace, GoneFiles::Draft).await;
 }
 
-/// [`load_editor_recoveries`], doing `gone` with a record whose file is gone.
+/// [`load_editor_recoveries`], doing `gone` with a record whose file is gone,
+/// in the operation of its caller: the tenant's start, a reset or an import
+/// that fills the cell, or the tenant's own ask for its workspace.
 async fn load_editor_recoveries_with(
     state: &AppState,
     workspace: &Arc<Workspace>,
     gone: GoneFiles,
 ) {
-    state
-        .doc_sessions
-        .load_recoveries_with(workspace, gone)
-        .await;
-    state
-        .scene_sessions
-        .load_recoveries_with(workspace, gone)
-        .await;
+    crate::path_gate::entry(async {
+        state
+            .doc_sessions
+            .load_recoveries_with(workspace, gone)
+            .await;
+        state
+            .scene_sessions
+            .load_recoveries_with(workspace, gone)
+            .await;
+    })
+    .await;
 }
 
 /// Fill the cell with `workspace`, whose recovery records are loaded into the
@@ -2362,7 +2369,9 @@ mod tests {
         state: Arc<AppState>,
         archive: Vec<u8>,
     ) -> (axum::http::StatusCode, serde_json::Value) {
-        let response = match perform_metadata_import(&state, archive, false, false).await {
+        let imported =
+            crate::path_gate::top_level(perform_metadata_import(&state, archive, false, false));
+        let response = match imported.await {
             Ok(report) => Json(report).into_response(),
             Err(error) => err_from_metadata_import(&error),
         };

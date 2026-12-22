@@ -1040,7 +1040,17 @@ async fn serve_connection(conn: transport::Conn, ctx: ControlSocketCtx) {
     serve_connection_parts(read, write, ctx).await;
 }
 
-async fn serve_connection_parts<R, W>(read: R, mut write: W, ctx: ControlSocketCtx)
+/// Serve one request over `read` and `write`: a top-level operation of the
+/// path gate's checks ([`crate::path_gate::top_level`]).
+async fn serve_connection_parts<R, W>(read: R, write: W, ctx: ControlSocketCtx)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    crate::path_gate::top_level(serve_request(read, write, ctx)).await;
+}
+
+async fn serve_request<R, W>(read: R, mut write: W, ctx: ControlSocketCtx)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,

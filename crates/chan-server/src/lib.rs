@@ -55,6 +55,7 @@ mod indexer;
 mod local_socket;
 mod mcp_bridge;
 pub mod metrics;
+mod path_gate;
 mod path_locks;
 mod preferences;
 #[cfg(test)]
@@ -979,6 +980,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let shutdown_tx = Arc::new(shutdown_tx);
 
+    // The tenant's path gate, before its workspace cell and its MCP bridge:
+    // closed until the records a previous process left are loaded below.
+    let gate = path_gate::PathGate::new();
     let (workspace_root, workspace_cell, mcp_socket_path, mcp_bridge) =
         if let Some((workspace, workspace_root, bridge, indexer)) = workspace_setup {
             // Try to bring up the MCP socket bridge before building
@@ -1251,9 +1255,6 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         shutdown_rx.clone(),
     );
 
-    // One lock per path, shared by both editor registries and the files
-    // route's disk path.
-    let path_locks = Arc::new(path_locks::PathLocks::default());
     let state = Arc::new(AppState {
         // The host's live registry handle, shared by every tenant: a terminal
         // has no workspace of its own, but `/api/config` still joins the
@@ -1278,10 +1279,10 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         self_writes,
         last_activity: last_activity.clone(),
         terminal_sessions,
-        doc_sessions: Arc::new(doc_sessions::DocRegistry::with_path_locks(
-            path_locks.clone(),
-        )),
-        scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_path_locks(path_locks)),
+        // One gate, shared by both editor registries and the routes.
+        doc_sessions: Arc::new(doc_sessions::DocRegistry::with_gate(Arc::clone(&gate))),
+        scene_sessions: Arc::new(scene_sessions::SceneRegistry::with_gate(Arc::clone(&gate))),
+        gate,
         shutdown_rx,
         scope_registry,
         survey_bus,
@@ -1324,8 +1325,14 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
         // (or a draft) before the tenant serves a request, so no path whose
         // text the file lacks reads as free.
         if let Ok(workspace) = state.try_workspace() {
-            routes::load_editor_recoveries(&state, &workspace).await;
+            // A top-level operation of the path gate's checks.
+            path_gate::top_level(routes::load_editor_recoveries(&state, &workspace)).await;
         }
+    }
+    // Ordinary admissions wait for the records above: the gate opens before
+    // the flushers and reconcilers start and before the first request.
+    state.gate.enable();
+    if matches!(tenant, TenantKind::Workspace { .. }) {
         // The shutdown's first step, shared by both flushers: the records
         // of both kinds before either kind's files.
         let records_first = Arc::new(collab_sessions::RecordsFirst::new(
@@ -2664,6 +2671,13 @@ fn router_with_extensions(
         .with_state(state);
     #[cfg(test)]
     let app = crate::refusal_check::check(app);
+    // Each request is a top-level operation of the path gate's checks.
+    #[cfg(test)]
+    let app = app.layer(middleware::from_fn(
+        |request: axum::extract::Request, next: middleware::Next| {
+            crate::path_gate::top_level(next.run(request))
+        },
+    ));
     app
 }
 
@@ -3361,6 +3375,17 @@ mod tenant_builder_tests {
         )
         .await
         .unwrap();
+        // Every built tenant serves at once: its path gate opened once its
+        // records were loaded.
+        for state in [&workspace_app.state, &terminal_app.state, &files_app.state] {
+            assert!(
+                state
+                    .gate
+                    .try_admit(crate::path_gate::Op::Read, "a.md")
+                    .is_some(),
+                "a built tenant's path gate is open"
+            );
+        }
 
         for (artifacts, inner, table) in [
             (

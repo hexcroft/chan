@@ -1,18 +1,20 @@
-//! One lock per workspace path, between building an editor session and
-//! writing the file on the disk path.
+//! The exact per-path keys of the tenant's path gate ([`crate::path_gate`]),
+//! one lock per workspace path. Only the gate takes them, in sorted order,
+//! after the tree lock and before any fence, pin or session lock.
 //!
 //! An attach that builds a document or drawing session reads the disk (and
 //! the path's recovery record) and then inserts the session; a classic write
 //! that no session took streams its body and then renames it over the file.
-//! Without a common lock the write can check the registries before the attach
+//! Without a common key the write can check the registries before the attach
 //! inserts and rename after the attach read, so the write lands under a
 //! session that never saw it and the reconciler folds it in as an outside
-//! edit. Both take this path's lock: an attach from before its disk read
-//! through its insert, a write from its registry re-check through its rename,
-//! and the open-time loader of recovery records around each record it loads.
-//! A move takes the lock of every live session's path it moves, all in one
-//! sorted order, from before it writes those sessions through its rename, so
-//! no classic write or attach of those paths lands between the two.
+//! edit. Both are admitted to this path's key: an attach from before its disk
+//! read through its insert, a write from its registry re-check through its
+//! rename, and the open-time loader of recovery records around each record it
+//! loads. A move is admitted to the key of every live session's path it
+//! moves, all in one sorted order, from before it writes those sessions
+//! through its rename, so no classic write or attach of those paths lands
+//! between the two.
 //!
 //! The map holds an entry only while a holder or a waiter has the path: each
 //! one is counted in before it waits and counted out when its guard drops,
@@ -82,6 +84,13 @@ impl PathLocks {
         held
     }
 
+    /// `path`'s lock if nobody holds it now, else None. Never waits.
+    pub(crate) fn try_lock(self: &Arc<Self>, path: &str) -> Option<PathGuard> {
+        let (mut held, mutex) = self.enter(path);
+        held.guard = Some(mutex.try_lock_owned().ok()?);
+        Some(held)
+    }
+
     /// How many paths have a holder or a waiter now.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -92,6 +101,14 @@ impl PathLocks {
     #[cfg(test)]
     pub(crate) fn users(&self, path: &str) -> usize {
         self.map().get(path).map_or(0, |entry| entry.users)
+    }
+}
+
+#[cfg(test)]
+impl PathGuard {
+    /// The path this guard holds or waits for.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
     }
 }
 

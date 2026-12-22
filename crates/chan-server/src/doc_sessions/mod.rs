@@ -62,13 +62,20 @@
 //! land in the order their states were captured, and a removal decided for a
 //! clean state can never delete the record of a newer, dirty one.
 //!
-//! A path's session is built under that path's lock ([`PathLocks`]), held
+//! A path's session is built under that path's admission to the tenant's
+//! path gate ([`PathGate`]), a lease on the tree and the path's key, held
 //! from before the disk read through the insert, which a classic write on the
-//! disk path takes around its last check and rename. The load that builds it
-//! is one job of the blocking pool, which owns the lock's guard from its first
-//! read of the record store to its last write there and hands it back with
-//! its answer: a caller dropped meanwhile lets no other load of the path past
-//! the lock until the job has ended. When a workspace opens,
+//! disk path takes around its last check and rename. The gate comes before
+//! every lock above: the tree, the sorted keys, then fences and history pins,
+//! then `io_lock`, the slot, lineage I/O, the registry map and the session
+//! state; an attached push takes the slot and the state only. An admission
+//! waits at most a second, trying a contended fence or pin again every 10 ms,
+//! and answers busy at its deadline: a socket hears `path-busy`, a route 503
+//! `path_busy`, and a reconcile keeps its debt. The load that builds a session
+//! is one job of the blocking pool, which owns the lease from its first read
+//! of the record store to its last write there and hands it back with its
+//! answer: a caller dropped meanwhile lets no other load of the path past the
+//! key until the job has ended. When a workspace opens,
 //! [`DocRegistry::load_recoveries`] turns the records a previous process left
 //! into detached sessions before the workspace serves a request, so no path
 //! whose text the file lacks is ever treated as free.
@@ -113,7 +120,7 @@ use crate::doc_sessions::recovery::{
     GoneFiles, RecoveryAuthority, RecoveryBaseline, RecoveryConflict, RecoveryKind, RecoveryRecord,
     RecoveryState,
 };
-use crate::path_locks::PathLocks;
+use crate::path_gate::{self, Busy, Lease, Op, PathGate, Refused};
 use crate::routes::doc::{PeerCursor, ServerFrame, WireUpdate};
 use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
@@ -262,7 +269,7 @@ pub(crate) fn seed_cold_checkpoint(
 
 pub(crate) struct ReadHold {
     _pin: lineage::index::Pin,
-    _guard: crate::path_locks::PathGuard,
+    _lease: Lease,
 }
 
 /// A classic writer needs the same session through its flush. It has no
@@ -311,16 +318,18 @@ pub(crate) enum UploadAdmitError {
     Disk(ChanError),
     /// A stored history could not be loaded.
     Load(AttachError),
+    /// The path gate did not admit the upload in time ([`Busy`]).
+    Busy,
 }
 
 /// The session an upload goes through, pinned for it as a classic writer
-/// pins one, with the path's lock, which the upload keeps until it ends.
+/// pins one, with the path's lease, which the upload keeps until it ends.
 pub(crate) struct SessionUpload {
     pub(crate) writer: DocWriter,
     /// The history pin the lookup took, where the session was live; a
     /// loaded session holds its own.
     _pin: Option<lineage::index::Pin>,
-    _guard: crate::path_locks::PathGuard,
+    _lease: Lease,
 }
 
 enum HttpHistory {
@@ -345,9 +354,9 @@ pub struct DocRegistry {
     /// while any holds, every push is refused, and so is every classic
     /// write a session would take.
     freezes: Arc<Freezes>,
-    /// The tenant's per-path locks, shared with the drawing registry and
-    /// the disk path of the files route.
-    path_locks: Arc<PathLocks>,
+    /// The tenant's path gate, shared with the drawing registry and the
+    /// files route; the history index raises its claims in its fences.
+    gate: Arc<PathGate>,
     histories: lineage::index::Index,
     started: u64,
     inventoried: tokio::sync::OnceCell<()>,
@@ -3287,6 +3296,11 @@ pub enum AttachError {
     /// failed": `attach-failed` on both transports.
     #[error("doc session read task failed: {0}")]
     Unsettled(&'static str),
+    /// The path gate did not admit the attach in time ([`Busy`]): a socket
+    /// hears `path-busy` and dials again, the sync route answers 503
+    /// `path_busy`.
+    #[error("path busy")]
+    Busy,
     /// The document's recovery record would not fit its budget, so the
     /// session could not keep its unsaved text across a restart. The route
     /// answers `doc-too-large`, which stops the page's live editing.
@@ -3677,6 +3691,9 @@ pub(crate) struct AttachRequest<'a> {
     base: Option<&'a str>,
     snapshot: bool,
     wire: bool,
+    /// The cutoff of the attach's admission to its path, where its caller
+    /// owes an answer by then.
+    admit_by: Option<tokio::time::Instant>,
 }
 
 impl<'a> AttachRequest<'a> {
@@ -3702,7 +3719,16 @@ impl<'a> AttachRequest<'a> {
             base,
             snapshot,
             wire: true,
+            admit_by: None,
         })
+    }
+
+    /// The request, its admission to its path ending by `cutoff`.
+    pub(crate) fn admitted_by(self, cutoff: tokio::time::Instant) -> Self {
+        Self {
+            admit_by: Some(cutoff),
+            ..self
+        }
     }
 
     fn lost(self, st: &DocState) -> bool {
@@ -11373,20 +11399,23 @@ pub(crate) fn sweep_record(workspace: &Workspace, kind: RecoveryKind, path: &str
 }
 
 impl DocRegistry {
+    /// A registry with an open gate of its own.
     pub fn new() -> Self {
-        Self::with_path_locks(Arc::default())
+        let gate = PathGate::new();
+        gate.enable();
+        Self::with_gate(gate)
     }
 
-    /// A registry that builds its sessions under the tenant's `path_locks`,
-    /// shared with the drawing registry and the files route.
-    pub(crate) fn with_path_locks(path_locks: Arc<PathLocks>) -> Self {
+    /// A registry that builds its sessions under the tenant's `gate`, shared
+    /// with the drawing registry and the files route.
+    pub(crate) fn with_gate(gate: Arc<PathGate>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             flush_wake: Notify::new(),
             next_attach_id: AtomicU64::new(1),
             freezes: Arc::default(),
-            path_locks,
-            histories: lineage::index::Index::default(),
+            histories: lineage::index::Index::fenced_by(Arc::clone(gate.fences())),
+            gate,
             started: now_ms(),
             inventoried: Default::default(),
             notices: Arc::default(),
@@ -11471,9 +11500,10 @@ impl DocRegistry {
         }
     }
 
-    /// The per-path locks this registry builds sessions under.
-    pub(crate) fn path_locks(&self) -> &Arc<PathLocks> {
-        &self.path_locks
+    /// The path gate this registry builds sessions under.
+    #[cfg(test)]
+    pub(crate) fn gate(&self) -> &Arc<PathGate> {
+        &self.gate
     }
 
     /// Refuse every push, and every classic write a session would take,
@@ -11726,36 +11756,29 @@ impl DocRegistry {
             .cloned()
     }
 
-    /// The guard serializes a cold read with insertion and publication.
-    /// A prefix claim can itself need the guard, so retry outside it.
-    pub(crate) async fn http_read(&self, path: &str) -> DocRead {
-        loop {
-            let guard = self.path_locks.lock(path).await;
-            let Some(pin) = self.histories.try_pin(path) else {
-                drop(guard);
-                tokio::task::yield_now().await;
-                continue;
-            };
-            let hold = ReadHold {
-                _guard: guard,
-                _pin: pin,
-            };
-            let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
-            let sessions = self.lock_sessions();
-            if let Some(session) = sessions.get(path) {
-                let st = session.lock_state();
-                if session.closed.load(Ordering::Relaxed)
-                    || matches!(st.session_state, SessionState::Removed)
-                {
-                    return DocRead::Cold {
-                        hold,
-                        may_label: false,
-                    };
-                }
-                return DocRead::Live(session.read_view(&st));
+    /// The lease serializes a cold read with insertion and publication. A
+    /// prefix claim refuses the pin, and the gate tries again outside it.
+    pub(crate) async fn http_read(&self, path: &str) -> Result<DocRead, Busy> {
+        let (lease, pin) = path_gate::entry(self.admit_pinned(Op::Read, path, None)).await?;
+        let hold = ReadHold {
+            _lease: lease,
+            _pin: pin,
+        };
+        let may_label = !self.histories.unsettled(path) && !self.histories.retiring(path);
+        let sessions = self.lock_sessions();
+        if let Some(session) = sessions.get(path) {
+            let st = session.lock_state();
+            if session.closed.load(Ordering::Relaxed)
+                || matches!(st.session_state, SessionState::Removed)
+            {
+                return Ok(DocRead::Cold {
+                    hold,
+                    may_label: false,
+                });
             }
-            return DocRead::Cold { hold, may_label };
+            return Ok(DocRead::Live(session.read_view(&st)));
         }
+        Ok(DocRead::Cold { hold, may_label })
     }
 
     #[cfg(test)]
@@ -11772,7 +11795,9 @@ impl DocRegistry {
     /// carries the catch-up: a full `snapshot`, or, for a usable
     /// `resume`, the incremental `updates` plus current
     /// cursors and flush state. Enqueued under the same lock that
-    /// registers the attachment, so no update can slip in between.
+    /// registers the attachment, so no update can slip in between. A test's
+    /// stand-in for a page's dial: a top-level operation of the path gate's
+    /// checks, wherever the test runs it.
     #[cfg(test)]
     pub async fn attach(
         self: &Arc<Self>,
@@ -11787,9 +11812,16 @@ impl DocRegistry {
             base: None,
             snapshot: false,
             wire: false,
+            admit_by: None,
         };
-        self.attach_request(workspace, path, window_id, request, &SelfWrites::new())
-            .await
+        path_gate::top_level(self.attach_request(
+            workspace,
+            path,
+            window_id,
+            request,
+            &SelfWrites::new(),
+        ))
+        .await
     }
 
     #[cfg(test)]
@@ -11805,8 +11837,14 @@ impl DocRegistry {
         snapshot: bool,
     ) -> Result<DocAttachHandle, AttachError> {
         let request = AttachRequest::wire(resume, client, base, snapshot)?;
-        self.attach_request(workspace, path, window_id, request, &SelfWrites::new())
-            .await
+        path_gate::top_level(self.attach_request(
+            workspace,
+            path,
+            window_id,
+            request,
+            &SelfWrites::new(),
+        ))
+        .await
     }
 
     pub(crate) async fn ensure_inventory(&self, workspace: &Arc<Workspace>) {
@@ -11824,15 +11862,31 @@ impl DocRegistry {
             .await;
     }
 
-    async fn pin_path(&self, path: &str) -> (crate::path_locks::PathGuard, lineage::index::Pin) {
-        loop {
-            let guard = self.path_locks.lock(path).await;
-            if let Some(pin) = self.histories.try_pin(path) {
-                return (guard, pin);
-            }
-            drop(guard);
-            tokio::task::yield_now().await;
+    /// Admit `op` to `path` with the path's history pin, which a prefix
+    /// claim over the path refuses: the gate then tries again every 10 ms
+    /// until the admission's deadline.
+    async fn admit_pinned(
+        &self,
+        op: Op,
+        path: &str,
+        cutoff: Option<tokio::time::Instant>,
+    ) -> Result<(Lease, lineage::index::Pin), Busy> {
+        let plan = || Ok::<_, std::convert::Infallible>(vec![path.to_owned()]);
+        let pin = |_: &[String]| Ok(self.histories.try_pin(path));
+        match self.gate.admit_fenced(op, cutoff, plan, pin).await {
+            Ok(admitted) => Ok(admitted),
+            Err(Refused::Busy) => Err(Busy),
+            Err(Refused::Failed(never)) => match never {},
         }
+    }
+
+    /// The lease and pin an attach takes, for a test that loads a path as an
+    /// attach loads it.
+    #[cfg(test)]
+    async fn pin_path(&self, path: &str) -> (Lease, lineage::index::Pin) {
+        path_gate::entry(self.admit_pinned(Op::Attach, path, None))
+            .await
+            .expect("a test's path is admitted")
     }
 
     fn pin_writer(&self, path: &str) -> Option<DocWriter> {
@@ -11907,7 +11961,10 @@ impl DocRegistry {
             return Ok(None);
         }
         loop {
-            let (guard, pin) = self.pin_path(path).await;
+            let (guard, pin) = self
+                .admit_pinned(Op::Write, path, None)
+                .await
+                .map_err(|Busy| AttachError::Busy)?;
             if let Some(writer) = self.pin_writer(path) {
                 return Ok(Some(writer));
             }
@@ -11933,11 +11990,14 @@ impl DocRegistry {
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
-    ) -> Result<Option<DiskWriter>, ChanError> {
+    ) -> Result<Option<DiskWriter>, Refused<ChanError>> {
         self.ensure_inventory(workspace).await;
-        let (guard, pin) = self.pin_path(path).await;
+        let (lease, pin) = self
+            .admit_pinned(Op::Write, path, None)
+            .await
+            .map_err(|Busy| Refused::Busy)?;
         let hold = ReadHold {
-            _guard: guard,
+            _lease: lease,
             _pin: pin,
         };
         let retired = match self.pin_writer(path) {
@@ -11946,7 +12006,11 @@ impl DocRegistry {
             None => None,
         };
         if retired.is_none() {
-            match self.http_history(workspace, path).await? {
+            match self
+                .http_history(workspace, path)
+                .await
+                .map_err(Refused::Failed)?
+            {
                 HttpHistory::Stored => return Ok(None),
                 HttpHistory::None => {
                     return Ok(Some(DiskWriter {
@@ -11958,9 +12022,12 @@ impl DocRegistry {
             }
         }
         let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
-        tokio::spawn(async move { docs.retired_writer(&ws, &path, retired, hold).await })
-            .await
-            .map_err(|e| ChanError::Io(e.to_string()))?
+        tokio::spawn(path_gate::carry(async move {
+            docs.retired_writer(&ws, &path, retired, hold).await
+        }))
+        .await
+        .map_err(|e| Refused::Failed(ChanError::Io(e.to_string())))?
+        .map_err(Refused::Failed)
     }
 
     /// The end of an admission to a path whose session is removed
@@ -12001,12 +12068,14 @@ impl DocRegistry {
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
-        tokio::spawn(async move { docs.admit_upload(&ws, &path, serving).await })
-            .await
-            .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
+        tokio::spawn(path_gate::carry(async move {
+            docs.admit_upload(&ws, &path, serving).await
+        }))
+        .await
+        .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
     }
 
-    /// Under the path's lock and the history pin ([`Self::pin_path`]): a
+    /// Under the path's lease and the history pin ([`Self::admit_pinned`]): a
     /// live session that is not removed answers that session, pinned, with
     /// the lock, whatever the freeze, which its caller reads before it
     /// writes. A stored history is loaded unattached, as a classic write
@@ -12026,21 +12095,24 @@ impl DocRegistry {
     ) -> Result<UploadWriter, UploadAdmitError> {
         self.ensure_inventory(workspace).await;
         loop {
-            let (guard, pin) = self.pin_path(path).await;
+            let (guard, pin) = self
+                .admit_pinned(Op::Upload, path, None)
+                .await
+                .map_err(|Busy| UploadAdmitError::Busy)?;
             let retired = match self.pin_writer(path) {
                 Some(writer) if writer.session.is_removed() => Some(writer),
                 Some(writer) => {
                     return Ok(UploadWriter::Session(SessionUpload {
                         writer,
                         _pin: Some(pin),
-                        _guard: guard,
+                        _lease: guard,
                     }));
                 }
                 None => None,
             };
             let hold = match retired {
                 Some(_) => ReadHold {
-                    _guard: guard,
+                    _lease: guard,
                     _pin: pin,
                 },
                 None => {
@@ -12059,7 +12131,7 @@ impl DocRegistry {
                                     return Ok(UploadWriter::Session(SessionUpload {
                                         writer,
                                         _pin: None,
-                                        _guard: guard,
+                                        _lease: guard,
                                     }));
                                 }
                                 // The load left no session to write through,
@@ -12071,14 +12143,14 @@ impl DocRegistry {
                         HttpHistory::None => {
                             return Ok(UploadWriter::Disk(DiskWriter {
                                 _hold: ReadHold {
-                                    _guard: guard,
+                                    _lease: guard,
                                     _pin: pin,
                                 },
                                 create_only: false,
                             }));
                         }
                         HttpHistory::Gone => ReadHold {
-                            _guard: guard,
+                            _lease: guard,
                             _pin: pin,
                         },
                     }
@@ -12098,9 +12170,9 @@ impl DocRegistry {
         &self,
         workspace: &Arc<Workspace>,
         path: &str,
-        guard: crate::path_locks::PathGuard,
+        guard: Lease,
         pin: lineage::index::Pin,
-    ) -> Result<(crate::path_locks::PathGuard, Arc<DocSession>), AttachError> {
+    ) -> Result<(Lease, Arc<DocSession>), AttachError> {
         #[cfg(test)]
         self.wait_at_read_gate().await;
         let ws = Arc::clone(workspace);
@@ -12142,7 +12214,10 @@ impl DocRegistry {
             &chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(path)?);
         self.ensure_inventory(workspace).await;
         loop {
-            let mut guards = self.pin_path(path).await;
+            let mut guards = self
+                .admit_pinned(Op::Attach, path, request.admit_by)
+                .await
+                .map_err(|Busy| AttachError::Busy)?;
             if let Some(session) = self.get(path) {
                 if session.is_removed() && file_is_back(workspace, path).await {
                     guards = self.evict_removed(&session, workspace, guards).await?;
@@ -12229,10 +12304,20 @@ impl DocRegistry {
     }
 
     /// The load every open makes ([`Self::load_recoveries_with`] and
-    /// [`GoneFiles::Draft`]).
+    /// [`GoneFiles::Draft`]): a test's stand-in for a workspace's open, a
+    /// top-level operation of the path gate's checks wherever the test runs
+    /// it.
     #[cfg(test)]
     pub(crate) async fn load_recoveries(&self, workspace: &Arc<Workspace>) {
-        self.load_recoveries_with(workspace, GoneFiles::Draft).await;
+        path_gate::top_level(self.load_recoveries_with(workspace, GoneFiles::Draft)).await;
+    }
+
+    /// Load every document record a previous process left
+    /// ([`Self::load_records`]), the gate admitting each record as recovery,
+    /// also through a closed gate. Run in the caller's operation, or as one
+    /// of its own from a bare test body.
+    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+        path_gate::entry(self.load_records(workspace, gone)).await;
     }
 
     /// Load every document record a previous process left, before the
@@ -12267,17 +12352,18 @@ impl DocRegistry {
     /// open. Recoveries that became a conflict or a draft, and every
     /// record set aside, are added to [`Self::recovery_notices`].
     ///
-    /// Each path's lock is awaited without a thread, and only then is that
-    /// record's filesystem work (its read, its file's, a draft, a removal) a
-    /// job of the blocking pool: an attach that holds the path while its own
-    /// read waits for a thread of the pool gets one, and the load goes on
-    /// once the attach let the path go, finding its session. The job owns the
-    /// path's lock until its last write and tells of the drafts it kept and
-    /// the files it set aside before it returns, so an open whose task is
-    /// aborted meanwhile lets no other load of the path past the lock while
-    /// the job can still write, and leaves no draft untold. A conflict is told
-    /// of once its session is in the map.
-    pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
+    /// Each path's admission is awaited without a thread, and only then is
+    /// that record's filesystem work (its read, its file's, a draft, a
+    /// removal) a job of the blocking pool: an attach that holds the path
+    /// while its own read waits for a thread of the pool gets one, and the
+    /// load goes on once the attach let the path go, finding its session. An
+    /// admission that ends busy leaves its record for a later open, as a load
+    /// that fails does. The job owns the path's lease until its last write and
+    /// tells of the drafts it kept and the files it set aside before it
+    /// returns, so an open whose task is aborted meanwhile lets no other load
+    /// of the path past the key while the job can still write, and leaves no
+    /// draft untold. A conflict is told of once its session is in the map.
+    async fn load_records(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let index = self.histories.clone();
         let ws = Arc::clone(workspace);
         match tokio::task::spawn_blocking(move || index.inventory(&ws)).await {
@@ -12306,7 +12392,16 @@ impl DocRegistry {
             if self.get(&path).is_some() {
                 continue;
             }
-            let (held, pin) = self.pin_path(&path).await;
+            let (held, pin) = match self.admit_pinned(Op::Recover, &path, None).await {
+                Ok(admitted) => admitted,
+                Err(Busy) => {
+                    tracing::warn!(
+                        path,
+                        "the path was busy; its document recovery record waits for a later open"
+                    );
+                    continue;
+                }
+            };
             if self.get(&path).is_some() {
                 continue;
             }
@@ -12539,9 +12634,9 @@ impl DocRegistry {
     pub fn reap_pass(&self) {
         let now = now_unix_millis();
         for session in self.sessions_snapshot() {
-            // A reader or writer can still be between lookup and use.
-            let Some(_path) = futures::FutureExt::now_or_never(self.path_locks.lock(&session.path))
-            else {
+            // A reader or writer can still be between lookup and use; the
+            // next pass looks again.
+            let Some(_path) = self.gate.try_admit(Op::Reap, &session.path) else {
                 continue;
             };
             let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
@@ -12924,6 +13019,10 @@ impl DocRegistry {
     /// reconciles both keys: the vacated source stats absent and lands
     /// in removed, the destination merges as a modify.
     pub async fn reconcile_event(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
+        path_gate::entry(self.reconcile_watched(workspace, event)).await;
+    }
+
+    async fn reconcile_watched(&self, workspace: &Arc<Workspace>, event: WatchEvent) {
         match event.kind {
             WatchKind::Created | WatchKind::Modified | WatchKind::Removed => {
                 if let Some(session) = event.path.as_deref().and_then(|p| self.get(p)) {
@@ -12938,13 +13037,17 @@ impl DocRegistry {
                     self.reconcile_live(&session, workspace).await;
                 }
             }
-            WatchKind::ProviderError => self.reconcile_all(workspace).await,
+            WatchKind::ProviderError => self.reconcile_every(workspace).await,
         }
     }
 
     /// Stat-and-reconcile every live session; the answer to a lagged
     /// or unreliable watch stream.
     pub async fn reconcile_all(&self, workspace: &Arc<Workspace>) {
+        path_gate::entry(self.reconcile_every(workspace)).await;
+    }
+
+    async fn reconcile_every(&self, workspace: &Arc<Workspace>) {
         for session in self.sessions_snapshot() {
             self.reconcile_live(&session, workspace).await;
         }
@@ -12956,6 +13059,10 @@ impl DocRegistry {
     /// so a stable observation settles within roughly CORROBORATE_AFTER
     /// plus one tick, without the reconciler ever sleeping.
     pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
+        path_gate::entry(self.reconcile_owed(workspace)).await;
+    }
+
+    async fn reconcile_owed(&self, workspace: &Arc<Workspace>) {
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
@@ -12968,13 +13075,18 @@ impl DocRegistry {
     }
 
     /// Re-entry for a replacement starts in path order. The watcher must
-    /// release the old object's I/O lock before taking the path lock.
+    /// release the old object's I/O lock before its admission to the path.
+    /// An admission that ends busy keeps the fold owed (`fold_owed`), which
+    /// the flusher's next tick reconciles again ([`Self::reconcile_pending`]).
     async fn reconcile_live(&self, session: &Arc<DocSession>, workspace: &Arc<Workspace>) {
         if !session.is_removed() {
             reconcile_session(session, workspace).await;
             return;
         }
-        let guards = self.pin_path(&session.path).await;
+        let Ok(guards) = self.admit_pinned(Op::Reconcile, &session.path, None).await else {
+            session.lock_state().fold_owed = true;
+            return;
+        };
         if !self
             .get(&session.path)
             .is_some_and(|live| Arc::ptr_eq(&live, session))
@@ -15708,11 +15820,14 @@ pub fn spawn_flusher(
                     }
                 }
             }
-            if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
-                registry.flush_pass(&ws, &self_writes).await;
-                registry.reconcile_pending(&ws).await;
-            }
-            registry.reap_pass();
+            path_gate::top_level(async {
+                if let CellRead::Workspace(ws) = read_cell(&workspace_cell) {
+                    registry.flush_pass(&ws, &self_writes).await;
+                    registry.reconcile_pending(&ws).await;
+                }
+                registry.reap_pass();
+            })
+            .await;
         }
     })
 }
@@ -15760,9 +15875,9 @@ pub fn spawn_reconciler(
                 CellRead::Workspace(ws) => {
                     if owes_all {
                         owes_all = false;
-                        registry.reconcile_all(&ws).await;
+                        path_gate::top_level(registry.reconcile_all(&ws)).await;
                     } else if let Some(event) = event {
-                        registry.reconcile_event(&ws, event).await;
+                        path_gate::top_level(registry.reconcile_event(&ws, event)).await;
                     }
                 }
             }
@@ -17888,23 +18003,22 @@ mod tests {
         for overwrite in [false, true] {
             let fx = fixture(&[("a.md", "alpha\n")]);
             let (page, mut legacy) = attach(&fx, "a.md", "w1", None).await;
-            let mut replica = fx
-                .registry
-                .attach_request(
-                    &fx.workspace,
-                    "a.md",
-                    "w2",
-                    AttachRequest {
-                        client: Some("replica"),
-                        resume: None,
-                        base: None,
-                        snapshot: false,
-                        wire: false,
-                    },
-                    &fx.self_writes,
-                )
-                .await
-                .unwrap();
+            let mut replica = path_gate::top_level(fx.registry.attach_request(
+                &fx.workspace,
+                "a.md",
+                "w2",
+                AttachRequest {
+                    client: Some("replica"),
+                    resume: None,
+                    base: None,
+                    snapshot: false,
+                    wire: false,
+                    admit_by: None,
+                },
+                &fx.self_writes,
+            ))
+            .await
+            .unwrap();
             let mut named = replica.take_frames();
             let local = "alpha local\n";
             force_overlap_conflict(&fx, &page, local, "alpha disk\n").await;
@@ -23493,7 +23607,7 @@ mod tests {
         let fx = fixture(&[("a.md", "hello")]);
         leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
         let restarted = Arc::new(DocRegistry::new());
-        let held = restarted.path_locks().lock("a.md").await;
+        let held = restarted.gate().test_hold_key("a.md").await;
         let loader = {
             let restarted = Arc::clone(&restarted);
             let workspace = Arc::clone(&fx.workspace);
@@ -25435,7 +25549,7 @@ mod tests {
             assert!(hold.entered(), "retirement reached the selector unlink");
             first.abort();
             assert!(first.await.unwrap_err().is_cancelled());
-            let mut waiter = Box::pin(fx.registry.path_locks().lock("a.md"));
+            let mut waiter = Box::pin(fx.registry.gate().test_hold_key("a.md"));
             assert!(futures::poll!(waiter.as_mut()).is_pending());
             assert!(fx.registry.histories.pinned("a.md"));
             assert!(session.io_lock.try_lock().is_err());
@@ -25487,7 +25601,8 @@ mod tests {
             loader.abort();
             assert!(loader.await.unwrap_err().is_cancelled());
             hold.release();
-            let ended = tokio::time::timeout(GATE_BOUND, restarted.path_locks().lock("a.md")).await;
+            let ended =
+                tokio::time::timeout(GATE_BOUND, restarted.gate().test_hold_key("a.md")).await;
             assert!(ended.is_ok(), "the load's job let its path go");
             drop(ended);
             let notices = restarted.recovery_notices();
@@ -25639,7 +25754,8 @@ mod tests {
                 "a write while the job holds the draft is refused: {meanwhile:?}"
             );
             hold.release();
-            let ended = tokio::time::timeout(GATE_BOUND, restarted.path_locks().lock("a.md")).await;
+            let ended =
+                tokio::time::timeout(GATE_BOUND, restarted.gate().test_hold_key("a.md")).await;
             assert!(ended.is_ok(), "the load's job let its path go");
             drop(ended);
             let later = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
@@ -32196,6 +32312,95 @@ mod tests {
             assert_eq!(state_of(fresh.session()), ("back".to_string(), "clean"));
             assert!(!fresh.session().lock_state().fold_owed);
             assert_eq!(fresh.session().lock_state().image.version, 0);
+        }
+
+        /// A watcher's reconcile of a removed session whose file is back
+        /// waits for the path's admission; at the admission's deadline it
+        /// keeps the fold owed, and the flusher's next tick retires the
+        /// session once the path is free.
+        #[tokio::test(start_paused = true)]
+        async fn a_reconcile_of_a_busy_path_keeps_its_fold_owed_for_the_next_tick() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            assert!(session.is_removed());
+            fx.external_write("a.md", "back");
+            {
+                let st = session.lock_state();
+                assert!(
+                    !st.fold_owed && !st.session_state.has_observation(),
+                    "fixture: nothing is owed before the event"
+                );
+            }
+            let held = path_gate::top_level(fx.registry.gate().admit(
+                Op::Attach,
+                vec!["a.md".to_owned()],
+                None,
+            ))
+            .await
+            .expect("the test holds the path");
+            let start = tokio::time::Instant::now();
+            bounded(fx.registry.reconcile_event(&fx.workspace, modified("a.md"))).await;
+            assert_eq!(start.elapsed(), path_gate::ADMISSION_WAIT);
+            assert!(
+                session.lock_state().fold_owed,
+                "the busy reconcile owes its fold"
+            );
+            assert!(Arc::ptr_eq(&fx.registry.get("a.md").unwrap(), &session));
+
+            drop(held);
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert!(
+                fx.registry.get("a.md").is_none(),
+                "the next tick retires the removed session"
+            );
+            let (fresh, _) = attached(&fx, "a.md").await;
+            assert_eq!(state_of(fresh.session()), ("back".to_string(), "clean"));
+        }
+
+        /// A read and an attach under a standing prefix claim try again on
+        /// the gate's cadence and answer busy at the admission's deadline,
+        /// after a bounded number of attempts; once the claim drops, both are
+        /// admitted.
+        #[tokio::test(start_paused = true)]
+        async fn a_read_and_an_attach_under_a_claim_answer_busy_on_a_paced_retry() {
+            let fx = fixture(&[("notes/a.md", "hello")]);
+            fx.registry.ensure_inventory(&fx.workspace).await;
+            let prefixes = ["notes".to_owned()];
+            let planned = fx.registry.indexed_paths(&prefixes).unwrap();
+            let claim = fx
+                .registry
+                .try_claim(&prefixes, &planned)
+                .unwrap()
+                .expect("the test claims the folder");
+            let gate = fx.registry.gate();
+            for what in ["read", "attach"] {
+                let (start, before) = (tokio::time::Instant::now(), gate.test_attempts());
+                let busy = if what == "read" {
+                    matches!(fx.registry.http_read("notes/a.md").await, Err(Busy))
+                } else {
+                    let attached = fx
+                        .registry
+                        .attach(&fx.workspace, "notes/a.md", "w1", None)
+                        .await;
+                    matches!(attached, Err(AttachError::Busy))
+                };
+                assert!(busy, "a {what} under a claim answers busy");
+                assert_eq!(start.elapsed(), path_gate::ADMISSION_WAIT, "{what}");
+                let made = gate.test_attempts() - before;
+                assert!((2..=101).contains(&made), "{what}: {made} attempts");
+                assert_eq!(gate.test_keys_in_use(), 0, "{what} holds nothing");
+            }
+            drop(claim);
+            assert!(fx.registry.http_read("notes/a.md").await.is_ok());
+            assert!(fx
+                .registry
+                .attach(&fx.workspace, "notes/a.md", "w1", None)
+                .await
+                .is_ok());
         }
 
         /// A reload over a file that is there, whose record's removal is

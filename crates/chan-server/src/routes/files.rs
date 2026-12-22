@@ -1634,13 +1634,14 @@ pub async fn api_read_file(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    // Copy a live view atomically. A cold lookup carries the path guard and
-    // the pin only as far as the disk read, never into the response body.
+    // Copy a live view atomically. A cold lookup carries the path's lease
+    // and the pin only as far as the disk read, never into the response body.
     let held = match state.doc_sessions.http_read(&path).await {
-        crate::doc_sessions::DocRead::Live(view) => {
+        Ok(crate::doc_sessions::DocRead::Live(view)) => {
             return read_via_session(&workspace, view, &path, &query).await;
         }
-        crate::doc_sessions::DocRead::Cold { hold, may_label } => (hold, may_label),
+        Ok(crate::doc_sessions::DocRead::Cold { hold, may_label }) => (hold, may_label),
+        Err(crate::path_gate::Busy) => return crate::error::path_busy_response(),
     };
     if let Some(session) = state.scene_sessions.get(&path).filter(|s| !s.is_removed()) {
         let view = session.http_read_view();
@@ -2021,21 +2022,31 @@ pub async fn api_resolve_session_conflict(
             let (action, chosen) = (body.action, chosen.clone());
             async move {
                 let session = &writer.session;
-                let _path = state.doc_sessions.path_locks().lock(&session.path).await;
+                let Ok(_path) = state
+                    .gate
+                    .admit(
+                        crate::path_gate::Op::Resolve,
+                        vec![session.path.clone()],
+                        None,
+                    )
+                    .await
+                else {
+                    return None;
+                };
                 if editors_closing(&state) {
-                    return Ok(Resolution::Frozen);
+                    return Some(Ok(Resolution::Frozen));
                 }
                 if !state
                     .doc_sessions
                     .get(&session.path)
                     .is_some_and(|live| Arc::ptr_eq(session, &live))
                 {
-                    return Ok(Resolution::Closed);
+                    return Some(Ok(Resolution::Closed));
                 }
                 if session.is_removed()
                     && crate::doc_sessions::file_is_back(&workspace, &session.path).await
                 {
-                    return Ok(Resolution::Stale);
+                    return Some(Ok(Resolution::Stale));
                 }
                 let editors = state.doc_sessions.freezes();
                 match action {
@@ -2045,20 +2056,23 @@ pub async fn api_resolve_session_conflict(
                     // retained capture that may lag further external writes.
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
-                    ConflictResolutionAction::Reload => Ok(session
+                    ConflictResolutionAction::Reload => Some(Ok(session
                         .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
-                        .await),
-                    ConflictResolutionAction::Overwrite => {
+                        .await)),
+                    ConflictResolutionAction::Overwrite => Some(
                         session
                             .overwrite_conflict(&workspace, &state.self_writes, editors, &chosen)
-                            .await
-                    }
+                            .await,
+                    ),
                 }
             }
         });
+        // None: the path gate did not admit the resolve in time, and nothing
+        // was resolved.
         let resolved = match resolving.await {
-            Ok(Ok(resolved)) => resolved,
-            Ok(Err(unflushed)) => return overwrite_unflushed_response(unflushed),
+            Ok(Some(Ok(resolved))) => resolved,
+            Ok(Some(Err(unflushed))) => return overwrite_unflushed_response(unflushed),
+            Ok(None) => return crate::error::path_busy_response(),
             Err(failed) => return failed.into_response(),
         };
         match resolved {
@@ -2785,6 +2799,9 @@ enum DiskWrite {
     /// ([`editors_closing`]): nothing was written, and the write is safe to
     /// send again once the workspace is open.
     Frozen,
+    /// The path gate did not admit the commit in time: nothing was written,
+    /// and the write is safe to send again.
+    Busy,
 }
 
 /// Hashes a write's body as it streams, for the equal-body check.
@@ -3469,12 +3486,17 @@ async fn write_streamed_text(
     // A request dropped while it waits for the path (a closed connection, a
     // tunnel substream gone) drops the staged body here, and its temporary's
     // removal asks the workspace's filesystem: the pool takes that.
-    let Some(path_lock) = state.doc_sessions.disk_writer(&workspace, &path).await? else {
-        return Ok(if editors_closing(state) {
-            DiskWrite::Frozen
-        } else {
-            DiskWrite::SessionTook
-        });
+    let path_lock = match state.doc_sessions.disk_writer(&workspace, &path).await {
+        Ok(Some(path_lock)) => path_lock,
+        Ok(None) => {
+            return Ok(if editors_closing(state) {
+                DiskWrite::Frozen
+            } else {
+                DiskWrite::SessionTook
+            });
+        }
+        Err(crate::path_gate::Refused::Busy) => return Ok(DiskWrite::Busy),
+        Err(crate::path_gate::Refused::Failed(error)) => return Err(error),
     };
     if session_took(state, &path) {
         return Ok(DiskWrite::SessionTook);
@@ -3813,6 +3835,7 @@ pub async fn api_write_file(
     let stat = match result {
         Ok(DiskWrite::Written(stat) | DiskWrite::Unchanged(stat)) => stat,
         Ok(DiskWrite::Frozen) => return editors_frozen_response("write"),
+        Ok(DiskWrite::Busy) => return crate::error::path_busy_response(),
         Ok(DiskWrite::SessionTook) => {
             // The session that now holds the path names itself, so the
             // retry can name its version.
@@ -3890,6 +3913,7 @@ async fn document_writer(
         Ok(Err(error @ AttachError::RecordTooLarge)) => {
             Err(err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()))
         }
+        Ok(Err(AttachError::Busy)) => Err(crate::error::path_busy_response()),
         Ok(Err(error)) => {
             tracing::warn!(path, %error, "could not load document for a writer");
             Err(err(
@@ -4305,7 +4329,17 @@ async fn write_via_session(
 ) -> Option<Response> {
     use crate::doc_sessions::DocReplaceOutcome;
 
-    let held = state.doc_sessions.path_locks().lock(&session.path).await;
+    let Ok(held) = state
+        .gate
+        .admit(
+            crate::path_gate::Op::Write,
+            vec![session.path.clone()],
+            None,
+        )
+        .await
+    else {
+        return Some(crate::error::path_busy_response());
+    };
     if editors_closing(state) {
         return Some(editors_frozen_response("write"));
     }
@@ -4583,11 +4617,17 @@ pub async fn api_create_file(
         Err(error) => return err_from(&error),
     };
     crate::routes::run_to_end("create file", async move {
-        let _paths =
-            match MutationPaths::acquire(&state, &workspace, std::slice::from_ref(&path)).await {
-                Ok(paths) => paths,
-                Err(error) => return err_from(&error),
-            };
+        let _paths = match MutationPaths::acquire(
+            &state,
+            &workspace,
+            crate::path_gate::Op::Create,
+            std::slice::from_ref(&path),
+        )
+        .await
+        {
+            Ok(paths) => paths,
+            Err(refusal) => return refusal,
+        };
         if editors_closing(&state) {
             return editors_frozen_response("create");
         }
@@ -5444,6 +5484,7 @@ fn upload_admission_failure(rel: &str, error: crate::doc_sessions::UploadAdmitEr
 
     match error {
         UploadAdmitError::Disk(error) => workspace_upload_refusal(rel, &error),
+        UploadAdmitError::Busy => crate::error::path_busy_response(),
         UploadAdmitError::Load(error @ AttachError::RecordTooLarge) => {
             err(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
         }
@@ -7166,7 +7207,7 @@ mod write_tests {
         path: &str,
         stream: bool,
     ) -> (serde_json::Value, String) {
-        let response = api_read_file(
+        let response = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath(format!("./{path}")),
             Query(ReadFileQuery {
@@ -7174,7 +7215,7 @@ mod write_tests {
                 ..Default::default()
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -7361,12 +7402,12 @@ mod write_tests {
             );
             let large = text.len() as u64 > chan_workspace::TEXT_WRITE_LIMIT;
             if large {
-                let response = api_read_file(
+                let response = crate::path_gate::top_level(api_read_file(
                     State(state.clone()),
                     AxumPath(path.into()),
                     Query(ReadFileQuery::default()),
                     HeaderMap::new(),
-                )
+                ))
                 .await;
                 assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             }
@@ -7376,7 +7417,7 @@ mod write_tests {
                 &ws.root().join(path),
                 move || {
                     let _ =
-                        seen.send((session.path_locks().users(path), session.has_read_pin(path)));
+                        seen.send((session.gate().test_users(path), session.has_read_pin(path)));
                     Ok(())
                 },
             );
@@ -7389,7 +7430,7 @@ mod write_tests {
             let reading = tokio::spawn(async move { disk_get(&app, path, true).await });
             assert!(held.entered(), "stream never reached its metadata send");
             assert_eq!(checked.try_recv().unwrap(), (1, true));
-            assert_eq!(state.doc_sessions.path_locks().users(path), 0);
+            assert_eq!(state.gate.test_users(path), 0);
             assert!(!state.doc_sessions.has_read_pin(path));
 
             // Replace the file through the session and reap it before the
@@ -7663,12 +7704,12 @@ mod write_tests {
         let (_cfg, root, state) = super::doc_divert_tests::divert_app();
         let mut headers = HeaderMap::new();
         headers.insert("x-chan-export-job", "win-retired".parse().unwrap());
-        let response = super::api_upload_file(
+        let response = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             headers,
             upload_multipart("retired-export", "", "late.pdf", "%PDF-late").await,
-        )
+        ))
         .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(!root.path().join("late.pdf").exists());
@@ -7680,12 +7721,12 @@ mod write_tests {
         let (id, _reply, _progress) = state.window_bus.register_export("active.pdf".into());
         let mut headers = HeaderMap::new();
         headers.insert("x-chan-export-job", id.parse().unwrap());
-        let accepted = super::api_upload_file(
+        let accepted = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             headers.clone(),
             upload_multipart("active-export", "", "active.pdf", "%PDF-current").await,
-        )
+        ))
         .await;
         assert_eq!(accepted.status(), StatusCode::OK);
         assert_eq!(
@@ -7693,12 +7734,12 @@ mod write_tests {
             b"%PDF-current"
         );
         assert!(state.window_bus.retire_export(&id).await);
-        let late = super::api_upload_file(
+        let late = crate::path_gate::top_level(super::api_upload_file(
             State(state),
             Query(super::UploadRootQuery::default()),
             headers,
             upload_multipart("late-export", "", "late.pdf", "%PDF-late").await,
-        )
+        ))
         .await;
         assert_eq!(late.status(), StatusCode::NOT_FOUND);
         assert!(!root.path().join("late.pdf").exists());
@@ -7710,12 +7751,12 @@ mod write_tests {
         let (id, _reply, _progress) = state.window_bus.register_export("/slash.pdf".into());
         let mut headers = HeaderMap::new();
         headers.insert("x-chan-export-job", id.parse().unwrap());
-        let response = super::api_upload_file(
+        let response = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             headers,
             upload_multipart("slash-export", "", "slash.pdf", "%PDF-current").await,
-        )
+        ))
         .await;
         assert_eq!(
             response.status(),
@@ -7780,12 +7821,12 @@ mod write_tests {
             super::doc_divert_tests::divert_app_with_tenant(lane.tenant(), None);
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&saturator);
 
-        let refused = super::api_upload_file(
+        let refused = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             HeaderMap::new(),
             upload_multipart("refused-upload", "", "declined.bin", "payload").await,
-        )
+        ))
         .await;
         assert_eq!(
             refused.status(),
@@ -7812,12 +7853,12 @@ mod write_tests {
             let _ = job.outcome().await;
         }
 
-        let admitted = super::api_upload_file(
+        let admitted = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             HeaderMap::new(),
             upload_multipart("admitted-upload", "", "admitted.bin", "payload").await,
-        )
+        ))
         .await;
         assert_eq!(
             admitted.status(),
@@ -7896,7 +7937,7 @@ mod write_tests {
                 ..Default::default()
             })
         };
-        let copied = api_fs_transfer(
+        let copied = crate::path_gate::top_level(api_fs_transfer(
             State(state.clone()),
             window(),
             HeaderMap::new(),
@@ -7906,7 +7947,7 @@ mod write_tests {
                 dest_dir: "dest".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(copied.status(), StatusCode::OK);
         assert_eq!(
@@ -7914,7 +7955,7 @@ mod write_tests {
             SelfWriteOrigin::Window("w-1".into()),
             "copy created path named no window"
         );
-        let moved = api_fs_transfer(
+        let moved = crate::path_gate::top_level(api_fs_transfer(
             State(state.clone()),
             window(),
             HeaderMap::new(),
@@ -7924,7 +7965,7 @@ mod write_tests {
                 dest_dir: "dest".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(moved.status(), StatusCode::OK);
         assert_eq!(
@@ -7955,7 +7996,7 @@ mod write_tests {
 
         let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&saturator);
 
-        let copied = super::api_fs_transfer(
+        let copied = crate::path_gate::top_level(super::api_fs_transfer(
             State(Arc::clone(&state)),
             Query(MutationWindowQuery::default()),
             HeaderMap::new(),
@@ -7965,7 +8006,7 @@ mod write_tests {
                 dest_dir: "dest".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(
             copied.status(),
@@ -7977,7 +8018,7 @@ mod write_tests {
             "a refused copy must not have written anything"
         );
 
-        let moved = super::api_fs_transfer(
+        let moved = crate::path_gate::top_level(super::api_fs_transfer(
             State(Arc::clone(&state)),
             Query(MutationWindowQuery::default()),
             HeaderMap::new(),
@@ -7987,7 +8028,7 @@ mod write_tests {
                 dest_dir: "dest".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(
             moved.status(),
@@ -8019,12 +8060,12 @@ mod write_tests {
         let (_cfg, root, state) =
             super::doc_divert_tests::divert_app_with_tenant(lane.tenant(), Some(CAP));
 
-        let exact = super::api_upload_file(
+        let exact = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             HeaderMap::new(),
             upload_multipart("cap-exact", "", "exact.bin", &"z".repeat(CAP as usize)).await,
-        )
+        ))
         .await;
         assert_eq!(
             exact.status(),
@@ -8038,12 +8079,12 @@ mod write_tests {
             CAP
         );
 
-        let over = super::api_upload_file(
+        let over = crate::path_gate::top_level(super::api_upload_file(
             State(Arc::clone(&state)),
             Query(super::UploadRootQuery::default()),
             HeaderMap::new(),
             upload_multipart("cap-over", "", "over.bin", &"z".repeat(CAP as usize + 1)).await,
-        )
+        ))
         .await;
         assert_eq!(
             over.status(),
@@ -8090,7 +8131,7 @@ mod write_tests {
             targets
         };
         let before = descriptors();
-        let response = super::api_fs_transfer(
+        let response = crate::path_gate::top_level(super::api_fs_transfer(
             State(state),
             Query(MutationWindowQuery::default()),
             HeaderMap::new(),
@@ -8100,7 +8141,7 @@ mod write_tests {
                 dest_dir: "dest".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(
             response.status(),
@@ -9519,12 +9560,14 @@ mod write_tests {
         one_blocking_thread_runtime().block_on(async {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
             std::fs::write(root.path().join("note.md"), "hello").unwrap();
-            let response = crate::state::test_support::assert_uses_blocking_pool(api_read_file(
-                State(state),
-                AxumPath("note.md".to_string()),
-                Query(ReadFileQuery::default()),
-                HeaderMap::new(),
-            ))
+            let response = crate::state::test_support::assert_uses_blocking_pool(
+                crate::path_gate::top_level(api_read_file(
+                    State(state),
+                    AxumPath("note.md".to_string()),
+                    Query(ReadFileQuery::default()),
+                    HeaderMap::new(),
+                )),
+            )
             .await;
             assert_eq!(response.status(), StatusCode::OK);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -9599,7 +9642,7 @@ mod write_tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
 
-            let download = api_read_file(
+            let download = crate::path_gate::top_level(api_read_file(
                 State(state),
                 AxumPath("late.bin".to_string()),
                 Query(ReadFileQuery {
@@ -9607,7 +9650,7 @@ mod write_tests {
                     ..ReadFileQuery::default()
                 }),
                 HeaderMap::new(),
-            );
+            ));
             tokio::pin!(download);
             assert!(
                 download.as_mut().now_or_never().is_none(),
@@ -9682,7 +9725,7 @@ mod write_tests {
         };
         let origin = |path: &str| state.self_writes.origin(path);
 
-        let created = api_create_file(
+        let created = crate::path_gate::top_level(api_create_file(
             State(state.clone()),
             window(),
             Json(CreateBody {
@@ -9691,7 +9734,7 @@ mod write_tests {
                 content: Some("x".into()),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(created.status(), StatusCode::CREATED);
         assert_eq!(
@@ -9700,7 +9743,7 @@ mod write_tests {
             "create named no window"
         );
 
-        let plain = api_create_file(
+        let plain = crate::path_gate::top_level(api_create_file(
             State(state.clone()),
             Query(MutationWindowQuery::default()),
             Json(CreateBody {
@@ -9709,7 +9752,7 @@ mod write_tests {
                 content: Some("x".into()),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(plain.status(), StatusCode::CREATED);
         assert_eq!(
@@ -9717,14 +9760,14 @@ mod write_tests {
             SelfWriteOrigin::Windowless,
             "fixture: the delete target already named a window"
         );
-        let deleted = api_delete_file(
+        let deleted = crate::path_gate::top_level(api_delete_file(
             State(state.clone()),
             Query(DeleteFileQuery {
                 w: Some("w-1".into()),
                 ..Default::default()
             }),
             AxumPath("plain_delete.md".into()),
-        )
+        ))
         .await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         assert_eq!(
@@ -9739,7 +9782,7 @@ mod write_tests {
             .write_text("src.md", "see [target](./old.md) for context\n")
             .unwrap();
         workspace.reindex(None).unwrap();
-        let moved = api_move(
+        let moved = crate::path_gate::top_level(api_move(
             State(state.clone()),
             window(),
             Json(MoveBody {
@@ -9747,7 +9790,7 @@ mod write_tests {
                 to: "new.md".into(),
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(moved.status(), StatusCode::OK);
         assert_eq!(
@@ -9767,7 +9810,7 @@ mod write_tests {
         );
         assert!(root.path().join("new.md").exists());
 
-        let no_window = api_create_file(
+        let no_window = crate::path_gate::top_level(api_create_file(
             State(state.clone()),
             Query(MutationWindowQuery {
                 w: Some("  ".into()),
@@ -9779,7 +9822,7 @@ mod write_tests {
                 content: None,
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(no_window.status(), StatusCode::CREATED);
         assert_eq!(
@@ -9787,7 +9830,7 @@ mod write_tests {
             SelfWriteOrigin::Windowless,
             "no window became a writer"
         );
-        let omitted = api_create_file(
+        let omitted = crate::path_gate::top_level(api_create_file(
             State(state.clone()),
             Query(MutationWindowQuery::default()),
             Json(CreateBody {
@@ -9796,7 +9839,7 @@ mod write_tests {
                 content: None,
                 tag: Default::default(),
             }),
-        )
+        ))
         .await;
         assert_eq!(omitted.status(), StatusCode::CREATED);
         assert_eq!(
@@ -9814,7 +9857,7 @@ mod write_tests {
             let (_cfg, root, state) = super::doc_divert_tests::divert_app();
             std::fs::write(root.path().join("taken.md"), "x").unwrap();
 
-            let response = api_create_file(
+            let response = crate::path_gate::top_level(api_create_file(
                 State(state.clone()),
                 Query(MutationWindowQuery::default()),
                 Json(CreateBody {
@@ -9823,21 +9866,21 @@ mod write_tests {
                     content: Some("y".to_string()),
                     tag: Default::default(),
                 }),
-            )
+            ))
             .await;
             assert!(!response.status().is_success());
             assert!(!state.self_writes.should_suppress("taken.md"), "create");
 
-            let response = api_delete_file(
+            let response = crate::path_gate::top_level(api_delete_file(
                 State(state.clone()),
                 Query(DeleteFileQuery::default()),
                 AxumPath("missing.md".to_string()),
-            )
+            ))
             .await;
             assert!(!response.status().is_success());
             assert!(!state.self_writes.should_suppress("missing.md"), "delete");
 
-            let response = api_move(
+            let response = crate::path_gate::top_level(api_move(
                 State(state.clone()),
                 Query(MutationWindowQuery::default()),
                 Json(MoveBody {
@@ -9845,7 +9888,7 @@ mod write_tests {
                     to: "elsewhere.md".to_string(),
                     tag: Default::default(),
                 }),
-            )
+            ))
             .await;
             assert!(!response.status().is_success());
             assert!(!state.self_writes.should_suppress("absent.md"), "move from");
@@ -9864,16 +9907,18 @@ mod write_tests {
             // publication. Observe the thread at publication itself.
             let path = "created-on-the-pool.md";
             let worked = crate::collab_sessions::worked_on::watch(path);
-            let response = crate::state::test_support::assert_uses_blocking_pool(api_create_file(
-                State(state),
-                Query(MutationWindowQuery::default()),
-                Json(CreateBody {
-                    path: path.to_string(),
-                    is_dir: false,
-                    content: Some("made".to_string()),
-                    tag: Default::default(),
-                }),
-            ))
+            let response = crate::state::test_support::assert_uses_blocking_pool(
+                crate::path_gate::top_level(api_create_file(
+                    State(state),
+                    Query(MutationWindowQuery::default()),
+                    Json(CreateBody {
+                        path: path.to_string(),
+                        is_dir: false,
+                        content: Some("made".to_string()),
+                        tag: Default::default(),
+                    }),
+                )),
+            )
             .await;
             assert_eq!(response.status(), StatusCode::CREATED);
             assert_ne!(worked.try_recv().unwrap(), std::thread::current().id());
@@ -9892,11 +9937,13 @@ mod write_tests {
             let worked = crate::collab_sessions::worked_on::watch(path);
             let doomed = root.path().join(path);
             std::fs::write(&doomed, "x").unwrap();
-            let response = crate::state::test_support::assert_uses_blocking_pool(api_delete_file(
-                State(state),
-                Query(DeleteFileQuery::default()),
-                AxumPath(path.to_string()),
-            ))
+            let response = crate::state::test_support::assert_uses_blocking_pool(
+                crate::path_gate::top_level(api_delete_file(
+                    State(state),
+                    Query(DeleteFileQuery::default()),
+                    AxumPath(path.to_string()),
+                )),
+            )
             .await;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             assert_ne!(worked.try_recv().unwrap(), std::thread::current().id());
@@ -10192,10 +10239,16 @@ async fn delete_file(
     path: String,
     query: DeleteFileQuery,
 ) -> Response {
-    let paths = match MutationPaths::acquire(&state, &workspace, std::slice::from_ref(&path)).await
+    let paths = match MutationPaths::acquire(
+        &state,
+        &workspace,
+        crate::path_gate::Op::Delete,
+        std::slice::from_ref(&path),
+    )
+    .await
     {
         Ok(paths) => paths,
-        Err(error) => return err_from(&error),
+        Err(refusal) => return refusal,
     };
     if editors_closing(&state) {
         return editors_frozen_response("delete");
@@ -10311,12 +10364,13 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
-/// Exact guards serialize existing writers. The prefix claim keeps a new
-/// admission from adding a descendant after the final inventory check.
+/// The path gate's lease on the exact keys serializes existing writers. The
+/// prefix claim, raised in the gate's fences, keeps a new admission from
+/// adding a descendant after the final inventory check.
 struct MutationPaths {
     keys: Vec<String>,
     _claim: crate::doc_sessions::Claim,
-    _guards: Vec<crate::path_locks::PathGuard>,
+    _lease: crate::path_gate::Lease,
 }
 
 impl MutationPaths {
@@ -10331,33 +10385,44 @@ impl MutationPaths {
         paths
     }
 
+    /// Admit `op` to the keys of `prefixes` and claim them. A claimant, or a
+    /// set that changed under the keys, lets go of everything and the gate
+    /// tries again, every 10 ms until the admission's deadline: then 503
+    /// `path_busy`. An inventory error answers as the workspace error.
     async fn acquire(
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
+        op: crate::path_gate::Op,
         prefixes: &[String],
-    ) -> chan_workspace::Result<Self> {
+    ) -> Result<Self, Response> {
         let docs = &state.doc_sessions;
         docs.ensure_inventory(workspace).await;
-        loop {
+        let plan = || {
             let indexed = docs.indexed_paths(prefixes)?;
-            let keys = Self::keys(state, prefixes, &indexed);
-            let mut guards = Vec::with_capacity(keys.len());
-            for path in &keys {
-                guards.push(docs.path_locks().lock(path).await);
+            Ok(Self::keys(state, prefixes, &indexed))
+        };
+        let claim = |keys: &[String]| {
+            let indexed = docs.indexed_paths(prefixes)?;
+            if keys != Self::keys(state, prefixes, &indexed) {
+                return Ok(None);
             }
-            if let Some(claim) = docs.try_claim(prefixes, &indexed)? {
-                let checked = docs.indexed_paths(prefixes)?;
-                if indexed == checked && keys == Self::keys(state, prefixes, &checked) {
-                    return Ok(Self {
-                        keys,
-                        _claim: claim,
-                        _guards: guards,
-                    });
-                }
-            }
-            // A claimant or a changed set can need an earlier exact lock.
-            drop(guards);
-            tokio::task::yield_now().await;
+            let Some(claim) = docs.try_claim(prefixes, &indexed)? else {
+                return Ok(None);
+            };
+            let checked = docs.indexed_paths(prefixes)?;
+            Ok(
+                (indexed == checked && keys == Self::keys(state, prefixes, &checked))
+                    .then(|| (claim, keys.to_vec())),
+            )
+        };
+        match state.gate.admit_fenced(op, None, plan, claim).await {
+            Ok((lease, (claim, keys))) => Ok(Self {
+                keys,
+                _claim: claim,
+                _lease: lease,
+            }),
+            Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
+            Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
         }
     }
 
@@ -10632,11 +10697,17 @@ pub async fn api_move(
         (Err(error), _) | (_, Err(error)) => return err_from(&error),
     };
     crate::routes::run_to_end("move", async move {
-        let paths =
-            match MutationPaths::acquire(&state, &workspace, &[from.clone(), to.clone()]).await {
-                Ok(paths) => paths,
-                Err(error) => return err_from(&error),
-            };
+        let paths = match MutationPaths::acquire(
+            &state,
+            &workspace,
+            crate::path_gate::Op::Move,
+            &[from.clone(), to.clone()],
+        )
+        .await
+        {
+            Ok(paths) => paths,
+            Err(refusal) => return refusal,
+        };
         let destination = match run_blocking("plan move", {
             let workspace = Arc::clone(&workspace);
             let (from, to) = (from.clone(), to.clone());
@@ -11027,9 +11098,9 @@ impl TransferPlan {
             }
             prefixes.sort();
             prefixes.dedup();
-            let paths = MutationPaths::acquire(state, workspace, &prefixes)
-                .await
-                .map_err(|error| err_from(&error))?;
+            let paths =
+                MutationPaths::acquire(state, workspace, crate::path_gate::Op::Transfer, &prefixes)
+                    .await?;
             let checked = Self::resolve_async(workspace, body).await?;
             if &checked == planned {
                 return Ok((checked, paths));
@@ -11614,7 +11685,7 @@ mod doc_divert_tests {
                     let attach = {
                         let state = state.clone();
                         let workspace = workspace.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::path_gate::top_level(async move {
                             if path.ends_with(".excalidraw") {
                                 state
                                     .scene_sessions
@@ -11630,7 +11701,7 @@ mod doc_divert_tests {
                                     .map(drop)
                                     .map_err(|error| error.to_string())
                             }
-                        })
+                        }))
                     };
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     drop(bodies);
@@ -11883,7 +11954,13 @@ mod doc_divert_tests {
                 .await
                 .unwrap();
             let query = serde_json::from_value(serde_json::json!({ "w": "w-1" })).unwrap();
-            super::api_upload_file(State(state), Query(query), HeaderMap::new(), multipart).await
+            crate::path_gate::top_level(super::api_upload_file(
+                State(state),
+                Query(query),
+                HeaderMap::new(),
+                multipart,
+            ))
+            .await
         }
 
         let (_cfg, root, state) = divert_app();
@@ -12741,7 +12818,7 @@ mod doc_divert_tests {
         expected_mtime_ns: Option<String>,
         authority_version: Option<u64>,
     ) -> axum::response::Response {
-        api_write_file_raw(
+        crate::path_gate::top_level(api_write_file_raw(
             state,
             path,
             Query(WriteFileQuery {
@@ -12751,7 +12828,7 @@ mod doc_divert_tests {
                 ..WriteFileQuery::default()
             }),
             body,
-        )
+        ))
         .await
     }
 
@@ -12776,7 +12853,7 @@ mod doc_divert_tests {
         let authority_epoch = view
             .filter(|_| body.expected_mtime.is_some() || body.expected_mtime_ns.is_some())
             .and_then(|view| view.epoch);
-        api_write_file_raw(
+        crate::path_gate::top_level(api_write_file_raw(
             state,
             path,
             Query(WriteFileQuery {
@@ -12787,7 +12864,7 @@ mod doc_divert_tests {
                 ..WriteFileQuery::default()
             }),
             Body::from(body.content),
-        )
+        ))
         .await
     }
 
@@ -12883,12 +12960,12 @@ mod doc_divert_tests {
         )
         .unwrap();
 
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state),
             AxumPath("active.svg".to_string()),
             Query(ReadFileQuery::default()),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -12934,7 +13011,7 @@ mod doc_divert_tests {
         let authority_version = handle.session().http_write_view().authority_version;
 
         // Plain JSON: authority text under the session token.
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("n.md".to_string()),
             Query(ReadFileQuery {
@@ -12945,7 +13022,7 @@ mod doc_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
@@ -12957,7 +13034,7 @@ mod doc_divert_tests {
 
         // Stream: Meta + ONE Chunk + Done, same token, same text; the
         // shape is indistinguishable from the disk stream.
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("n.md".to_string()),
             Query(ReadFileQuery {
@@ -12968,7 +13045,7 @@ mod doc_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -12988,7 +13065,7 @@ mod doc_divert_tests {
         assert_eq!(lines[2]["type"], "done");
 
         // Download: raw authority bytes with attachment headers.
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("n.md".to_string()),
             Query(ReadFileQuery {
@@ -12999,7 +13076,7 @@ mod doc_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::CONTENT_DISPOSITION).is_some());
@@ -13054,7 +13131,7 @@ mod doc_divert_tests {
         ] {
             std::fs::write(root.path().join(path), content).unwrap();
 
-            let resp = api_read_file(
+            let resp = crate::path_gate::top_level(api_read_file(
                 State(state.clone()),
                 AxumPath(path.to_string()),
                 Query(ReadFileQuery {
@@ -13065,7 +13142,7 @@ mod doc_divert_tests {
                     draft_id: None,
                 }),
                 HeaderMap::new(),
-            )
+            ))
             .await;
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             let headers = resp.headers().clone();
@@ -13112,7 +13189,7 @@ mod doc_divert_tests {
         std::fs::create_dir(&tree).unwrap();
         std::fs::write(tree.join("a.txt"), b"a").unwrap();
 
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state),
             AxumPath("tree.html".to_string()),
             Query(ReadFileQuery {
@@ -13123,7 +13200,7 @@ mod doc_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
@@ -13215,7 +13292,7 @@ mod doc_divert_tests {
                 .await
                 .unwrap();
 
-            let resp = api_read_file(
+            let resp = crate::path_gate::top_level(api_read_file(
                 State(state.clone()),
                 AxumPath(path.to_string()),
                 Query(ReadFileQuery {
@@ -13226,7 +13303,7 @@ mod doc_divert_tests {
                     draft_id: None,
                 }),
                 HeaderMap::new(),
-            )
+            ))
             .await;
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             let headers = resp.headers().clone();
@@ -13822,18 +13899,18 @@ mod doc_divert_tests {
         let conflict_token = stat.mtime_ns.expect("conflicting disk token");
         let authority_version = session.http_read_view().authority_version;
 
-        let get = api_read_file(
+        let get = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("n.md".into()),
             Query(ReadFileQuery::default()),
             HeaderMap::new(),
-        )
+        ))
         .await;
         let get_body = body_json(get).await;
         assert_eq!(get_body["authority_version"], authority_version);
         assert_eq!(get_body["disk_conflicted"], true);
 
-        let stream = api_read_file(
+        let stream = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("n.md".into()),
             Query(ReadFileQuery {
@@ -13844,7 +13921,7 @@ mod doc_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         let stream_bytes = to_bytes(stream.into_body(), usize::MAX).await.unwrap();
         let first: Value = serde_json::from_str(
@@ -14347,6 +14424,138 @@ mod doc_divert_tests {
             .next()
             .unwrap_or("null");
         (status, serde_json::from_str(first).unwrap_or(Value::Null))
+    }
+
+    /// One request through the tenant's router: its status, its
+    /// `Retry-After` header and its JSON body.
+    async fn answered(
+        state: &Arc<AppState>,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, Option<String>, Value) {
+        let response = crate::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .map(|value| value.to_str().unwrap().to_string());
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The answer of a request the path gate did not admit in time.
+    fn path_busy() -> (StatusCode, Option<String>, Value) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            serde_json::json!({"error": "path busy", "code": "path_busy"}),
+        )
+    }
+
+    /// While an admission holds a path past the deadline, a read of it, a
+    /// write its session would take, a create at it and a sync of it answer
+    /// 503 `path_busy` with `Retry-After: 1` at the deadline, and neither the
+    /// file nor the session's text changes. Once it lets go they pass.
+    #[tokio::test(start_paused = true)]
+    async fn requests_on_a_held_path_answer_path_busy_and_change_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let held = crate::path_gate::top_level(state.gate.admit(
+            crate::path_gate::Op::Attach,
+            vec!["a.md".to_owned(), "new.md".to_owned()],
+            None,
+        ))
+        .await
+        .expect("the test holds the paths");
+        let sync = serde_json::json!({"path": "a.md", "w": "w2", "client": "c1"}).to_string();
+        for (method, uri, body) in [
+            ("GET", "/api/fs/a.md", ""),
+            ("PUT", "/api/fs/a.md", "two\n"),
+            ("POST", "/api/fs", r#"{"path":"new.md","is_dir":false}"#),
+            ("POST", "/api/doc/sync", sync.as_str()),
+        ] {
+            let start = tokio::time::Instant::now();
+            let answer = answered(&state, method, uri, body).await;
+            assert_eq!(answer, path_busy(), "{method} {uri}");
+            assert_eq!(
+                start.elapsed(),
+                crate::path_gate::ADMISSION_WAIT,
+                "{method} {uri}"
+            );
+        }
+        assert_eq!(workspace.read_text("a.md").unwrap(), "one\n");
+        assert!(!workspace.try_exists("new.md").unwrap());
+        assert_eq!(page.session().http_read_view().content, "one\n");
+        assert_eq!(
+            page.session().attach_count(),
+            1,
+            "the sync attached nothing"
+        );
+
+        drop(held);
+        let (status, _, _) = answered(&state, "GET", "/api/fs/a.md", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"new.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    /// A delete whose path a standing prefix claim covers tries again on the
+    /// gate's cadence and answers 503 `path_busy` at the admission's
+    /// deadline after a bounded number of attempts, deleting nothing; once
+    /// the claim drops, it deletes.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_under_a_standing_claim_answers_path_busy_on_a_paced_retry() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("notes/a.md", "one\n").unwrap();
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let prefixes = ["notes".to_owned()];
+        let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+        let claim = state
+            .doc_sessions
+            .try_claim(&prefixes, &planned)
+            .unwrap()
+            .expect("the test claims the folder");
+        let (start, before) = (tokio::time::Instant::now(), state.gate.test_attempts());
+        let answer = answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
+        assert_eq!(answer, path_busy());
+        assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+        let made = state.gate.test_attempts() - before;
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+        assert!(workspace.try_exists("notes/a.md").unwrap());
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+
+        drop(claim);
+        let (status, _, _) = answered(&state, "DELETE", "/api/fs/notes/a.md", "").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!workspace.try_exists("notes/a.md").unwrap());
     }
 
     /// A document session over `n.md` holding `text`, with its snapshot
@@ -17094,7 +17303,7 @@ mod scene_divert_tests {
         let token = handle.session().token().expect("seeded token");
         let authority_version = handle.session().http_read_view().authority_version;
 
-        let resp = api_read_file(
+        let resp = crate::path_gate::top_level(api_read_file(
             State(state.clone()),
             AxumPath("b.excalidraw".to_string()),
             Query(ReadFileQuery {
@@ -17105,7 +17314,7 @@ mod scene_divert_tests {
                 draft_id: None,
             }),
             HeaderMap::new(),
-        )
+        ))
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
@@ -17774,12 +17983,12 @@ mod text_safety_tests {
         futures::channel::mpsc::Sender<Result<Bytes, Infallible>>,
     ) {
         let (body, rx) = futures::channel::mpsc::channel::<Result<Bytes, Infallible>>(1);
-        let put = tokio::spawn(super::api_write_file(
+        let put = tokio::spawn(crate::path_gate::top_level(super::api_write_file(
             State(state.clone()),
             AxumPath(path.to_string()),
             crate::extract::Query(query),
             Body::from_stream(rx),
-        ));
+        )));
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -18520,7 +18729,7 @@ mod text_safety_tests {
         removing.abort();
         let _ = removing.await;
         assert!(!workspace.try_exists("notes").unwrap());
-        assert_eq!(docs.path_locks().users("notes/a.md"), 1);
+        assert_eq!(docs.gate().test_users("notes/a.md"), 1);
         let mut pending = std::pin::pin!(docs.http_read("notes/new.md"));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("notes/new.md"));
@@ -19140,9 +19349,8 @@ mod text_safety_tests {
             state.doc_sessions.load_recoveries(&workspace).await;
             workspace.remove("to/a copy.md").unwrap();
             workspace.write_text("a.md", "same").unwrap();
-            let locks = state.doc_sessions.path_locks();
-            let taken = locks.lock("to/a.md").await;
-            let _skipped = locks.lock("to/skip.md").await;
+            let taken = state.gate.test_hold_key("to/a.md").await;
+            let _skipped = state.gate.test_hold_key("to/skip.md").await;
             let request = tokio::spawn({
                 let state = Arc::clone(&state);
                 let sources = if op == "move" {
@@ -19155,7 +19363,7 @@ mod text_safety_tests {
             });
             let deadline = std::time::Duration::from_secs(10);
             tokio::time::timeout(deadline, async {
-                while locks.users("to/a.md") < 2 {
+                while state.gate.test_users("to/a.md") < 2 {
                     assert!(
                         !request.is_finished(),
                         "did not wait for the first destination"
@@ -19322,14 +19530,14 @@ mod text_safety_tests {
         let docs = &state.doc_sessions;
         assert_eq!(destination(), None);
         assert!(source().is_some());
-        assert_eq!(docs.path_locks().users("to/sub/a.md"), 1);
+        assert_eq!(docs.gate().test_users("to/sub/a.md"), 1);
         let mut pending_source = std::pin::pin!(docs.http_read("from/new.md"));
         assert!(futures::poll!(&mut pending_source).is_pending());
         assert!(!docs.has_read_pin("from/new.md"));
         let mut pending = std::pin::pin!(docs.http_read("to/new.md"));
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!docs.has_read_pin("to/new.md"));
-        assert_eq!(docs.path_locks().users("from/sub/a.md"), 1);
+        assert_eq!(docs.gate().test_users("from/sub/a.md"), 1);
         let mut sibling = std::pin::pin!(docs.http_read("together/new.md"));
         assert!(futures::poll!(&mut sibling).is_ready());
         assert!(held.release_and_end());
@@ -20144,7 +20352,7 @@ mod text_safety_tests {
             });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut waited = true;
-            while state.doc_sessions.path_locks().users("a.md") < 2 {
+            while state.gate.test_users("a.md") < 2 {
                 if write.is_finished() || std::time::Instant::now() >= deadline {
                     waited = false;
                     break;
@@ -20554,12 +20762,12 @@ mod text_safety_tests {
     const SPELLINGS: [&str; 4] = ["notes/./n.md", "notes//n.md", "/notes/n.md", "./notes/n.md"];
 
     async fn read_query(state: &Arc<AppState>, path: &str) -> (StatusCode, Value) {
-        let response = super::api_read_file(
+        let response = crate::path_gate::top_level(super::api_read_file(
             State(state.clone()),
             AxumPath(path.to_string()),
             crate::extract::Query(super::ReadFileQuery::default()),
             axum::http::HeaderMap::new(),
-        )
+        ))
         .await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -20616,12 +20824,12 @@ mod text_safety_tests {
         // Reload from disk resolves in every session state; a path with no
         // session is answered 404.
         for spelling in SPELLINGS {
-            let resolved = super::api_resolve_session_conflict(
+            let resolved = crate::path_gate::top_level(super::api_resolve_session_conflict(
                 State(state.clone()),
                 crate::extract::Json(
                     serde_json::from_value(json!({"path": spelling, "action": "reload"})).unwrap(),
                 ),
-            )
+            ))
             .await;
             assert_eq!(
                 resolved.status(),
@@ -20997,14 +21205,14 @@ mod text_safety_tests {
     async fn a_version_only_write_looks_at_its_path_under_the_paths_lock() {
         let (_cfg, root, state) = divert_app();
         let (page, mut frames, epoch) = session_with_no_file_time(&state, root.path()).await;
-        let held = state.doc_sessions.path_locks().lock("n.md").await;
+        let held = state.gate.test_hold_key("n.md").await;
         let write = tokio::spawn({
             let state = Arc::clone(&state);
             let uri = format!("/api/fs/n.md?authority_version=1&authority_epoch={epoch}");
             async move { http(&state, "PUT", &uri, "mine").await }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while state.doc_sessions.path_locks().users("n.md") < 2 {
+        while state.gate.test_users("n.md") < 2 {
             assert!(
                 !write.is_finished(),
                 "the write was answered without waiting for the path's lock"
@@ -23622,7 +23830,7 @@ mod text_safety_tests {
                     let attach = {
                         let state = state.clone();
                         let workspace = workspace.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::path_gate::top_level(async move {
                             if drawing {
                                 state
                                     .scene_sessions
@@ -23638,7 +23846,7 @@ mod text_safety_tests {
                                     .map(drop)
                                     .map_err(|error| error.to_string())
                             }
-                        })
+                        }))
                     };
                     tokio::time::timeout(std::time::Duration::from_secs(10), entered)
                         .await
@@ -24332,7 +24540,7 @@ mod text_safety_tests {
                     // The first write names no file token, so it waits for
                     // the path's lock, which this write holds, before a
                     // session judges it.
-                    let locks = Arc::clone(state.doc_sessions.path_locks());
+                    let locks = Arc::clone(&state.gate);
                     super::after_preflight_hold::set(
                         workspace.root(),
                         path,
@@ -24344,7 +24552,7 @@ mod text_safety_tests {
                             drop(tx);
                             *took.lock().unwrap() = runtime.block_on(took_or_judged(
                                 is_removed,
-                                || locks.users(path) > 1,
+                                || locks.test_users(path) > 1,
                                 judged,
                             ));
                         }),
@@ -25087,7 +25295,7 @@ mod workspace_upload_ordering_tests {
         }
 
         fn users(&self, key: &str) -> usize {
-            self.state.doc_sessions.path_locks().users(key)
+            self.state.gate.test_users(key)
         }
 
         fn export(&self, out: &str) -> (String, Arc<ExportJob>) {
@@ -25149,12 +25357,12 @@ mod workspace_upload_ordering_tests {
             let state = Arc::clone(state);
             let answer = tokio::spawn(async move {
                 let multipart = Multipart::from_request(request, &()).await.unwrap();
-                super::api_upload_file(
+                crate::path_gate::top_level(super::api_upload_file(
                     State(state),
                     Query(super::UploadRootQuery::default()),
                     headers,
                     multipart,
-                )
+                ))
                 .await
             });
             Self {
@@ -25644,7 +25852,7 @@ mod workspace_upload_ordering_tests {
             ("notes//a.md", "two\n"),
             ("./notes/a.md", "three\n"),
         ] {
-            let held = fx.state.doc_sessions.path_locks().lock("notes/a.md").await;
+            let held = fx.state.gate.test_hold_key("notes/a.md").await;
             let mut upload = Upload::start(&fx.state, Target::Replace(spelling), HeaderMap::new());
             upload.finish(text.as_bytes());
             until(
@@ -25837,7 +26045,7 @@ mod workspace_upload_ordering_tests {
 
         let fx = Fixture::new();
         std::fs::write(fx.path("a.md"), "original\n").unwrap();
-        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let held = fx.state.gate.test_hold_key("a.md").await;
         let mut one = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         one.finish(b"one\n");
         let mut two = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
@@ -26099,7 +26307,7 @@ mod workspace_upload_ordering_tests {
 
         // Another file with the judged file's bytes and time takes the name
         // while the upload waits for the path's lock.
-        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let held = fx.state.gate.test_hold_key("a.md").await;
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.finish(b"mine\n");
         until("the upload never waited for the path's lock", || {
@@ -26243,7 +26451,7 @@ mod workspace_upload_ordering_tests {
                 let (handle, _frames) = page(&fx, REL).await;
                 let session = Arc::clone(handle.session());
                 let path_held = match claimed {
-                    false => Some(fx.state.doc_sessions.path_locks().lock(REL).await),
+                    false => Some(fx.state.gate.test_hold_key(REL).await),
                     true => None,
                 };
                 let io_held = match claimed {
@@ -26774,7 +26982,7 @@ mod workspace_upload_ordering_tests {
         workspace.write_text("a.md", "same\n").unwrap();
         let stat = workspace.stat("a.md").unwrap();
         crate::doc_sessions::seed_cold_checkpoint(&workspace, "a.md", b"same\n", stat.mtime_ns, 7);
-        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let held = fx.state.gate.test_hold_key("a.md").await;
         let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
         upload.finish(b"mine\n");
         until("the upload never waited for the path's lock", || {
@@ -27064,7 +27272,7 @@ mod workspace_upload_ordering_tests {
         let mut fx = Fixture::new();
         let (id, job) = fx.export(REL);
         let held = match point {
-            Point::Parked => Some(fx.state.doc_sessions.path_locks().lock(REL).await),
+            Point::Parked => Some(fx.state.gate.test_hold_key(REL).await),
             _ => None,
         };
         let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
