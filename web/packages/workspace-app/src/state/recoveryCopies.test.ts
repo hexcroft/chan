@@ -1489,7 +1489,6 @@ describe("a hub tab", () => {
   // A hub tab saves classically and its own save never empties its queue,
   // so the queue is no term of needsCopy: a saved hub tab keeps no copy.
   test("saved with edits still queued under its allocator is not needed, and keeps no copy", async () => {
-    localStorage.setItem("chan.replica", "1");
     const p = await load();
     seat(p);
     p.tabDocs.configureTabDocs({
@@ -2037,7 +2036,6 @@ describe("a close's discard", () => {
         vi.advanceTimersByTime(500);
       }, false],
       ["the debounce after a hub's creation, reseed and retire", (p) => {
-        localStorage.setItem("chan.replica", "1");
         p.tabDocs.configureTabDocs({
           liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
           setContent: p.tabs.setTabContent,

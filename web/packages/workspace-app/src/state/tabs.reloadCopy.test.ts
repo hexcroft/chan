@@ -41,8 +41,6 @@ let notes: string[] = [];
 beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((m) => notes.push(m));
   workspace.info = { root: "/w", label: "w" } as never;
@@ -528,10 +526,10 @@ describe("Reload from disk of a live pumped tab asked again after a refused reso
 
 describe("a load over classic unsaved text that would make a pump its writer", () => {
   test("installs nothing, and the text it would have dropped is stored at once", async () => {
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     await edit("classic unsaved\n");
     const before = storedTexts();
     await load(TAB, "hello\n");
@@ -548,15 +546,12 @@ describe("a load over classic unsaved text that would make a pump its writer", (
 });
 
 describe("the write conflict's Reload over classic unsaved text", () => {
-  async function reloadInDialog(flags: "off" | "sync over a classic hub" | "sync over no hub"): Promise<{ content: string; pump: boolean; notes: string[] }> {
-    localStorage.removeItem("chan.replica.sync");
-    if (flags !== "sync over a classic hub") localStorage.removeItem("chan.replica");
+  /// The tab loaded classic, in a page opted out of live sync, which by the Reload either still is or no longer is.
+  async function reloadInDialog(page: "opted out" | "opted in since"): Promise<{ content: string; pump: boolean; notes: string[] }> {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
-    if (flags !== "off") {
-      localStorage.setItem("chan.replica", "1");
-      localStorage.setItem("chan.replica.sync", "1");
-    }
+    if (page === "opted in since") localStorage.removeItem("chan.docsync");
     await edit("classic unsaved\n");
     Object.assign(conflictDialog, { open: true, kind: "classic", tabId: TAB, path: PATH, diskConflicted: false });
     vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, DISK));
@@ -565,15 +560,11 @@ describe("the write conflict's Reload over classic unsaved text", () => {
     return { content: readTab(TAB)!.content, pump: pumpFor(TAB) !== undefined, notes };
   }
 
-  test("takes the file's text with the flags off", async () => {
-    expect(await reloadInDialog("off")).toEqual({ content: DISK, pump: false, notes: [] });
+  test("takes the file's text in a page opted out of live sync", async () => {
+    expect(await reloadInDialog("opted out")).toEqual({ content: DISK, pump: false, notes: [] });
   });
 
-  test("takes the file's text and binds a pump where replica sync is on over a classic hub", async () => {
-    expect(await reloadInDialog("sync over a classic hub")).toEqual({ content: DISK, pump: true, notes: [] });
-  });
-
-  test("takes the file's text and binds a pump where replica sync is on over a tab with no hub", async () => {
-    expect(await reloadInDialog("sync over no hub")).toEqual({ content: DISK, pump: true, notes: [] });
+  test("takes the file's text and binds a pump once the page is no longer opted out", async () => {
+    expect(await reloadInDialog("opted in since")).toEqual({ content: DISK, pump: true, notes: [] });
   });
 });

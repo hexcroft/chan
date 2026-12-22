@@ -30,8 +30,6 @@ let cleanups: (() => void)[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();
@@ -163,8 +161,7 @@ describe("Reload from disk of a live pumped tab that reads clean", () => {
 describe("Reload from disk of a clean tab no pump holds", () => {
   // A guard: the input check is a pumped tab's; a classic tab's reload reads the disk as it always has.
   test("reads the file again while its editor holds input, and the status line says nothing of that input", async () => {
-    localStorage.removeItem("chan.replica");
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));

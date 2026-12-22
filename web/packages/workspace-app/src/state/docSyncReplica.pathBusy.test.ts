@@ -27,8 +27,6 @@ let requests: RecordedRequest[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   setNotifyHandler(() => {});
   installDocSockets();
   requests = recordRequests();

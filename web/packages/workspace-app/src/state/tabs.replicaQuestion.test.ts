@@ -54,8 +54,6 @@ const stops: Array<() => void> = [];
 beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   installDocSockets();
   stop = installRecoveryCopies();

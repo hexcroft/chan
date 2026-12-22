@@ -1888,15 +1888,14 @@ describe("the explorer runs what it is given", () => {
     });
   });
 
-  // The fence reads when a write reached the server, not when the page sent
-  // it: the same write is refused where it waited at the server from before
-  // the snapshot, and judged by the text it names where it arrived after.
+  // A sibling a load opened is classic and dials nothing, so no session's snapshot stands between the first tab's write and the server: the write is judged by the text it names and taken, whether it waited at the server or on the wire.
   test.each([
-    ["stalled at the server from before a session's snapshot is refused by the attach fence", "stalled", INITIAL],
-    ["late on the wire, reaching the server after that snapshot, is judged by the text it names and taken", "slow", `${INITIAL}\n[T1]`],
-  ])("a write %s", async (_what, how, file) => {
+    ["stalled at the server", "stalled"],
+    ["late on the wire", "slow"],
+  ])("a write %s while a sibling a load opened is beside the tab is judged by the text it names and taken", async (_what, how) => {
     const o = await replay(`dial wsAll srvClosed wsAll sibling http http ${how} type save dial srvHttp`.split(" "));
-    expect({ violation: o.violation, ran: o.schedule.includes(how), file: w.files.get(PATH_A)?.text }).toEqual({ violation: null, ran: true, file });
+    expect({ violation: o.violation, ran: o.schedule.includes(how), dials: o.schedule.filter((e) => e === "dial").length, file: w.files.get(PATH_A)?.text })
+      .toEqual({ violation: null, ran: true, dials: 1, file: `${INITIAL}\n[T1]` });
   });
 
   // As chan-server does, the model refuses a push into a session a move has
@@ -2348,26 +2347,25 @@ const SCHEDULES: Record<string, readonly string[]> = {
 /// hold it back.
 const OPEN: Record<string, string> = {};
 
-describe("Overwrite server text's question over another tab's text", () => {
-  // The second tab is asked, then the first tab's line reaches the server and
-  // the second tab hears it: the yes was given over the texts as they were,
-  // so the overwrite is not sent and the question is asked again, over the
-  // first tab's new line too.
-  test("a yes over texts that moved while it was asked sends nothing and asks again", async () => {
+describe("a sibling a load opened, typed in while the first tab's lines reach the server", () => {
+  // The sibling is classic: it dials nothing, so it is never asked whether to overwrite the server's text, which moves under it by the first tab's lines, and nothing of its own line is pushed. It keeps that line, unsaved.
+  test("takes no session: nothing is asked, only the first tab's socket was dialed, and the sibling keeps its line unsaved", async () => {
     const events = "dial wsAll sibling http http siblingType type srvRead dial wsAll dlgOverwrite type srvRead wsAll".split(" ");
     const seen: unknown[] = [];
-    await run((enabled, step) => {
-      if (step === 11) seen.push({ asked: confirmState.open && confirmState.title });
+    const out = await run((enabled, step) => {
       if (step < events.length) return enabled.includes(events[step]!) ? events[step] : undefined;
-      if (step === events.length) return "yes";
-      seen.push({ askedAgain: confirmState.open && confirmState.title, server: w.sessions.get(PATH_A)?.text,
-        pushed: w.socks.some((s) => s.outbound.some((f) => f.type === "push")) });
+      const second = sibling()!;
+      seen.push({
+        asked: confirmState.open, dialog: conflictDialog.open, sockets: w.socks.length,
+        sibling: { doc: second.doc ?? null, content: second.content, unsaved: isDirty(second) },
+        server: w.sessions.get(PATH_A)?.text,
+      });
       return null;
-    }, events.length + 2);
-    expect(seen).toEqual([
-      { asked: "Overwrite server text?" },
-      { askedAgain: "Overwrite server text?", server: "hello\n[T2]\n[T3]", pushed: false },
-    ]);
+    }, events.length + 1);
+    expect({ ran: out.schedule, seen }).toEqual({
+      ran: ["dial", "wsAll", "sibling", "http", "siblingType", "type", "srvRead", "wsAll", "type", "srvRead", "wsAll"],
+      seen: [{ asked: false, dialog: false, sockets: 1, sibling: { doc: null, content: "hello\n[T1]", unsaved: true }, server: "hello\n[T2]\n[T3]" }],
+    });
   });
 });
 

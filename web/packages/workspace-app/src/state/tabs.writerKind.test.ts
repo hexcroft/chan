@@ -18,7 +18,7 @@ import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import type { SaveResult } from "./replica/pump";
-import { hubFor, pumpFor, resetTabDocsForTests } from "./tabDocs.svelte";
+import { hubFor, pumpFor, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeTab,
@@ -46,8 +46,6 @@ let notes: string[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((m) => notes.push(m));
   installDocSockets();
@@ -87,13 +85,13 @@ async function edit(text: string): Promise<void> {
   await settle();
 }
 
-/// A tab loaded with replica sync off: a classic hub, saved by its own write. Replica sync is on again after, so the next load is pumped.
+/// A tab loaded in a page opted out of live sync: a legacy tab, saved by its own write. The page is opted in again after, so the next load is pumped.
 async function classicTab(text: string): Promise<void> {
-  localStorage.removeItem("chan.replica.sync");
+  localStorage.setItem("chan.docsync", "0");
   resetLayout([blank(TAB)]);
   await load(TAB, text);
-  localStorage.setItem("chan.replica.sync", "1");
-  expect({ hub: hubFor(TAB) !== undefined, pump: pumpFor(TAB) !== undefined }).toEqual({ hub: true, pump: false });
+  localStorage.removeItem("chan.docsync");
+  expect({ doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined }).toEqual({ doc: "legacy", pump: false });
 }
 
 /// A pumped tab whose socket is live.
@@ -172,7 +170,7 @@ describe("a classic write whose base is hashed", () => {
 
   test("after a classic load the person chose installed other text sends nothing", async () => {
     const out = await classicSaveHashing();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("other\n", { mtime_ns: "4000" });
     out.release();
     await out.saving;
@@ -181,8 +179,8 @@ describe("a classic write whose base is hashed", () => {
     expect({ puts: out.puts(), content: readTab(TAB)!.content, token: readTab(TAB)!.savedMtimeNs }).toEqual({ puts: 0, content: "other\n", token: "4000" });
   });
 
-  test.each(["chan.replica.sync", "chan.replica"])("after a classic load the person chose installed the very text and tokens it was built over sends nothing (%s off)", async (flag) => {
-    localStorage.removeItem(flag);
+  test("after a classic load the person chose installed the very text and tokens it was built over sends nothing", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "base\n");
     await edit("mine\n");
@@ -227,7 +225,7 @@ describe("a classic write whose base is hashed", () => {
 
   test("after a read of the tab failed and left its buffer as it was goes out over that buffer", async () => {
     const out = await classicSaveHashing();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(503, "read unavailable"));
     await reloadTabFromDisk(TAB);
     const t = readTab(TAB)!;
@@ -329,7 +327,7 @@ describe("a classic write admitted once its base is hashed", () => {
     const saving = saveTab(readTab(TAB)!);
     await settle();
     expect(readToken).toHaveBeenCalledTimes(2);
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("base\n");
     expect(pumpFor(TAB)).toBeUndefined();
     again.resolve("t2");
@@ -386,7 +384,7 @@ describe("a classic write refused as the write conflict", () => {
     const saving = saveTab(readTab(TAB)!);
     await settle();
     expect({ checked: readFile.mock.calls.length, open: conflictDialog.open }).toEqual({ checked: 1, open: false });
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("base\n");
     checking.resolve(answer(PATH, "base\n"));
     await saving;
@@ -575,10 +573,10 @@ describe("a load over classic unsaved text", () => {
 });
 
 describe("the watcher's word on a pumped tab's file", () => {
-  test("never reloads it, whatever the flags say now", async () => {
+  test("never reloads it, whatever the page has stored since", async () => {
     await pumpedTab();
     const pump = pumpFor(TAB);
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "from the watcher\n"));
     read.mockClear();
     scheduleMissingFileCheck(TAB, PATH);

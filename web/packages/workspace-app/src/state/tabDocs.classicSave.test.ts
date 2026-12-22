@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Controls: with both `chan.replica` and `chan.replica.sync` on, a load whose text no hub may hold (a draft, a file over the editable cap, CRLF text, a drawing, a standalone window's file) takes no hub, dials no document socket, and its Save writes the tab's text over the files route, as with both flags off. These hold with or without replica sync in the app.
+// Controls: a load whose text no hub may hold (a draft, a file over the editable cap, CRLF text, a drawing, a standalone window's file) takes no hub, dials no document socket, and its Save writes the tab's text over the files route. These hold with or without live sync in the app.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -31,8 +31,6 @@ let dialed: string[] = [];
 let fetched: string[] = [];
 
 beforeEach(() => {
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   dialed = [];
   fetched = [];
   setFetchImpl(async (input) => {
@@ -71,7 +69,7 @@ const cases = [
   ["a standalone window's file", { path: "notes/a.md", text: "hello\n", edited: "hello!\n", standalone: true }],
 ] as const;
 
-describe("with replica sync on, a load no hub may hold", () => {
+describe("a load no hub may hold, in a page that has not opted out of live sync", () => {
   test.each(cases)("control: %s takes no hub and no socket, and its Save writes its text over the files route", async (_name, c) => {
     if ("standalone" in c) h.caps.workspace = false;
     resetLayout([fileTab({ id: TAB, path: c.path, content: "", saved: "", mode: "source" })]);

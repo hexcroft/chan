@@ -28,8 +28,6 @@ const COPY = "notes/a copy.md";
 
 beforeEach(async () => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   installDocSockets();
   resetLayout([blank(TAB)]);
   await load(TAB, "hello\n");
@@ -129,7 +127,7 @@ describe("a copy of a pumped tab's text", () => {
 
 // A guard: a tab no pump holds has no copy of this kind.
 test("a classic tab's copy is refused with nothing sent", async () => {
-  localStorage.removeItem("chan.replica.sync");
+  localStorage.setItem("chan.docsync", "0");
   resetLayout([blank("classic-tab")]);
   await load("classic-tab", "hello\n");
   const create = vi.spyOn(api, "create");

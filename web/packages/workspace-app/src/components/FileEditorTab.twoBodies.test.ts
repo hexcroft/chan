@@ -79,8 +79,6 @@ let notes: string[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   hook.armed = false;
   hook.fire = null;

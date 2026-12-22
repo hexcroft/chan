@@ -47,8 +47,6 @@ let mounted: Editor[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   installDocSockets();
 });
 

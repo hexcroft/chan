@@ -53,9 +53,9 @@ export function demoDrafts(): DemoDrafts {
 
 export function installDemoWorkspace(
   data: MockWorkspaceData,
-  opts: { preferences?: Partial<Preferences> } = {},
+  opts: { preferences?: Partial<Preferences>; editableCap?: number } = {},
 ): MockWorkspaceStore {
-  const store = new MockWorkspaceStore(data);
+  const store = new MockWorkspaceStore(data, opts.editableCap === undefined ? {} : { editableCap: opts.editableCap });
   const reportRows = data.reports?.files ?? [];
   const graph = new DemoGraph(store, reportRows);
   const reports = new MockReports(reportRows);

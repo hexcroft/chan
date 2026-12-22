@@ -9,10 +9,11 @@
 import { history, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState, Text, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./caretIndex");
 
+import { useClassicHubs } from "../__tests__/classicHubs";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { draftPath } from "../__tests__/drafts";
 import { api } from "../api/client";
@@ -35,6 +36,7 @@ import {
   dismissConflict,
   endMissingFileReopen,
   isDirty,
+  keepTabText,
   openInPane,
   overwriteConflictedTab,
   refreshTabFromDisk,
@@ -75,8 +77,10 @@ class QuietSocket {
   }
 }
 
+// The hubs here save classically: these are the tab module's routes for a hub with no pump.
+beforeAll(useClassicHubs);
+
 beforeEach(() => {
-  localStorage.setItem("chan.replica", "1");
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
 });
@@ -177,6 +181,18 @@ describe("the person's whole-text write", () => {
 
   // A guard: a tab with no hub takes the text as it always has, line ends
   // and all.
+  // A text kept over the tab's (a recovery copy's Restore) is one built update only in a hub a pump holds or held: a hub with none takes it as any whole-text write of the person's.
+  test("a text kept over the tab's is taken as the person's typed write too", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "hello\n");
+
+    const answered = keepTabText(readTab(TAB)!, "restored\r\n");
+
+    const r = hub.replica();
+    expect({ answered, queue: queueOf(r).map((u) => [u.client === r.clientId, u.seq, u.built]), content: readTab(TAB)!.content })
+      .toEqual({ answered: "applied", queue: [[true, 1, false]], content: "restored\n" });
+  });
+
   test("on a legacy tab writes the text as given and answers applied", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "a\r\nc");
@@ -433,8 +449,8 @@ describe("the strip a save writes back", () => {
   test.each([
     ["fails", false],
     ["lands", true],
-  ])("with the flag off, a write that %s leaves a legacy tab as it always has", async (_what, lands) => {
-    localStorage.removeItem("chan.replica");
+  ])("in a page opted out of live sync, a write that %s leaves a legacy tab as it always has", async (_what, lands) => {
+    localStorage.setItem("chan.docsync", "0");
     editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
     resetLayout([blank(TAB)]);
     expect(await load(TAB, "ab")).toBe("installed");
@@ -676,10 +692,10 @@ describe("a Reload over a hub whose view starts composing once the read is out",
   const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
     ["over the hub's budget", "disk text", { max_editable_bytes: 4 }, () => {}],
     ["with a carriage return", "disk\r\ntext", {}, () => {}],
-    ["read with the flag turned off", "disk text", {}, () => localStorage.removeItem("chan.replica")],
+    ["read in a page that has opted out of live sync since", "disk text", {}, () => localStorage.setItem("chan.docsync", "0")],
   ];
 
-  test.each(unheld)("of text %s ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, during) => {
+  test.each(unheld)("of text %s ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, before) => {
     resetLayout([blank(TAB)]);
     const hub = await install(TAB, "one");
     expect(setTabContentByPerson(readTab(TAB)!, "one two")).toBe("applied");
@@ -689,9 +705,9 @@ describe("a Reload over a hub whose view starts composing once the read is out",
     expect(kept.queue).toHaveLength(1);
     vi.spyOn(api, "readStream").mockImplementation(async () => {
       ime.composing = true;
-      during();
       return answer(PATH, text, extra);
     });
+    before();
 
     expect(await refreshTabFromDisk(TAB)).toBe("edited");
 
@@ -791,7 +807,6 @@ describe("a hub tab never becomes a board", () => {
   });
 
   test("a Wysiwyg tab renamed to a drawing's path leaves Wysiwyg with its caret mapped past an image", async () => {
-    localStorage.removeItem("chan.replica");
     const text = "![x](p.png)tail";
     resetLayout([fileTab({ id: TAB, path: "boards/a.excalidraw", mode: "wysiwyg", content: text, saved: text, caret: { from: 11, to: 11 } })]);
 
@@ -827,12 +842,14 @@ describe("a hub tab takes no live session", () => {
     setSocketFactory((url) => new QuietSocket(url) as unknown as WebSocket);
   });
 
-  test("its eligibility for one is false", async () => {
-    resetLayout([blank(TAB), blank(SIB, "notes/b.md")]);
+  // A load leaves an entry, a hub or "legacy", and a tab with one takes no session. A tab nothing loaded has none: the control that the answer can be yes.
+  test("its eligibility for one is false, as is that of a tab a load left legacy", async () => {
+    resetLayout([blank(TAB), blank(SIB, "notes/b.md"), blank("unloaded-tab", "notes/c.md")]);
     await install(TAB, "text");
     await load(SIB, "a\r\nb");
 
-    expect({ hub: isDocSyncEligible(readTab(TAB)!), legacy: isDocSyncEligible(readTab(SIB)!) }).toEqual({ hub: false, legacy: true });
+    expect({ hub: isDocSyncEligible(readTab(TAB)!), legacy: isDocSyncEligible(readTab(SIB)!), unloaded: isDocSyncEligible(readTab("unloaded-tab")!) })
+      .toEqual({ hub: false, legacy: false, unloaded: true });
   });
 
   test("acquiring one for it answers none", async () => {

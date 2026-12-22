@@ -211,7 +211,7 @@
     openTabMenu,
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
-  import { registerFocusProbe, replicaFlagOn, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { registerFocusProbe, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { notify } from "../state/notify.svelte";
   import { downloadReplicaText, replicaPresence, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
@@ -255,11 +255,7 @@
   const doc = $derived(tabDocFor(tab.id));
   const hub = $derived(doc === undefined || doc === "legacy" ? undefined : doc);
   const editorKey = $derived(hub?.key ?? "legacy");
-  // With the flag on when this body is made, a tab whose first load has not
-  // installed yet mounts no editor: the editor mounts once, over the text
-  // the install leaves, as a hub's or a legacy one, with no empty mount
-  // before it to write a caret at 0 or to be replaced. Read once, so the
-  // flag turned on later leaves a mounted body as it is.
+  // A tab whose first load has not installed yet mounts no editor: the editor mounts once, over the text the install leaves, as a hub's or a legacy one, with no empty mount before it to write a caret at 0 or to be replaced. Every install leaves an entry, a hub or "legacy", so a classic tab's editor mounts as its first load installs too.
   //
   // The gate holds only until this body has text to show: an entry, or a
   // tab that is not loading and shows no error or missing file (text a
@@ -268,12 +264,11 @@
   // other tab does, so its focus, scroll, history and unread input stay.
   // A load that failed with nothing to show leaves the gate up for the
   // next one.
-  const gateOn = replicaFlagOn();
   let textShown = false;
   $effect(() => {
     if (doc !== undefined || (!tab.loading && !tab.error && !tab.fileMissing)) textShown = true;
   });
-  const gated = $derived(gateOn && !textShown && tab.loading && doc === undefined);
+  const gated = $derived(!textShown && tab.loading && doc === undefined);
 
   // On a phone or tablet the style toolbar rides the keyboard: it docks in
   // the bar over it while the text has focus, where the system's own bar is

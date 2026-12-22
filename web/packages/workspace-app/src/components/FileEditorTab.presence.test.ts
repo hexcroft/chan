@@ -54,8 +54,6 @@ const mounted: Array<Record<string, unknown>> = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   setNotifyHandler(() => {});
   installDocSockets();
 });

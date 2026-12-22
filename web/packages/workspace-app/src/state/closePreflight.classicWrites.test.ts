@@ -491,13 +491,14 @@ describe("a close the host asks about", () => {
 
   test.each(["replace", "strip"])("a hub edit after a report releases the hold on %s", async (action) => {
     const b = await boot(SAVED);
-    localStorage.setItem("chan.replica", "1");
     const t = tab(b);
     vi.spyOn(b.api, "readStream").mockResolvedValue({
       path: t.path, content: SAVED, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: 2097152,
     });
+    // A hub that saves classically, which a page has only with no sync module: the close controller loaded one.
+    const { configureReplicaSync, tabDocFor } = await import("./tabDocs.svelte");
+    configureReplicaSync(null);
     expect(await b.p.tabs.refreshTabFromDisk(t.id)).toBe("installed");
-    const { tabDocFor } = await import("./tabDocs.svelte");
     expect(typeof tabDocFor(t.id)).toBe("object");
     b.p.tabs.setTabContentByPerson(t, "unsaved  ");
     request(b, "req-1", "report_only");

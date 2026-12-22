@@ -158,8 +158,6 @@ function held() {
 
 describe("a missing tab a pump holds, at the answer of a move that took it along", () => {
   beforeEach(() => {
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
     resetLayout([blank(TAB, A)]);
   });
 

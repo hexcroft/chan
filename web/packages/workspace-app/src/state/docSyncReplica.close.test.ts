@@ -37,8 +37,6 @@ const cleanups: Array<() => void> = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();

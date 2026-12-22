@@ -16,6 +16,7 @@ import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { DOC_FLUSH_TIMEOUT_MS, docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
+import { resetTabDocsForTests } from "../state/tabDocs.svelte";
 import { newUuid } from "../state/ids";
 import { refreshWorkspace } from "../state/store.svelte";
 import {
@@ -249,6 +250,8 @@ afterEach(async () => {
   dismissConflict();
   clearRecentlyClosedTabsForTest();
   resetDocSyncForTests();
+  // A load leaves its tab an entry in the hub registry, which outlives a layout a test replaces by hand: without this the next test's tab, of the same id, would be one a load left legacy, which takes no session.
+  resetTabDocsForTests();
   setSocketFactory(null);
   uninstallDemoWorkspace();
   timers.release();

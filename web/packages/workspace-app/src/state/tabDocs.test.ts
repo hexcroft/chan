@@ -11,7 +11,7 @@ import { EditorView } from "@codemirror/view";
 import { flushSync } from "svelte";
 // @ts-expect-error Svelte publishes no type for the effect and derived its rune transform compiles to.
 import { derived, effect_root, get, user_effect } from "svelte/internal/client";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const created = vi.hoisted(() => [] as Array<{ hub: unknown; sinks: { text(t: string): void; caret(f: number, t: number): void } }>);
 
@@ -28,6 +28,7 @@ vi.mock("./replica/mirror", async (importOriginal) => {
 });
 vi.mock("./caretIndex");
 
+import { useClassicHubs } from "../__tests__/classicHubs";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { draftPath } from "../__tests__/drafts";
 import { api } from "../api/client";
@@ -78,8 +79,10 @@ const OTHER = "other-tab";
 let views: EditorView[] = [];
 let notes: string[] = [];
 
+// The hubs here hold no pump: what a load installs and what an entry's readers see is the registry's own, whichever kind the hub is.
+beforeAll(useClassicHubs);
+
 beforeEach(() => {
-  localStorage.setItem("chan.replica", "1");
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
 });
@@ -213,7 +216,7 @@ describe("which loads give a tab a hub", () => {
     expect(replicaBudget(cap)).toBe(cap);
   });
 
-  test("storage whose read throws leaves the tab on the legacy path with no entry", async () => {
+  test("storage whose read throws leaves the tab legacy", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("storage denied");
@@ -221,7 +224,7 @@ describe("which loads give a tab a hub", () => {
 
     expect(await load(TAB, "text")).toBe("installed");
 
-    expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: undefined, content: "text" });
+    expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: "legacy", content: "text" });
   });
 
   test.each([
@@ -303,26 +306,26 @@ describe("a load's install, by the entry it finds", () => {
     expect(tabDocFor(TAB)).toBe("legacy");
   });
 
-  test("with the flag off, a load retires a hub and deletes its entry, and writes the file's text", async () => {
+  test("in a page that has opted out of live sync since, a load retires a hub, leaves the tab legacy, and writes the file's text", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
     const hub = await install(TAB, "one");
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
 
     expect(await load(TAB, "two")).toBe("installed");
 
     expect({ doc: tabDocFor(TAB), retired: hub.retired, content: readTab(TAB)!.content })
-      .toEqual({ doc: undefined, retired: true, content: "two" });
+      .toEqual({ doc: "legacy", retired: true, content: "two" });
   });
 
-  test("with the flag off, a load deletes a legacy entry and creates none", async () => {
+  test("in a page that has opted out of live sync, a load of eligible text keeps a legacy entry, gives a tab with none a legacy one, and creates no hub", async () => {
     resetLayout([blank(TAB, "notes/a.md"), blank(OTHER, "notes/b.md")]);
     await load(TAB, "a\r\nb");
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
 
     await load(TAB, "a\nb");
     await load(OTHER, "c");
 
-    expect({ tab: tabDocFor(TAB), other: tabDocFor(OTHER), created: created.length }).toEqual({ tab: undefined, other: undefined, created: 0 });
+    expect({ tab: tabDocFor(TAB), other: tabDocFor(OTHER), created: created.length }).toEqual({ tab: "legacy", other: "legacy", created: 0 });
   });
 });
 
@@ -416,7 +419,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
   const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
     ["over the cap", "disk text", { max_editable_bytes: 4 }, () => {}],
     ["with a carriage return", "disk\r\ntext", {}, () => {}],
-    ["read with the flag turned off", "disk text", {}, () => localStorage.removeItem("chan.replica")],
+    ["read in a page that has opted out of live sync since", "disk text", {}, () => localStorage.setItem("chan.docsync", "0")],
   ];
 
   test.each(unheld)("a load over a hub whose view is composing, of text %s, ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, before) => {
@@ -745,8 +748,8 @@ describe("the probe", () => {
     expect(before.content).toBe("hello");
   });
 
-  test.each([["off", null], ["on", "1"]] as const)("for tab text, is never installed with the check's key unset: a body that registers with the flag %s installs none", async (_flag, replica) => {
-    if (replica === null) localStorage.removeItem("chan.replica");
+  test.each([["off", "0"], ["on", null]] as const)("for tab text, is never installed with the check's key unset: a body that registers with live sync %s installs none", async (_sync, optOut) => {
+    if (optOut !== null) localStorage.setItem("chan.docsync", optOut);
     resetLayout([blank(TAB, "notes/a.md")]);
     await load(TAB, "a text");
 
@@ -756,8 +759,8 @@ describe("the probe", () => {
     unregister();
   });
 
-  test("for tab text, with the check's key set and the flag off, is absent until a file tab's body registers, then lists each mounted tab's live path and text", async () => {
-    localStorage.removeItem("chan.replica");
+  test("for tab text, with the check's key set in a page that has opted out of live sync, is absent until a file tab's body registers, then lists each mounted tab's live path and text", async () => {
+    localStorage.setItem("chan.docsync", "0");
     localStorage.setItem("chan.tabTextProbe", "1");
     splitLayout([blank(TAB, "notes/a.md")], [blank(OTHER, "notes/b.md")]);
     await load(TAB, "a text");
@@ -778,7 +781,7 @@ describe("the probe", () => {
   });
 
   test("for tab text, a reference taken while the check's key is set lists nothing once the key is removed, whatever the tab then holds", async () => {
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
     localStorage.setItem("chan.tabTextProbe", "1");
     resetLayout([blank(TAB, "notes/a.md")]);
     await load(TAB, "a text");

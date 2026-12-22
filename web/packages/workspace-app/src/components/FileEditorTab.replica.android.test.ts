@@ -5,7 +5,7 @@
 // and CodeMirror reads it at its next animation frame. A mode switch, a pane
 // move or a Reload that comes before that frame tears the editor down or
 // makes it read-only, and each must leave the commit in the tab, the hub and
-// the editor that shows the tab next, with the flag on and with it off.
+// the editor that shows the tab next, in a tab with a hub and in one with none.
 // CodeMirror reads the user agent once, when it loads, so the agent is set
 // before anything imports it. Every test fails on a logged or thrown error
 // and on a tab body that failed to draw.
@@ -47,7 +47,7 @@ import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { MockReports } from "../demo/report";
 import { createDemoFetch } from "../demo/router";
 import { demoSocketFactory } from "../demo/socket";
-import type { MockWorkspaceStore } from "../demo/store";
+import { DEMO_MAX_EDITABLE_BYTES, type MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { resetLayout } from "../__tests__/tabs";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
@@ -55,7 +55,7 @@ import { KEYBOARD_OWNER_ATTR, LAUNCHER_SHOWN_ATTR, ownerTag } from "../state/key
 import type { Mirror } from "../state/replica/mirror";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { closeOverlay, refreshWorkspace, searchPanel, syncOverlayStack, teardown } from "../state/store.svelte";
-import { configureTabDocs, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
+import { configureReplicaSync, configureTabDocs, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
@@ -78,6 +78,9 @@ import {
 } from "../state/tabs.svelte";
 
 configureTabDocs({ liveTab: (id) => liveFileTabById(id) ?? undefined, setContent: setTabContent, setCaret: setTabCaret });
+
+// These tests are of a hub that saves classically, which a page has only where no sync module is registered. The store's module graph registers one, so it is taken away here: the demo speaks no document protocol for a pump to save through.
+configureReplicaSync(null);
 
 // jsdom lays nothing out; CodeMirror measures text at each frame.
 globalThis.ResizeObserver = class {
@@ -121,12 +124,11 @@ const onRejection = (e: PromiseRejectionEvent): void => {
 
 beforeEach(async () => {
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
   timers = trackTimers();
   disk = installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 1, textCount: 1 },
     files: [{ path: PATH, kind: "document", size: 3, mtime: 100, content: "abc" }],
-  });
+  }, { editableCap: DEMO_MAX_EDITABLE_BYTES });
   setSocketFactory(demoSocketFactory);
   await refreshWorkspace();
   resetLayout([]);
@@ -1029,9 +1031,9 @@ describe("Find asked for again, then its pane left after the request's tick and 
   });
 });
 
-describe("with the flag off, a commit the IME wrote before CodeMirror's frame", () => {
+describe("in a page opted out of live sync, a commit the IME wrote before CodeMirror's frame", () => {
   beforeEach(() => {
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
   });
 
   test.each(steps)("lands in the tab and the next editor after %s, from %s", async (step, mode) => {

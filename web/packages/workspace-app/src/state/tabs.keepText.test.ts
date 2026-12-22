@@ -47,8 +47,6 @@ let releaseGrants: () => void = () => {};
 
 beforeEach(() => {
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   late.names = () => false;
   late.until = Promise.resolve();
@@ -144,20 +142,9 @@ describe("keeping a whole text in a tab", () => {
     }).toEqual({ answered: "refused", replica: true, held: null, text: "hello\n", content: "hello\n", edits: 0 });
   });
 
-  // A guard: a hub no pump holds takes the person's write as it always has, typed.
-  test("a classic hub takes it as the person's typed write", async () => {
-    localStorage.removeItem("chan.replica.sync");
-    resetLayout([blank(TAB)]);
-    await load(TAB, "hello\n");
-
-    const answered = keepTabText(readTab(TAB)!, "restored\r\n");
-
-    expect({ answered, queue: queued(), content: readTab(TAB)!.content }).toEqual({ answered: "applied", queue: [[true, 1, false]], content: "restored\n" });
-  });
-
   // A guard: a tab with no hub takes the text as it is.
   test("a tab with no hub takes the text as it is", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
 

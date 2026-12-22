@@ -145,8 +145,8 @@ describe("a file opened while the root went missing, then moved before its read 
     expect(body(tab)).toMatchObject({ editor: null, missing: A, loading: false });
     await move(tab, trip);
 
-    // While the fresh read is out the editor is empty and takes no input, under the bar that says it reads.
-    const reading = { editor: "", editable: "false", readingBar: true, missing: null, failure: null, loading: true, text: "" };
+    // While the fresh read is out the tab mounts no editor, under the bar that says it reads: nothing has installed a text to show.
+    const reading = { editor: null, editable: null, readingBar: true, missing: null, failure: null, loading: true, text: "" };
     expect(reads.map((r) => r.path)).toEqual([A, ...trip.map((step) => step[1])]);
     expect(body(tab)).toEqual(reading);
     answerOld(old);

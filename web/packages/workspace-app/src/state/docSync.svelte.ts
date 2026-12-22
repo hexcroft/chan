@@ -88,7 +88,7 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { linesHeld } from "./linesHeld";
 import { changedLineRuns, lineChange } from "./replica/lines";
 import { readStorageFlag } from "./storage";
-import { hubFor } from "./tabDocs.svelte";
+import { hubFor, tabDocFor } from "./tabDocs.svelte";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
@@ -225,9 +225,8 @@ export function docSyncEnabled(): boolean {
 /// tab under Hybrid Nav's draft is asked untracked too
 /// (`draftHoldsClosedFileTab`).
 export function isDocSyncEligible(tab: FileTab): boolean {
-  // A hub's tab saves classically and sends nothing live. Read first, so the
-  // acquire effect follows the tab's entry.
-  if (hubFor(tab.id) !== undefined) return false;
+  // A tab whose load left an entry takes no session: a hub's text goes by its hub, and a legacy tab saves classically, whatever `chan.docsync` says since that load. Read first, so the acquire effect follows the tab's entry.
+  if (tabDocFor(tab.id) !== undefined) return false;
   if (!docSyncEnabled()) return false;
   if (tab.loading || tab.fileMissing) return false;
   // A refused text stays with the classic save until a write of it lands.

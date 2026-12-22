@@ -26,8 +26,7 @@ export function parentOf(path: string): string {
   return i < 0 ? "" : path.slice(0, i);
 }
 
-/// The server's text write limit, which every read names as the cap on
-/// editable text: the demo stands in for the server, so it names the same.
+/// The server's text write limit, which the server's every read names as the cap on editable text. The demo's reads name it only where a test asks (`MockWorkspaceStore.editableCap`).
 export const DEMO_MAX_EDITABLE_BYTES = 2 * 1024 * 1024;
 
 function nowSeconds(): number {
@@ -49,9 +48,12 @@ export class MockWorkspaceStore {
   // it, so a rebuild from the file map alone would lose these.
   #folders = new Set<string>();
   #sessions = new Map<string, unknown>();
+  /// The cap on editable text the reads name, or null for none. None unless a test sets one: the demo speaks no document protocol (its document socket never answers and it has no sync route), so a tab that took live sync from a read would never save here. A read that names no cap leaves its tab classic, and its saves are the whole-text writes this store takes. A test that sets a cap answers for the document protocol itself.
+  readonly editableCap: number | null;
 
-  constructor(data: MockWorkspaceData) {
+  constructor(data: MockWorkspaceData, opts: { editableCap?: number } = {}) {
     this.data = data;
+    this.editableCap = opts.editableCap ?? null;
     for (const entry of data.files) this.#files.set(entry.path, { ...entry });
     this.#reindex();
   }
@@ -124,7 +126,7 @@ export class MockWorkspaceStore {
       authority_version: null,
       disk_conflicted: false,
       writable: true,
-      max_editable_bytes: DEMO_MAX_EDITABLE_BYTES,
+      ...(this.editableCap === null ? {} : { max_editable_bytes: this.editableCap }),
     };
   }
 

@@ -7,10 +7,11 @@
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
 vi.mock("../caretIndex");
 
+import { useClassicHubs } from "../../__tests__/classicHubs";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../../__tests__/tabs";
 import { api } from "../../api/client";
 import type { FileResponse } from "../../api/types";
@@ -35,9 +36,8 @@ const COMMIT = "\u65e5";
 
 let views: EditorView[] = [];
 
-beforeEach(() => {
-  localStorage.setItem("chan.replica", "1");
-});
+// The hubs here hold no pump: the strip goes through the hub's own queue, whichever kind the hub is.
+beforeAll(useClassicHubs);
 
 afterEach(async () => {
   for (const view of views.splice(0)) view.destroy();
@@ -107,7 +107,7 @@ describe("Remove trailing whitespace", () => {
 
   // A guard: the legacy route is the text strip, written as the tab's text.
   test("on a legacy tab writes the stripped text", async () => {
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
     await load(`a ${LS}b `);
     const doc = tabDocFor(TAB);
 

@@ -132,8 +132,6 @@ function classicMissing(id: string, path: string): FileTab {
 
 describe("a missing tab a pump holds, under a folder a move takes along", () => {
   beforeEach(() => {
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
   });
 
   /// The tab live over "hello\n" at `path`, edited to T with the push unanswered, then told by the page that its file is gone.

@@ -868,7 +868,6 @@ describe("an entry no claim can settle", () => {
 describe("Restore", () => {
   /// A hub on the tab with one view that composes, so the hub reads busy.
   function busyHub(p: Page, id = "t1"): EditorView {
-    localStorage.setItem("chan.replica", "1");
     p.tabDocs.configureTabDocs({
       liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
       setContent: p.tabs.setTabContent,

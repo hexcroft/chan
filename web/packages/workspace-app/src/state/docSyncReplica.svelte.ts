@@ -1,6 +1,6 @@
 /// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, the classic write gate, close and reload hooks.
 ///
-/// A pump exists only for a load that installed with replica sync on (`replicaSyncOn` in the hub registry). Every member below answers for such a tab alone and defers on every other, so with the flag off nothing here runs: no pump, no socket, no listener and no timer.
+/// A pump exists only for a load that installed a hub (`installTabDoc` in the hub registry): one whose text was eligible, in a page that had not opted out of live sync as the load started. Every member below answers for such a tab alone and defers on every other, so in a page of classic tabs nothing here runs: no pump, no socket, no listener and no timer.
 ///
 /// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as projections for their older readers (the saved text, the save line), never back into the engine. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 

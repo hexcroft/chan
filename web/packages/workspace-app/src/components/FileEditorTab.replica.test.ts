@@ -34,6 +34,8 @@ const h = vi.hoisted(() => ({
   sockets: [] as string[],
   /// Focus probes registered and not yet removed, by tab id.
   probes: new Map<string, number>(),
+  /// Whether a tab that asks for a document session is given none, so a tab with no hub saves classically.
+  noSessions: false,
 }));
 
 vi.mock("./Terminals.svelte", () => ({ default: () => {} }));
@@ -60,7 +62,7 @@ vi.mock("../state/docSync.svelte", async (importOriginal) => {
   return {
     ...actual,
     acquireDocSession: (tab: Parameters<typeof actual.acquireDocSession>[0]) => {
-      const session = actual.acquireDocSession(tab);
+      const session = h.noSessions ? null : actual.acquireDocSession(tab);
       h.sessions.push({ id: tab.id, took: session !== null });
       return session;
     },
@@ -91,7 +93,7 @@ import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { MockReports } from "../demo/report";
 import { createDemoFetch } from "../demo/router";
 import { demoSocketFactory } from "../demo/socket";
-import type { MockWorkspaceStore } from "../demo/store";
+import { DEMO_MAX_EDITABLE_BYTES, type MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { stripTrailingWhitespaceText } from "../editor/tools";
 import { draftPath } from "../__tests__/drafts";
@@ -105,7 +107,7 @@ import { loadReplica, queueOf } from "../state/replica/replica";
 import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { resetSceneSyncForTests, sceneSessionFor } from "../state/sceneSync.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
-import { configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+import { configureReplicaSync, configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
 import { workspace } from "../state/workspace.svelte";
 import {
   cancelPaneMode,
@@ -143,6 +145,9 @@ import {
 // hands over at its load. The same writers again, with the caret's counted,
 // so a hub's caret writes are seen as an editor's are.
 configureTabDocs({ liveTab: (id) => liveFileTabById(id) ?? undefined, setContent: setTabContent, setCaret: setTabCaret });
+
+// These tests are of a hub that saves classically, which a page has only where no sync module is registered. The store's module graph registers one, so it is taken away here: the demo speaks no document protocol for a pump to save through.
+configureReplicaSync(null);
 
 // jsdom lays nothing out; CodeMirror measures text at each frame.
 globalThis.ResizeObserver = class {
@@ -187,11 +192,11 @@ const onRejection = (e: PromiseRejectionEvent): void => {
 
 beforeEach(async () => {
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
   h.carets.length = 0;
   h.sessions.length = 0;
   h.sockets.length = 0;
   h.probes.clear();
+  h.noSessions = false;
   timers = trackTimers();
   disk = installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 7, textCount: 7 },
@@ -204,7 +209,7 @@ beforeEach(async () => {
       { path: "boards/b.excalidraw", kind: "text", size: SCENE.length, mtime: 100, content: SCENE },
       { path: "data/w.tsv", kind: "text", size: 20, mtime: 100, content: "name\tqty\t\napple\t1\t\n" },
     ],
-  });
+  }, { editableCap: DEMO_MAX_EDITABLE_BYTES });
   setSocketFactory((url) => {
     h.sockets.push(url);
     return demoSocketFactory(url);
@@ -457,25 +462,28 @@ describe("the first load", () => {
     });
   });
 
-  // A control: with the flag off the editor mounts over the loading tab, as
-  // it always has, and takes a live session, so the counts above can fail.
-  test("with the flag off, mounts its editor while the read runs and takes a document session", async () => {
-    localStorage.removeItem("chan.replica");
+  // A load that gives the tab no hub mounts its editor at its install too: no editor shows an empty text while the read runs.
+  const classic = [
+    ["in a page opted out of live sync", () => localStorage.setItem("chan.docsync", "0"), TEXT],
+    ["of a file whose text holds a carriage return", () => disk.write(PATH, "alpha\r\nbeta\r\n"), "alpha\r\nbeta\r\n"],
+  ] as const;
+  test.each(classic)("%s, mounts no editor while the read runs, then one editor of its own over the file's text, with no hub", async (_name, arrange, text) => {
+    arrange();
     const hold = holdFileStreams();
     const target = await mountLayout();
     const opening = openInActivePane(PATH);
     await settle();
     const id = tabAt(PATH).id;
-    const reading = { loading: live(id).loading, editors: views(target).length };
+    const reading = { loading: live(id).loading, editors: views(target).length, toolbar: target.querySelector(".loading-toolbar") !== null, doc: tabDocFor(id) };
     hold.release();
     await opening;
     await settle();
 
-    expect({ reading, doc: tabDocFor(id), sessions: sessionsTaken(), docSockets: docSockets().length }).toEqual({
-      reading: { loading: true, editors: 1 },
-      doc: undefined,
-      sessions: [id],
-      docSockets: 1,
+    expect({ reading, doc: tabDocFor(id), editors: views(target).length, content: live(id).content }).toEqual({
+      reading: { loading: true, editors: 0, toolbar: true, doc: undefined },
+      doc: "legacy",
+      editors: 1,
+      content: text,
     });
   });
 });
@@ -573,9 +581,9 @@ describe("the scroll at a mount", () => {
   // middle of the view, as a mount at any caret does; it is not mounted at
   // the top and then scrolled the least distance that shows the caret,
   // which puts a caret below the first screen on the view's bottom edge.
-  const arms = (["on", "off"] as const).flatMap((flag) => modes.map((mode) => [flag, mode] as const));
-  test.each(arms)("with the flag %s, an implicit open in %s mode of a file with a remembered caret opens the editor there, scrolled to the middle of the view and nowhere else, with the focus", async (flag, mode) => {
-    if (flag === "off") localStorage.removeItem("chan.replica");
+  const arms = (["on", "off"] as const).flatMap((sync) => modes.map((mode) => [sync, mode] as const));
+  test.each(arms)("with live sync %s, an implicit open in %s mode of a file with a remembered caret opens the editor there, scrolled to the middle of the view and nowhere else, with the focus", async (sync, mode) => {
+    if (sync === "off") localStorage.setItem("chan.docsync", "0");
     remember(PATH, 17);
     const scroll = vi.spyOn(EditorView, "scrollIntoView");
     const target = await mountLayout();
@@ -584,7 +592,7 @@ describe("the scroll at a mount", () => {
     const view = onlyView(target);
 
     expect({ hub: isHub(id), head: view.state.selection.main.head, scrolls: scroll.mock.calls, command: live(id).caretCommand ?? null, focus: view.hasFocus }).toEqual({
-      hub: flag === "on", head: 17, scrolls: [[17, { y: "center" }]], command: null, focus: true,
+      hub: sync === "on", head: 17, scrolls: [[17, { y: "center" }]], command: null, focus: true,
     });
   });
 
@@ -870,14 +878,14 @@ describe("a change between a hub and none", () => {
   const transitions = [
     ["a hub, then a reload over the budget", () => {}, true, () => capNextRead(8), TEXT],
     ["a hub, then a reload of text with a carriage return", () => {}, true, () => disk.write(PATH, CRLF), CRLF],
-    ["a hub, then a reload with the flag off", () => {}, true, () => localStorage.removeItem("chan.replica"), TEXT],
-    ["no hub, then a reload with the flag on", () => localStorage.removeItem("chan.replica"), false, () => localStorage.setItem("chan.replica", "1"), TEXT],
+    ["a hub, then a reload of a page opted out of live sync", () => {}, true, () => localStorage.setItem("chan.docsync", "0"), TEXT],
+    ["no hub in a page opted out of live sync, then a reload once it no longer is", () => localStorage.setItem("chan.docsync", "0"), false, () => localStorage.removeItem("chan.docsync"), TEXT],
     ["no hub over the budget, then a reload under it", () => capNextRead(8), false, () => {}, TEXT],
   ] as const;
 
   beforeEach(() => {
     // The legacy editor here saves classically, as the hub's does.
-    localStorage.setItem("chan.docsync", "0");
+    h.noSessions = true;
   });
 
   test.each(transitions)("%s: one remount that keeps the caret and the focus, then typing, a save and the dirty state work", async (_name, start, hubBefore, change, installed) => {
@@ -919,7 +927,7 @@ describe("a change between a hub and none", () => {
 
   const focusCases = [
     ["a hub, then a reload of text with a carriage return", () => {}, () => disk.write(PATH, CRLF)],
-    ["no hub, then a reload with the flag on", () => localStorage.removeItem("chan.replica"), () => localStorage.setItem("chan.replica", "1")],
+    ["no hub in a page opted out of live sync, then a reload once it no longer is", () => localStorage.setItem("chan.docsync", "0"), () => localStorage.removeItem("chan.docsync")],
   ] as const;
 
   test.each(focusCases)("%s, with the focus in the find bar: the focus stays there", async (_name, start, change) => {

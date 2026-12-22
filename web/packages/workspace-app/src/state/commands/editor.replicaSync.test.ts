@@ -21,7 +21,6 @@ const TAB = "pumped-tab";
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
   installDocSockets();
   vi.mocked(downloadBytes).mockClear();
 });
@@ -38,7 +37,6 @@ afterEach(async () => {
 
 describe("Download", () => {
   test("of a pumped tab saves the tab's own text, which the server lacks, and reads no server copy", async () => {
-    localStorage.setItem("chan.replica.sync", "1");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     goLive();
@@ -55,8 +53,9 @@ describe("Download", () => {
     }).toEqual({ saved: [["hello, local\n", "a.md", "text/plain"]], server: 0 });
   });
 
-  // A guard: a classic hub's tab downloads the server's copy as it always has.
-  test("of a classic hub's tab reads the server's copy", async () => {
+  // A guard: a tab no pump holds downloads the server's copy as it always has.
+  test("of a classic tab reads the server's copy", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     const server = vi.spyOn(fileOps, "downloadPathWithProgress").mockImplementation(() => {});

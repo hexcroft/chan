@@ -133,7 +133,7 @@ export interface PageOptions {
   root?: string | null;
   /// Whether `openPage` installs the registry and the offers.
   install?: boolean;
-  /// Loads pumped: replica sync on (`chan.replica` and `chan.replica.sync`), the sync module loaded in the page's module graph so a load binds a pump, and the page's document sockets recorded (`Page.sync`).
+  /// Loads pumped: the sync module loaded in the page's module graph, so a load of eligible text binds a pump, and the page's document sockets recorded (`Page.sync`).
   sync?: boolean;
 }
 
@@ -162,8 +162,6 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
   const client = await import("../api/client");
   let sync: SyncDoubles | null = null;
   if (options.sync === true) {
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
     await import("../state/docSyncReplica.svelte");
     sync = await import("./replicaSync");
     sync.installDocSockets();

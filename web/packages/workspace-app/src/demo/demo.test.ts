@@ -267,12 +267,22 @@ describe("createDemoFetch router", () => {
     expect({ size: events[0].size, bytes: events[1].bytes, content: events[1].content }).toEqual({ size: bytes, bytes, content });
   });
 
-  test("a streamed and a plain read both name the server's editable text cap", async () => {
-    const f = demoFetch(store());
+  /// What a streamed and a plain read of README.md name as the cap on editable text.
+  async function capsRead(st: MockWorkspaceStore) {
+    const f = demoFetch(st);
     const body = await (await f("/api/fs/README.md?stream=1")).text();
     const meta = JSON.parse(body.trim().split("\n")[0]);
     const plain = (await (await f("/api/fs/README.md")).json()) as FileResponse;
-    expect({ stream: meta.max_editable_bytes, plain: plain.max_editable_bytes }).toEqual({ stream: 2097152, plain: 2097152 });
+    return { stream: "max_editable_bytes" in meta ? meta.max_editable_bytes : "none", plain: "max_editable_bytes" in plain ? plain.max_editable_bytes : "none" };
+  }
+
+  // The demo speaks no document protocol, so its reads give a tab nothing to take live sync from: the tab saves by the whole-text writes the demo takes.
+  test("neither a streamed nor a plain read names a cap on editable text", async () => {
+    expect(await capsRead(store())).toEqual({ stream: "none", plain: "none" });
+  });
+
+  test("a streamed and a plain read both name the cap a store was given", async () => {
+    expect(await capsRead(new MockWorkspaceStore(fixture(), { editableCap: 2097152 }))).toEqual({ stream: 2097152, plain: 2097152 });
   });
 
   test("GET /api/session is 204 until PUT, then returns the payload", async () => {

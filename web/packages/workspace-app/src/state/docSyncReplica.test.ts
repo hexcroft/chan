@@ -77,8 +77,6 @@ let views: EditorView[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   stores.calls.length = 0;
   setNotifyHandler((msg) => notes.push(msg));
@@ -143,13 +141,13 @@ function syncAnswers(frames: unknown[]) {
 
 describe("which loads bind a pump", () => {
   test.each([
-    ["replica and sync on, eligible text", { "chan.replica": "1", "chan.replica.sync": "1" }, "hello\n", true, true],
-    ["replica on, sync off", { "chan.replica": "1" }, "hello\n", true, false],
-    ["sync on, replica off", { "chan.replica.sync": "1" }, "hello\n", false, false],
-    ["both on, a CRLF text", { "chan.replica": "1", "chan.replica.sync": "1" }, "a\r\nb\r\n", false, false],
-  ] as const)("%s", async (_what, flags, text, hub, pump) => {
+    ["no key stored, eligible text", {}, "hello\n", true, true],
+    ["live sync stored as on, eligible text", { "chan.docsync": "1" }, "hello\n", true, true],
+    ["opted out of live sync, eligible text", { "chan.docsync": "0" }, "hello\n", false, false],
+    ["no key stored, a CRLF text", {}, "a\r\nb\r\n", false, false],
+  ] as const)("%s", async (_what, stored, text, hub, pump) => {
     localStorage.clear();
-    for (const [key, value] of Object.entries(flags)) localStorage.setItem(key, value);
+    for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
     resetLayout([blank(TAB)]);
     await load(TAB, text);
 
@@ -205,29 +203,29 @@ describe("which loads bind a pump", () => {
     expect({ loadingAtDial, tokenAtDial }).toEqual({ loadingAtDial: false, tokenAtDial: "77" });
   });
 
-  test("a flag change or a remount leaves the kind; the next load decides it again", async () => {
+  test("opting out or a remount leaves the kind; the next load decides it again", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     openView(hub).destroy();
-    const afterFlagAndRemount = { reading: replicaReading(TAB) !== null, paused: isDocSavePaused(readTab(TAB)!) };
+    const afterOptOutAndRemount = { reading: replicaReading(TAB) !== null, paused: isDocSavePaused(readTab(TAB)!) };
 
     await load(TAB, "hello\n");
-    const classic = { reading: replicaReading(TAB) !== null, hub: tabDocFor(TAB) !== undefined && tabDocFor(TAB) !== "legacy" };
-    localStorage.setItem("chan.replica.sync", "1");
+    const classic = { reading: replicaReading(TAB) !== null, doc: tabDocFor(TAB) };
+    localStorage.removeItem("chan.docsync");
     const stillClassic = replicaReading(TAB) !== null;
     await load(TAB, "hello\n");
     goLive();
     await edit("hello!\n");
 
     expect({
-      afterFlagAndRemount,
+      afterOptOutAndRemount,
       classic,
       stillClassic,
       pumpedAgain: { reading: replicaReading(TAB) !== null, newHub: hubOf(TAB) !== hub, pushes: lastDocSocket().pushes().length },
     }).toEqual({
-      afterFlagAndRemount: { reading: true, paused: true },
-      classic: { reading: false, hub: true },
+      afterOptOutAndRemount: { reading: true, paused: true },
+      classic: { reading: false, doc: "legacy" },
       stillClassic: false,
       pumpedAgain: { reading: true, newHub: true, pushes: 1 },
     });
@@ -382,11 +380,10 @@ describe("a pumped tab takes no whole-text write", () => {
   });
 
   test("not by the accepted save of a classic tab of the same file, whose text it does not take", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(OTHER), blank(TAB)]);
     await load(OTHER, "hello\n");
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     const hub = await pumped("hello\n", TAB);
     const client = hub.replica().clientId;
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
@@ -403,11 +400,10 @@ describe("a pumped tab takes no whole-text write", () => {
   });
 
   test("not by a classic tab's save over a file it marks missing: the pump alone says what the file is", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(OTHER), blank(TAB)]);
     await load(OTHER, "hello\n");
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     await pumped("hello\n", TAB);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
@@ -447,9 +443,9 @@ describe("a pumped tab takes no whole-text write", () => {
       .toEqual({ unbound: { hub: true, pump: true }, end: "kept", text: "hello\n", content: "hello\n", client });
   });
 
-  // A guard: with replica sync off the classic save path is as it was.
-  test("a classic hub tab still autosaves over the files route", async () => {
-    localStorage.removeItem("chan.replica.sync");
+  // A guard: in a page opted out of live sync the classic save path is as it was.
+  test("a classic tab still autosaves over the files route", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });

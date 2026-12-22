@@ -152,8 +152,6 @@ let notes: string[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   stores.calls.length = 0;
   stores.stored = null;
@@ -710,7 +708,7 @@ describe("Reload of a stopped pump", () => {
 
   // A guard: a classic tab's Reload from disk stores nothing and asks as it always has.
   test("a classic tab's question is unchanged", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
@@ -1159,11 +1157,8 @@ describe("the legacy banners of a pumped tab", () => {
 });
 
 describe("a tab no pump holds", () => {
-  test.each([
-    ["a classic tab", { "chan.replica": null }],
-    ["a hub with replica sync off", { "chan.replica.sync": null }],
-  ] as const)("%s shows the legacy disk conflict banner and line as before", async (_what, unset) => {
-    for (const key of Object.keys(unset)) localStorage.removeItem(key);
+  test("a classic tab shows the legacy disk conflict banner and line as before", async () => {
+    localStorage.setItem("chan.docsync", "0");
     const target = await pumpedTab({ live: false, extra: { disk_conflicted: true } });
 
     expect({ reading: replicaReading(TAB), banners: shown(target), line: saveLine(target) }).toEqual({
@@ -1171,6 +1166,73 @@ describe("a tab no pump holds", () => {
       banners: ["The live document and the file on disk differ. Writing the live document to disk is paused."],
       line: formatSaveErrorLine(DOC_SAVE_SENTENCES.diskConflict),
     });
+  });
+
+  test("a tab loaded in a page opted out of live sync keeps an editor of its own, no pump and no session across a remount, with the key still stored and once it is removed, and what is typed in it is saved by a whole-text write either way", async () => {
+    // What a page that once turned live sync on by hand may still hold.
+    localStorage.setItem("chan.replica", "1");
+    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.setItem("chan.docsync", "0");
+    const editorOf = (target: HTMLElement) => EditorView.findFromDOM(target.querySelector<HTMLElement>(".cm-content")!)!;
+    const held = (target: HTMLElement) => ({
+      doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined, reading: replicaReading(TAB), session: readTab(TAB)!.doc ?? null,
+      text: editorOf(target).state.doc.toString(), sockets: docSockets.length,
+    });
+    const saves = async (target: HTMLElement, at: number): Promise<Array<[string, string]>> => {
+      write.mockClear();
+      editorOf(target).dispatch({ changes: { from: at, insert: "!" }, userEvent: "input.type" });
+      await settle();
+      await saveTab(readTab(TAB)!);
+      return write.mock.calls.map((call) => [call[0], call[1]]);
+    };
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    const remount = async (target: HTMLElement): Promise<HTMLElement> => {
+      unmount(mounted.pop()!);
+      target.remove();
+      return host();
+    };
+
+    const first = await pumpedTab({ live: false });
+    const loaded = held(first);
+    const second = await remount(first);
+    const remounted = held(second);
+    const saved = await saves(second, 5);
+    localStorage.removeItem("chan.docsync");
+    const third = await remount(second);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const classic = { doc: "legacy", pump: false, reading: null, session: null, sockets: 0 };
+    expect({ loaded, remounted, saved, optedIn: held(third) }).toEqual({
+      loaded: { ...classic, text: "hello\n" },
+      remounted: { ...classic, text: "hello\n" },
+      saved: [[PATH, "hello!\n"]],
+      optedIn: { ...classic, text: "hello!\n" },
+    });
+    const savedSince = await saves(third, 6);
+
+    expect({ savedSince, after: held(third) }).toEqual({
+      savedSince: [[PATH, "hello!!\n"]],
+      after: { ...classic, text: "hello!!\n" },
+    });
+  });
+
+  test.each([
+    ["text with a carriage return", "a\r\nb\r\n", {}],
+    ["text over the server's editable cap", "hello\n", { max_editable_bytes: 4 }],
+  ] as const)("a tab loaded with nothing stored from %s takes no pump and no session: its body dials nothing, and what is typed in it is saved by a whole-text write", async (_what, text, extra) => {
+    const target = await pumpedTab({ live: false, text, extra });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const held = () => ({ doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined, session: readTab(TAB)!.doc ?? null, sockets: docSockets.length });
+    const classic = { doc: "legacy", pump: false, session: null, sockets: 0 };
+    expect(held()).toEqual(classic);
+    const view = EditorView.findFromDOM(target.querySelector<HTMLElement>(".cm-content")!)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    view.dispatch({ changes: { from: 1, insert: "!" }, userEvent: "input.type" });
+    await settle();
+    await saveTab(readTab(TAB)!);
+    // The editor's own document ends each line with a line feed.
+    const typed = text.replaceAll("\r\n", "\n");
+
+    expect({ ...held(), writes: write.mock.calls.map((call) => [call[0], call[1]]) }).toEqual({ ...classic, writes: [[PATH, `${typed.slice(0, 1)}!${typed.slice(1)}`]] });
   });
 });
 

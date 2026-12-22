@@ -85,6 +85,7 @@ import {
   hubFor,
   hubWasPumped,
   installTabDoc,
+  liveSyncOptedOut,
   loadMayBePumped,
   loadsPumped,
   pumpBindingOf,
@@ -4195,6 +4196,8 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A load the person did not choose over the tab's text (no `askedOver`, `replacesOnlyCopy`, re-open or `chosen`) does not make a pump the writer of a tab that holds classic unsaved text: it ends "edited", with the text stored and kept (`installTabDoc`). `chosen` says the person chose the file's text over the tab's where nothing else does (the write conflict's Reload).
 ///
+/// Whether the page has opted out of live sync is asked once, as the load starts (`liveSyncOptedOut`), and that answer decides the load's turn at its path, its allocator lease and its install alike: a key stored or removed while the read is out changes the next load, never this one, so no load installs a pump under an allocator it did not lease.
+///
 /// A load that may install a pumped hub takes its turn among the loads of its path as it starts (`beginLoadSlot`). Once it has installed one and written the tab's fields, it sweeps the recovery copies left at the path with the tab still loading (`sweepAtInstall`), where a closed page's copy of the tab's text may resume into the hub. Only then does the tab stop loading and its pump start, so nothing dials before the sweep ends. A load a newer one superseded during the sweep ends without starting its pump; the newer load, however it ends, starts the one the tab's hub is bound to, but never before the sweep of the load that bound it has ended: where a newer load that installed nothing ends while that sweep still runs, the earlier load starts its own pump once its sweep is over (`startsAfterSweep`).
 ///
 /// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy. Its read is the one read of the path a Save here makes, on a tab already missing its file: one that finds no file ends "missing" with nothing marked, and one that fails tells `verify.failed` why and says nothing on the status line.
@@ -4218,6 +4221,7 @@ async function loadTabContent(
   const renames = renamesFollowed(tabId);
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
+  const optedOut = liveSyncOptedOut();
   // This load starts the tab's bound pump itself where it installs nothing.
   startsAfterSweep.delete(tabId);
   tabLoadControllers.get(tabId)?.abort();
@@ -4280,7 +4284,7 @@ async function loadTabContent(
   };
   try {
     // Taken as the load starts, so the copies at the path go to its loads in the order they started, however their reads end.
-    if (loadMayBePumped(path)) slot = verify ? beginLoadSlot(tabId, at.tabLifetimeId, loadVersion, path, { verify: true }) : beginLoadSlot(tabId, at.tabLifetimeId, loadVersion, path);
+    if (loadMayBePumped(path, optedOut)) slot = verify ? beginLoadSlot(tabId, at.tabLifetimeId, loadVersion, path, { verify: true }) : beginLoadSlot(tabId, at.tabLifetimeId, loadVersion, path);
     const start = live();
     if (start) {
       // A document session that has the tab is released before the read, so
@@ -4396,7 +4400,7 @@ async function loadTabContent(
     }
     // A pumped install numbers under an allocator of its own, leased here and locked before its pump attaches or pushes under it; it becomes the lifetime's copy id only once the install took it, and is given back otherwise. A replacement the person chose throws away what the pump before had not confirmed under its own allocator, which the commit says. A verifying load throws nothing away: Save here proved those runs spent before its create, and the copy before, which holds T, stays until a proved copy under the new allocator replaces it.
     const discard = replacesOnlyCopy || reopen !== undefined;
-    const lease = loadsPumped() ? leaseAllocator(t.tabLifetimeId) : null;
+    const lease = loadsPumped(optedOut) ? leaseAllocator(t.tabLifetimeId) : null;
     const thrownAway = discard && !verify ? unconfirmedUnderAllocator(t) : null;
     const inherited = discard && !verify ? unconfirmedInherited(t) : [];
     // The lease is given back however the install ends, a throw included, so a load that installed nothing holds no lock.
@@ -4407,6 +4411,7 @@ async function loadTabContent(
         discard,
         unsaved: askedOver === undefined && !chosen && replicaReadingOf(t) === null && holdsUnsavedText(t),
         clientId: lease?.id,
+        optedOut,
         ...(verifies === null ? {} : { verify: verifies }),
       });
     } finally {
