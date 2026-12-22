@@ -4082,8 +4082,8 @@ export function holdsUnsavedText(t: FileTab): boolean {
   return t.content !== t.saved || t.unresolvedLiveSave === true;
 }
 
-/// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), or was ended by a newer load or the tab's close.
-export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended";
+/// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
+export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended" | "ineligible";
 
 /// A load reserved to verify the file at a Save here's path (`loadTabContent`'s `verify`). `read` hears, once the load has read the file, whether the file holds T, the text the tab's hub holds as the load installs.
 interface VerifyingLoad {
@@ -4194,7 +4194,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A load that may install a pumped hub takes its turn among the loads of its path as it starts (`beginLoadSlot`). Once it has installed one and written the tab's fields, it sweeps the recovery copies left at the path with the tab still loading (`sweepAtInstall`), where a closed page's copy of the tab's text may resume into the hub. Only then does the tab stop loading and its pump start, so nothing dials before the sweep ends. A load a newer one superseded during the sweep ends without starting its pump; the newer load, however it ends, starts the one the tab's hub is bound to, but never before the sweep of the load that bound it has ended: where a newer load that installed nothing ends while that sweep still runs, the earlier load starts its own pump once its sweep is over (`startsAfterSweep`).
 ///
-/// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it.
+/// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy.
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
 async function loadTabContent(
@@ -4415,6 +4415,13 @@ async function loadTabContent(
       // Said by what held the install (`installTabDoc`): input in progress, the pump's edits the server has not settled, or classic unsaved text a pumped load would drop.
       if (hubFor(t.id)?.busy()) return editorBusy();
       return notApplied(replicaReadingOf(t) !== null ? "the server has not settled this tab's edits" : "the tab holds unsaved text");
+    }
+    // A verifying load stands only on the pump its own install bound, which checks the first attach answer against T. Without one, the fields below would call T saved over a file that may hold other text, and the tab's copy would go with its unsaved reading.
+    if (doc === "ineligible" || (verify !== null && pumpBindingOf(t)?.version !== loadVersion)) {
+      if (retained !== null) removeCopyKey(retained.key);
+      // A save asked for during the read ("file is still loading") left nothing to say once it ends.
+      t.error = null;
+      return "ineligible";
     }
     tabInstalledLoads.set(tabId, loadVersion);
     // A hub created or reseeded here wrote the text through its sink.
@@ -12380,6 +12387,8 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
         return holds ? "verified" : "asked";
       case "edited":
         return { reason: "the editor is still taking input" };
+      case "ineligible":
+        return { reason: "live editing cannot load this file" };
       case "missing":
         return { reason: "the file was gone again when the tab read it" };
       case "failed":

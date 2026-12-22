@@ -33,7 +33,7 @@ export interface TabDocsDeps {
   setCaret(tab: FileTab, from: number, to: number): void;
 }
 
-export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy";
+export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy" | "ineligible";
 
 /// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds). `clientId` is the allocator the load leased for a pumped install (`leaseAllocator`): the new replica numbers under it from 1. A classic install, or a pumped one with none, numbers under an id of its own. `verify` is the text the file must hold before a pumped load may stand on it (a load after Save here): its pump checks the first attach answer against it.
 export interface InstallLoad {
@@ -225,6 +225,8 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
 /// A load that would make a pump the writer of a tab whose classic writer holds unsaved text is "busy" too, unless the person chose to replace that text: a pumped load starts from the file's text alone and never takes a classic buffer into its queue, so its install would drop the text. The text is stored first, as a pumped predecessor's is.
 ///
 /// A pumped replica numbers from 1 under the allocator the load leased (`load.clientId`), never under its predecessor's id, whose numbers the server may already hold. Its hub asks the tab's lifetime whether numbering is allowed and for a fresh allocator at the last number.
+///
+/// A load reserved to verify a text (`load.verify`) installs a pumped hub or nothing: only a pump checks the first attach answer against that text. Where the text may not have a hub (the file read is not editable, or the text is over its budget), or the load would not be pumped (a flag is off, or the sync module is not loaded), it ends "ineligible" with the tab's text stored and its hub, pump and entry as they were. No other load ends so.
 export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad = { version: 0, discard: false }): InstallEnd {
   const before = entries.get(tab.id)?.peek();
   const hub = before === "legacy" ? undefined : before;
@@ -235,7 +237,19 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
     sync?.storeNow(tab.id);
     return "busy";
   }
-  if (!replicaFlagOn()) {
+  const flagOn = replicaFlagOn();
+  const eligible = !flagOn ? null : hubLoad(tab, r.content, replicaBudget(r.max_editable_bytes), {
+    authorityEpoch: r.authority_epoch ?? null,
+    authorityVersion: r.authority_version ?? null,
+    mtimeNs: r.mtime_ns ?? null,
+  });
+  const pumped = sync !== null && replicaSyncOn();
+  if (load.verify !== undefined && (eligible === null || !pumped)) {
+    // Retiring the hub here would leave the text the load was to verify with no pump to check it and no writer that holds it as unsaved. It is stored, and the hub that holds it stays.
+    sync?.storeNow(tab.id);
+    return "ineligible";
+  }
+  if (!flagOn) {
     // With the flag off the page keeps no entry, so nothing routes a tab
     // through a hub left from when it was on.
     if (hub !== undefined) {
@@ -245,11 +259,6 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
     entries.get(tab.id)?.write(undefined);
     return "legacy";
   }
-  const eligible = hubLoad(tab, r.content, replicaBudget(r.max_editable_bytes), {
-    authorityEpoch: r.authority_epoch ?? null,
-    authorityVersion: r.authority_version ?? null,
-    mtimeNs: r.mtime_ns ?? null,
-  });
   if (eligible === null) {
     if (hub === undefined) {
       entryOf(tab.id).write("legacy");
@@ -258,7 +267,6 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
     retireHub(tab.id, hub, "legacy");
     return "retired";
   }
-  const pumped = sync !== null && replicaSyncOn();
   if (pumped && prior === undefined && load.unsaved === true && !load.discard) {
     sync?.storeNow(tab.id);
     return "busy";
