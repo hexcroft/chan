@@ -4189,6 +4189,8 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// marks nothing, and nothing of the tab is touched, neither its session nor
 /// a load that is reading the tab's own path.
 ///
+/// A read is of the file at the path as the load began. A rename the tab follows while it reads as loading ends the load or starts a newer one (`followRenameWhileLoading`). One it follows after it stopped reading as loading with the read still out (a word that its file is gone ends that state, and a load that began over input in progress never starts it) ends nothing, and a second one can bring the tab back to the path, where it is at the file that rename moved there. So a load whose tab has followed a rename since it began (`renamesFollowed`) ends once its read answers, whatever the answer: nothing is installed, marked missing, told to `verify` or said, the tab keeps its text, saved text, tokens, missing state, hub, pump and copy, and the load lets go of its turn at the path and its controller as any load that ends does. At that point it holds no allocator lease and no retained copy: both are taken later, on the way to the install.
+///
 /// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
 ///
 /// A load the person did not choose over the tab's text (no `askedOver`, `replacesOnlyCopy`, re-open or `chosen`) does not make a pump the writer of a tab that holds classic unsaved text: it ends "edited", with the text stored and kept (`installTabDoc`). `chosen` says the person chose the file's text over the tab's where nothing else does (the write conflict's Reload).
@@ -4212,6 +4214,8 @@ async function loadTabContent(
   const at = liveFileTabById(tabId);
   if (!at || (!reopen && at.path !== path)) return "ended";
   const choice = beginDiskChoice(at, byOp, at.loading && !holdsBuffer(at));
+  // The renames the tab had followed as the load began: its read is of the file that was at the path then.
+  const renames = renamesFollowed(tabId);
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
   // This load starts the tab's bound pump itself where it installs nothing.
@@ -4335,6 +4339,8 @@ async function loadTabContent(
     }), () => !over && choice.current() !== null)]);
     const t = choice.current();
     if (!t) return "ended";
+    // A tab that followed a rename while the load read, back to this path included, is at the file that rename moved here, which the read is not of. Nothing after this line waits before the install, so nothing is installed, told to `verify` or said.
+    if (renamesFollowed(t.id) !== renames) return "ended";
     // A load that verifies a saved file keeps T, read as it installs: what the person typed while it read is T too.
     let verifies: string | null = null;
     if (verify) {
@@ -4483,6 +4489,8 @@ async function loadTabContent(
     }
     const t = choice.current();
     if (!t) return "ended";
+    // A read that failed or found no file says as little of a tab that followed a rename while it was out: nothing is marked, told to `verify` or said.
+    if (renamesFollowed(t.id) !== renames) return "ended";
     if (isMissingFileError(e)) {
       // The file a re-open picked is gone too; the tab is missing its own
       // already, and stays as it was, with nothing left of a save's word
@@ -12403,7 +12411,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       case "ineligible":
         return { reason: "live editing cannot load this file" };
       case "missing":
-        // The load says so only of the path the tab is at, with no move of this page taking it away. It says nothing of a tab that followed a rename while it read: the path then names the file that rename moved there.
+        // The load says so only of the path the tab is at, with no rename followed while it read and no move of this page taking the path away. It says nothing of a tab whose hub or pump went meanwhile: the read was asked for the text they held.
         return sameFile(tabOfLife(tab)) ? "absent" : { reason: "the tab changed meanwhile" };
       case "failed":
         return { reason: `reading it failed (${failure})` };

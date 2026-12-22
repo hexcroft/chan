@@ -28,7 +28,7 @@ import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import { setNotifyHandler } from "./notify.svelte";
 import { installRecoveryCopies, needsCopy } from "./recoveryCopies.svelte";
-import { hubFor, pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
+import { hubFor, pumpFor, replicaReadingOf, resetTabDocsForTests, retireTabDoc } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   holdsUnsavedText,
@@ -110,6 +110,7 @@ function held() {
   return {
     hub: hubFor(TAB),
     pump: pumpFor(TAB),
+    allocator: hubFor(TAB)?.replica().clientId,
     text: hubFor(TAB)?.text(),
     saved: t.saved,
     pageMissing: t.fileMissing,
@@ -274,5 +275,97 @@ describe("the read of the path after a Save here's create", () => {
     await settle();
 
     expect({ result, text: hubFor(TAB)?.text(), copies: storedCopies(PATH).filter((c) => c.lock).map((c) => c.text) }).toEqual({ result: outcome, text: T, copies: [T] });
+  });
+
+  const MOVED_ON = "the tab changed meanwhile";
+
+  test.each([
+    ["refused as taken, finding the tab's text there", taken, file(T), { kind: "exists", probe: { found: "unread", reason: MOVED_ON } }],
+    ["refused as taken, finding other text there", taken, file("other\n"), { kind: "exists", probe: { found: "unread", reason: MOVED_ON } }],
+    ["refused as taken, failing", taken, failing, { kind: "exists", probe: { found: "unread", reason: MOVED_ON } }],
+    ["whose answer was lost, finding the tab's text there", lost, file(T), { kind: "uncertain", probe: { found: "unread", reason: MOVED_ON } }],
+    ["whose answer was lost, finding other text there", lost, file("other\n"), { kind: "uncertain", probe: { found: "unread", reason: MOVED_ON } }],
+    ["whose answer was lost, failing", lost, failing, { kind: "uncertain", probe: { found: "unread", reason: MOVED_ON } }],
+    ["that landed, finding the tab's text there", lands, file(T), { kind: "not-loaded", reason: MOVED_ON }],
+    ["that landed, finding other text there", lands, file("other\n"), { kind: "not-loaded", reason: MOVED_ON }],
+    ["that landed, failing", lands, failing, { kind: "not-loaded", reason: MOVED_ON }],
+  ] as const)("%s only after the tab was renamed away and back, reloads nothing, says nothing of the file now at the path and leaves the tab as the renames left it", async (_what, create, found, outcome) => {
+    await gone();
+    create();
+    let answerRead = (): void => {};
+    const waits: Read = () => new Promise((resolve, reject) => (answerRead = () => void found().then(resolve, reject)));
+    const reads = path(waits);
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    const saving = saveMissingReplicaHere(TAB);
+    await settle();
+    // The page hears elsewhere that the file is gone, which ends the tab's loading state with the read still out; the renames then end no load.
+    markTabFileMissing(TAB);
+    rekeyTabsForRename(PATH, "notes/b.md");
+    rekeyTabsForRename("notes/b.md", PATH);
+    await settle();
+    const before = held();
+    const since = docSockets.length;
+    notes = [];
+    answerRead();
+    const result = await saving;
+    await settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle();
+    const after = held();
+
+    expect({
+      result,
+      reads: reads.reads(),
+      sameHub: after.hub === before.hub,
+      samePump: after.pump === before.pump,
+      sameAllocator: after.allocator === before.allocator,
+      text: after.text,
+      saved: after.saved === before.saved,
+      pageMissing: after.pageMissing,
+      pumpMissing: after.pumpMissing,
+      unsaved: after.unsaved,
+      needsCopy: after.needsCopy,
+      copies: after.copies,
+      loading: after.loading,
+      error: readTab(TAB)!.error,
+      dialed: docSockets.length - since,
+      notes,
+    }).toEqual({
+      result: outcome,
+      reads: 1,
+      sameHub: true,
+      samePump: true,
+      sameAllocator: true,
+      text: T,
+      saved: true,
+      // The page's word that the file is gone, heard before the renames, with no place suggested for it.
+      pageMissing: { path: PATH, fragment: null, suggestedPath: null },
+      pumpMissing: true,
+      unsaved: true,
+      needsCopy: true,
+      copies: [T],
+      loading: false,
+      error: null,
+      dialed: 0,
+      notes: [],
+    });
+  });
+
+  test("refused as taken, finding no file only after the tab's hub was retired, says nothing of the file at the path", async () => {
+    await gone();
+    taken();
+    let answerRead = (): void => {};
+    const waits: Read = () => new Promise((_resolve, reject) => (answerRead = () => reject(new ApiError(404, "not found"))));
+    path(waits);
+
+    const saving = saveMissingReplicaHere(TAB);
+    await settle();
+    retireTabDoc(TAB);
+    answerRead();
+    const result = await saving;
+    await settle();
+
+    expect(result).toEqual({ kind: "exists", probe: { found: "unread", reason: MOVED_ON } });
   });
 });
