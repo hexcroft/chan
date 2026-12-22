@@ -48,6 +48,7 @@ import {
   isVersion,
   type AttachQuery,
   type FlushFrame,
+  type PeerCursor,
   type PushFailedFrame,
   type PushFrame,
   type PushOkFrame,
@@ -93,6 +94,13 @@ const STEPPED: ReadonlySet<string> = new Set(["applied", "ignored", "refreshed",
 
 export type ProbeResult = "present" | "absent" | "unknown";
 
+/// What the live socket says of the other attachments' carets, in its order: the carets a snapshot answer names, each caret that moves and each that goes after the answer, and the end of all of them when that socket's attempt ends. Presence alone: none of it reaches the engine, the reading or a Save, and none of it confirms an edit; a caret frame only proves its socket alive, as any valid frame does.
+export type Presence =
+  | { readonly kind: "seed"; readonly cursors: readonly PeerCursor[] }
+  | { readonly kind: "moved"; readonly cursor: PeerCursor }
+  | { readonly kind: "gone"; readonly id: number }
+  | { readonly kind: "clear" };
+
 /// The hub side of one pumped load.
 export interface PumpHost {
   /// The hub's current replica.
@@ -125,6 +133,8 @@ export interface PumpHost {
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
   /// The reading may have changed.
   changed(): void;
+  /// The live socket's presence. Called inside the pump's turn, so a host records it and acts on it later. A sync exchange's carets are not passed on: no word of a caret that moves or goes follows its reply.
+  presence?(p: Presence): void;
   readonly maxEditableBytes: number;
 }
 
@@ -243,6 +253,8 @@ export interface ReplicaPump {
   reading(): PumpReading;
   /// A read of the path named the disk side its conflict holds now, which can be ahead of the frame that tells the pump of it: while the pump holds a conflict, that side is the one an Overwrite decides over. A read never starts a conflict the pump has not heard.
   heardConflictDisk(disk: ConflictDiskSide): void;
+  /// Sends this page's caret, `anchor` and `head` as UTF-16 offsets in T, over a socket the server has answered, and only while the pump may send, its binding stands and the replica holds nothing back from publication. A caret is presence alone: nothing is numbered, marked sent, armed or confirmed, and no turn of the pump runs. True when the frame went out.
+  sendCursor(anchor: number, head: number): boolean;
   settledNow(): boolean;
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
@@ -369,6 +381,11 @@ function capsOf(f: Record<string, unknown>): string[] | null {
 /// The frames the pump reads itself and the engine never sees, each against its whole envelope.
 function isCursorFrame(f: Record<string, unknown>): boolean {
   return isVersion(f.id) && typeof f.w === "string" && isVersion(f.anchor) && isVersion(f.head) && isVersion(f.version);
+}
+
+/// The caret fields of a frame `isCursorFrame` passed, or of a snapshot's entry, and nothing else it carries.
+function peerCursor(f: Record<string, unknown> | PeerCursor): PeerCursor {
+  return { id: f.id as number, w: f.w as string, anchor: f.anchor as number, head: f.head as number, version: f.version as number };
 }
 
 function isMovedFrame(f: Record<string, unknown>): boolean {
@@ -532,6 +549,20 @@ class Pump implements ReplicaPump {
     this.#continue(null, () => {
       if (this.#conflict) this.#conflictDisk = disk;
     });
+  }
+
+  sendCursor(anchor: number, head: number): boolean {
+    const ws = this.#ws;
+    if (ws?.conn.phase !== "live" || !this.#canSend() || !this.#host.alive()) return false;
+    // A caret in a text the server does not hold (a question, a reset to come) would point peers at nothing; the server closes a socket over a frame whose offsets are not whole numbers.
+    if (blocksPublication(this.#host.replica()) || !isVersion(anchor) || !isVersion(head)) return false;
+    try {
+      ws.socket.send(JSON.stringify({ type: "cursor", anchor, head }));
+    } catch {
+      // A socket that cannot send is closing, and its close handler owns what follows: a caret is not worth a redial.
+      return false;
+    }
+    return true;
   }
 
   settledNow(): boolean {
@@ -1131,6 +1162,7 @@ class Pump implements ReplicaPump {
       const snap = f as unknown as SnapshotFrame;
       this.#conflict = snap.conflicted;
       this.#conflictDisk = snap.conflicted ? { mtimeNs: snap.conflict_disk_mtime_ns ?? null, side: snap.conflict_disk_side } : null;
+      this.#presence(conn, { kind: "seed", cursors: snap.cursors.map(peerCursor) });
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
       this.#markPushAnswered(conn, false);
@@ -1183,9 +1215,13 @@ class Pump implements ReplicaPump {
         this.#drop(conn, "backoff");
         return false;
       case "cursor":
-        return isCursorFrame(f) ? true : this.#invalid(conn);
+        if (!isCursorFrame(f)) return this.#invalid(conn);
+        this.#presence(conn, { kind: "moved", cursor: peerCursor(f) });
+        return true;
       case "cursor-gone":
-        return isVersion(f.id) ? true : this.#invalid(conn);
+        if (!isVersion(f.id)) return this.#invalid(conn);
+        this.#presence(conn, { kind: "gone", id: f.id });
+        return true;
       case "snapshot":
         return this.#invalid(conn);
       default:
@@ -1262,6 +1298,11 @@ class Pump implements ReplicaPump {
     this.#pushRetryAt = this.#clock.now() + this.#pushDelay;
     this.#pushDelay = Math.min(this.#pushDelay * 2, PUSH_RETRY_MAX_MS);
     return true;
+  }
+
+  /// Presence comes from a socket alone.
+  #presence(conn: Conn, p: Presence): void {
+    if (conn.via === "ws") this.#host.presence?.(p);
   }
 
   #markPushAnswered(conn: Conn, failed: boolean): void {
@@ -1624,6 +1665,8 @@ class Pump implements ReplicaPump {
       } catch {
         // Already closed.
       }
+      // No word of the carets that socket relayed follows its end.
+      this.#host.presence?.({ kind: "clear" });
     }
     const ex = this.#http;
     if (ex !== null) {

@@ -6,6 +6,8 @@
 
 // The document sessions register their live session kind first. Both defer on tabs the other holds, so the order says nothing of who answers.
 import "./docSync.svelte";
+import type { Extension, StateEffect } from "@codemirror/state";
+import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { api, sessionWindowId, type ConflictDisk } from "../api/client";
@@ -17,6 +19,14 @@ import { onMobileTransportReplaced } from "../api/mobileRecovery";
 import { hostRunsTransfer, hostSavesPageBytes } from "../api/nativeVocabulary";
 import { createSocket, withTokenQuery } from "../api/transport";
 import { installResumeWakeListeners } from "../wakeGap";
+import {
+  clearPeersEffect,
+  cursorFrameEffects,
+  peersIn,
+  remoteCursorsField,
+  removePeerEffect,
+  rosterRestampEffects,
+} from "../editor/collab/remoteCursors";
 import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
 import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, wantName } from "./recoveryCopies.svelte";
@@ -29,11 +39,12 @@ import {
   type PumpNet,
   type PumpReading,
   type PumpSocket,
+  type Presence,
   type ReplicaPump,
   type SaveResult,
 } from "./replica/pump";
 import type { StopReason } from "./replica/replica";
-import type { AttachQuery } from "./replica/wire";
+import type { AttachQuery, PeerCursor } from "./replica/wire";
 import {
   boundPumps,
   configureReplicaSync,
@@ -50,6 +61,7 @@ import {
   liveFileTabById,
   registerLiveSessionKind,
   renamesFollowed,
+  tabSendsNothing,
   type FileTab,
 } from "./tabs.svelte";
 
@@ -143,6 +155,7 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
       return holds ? "absent" : "unknown";
     },
     changed: hooks.changed,
+    presence: (p) => presenceOf(hub, binding.tabId).hear(p),
     get maxEditableBytes() {
       return hub.budget;
     },
@@ -207,6 +220,237 @@ function watchOnce(): void {
 /// The pump of `tabId` gives up its transports and attaches again. A resolution's answer arrives while its request holds the pumps at its path (`resolving`), so this only fences what they had issued, and the release of that hold dials once for the server's word since the answer.
 function reattach(tabId: string): void {
   pumpFor(tabId)?.wake({ gapMs: SILENCE_MS, suspended: true });
+}
+
+// ---- presence -------------------------------------------------------------
+
+/// The most often a pumped tab's own caret goes out: a trailing-edge throttle on its moves, which reads the caret when it fires. The fade of a peer's name flag (`remoteCursors.ts`) assumes about this rate.
+const CURSOR_THROTTLE_MS = 100;
+
+/// A caret the live socket relayed that moved, or one that went, since the views last took any.
+type PresenceStep = { readonly moved: PeerCursor } | { readonly gone: number };
+
+/// A try again after a busy hub: a frame, then a zero timeout, so CodeMirror has read what its own frame reads.
+interface Retry {
+  frame: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/// One hub's presence: the other attachments' carets its pump's live socket relays, the editor views over the hub that show them, and this page's own caret going out. It lives as long as the hub, so a view that mounts again shows at once what is known.
+///
+/// A transaction into a view that composes, or holds input CodeMirror has not read, throws that input away (`cmInput.ts`), so carets reach the views only while the hub says none is busy. Until then they wait, and each view is rebuilt from what is known once the hub is idle.
+class HubPresence {
+  readonly extension: Extension;
+  readonly #views = new Set<EditorView>();
+  /// The view whose selection is the tab's caret: the latest to mount or to take the focus.
+  #owner: EditorView | null = null;
+  /// Every caret the live socket relays, by attach id, as it last said it.
+  readonly #peers = new Map<number, PeerCursor>();
+  /// Views to rebuild from `#peers`, with no name flag shown: one that mounted, every view after a seed or a clear, and every view a busy hub kept from taking what came.
+  readonly #stale = new Set<EditorView>();
+  /// What moved or went since the views last took anything, for the views not rebuilt.
+  #steps: PresenceStep[] = [];
+  /// Views whose name flags follow a roster change.
+  readonly #restamp = new Set<EditorView>();
+  #queued = false;
+  #retry: Retry | null = null;
+  #send: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    readonly tabId: string,
+    readonly hub: Mirror,
+  ) {
+    // A plugin may not dispatch while its view is built or updated: what it asks for runs at the end of the turn.
+    this.extension = [
+      remoteCursorsField,
+      ViewPlugin.define((view) => {
+        this.#join(view);
+        return {
+          update: (u: ViewUpdate) => this.#viewUpdated(view, u),
+          destroy: () => this.#leave(view),
+        };
+      }),
+    ];
+  }
+
+  hear(p: Presence): void {
+    switch (p.kind) {
+      case "seed":
+      case "clear":
+        this.#peers.clear();
+        if (p.kind === "seed") for (const c of p.cursors) this.#peers.set(c.id, c);
+        for (const view of this.#views) this.#stale.add(view);
+        this.#steps = [];
+        break;
+      case "moved":
+        this.#peers.set(p.cursor.id, p.cursor);
+        this.#steps.push({ moved: p.cursor });
+        break;
+      case "gone":
+        this.#peers.delete(p.id);
+        this.#steps.push({ gone: p.id });
+        break;
+    }
+    this.#schedule();
+  }
+
+  restamp(): void {
+    for (const view of this.#views) this.#restamp.add(view);
+    this.#schedule();
+  }
+
+  #join(view: EditorView): void {
+    this.#views.add(view);
+    this.#owner = view;
+    shownPresences.add(this);
+    if (this.#peers.size === 0) return;
+    this.#stale.add(view);
+    this.#schedule();
+  }
+
+  #leave(view: EditorView): void {
+    this.#views.delete(view);
+    this.#stale.delete(view);
+    this.#restamp.delete(view);
+    if (this.#owner === view) this.#owner = [...this.#views].pop() ?? null;
+    if (this.#views.size > 0) return;
+    shownPresences.delete(this);
+    if (this.#send !== null) clearTimeout(this.#send);
+    this.#send = null;
+    this.#endRetry();
+  }
+
+  #viewUpdated(view: EditorView, u: ViewUpdate): void {
+    const focused = u.focusChanged && view.hasFocus;
+    if (focused) this.#owner = view;
+    if (this.#owner === view && (u.selectionSet || focused)) this.#moved();
+  }
+
+  /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub with no pump sends nothing, so nothing is timed.
+  #moved(): void {
+    if (this.#send !== null || pumpFor(this.tabId) === undefined) return;
+    this.#send = setTimeout(() => {
+      this.#send = null;
+      this.#sendCaret();
+    }, CURSOR_THROTTLE_MS);
+  }
+
+  #sendCaret(): void {
+    untrack(() => {
+      const view = this.#owner;
+      const pump = pumpFor(this.tabId);
+      const tab = liveFileTabById(this.tabId);
+      if (view === null || pump === undefined || tab === null || hubFor(this.tabId) !== this.hub || tabSendsNothing(tab)) return;
+      // The owner's selection is in T's offsets only while no view lags or holds input: the throttle runs again until then.
+      if (this.hub.busy()) {
+        this.#moved();
+        return;
+      }
+      const sel = view.state.selection.main;
+      pump.sendCursor(sel.anchor, sel.head);
+    });
+  }
+
+  #schedule(): void {
+    if (this.#queued) return;
+    this.#queued = true;
+    queueMicrotask(() => {
+      this.#queued = false;
+      this.#flush();
+    });
+  }
+
+  #flush(): void {
+    this.#count();
+    if (this.hub.busy()) {
+      for (const view of this.#views) this.#stale.add(view);
+      this.#steps = [];
+      this.#restamp.clear();
+      this.#armRetry();
+      return;
+    }
+    const steps = this.#steps;
+    this.#steps = [];
+    for (const view of this.#views) {
+      const effects: StateEffect<unknown>[] = this.#stale.has(view)
+        ? this.#seeds(view)
+        : [...(this.#restamp.has(view) ? rosterRestampEffects(view.state) : []), ...steps.flatMap(stepEffects)];
+      if (effects.length > 0) view.dispatch({ effects });
+    }
+    this.#stale.clear();
+    this.#restamp.clear();
+  }
+
+  /// The view's carets replaced by every one known, as stale seeds that show no name flag.
+  #seeds(view: EditorView): StateEffect<unknown>[] {
+    if (this.#peers.size === 0 && peersIn(view.state).size === 0) return [];
+    return [clearPeersEffect.of(null), ...[...this.#peers.values()].flatMap((c) => cursorFrameEffects(c, { fresh: false }))];
+  }
+
+  /// Other windows with a caret here: a window's other attachments and this window's own are not peers.
+  #count(): void {
+    const self = sessionWindowId();
+    const windows = new Set<string>();
+    for (const c of this.#peers.values()) if (c.w !== self) windows.add(c.w);
+    if (windows.size === 0) peerCounts.delete(this.hub);
+    else if (peerCounts.get(this.hub) !== windows.size) peerCounts.set(this.hub, windows.size);
+  }
+
+  #armRetry(): void {
+    if (this.#retry !== null) return;
+    const retry: Retry = { frame: null, timer: null };
+    this.#retry = retry;
+    retry.frame = requestAnimationFrame(() => {
+      retry.frame = null;
+      retry.timer = setTimeout(() => {
+        this.#retry = null;
+        this.#flush();
+      }, 0);
+    });
+  }
+
+  #endRetry(): void {
+    const retry = this.#retry;
+    this.#retry = null;
+    if (retry === null) return;
+    if (retry.frame !== null) cancelAnimationFrame(retry.frame);
+    if (retry.timer !== null) clearTimeout(retry.timer);
+  }
+}
+
+function stepEffects(step: PresenceStep): StateEffect<unknown>[] {
+  return "moved" in step ? cursorFrameEffects(step.moved) : [removePeerEffect.of({ id: step.gone })];
+}
+
+const presences = new WeakMap<Mirror, HubPresence>();
+/// The presences some view shows, which a roster change reaches.
+const shownPresences = new Set<HubPresence>();
+/// Per hub, how many other windows have a caret in its live document, while any does.
+const peerCounts = new SvelteMap<Mirror, number>();
+
+function presenceOf(hub: Mirror, tabId: string): HubPresence {
+  let p = presences.get(hub);
+  if (p === undefined) {
+    p = new HubPresence(tabId, hub);
+    presences.set(hub, p);
+  }
+  return p;
+}
+
+/// The extension that shows the carets of a pumped tab's peers in an editor view over `hub`, and sends the tab's own: one value for the hub's life, as the hub's own is, so a host that keeps its extensions stable reconfigures nothing.
+export function replicaPresence(tabId: string, hub: Mirror): Extension {
+  return presenceOf(hub, tabId).extension;
+}
+
+/// How many other windows have a caret in the live document of `tab`'s hub, as its pump's socket relays them. Reactive.
+export function replicaPeers(tab: FileTab): number {
+  const hub = hubFor(tab.id);
+  return hub === undefined ? 0 : peerCounts.get(hub) ?? 0;
+}
+
+/// A `session_roster` snapshot applied: the carets every view over a pumped hub shows take their peers' names from it, with no name flag shown anew.
+export function replicaRosterChanged(): void {
+  for (const p of shownPresences) p.restamp();
 }
 
 // ---- the save line --------------------------------------------------------

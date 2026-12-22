@@ -213,7 +213,7 @@
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import { registerFocusProbe, replicaFlagOn, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { notify } from "../state/notify.svelte";
-  import { downloadReplicaText, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
+  import { downloadReplicaText, replicaPresence, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
   import type { AskWhy, Question, StopReason } from "../state/replica/replica";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
@@ -1263,15 +1263,13 @@
     docExtCache = { key, ext };
     return ext;
   });
-  /// A hub editor's bundle, one per (hub, mode), as above: a new array would
-  /// have the mounted editor reconfigure its compartment, a dispatch into a
-  /// view that may be composing or holding input CodeMirror has not read.
+  /// A hub editor's bundle, one per (hub, mode), as above: a new array would have the mounted editor reconfigure its compartment, a dispatch into a view that may be composing or holding input CodeMirror has not read. The hub's presence (its peers' carets, and the tab's own going out) is one value for the hub's life too.
   let hubExtCache: { key: string; ext: Extension[] } | null = null;
   const hubExtensions = $derived.by((): Extension[] => {
     if (!hub) return outlineTracking;
     const key = `${hub.key}:${tab.mode}`;
     if (hubExtCache?.key === key) return hubExtCache.ext;
-    const ext = [...outlineTracking, hub.extension()];
+    const ext = [...outlineTracking, hub.extension(), replicaPresence(tab.id, hub)];
     hubExtCache = { key, ext };
     return ext;
   });

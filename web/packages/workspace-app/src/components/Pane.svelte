@@ -128,7 +128,8 @@
     tabTooltip,
     terminalBroadcastReachCount,
   } from "../state/tabs.svelte";
-  import type { BrowserLabelCtx } from "../state/tabs.svelte";
+  import type { BrowserLabelCtx, FileTab } from "../state/tabs.svelte";
+  import { replicaPeers } from "../state/docSyncReplica.svelte";
   import { chordFor, shortcutLabel, webInspectorChordLabel } from "../state/shortcuts";
   import { openTabMenu, tabMenu } from "../state/tabMenu.svelte";
   import {
@@ -240,6 +241,11 @@
 
   function isLiveActive(tab: Tab): boolean {
     return !paneMode.active && tab.id === visibleActiveTabId && isVisibleTab(tab);
+  }
+
+  /// Other windows with a caret in a file tab: as the live socket of its text's pump relays them, else as its own session counts them (a drawing's, or a document session's).
+  function filePeers(t: FileTab): number {
+    return replicaPeers(t) || (t.doc?.peers ?? 0);
   }
 
   /// Per-row is_dir lookup for the active tree, keyed by path. Workspaces
@@ -1795,8 +1801,8 @@
           {#if isDirty(t)}
             <span class="dirty unsaved" title="unsaved changes">●</span>
           {/if}
-          {#if t.kind === "file" && (t.doc?.peers ?? 0) > 0}
-            {@const peers = t.doc?.peers ?? 0}
+          {#if t.kind === "file" && filePeers(t) > 0}
+            {@const peers = filePeers(t)}
             <span
               class="peers-pill"
               title={`${peers} collaborator(s) in this file`}
