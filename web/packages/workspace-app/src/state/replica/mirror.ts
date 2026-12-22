@@ -50,6 +50,9 @@ import {
 /// the view's own edit and go round again.
 export const mirrored: AnnotationType<boolean> = Annotation.define<boolean>();
 
+/// Marks the owner view's transaction that carries a person's write (`personWrite`, `personBuiltWrite`, `personChange`). It is the view's own edit, in its history like typing, but the view's count of local edits leaves it out (`isLocalEdit` in `editor/base.ts`): the caller of the write counts it as the person's edit where it is one, so it is counted once, mounted or not.
+export const personWritten: AnnotationType<boolean> = Annotation.define<boolean>();
+
 /// Where a whole text the person writes takes its number: the allocator's next, or at the last number the first of `freshId`, the fresh allocator the write was granted.
 interface BuiltNumber {
   readonly freshId: string | undefined;
@@ -375,9 +378,9 @@ class Hub implements Mirror {
 
   /// A person's change while no view is busy, typed (`built` null) or a whole text with the number it was granted.
   #personEdit(change: ChangeSet, built: BuiltNumber | null): WriteResult {
-    // An ordinary edit of the owner view, in its history like typing; its
-    // update carries the change to the replica and the other views.
-    if (this.#owner !== null) this.#owner.view.dispatch({ changes: change, annotations: built === null ? [] : builtWrite.of(built) });
+    // An edit of the owner view, in its history like typing; its update carries the change to the replica and the other views. The mark leaves its count to the caller (`personWritten`).
+    const annotations = built === null ? [personWritten.of(true)] : [personWritten.of(true), builtWrite.of(built)];
+    if (this.#owner !== null) this.#owner.view.dispatch({ changes: change, annotations });
     else this.#applyPersonChange(change, built);
     return "applied";
   }
