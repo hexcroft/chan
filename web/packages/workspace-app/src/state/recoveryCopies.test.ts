@@ -254,7 +254,7 @@ describe("writes", () => {
     const key = keyHolding(SAVED);
 
     expect({ status: status(p), form: form(key) }).toEqual({
-      status: { needed: true, stored: true, proved: true, pending: false, form: "text", failure: null, suspended: false },
+      status: { needed: true, stored: true, proved: true, pending: false, form: "text", failure: null, suspended: false, stranded: false },
       form: "protected",
     });
   });
@@ -327,7 +327,7 @@ describe("writes", () => {
     expect({ pending: pending.stored, early: form(early), status: status(p), kept: recoveryKeys() }).toEqual({
       pending: true,
       early: "unprotected",
-      status: { needed: true, stored: false, proved: false, pending: false, form: null, failure: "quota", suspended: false },
+      status: { needed: true, stored: false, proved: false, pending: false, form: null, failure: "quota", suspended: false, stranded: false },
       kept: [early],
     });
   });
@@ -2117,7 +2117,7 @@ describe("a close's discard", () => {
       const { p } = await discarded();
 
       expect(p.copies.storeCopyNow(life(p))).toEqual({
-        needed: true, stored: false, proved: false, pending: false, form: null, failure: null, suspended: false,
+        needed: true, stored: false, proved: false, pending: false, form: null, failure: null, suspended: false, stranded: false,
       });
     });
 

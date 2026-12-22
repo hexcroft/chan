@@ -321,6 +321,17 @@ describe("a restore with lineage", () => {
     expect(back.retired).toEqual(new Map([["c1", 1]]));
   });
 
+  it("keeps each id's highest retirement when a lower number of it is dropped later, and every other id's beside it", () => {
+    const back = holds(restoreFromRecovery(lostCopy(), "c2", [{ id: "c1", upTo: 5 }, { id: "c0", upTo: 3 }]));
+    const asked = answer(back, snap("z", 4, L2, "lineage", 0));
+    expect([asked.outcome, seqs(asked.replica)]).toEqual(["asked", []]);
+    expect([...asked.replica.retired].sort()).toEqual([["c0", 3], ["c1", 5]]);
+    expect(lineageOf(asked.replica)).toEqual([{ id: "c0", upTo: 3 }, { id: "c1", upTo: 5 }]);
+    // A run retired for the first time joins the retirements other ids already have.
+    const other = holds(restoreFromRecovery(lostCopy(), "c2", [{ id: "c0", upTo: 3 }]));
+    expect([...answer(other, snap("z", 4, L2, "lineage", 0)).replica.retired].sort()).toEqual([["c0", 3], ["c1", 2]]);
+  });
+
   it("passes over an entry that is no number the wire carries", () => {
     const bad = [0, -1, 1.5, MAX_SEQ + 1, Number.NaN, "7" as unknown as number].map((upTo) => ({ id: "c1", upTo }));
     expect(holds(restoreFromRecovery(lostCopy(), "c2", bad)).retired.size).toBe(0);

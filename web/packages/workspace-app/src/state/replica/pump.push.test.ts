@@ -978,7 +978,7 @@ describe("the last number", () => {
     expect(t.host.spent).toHaveLength(4);
   });
 
-  it("drops a retirement's block once the batch it held back leaves the queue", () => {
+  it("holds no Save back behind the block of a batch that left the queue, while the reading still names the retirement storage refused", async () => {
     const t = rig(nearLimit(1, "a\nb\nc"));
     t.pump.start();
     edit(t, { from: 0, to: 1, insert: "A" });
@@ -991,7 +991,12 @@ describe("the last number", () => {
     s.drop();
     t.clock.advance(1000);
     t.net.socket.deliver(hello(), snapshot("A\nb\nc", 3, "gap", 0));
-    expect([seqs(t), t.host.r.question, t.pump.reading().sizeBlocked]).toEqual([[], null, null]);
+    expect([seqs(t), t.host.r.question]).toEqual([[], null]);
+    expect(t.pump.reading()).toMatchObject({ status: "unsaved", sizeBlocked: "unproved-spent" });
+    const saved = t.pump.save();
+    reply(t.net.sync, [hello(), resume(3), ...diskState(), flushFrame(false)]);
+    await settle();
+    expect(await saved).toBe("saved");
   });
 });
 
@@ -1055,6 +1060,8 @@ describe("retirements", () => {
     type(t, "b");
     t.net.socket.deliver(hello(), snapshot("ab", 2, "gap", 0));
     expect([t.host.spent.length, t.pump.reading().status, t.pump.settledNow()]).toEqual([1, "unsaved", false]);
+    // Nothing is queued, and the reading still says why the tab is not saved.
+    expect([seqs(t), t.pump.reading().sizeBlocked, t.pump.reading().awaitingOwner]).toEqual([[], "unproved-spent", null]);
     t.pump.kick();
     t.pump.kick();
     expect(t.host.spent).toHaveLength(1);
@@ -1065,6 +1072,7 @@ describe("retirements", () => {
     t.host.spentOk = true;
     t.clock.advance(1);
     expect([t.host.spent.length, t.pump.reading().status, t.pump.settledNow()]).toEqual([3, "saved", true]);
+    expect(t.pump.reading().sizeBlocked).toBeNull();
     expect(t.net.socket.pushes()).toHaveLength(0);
   });
 

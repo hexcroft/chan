@@ -380,6 +380,30 @@ describe("a whole text written by the person", () => {
     expect(freshClientId).not.toHaveBeenCalled();
   });
 
+  test("at the last number is refused with nothing changed while the fresh id it was given may not number yet, and is one built update under that id once it may", () => {
+    for (const withView of [true, false]) {
+      // A host whose fresh allocator is the page's only once its lock is granted: asking for one moves the host onto it, numbering is held until the grant, and every later ask answers the same id.
+      let moved = false;
+      let granted = false;
+      const asked = vi.fn(() => {
+        moved = true;
+        return "c2";
+      });
+      const hub = atLimit("abc", { freshClientId: asked, numbering: () => !moved || granted });
+      if (withView) open(hub);
+      const same = unchanged(hub);
+      expect(hub.personBuiltWrite("xyz"), `view: ${withView}`).toBe("refused");
+      same();
+      expect([hub.replica().heldInput, hub.replica().clientId, asked.mock.calls.length]).toEqual([null, "c1", 1]);
+
+      granted = true;
+      expect(hub.personBuiltWrite("xyz")).toBe("applied");
+      inStep(hub, "xyz");
+      expect([hub.replica().heldInput, hub.replica().clientId]).toEqual([null, "c2"]);
+      expect(queueOf(hub.replica()).map((u) => [u.client, u.seq, u.built])).toEqual([["c2", 1, true]]);
+    }
+  });
+
   test("is refused as personWrite is while a view composes, unless it only deletes", () => {
     const hub = createMirror(attached(loaded("abc")), BUDGET, { text() {}, caret() {} });
     composing(open(hub));

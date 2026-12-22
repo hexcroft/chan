@@ -10,6 +10,7 @@ import { FakeLockManager } from "../__tests__/fakeLocks";
 import {
   closePages,
   copyPath,
+  focus,
   openPage,
   pagehide,
   pageshow,
@@ -302,6 +303,37 @@ describe("a close's discard after a rotation", () => {
       keys: [],
       priorHolder: null,
       holder: "a",
+    });
+  });
+});
+
+describe("a close's discard after the lock manager failed", () => {
+  // The manager's word on a retired allocator's hold is gone with it: the copy that allocator protected leaves the lifetime's own keys for whoever holds its id, so a discard has nothing left it may not remove.
+  test("a retired allocator's copy storage would not remove is left to its id's holder, and the discard removes the rest", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { p, key } = await proved();
+    const prior = idOf(key);
+    watch.removeFault = (k) => k === key;
+    const lease = p.copies.leaseAllocator(life(p));
+    await settle(p);
+    lease.commit(null);
+    await settle(p);
+    const rotated = { ownedPrior: p.copies.ownedByThisPage(key), ownsPrior: p.copies.ownsName(life(p), prior), copyId: copyId(p) === lease.id };
+    p.faults.request = "throw";
+    focus(p);
+    await settle(p);
+    const failed = { failedMidLife: p.copies.failedMidLife(), ownedPrior: p.copies.ownedByThisPage(key) };
+    watch.removeFault = null;
+    const mark = watch.ops.length;
+    freezeFor(p);
+    const commit = p.copies.commitDiscard("op-1", "doc-1", p.copies.documentEditRevision(), p.copies.prepareDiscard("op-1", [life(p)]));
+
+    expect({ rotated, failed, commit, removedPrior: removalsOf(key, mark).length, priorKept: localStorage.getItem(key) !== null }).toEqual({
+      rotated: { ownedPrior: true, ownsPrior: true, copyId: true },
+      failed: { failedMidLife: true, ownedPrior: false },
+      commit: { aborted: null, results: [{ tabLifetimeId: life(p), status: "success" }] },
+      removedPrior: 0,
+      priorKept: true,
     });
   });
 });

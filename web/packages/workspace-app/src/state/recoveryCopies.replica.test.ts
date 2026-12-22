@@ -38,7 +38,7 @@ import {
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { copyKey, copyPathPrefix, copyUnits, encodeCopy, parseCopyKey, RECOVERY_BUDGET_UNITS, type Lineage } from "./recoveryCodec";
 import type { Mirror } from "./replica/mirror";
-import { applyLocalTransaction, loadReplica, replicaText, restoreFromRecovery, serializeForRecovery } from "./replica/replica";
+import { applyLocalTransaction, loadReplica, MAX_SEQ, replicaText, restoreFromRecovery, serializeForRecovery } from "./replica/replica";
 import type { ReplicaCopy } from "./replica/wire";
 import type { FileTab } from "./tabs.svelte";
 
@@ -352,6 +352,30 @@ describe("a lost allocator", () => {
   });
 });
 
+describe("a lost id granted back while a doubt is armed", () => {
+  test("has no spent record written until the wake check ends the doubt, and then under its own lock", async () => {
+    const t = await pumped();
+    const F = await loseToW(t);
+    const waiting = { suspended: t.p.copies.copyStatus(t.lifetime).suspended, record: localStorage.getItem(SPENT + F), holder: manager.holder(lock(F)) };
+    // The page sleeps again; "w" goes while it sleeps, so F's grant reaches the page under the doubt, and an edit runs a settle of the names it wants.
+    pagehide(t.p, true);
+    manager.kill("w");
+    await settle(t.p);
+    type(t, "saved\none\ntwo\n");
+    await settle(t.p);
+    const writes = (): Array<string | null> => watch.ops.filter((o) => o.op === "set" && o.key === SPENT + F).map((o) => o.holder);
+    const inDoubt = { armed: t.p.copies.doubtArmed(), holder: manager.holder(lock(F)), writes: writes() };
+    pageshow(t.p, true);
+    await settle(t.p);
+
+    expect({ waiting, inDoubt, after: { armed: t.p.copies.doubtArmed(), writes: writes(), upTo: (stored(SPENT + F) as { upTo: number } | null)?.upTo } }).toEqual({
+      waiting: { suspended: true, record: null, holder: "w" },
+      inDoubt: { armed: true, holder: "a", writes: [] },
+      after: { armed: false, writes: ["a"], upTo: 1 },
+    });
+  });
+});
+
 describe("keeping the text as a copy", () => {
   test("proves a text copy of its own with the whole lineage, proves the held allocator's record, removes the protected copy under its lock, and keeps the lock until the next load installs", async () => {
     const t = await pumped();
@@ -572,6 +596,10 @@ describe("a lost id whose record a load made needless", () => {
     const atCommit = { suspended: t.p.copies.copyStatus(t.lifetime).suspended, waiting: manager.waiting(lock(F)) };
     await settle(t.p);
     await debounce(t.p);
+    const lineage = t.p.replica.lineageOf(hub.replica()).map((e) => e.id === F);
+    const needed = t.p.copies.copyStatus(t.lifetime).needed;
+    // The next name the tab's pump asks for is one its replica acts under: here a run to prove retired under a free id.
+    hub.applyStep({ replica: { ...hub.replica(), retired: new Map([["Y-free", 1]]) }, viewChange: null, outcome: "retired" });
     let granted = 0;
     t.p.copies.wantName(t.lifetime, "Y-free", () => (granted += 1));
     await settle(t.p);
@@ -581,8 +609,8 @@ describe("a lost id whose record a load made needless", () => {
     expect({
       waited,
       atCommit,
-      lineage: t.p.replica.lineageOf(hub.replica()).map((e) => e.id === F),
-      needed: t.p.copies.copyStatus(t.lifetime).needed,
+      lineage,
+      needed,
       next: { asked: requestsFor(t.p, lock("Y-free")), granted },
       before,
       holder: manager.holder(lock(F)),
@@ -748,6 +776,75 @@ describe("an allocator minted in the middle of a load", () => {
   });
 });
 
+describe("a whole text written at the last number", () => {
+  /// A pumped tab whose allocator has given out its last number, every one landed, with the hub asking the registry whether it may number and for a fresh allocator, as the tab layer's hubs do.
+  async function atLastNumber(): Promise<Pumped> {
+    const t = await pumped();
+    const r = liveReplica(t.p, SAVED, t.id);
+    const held = new Map(r.held);
+    held.set(t.id, { minted: MAX_SEQ - 1, sentUpTo: MAX_SEQ - 1, landedUpTo: MAX_SEQ - 1, landedEpoch: EPOCH, inherited: false });
+    const hub = t.host.bind("t1", { ...r, nextSeq: MAX_SEQ, held }, {
+      numbering: () => t.p.copies.numberingAllowed(t.lifetime),
+      freshClientId: () => t.p.copies.freshAllocator(t.lifetime),
+    }, 2);
+    t.p.flush();
+    return { ...t, hub };
+  }
+
+  function built(t: Pumped, names: Record<string, string>): Array<[string, number, boolean]> {
+    return t.p.replica.queueOf(t.hub.replica()).map((u) => [names[u.client] ?? u.client, u.seq, u.built]);
+  }
+
+  test("is refused with nothing changed while the fresh allocator's lock is still asked for, and is one built update under it once the page holds it", async () => {
+    const t = await atLastNumber();
+    const before = t.hub.replica();
+    const first = t.hub.personBuiltWrite("restored\n");
+    const F2 = t.p.copies.copyFieldsOf(t.lifetime).copyId!;
+    const names = { [t.id]: "F1", [F2]: "F2" };
+    const pending = {
+      result: first, same: t.hub.replica() === before, text: t.hub.text(), heldInput: t.hub.replica().heldInput !== null,
+      moved: F2 !== t.id, owns: t.p.copies.ownsName(t.lifetime, F2), numbering: t.p.copies.numberingAllowed(t.lifetime),
+    };
+    await settle(t.p);
+    const granted = { owns: t.p.copies.ownsName(t.lifetime, F2), numbering: t.p.copies.numberingAllowed(t.lifetime) };
+    const second = t.hub.personBuiltWrite("restored\n");
+
+    expect({ pending, granted, second, text: t.hub.text(), client: names[t.hub.replica().clientId], queue: built(t, names), again: t.p.copies.copyFieldsOf(t.lifetime).copyId === F2 }).toEqual({
+      pending: { result: "refused", same: true, text: SAVED, heldInput: false, moved: true, owns: false, numbering: false },
+      granted: { owns: true, numbering: true },
+      second: "applied",
+      text: "restored\n",
+      client: "F2",
+      queue: [["F2", 1, true]],
+      again: true,
+    });
+  });
+
+  test("is one built update at once on a page without Web Locks, whose fresh allocator is its own as soon as it is minted", async () => {
+    const p = await openPage(manager, "n", { locks: null });
+    const host = replicaHost(p);
+    p.harness.resetLayout([p.harness.fileTab({ id: "t1", path: PATH, content: SAVED, saved: SAVED })]);
+    p.flush();
+    await settle(p);
+    const lifetime = tab(p).tabLifetimeId;
+    const id = p.copies.copyFieldsOf(lifetime).copyId!;
+    const r = liveReplica(p, SAVED, id);
+    const held = new Map(r.held);
+    held.set(id, { minted: MAX_SEQ - 1, sentUpTo: MAX_SEQ - 1, landedUpTo: MAX_SEQ - 1, landedEpoch: EPOCH, inherited: false });
+    const hub = host.bind("t1", { ...r, nextSeq: MAX_SEQ, held }, {
+      numbering: () => p.copies.numberingAllowed(lifetime),
+      freshClientId: () => p.copies.freshAllocator(lifetime),
+    });
+    p.flush();
+
+    expect(hub.personBuiltWrite("restored\n")).toBe("applied");
+    const F2 = p.copies.copyFieldsOf(lifetime).copyId!;
+    expect({ fresh: F2 !== id, client: hub.replica().clientId === F2, queue: p.replica.queueOf(hub.replica()).map((u) => [u.client === F2, u.seq, u.built]) }).toEqual({
+      fresh: true, client: true, queue: [[true, 1, true]],
+    });
+  });
+});
+
 describe("a copy a load resumed under a claim", () => {
   /// The copy another page load left under "x": SAVED with one edit of its own, numbered x:1 and never confirmed.
   function queuedCopy(): ReplicaCopy {
@@ -757,14 +854,14 @@ describe("a copy a load resumed under a claim", () => {
     return serializeForRecovery(applyLocalTransaction(r, ChangeSet.of({ from: 0, insert: "X" }, SAVED.length)).replica);
   }
 
-  /// A pumped tab of PATH that resumed the copy of "x" under the claim's hold, as a load's sweep does, and stored its own copy at once; with `refused`, storage refuses every recovery copy but the claimed one.
-  async function resumed(refused: boolean): Promise<{ t: Pumped; xKey: string; hub: Mirror }> {
+  /// A pumped tab of PATH that resumed the copy of "x" under the claim's hold, as a load's sweep does, and stored its own copy at once; with `refused`, storage refuses every recovery copy but the claimed one. `lineage` is the copy's envelope lineage.
+  async function resumed(refused: boolean, lineage: Lineage = [{ id: "x", upTo: 1 }]): Promise<{ t: Pumped; xKey: string; hub: Mirror }> {
     const t = await pumped();
     const copy = queuedCopy();
-    const xKey = plantReplica({ path: PATH, id: "x", copy, lineage: [{ id: "x", upTo: 1 }] });
+    const xKey = plantReplica({ path: PATH, id: "x", copy, lineage });
     if (refused) watch.writeFault = (key) => (key.startsWith(PREFIX) && key !== xKey ? quota() : undefined);
     const hold = await t.p.copies.pageLockManager()!.take(lock("x"), {}, { ifAvailable: true });
-    const hub = t.host.bind("t1", t.p.replica.restoreFromRecovery(copy, t.id, [{ id: "x", upTo: 1 }]), {}, 2);
+    const hub = t.host.bind("t1", t.p.replica.restoreFromRecovery(copy, t.id, lineage as { id: string; upTo: number }[]), {}, 2);
     t.p.copies.adoptClaimHold(t.lifetime, "x", hold!, { key: xKey, gen: 1, value: localStorage.getItem(xKey)!, unverifiedLost: [] });
     t.p.copies.storeCopyNow(t.lifetime);
     await settle(t.p);
@@ -811,5 +908,137 @@ describe("a copy a load resumed under a claim", () => {
       proved: { text: "Xsaved\n", stored: true, names: true, xGone: true },
       recovered: true,
     });
+  });
+
+  /// The spent record stored for `id`, as the number it covers, with the windows that held `id`'s lock at each write of it.
+  function spent(id: string): { upTo: number | null; writers: Array<string | null> } {
+    return {
+      upTo: (stored(SPENT + id) as { upTo: number } | null)?.upTo ?? null,
+      writers: watch.ops.filter((o) => o.op === "set" && o.key === SPENT + id).map((o) => o.holder),
+    };
+  }
+
+  test("takes the name of a run its lineage names above the queue under another id, and proves that run's record under it, with no pump asking", async () => {
+    const { t } = await resumed(false, [{ id: "w", upTo: 2 }, { id: "x", upTo: 3 }]);
+
+    expect({ w: spent("w"), asked: requestsFor(t.p, lock("w")), x: spent("x"), suspended: t.p.copies.copyStatus(t.lifetime).suspended }).toEqual({
+      w: { upTo: 2, writers: ["a"] },
+      asked: 1,
+      // The claim's own id is held already: its record is the pump's to prove under that hold, not a name to take.
+      x: { upTo: null, writers: [] },
+      suspended: false,
+    });
+  });
+
+  test("asks for no name whose stored record already covers the run, and waits, suspended, behind a window that holds one it needs", async () => {
+    localStorage.setItem(SPENT + "w", JSON.stringify({ format: 2, id: "w", upTo: 2, writtenAt: Date.now() }));
+    holdName(manager, "o", lock("z"));
+    const { t } = await resumed(false, [{ id: "w", upTo: 2 }, { id: "x", upTo: 1 }, { id: "z", upTo: 4 }]);
+    const waiting = { askedW: requestsFor(t.p, lock("w")), askedZ: requestsFor(t.p, lock("z")), z: spent("z").upTo, suspended: t.p.copies.copyStatus(t.lifetime).suspended };
+    manager.kill("o");
+    await settle(t.p);
+
+    expect({ waiting, z: spent("z"), suspended: t.p.copies.copyStatus(t.lifetime).suspended }).toEqual({
+      waiting: { askedW: 0, askedZ: 1, z: null, suspended: true },
+      z: { upTo: 4, writers: ["a"] },
+      suspended: false,
+    });
+  });
+
+  /// A reload the person chose over the tab's text: a fresh replica of the file's text under a leased allocator, committed with the runs it threw away under other ids.
+  function reloadOver(t: Pumped, inherited: { id: string; upTo: number }[]): Mirror {
+    const lease = t.p.copies.leaseAllocator(t.lifetime);
+    const hub = t.host.bind("t1", liveReplica(t.p, "disk\n", lease.id), {}, 3);
+    t.p.tabs.setTabContent(tab(t.p), "disk\n");
+    lease.commit(null, inherited);
+    return hub;
+  }
+
+  /// Storage refuses every write of `id`'s spent record while `on` holds.
+  function refuseRecord(id: string): { on: boolean } {
+    const refusing = { on: true };
+    watch.writeFault = (k) => (k === SPENT + id && refusing.on ? quota() : undefined);
+    return refusing;
+  }
+
+  test("a reload that throws the resumed run away proves its record under the claim's hold as it commits, and only then lets the name go", async () => {
+    const { t } = await resumed(false);
+    const before = { x: spent("x").upTo, holder: manager.holder(lock("x")) };
+    reloadOver(t, [{ id: "x", upTo: 1 }]);
+    const atCommit = spent("x");
+    await settle(t.p);
+
+    expect({ before, atCommit, holder: manager.holder(lock("x")) }).toEqual({
+      before: { x: null, holder: "a" },
+      atCommit: { upTo: 1, writers: ["a"] },
+      holder: null,
+    });
+  });
+
+  test("a reload whose record of the thrown-away run storage refuses keeps the claim's name, tries the record again every 30 s, and lets the name go once it is proved", async () => {
+    const { t } = await resumed(false);
+    const refusing = refuseRecord("x");
+    reloadOver(t, [{ id: "x", upTo: 1 }]);
+    await settle(t.p);
+    vi.advanceTimersByTime(29_999);
+    await settle(t.p);
+    const refused = { x: spent("x").upTo, holder: manager.holder(lock("x")), owns: t.p.copies.ownsName(t.lifetime, "x") };
+    refusing.on = false;
+    vi.advanceTimersByTime(1);
+    await settle(t.p);
+
+    expect({ refused, x: spent("x"), holder: manager.holder(lock("x")) }).toEqual({
+      refused: { x: null, holder: "a", owns: true },
+      x: { upTo: 1, writers: ["a"] },
+      holder: null,
+    });
+  });
+
+  test("a reload tries a refused record of the thrown-away run again at the tab's next write, before the 30 s are over", async () => {
+    const { t } = await resumed(false);
+    const refusing = refuseRecord("x");
+    const hub = reloadOver(t, [{ id: "x", upTo: 1 }]);
+    await settle(t.p);
+    refusing.on = false;
+    const untouched = spent("x").upTo;
+    hub.personWrite("disk\nedited\n");
+    t.p.flush();
+    await debounce(t.p);
+
+    expect({ untouched, x: spent("x"), holder: manager.holder(lock("x")) }).toEqual({ untouched: null, x: { upTo: 1, writers: ["a"] }, holder: null });
+  });
+
+  test("a reload keeps a name the tab took for an inherited run the same way: held while its record is refused, let go once it is proved", async () => {
+    const t = await pumped();
+    t.host.bind("t1", t.p.replica.restoreFromRecovery(queuedCopy(), t.id, [{ id: "x", upTo: 1 }]), {}, 2);
+    t.p.copies.wantName(t.lifetime, "x", () => {});
+    await settle(t.p);
+    const taken = manager.holder(lock("x"));
+    const refusing = refuseRecord("x");
+    reloadOver(t, [{ id: "x", upTo: 1 }]);
+    await settle(t.p);
+    const refused = { x: spent("x").upTo, holder: manager.holder(lock("x")) };
+    refusing.on = false;
+    vi.advanceTimersByTime(30_000);
+    await settle(t.p);
+
+    expect({ taken, refused, x: spent("x"), holder: manager.holder(lock("x")) }).toEqual({
+      taken: "a",
+      refused: { x: null, holder: "a" },
+      x: { upTo: 1, writers: ["a"] },
+      holder: null,
+    });
+  });
+
+  test("a reload records nothing for a thrown-away run whose name another window holds, and asks for no name", async () => {
+    const t = await pumped();
+    holdName(manager, "o", lock("x"));
+    t.host.bind("t1", t.p.replica.restoreFromRecovery(queuedCopy(), t.id, [{ id: "x", upTo: 1 }]), {}, 2);
+    reloadOver(t, [{ id: "x", upTo: 1 }]);
+    await settle(t.p);
+    vi.advanceTimersByTime(61_000);
+    await settle(t.p);
+
+    expect({ x: spent("x"), asked: requestsFor(t.p, lock("x")), holder: manager.holder(lock("x")) }).toEqual({ x: { upTo: null, writers: [] }, asked: 0, holder: "o" });
   });
 });

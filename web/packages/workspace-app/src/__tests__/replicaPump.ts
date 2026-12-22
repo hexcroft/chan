@@ -153,6 +153,7 @@ export class FakeHost implements PumpHost {
   bound = true;
   barrier = false;
   storeOk = true;
+  /// Whether storage takes a spent record written under a name the page holds.
   spentOk = true;
   /// Whether a fresh allocator id can be had; asked for or not, `ids` counts each request.
   freshOk = true;
@@ -168,7 +169,10 @@ export class FakeHost implements PumpHost {
   drains = 0;
   ids = 0;
   maxEditableBytes = 2097152;
+  /// Each proof the pump asked for, in order, proved or not.
   readonly spent: { id: string; upTo: number }[] = [];
+  /// The spent records storage holds, by id: the highest number each covers. A test plants one as another page left it.
+  readonly records = new Map<string, number>();
   /// Each name the pump asked for, in order.
   readonly wanted: string[] = [];
   /// Each file probe the pump started, with the signal it handed over.
@@ -230,9 +234,14 @@ export class FakeHost implements PumpHost {
     this.verifyText = null;
   }
 
+  /// As the registry proves one: under a name the page holds the record is written, unless storage refuses it; under any other only a record already stored that covers `upTo` counts.
   proveSpent(id: string, upTo: number): boolean {
     this.spent.push({ id, upTo });
-    return this.spentOk;
+    const stored = this.records.get(id) ?? 0;
+    if (!this.owns(id)) return stored >= upTo;
+    if (!this.spentOk) return false;
+    this.records.set(id, Math.max(stored, upTo));
+    return true;
   }
 
   storeNow(): boolean {

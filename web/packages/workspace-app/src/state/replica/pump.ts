@@ -109,7 +109,7 @@ export interface PumpHost {
   freshClientId(): string | null;
   /// Whether the page holds `id`'s name: nothing attaches or pushes under an id it does not.
   owns(id: string): boolean;
-  /// Asks for `id`'s name, once per wait. The host takes one name at a time and kicks the pump on the grant.
+  /// Asks for `id`'s name. The host takes one name at a time and kicks the pump on the grant; asked again for a name it already waits for, it asks nothing more.
   want(id: string): void;
   /// Whether held input may take numbers now: false while the allocator's ownership is pending or in doubt.
   numberingAllowed(): boolean;
@@ -117,7 +117,7 @@ export interface PumpHost {
   verify(): string | null;
   /// The first attach answer settled the check: it matched, or a question now holds both texts.
   verified(): void;
-  /// Writes and reads back the spent record for `id` through `upTo`.
+  /// Whether storage proves `id`'s numbers spent through `upTo`: under a name the page holds the record is written and read back; under any other only a record already stored that covers `upTo` counts, and nothing is written.
   proveSpent(id: string, upTo: number): boolean;
   /// Stores a recovery copy of the current T synchronously; true once proved.
   storeNow(): boolean;
@@ -177,7 +177,7 @@ export interface PumpClock {
   clearTimeout(id: unknown): void;
 }
 
-/// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, a repair or a retired run could not prove its record, a repair could not prove its store, or the last number needs a fresh allocator the host cannot give now.
+/// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, a repair or a retired run could not prove its record, a repair could not prove its store, or the last number needs a fresh allocator the host cannot give now. `unproved-spent` also stands with nothing queued, while a retired run's record under a name the page holds does not prove.
 export type SizeBlock = "over-budget" | "unproved-spent" | "unproved-store" | "no-allocator";
 
 export interface PumpReading {
@@ -196,7 +196,7 @@ export interface PumpReading {
   readonly exchangeRefused: number | null;
   /// Input is held unnumbered: numbering waits on the allocator's ownership, or the allocator is at the last number and its run has not settled, so no fresh allocator can take it yet.
   readonly numberingHeld: boolean;
-  /// The id whose name the pump waits for before it attaches or pushes. Outstanding work reads unsaved meanwhile, never offline; with none the reading stays saved.
+  /// The id whose name the pump waits for before it attaches or pushes, or, with none, a retired run's id whose name it waits for to prove that run's spent record. Outstanding work reads unsaved meanwhile, never offline; with none the reading stays saved.
   readonly awaitingOwner: string | null;
   /// The first attach answer is still to be checked against the text the file must hold; the reading is not saved meanwhile.
   readonly verifying: boolean;
@@ -448,6 +448,10 @@ class Pump implements ReplicaPump {
   #retireBlock: UpdateId | null = null;
   /// The id whose name was last asked for and not yet seen held.
   #awaiting: string | null = null;
+  /// The first retired id whose record the last try could not prove because the page does not hold its name, which it asked for. It stands until a try proves that id or finds none unproved.
+  #retireAwaiting: string | null = null;
+  /// The last try could not prove a retired run's record under a name the page holds: storage refused it.
+  #retireFailed = false;
   /// When a spent record, a store or a fresh allocator last failed to be had.
   #proofFailedAt: number | null = null;
   /// Whether the tries of the current drive may run, decided at its first try; null until one asks.
@@ -735,16 +739,34 @@ class Pump implements ReplicaPump {
     return built;
   }
 
-  /// Every retirement is outstanding work until storage proves its numbers spent, pushed or not, so each drive tries, at most once a second after a failure and on the retry timer.
+  /// Every retirement is outstanding work until storage proves its numbers spent, pushed or not, so each drive tries, at most once a second after a failure and on the retry timer. Each id is tried by itself: one that does not prove holds back no other's proof, and the batch stays held while any is unproved. An id whose name the page does not hold is asked for at every try, and the wait is named: the host takes such names one at a time, each once its turn comes and the name is free; a record storage refuses under a name the page holds is named as a block.
   #proveRetirements(): void {
     const unproved = unprovedRetirements(this.#host.replica());
-    if (unproved.length === 0 || !this.#proofDue()) return;
+    if (unproved.length === 0) {
+      this.#retireAwaiting = null;
+      this.#retireFailed = false;
+      return;
+    }
+    if (!this.#proofDue()) return;
+    let awaiting: string | null = null;
+    let failed = false;
     for (const spent of unproved) {
-      if (!this.#host.proveSpent(spent.id, spent.upTo)) {
-        this.#proofFailed();
-        return;
+      if (this.#host.proveSpent(spent.id, spent.upTo)) {
+        this.#host.apply(markRetirementSpent(this.#host.replica(), spent));
+        continue;
       }
-      this.#host.apply(markRetirementSpent(this.#host.replica(), spent));
+      if (this.#host.owns(spent.id)) {
+        failed = true;
+        continue;
+      }
+      this.#host.want(spent.id);
+      awaiting ??= spent.id;
+    }
+    this.#retireAwaiting = awaiting;
+    this.#retireFailed = failed;
+    if (awaiting !== null || failed) {
+      this.#proofFailed();
+      return;
     }
     // Proved, the batch it held back is no longer blocked, whether or not it goes now.
     this.#retireBlock = null;
@@ -847,9 +869,20 @@ class Pump implements ReplicaPump {
     if (this.#retireBlock !== null && !queued(this.#retireBlock)) this.#retireBlock = null;
   }
 
+  /// The block the reading names. A retired run's record that does not prove is one only where storage refused it, or where a batch is held back with no name waited for; one that waits for its id's name is that wait (`#awaited`), which the reading names instead.
   #sizeBlocked(): SizeBlock | null {
-    return this.#sizeBlock?.reason ?? (this.#retireBlock !== null ? "unproved-spent" : null) ??
-      (this.#serverTooLarge ? "over-budget" : null);
+    const retire = this.#retireFailed || (this.#retireBlock !== null && this.#retireAwaiting === null);
+    return this.#sizeBlock?.reason ?? (retire ? "unproved-spent" : null) ?? (this.#serverTooLarge ? "over-budget" : null);
+  }
+
+  /// Whether something of the pump's own holds every push back: a queued update's or held input's block, a batch behind an unproved retirement, or the server's refusal of the size.
+  #pushBlocked(): boolean {
+    return this.#sizeBlock !== null || this.#retireBlock !== null || this.#serverTooLarge;
+  }
+
+  /// The id whose name the pump waits for: the one an attach or a push needs, else the one a retired run's record needs.
+  #awaited(): string | null {
+    return this.#awaiting ?? this.#retireAwaiting;
   }
 
   /// Whether the page holds `id`'s name. The first miss in a wait asks the host for it; any name seen held ends the wait, since the pump needs one name at a time.
@@ -1020,7 +1053,7 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// While the host verifies, the answer is judged against the text the file must hold before T may move: only an empty resume over an S equal to it, or a snapshot of it, passes; a snapshot of any other text asks with both texts kept; any other resume could move T unseen, so a snapshot is asked for and judged instead.
+  /// While the host verifies, the answer is judged against the text the file must hold before T may move: only an empty resume over an S equal to it, or a snapshot of it, passes; a snapshot of any other text asks with both texts kept; any other resume could move T unseen, so a snapshot is asked for and judged instead. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
   #answer(conn: Conn, f: Record<string, unknown>): boolean {
     const r = this.#host.replica();
     const expected = this.#host.verify();
@@ -1045,6 +1078,8 @@ class Pump implements ReplicaPump {
     }
     if (!ANSWERED.has(step.outcome)) return this.#invalid(conn);
     if (expected !== null) this.#host.verified();
+    // A reset settled: the copy of what it left (a question, a merged or kept queue at the new position, or the adopted text) is stored now, in this turn, so nothing is published from a position storage does not hold yet.
+    if (f.type === "snapshot") this.#host.storeNow();
     this.#answered(conn, f);
     return true;
   }
@@ -1505,7 +1540,7 @@ class Pump implements ReplicaPump {
     if (this.#serverTooLarge) return "blocked";
     if (ending !== "complete" || !this.#whole(ex) || final === null) return "unknown";
     const r = this.#host.replica();
-    if (blocksPublication(r) || this.#sizeBlocked() !== null) return "blocked";
+    if (blocksPublication(r) || this.#pushBlocked()) return "blocked";
     if (hasWork(r)) return "unsettled";
     return final.dirty ? "unproved-concurrent-activity" : "saved";
   }
@@ -1532,8 +1567,10 @@ class Pump implements ReplicaPump {
   /// Terminal for this load: both transports and every timer end, nothing is dialed or pushed again, and T is stored at once.
   #halt(): void {
     this.#halted = true;
-    // Nothing attaches again, so no name is waited for.
+    // Nothing attaches again and no retirement is tried again, so no name is waited for.
     this.#awaiting = null;
+    this.#retireAwaiting = null;
+    this.#retireFailed = false;
     this.#invalidate();
     this.#disarmAll();
     this.#saveWaiting?.resolve(this.#haltVerdict() ?? "stopped");
@@ -1604,7 +1641,7 @@ class Pump implements ReplicaPump {
   #syncSilence(): void {
     const r = this.#host.replica();
     const pushWaits = this.#pushRetryAt !== null && this.#clock.now() < this.#pushRetryAt;
-    const heldBack = this.#sizeBlocked() !== null || pushWaits || this.#awaiting !== null;
+    const heldBack = this.#pushBlocked() || pushWaits || this.#awaiting !== null;
     const owed = queueOf(r).length > 0 || (r.heldInput !== null && this.#host.numberingAllowed());
     const pending = this.#slot !== null || this.#saveOpen() || (owed && !heldBack);
     if (!pending || !this.#started || this.#isHalted() || this.#isFrozen()) {
@@ -1653,7 +1690,7 @@ class Pump implements ReplicaPump {
     // Live protocol progress on either leg: a socket that answered its attach, the sync route while it is the transport that last answered, or this pump's own Save exchange on its way.
     const usable = this.#ws?.conn.phase === "live" || this.#syncLed || this.#http?.save != null;
     // A wait for a name holds back only work there is: with none the tab is saved; with some it is the page's own wait, not the network's, so unsaved, never offline.
-    const awaiting = this.#awaiting;
+    const awaiting = this.#awaited();
     const status = !this.#outstanding(r) && !failure ? "saved" : usable || awaiting !== null ? "unsaved" : "offline";
     return {
       status,

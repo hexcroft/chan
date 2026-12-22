@@ -78,7 +78,7 @@ export interface MirrorOptions {
   hold?: boolean;
   /// An id no replica has numbered under, for the allocator that takes over once the current one has given out its last number. Without it, or while it answers null, an edit at that limit is held unnumbered, in T, until something rekeys, and a `personBuiltWrite` there is refused.
   freshClientId?: () => string | null;
-  /// Whether edits may be numbered now. While it answers false every typed change and every `personWrite` or `personChange` is held unnumbered in T and in every view, as at the last number, until something numbers the held input; a `personBuiltWrite` is refused.
+  /// Whether edits may be numbered now. While it answers false every typed change and every `personWrite` or `personChange` is held unnumbered in T and in every view, as at the last number, until something numbers the held input; a `personBuiltWrite` is refused, also where it turns false as the write asks for a fresh id.
   numbering?: () => boolean;
 }
 
@@ -108,7 +108,7 @@ export interface Mirror {
   /// only when its change, narrowed around every live preedit, inserts
   /// nothing.
   personWrite(next: string): WriteResult;
-  /// `personWrite` for a text that replaces T as a whole, as a restore does: the same refusals, history and view dispatch, with the change numbered as one built update (`applyBuiltText`). Where no number can be given now (numbering held, or the last number with a run queued or no fresh id the engine can move to) it is refused and nothing changes, in the replica or any view: held, it would be numbered later as typing, and a peer's edit inside the lines it replaces would merge into it unasked. The caller tries again later.
+  /// `personWrite` for a text that replaces T as a whole, as a restore does: the same refusals, history and view dispatch, with the change numbered as one built update (`applyBuiltText`). Where no number can be given now (numbering held, or the last number with a run queued, no fresh id the engine can move to, or a fresh id that may not number yet) it is refused and nothing changes, in the replica or any view: held, it would be numbered later as typing, and a peer's edit inside the lines it replaces would merge into it unasked. The caller tries again later.
   personBuiltWrite(next: string): WriteResult;
   /// A change by the person built over T (`change.length` is T's length;
   /// a `RangeError` otherwise), with the same history and refusals as
@@ -385,7 +385,7 @@ class Hub implements Mirror {
     return "applied";
   }
 
-  /// The number a whole text written as `change` over T can take now, or null when none can be given: numbering is held, or at the last number the allocator has a run queued or the host has no fresh id the engine can move to. A fresh id is asked for only where the engine can move to one, with nothing of the allocator's queued.
+  /// The number a whole text written as `change` over T can take now, or null when none can be given: numbering is held, or at the last number the allocator has a run queued, the host has no fresh id the engine can move to, or the fresh id it gave may not number yet. A fresh id is asked for only where the engine can move to one, with nothing of the allocator's queued.
   #builtNumber(change: ChangeSet): BuiltNumber | null {
     if (this.#numbering !== null && !this.#numbering()) return null;
     const r = this.#replica;
@@ -394,6 +394,8 @@ class Hub implements Mirror {
     if (queueOf(r).some((u) => u.client === r.clientId)) return null;
     const freshId = this.#freshClientId?.() ?? null;
     if (freshId === null || applyBuiltText(r, target, freshId).outcome === "no-number") return null;
+    // Asking for the fresh id may have moved the host onto it before the page holds it. Numbering is asked again, and where it is now held the write is refused whole rather than numbered under an id not yet the page's or held unnumbered as typing; the host answers the same id to the next try.
+    if (this.#numbering !== null && !this.#numbering()) return null;
     return { freshId };
   }
 
@@ -405,15 +407,15 @@ class Hub implements Mirror {
     this.#bump();
   }
 
-  /// Takes a local change of T, which a view or the person has already made, into the replica: typed, or `built` as one update that replaces T under the number it was granted. At the last number the engine changes nothing and asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too. While numbering is not allowed every change is held so.
+  /// Takes a local change of T, which a view or the person has already made, into the replica: typed, or `built` as one update that replaces T under the number `#builtNumber` granted it in this same turn, which the engine gives as granted. A typed change at the last number changes nothing in the engine, which asks for a fresh allocator; with none to be had, the change is held unnumbered as the engine holds one behind a queue, since the views already show it and T must too. While numbering is not allowed every typed change is held so.
   #applyLocal(change: ChangeSet, built: BuiltNumber | null): void {
     const r = this.#replica;
-    if (this.#numbering !== null && !this.#numbering()) {
-      this.#take(holdInput(r, change).replica);
+    if (built !== null) {
+      this.#take(applyBuiltText(r, change.apply(replicaDoc(r)).toString(), built.freshId).replica);
       return;
     }
-    if (built !== null) {
-      this.#applyBuilt(r, change, built.freshId);
+    if (this.#numbering !== null && !this.#numbering()) {
+      this.#take(holdInput(r, change).replica);
       return;
     }
     let step = applyLocalTransaction(r, change);
@@ -423,12 +425,6 @@ class Hub implements Mirror {
       step = rekeyed?.outcome === "rekeyed" ? applyLocalTransaction(rekeyed.replica, change) : holdInput(r, change);
     }
     this.#take(step.replica);
-  }
-
-  /// A whole text `#builtNumber` granted a number, taken in the same turn: the engine numbers it as granted. Should it not, the change, already in the views, is held unnumbered so that T still shows it.
-  #applyBuilt(r: Replica, change: ChangeSet, freshId: string | undefined): void {
-    const step = applyBuiltText(r, change.apply(replicaDoc(r)).toString(), freshId);
-    this.#take(step.outcome === "no-number" ? holdInput(r, change).replica : step.replica);
   }
 
   /// Installs the replica a step or a local change made, counting a change of content.
