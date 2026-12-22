@@ -9,7 +9,7 @@
   import Wysiwyg from "../editor/Wysiwyg.svelte";
   import Source from "../editor/Source.svelte";
   import { consumeLegacyEntry, watchRecoveryOffer, type RecoveryOffer } from "../state/editorBuffer";
-  import { COPY_FAILURE_SENTENCES, copyStatus, needsCopy, storeCopyNow, type CopyFailure } from "../state/recoveryCopies.svelte";
+  import { COPY_FAILURE_SENTENCES, copyStatus, failedMidLife, needsCopy, storeCopyNow, type CopyFailure } from "../state/recoveryCopies.svelte";
   import {
     copyOffers,
     discardCopyOffer,
@@ -776,6 +776,8 @@
 
   /// What the tab says while it waits on another window or cannot number its edits. Each offers Keep my text as a copy, which keeps the text on this device and lets the tab load the file again; nothing sends the edits regardless.
   const SUSPENDED_TEXT = `Another window of this browser still holds some of this tab's earlier edits, so sending waits until it lets them go. ${STILL_IN_TAB}`;
+  /// A tab is suspended with no other window to wait on once the browser's lock manager failed: the ids its edits are under can no longer be proved this page's, so nothing more of them is sent.
+  const STRANDED_TEXT = `This browser stopped granting the locks this tab needs to send its edits. ${STILL_IN_TAB}`;
   const AWAITING_TEXT = `Sending this tab's edits waits until another window of this browser lets go of them. ${STILL_IN_TAB}`;
   const NO_ALLOCATOR_TEXT = `Your newest edits are past the numbering limit, and this page could not start a new count to send them. ${STILL_IN_TAB}`;
   const VERIFYING_TEXT = `Checking that the file on the server holds this tab's text. ${STILL_IN_TAB}`;
@@ -827,7 +829,8 @@
       return { text: `The server refused this tab's edits (HTTP ${r.exchangeRefused}). ${STILL_IN_TAB}`, copy: true, download: true };
     }
     // A wait on another window's names ranks over the numbering limit: numbering held for want of the allocator's name is that wait, not the limit.
-    if (copy.suspended) return { text: SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
+    // Once the lock manager failed no name is waited for, so a suspended tab is one the failure stranded.
+    if (copy.suspended) return { text: failedMidLife() ? STRANDED_TEXT : SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
     if (r.awaitingOwner !== null && r.status !== "saved") return { text: AWAITING_TEXT, keepCopy: true, ...copyOffered, download: true };
     if (r.numberingHeld) {
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
@@ -896,6 +899,7 @@
   const QUESTION_REFUSALS: Record<Extract<ReplicaAnswer, { kind: "refused" }>["why"], string> = {
     "no-replica": "Nothing was chosen: this tab no longer holds live text.",
     held: "Nothing was chosen: a close holds this tab's writes.",
+    unowned: "Nothing was chosen: this browser has not confirmed that this tab may send its edits.",
     input: "Nothing was chosen: the editor is still taking input. Try again in a moment.",
     changed: "Nothing was chosen: the texts changed as you chose. Check them and choose again.",
     "no-number": "Nothing was chosen: this tab cannot take a new edit yet. Try again in a moment.",

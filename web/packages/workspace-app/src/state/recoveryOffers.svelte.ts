@@ -1047,7 +1047,7 @@ export interface InstallSweep {
   /// The load still stands: same tab, lifetime and load version, still loading.
   current(): boolean;
   /// Installs a claimed copy into this load with a fresh allocator; "busy" leaves the load as it is.
-  resume(copy: ReplicaCopy, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }, claim: string): "resumed" | "busy";
+  resume(copy: ReplicaCopy, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }): "resumed" | "busy";
 }
 
 export type SweepEnd = "resumed" | "offered" | "none" | "ended";
@@ -1255,7 +1255,7 @@ function takeNow(claim: Claim): Promise<Hold | null> {
 /// Installs the claimed copy into the load of `s` under its fresh allocator. The tab's lifetime keeps the claim's hold until the copy's run has gone, the claimed key goes once the tab's own copy is proved, and the copy is stored now.
 function resumeInto(s: InstallSweep, claim: Claim, value: ReplicaValue, raw: string): boolean {
   if (!s.current() || doubtArmed() || resumedLoads.has(loadKey(s.slot))) return false;
-  if (s.resume(value.copy, { id: value.id, lineage: value.lineage as readonly LineageEntry[] }, claim.key) !== "resumed") return false;
+  if (s.resume(value.copy, { id: value.id, lineage: value.lineage as readonly LineageEntry[] }) !== "resumed") return false;
   adopt(s.slot, claim, value, raw);
   return true;
 }

@@ -52,6 +52,7 @@ vi.mock("../api/desktop", async (importOriginal) => ({
 }));
 
 import { ChangeSet, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import FileEditorTab from "./FileEditorTab.svelte";
 import { diskState, errorFrame, flushFrame, hello, peer, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
 import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
@@ -1355,6 +1356,50 @@ describe("the question of a pumped tab", () => {
     } finally {
       lowerCloseBarrier("closing");
     }
+  });
+
+  test("a key the editor has not read yet is read before the answer, which then finds the tab's text moved, takes nothing and says so", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const view = EditorView.findFromDOM(target.querySelector<HTMLElement>(".cm-content")!)!;
+    const before = lastDocSocket().pushes().length;
+    // The browser put the key in the editor's DOM; the editor reads it no sooner than its observer's next turn, after the press.
+    view.contentDOM.querySelector(".cm-line")!.append(document.createTextNode("X"));
+
+    const pressed = await press(target, "Keep my edits");
+
+    expect({ pressed, text: hub().text(), why: hub().replica().question?.why, pushes: lastDocSocket().pushes().length - before, kept: notChosen(), shown: shown(target) }).toEqual({
+      pressed: true,
+      text: "hello!X\n",
+      why: "unknown-outcome",
+      pushes: 0,
+      kept: [],
+      shown: [`${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE} Nothing was chosen: the texts changed as you chose. Check them and choose again.`],
+    });
+  });
+
+  test("after a Reload whose read failed, which installed nothing, Keep my edits answers the question shown, and the tab says nothing of a refusal", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const before = lastDocSocket().pushes().length;
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("down"));
+    await reloadTabFromDisk(TAB);
+    await settle();
+    const reloaded = { text: hub().text(), shown: shown(target).length, notes };
+
+    const pressed = await press(target, "Keep my edits");
+    const pushes = lastDocSocket().pushes().slice(before);
+
+    expect({
+      reloaded, pressed, question: hub().replica().question, pushes: pushes.map((p) => ({ updates: p.updates.length, text: pushed(p, "other\n") })), kept: notChosen(), banners: banners(target),
+    }).toEqual({
+      reloaded: { text: "hello!\n", shown: 1, notes: ["Reload of notes/a.md failed: down. The tab keeps the text it had."] },
+      pressed: true,
+      question: null,
+      pushes: [{ updates: 1, text: "hello!\n" }],
+      kept: ["other\n"],
+      banners: [],
+    });
   });
 
   test("Download saves the tab's own text", async () => {

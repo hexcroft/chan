@@ -23,7 +23,7 @@ interface SweepLike {
   readonly slot: { readonly tabId: string; readonly version: number };
   readonly loaded: string;
   current(): boolean;
-  resume(copy: unknown, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }, claim: string): "resumed" | "busy";
+  resume(copy: unknown, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }): "resumed" | "busy";
 }
 
 vi.mock("./recoveryOffers.svelte", async (importOriginal) => {
@@ -279,7 +279,7 @@ describe("a copy the sweep resumes", () => {
     const loadedPump = pumpFor(TAB);
     const copy = queuedCopy("hello\n", "typed\n", "x");
 
-    const answered = sweeps.runs[0]?.sweep.resume(copy, { id: "x", lineage: [{ id: "x", upTo: 1 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(copy, { id: "x", lineage: [{ id: "x", upTo: 1 }] });
     const during = { sockets: docSockets.length, content: readTab(TAB)!.content, loading: readTab(TAB)!.loading };
     sweeps.runs[0]?.end("resumed");
     await loading;
@@ -320,7 +320,7 @@ describe("a copy the sweep resumes", () => {
     const loadedPump = pumpFor(TAB);
     const busy = vi.spyOn(hub, "busy").mockReturnValue(true);
 
-    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] });
     busy.mockRestore();
     const kept = { replica: hub.replica() === replica, pump: pumpFor(TAB) === loadedPump, content: readTab(TAB)!.content };
     sweeps.runs[0]?.end("offered");
@@ -336,7 +336,7 @@ describe("a copy the sweep resumes", () => {
     const loading = reload("hello\n");
     await settle();
 
-    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }, { id: "y", upTo: 2 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }, { id: "y", upTo: 2 }] });
     sweeps.runs[0]?.end("resumed");
     await loading;
 
@@ -350,7 +350,7 @@ describe("a copy the sweep resumes", () => {
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
 
-    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] });
     const text = hubFor(TAB)!.text();
     sweeps.runs[0]?.end("offered");
     await loading;
@@ -365,7 +365,7 @@ describe("a copy the sweep resumes", () => {
     raiseCloseBarrier("op-test", { kind: "page" });
 
     const stands = sweeps.runs[0]?.sweep.current();
-    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("hello\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] });
     const text = hubFor(TAB)!.text();
     sweeps.runs[0]?.end("ended");
     await loading;
@@ -380,7 +380,7 @@ describe("a copy the sweep resumes", () => {
     const second = reload("two\n");
     await settle();
 
-    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("one\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] }, "chan:copy:x");
+    const answered = sweeps.runs[0]?.sweep.resume(queuedCopy("one\n", "typed\n", "x"), { id: "x", lineage: [{ id: "x", upTo: 1 }] });
     const text = hubFor(TAB)?.text();
     for (const run of sweeps.runs) run.end();
     await Promise.all([first, second]);

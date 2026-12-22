@@ -140,7 +140,8 @@ import {
   leaseAllocator,
   localEditRevision,
   noteInputHold,
-  ownsName,
+  numberingAllowed,
+  onLifetimeChange,
   proveSpentHeld,
   registerRecoveryHost,
   removeKey as removeCopyKey,
@@ -12198,23 +12199,23 @@ export async function exportReplicaCopy(tabId: string, otherPath: string, offer:
 
 // ---- a pumped tab's choice, its missing file and its way out ---------------
 
-/// The question a pumped tab's replica asks, as the tab shows it: the tab's life and load, the hub whose pump holds it, the question, and T as it stood. An answer is taken only while all of them still stand (`answerReplicaQuestion`).
+/// The question a pumped tab's replica asks, as the tab shows it: the tab's life, the load whose text it holds (`installed`, from `tabInstalledLoads`), the hub whose pump holds it, the question, and T as it stood. An answer is taken only while all of them still stand (`answerReplicaQuestion`).
 export interface ShownQuestion {
   readonly tabId: string;
   readonly lifetime: string;
-  readonly loads: number | undefined;
+  readonly installed: number | undefined;
   readonly hub: Mirror;
   readonly question: Question;
   readonly text: string;
 }
 
-/// How an answer to a pumped tab's question ended. `answered`: the choice is in the hub, "adopted" for the other side taken, "push" for T published over it. `refused` changed nothing: no pump of the tab's life and load holds the hub shown (`no-replica`), a close holds the tab's writes (`held`), its editor holds input it could not read (`input`), the question or T moved since it was shown (`changed`), no number is free for Keep (`no-number`), or a dropped run's spent record could not be proved (`unproved`). `not-kept`: the text the answer would drop could not be kept on this device, so nothing changed and the question stays; `other` is that text, for the person to copy.
+/// How an answer to a pumped tab's question ended. `answered`: the choice is in the hub, "adopted" for the other side taken, "push" for T published over it. `refused` changed nothing: no pump of the tab's life and installed load holds the hub shown, or a load of the tab is reading (`no-replica`), a close holds the tab's writes (`held`), the page cannot prove it holds the ids the tab numbers under, as while a doubt is armed (`unowned`), its editor holds input it could not read (`input`), the question or T moved since it was shown (`changed`), no number is free for Keep (`no-number`), or a dropped run's spent record could not be proved (`unproved`). `not-kept`: the text the answer would drop could not be kept on this device, so nothing changed and the question stays; `other` is that text, for the person to copy.
 export type ReplicaAnswer =
   | { kind: "answered"; outcome: "adopted" | "push" }
-  | { kind: "refused"; why: "no-replica" | "held" | "input" | "changed" | "no-number" | "unproved" }
+  | { kind: "refused"; why: "no-replica" | "held" | "unowned" | "input" | "changed" | "no-number" | "unproved" }
   | { kind: "not-kept"; other: string };
 
-/// The question the pump of `tabId`'s life asks now, or null where none does. Reactive: it follows the tab's pump and every move of its hub, so a question that appears, takes a newer other side or ends shows at once.
+/// The question the pump of `tabId`'s life asks now, or null where none does. Reactive: it follows the tab's pump and every move of its hub, so a question that appears, takes a newer other side or ends shows at once. The load it is bound to is the one whose text the tab holds: a load that ends installing nothing leaves the hub, the question and this binding as they were, so the question shown is still the one an answer takes.
 export function shownReplicaQuestion(tabId: string): ShownQuestion | null {
   const tab = liveFileTabById(tabId);
   if (tab === null) return null;
@@ -12222,19 +12223,21 @@ export function shownReplicaQuestion(tabId: string): ShownQuestion | null {
   if (held === null) return null;
   const question = held.hub.replica().question;
   if (question === null) return null;
-  return { tabId, lifetime: tab.tabLifetimeId, loads: untrack(() => tabLoadVersions.get(tabId)), hub: held.hub, question, text: held.hub.text() };
+  return { tabId, lifetime: tab.tabLifetimeId, installed: untrack(() => tabInstalledLoads.get(tabId)), hub: held.hub, question, text: held.hub.text() };
 }
 
-/// The person's answer to the question `shown`, in one synchronous step. "mine" (Keep my edits) publishes T over the other side as the question holds it now; "theirs" (Use the current text) takes that side. The answer is taken only where the tab's life, load, hub and pump are the ones shown, no close holds its writes, its input was all read, and the question and T are the ones shown. The text the answer drops is kept on this device first, as a copy every tab of the path offers for seven days; where it cannot be kept nothing changes. A dropped run's spent record is proved under each name the tab holds next, and only then does Keep at the last number lease a fresh allocator, so a refused answer moves none. The copy of the tab is stored right after the answer goes in, before the pump sends anything.
+/// The person's answer to the question `shown`, in one synchronous step. "mine" (Keep my edits) publishes T over the other side as the question holds it now; "theirs" (Use the current text) takes that side. The answer is taken only where the tab's life, installed load, hub and pump are the ones shown, no load of the tab is reading (one may still install over the hub), no close holds its writes, the page may number the tab's edits (`numberingAllowed`, the fence an ordinary edit meets), its input was all read, and the question and T are the ones shown. The text the answer drops is kept on this device first, as a copy every tab of the path offers for seven days; where it cannot be kept nothing changes. Every retirement the replica has not proved is proved next: under a name the tab holds by writing its spent record, under any other only by a stored record that already covers it; one proved neither way refuses the answer. Only then does Keep at the last number lease a fresh allocator, so a refused answer moves none. The copy of the tab is stored right after the answer goes in, before the pump sends anything.
 export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQuestion): ReplicaAnswer {
   return untrack(() => {
     const tab = liveFileTabById(shown.tabId);
     const hub = hubFor(shown.tabId);
     if (tab === null || hub === undefined || hub !== shown.hub || tab.tabLifetimeId !== shown.lifetime || pumpFor(tab.id) === undefined ||
-      replicaOf(tab)?.hub !== hub || tabLoadVersions.get(tab.id) !== shown.loads) {
+      replicaOf(tab)?.hub !== hub || tabLoadControllers.has(tab.id) || tabInstalledLoads.get(tab.id) !== shown.installed) {
       return { kind: "refused", why: "no-replica" };
     }
     if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
+    // Either answer moves the replica as an edit does, and Keep may number one: while the page cannot prove the ids it numbers under, nothing is chosen.
+    if (!numberingAllowed(tab.tabLifetimeId)) return { kind: "refused", why: "unowned" };
     hub.drainInput();
     if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
     const r = hub.replica();
@@ -12247,7 +12250,6 @@ export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQue
     // An answer retires nothing of its own, so the retirements its step carries are the replica's.
     const proved: Array<{ id: string; upTo: number }> = [];
     for (const s of unprovedRetirements(r)) {
-      if (!ownsName(lifetime, s.id)) continue;
       if (!proveSpentHeld(lifetime, s.id, s.upTo)) {
         // Nothing changed, so the copy of the side not chosen is not one yet.
         removeCopyKey(alternative.key);
@@ -14533,4 +14535,11 @@ registerRecoveryHost({
   sendEdits: sendTabEdits,
   busy: (tabId) => hubFor(tabId)?.busy() === true,
   replicaOf,
+});
+
+// A lock manager that fails mid-life strands a pumped tab whose work is under ids the page can no longer prove: its one way on is the escape Keep my text as a copy offers, taken here at once. The copy is proved before the tab reloads under a fresh private allocator; where it cannot be, nothing reloads and the tab stays suspended with the same way out offered by hand.
+onLifetimeChange((event, lifetime) => {
+  if (event !== "stranded") return;
+  const tab = untrack(() => openFileTabs().find((t) => t.tabLifetimeId === lifetime));
+  if (tab !== undefined) keepReplicaTextAsCopy(tab.id);
 });

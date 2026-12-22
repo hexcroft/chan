@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The answer to a pumped tab's question, through the real tab, registry and sync modules in a page with Web Locks. The question shows with T and the other side as the hub holds them now; Keep my edits publishes exactly T over that side as one built update, Use the current text takes that side with nothing sent. The side not chosen is kept on this device first, and where it cannot be kept nothing changes. An answer to a question that moved since it was shown, over input the editor has not read, or whose dropped run cannot be proved spent changes nothing. The tab's copy is stored in the step that takes the answer, before the pump sends anything.
+// The answer to a pumped tab's question, through the real tab, registry and sync modules in a page with Web Locks. The question shows with T and the other side as the hub holds them now; Keep my edits publishes exactly T over that side as one built update, Use the current text takes that side with nothing sent. The side not chosen is kept on this device first, and where it cannot be kept nothing changes. An answer to a question that moved since it was shown, over input the editor has not read, while the page cannot prove its locks, while a load of the tab reads, or whose dropped run cannot be proved spent changes nothing; a load that ended having installed nothing leaves the question shown answerable. A dropped run under a name the tab does not hold is proved only by a spent record already stored that covers it. The tab's copy is stored in the step that takes the answer, before the pump sends anything.
 
 import { vi } from "vitest";
 
@@ -22,12 +22,13 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { hello, peer, snapshot } from "../__tests__/replicaPump";
-import { blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer as fileAnswer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
-import { copyFieldsOf, installRecoveryCopies } from "./recoveryCopies.svelte";
+import { copyFieldsOf, installRecoveryCopies, numberingAllowed } from "./recoveryCopies.svelte";
 import { MAX_SEQ, queueOf, unprovedRetirements, type AskWhy, type Replica } from "./replica/replica";
 import type { PushFrame } from "./replica/wire";
 import { hubFor, resetTabDocsForTests } from "./tabDocs.svelte";
@@ -35,6 +36,7 @@ import {
   answerReplicaQuestion,
   clearRecentlyClosedTabsForTest,
   registerPendingEditFlush,
+  reloadTabFromDisk,
   setTabContentByPerson,
   shownReplicaQuestion,
   type ShownQuestion,
@@ -144,6 +146,23 @@ function notChosen(): string[] {
 function atLastNumber(): void {
   const r = replica();
   hubFor(TAB)!.applyStep({ replica: { ...r, nextSeq: MAX_SEQ }, viewChange: null, outcome: "seeded" });
+}
+
+/// Another window takes `name` and holds it until the test ends.
+function holdElsewhere(name: string): void {
+  manager.client("other-window").request(name, () => new Promise<void>(() => {})).catch(() => {});
+  stops.push(() => manager.releaseAll("other-window"));
+}
+
+/// The replica as a resumed copy's lineage leaves it: a run of `id` through `upTo` that a step dropped, retired with its spent record not yet proved.
+function retire(id: string, upTo: number): void {
+  const r = replica();
+  hubFor(TAB)!.applyStep({ replica: { ...r, retired: new Map([...r.retired, [id, upTo]]) }, viewChange: null, outcome: "retired" });
+}
+
+/// The raw spent record stored for `id`, or null.
+function spentRecord(id: string): string | null {
+  return localStorage.getItem(`${SPENT_PREFIX}${id}`);
 }
 
 /// Storage refuses, as a full device does, every write whose key or value `refuse` picks.
@@ -395,5 +414,185 @@ describe("an answer that changes nothing", () => {
       kept: notChosen(),
       held: manager.holder(`chan:copy:${replica().clientId}`),
     }).toEqual({ unproved: [[true, 1]], answer: { kind: "refused", why: "unproved" }, same: true, text: "hello!\n", kept: [], held: "this-window" });
+  });
+});
+
+describe("a dropped run the replica has not proved spent", () => {
+  const UNCOVERED: Array<[string, (id: string) => void]> = [
+    ["no record", () => {}],
+    ["a record of a lower number", (id) => localStorage.setItem(`${SPENT_PREFIX}${id}`, JSON.stringify({ format: 2, id, upTo: 1, writtenAt: Date.now() }))],
+    ["a record that does not read whole", (id) => localStorage.setItem(`${SPENT_PREFIX}${id}`, "{")],
+  ];
+
+  test.each(UNCOVERED)("under a name another window holds, with %s stored for it, refuses either answer: the question, T and storage stay", async (_what, plant) => {
+    const shown = await asking();
+    holdElsewhere("chan:copy:z");
+    plant("z");
+    const planted = spentRecord("z");
+    retire("z", 2);
+    await settle();
+
+    expect({
+      mine: answerReplicaQuestion("mine", shown),
+      theirs: answerReplicaQuestion("theirs", shown),
+      unproved: unprovedRetirements(replica()),
+      same: replica().question === shown.question,
+      text: hubFor(TAB)!.text(),
+      queue: queueOf(replica()).length,
+      kept: notChosen(),
+      record: spentRecord("z") === planted,
+      holder: manager.holder("chan:copy:z"),
+    }).toEqual({
+      mine: { kind: "refused", why: "unproved" },
+      theirs: { kind: "refused", why: "unproved" },
+      unproved: [{ id: "z", upTo: 2 }],
+      same: true,
+      text: "hello!\n",
+      queue: 0,
+      kept: [],
+      record: true,
+      holder: "other-window",
+    });
+  });
+
+  test("under a name another window holds, whose stored record covers it, is proved by that record with no lock taken, and Keep my edits is taken", async () => {
+    const shown = await asking();
+    holdElsewhere("chan:copy:z");
+    localStorage.setItem(`${SPENT_PREFIX}z`, JSON.stringify({ format: 2, id: "z", upTo: 3, writtenAt: Date.now() }));
+    const planted = spentRecord("z");
+    // Retired and answered in one turn, before the pump's own try at it.
+    retire("z", 2);
+
+    const answer = answerReplicaQuestion("mine", shown);
+    const r = replica();
+
+    expect({
+      answer,
+      unproved: unprovedRetirements(r),
+      question: r.question,
+      queue: queueOf(r).map((u) => [u.client === r.clientId, u.seq]),
+      kept: notChosen(),
+      record: spentRecord("z") === planted,
+      holder: manager.holder("chan:copy:z"),
+    }).toEqual({
+      answer: { kind: "answered", outcome: "push" },
+      unproved: [],
+      question: null,
+      queue: [[true, 2]],
+      kept: ["other\n"],
+      record: true,
+      holder: "other-window",
+    });
+  });
+
+  test("under a name the tab holds is proved by writing its record there, and the answer is taken", async () => {
+    let refusing = true;
+    refuseWrites((key) => refusing && key.startsWith(SPENT_PREFIX));
+    const shown = await asking();
+    const allocator = replica().clientId;
+    const before = { unproved: unprovedRetirements(replica()).map((s) => [s.id === allocator, s.upTo]), record: spentRecord(allocator) };
+    refusing = false;
+
+    const answer = answerReplicaQuestion("theirs", shown);
+    const stored = spentRecord(allocator);
+
+    expect({
+      before,
+      answer,
+      unproved: unprovedRetirements(replica()),
+      record: stored === null ? null : (JSON.parse(stored) as { upTo: number }).upTo,
+      holder: manager.holder(`chan:copy:${allocator}`),
+    }).toEqual({
+      before: { unproved: [[true, 1]], record: null },
+      answer: { kind: "answered", outcome: "adopted" },
+      unproved: [],
+      record: 1,
+      holder: "this-window",
+    });
+  });
+});
+
+describe("an answer while the page cannot prove its locks", () => {
+  test.each(["mine", "theirs"] as const)("%s takes nothing while a doubt is armed, and is taken for the same question once the doubt ends", async (choice) => {
+    const shown = await asking();
+    const lifetime = readTab(TAB)!.tabLifetimeId;
+
+    // The page is frozen: until it has checked its locks it numbers nothing.
+    document.dispatchEvent(new Event("freeze"));
+    const doubted = {
+      numbering: numberingAllowed(lifetime),
+      answer: answerReplicaQuestion(choice, shown),
+      queue: queueOf(replica()).length,
+      same: replica().question === shown.question,
+      text: hubFor(TAB)!.text(),
+      kept: notChosen(),
+    };
+    document.dispatchEvent(new Event("resume"));
+    await settle();
+    const woken = numberingAllowed(lifetime);
+    const answer = answerReplicaQuestion(choice, shown);
+    const r = replica();
+
+    expect({ doubted, woken, answer, question: r.question, queue: queueOf(r).map((u) => u.client === r.clientId), kept: notChosen() }).toEqual({
+      doubted: { numbering: false, answer: { kind: "refused", why: "unowned" }, queue: 0, same: true, text: "hello!\n", kept: [] },
+      woken: true,
+      answer: { kind: "answered", outcome: choice === "mine" ? "push" : "adopted" },
+      question: null,
+      queue: choice === "mine" ? [true] : [],
+      kept: [choice === "mine" ? "other\n" : "hello!\n"],
+    });
+  });
+});
+
+describe("an answer around a load of the tab", () => {
+  test.each([
+    ["whose read failed", () => vi.spyOn(api, "readStream").mockRejectedValue(new Error("down"))],
+    ["whose text the tab's unsettled edits kept out", () => vi.spyOn(api, "readStream").mockResolvedValue(fileAnswer(PATH, "disk\n"))],
+  ])("after one %s, which installed nothing, is taken for the question shown before it", async (_what, read) => {
+    const shown = await asking();
+    read();
+    await reloadTabFromDisk(TAB);
+    await settle();
+    const after = { same: replica().question === shown.question, hub: hubFor(TAB) === shown.hub, text: hubFor(TAB)!.text(), loading: readTab(TAB)!.loading };
+
+    const answer = answerReplicaQuestion("mine", shown);
+    await settle();
+
+    expect({ after, answer, question: replica().question, text: hubFor(TAB)!.text(), kept: notChosen() }).toEqual({
+      after: { same: true, hub: true, text: "hello!\n", loading: false },
+      answer: { kind: "answered", outcome: "push" },
+      question: null,
+      text: "hello!\n",
+      kept: ["other\n"],
+    });
+  });
+
+  test("while one reads is refused, and once it ends having installed nothing is taken for the question as it shows again", async () => {
+    const shown = await asking();
+    let fail: (e: Error) => void = () => {};
+    vi.spyOn(api, "readStream").mockReturnValue(new Promise((_resolve, reject) => {
+      fail = reject;
+    }));
+    const loading = reloadTabFromDisk(TAB);
+    await settle();
+    const reading = readTab(TAB)!.loading;
+    const during = answerReplicaQuestion("theirs", shown);
+    const held = { same: replica().question === shown.question, text: hubFor(TAB)!.text(), kept: notChosen() };
+    fail(new Error("down"));
+    await loading;
+    await settle();
+
+    const again = shownReplicaQuestion(TAB);
+    const after = again === null ? null : answerReplicaQuestion("theirs", again);
+
+    expect({ reading, during, held, again: again?.question === shown.question, after, text: hubFor(TAB)!.text(), kept: notChosen() }).toEqual({
+      reading: true,
+      during: { kind: "refused", why: "no-replica" },
+      held: { same: true, text: "hello!\n", kept: [] },
+      again: true,
+      after: { kind: "answered", outcome: "adopted" },
+      text: "other\n",
+      kept: ["hello!\n"],
+    });
   });
 });
