@@ -654,7 +654,7 @@ const restoring = new Set<string>();
 
 /// Restores `offer` into the tab of `lifetime`: one attempt that never waits, and one at a time per tab. It refuses while the tab's editor is mid-input or the page is in doubt, and while another window holds an id the copy's text may carry (Restore then stays disabled until that id is free, or until a spent record covers what the copy carries of it). Before it applies, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its record proved under that id's lock: the claim's own, the one the tab itself holds (its allocator, a copy it resumed, a name it took), or one taken at once and given back. The text goes in through `apply`, which writes it as the person's edit (a pumped tab's as one built update, `keepTabText`) and reports whether it did; nothing is applied while a close's barrier covers the tab. A refusal keeps the offer. Once the tab's own copy is proved, the offered key is removed and its claim let go.
 ///
-/// Whatever the press waited on, it applies only if the page did not sleep meanwhile, the tab is loaded and still shows the same path, text and content, a claimed offer's claim still holds its lock and shows that offer in this tab, and any other offer is still offered as it was read.
+/// Whatever the press waited on, it writes a record under the grant it waited for, and applies, only if the page did not sleep meanwhile, the tab is loaded and still shows the same path, text and content, a claimed offer's claim still holds its lock and shows that offer in this tab, and any other offer is still offered as it was read.
 export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply: () => boolean): Promise<RestoreAnswer> {
   if (restoring.has(lifetime)) return "busy";
   restoring.add(lifetime);
@@ -689,6 +689,19 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
   // shows.
   const claimed = offer.source === "claim" || offer.writer === "gone";
   if (claimed && !holdingFor(claim, lifetime, offer)) return "gone";
+  // Whether the press still stands after an await: a claim still shows the offer in this tab, any other offer is still offered as it was read, and the tab is loaded with the same path, text and content, no input under way and no edit since. Answers the tab to go on with, or why not.
+  const stands = (): FileTab | "gone" | "changed" => {
+    if ((claimed || claim !== null) && !holdingFor(claim, lifetime, offer)) return "gone";
+    const now = tabOfLifetime(lifetime);
+    if (
+      !now || !loaded(now) || prefixOf(now) !== pressPrefix || tabBusy(now.id) ||
+      localEditRevision(lifetime) !== pressRevision || now.content !== pressText || contentRevisionOf(now) !== pressContent
+    ) {
+      return "changed";
+    }
+    if (!claimed && !stillOffered(lifetime, offer)) return "gone";
+    return now;
+  };
   if (offer.lineage === "unknown") {
     if (!(await uiConfirm(UNKNOWN_LINEAGE_CONFIRM))) return "cancelled";
   } else {
@@ -723,6 +736,9 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
         return "held";
       }
       try {
+        // A press whose tab closed, moved or changed while the take waited writes no record under the grant.
+        const after = stands();
+        if (typeof after === "string") return after;
         if (!recordSpent(entry)) return "refused";
       } finally {
         hold.release();
@@ -731,15 +747,8 @@ async function restoreOnce(lifetime: string, offer: CopyOffer, apply: () => bool
   }
   if (carries && failedMidLife()) return "held";
   if (doubtArmed() || lifeGen() !== pressGen) return "doubt";
-  if ((claimed || claim !== null) && !holdingFor(claim, lifetime, offer)) return "gone";
-  const now = tabOfLifetime(lifetime);
-  if (
-    !now || !loaded(now) || prefixOf(now) !== pressPrefix || tabBusy(now.id) ||
-    localEditRevision(lifetime) !== pressRevision || now.content !== pressText || contentRevisionOf(now) !== pressContent
-  ) {
-    return "changed";
-  }
-  if (!claimed && !stillOffered(lifetime, offer)) return "gone";
+  const now = stands();
+  if (typeof now === "string") return now;
   if (!applyText(now, apply)) return "refused";
   retire(lifetime, offer, claim);
   return "applied";
@@ -979,11 +988,19 @@ export function beginLoadSlot(tabId: string, lifetime: string, version: number, 
   return slot;
 }
 
-/// The load of `slot` ended, however it ended. A copy held for it that it did not resume goes to the next load of its path still to sweep, or is offered; a copy its sweep could not take at once, granted while the load still ran, resumes into it now if it still may, or is decided; once no load of the path runs, its offers are decided again.
+/// The load of `slot` ended, however it ended. A copy held for it that it did not resume goes to the next load of its path still to sweep, or is offered; a copy its sweep could not take at once, granted while the load still ran, resumes into it now if it still may, or is decided; a claim its tab held across a load that ended before its sweep is decided again on the text the load left; once no load of the path runs, its offers are decided again.
 export function endLoadSlot(slot: LoadSlot): void {
   const state = slotStates.get(slot);
   if (state === undefined) return;
   slotStates.delete(slot);
+  if (state.phase === "reading") {
+    // No sweep took these claims over (the load installed no hub, failed, or a newer load superseded it), and the fence kept the offers from deciding them while it ran: an offer decided on the text the tab showed before the load is withdrawn until the claim is decided again.
+    for (const claim of claims.values()) {
+      if (claim.lifetime !== slot.lifetime || claim.prefix !== slot.prefix || claim.hold === null || claim.hidden || claim.ended) continue;
+      claim.redecide = true;
+      claim.offer = null;
+    }
+  }
   state.phase = "swept";
   state.superseded = true;
   const list = slotsOf.get(slot.prefix) ?? [];

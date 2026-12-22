@@ -72,7 +72,7 @@ describe("an alternative", () => {
     expect({ pumped: b.tabDocs.hubFor("t1") !== undefined, shown: shown(b) }).toEqual({ pumped: true, shown: [{ text: DISK, source: "loose", alternative: true }] });
   });
 
-  // Control: the base sweep removes it the same way.
+  // Control: the seven-day sweep treats an alternative as it treats any other copy past its age.
   test("is removed by the seven-day sweep at app load", async () => {
     const old = plantAlternative("other\n", Date.now() - 8 * DAY);
     const fresh = plantAlternative("newer\n", Date.now() - DAY);

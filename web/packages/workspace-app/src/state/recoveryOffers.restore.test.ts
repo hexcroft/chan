@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Restore of an offered copy: one press at a time per tab; before the text goes in, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its spent record proved under that id's lock, taken at once and given back; a record that cannot be proved refuses the Restore and keeps the offer; a pumped tab takes the text through the tab's own write, as one built update under its allocator counted as the person's, never under a close's barrier; an id the tab itself holds is proved under the tab's hold; a Restore disabled by an id another window holds is enabled once a spent record covers it. A page without Web Locks never resumes a copy, restores it as a built update, and removes no protected copy.
+// Restore of an offered copy: one press at a time per tab; before the text goes in, every id of the copy's lineage that the tab's replica does not queue that far and no spent record covers gets its spent record proved under that id's lock, taken at once and given back; a record that cannot be proved refuses the Restore and keeps the offer; a pumped tab takes the text through the tab's own write, as one built update under its allocator counted as the person's, never under a close's barrier; an id the tab itself holds is proved under the tab's hold; a Restore disabled by an id another window holds is enabled once a spent record covers it; a press whose tab closed or changed, or whose page slept, while a lineage take waited writes no record under that take and applies nothing; a spent record that cannot be read covers nothing. A page without Web Locks never resumes a copy, restores it as a built update, and removes no protected copy.
 //
 // Each page is loaded through `openPage` (fresh module instances over the one jsdom localStorage and one FakeLockManager), with pumped loads on where a test needs a replica.
 
@@ -8,7 +8,7 @@ import { ChangeSet } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { FakeLockManager } from "../__tests__/fakeLocks";
-import { closePages, holdName, openPage, plantReplica, plantText, settle, storageEvent, stored, watchStorage, type Page, type PageOptions } from "../__tests__/recoveryHarness";
+import { closePages, holdName, openPage, pagehide, pageshow, plantReplica, plantText, settle, storageEvent, stored, watchStorage, type Page, type PageOptions } from "../__tests__/recoveryHarness";
 import { L1 } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -304,6 +304,99 @@ describe("a page without Web Locks", () => {
       queue: ["F:1:built"],
       text: `X${DISK}`,
       kept: true,
+    });
+  });
+});
+
+describe("a Restore whose lineage take waits", () => {
+  /// Holds back this page's grant of `id`'s name until the returned step lets it go, as a browser that runs the grant's task late.
+  function grantLate(p: Page, id: string): () => void {
+    let letGo!: () => void;
+    p.faults.late = { names: (n) => n === name(id), until: new Promise<void>((resolve) => (letGo = resolve)) };
+    return letGo;
+  }
+
+  test.each([
+    ["closes", "gone", async (b: Page): Promise<void> => void (await b.tabs.closeTab("pane-test", "t1", { force: true }))],
+    ["takes the person's typing", "changed", async (b: Page): Promise<void> => void b.tabs.setTabContentByPerson(tab(b), "typed\n")],
+  ] as const)("writes no spent record under the grant once its tab %s meanwhile, and lets the name go", async (_name, expected, meanwhile) => {
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await open();
+    const grant = grantLate(b, "a");
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const pressing = b.offers.restoreCopyOffer(tab(b).tabLifetimeId, offer, () => {
+      const t = b.harness.readTab("t1");
+      return t !== undefined && b.tabs.keepTabText(t, offer.text) === "applied";
+    });
+    await settle(b);
+    const waiting = { asked: asks(b, "a"), record: spentUpTo("a") };
+    await meanwhile(b);
+    await settle(b);
+    grant();
+    const answer = await pressing;
+    await settle(b);
+
+    expect({ waiting, answer, record: spentUpTo("a"), holder: manager.holder(name("a")) }).toEqual({
+      waiting: { asked: 1, record: null },
+      answer: expected,
+      record: null,
+      holder: null,
+    });
+  });
+
+  test("granted across a sleep answers doubt and writes no spent record under that grant", async () => {
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await open();
+    const grant = grantLate(b, "a");
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const pressing = restore(b, offer);
+    await settle(b);
+    const asked = asks(b, "a");
+    pagehide(b, true);
+    pageshow(b, true);
+    await settle(b);
+    const armed = b.copies.doubtArmed();
+    grant();
+    const answer = await pressing;
+    await settle(b);
+
+    expect({ asked, armed, answer, record: spentUpTo("a"), content: tab(b).content, holder: manager.holder(name("a")) }).toEqual({
+      asked: 1, armed: false, answer: "doubt", record: null, content: DISK, holder: null,
+    });
+  });
+
+  test("refused across a sleep answers doubt and disables nothing: the refusal is not acted on", async () => {
+    holdName(manager, "w", name("a"));
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await open();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const pressing = restore(b, offer);
+    // The page sleeps and wakes before the refusal of `a` reaches the press.
+    pagehide(b, true);
+    pageshow(b, true);
+    const answer = await pressing;
+    await settle(b);
+
+    expect({ answer, blocked: b.offers.offerBlocked(offer), waiting: manager.waiting(name("a")), content: tab(b).content, offered: offers(b).map((o) => o.key) }).toEqual({
+      answer: "doubt", blocked: false, waiting: 0, content: DISK, offered: [offer.key],
+    });
+  });
+});
+
+describe("a spent record that cannot be read", () => {
+  test("covers nothing: Restore takes the id, cannot prove the record over it, refuses, and keeps the offer and the tab's text", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n", lineage: [{ id: "a", upTo: 1 }] });
+    localStorage.setItem(SPENT + "a", "not a record");
+    const b = await open();
+    await seat(b);
+    const answer = await restore(b, offers(b)[0]!);
+    await settle(b);
+
+    expect({ answer, asked: asks(b, "a"), content: tab(b).content, offered: offers(b).map((o) => o.key), record: localStorage.getItem(SPENT + "a"), holder: manager.holder(name("a")) }).toEqual({
+      answer: "refused", asked: 1, content: DISK, offered: [key], record: "not a record", holder: null,
     });
   });
 });

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// What a pumped load does with the recovery copies a closed page left at its path, before its pump dials: a free full replica copy resumes into the load, with the copy's text and queue and a fresh allocator, and its first attach goes out under the copy's own id, which the tab keeps held until that run has gone; two loads of one path each take one copy, in the order they began; a copy another window holds never keeps a free one from a tab; a copy that is not a whole replica naming its own id with a lineage covering its queue is offered, never resumed; a copy held elsewhere that comes free soon after the load still resumes into the untouched tab. While a load runs, nothing else of the page claims its path's copies.
+// What a pumped load does with the recovery copies a closed page left at its path, before its pump dials: a free full replica copy resumes into the load, with the copy's text and queue and a fresh allocator, and its first attach goes out under the copy's own id, which the tab keeps held until that run has gone; two loads of one path each take one copy, in the order they began; a copy another window holds never keeps a free one from a tab; a copy that is not a whole replica naming its own id with a lineage covering its queue is offered, never resumed; a copy held elsewhere that comes free soon after the load still resumes into the untouched tab. While a load runs, nothing else of the page claims its path's copies. What the sweep pairs it reads under each grant, as it reads then, only while the page has not slept, and never a copy a Restore answered. A pumped tab tells a copy that holds nothing new by the server's text its replica last took; a claim kept across a reload that installs no hub is decided again on the text that reload brought.
 //
 // Each page is loaded through `openPage` with pumped loads on (fresh module instances over the one jsdom localStorage and one FakeLockManager, the page's own socket doubles). A copy another load left is planted as that load wrote it, with its id's lock held by a window of the fake while that writer lives.
 
@@ -12,6 +12,8 @@ import {
   closePages,
   holdName,
   openPage,
+  pagehide,
+  pageshow,
   plantReplica,
   plantText,
   settle,
@@ -20,7 +22,7 @@ import {
   watchStorage,
   type Page,
 } from "../__tests__/recoveryHarness";
-import { hello, L1, snapshot } from "../__tests__/replicaPump";
+import { hello, L1, peer, snapshot } from "../__tests__/replicaPump";
 import type { FileResponse } from "../api/types";
 import { copyKey } from "./recoveryCodec";
 import type { CopyOffer } from "./recoveryOffers.svelte";
@@ -31,6 +33,8 @@ import type { FileTab } from "./tabs.svelte";
 const PATH = "notes/a.md";
 const DISK = "hello\n";
 const CAP = 2_097_152;
+/// The clocks a test of the sweep's time bounds fakes: Date and the timers, never the microtasks lock grants run on.
+const CLOCKS = ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] as const;
 
 let manager: FakeLockManager;
 
@@ -88,17 +92,24 @@ function offered(p: Page, id = "t1"): string[] {
   return offers(p, id).map((o) => o.text);
 }
 
-function answer(content: string): FileResponse {
+function answer(content: string, extra: Partial<FileResponse> = {}): FileResponse {
   return {
-    path: PATH, content, mtime: 2, mtime_ns: "2000", authority_version: 1, authority_epoch: L1, writable: true, max_editable_bytes: CAP,
+    path: PATH, content, mtime: 2, mtime_ns: "2000", authority_version: 1, authority_epoch: L1, writable: true, max_editable_bytes: CAP, ...extra,
   };
 }
 
-/// Loads tab `id` from a read that answers DISK.
-async function load(p: Page, id = "t1"): Promise<void> {
-  vi.spyOn(p.client.api, "readStream").mockResolvedValue(answer(DISK));
+/// Loads tab `id` from a read that answers `content` (DISK unless told otherwise).
+async function load(p: Page, id = "t1", content = DISK): Promise<void> {
+  vi.spyOn(p.client.api, "readStream").mockResolvedValue(answer(content));
   await p.tabs.reloadTabFromDisk(id);
   await settle(p);
+}
+
+/// Holds back this page's grant of `id`'s name until the returned step lets it go, as a browser that runs the grant's task late.
+function grantLate(p: Page, id: string): () => void {
+  let letGo!: () => void;
+  p.faults.late = { names: (n) => n === name(id), until: new Promise<void>((resolve) => (letGo = resolve)) };
+  return letGo;
 }
 
 /// A read of DISK that answers only when let go.
@@ -198,6 +209,67 @@ describe("the sweep at a pumped load", () => {
       t1: { text: `N${DISK}`, queue: ["n:1"], allocatorIsCopyId: true, nextSeq: 1 },
       t2: { text: `O${DISK}`, queue: ["o:1"], allocatorIsCopyId: true, nextSeq: 1 },
       offers: [[], []],
+    });
+  });
+
+  test("a copy a later load's sweep holds for an earlier load still reading stays this page's: another window that asks for it meanwhile waits, and the earlier load resumes it", async () => {
+    plantQueued("o", "O", Date.now() - 1_000);
+    plantQueued("n", "N", Date.now());
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1"), openingTab(b, "t2")]);
+    await settle(b);
+    const slow = slowRead();
+    vi.spyOn(b.client.api, "readStream").mockImplementationOnce(() => slow.read).mockImplementationOnce(async () => answer(DISK));
+    const first = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    await b.tabs.reloadTabFromDisk("t2");
+    await settle(b);
+    // Another window asks for the newer copy's id between the two loads' sweeps.
+    holdName(manager, "w", name("n"));
+    await settle(b);
+    const between = { holder: manager.holder(name("n")), waiting: manager.waiting(name("n")) };
+    slow.release();
+    await first;
+    await settle(b);
+
+    expect({ between, t1: contents(b, "t1"), t2: contents(b, "t2"), holder: manager.holder(name("n")) }).toEqual({
+      between: { holder: "b", waiting: 1 },
+      t1: { text: `N${DISK}`, queue: ["n:1"] },
+      t2: { text: `O${DISK}`, queue: ["o:1"] },
+      holder: "b",
+    });
+  });
+
+  test("a queued copy whose text equals the text the load read resumes with its queue and is never removed as equal", async () => {
+    plantQueued("x");
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    await load(b, "t1", `X${DISK}`);
+
+    expect({ hub: contents(b), attaches: attaches(b), holder: manager.holder(name("x")), offered: offered(b) }).toEqual({
+      hub: { text: `X${DISK}`, queue: ["x:1"] },
+      attaches: ["x"],
+      holder: "b",
+      offered: [],
+    });
+  });
+
+  test("the newest copy a load takes is its tab's own offer and the others extras: a tab that loads later takes an extra over", async () => {
+    plantText({ path: PATH, id: "o", keyGen: null, text: "older\n", writtenAt: Date.now() - 1_000 });
+    plantText({ path: PATH, id: "n", keyGen: null, text: "newer\n", writtenAt: Date.now() });
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1"), openingTab(b, "t2")]);
+    await settle(b);
+    await load(b, "t1");
+    const alone = offered(b, "t1");
+    await load(b, "t2");
+
+    expect({ alone, t1: offered(b, "t1"), t2: offered(b, "t2"), holders: [manager.holder(name("n")), manager.holder(name("o"))] }).toEqual({
+      alone: ["newer\n", "older\n"],
+      t1: ["newer\n"],
+      t2: ["older\n"],
+      holders: ["b", "b"],
     });
   });
 
@@ -334,7 +406,7 @@ describe("the sweep at a pumped load", () => {
     });
   });
 
-  // Control: neither entry is a full replica copy, at the base or now.
+  // Control: neither entry is a full replica copy, so the sweep has nothing it may resume and leaves both to the offers.
   test("an earlier release's entry and a text copy are offered after the load, never resumed", async () => {
     localStorage.setItem(`chan:editor-buffer:/w:${PATH}`, JSON.stringify({ content: "legacy\n", updatedAt: 1, path: PATH, sessionId: "gone" }));
     plantText({ path: PATH, id: "a", keyGen: null, text: "kept text\n" });
@@ -428,10 +500,10 @@ describe("a copy another window held at the load", () => {
     return b;
   }
 
-  test("resumes into the untouched tab when its window goes two seconds after the load, attaching anew under the copy's id", async () => {
+  test("resumes into the untouched tab when its window goes just under ten seconds after the load, attaching anew under the copy's id", async () => {
     const b = await heldAtLoad();
     const before = { hub: contents(b), offers: offers(b).length };
-    vi.advanceTimersByTime(2_000);
+    vi.advanceTimersByTime(9_999);
     manager.kill("w");
     await settle(b);
 
@@ -445,7 +517,7 @@ describe("a copy another window held at the load", () => {
     });
   });
 
-  // Controls: the base offers such a copy whenever it comes free.
+  // Each case below breaks one condition of the late resume (the ten seconds, an untouched tab, no capture or discard by a close, no question), so the copy is only offered.
   test("is only offered when its window goes more than ten seconds after the load", async () => {
     const b = await heldAtLoad();
     vi.advanceTimersByTime(10_001);
@@ -533,13 +605,6 @@ describe("a copy another window held at the load", () => {
 
 describe("a grant while the load still runs", () => {
   const TIMERS = { toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] as const };
-
-  /// Holds back this page's grant of `id`'s name until the returned step lets it go, as a browser that runs the grant's task late.
-  function grantLate(p: Page, id: string): () => void {
-    let letGo!: () => void;
-    p.faults.late = { names: (n) => n === name(id), until: new Promise<void>((resolve) => (letGo = resolve)) };
-    return letGo;
-  }
 
   test("of a copy refused at the sweep, coming while the tab still loads, resumes it once the load ends", async () => {
     vi.useFakeTimers({ toFake: [...TIMERS.toFake] });
@@ -652,6 +717,234 @@ describe("a claim the sweep holds", () => {
       shown: { holder: "b", offered: [`X${DISK}`] },
       hub: NOT_RESUMED,
       holder: "w2",
+    });
+  });
+});
+
+describe("what the sweep reads under a grant", () => {
+  test("a copy its writer rewrote in place after the sweep's scan and before the page's grant ran resumes as it reads under the grant", async () => {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    plantQueued("x", "X");
+    const b = await pumped();
+    const letGo = grantLate(b, "x");
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    const sweeping = { loading: tab(b).loading, sockets: attaches(b).length };
+    plantQueued("x", "Z");
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ sweeping, hub: contents(b), attaches: attaches(b), offered: offered(b) }).toEqual({
+      sweeping: { loading: true, sockets: 0 },
+      hub: { text: `Z${DISK}`, queue: ["x:1"] },
+      attaches: ["x"],
+      offered: [],
+    });
+  });
+
+  test("a copy a later generation of its history replaced after the sweep's scan and before the page's grant ran is not resumed: the later one is offered", async () => {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    plantQueued("x");
+    const b = await pumped();
+    const letGo = grantLate(b, "x");
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    // Its writer's next copy, of the same history at the next generation, under a key of its own.
+    plantText({ path: PATH, id: "z", keyGen: 2, gen: 2, history: "h-x", text: "later\n" });
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ hub: contents(b), offered: offered(b) }).toEqual({ hub: NOT_RESUMED, offered: ["later\n"] });
+  });
+
+  test("a copy granted to a sweep that waited across a sleep on another name is not resumed: it is offered once the page has woken", async () => {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    plantQueued("x");
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    // Stored with no event: the load's sweep is the first to ask for it, and its grant comes late.
+    plantText({ path: PATH, id: "y", keyGen: null, text: "other\n" });
+    const letGo = grantLate(b, "y");
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    const gen = b.copies.lifeGen();
+    const sweeping = { loading: tab(b).loading, holder: manager.holder(name("x")) };
+    pagehide(b, true);
+    pageshow(b, true);
+    await settle(b);
+    const woke = { armed: b.copies.doubtArmed(), genMoved: b.copies.lifeGen() !== gen, loading: tab(b).loading };
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ sweeping, woke, loading: tab(b).loading, hub: contents(b), offered: [...offered(b)].sort(), holder: manager.holder(name("x")) }).toEqual({
+      sweeping: { loading: true, holder: "b" },
+      woke: { armed: false, genMoved: true, loading: true },
+      loading: false,
+      hub: NOT_RESUMED,
+      offered: [`X${DISK}`, "other\n"].sort(),
+      holder: "b",
+    });
+  });
+});
+
+describe("a claim a Restore answered", () => {
+  test("is not taken over by a later load's sweep while its key waits for the restoring tab's own copy", async () => {
+    const watch = watchStorage(manager);
+    const ownKey = plantQueued("o", "O", Date.now());
+    const extraKey = plantQueued("e", "E", Date.now() - 1_000);
+    const b = await pumped();
+    b.harness.resetLayout([loadedTab(b, "t1"), openingTab(b, "t2")]);
+    await settle(b);
+    const before = offers(b).map((o) => o.key);
+    // The restoring tab's own copy cannot be stored, so the extra it restores stays stored, claimed and answered.
+    watch.writeFault = (key) => (key.startsWith("chan:recovery:") && key !== ownKey && key !== extraKey ? new DOMException("full", "QuotaExceededError") : undefined);
+    const extra = offers(b)[1]!;
+    const restored = await b.offers.restoreCopyOffer(tab(b).tabLifetimeId, extra, () => b.tabs.keepTabText(tab(b), extra.text) === "applied");
+    await settle(b);
+    await load(b, "t2");
+
+    expect({
+      before,
+      restored,
+      t1: offered(b, "t1"),
+      t2: contents(b, "t2"),
+      t2offers: offered(b, "t2"),
+      kept: localStorage.getItem(extraKey) !== null,
+      holder: manager.holder(name("e")),
+    }).toEqual({
+      before: [ownKey, extraKey],
+      restored: "applied",
+      t1: [`O${DISK}`],
+      t2: NOT_RESUMED,
+      t2offers: [],
+      kept: true,
+      holder: "b",
+    });
+  });
+});
+
+describe("equality on a pumped tab", () => {
+  test("compares a copy with the server's text the tab's replica last took, never the tab's saved text", async () => {
+    const b = await pumped();
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    await load(b);
+    const s = b.sync!.goLive(b.sync!.lastDocSocket());
+    await settle(b);
+    expect(b.tabs.setTabContentByPerson(tab(b), `A${DISK}`)).toBe("applied");
+    await settle(b);
+    // A peer appends a line at the load's version: S and T move on, the tab's saved text does not.
+    s.deliver(peer(DISK.length, { from: DISK.length, insert: "P\n" }, 1));
+    await settle(b);
+    const state = { synced: b.tabDocs.replicaSynced("t1"), saved: tab(b).saved, text: b.tabDocs.hubFor("t1")!.text() };
+    const staleKey = plantText({ path: PATH, id: "s", keyGen: null, text: DISK });
+    storageEvent(b, staleKey, null, localStorage.getItem(staleKey));
+    const syncedKey = plantText({ path: PATH, id: "e", keyGen: null, text: `${DISK}P\n` });
+    storageEvent(b, syncedKey, null, localStorage.getItem(syncedKey));
+    await settle(b);
+
+    expect({ state, offered: offered(b), staleKept: localStorage.getItem(staleKey) !== null, syncedKept: localStorage.getItem(syncedKey) !== null }).toEqual({
+      state: { synced: `${DISK}P\n`, saved: DISK, text: `A${DISK}P\n` },
+      offered: [DISK],
+      staleKept: true,
+      syncedKept: false,
+    });
+  });
+});
+
+describe("a claim its tab held across a reload that installs no hub", () => {
+  /// A loaded tab of PATH showing DISK whose claimed copy "theirs\n" is offered, then a Reload that reads "theirs\n" in more bytes than the server lets a hub edit.
+  async function reloadToTheCopysText(sync: boolean) {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    const b = await openPage(manager, "b", sync ? { sync: true } : {});
+    b.harness.resetLayout([loadedTab(b, "t1")]);
+    await settle(b);
+    const before = offered(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer("theirs\n", { max_editable_bytes: 3 }));
+    await b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    return { before, after: offered(b), saved: tab(b).saved, hub: b.tabDocs.hubFor("t1") !== undefined, kept: localStorage.getItem(key) !== null, holder: manager.holder(name("x")) };
+  }
+
+  test("is decided again on the text the reload brought with replica sync on: a copy equal to it is removed under its lock and offered no more", async () => {
+    expect(await reloadToTheCopysText(true)).toEqual({ before: ["theirs\n"], after: [], saved: "theirs\n", hub: false, kept: false, holder: null });
+  });
+
+  // Control: with replica sync off no load slot fences the path, and the offers decide the claim again once the tab has loaded.
+  test("is decided again on the text the reload brought with replica sync off", async () => {
+    expect(await reloadToTheCopysText(false)).toEqual({ before: ["theirs\n"], after: [], saved: "theirs\n", hub: false, kept: false, holder: null });
+  });
+});
+
+describe("a lock answer the sweep waits for", () => {
+  /// A load of t1 over a free queued copy of x whose grant this page runs only once the returned step lets it go.
+  async function loadWithLateAnswer(): Promise<{ b: Page; letGo: () => void; loading: Promise<unknown> }> {
+    vi.useFakeTimers({ toFake: [...CLOCKS] });
+    plantQueued("x");
+    const b = await pumped();
+    const letGo = grantLate(b, "x");
+    b.harness.resetLayout([openingTab(b, "t1")]);
+    await settle(b);
+    vi.spyOn(b.client.api, "readStream").mockResolvedValue(answer(DISK));
+    const loading = b.tabs.reloadTabFromDisk("t1");
+    await settle(b);
+    return { b, letGo, loading };
+  }
+
+  test("coming just inside one second is the sweep's: the copy resumes into the load, which dials once, under the copy's id", async () => {
+    const { b, letGo, loading } = await loadWithLateAnswer();
+    vi.advanceTimersByTime(999);
+    await settle(b);
+    const at999 = { loading: tab(b).loading, sockets: attaches(b).length };
+    letGo();
+    await loading;
+    await settle(b);
+
+    expect({ at999, hub: contents(b), attaches: attaches(b), offered: offered(b) }).toEqual({
+      at999: { loading: true, sockets: 0 },
+      hub: { text: `X${DISK}`, queue: ["x:1"] },
+      attaches: ["x"],
+      offered: [],
+    });
+  });
+
+  test("coming just outside one second counts as refused: the load ends and dials under its own allocator, and the grant soon after resumes the copy", async () => {
+    const { b, letGo, loading } = await loadWithLateAnswer();
+    vi.advanceTimersByTime(999);
+    await settle(b);
+    const at999 = { loading: tab(b).loading, sockets: attaches(b).length };
+    vi.advanceTimersByTime(2);
+    await settle(b);
+    const allocator = b.copies.copyFieldsOf(tab(b).tabLifetimeId).copyId;
+    const at1001 = { loading: tab(b).loading, dialed: attaches(b).map((c) => (c === allocator ? "own" : c)), hub: contents(b) };
+    expect({ at999, at1001 }).toEqual({
+      at999: { loading: true, sockets: 0 },
+      at1001: { loading: false, dialed: ["own"], hub: NOT_RESUMED },
+    });
+    await loading;
+    b.sync!.goLive(b.sync!.lastDocSocket());
+    await settle(b);
+    vi.advanceTimersByTime(1_000);
+    letGo();
+    await settle(b);
+
+    expect({ hub: contents(b), lastAttach: attaches(b).at(-1), sockets: attaches(b).length, offered: offered(b), holder: manager.holder(name("x")) }).toEqual({
+      hub: { text: `X${DISK}`, queue: ["x:1"] },
+      lastAttach: "x",
+      sockets: 2,
+      offered: [],
+      holder: "b",
     });
   });
 });
