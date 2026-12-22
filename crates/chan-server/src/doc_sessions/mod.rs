@@ -14947,8 +14947,8 @@ async fn settle_session_under(
 }
 
 /// [`settle_session_under`] for a test that drives the session outside its
-/// registry's gate.
-#[cfg(test)]
+/// registry's gate. Every such test is a Unix one.
+#[cfg(all(test, unix))]
 async fn settle_session(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
