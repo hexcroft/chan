@@ -4085,9 +4085,10 @@ export function holdsUnsavedText(t: FileTab): boolean {
 /// How a load ended: it installed the file's text, found the file gone, failed another way with the tab left as it was, found the tab's text edited while it read and installed nothing, kept the tab's text (a file back at the path of a missing tab whose text may be its only copy, with other text in it, `fileBackUnderText`; or text the person was told stays available as a recovery copy, which could not be kept), was ended by a newer load or the tab's close, or, for a load reserved to verify a saved file alone, read a file no pump could hold the tab's text over and left the tab as it was ("ineligible").
 export type LoadEnd = "installed" | "missing" | "failed" | "edited" | "kept" | "ended" | "ineligible";
 
-/// A load reserved to verify the file at a Save here's path (`loadTabContent`'s `verify`). `read` hears, once the load has read the file, whether the file holds T, the text the tab's hub holds as the load installs.
+/// A load reserved to verify the file at a Save here's path (`loadTabContent`'s `verify`). `read` hears, once the load has read the file, whether the file holds T, the text the tab's hub holds as the load installs. `failed` hears why a read that found neither a file nor its absence failed, in place of the status line: what the Save here says of its outcome names it.
 interface VerifyingLoad {
   read(holdsText: boolean): void;
+  failed(reason: string): void;
 }
 
 /// The load of each tab whose sweep of the recovery copies runs now, by tab id and load counter. The pump that load bound starts only once that sweep has ended.
@@ -4194,7 +4195,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A load that may install a pumped hub takes its turn among the loads of its path as it starts (`beginLoadSlot`). Once it has installed one and written the tab's fields, it sweeps the recovery copies left at the path with the tab still loading (`sweepAtInstall`), where a closed page's copy of the tab's text may resume into the hub. Only then does the tab stop loading and its pump start, so nothing dials before the sweep ends. A load a newer one superseded during the sweep ends without starting its pump; the newer load, however it ends, starts the one the tab's hub is bound to, but never before the sweep of the load that bound it has ended: where a newer load that installed nothing ends while that sweep still runs, the earlier load starts its own pump once its sweep is over (`startsAfterSweep`).
 ///
-/// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy.
+/// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it. It installs a pumped hub or nothing: where the file it read is not editable, T is over that file's budget, or no pump would hold the install (`installTabDoc`'s "ineligible"), it ends "ineligible" and the tab keeps its text, saved text, missing state, unsaved mark, hub, pump and copy. Its read is the one read of the path a Save here makes, on a tab already missing its file: one that finds no file ends "missing" with nothing marked, and one that fails tells `verify.failed` why and says nothing on the status line.
 ///
 /// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
 async function loadTabContent(
@@ -4498,6 +4499,9 @@ async function loadTabContent(
         t.error = null;
         loadsCutByOwnMove.add(tabId);
         return "ended";
+      } else if (verify !== null) {
+        // A load that verifies began on a tab missing its file already, by its pump's word or the page's: that state stays as it was, with what it suggests. Only a save's word that the file is still loading ends with the read.
+        t.error = null;
       } else {
         markFileMissing(t);
         // A Reload whose session let go of the file found no disk copy
@@ -4510,7 +4514,10 @@ async function loadTabContent(
       return "missing";
     }
     const reason = (e as Error).message;
-    if (kept) {
+    if (verify !== null) {
+      t.error = null;
+      verify.failed(reason);
+    } else if (kept) {
       // The editor goes on showing the text the tab had, and a save during
       // the read ("file is still loading") left nothing to say once it ends.
       t.error = null;
@@ -12285,7 +12292,7 @@ function replicaFileMissing(t: FileTab): boolean {
   return reading !== null && (reading.missing || t.fileMissing !== null);
 }
 
-/// What one read of a Save here's path found after its create was refused because the name is taken or its answer was lost. `absent`: no file is at the path now (a 404 of the tab's own path, with the tab of the same life, load and renames), and the tab stays missing with its text and copy. `verified` and `asked`: a file is there, and the tab reloaded from it with T kept under the load that verifies a saved file, its own read finding T there (`verified`) or other text, which its first attach answer asks about (`asked`). `unread`: the read or the reload did not settle it (`reason` says why), or the tab moved on meanwhile; the tab, its text and its copy stay as they were.
+/// What one read of a Save here's path found after its create was refused because the name is taken or its answer was lost. `absent`: no file is at the path now (the read found none at the tab's own path, with the tab of the same life and renames), and the tab stays missing with its text and copy. `verified` and `asked`: a file is there, and the tab reloaded from it with T kept under the load that verifies a saved file, its own read finding T there (`verified`) or other text, which its first attach answer asks about (`asked`). `unread`: the read or the reload did not settle it (`reason` says why), or the tab moved on meanwhile; the tab, its text and its copy stay as they were.
 export type SaveHereProbe =
   | { found: "absent" }
   | { found: "verified" }
@@ -12334,9 +12341,9 @@ function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
 ///
 /// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A create refused as too large (413) or failed keeps the tab, its text and its copy as they were; one refused because the name is taken (409), or whose answer was lost, reads the path as below.
 ///
-/// On 201 the file is read back whole. Where that read fails or the tab cannot reload from it, the outcome says the file was created and the tab kept its text (`not-loaded`), never that nothing was written. The tab otherwise reloads from it with its text kept, under a load reserved to verify it (`loadTabContent`'s `verify`): the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. What the reload's own read finds decides the outcome: where it found other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
+/// On 201 the file is read back whole, once, by the reload itself: a load reserved to verify it (`loadTabContent`'s `verify`), with the tab's text kept. Where that read fails, finds the file gone again, or the tab cannot reload from it, the outcome says the file was created and the tab kept its text (`not-loaded`), never that nothing was written. Otherwise the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. What the reload's read finds decides the outcome: where it found other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
 ///
-/// A create refused because the name is taken (409), or whose answer was lost, says nothing of what the path holds: the lost one may have created the file with T. So the path is read once, bound to the tab's life, load, path and renames. No file there keeps the tab missing with T and its copy; a file there is taken as one this create made is, by the reload that verifies it against T, so other text asks with T kept until the person settles it. A read that answers after the tab moved on changes nothing.
+/// A create refused because the name is taken (409), or whose answer was lost, says nothing of what the path holds: the lost one may have created the file with T. So the path is read once, by the same verifying reload, bound to the tab's life, path and renames. No file there keeps the tab missing with T and its copy; a file there is taken as one this create made is, verified against T, so other text asks with T kept until the person settles it. A read that answers after the tab moved on changes nothing.
 export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSaveHere> {
   const tab = liveFileTabById(tabId);
   const hub = hubFor(tabId);
@@ -12363,24 +12370,30 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   const alternative = question === null ? null : storeAlternative(tab, question.theirs.text.toString(), lineageOf(hub.replica()));
   if (question !== null && alternative === null) return { kind: "refused", why: "other-not-stored" };
   let reloaded = false;
-  // The tab as the create found it: of the same life, load, hub, pump and path, with no rename followed since (a tab renamed away and back is at the file the second rename moved there).
-  const bound = (now: FileTab | null): now is FileTab =>
-    now !== null && now.path === path && tabLoadVersions.get(now.id) === loads && hubFor(now.id) === hub && pumpFor(now.id) === pump &&
-    pumpBindingOf(now) === binding && renamesFollowed(now.id) === renames;
+  // The tab at the file the create named, under the pump that held T then: of the same life, hub, pump and path, with no rename followed since (a tab renamed away and back is at the file the second rename moved there).
+  const sameFile = (now: FileTab | null): now is FileTab =>
+    now !== null && now.path === path && hubFor(now.id) === hub && pumpFor(now.id) === pump && pumpBindingOf(now) === binding &&
+    renamesFollowed(now.id) === renames;
+  // The tab as the create found it: at the same file, with no load begun since.
+  const bound = (now: FileTab | null): now is FileTab => sameFile(now) && tabLoadVersions.get(now.id) === loads;
   const admitted = (): boolean => {
     const now = tabOfLife(tab);
     return bound(now) && !closeRefusesWrite(now) && !tabInputAtRisk(now.id) && localEditRevision(lifetime) === revision &&
       hub.text() === text && untrack(() => replicaFileMissing(now));
   };
-  // The reload that verifies the file at the path against T, the text the tab holds as it installs, for a file the create made or one a refused create found there. What the reload's own read found decides: T there (`verified`), or other text, which its first attach answer asks about with T kept (`asked`). Otherwise the tab stays as it was, for the reason given.
-  const verifyFile = async (): Promise<"verified" | "asked" | { reason: string }> => {
+  // The reload that verifies the file at the path against T, the text the tab holds as it installs, for a file the create made or one a refused create may have found there. Its read is the one read of the path, and what it found decides: T there (`verified`), other text, which its first attach answer asks about with T kept (`asked`), or no file (`absent`). Otherwise the tab stays as it was, for the reason given.
+  const verifyFile = async (): Promise<"verified" | "asked" | "absent" | { reason: string }> => {
     const now = tabOfLife(tab);
     if (!bound(now)) return { reason: "the tab changed meanwhile" };
     if (closeRefusesWrite(now)) return { reason: "a close holds this tab's writes" };
     hub.drainInput();
     if (tabInputAtRisk(now.id)) return { reason: "the editor is still taking input" };
     let holds = false;
-    const end = await loadTabContent(now.id, path, undefined, undefined, true, undefined, false, false, { read: (found) => (holds = found) });
+    let failure = "";
+    const end = await loadTabContent(now.id, path, undefined, undefined, true, undefined, false, false, {
+      read: (found) => (holds = found),
+      failed: (why) => (failure = why),
+    });
     switch (end) {
       case "installed":
         reloaded = true;
@@ -12390,22 +12403,16 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       case "ineligible":
         return { reason: "live editing cannot load this file" };
       case "missing":
-        return { reason: "the file was gone again when the tab read it" };
+        // The load says so only of the path the tab is at, with no move of this page taking it away. It says nothing of a tab that followed a rename while it read: the path then names the file that rename moved there.
+        return sameFile(tabOfLife(tab)) ? "absent" : { reason: "the tab changed meanwhile" };
       case "failed":
-        return { reason: "reading it failed" };
+        return { reason: `reading it failed (${failure})` };
       default:
         return { reason: "the tab changed meanwhile" };
     }
   };
-  // After a create refused as taken or left unanswered: one read of the path. Only a 404 of the tab's own path, with the tab still of the same life, load and renames and no move of this page taking the path away, says no file is there; any other failure says nothing either way.
+  // After a create refused as taken or left unanswered: what the one read of the path found. Any failure but a file's absence says nothing either way.
   const probe = async (): Promise<SaveHereProbe> => {
-    try {
-      await api.read(path);
-    } catch (e) {
-      if (!bound(tabOfLife(tab)) || leavesByOwnMove(path)) return { found: "unread", reason: "the tab changed meanwhile" };
-      if (e instanceof ApiError && e.status === 404) return { found: "absent" };
-      return { found: "unread", reason: `reading it failed (${errorText(e)})` };
-    }
     const end = await verifyFile();
     return typeof end === "string" ? { found: end } : { found: "unread", reason: end.reason };
   };
@@ -12427,12 +12434,8 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
     }
     // From here the file holds T: what keeps the tab from reloading is said against a create that landed.
     const notLoaded = (reason: string): ReplicaSaveHere => ({ kind: "not-loaded", reason });
-    try {
-      await api.read(path);
-    } catch (e) {
-      return notLoaded(`reading it failed (${errorText(e)})`);
-    }
     const end = await verifyFile();
+    if (end === "absent") return notLoaded("the file was gone again when the tab read it");
     return typeof end === "string" ? { kind: end } : notLoaded(end.reason);
   } finally {
     // Nothing replaced the replica, so the question still holds its other side.

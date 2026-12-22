@@ -994,7 +994,7 @@
     }
   }
 
-  /// A create whose answer was lost, so it may have created the file: what the read of the path after it found.
+  /// A create whose answer was lost, so it may have created the file: what the read of the path after it found. Where the tab could not load the file, the read may still have found one, so the sentence says only what the lost answer leaves open.
   function uncertainOutcome(path: string, probe: SaveHereProbe): string {
     switch (probe.found) {
       case "absent":
@@ -1004,7 +1004,7 @@
       case "asked":
         return `The server did not answer, and ${path} now holds other text. ${STILL_IN_TAB}`;
       case "unread":
-        return `${path} may or may not exist now. The server did not answer, and this tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
+        return `The server did not answer, so this save may or may not have written ${path}. This tab could not load it: ${probe.reason}. ${STILL_IN_TAB}`;
     }
   }
 
