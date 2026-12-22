@@ -1,6 +1,6 @@
 # A lost answer to a live push is settled by inference
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. It follows [a document's version and id end with its server object](a-documents-version-and-id-end-with-its-server-object.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
+Status: built and landed on `main` (`919f15d67`). Accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"). It follows [a document's version and id end with its server object](a-documents-version-and-id-end-with-its-server-object.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 
@@ -33,3 +33,10 @@ Every update a client sends is numbered, and the server keeps how far each clien
 4. A whole-text write behind the head is refused and one at the head is applied, by lineage version and by checkpoint time; a write that names nothing merges as an outside edit.
 5. A page of v0.138.0 attaches, pushes and writes classically against this server and loses nothing.
 6. Each rule has a test shown red with the rule removed.
+
+## Built
+
+- Merged on `main` at `919f15d67` (`crates/chan-server/src/{bulk_transfer.rs,lib.rs,route_authority.rs,self_writes.rs,doc_sessions/{journal,lineage,mod,recovery,schedules}.rs,routes/{doc,files,mod}.rs}`, `crates/chan-workspace/src/{fs_ops,lib,rooted_fs,workspace}.rs`, `crates/chan/tests/doc_durable_ack.rs`, `design.md`, `crates/chan-server/design.md`, `crates/chan-workspace/design.md`).
+- Mounts `POST /api/doc/sync` on the workspace router (`route_authority` `NonOwner`, 64 MiB body cap) with two-stage `PushHeader` validation (checking `updates` is a JSON array before attach without decoding elements on reset), WS-order FIFO frame delivery, `flush: true` execution on reset and `push-stale`, HTTP `503` on exit-truncated exchanges (`SYNC_CLOSED_AT_EXIT`) and unsettled rotations, and atomic activation of `hello.caps: ["durable-ack", "lineage"]` across both WS and HTTP sync with all 68 cross-language schedules passing with zero deferrals.
+- Routes whole-text `PUT /api/fs/{*path}`, replace-uploads, and conflict resolutions through `DocSession` for live and unloaded lineages with `Applied { applied_version, applied_epoch }` reporting on `200` and `503 write_unflushed`, post-diff same-mtime disk reverification, async parked `bulk_transfer` finalization, judged publication and `judged_upload` recovery intents, 16 MiB `POST /api/fs` body caps on both mounts, and clean `flush` fanning on `reload_gone` and `restored_locked`.
+- Verified with red-at-base and green-at-tip behavioral proofs, single-concern production mutants, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc --locked --no-deps --workspace`, `cargo build --no-default-features`, `make check-windows-test-target`, full Linux `chan-workspace` and `chan-server` suites under the socket sentinel (including real-process `SIGKILL` boundary cuts and `doc_durable_ack`), and native Windows 11 26H2 MSVC on NTFS (`ws-step2` 9/9, `routes::doc::` 102/102, schedules 10/10, 109/109 `CHAN_WORKSPACE_WINDOWS_TESTS`, 37/37 `CHAN_SERVER_WINDOWS_TESTS`, and 17+4 `doc_durable_ack`, zero warnings).
