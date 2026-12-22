@@ -180,12 +180,20 @@ export interface PumpClock {
 /// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, a repair or a retired run could not prove its record, a repair could not prove its store, or the last number needs a fresh allocator the host cannot give now. `unproved-spent` also stands with nothing queued, while a retired run's record under a name the page holds does not prove.
 export type SizeBlock = "over-budget" | "unproved-spent" | "unproved-store" | "no-allocator";
 
+/// The disk side a disk conflict holds, as the freshest word of it named it: the file's time, null where the conflict is over a file that is gone (a frame that names no time says so), and the side's name, which tells apart two sides at one time. An Overwrite of the disk names both back, so the server writes nothing over a side the person was not shown.
+export interface ConflictDiskSide {
+  readonly mtimeNs: string | null;
+  readonly side?: string;
+}
+
 export interface PumpReading {
   readonly status: "saved" | "unsaved" | "offline";
   /// The server's message from the last `push-failed`.
   readonly recordFailure: string | null;
   readonly flushError: string | null;
   readonly conflict: boolean;
+  /// The disk side of the conflict while `conflict` holds, null otherwise.
+  readonly conflictDisk: ConflictDiskSide | null;
   readonly stop: StopReason | null;
   readonly missing: boolean;
   /// The server refused an attach and nothing has settled the file since: neither an attach it took nor a file check that found the file there or proved it gone. The text may be the file's only copy, so the reading is not saved meanwhile.
@@ -233,6 +241,8 @@ export interface ReplicaPump {
   /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one.
   save(): Promise<SaveResult>;
   reading(): PumpReading;
+  /// A read of the path named the disk side its conflict holds now, which can be ahead of the frame that tells the pump of it: while the pump holds a conflict, that side is the one an Overwrite decides over. A read never starts a conflict the pump has not heard.
+  heardConflictDisk(disk: ConflictDiskSide): void;
   settledNow(): boolean;
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
@@ -393,7 +403,8 @@ function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null
 
 function sameReading(a: PumpReading, b: PumpReading): boolean {
   return a.status === b.status && a.recordFailure === b.recordFailure && a.flushError === b.flushError &&
-    a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
+    a.conflict === b.conflict && a.conflictDisk?.mtimeNs === b.conflictDisk?.mtimeNs && a.conflictDisk?.side === b.conflictDisk?.side &&
+    a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
     a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld &&
     a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying;
 }
@@ -442,6 +453,8 @@ class Pump implements ReplicaPump {
   #recordFailure: RecordFailure | null = null;
   #flushError: string | null = null;
   #conflict = false;
+  /// Set exactly while `#conflict` holds.
+  #conflictDisk: ConflictDiskSide | null = null;
   /// A queued update's block, or with no entry the block of held input that waits for a fresh allocator.
   #sizeBlock: { readonly reason: SizeBlock; readonly entry: UpdateId | null } | null = null;
   /// The head of a batch held back because a retired run's spent record did not prove.
@@ -513,6 +526,12 @@ class Pump implements ReplicaPump {
 
   reading(): PumpReading {
     return this.#retired ? this.#last : this.#read();
+  }
+
+  heardConflictDisk(disk: ConflictDiskSide): void {
+    this.#continue(null, () => {
+      if (this.#conflict) this.#conflictDisk = disk;
+    });
   }
 
   settledNow(): boolean {
@@ -1108,7 +1127,10 @@ class Pump implements ReplicaPump {
     const ex = this.#http?.conn === conn ? this.#http : null;
     if (f.type === "updates" && ex !== null) ex.resumed = true;
     if (f.type === "snapshot") {
-      if (typeof f.conflicted === "boolean") this.#conflict = f.conflicted;
+      // The answer passed the snapshot's checks, so a conflict it reports names its disk side, a time or null and a name.
+      const snap = f as unknown as SnapshotFrame;
+      this.#conflict = snap.conflicted;
+      this.#conflictDisk = snap.conflicted ? { mtimeNs: snap.conflict_disk_mtime_ns ?? null, side: snap.conflict_disk_side } : null;
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
       this.#markPushAnswered(conn, false);
@@ -1152,6 +1174,8 @@ class Pump implements ReplicaPump {
       case "conflict":
         if (!isConflictFrame(f)) return this.#invalid(conn);
         this.#conflict = f.active;
+        // A side that names no time is a conflict over a file that is gone: an Overwrite names that as an explicit null.
+        this.#conflictDisk = f.active ? { mtimeNs: f.disk_mtime_ns ?? null, side: f.disk_side } : null;
         if (this.#http?.conn === conn) this.#http.conflictRead = true;
         return true;
       case "closed":
@@ -1697,6 +1721,7 @@ class Pump implements ReplicaPump {
       recordFailure: this.#recordFailure?.message ?? null,
       flushError: this.#flushError,
       conflict: this.#conflict,
+      conflictDisk: this.#conflictDisk,
       stop: r.stopped,
       missing: this.#missing,
       unchecked: this.#unchecked,

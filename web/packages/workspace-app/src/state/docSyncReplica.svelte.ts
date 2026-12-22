@@ -8,7 +8,7 @@
 import "./docSync.svelte";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
-import { api, sessionWindowId } from "../api/client";
+import { api, sessionWindowId, type ConflictDisk } from "../api/client";
 import { clientHolder } from "../api/clientSession";
 import { saveBytesToDownloads } from "../api/desktop";
 import { downloadBytes } from "../api/download";
@@ -377,6 +377,17 @@ registerLiveSessionKind({
     if (n > 0) resolutionsOut.set(path, n);
     else resolutionsOut.delete(path);
     followHolds();
+  },
+  // The disk side the pump of the tab's life heard its conflict hold, while it holds one: what Overwrite disk names.
+  diskConflictAt(tabId: string) {
+    return untrack(() => {
+      const live = liveFileTabById(tabId);
+      return (live === null ? null : replicaReadingOf(live))?.conflictDisk ?? undefined;
+    });
+  },
+  // A read of the path named the side the server's conflict holds now: every pump bound there takes it as its freshest word, while it holds a conflict.
+  readConflictDisk(path: string, disk: ConflictDisk) {
+    for (const { binding, pump } of boundPumps()) if (binding.path === path) pump.heardConflictDisk(disk);
   },
   // True in every state of a pumped hub, whatever its transport: this one answer keeps the classic debounce, autosave, a close's save, the release rearm, sibling mirroring and Save here from writing the text whole.
   savePaused(tabId: string) {

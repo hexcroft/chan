@@ -476,11 +476,11 @@ describe("the banner of a pumped tab, by its reading", () => {
     expect(banners(target)).toEqual([{ text: FLUSH, role: "alert", buttons: [] }]);
   });
 
-  test("a disk conflict says writing is paused and offers nothing", async () => {
+  test("a disk conflict says writing is paused and offers Use disk text and Overwrite disk", async () => {
     const target = await pumpedTab();
     await deliver({ type: "conflict", active: true });
 
-    expect(banners(target)).toEqual([{ text: CONFLICT, role: "alert", buttons: [] }]);
+    expect(banners(target)).toEqual([{ text: CONFLICT, role: "alert", buttons: ["Use disk text (replace everyone's live edits)", "Overwrite disk (revert external edits)"] }]);
   });
 
   test("a sync request the server refused names its status and offers Save a copy and Download", async () => {

@@ -14318,8 +14318,15 @@ async function loadWhereNoSessionResolved(live: FileTab, over: string, byOp?: st
 export async function overwriteDiskConflict(tabId: string, byOp?: string): Promise<void> {
   if (barrierRefusesTab(tabId, byOp)) return;
   const found = findFileTabById(tabId);
-  if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
+  if (!found || !overwritesDisk(found.tab)) return;
   await askOverwriteDisk(found.tab, DOC_DISK_CONFLICT_BODY, diskQuestion(found.tab, byOp));
+}
+
+/// Whether Overwrite disk can decide `t`'s disk conflict: a pumped tab's by its pump's reading alone, while that pump still holds the server's session at the path (`sessionReloads`), since the flag a load or a resolution's answer leaves on the tab can be stale; any other tab's by its own flag, outside a first-attach choice.
+function overwritesDisk(t: FileTab): boolean {
+  const reading = replicaReadingOf(t);
+  if (reading !== null) return reading.conflict && sessionReloads(t);
+  return t.diskConflicted === true && !t.doc?.firstAttachChoice;
 }
 
 /// Ask Overwrite disk's question with `message` and, on yes, send it, naming
@@ -14351,7 +14358,7 @@ async function askOverwriteDisk(shown: FileTab, message: string, choice: DiskCho
   // about, and is not sent once a close froze that tab (`stillChosenFor`).
   const asked = choice.current();
   if (!asked) return;
-  if (!asked.diskConflicted || asked.doc?.firstAttachChoice) return;
+  if (!overwritesDisk(asked)) return;
   const path = asked.path;
   const chosen = chosenOnTab(asked);
   if (chosen === null) {

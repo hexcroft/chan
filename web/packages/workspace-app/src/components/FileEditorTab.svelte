@@ -793,12 +793,14 @@
     copy?: true;
     download?: true;
     close?: true;
+    useDisk?: true;
+    overwriteDisk?: true;
   };
 
   /// The question this pumped tab asks now, if any, with the other side's current text; it follows each refresh and ends when the texts agree or the question is answered.
   const shownQuestion = $derived(replicaReading === null ? null : shownReplicaQuestion(tab.id));
 
-  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then a question, then what holds its edits back from the server, then what only delays the disk write. A flush error and a conflict offer nothing: the server holds the edits either way, and a Save reports them again.
+  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then a question, then what holds its edits back from the server, then what only delays the disk write. A flush error alone offers nothing: the server holds the edits, and a Save reports it again. A disk conflict, which also fails every flush the server tries while it holds, offers its two resolutions on either row, Use disk text and Overwrite disk, until the server says it is over.
   ///
   /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given: also beside a banner that ranks above that ground's own.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
@@ -836,8 +838,9 @@
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
     }
     if (r.verifying) return { text: VERIFYING_TEXT, download: true };
-    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
-    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
+    const resolveOffered: { useDisk?: true; overwriteDisk?: true } = r.conflict ? { useDisk: true, overwriteDisk: true } : {};
+    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.`, ...resolveOffered };
+    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused.", ...resolveOffered };
     return null;
   });
 
@@ -1995,7 +1998,7 @@
     <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
   {#if replicaBanner}
-    <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text. Reuses the recovery-banner palette + layout. -->
+    <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text, and a disk conflict's two resolutions. Reuses the recovery-banner palette + layout. -->
     <div class="recovery-banner" class:recovery-banner-question={replicaBanner.question !== undefined} role="alert">
       <span class="recovery-banner-text">{replicaBanner.text}{#if replicaBanner.question && questionLine}{" "}<span class="recovery-banner-note">{questionLine.line}</span>{/if}</span>
       {#if replicaBanner.question}
@@ -2011,6 +2014,12 @@
         <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>
           Reload
         </button>
+      {/if}
+      {#if replicaBanner.useDisk}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>Use disk text (replace everyone's live edits)</button>
+      {/if}
+      {#if replicaBanner.overwriteDisk}
+        <button type="button" class="recovery-banner-btn" onclick={() => void overwriteDiskConflict(tab.id)}>Overwrite disk (revert external edits)</button>
       {/if}
       {#if replicaBanner.saveHere}
         <button type="button" class="recovery-banner-btn recovery-banner-restore" disabled={savingHere} aria-busy={savingHere} onclick={() => void saveReplicaHere()}>Save here</button>
