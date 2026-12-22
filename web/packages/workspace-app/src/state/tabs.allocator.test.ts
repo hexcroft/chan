@@ -29,6 +29,18 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { settleLocks } from "../__tests__/fakeLocks";
 
 vi.mock("./caretIndex");
+// While `fault.install` is set, the install of a load's text throws, as a fault inside it would.
+const fault = vi.hoisted(() => ({ install: false }));
+vi.mock("./tabDocs.svelte", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./tabDocs.svelte")>();
+  return {
+    ...actual,
+    installTabDoc: (...args: Parameters<typeof actual.installTabDoc>) => {
+      if (fault.install) throw new Error("the install failed");
+      return actual.installTabDoc(...args);
+    },
+  };
+});
 
 import "./docSyncReplica.svelte";
 import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
@@ -75,6 +87,7 @@ beforeEach(() => {
   localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   requested.length = 0;
+  fault.install = false;
   late.names = () => false;
   late.until = Promise.resolve();
   installDocSockets();
@@ -315,6 +328,29 @@ describe("the allocator of a pumped load", () => {
       binding: pumpBindingOf(readTab(TAB)!) === binding,
       leased: copyRequests().length - asked,
     }).toEqual({ client: true, copyId: true, holder: "this-window", binding: true, leased: 0 });
+  });
+
+  test("stays, with its lock and the pump's binding, when the install throws, and the load's own is given back", async () => {
+    resetLayout([blank(TAB)]);
+    const lifetime = await live();
+    const first = clientOf();
+    const binding = pumpBindingOf(readTab(TAB)!);
+    const before = new Set(copyRequests());
+
+    fault.install = true;
+    await load(TAB, "disk text\n", { authority_version: 2 });
+    fault.install = false;
+    await settle();
+    const leased = copyRequests().filter((name) => !before.has(name));
+
+    expect({
+      text: hubFor(TAB)!.text(),
+      copyId: copyFieldsOf(lifetime).copyId === first,
+      holder: manager.holder(lockOf(first)),
+      binding: pumpBindingOf(readTab(TAB)!) === binding,
+      leased: leased.length,
+      kept: leased.filter((name) => manager.holder(name) !== null || manager.waiting(name) > 0),
+    }).toEqual({ text: "hello\n", copyId: true, holder: "this-window", binding: true, leased: 1, kept: [] });
   });
 
   test("stays, with its lock and the pump's binding, when the pump's unconfirmed edits refuse the install, and the load's own is given back", async () => {
@@ -605,20 +641,39 @@ describe("a pumped tab closed by force", () => {
     const otherLifetime = await live(OTHER, OTHER_PATH);
     const id = copyFieldsOf(lifetime).copyId!;
     const otherId = copyFieldsOf(otherLifetime).copyId!;
-    const before = isOwnCopyId(id);
+    const locks = pageLockManager()!;
+    const before = { own: isOwnCopyId(id), known: locks.known(lockOf(id)) };
 
-    const report = await closeFromCli({
-      tabIds: [TAB], paneIds: ["pane-test"], force: true, detach: true, receivedAt: Date.now(), blockReason: () => null,
-    });
+    // Microtasks queued while the close runs wait until it has returned, so what the page shows then is what the close's own steps left, before any effect of the page ran.
+    const waiting: Array<() => void> = [];
+    const queue = globalThis.queueMicrotask;
+    globalThis.queueMicrotask = (fn: () => void) => void waiting.push(fn);
+    let report: Awaited<ReturnType<typeof closeFromCli>>;
+    let sameStep: { open: boolean; own: boolean; known: boolean };
+    try {
+      report = await closeFromCli({
+        tabIds: [TAB], paneIds: ["pane-test"], force: true, detach: true, receivedAt: Date.now(), blockReason: () => null,
+      });
+      sameStep = { open: readTab(TAB) !== undefined, own: isOwnCopyId(id), known: locks.known(lockOf(id)) };
+    } finally {
+      globalThis.queueMicrotask = queue;
+      for (const fn of waiting.splice(0)) fn();
+    }
     await settle();
 
     expect({
       closed: report.closed.length,
       before,
-      own: isOwnCopyId(id),
+      sameStep,
       holder: manager.holder(lockOf(id)),
       other: { open: readTab(OTHER) !== undefined, own: isOwnCopyId(otherId), holder: manager.holder(lockOf(otherId)) },
-    }).toEqual({ closed: 1, before: true, own: false, holder: null, other: { open: true, own: true, holder: "this-window" } });
+    }).toEqual({
+      closed: 1,
+      before: { own: true, known: true },
+      sameStep: { open: false, own: false, known: false },
+      holder: null,
+      other: { open: true, own: true, holder: "this-window" },
+    });
   });
 });
 

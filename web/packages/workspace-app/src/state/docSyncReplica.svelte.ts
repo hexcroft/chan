@@ -112,6 +112,8 @@ function stillServes(pump: ReplicaPump): boolean {
 /// The host of the pump made for `binding`. `kick` reaches that pump once it exists: a name it waited for was granted.
 function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { alive(): boolean; changed(): void }, kick: () => void): PumpHost {
   const lifetime = binding.tabLifetimeId;
+  // The text a load reserved to verify a saved file must find there, until the first attach answer settles the check.
+  let expected = binding.verify ?? null;
   return {
     replica: () => hub.replica(),
     apply: (step) => hub.applyStep(step),
@@ -125,9 +127,11 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     owns: (id) => untrack(() => ownsName(lifetime, id)),
     want: (id) => untrack(() => wantName(lifetime, id, kick)),
     numberingAllowed: () => untrack(() => numberingAllowed(lifetime)),
-    // No load here is reserved for verification: no first answer is checked against an expected text.
-    verify: () => null,
-    verified: () => {},
+    // A load after Save here may not stand on the file until its first attach answer holds the text it saved, or a question holds both texts: an empty string is a text to verify too.
+    verify: () => expected,
+    verified: () => {
+      expected = null;
+    },
     // A spent record is written only under the name it bounds.
     proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),

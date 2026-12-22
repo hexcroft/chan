@@ -35,20 +35,22 @@ export interface TabDocsDeps {
 
 export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy";
 
-/// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds). `clientId` is the allocator the load leased for a pumped install (`leaseAllocator`): the new replica numbers under it from 1. A classic install, or a pumped one with none, numbers under an id of its own.
+/// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds). `clientId` is the allocator the load leased for a pumped install (`leaseAllocator`): the new replica numbers under it from 1. A classic install, or a pumped one with none, numbers under an id of its own. `verify` is the text the file must hold before a pumped load may stand on it (a load after Save here): its pump checks the first attach answer against it.
 export interface InstallLoad {
   readonly version: number;
   readonly discard: boolean;
   readonly unsaved?: boolean;
   readonly clientId?: string;
+  readonly verify?: string;
 }
 
-/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read.
+/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read. `verify` is the text the file must hold before the load may stand on it, where the load was reserved to verify one.
 export interface PumpBinding {
   readonly tabId: string;
   readonly tabLifetimeId: string;
   readonly version: number;
   readonly path: string;
+  readonly verify?: string;
 }
 
 /// What the sync module hands the registry, once, at its load.
@@ -265,7 +267,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   if (hub !== undefined && pumped === (prior !== undefined)) {
     unbind(tab.id);
     if (hub.install(replica, eligible.maxEditableBytes) !== "applied") return "busy";
-    if (pumped) bindPump(tab, hub, load.version);
+    if (pumped) bindPump(tab, hub, load.version, load.verify);
     return "reseeded";
   }
   if (hub !== undefined) retireHub(tab.id, hub, null);
@@ -275,7 +277,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   entryOf(tab.id).write(created);
   installProbe();
   publishText(tab.id, created, created.text());
-  if (pumped) bindPump(tab, created, load.version);
+  if (pumped) bindPump(tab, created, load.version, load.verify);
   return "created";
 }
 
@@ -520,10 +522,10 @@ function boundTo(id: string, hub: Mirror): Bound | undefined {
   return b?.hub === hub ? b : undefined;
 }
 
-/// Binds a new pump to the load that just installed `hub` for `tab`.
-function bindPump(tab: FileTab, hub: Mirror, version: number): void {
+/// Binds a new pump to the load that just installed `hub` for `tab`, checking its first attach answer against `verify` where the load was reserved to verify a text.
+function bindPump(tab: FileTab, hub: Mirror, version: number, verify?: string): void {
   if (sync === null) return;
-  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, path: tab.path };
+  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, path: tab.path, ...(verify === undefined ? {} : { verify }) };
   const b: Bound = {
     binding,
     hub,
