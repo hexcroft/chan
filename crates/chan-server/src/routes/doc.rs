@@ -963,8 +963,9 @@ pub struct SyncBody {
     snapshot: Option<u64>,
     root: Option<String>,
     draft_id: Option<String>,
-    /// One socket `push` frame, held raw: only its header is read before the
-    /// attach, and its updates are decoded only after a resume.
+    /// One socket `push` frame, held raw: only its header, and that its
+    /// updates are an array, are read before the attach, and its updates are
+    /// decoded only after a resume.
     push: Option<Box<RawValue>>,
     #[serde(default)]
     flush: bool,
@@ -977,6 +978,10 @@ struct PushHeader {
     kind: String,
     version: u64,
     epoch: Option<String>,
+    /// The updates, required and an array: each element is skipped unread,
+    /// so none is decoded or kept here.
+    #[serde(rename = "updates")]
+    _updates: Vec<serde::de::IgnoredAny>,
 }
 
 impl SyncBody {
@@ -984,8 +989,10 @@ impl SyncBody {
     /// is asked for anything, in this order: another file root, a snapshot
     /// flag other than 1, half a base, a hash with no base, a time hint that
     /// is not a non-negative 64-bit integer, a push beside a forced snapshot
-    /// or with no base, and a push whose header is not a `push` naming
-    /// exactly the request's base. The header is all of the push read here.
+    /// or with no base, and a push that is not a `push` naming exactly the
+    /// request's base with an array of updates. The header, and that its
+    /// updates are an array, are all of the push read here: the updates are
+    /// decoded only after a resume.
     fn refusal(&self) -> Option<&'static str> {
         if self.draft_id.is_some() || !matches!(self.root.as_deref(), None | Some("workspace")) {
             return Some(WORKSPACE_FILES_ONLY);
@@ -1025,7 +1032,10 @@ impl SyncBody {
             {
                 None
             }
-            _ => Some("push must be a push frame naming the request's epoch and version"),
+            _ => Some(
+                "push must be a push frame naming the request's epoch and version, with an array \
+                 of updates",
+            ),
         }
     }
 }
@@ -5455,6 +5465,113 @@ pub(crate) mod tests {
             assert_eq!(kinds(&heard), ["hello", "snapshot"], "{answer}");
             assert_eq!(heard[1]["reset"], "lost", "{answer}");
             assert_ne!(session.epoch(), epoch, "fixture: the lost base rotates");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// Pushes of client `c1` at `version` of `epoch` whose `updates` is
+        /// not an array, each named: missing, null, a string, an object and a
+        /// number.
+        fn updates_not_an_array(epoch: &str, version: u64) -> Vec<(&'static str, Value)> {
+            let head = push(epoch, version, 1, json!([9, [0, "x"]]));
+            let mut missing = head.clone();
+            missing.as_object_mut().unwrap().remove("updates");
+            vec![
+                ("no updates", missing),
+                ("null updates", with(head.clone(), "updates", Value::Null)),
+                ("a string", with(head.clone(), "updates", json!("bad"))),
+                ("an object", with(head.clone(), "updates", json!({}))),
+                ("a number", with(head, "updates", json!(7))),
+            ]
+        }
+
+        /// A push whose `updates` is not an array is refused 400 before the
+        /// attach: at a base above the head, which would rotate the history,
+        /// it does not, and at the head a live attachment of the same client,
+        /// which the attach would supersede, stands.
+        #[tokio::test]
+        async fn a_push_whose_updates_are_not_an_array_is_refused_400_before_a_lost_base_rotates() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let session = state.doc_sessions.get("a.md").unwrap();
+            let live = state
+                .doc_sessions
+                .attach_wire(&workspace, "a.md", "win-2", None, Some("c1"), None, false)
+                .await
+                .unwrap();
+            for (base, version) in [("a lost base", 5), ("the head", 0)] {
+                for (what, header) in updates_not_an_array(&epoch, version) {
+                    let body = with(at(&epoch, version, "one note\n"), "push", header);
+                    let (status, answer) = post_sync(&state, body).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{base}, {what}: {answer}");
+                    assert_eq!(
+                        session.epoch(),
+                        epoch,
+                        "{base}, {what}: the history rotated"
+                    );
+                }
+            }
+            assert!(!live.terminated(), "the live attachment was ended");
+            assert_eq!(session.attach_count(), 1, "the live attachment's alone");
+            assert_eq!(text(&state), "one note\n");
+        }
+
+        /// A push whose `updates` is not an array, on a path no session holds,
+        /// is refused 400 before the registry is asked for the path: none
+        /// loads.
+        #[tokio::test]
+        async fn a_push_whose_updates_are_not_an_array_is_refused_400_and_loads_no_session() {
+            let (_cfg, _root, state) = note_state();
+            for (what, header) in updates_not_an_array(ANOTHER_EPOCH, 0) {
+                let body = with(at(ANOTHER_EPOCH, 0, "one note\n"), "push", header);
+                let (status, answer) = post_sync(&state, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+                assert!(
+                    state.doc_sessions.get("a.md").is_none(),
+                    "{what}: the registry was asked for the path"
+                );
+            }
+        }
+
+        /// The check before the attach reads that `updates` is an array, not
+        /// what it holds: a push whose one element is no update passes it,
+        /// ends a resume's answer with `malformed-frame` and no flush, and is
+        /// skipped undecoded on a reset.
+        #[tokio::test]
+        async fn a_push_whose_updates_array_holds_no_update_passes_the_check_before_the_attach() {
+            let (_cfg, _root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let undecodable = |epoch: &str| {
+                with(
+                    push(epoch, 0, 1, json!([9, [0, "x"]])),
+                    "updates",
+                    json!([7]),
+                )
+            };
+            let resume = with(
+                with(at(&epoch, 0, "one note\n"), "push", undecodable(&epoch)),
+                "flush",
+                json!(true),
+            );
+            let (status, answer) = post_sync(&state, resume).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                kinds(&heard),
+                ["hello", "updates", "conflict", "flush", "error"],
+                "{answer}"
+            );
+            assert_eq!(heard[4]["reason"], "malformed-frame", "{answer}");
+            let reset = with(
+                at(ANOTHER_EPOCH, 0, "one note\n"),
+                "push",
+                undecodable(ANOTHER_EPOCH),
+            );
+            let (status, answer) = post_sync(&state, reset).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(kinds(&heard), ["hello", "snapshot"], "{answer}");
+            assert_eq!(heard[1]["reset"], "lineage", "{answer}");
             assert_eq!(text(&state), "one note\n");
         }
 
