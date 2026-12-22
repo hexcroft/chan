@@ -14,9 +14,37 @@
 /// only in a secure context (https, or http on a loopback host) of a browser
 /// that ships the API. Where it is missing, liveness is unknown.
 
-/// The part of the Web Locks API this module uses: `request` to hold and to
-/// wait on a name, `query` to read who holds which.
+/// The part of the Web Locks API this module uses: `request` to hold, to wait on and to probe a name, `query` to read who holds which.
 export type LockManagerLike = Pick<LockManager, "request" | "query">;
+
+/// Probes still waiting for their answer, per manager and name. A probe asked for while one is out shares its answer, so the page never reads its own probe's momentary grant as another holder.
+const probesOut = new WeakMap<LockManagerLike, Map<string, Promise<"free" | "taken">>>();
+
+/// Whether `name` is free now, read by one `ifAvailable` request sent with no `signal` (the Web Locks API refuses the pair) whose grant is given up at once. It answers "free" when the browser grants it and "taken" when the browser refuses it, since a request holds or waits on the name, the page's own included. It rejects with the manager's error when the manager throws, answers without a promise, or rejects the request before answering it.
+///
+/// A `query()` snapshot cannot stand in for this: WebKit answers empty lists to a page back from its back/forward cache while that page still holds its locks, and refuses another `ifAvailable` request for them.
+///
+/// A probe that finds the name free holds it until its grant is given up, a moment later: another window's `ifAvailable` request for the name in that moment is refused though no one keeps it, so a claim made then passes over a free name.
+function probeLock(locks: LockManagerLike, name: string): Promise<"free" | "taken"> {
+  const out = probesOut.get(locks) ?? new Map<string, Promise<"free" | "taken">>();
+  probesOut.set(locks, out);
+  const shared = out.get(name);
+  if (shared) return shared;
+  const probe = new Promise<"free" | "taken">((resolve, reject) => {
+    const answer = locks.request(name, { ifAvailable: true }, (lock: Lock | null) => {
+      resolve(lock === null ? "taken" : "free");
+      return undefined;
+    }) as unknown as Promise<unknown>;
+    // A manager that throws, or answers with no promise to read, throws here and rejects the probe with that error. A rejection after the answer, such as WebKit taking the momentary grant back, changes nothing.
+    answer.then(undefined, reject);
+  });
+  out.set(name, probe);
+  const done = (): void => {
+    if (out.get(name) === probe) out.delete(name);
+  };
+  probe.then(done, done);
+  return probe;
+}
 
 /// The page's own lock manager, or null where the page has none.
 export function browserLockManager(): LockManagerLike | null {
@@ -33,11 +61,7 @@ export function loadLockName(sessionId: string): string {
   return `chan:editor-load:${sessionId}`;
 }
 
-/// Whether the writer load `sessionId` still holds its lock, read from the
-/// manager's snapshot: "alive" when a held lock has its name, "gone" when
-/// none has. Reading takes no lock, so a probe never makes the writer's name
-/// look held to another window's probe. An aborted probe rejects with the
-/// signal's reason.
+/// Whether the writer load `sessionId` still holds its lock: "alive" when the manager's snapshot lists its name held, or else when a probe of the name is refused; "gone" only when that probe is granted. A snapshot that leaves the name out proves nothing, since WebKit lists nothing to a page back from its back/forward cache. A probe refused because another window's probe held the name for that moment reads "alive", and `writerGone` on the name then resolves at once. An aborted read rejects with the signal's reason.
 export async function probeWriter(
   locks: LockManagerLike,
   sessionId: string,
@@ -49,7 +73,10 @@ export async function probeWriter(
   // a refusal, which leaves liveness unknown, never as "gone".
   if (!Array.isArray(snapshot?.held)) throw new TypeError("lock manager snapshot has no held list");
   const name = loadLockName(sessionId);
-  return snapshot.held.some((lock) => lock.name === name) ? "alive" : "gone";
+  if (snapshot.held.some((lock) => lock.name === name)) return "alive";
+  const answer = await probeLock(locks, name);
+  signal.throwIfAborted();
+  return answer === "free" ? "gone" : "alive";
 }
 
 /// Resolves once the writer load `sessionId` has gone: a request queued on
@@ -203,6 +230,11 @@ export class PageLocks {
   grantOf(name: string): object | null {
     const state = this.#names.get(name);
     return state?.holder ? state.grant : null;
+  }
+
+  /// Whether `name` is free now, read by one `ifAvailable` request outside the page's bookkeeping: the page neither records it nor hands its grant to an owner, and gives the grant up at once. A name the page holds or asks for reads "taken". A manager that throws, answers without a promise or rejects the request rejects the probe, and `onFailure` hears nothing of it: the caller decides what that means.
+  probe(name: string): Promise<"free" | "taken"> {
+    return probeLock(this.#locks, name);
   }
 
   /// The page may be put to sleep: a request the browser drops from now
@@ -469,26 +501,23 @@ export interface PageLifeHooks {
   /// The doubt an arm raised has ended: every name held before it reads held
   /// or lost.
   doubtEnded(): void;
-  /// The manager refused a query, or answered one with no held list.
+  /// The manager refused a probe or a query, or answered a query with no held list.
   failed(failure: LockManagerFailure): void;
+}
+
+/// The answer a check's probe got for a name, and the grant the page held that name by when the probe went out.
+interface Probe {
+  grant: object | null;
+  answer: "free" | "taken";
 }
 
 /// Whether the page still holds what it held before it slept.
 ///
-/// The page holds `chan:page:<SESSION_ID>` for its life and records, at its
-/// first grant, the client id the manager reports for that entry. An arm
-/// (`pagehide` persisted, `freeze`) bumps `lifeGen`, which voids every
-/// continuation that started before it, and marks every name held then as in
-/// doubt, by the grant it is held by then. A check reads the manager's
-/// snapshot and answers only if no arm came while it waited. It reads every
-/// name the page holds: a name reads held only when the snapshot lists it
-/// under the recorded client id, or at all where none is recorded. A name
-/// still held by its grant from an arm reads lost when no client id is
-/// recorded, since ownership after a possible release is unknown; a name
-/// granted since that arm is a fresh grant, never in doubt. The page's own
-/// entry is asked for again only at the end of a check, after it found the
-/// entry missing or the browser took the lock back, so its own new grant is
-/// never read as proof.
+/// The page holds `chan:page:<SESSION_ID>` for its life and records, at its first grant, the client id the manager reports for that entry. An arm (`pagehide` persisted, `freeze`) bumps `lifeGen`, which voids every continuation that started before it, and marks every name held then as in doubt, by the grant it is held by then. A check reads the manager's snapshot, then probes every name the page holds and its own lock, and answers only if no arm came while it waited.
+///
+/// A name reads lost when its probe is granted, when the snapshot lists it held under another client id than the recorded one, or when it is still held by its grant from an arm and no client id is recorded, since ownership after a possible release is unknown. Otherwise it reads held: a refused probe is the browser keeping the name for someone, and the snapshot never proves the page holds a name, nor does a snapshot that leaves the name out prove the page lost it (WebKit answers empty lists to a page back from its back/forward cache while that page still holds its locks). A name granted since that arm is a fresh grant, never in doubt, and a probe answer for an earlier grant of a name says nothing about its current one. The page's own entry is asked for again only at the end of a check, after it read the entry lost or the browser took the lock back, so its own new grant is never read as proof.
+///
+/// Two limits follow from reading the browser this way. A lock the browser let go with no `AbortError`, which another window then took, reads held while the page's snapshot lists nothing (WebKit's answer to a page back from its back/forward cache): the probe is refused for the other window's hold as it would be for the page's own, and the snapshot names no holder. And a check's probe of a name the page lost holds that name for a moment (`probeLock`), so another window's `ifAvailable` claim of it in that moment is refused.
 ///
 /// An arm also puts `PageLocks` to sleep, and the end of a check that
 /// answered wakes it, so a request the browser dropped while the page slept
@@ -576,11 +605,24 @@ export class PageLife {
     });
   }
 
+  /// Probes every name the page holds, each with the grant it is held by now, and the page's own lock, all at once.
+  async #probe(): Promise<Map<string, Probe>> {
+    const asks: Array<Promise<[string, Probe]>> = [];
+    for (const name of this.#pageLocks.heldNames()) {
+      const grant = this.#pageLocks.grantOf(name);
+      asks.push(this.#pageLocks.probe(name).then((answer) => [name, { grant, answer }]));
+    }
+    if (this.#pageHeld) {
+      const name = this.#pageName;
+      asks.push(probeLock(this.#locks, name).then((answer) => [name, { grant: null, answer }]));
+    }
+    return new Map(await Promise.all(asks));
+  }
+
   async #run(): Promise<void> {
     const gen = this.#lifeGen;
     let snapshot: LockManagerSnapshot;
-    // A failed query disarms the doubt without deciding it: the page goes on
-    // without its locks, and no later check would end a doubt left armed.
+    // A failed query or probe disarms the doubt without deciding it: the page goes on without its locks, and no later check would end a doubt left armed.
     try {
       snapshot = await this.#locks.query();
     } catch (error) {
@@ -597,21 +639,41 @@ export class PageLife {
       this.#hooks.failed(new LockManagerFailure(new TypeError("lock manager snapshot has no held list")));
       return;
     }
+    let probes: Map<string, Probe> | null = null;
+    let refusal: unknown = null;
+    try {
+      probes = await this.#probe();
+    } catch (error) {
+      refusal = error;
+    }
+    // Answers, or a refusal, that come after an arm since the check began say nothing about the page now: the check after the arm decides.
+    if (gen !== this.#lifeGen) {
+      this.#again = true;
+      return;
+    }
+    if (probes === null) {
+      this.#doubt = null;
+      this.#hooks.failed(new LockManagerFailure(refusal));
+      return;
+    }
     const held = snapshot.held;
     const clientId = this.#clientId;
-    const mine = (name: string): boolean =>
-      clientId !== null
-        ? held.some((lock) => lock.name === name && lock.clientId === clientId)
-        : held.some((lock) => lock.name === name);
     const doubt = this.#doubt;
+    const readsLost = (name: string, preArm: boolean, probe: Probe | undefined): boolean => {
+      if (preArm && clientId === null) return true;
+      if (probe?.answer === "free") return true;
+      return clientId !== null && held.some((lock) => lock.name === name && lock.clientId !== clientId);
+    };
     const lost: string[] = [];
     for (const name of this.#pageLocks.heldNames()) {
-      const preArm = doubt !== null && doubt.get(name) === this.#pageLocks.grantOf(name);
-      const keeps = preArm && clientId === null ? false : mine(name);
-      if (!keeps) lost.push(name);
+      const grant = this.#pageLocks.grantOf(name);
+      const preArm = doubt !== null && doubt.get(name) === grant;
+      const probe = probes.get(name);
+      if (readsLost(name, preArm, probe?.grant === grant ? probe : undefined)) lost.push(name);
     }
     for (const name of lost) this.#pageLocks.forget(name);
-    if (this.#pageHeld && !(doubt && clientId === null ? false : mine(this.#pageName))) this.#dropPage();
+    // The page's own lock is asked for again only at the end of a check, so the grant it is held by now is the one its probe went out under.
+    if (this.#pageHeld && readsLost(this.#pageName, doubt !== null, probes.get(this.#pageName))) this.#dropPage();
     this.#doubt = null;
     this.#pageLocks.wake();
     // A hook that throws is reported and does not stop the others: the

@@ -1,17 +1,15 @@
-// PageLocks and PageLife over one shared fake lock manager. Each simulated
-// window is a FakeLockManager client wrapped so a test can count its
-// requests, park its queries until the test answers them, and reshape its
-// snapshots the way a browser that reports no client id would. Nothing here
-// reads a clock: a check decides only on the snapshot it is answered with.
+// PageLocks and PageLife over one shared fake lock manager. Each simulated window is a FakeLockManager client wrapped so a test can count its requests (and among them the asks, sent without `ifAvailable`, apart from the probes and `ifAvailable` takes), park its queries until the test answers them, and reshape its snapshots the way a browser that reports no client id would. Nothing here reads a clock: a check decides only on its probes' answers and the snapshot it is answered with.
 
 import { beforeEach, describe, expect, test } from "vitest";
 
 import { FakeLockManager, settleLocks, type FakeLockClient } from "../__tests__/fakeLocks";
 import {
+  loadLockName,
   LockManagerFailure,
   PageLife,
   PageLocks,
   pageLockName,
+  probeWriter,
   type Hold,
   type LockManagerLike,
   type PageLifeHooks,
@@ -37,10 +35,17 @@ function settle(): Promise<void> {
   return settleLocks(50);
 }
 
+/// Whether a request's options ask only if the name is free.
+function isIfAvailable(options: unknown): boolean {
+  return typeof options === "object" && options !== null && (options as LockOptions).ifAvailable === true;
+}
+
 /// One simulated window's view of the fake.
 class Win {
   readonly requests: string[] = [];
-  /// Requests, queries and parked-query answers, in the order they happened.
+  /// The names of the requests sent without `ifAvailable`, in order.
+  readonly asks: string[] = [];
+  /// Requests (an `ifAvailable` one marked so), queries and parked-query answers, in the order they happened.
   readonly log: string[] = [];
   queries = 0;
   /// Report no client id, as a browser that does not expose one.
@@ -55,7 +60,12 @@ class Win {
     this.#base = fake.client(id);
     const request = (name: string, ...rest: unknown[]): Promise<unknown> => {
       this.requests.push(name);
-      this.log.push(`request ${name}`);
+      if (isIfAvailable(rest[0])) {
+        this.log.push(`request ${name} ifAvailable`);
+      } else {
+        this.asks.push(name);
+        this.log.push(`request ${name}`);
+      }
       return (this.#base.request as unknown as (...args: unknown[]) => Promise<unknown>)(name, ...rest);
     };
     this.locks = {
@@ -71,6 +81,10 @@ class Win {
 
   requestsFor(name: string): number {
     return this.requests.filter((n) => n === name).length;
+  }
+
+  asksFor(name: string): number {
+    return this.asks.filter((n) => n === name).length;
   }
 
   get parked(): number {
@@ -162,6 +176,8 @@ interface GrantingStub {
   locks: LockManagerLike;
   /// The names asked for, in request order.
   requests: string[];
+  /// The names of the requests sent without `ifAvailable`, in order.
+  asks: string[];
   /// Rejects the i-th request, as a browser that takes a granted lock back.
   reject: Array<(reason: unknown) => void>;
   /// What every query answers.
@@ -173,14 +189,16 @@ interface GrantingStub {
 function grantingStub(): GrantingStub {
   const control: GrantingStub = {
     requests: [],
+    asks: [],
     reject: [],
     snapshot: { held: [], pending: [] },
     locks: undefined as unknown as LockManagerLike,
   };
   control.locks = stub(
-    (name, _options, callback) =>
+    (name, options, callback) =>
       new Promise((_resolve, reject) => {
         control.requests.push(name as string);
+        if (!isIfAvailable(options)) control.asks.push(name as string);
         control.reject.push(reject);
         queueMicrotask(() => void (callback as (lock: Lock) => unknown)({ name, mode: "exclusive" } as Lock));
       }),
@@ -707,7 +725,7 @@ describe("PageLife", () => {
       life.check();
       await settle();
       expect(seen.ended).toBe(round);
-      expect(a.requestsFor(PAGE)).toBe(round + 1);
+      expect(a.asksFor(PAGE)).toBe(round + 1);
       expect(fake.waiting(PAGE)).toBe(0);
       expect(await requestsFrom("A", PAGE)).toBe(1);
       expect(fake.holder(PAGE)).toBe("A");
@@ -721,18 +739,18 @@ describe("PageLife", () => {
     const { life, seen } = pageLife(a.locks, pageA);
     life.start();
     await settle();
-    expect(a.requestsFor(PAGE)).toBe(1);
+    expect(a.asksFor(PAGE)).toBe(1);
     expect(fake.holder(PAGE)).toBe("A");
     expect(life.clientId).toBe("A");
 
     life.check();
     await settle();
-    expect(a.requestsFor(PAGE)).toBe(1);
+    expect(a.asksFor(PAGE)).toBe(1);
     life.arm();
     life.check();
     await settle();
     expect(seen.ended).toBe(1);
-    expect(a.requestsFor(PAGE)).toBe(1);
+    expect(a.asksFor(PAGE)).toBe(1);
 
     // The browser lets the page's lock go while it sleeps. A request sent
     // before the check's answer would be granted into the snapshot it reads.
@@ -742,18 +760,18 @@ describe("PageLife", () => {
     life.check();
     await settle();
     expect(a.parked).toBe(1);
-    expect(a.requestsFor(PAGE)).toBe(1);
+    expect(a.asksFor(PAGE)).toBe(1);
     const mark = a.log.length;
     await a.answer();
     await settle();
-    expect(a.log.slice(mark)).toEqual(["answer", `request ${PAGE}`]);
+    expect(a.log.slice(mark)).toEqual(["answer", `request ${PAGE} ifAvailable`, `request ${PAGE}`]);
     expect(fake.holder(PAGE)).toBe("A");
     expect(seen.ended).toBe(2);
 
     a.parking = false;
     life.check();
     await settle();
-    expect(a.requestsFor(PAGE)).toBe(2);
+    expect(a.asksFor(PAGE)).toBe(2);
     expect(seen.lost).toEqual([]);
     expect(seen.failed).toEqual([]);
   });
@@ -886,12 +904,12 @@ describe("PageLife grants and hooks", () => {
     await settle();
     await pageA.take("X", tab1);
     life.arm();
-    const before = a.requestsFor(PAGE);
+    const before = a.asksFor(PAGE);
     life.check();
     await settle();
     expect(ended).toBe(1);
     expect(life.doubtArmed).toBe(false);
-    expect(a.requestsFor(PAGE)).toBe(before + 1);
+    expect(a.asksFor(PAGE)).toBe(before + 1);
   });
 });
 
@@ -1220,17 +1238,16 @@ describe("a browser that takes a granted lock back", () => {
     await settle();
     expect(life.clientId).toBe("A");
 
-    // A check finds the page's lock gone and asks for it again before the
-    // browser's rejection of the first grant arrives.
+    // A check finds the page's lock gone (this stub grants its probe) and asks for it again before the browser's rejection of the first grant arrives.
     granting.snapshot = { held: [], pending: [] };
     life.check();
     await settle();
-    expect(granting.requests).toEqual([PAGE, PAGE]);
+    expect(granting.asks).toEqual([PAGE, PAGE]);
 
     granting.reject[0](goingAway());
     await settle();
     expect(seen.failed).toEqual([]);
-    expect(granting.requests).toEqual([PAGE, PAGE]);
+    expect(granting.asks).toEqual([PAGE, PAGE]);
   });
 
   // Only a grant can be taken back: an abort before the page's own lock was
@@ -1522,7 +1539,7 @@ describe("a browser that drops a waiting request while the page sleeps", () => {
 
     expect({ checking, ended, granted: Boolean(x.value), owner: pageA.owner("X"), failed: seen.failed, failures }).toEqual({
       checking: { parked: 1, requests: 1, failures: 0, failed: 0, settled: false },
-      ended: { log: ["answer", "request X"], ended: 1, armed: false },
+      ended: { log: ["answer", `request ${PAGE} ifAvailable`, "request X"], ended: 1, armed: false },
       granted: true,
       owner: tab1,
       failed: [],
@@ -1679,5 +1696,333 @@ describe("the wake at the end of a check", () => {
       requests: a.requestsFor("Y"),
       known: pageA.known("Y"),
     }).toEqual({ value: null, settled: true, causes: ["AbortError"], requests: 1, known: false });
+  });
+});
+
+describe("PageLocks probes", () => {
+  test("a free name reads free, its grant is given up at once, and the page keeps no record of it", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+
+    const answer = await pageA.probe("X");
+    await settle();
+
+    expect({ answer, holder: fake.holder("X"), known: pageA.known("X"), requests: a.requests, asks: a.asks, failures }).toEqual({
+      answer: "free", holder: null, known: false, requests: ["X"], asks: [], failures: [],
+    });
+  });
+
+  test("a name another window holds or waits on reads taken, and so does one this page holds or waits on, whose hold stays", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    await pageB.take("X", tabB);
+    await pageA.take("Y", tab1);
+    const waiting = track(pageA.take("X", tab2));
+    await settle();
+
+    const answers = { x: await pageA.probe("X"), y: await pageA.probe("Y"), xFromB: await pageB.probe("X") };
+    await settle();
+
+    expect({ answers, owners: [pageA.owner("Y"), pageB.owner("X")], holders: [fake.holder("X"), fake.holder("Y")], waiting: waiting.settled, failures }).toEqual({
+      answers: { x: "taken", y: "taken", xFromB: "taken" },
+      owners: [tab1, tabB],
+      holders: ["B", "A"],
+      waiting: false,
+      failures: [],
+    });
+  });
+
+  test("probes of one name asked for while one is out share its one request, and a probe after its answer asks again", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+
+    const together = await Promise.all([pageA.probe("X"), pageA.probe("X")]);
+    const sent = a.requestsFor("X");
+    const later = await pageA.probe("X");
+
+    expect({ together, sent, later, requests: a.requestsFor("X") }).toEqual({ together: ["free", "free"], sent: 1, later: "free", requests: 2 });
+  });
+
+  test("a manager that throws, answers without a promise or rejects the request rejects the probe, and the page's failure hook hears nothing", async () => {
+    const boom = new Error("manager broke");
+    const throwing = track(new PageLocks(stub(() => {
+      throw boom;
+    }), onFailure).probe("X"));
+    const bare = track(new PageLocks(stub(() => undefined), onFailure).probe("X"));
+    const refused = track(new PageLocks(stub(() => Promise.reject(boom)), onFailure).probe("X"));
+    await settle();
+
+    expect({
+      throwing: { rejected: throwing.rejected, error: throwing.error },
+      bare: { rejected: bare.rejected, type: bare.error instanceof TypeError },
+      refused: { rejected: refused.rejected, error: refused.error },
+      failures,
+    }).toEqual({
+      throwing: { rejected: true, error: boom },
+      bare: { rejected: true, type: true },
+      refused: { rejected: true, error: boom },
+      failures: [],
+    });
+  });
+});
+
+// WebKit answers a page back from its back/forward cache with empty held and pending lists while the page still holds its locks, and still refuses another `ifAvailable` request for them. `hideFromQuery` answers the same.
+describe("PageLife when the snapshot hides the page's locks", () => {
+  test("after a persisted pagehide and pageshow every name the page holds and its own lock read held, and an ordinary check after it changes nothing", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    await pageA.take("X", tab1);
+    await pageA.take("Y", tab2);
+
+    life.arm();
+    fake.hideFromQuery("A");
+    life.check();
+    await settle();
+    const woken = {
+      lost: [...seen.lost],
+      ended: seen.ended,
+      armed: life.doubtArmed,
+      owners: [pageA.owner("X"), pageA.owner("Y")],
+      holders: [fake.holder("X"), fake.holder("Y"), fake.holder(PAGE)],
+      pageAsks: a.asksFor(PAGE),
+    };
+    life.check();
+    await settle();
+
+    expect({ woken, lost: seen.lost, owners: [pageA.owner("X"), pageA.owner("Y")], pageAsks: a.asksFor(PAGE), failed: seen.failed, failures }).toEqual({
+      woken: { lost: [], ended: 1, armed: false, owners: [tab1, tab2], holders: ["A", "A", "A"], pageAsks: 1 },
+      lost: [],
+      owners: [tab1, tab2],
+      pageAsks: 1,
+      failed: [],
+      failures: [],
+    });
+  });
+
+  test("a name the browser let go while the page slept reads lost by its granted probe, and the page's own lock let go is asked for again", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    await pageA.take("X", tab1);
+    await pageA.take("Y", tab2);
+
+    life.arm();
+    fake.hideFromQuery("A");
+    fake.release("X");
+    fake.release(PAGE);
+    life.check();
+    await settle();
+
+    expect({ lost: seen.lost, owners: [pageA.owner("X"), pageA.owner("Y")], holders: [fake.holder("X"), fake.holder(PAGE)], pageAsks: a.asksFor(PAGE), ended: seen.ended }).toEqual({
+      lost: [["X"]], owners: [null, tab2], holders: [null, "A"], pageAsks: 2, ended: 1,
+    });
+  });
+
+  test("a lock the browser takes back reads lost, and so does one another window steals", async () => {
+    const a = new Win("A");
+    const revoked: string[] = [];
+    const pageA = new PageLocks(a.locks, onFailure, (name) => revoked.push(name));
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    await pageA.take("X", tab1);
+    await pageA.take("Y", tab2);
+
+    life.arm();
+    fake.hideFromQuery("A");
+    fake.client("B").request("X", { steal: true }, () => new Promise<void>(() => {})).catch(() => {});
+    await settle();
+    const stolen = { revoked: [...revoked], owner: pageA.owner("X"), holder: fake.holder("X") };
+    fake.evict("A");
+    await settle();
+    life.check();
+    await settle();
+
+    expect({ stolen, revoked, owner: pageA.owner("Y"), holder: fake.holder("Y"), page: fake.holder(PAGE), ended: seen.ended, failed: seen.failed, failures }).toEqual({
+      stolen: { revoked: ["X"], owner: null, holder: "B" },
+      revoked: ["X", "Y"],
+      owner: null,
+      holder: null,
+      page: "A",
+      ended: 1,
+      failed: [],
+      failures: [],
+    });
+  });
+
+  test("a snapshot that lists a held name under another window's client id reads it lost though its probe is refused", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    await pageA.take("X", tab1);
+    await pageA.take("Y", tab2);
+
+    life.arm();
+    a.parking = true;
+    life.check();
+    await settle();
+    await a.answer({
+      held: [
+        { name: "X", mode: "exclusive", clientId: "B" },
+        { name: "Y", mode: "exclusive", clientId: "A" },
+        { name: PAGE, mode: "exclusive", clientId: "A" },
+      ],
+      pending: [],
+    });
+    await settle();
+
+    expect({ lost: seen.lost, owners: [pageA.owner("X"), pageA.owner("Y")], ended: seen.ended }).toEqual({ lost: [["X"]], owners: [null, tab2], ended: 1 });
+  });
+
+  test("a probe answer for a grant the page has since given up says nothing about the name's new grant", async () => {
+    const a = new Win("A");
+    // The probe of the page's own lock waits until the test lets it through, so the check's answers come in while the page acts.
+    let letPageProbe: (() => void) | null = null;
+    const locks: LockManagerLike = {
+      request: ((name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+        if (name !== PAGE || !options.ifAvailable) return a.locks.request(name, options, callback);
+        return new Promise<void>((resolve) => (letPageProbe = resolve)).then(() => a.locks.request(name, options, callback));
+      }) as LockManager["request"],
+      query: a.locks.query,
+    };
+    const pageA = new PageLocks(locks, onFailure);
+    const { life, seen } = pageLife(locks, pageA);
+    life.start();
+    await settle();
+    const first = (await pageA.take("X", tab1))!;
+
+    // The browser let X go while the page slept, so the check's probe of X is granted. Before the check decides, the page gives that grant up and takes X afresh.
+    life.arm();
+    fake.release("X");
+    life.check();
+    await settle();
+    const probed = { x: a.requestsFor("X") - a.asksFor("X"), waiting: letPageProbe !== null, ended: seen.ended };
+    first.release();
+    const again = track(pageA.take("X", tab2));
+    await settle();
+    letPageProbe!();
+    await settle();
+
+    expect({ probed, again: Boolean(again.value), lost: seen.lost, owner: pageA.owner("X"), holder: fake.holder("X"), ended: seen.ended }).toEqual({
+      probed: { x: 1, waiting: true, ended: 0 }, again: true, lost: [], owner: tab2, holder: "A", ended: 1,
+    });
+  });
+
+  test("a probe the manager refuses fails the check as a refused query does, unless an arm came while it was out", async () => {
+    const boom = new Error("manager broke");
+    const a = new Win("A");
+    const refuse: Array<(reason: unknown) => void> = [];
+    let hold = false;
+    const locks: LockManagerLike = {
+      request: ((name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) =>
+        hold && options.ifAvailable
+          ? new Promise((_resolve, reject) => refuse.push(reject))
+          : a.locks.request(name, options, callback)) as LockManager["request"],
+      query: a.locks.query,
+    };
+    const pageA = new PageLocks(locks, onFailure);
+    const { life, seen } = pageLife(locks, pageA);
+    life.start();
+    await settle();
+    await pageA.take("X", tab1);
+
+    // An arm while the probes are out voids them: the check after it decides.
+    hold = true;
+    life.arm();
+    life.check();
+    await settle();
+    life.arm();
+    hold = false;
+    for (const reject of refuse.splice(0)) reject(boom);
+    await settle();
+    const rearmed = { failed: seen.failed.length, ended: seen.ended, lost: [...seen.lost], owner: pageA.owner("X"), armed: life.doubtArmed };
+
+    // With no arm since the check began, a refused probe is a failure.
+    hold = true;
+    life.arm();
+    life.check();
+    await settle();
+    for (const reject of refuse.splice(0)) reject(boom);
+    await settle();
+
+    expect({
+      rearmed,
+      failed: seen.failed.map((failure) => failure.cause),
+      lost: seen.lost,
+      ended: seen.ended,
+      armed: life.doubtArmed,
+      owner: pageA.owner("X"),
+    }).toEqual({
+      rearmed: { failed: 0, ended: 1, lost: [], owner: tab1, armed: false },
+      failed: [boom],
+      lost: [],
+      ended: 1,
+      armed: false,
+      owner: tab1,
+    });
+  });
+});
+
+describe("probeWriter", () => {
+  const WRITER = "w-load";
+
+  /// An older window that holds its load lock for its life.
+  async function writer(): Promise<void> {
+    fake.client("W").request(loadLockName(WRITER), () => new Promise<void>(() => {})).catch(() => {});
+    await settle();
+  }
+
+  test("a format-1 writer whose lock the reader's snapshot hides, as after the back/forward cache, reads alive while it holds the lock and gone once it closes", async () => {
+    await writer();
+    const r = new Win("R");
+    fake.hideFromQuery("R");
+
+    const alive = await probeWriter(r.locks, WRITER, new AbortController().signal);
+    await settle();
+    const held = fake.holder(loadLockName(WRITER));
+    fake.kill("W");
+    await settle();
+    const gone = await probeWriter(r.locks, WRITER, new AbortController().signal);
+    await settle();
+
+    expect({ alive, held, gone, holder: fake.holder(loadLockName(WRITER)), asks: r.asks }).toEqual({
+      alive: "alive", held: "W", gone: "gone", holder: null, asks: [],
+    });
+  });
+
+  test("a writer the snapshot lists reads alive with no request sent", async () => {
+    await writer();
+    const r = new Win("R");
+
+    const alive = await probeWriter(r.locks, WRITER, new AbortController().signal);
+
+    expect({ alive, requests: r.requests }).toEqual({ alive: "alive", requests: [] });
+  });
+
+  test("a read aborted while its probe is out rejects with the signal's reason", async () => {
+    const r = new Win("R");
+    const controller = new AbortController();
+    const reason = new Error("decision superseded");
+    const locks: LockManagerLike = {
+      request: ((...args: Parameters<LockManager["request"]>) => {
+        controller.abort(reason);
+        return (r.locks.request as (...a: unknown[]) => Promise<unknown>)(...args);
+      }) as LockManager["request"],
+      query: r.locks.query,
+    };
+
+    const read = track(probeWriter(locks, WRITER, controller.signal));
+    await settle();
+
+    expect({ rejected: read.rejected, error: read.error, requests: r.requestsFor(loadLockName(WRITER)) }).toEqual({ rejected: true, error: reason, requests: 1 });
   });
 });
