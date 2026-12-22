@@ -1574,9 +1574,12 @@ function onLost(names: readonly string[]): void {
   const lost = new Set(names);
   for (const listener of lostListeners) listener(lost);
   for (const l of [...lifetimes.values()]) {
+    // A listener told earlier in the walk may have closed its tab.
+    if (l.ended) continue;
     if (!loseNames(l, lost)) continue;
     writeTrigger(l);
-    for (const listener of lifetimeListeners) listener("lost", l.id);
+    // The store's own listeners may have closed its tab.
+    if (!l.ended) for (const listener of lifetimeListeners) listener("lost", l.id);
   }
 }
 
@@ -1654,6 +1657,8 @@ function onRevoked(name: string): void {
 /// The doubt ended: each tab writes its copy in its normal form (its doubt keys go once that is proved), its proof read against storage, since another window may have removed its key while this page slept unseen; or, if it stopped needing one while the doubt held removals back, removes its keys and drops its proof now. Names granted or wanted while it held are acted on now.
 function onDoubtEnded(): void {
   for (const l of [...lifetimes.values()]) {
+    // A listener told earlier in the walk may have closed its tab.
+    if (l.ended) continue;
     l.doubtId = null;
     tick(l.id);
     const tab = tabOf(l);
@@ -1676,6 +1681,8 @@ function onLockFailure(failure: LockManagerFailure): void {
   pageLocks = null;
   const strandedNow: Lifetime[] = [];
   for (const l of [...lifetimes.values()]) {
+    // A listener told earlier in the walk may have closed its tab.
+    if (l.ended) continue;
     // The manager's word on these holds is no longer trusted; their keys stay, and no spent record is written under them.
     l.hold = null;
     for (const id of [...l.retired.keys()]) keysToPreds(l, id);
@@ -1709,6 +1716,8 @@ function onLockFailure(failure: LockManagerFailure): void {
   }
   for (const listener of lifetimeListeners) listener("lock-failed", "");
   for (const l of strandedNow) {
+    // A listener told earlier in the walk may have closed its tab.
+    if (l.ended) continue;
     for (const listener of lifetimeListeners) listener("stranded", l.id);
     // Where no escape keeps its text now, the lifetime's own unprotected copy does.
     writeTrigger(l);
