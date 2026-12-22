@@ -12,6 +12,9 @@ const FRAME_ACTIONS = new Set(["hold", "drop", "disconnect"]);
 const HTTP_ACTIONS = new Set(["holdRequest", "holdResponse", "dropResponse", "respond"]);
 const HTTP_ROUTES = new Set(["sync", "fs"]);
 const SIDES = new Set(["client", "upstream", "both"]);
+// The end each direction's frames come from, and the direction each end sends.
+const SOURCE = { [C2S]: "client", [S2C]: "upstream" };
+const SENDS = { client: C2S, upstream: S2C };
 const WHENS = new Set(["before", "after"]);
 // Query parameters whose values a report may show. `t` is the session token;
 // every other parameter is reduced to a placeholder, name included.
@@ -82,8 +85,10 @@ export function reportUrl(raw) {
  * A rule's action counts only once it has taken effect: a frame is forwarded
  * when its write completed, a disconnect after forwarding fires only then, and
  * a response hold or drop only once the server answered. A disconnect cuts at
- * a frame boundary: frames from a cut source that were queued behind the cut
- * are discarded. Held frames and held HTTP bodies count against the queue
+ * a frame boundary: frames a cut end sent after the cut are discarded, and
+ * those it sent before stay deliverable. A rule on that end's own frames cuts
+ * right after its frame; any other cut, after everything the end had sent.
+ * Held frames and held HTTP bodies count against the queue
  * bounds. The trace never holds a header or an error message, and reduces
  * every URL with `reportUrl`.
  */
@@ -336,6 +341,10 @@ export async function startDocHoldProxy({
       event: "disconnect", connection: pair.ordinal, path: pair.path, side,
       rule: item?.arm?.id, type: item?.type, direction: item?.direction,
     });
+    for (const end of ["client", "upstream"]) {
+      if (side !== "both" && side !== end) continue;
+      pair.cutAt[end] ??= item?.direction === SENDS[end] ? item.label.frame : pair.frames[SENDS[end]];
+    }
     if (side !== "upstream") { pair.cut.client = true; pair.client ? pair.client.terminate() : pair.socket.destroy(); }
     if (side !== "client") { pair.cut.upstream = true; pair.up.terminate(); }
   }
@@ -371,14 +380,15 @@ export async function startDocHoldProxy({
       queue.bytes -= item.size;
       const to = direction === C2S ? pair.up : pair.client;
       const gone = direction === C2S ? pair.cut.upstream : pair.cut.client;
-      const sourceCut = direction === C2S ? pair.cut.client : pair.cut.upstream;
+      const source = SOURCE[direction];
+      const sourceCut = pair.cut[source] && (pair.cutAt[source] === null || item.label.frame > pair.cutAt[source]);
       const pending = item.arm && item.action !== "hold";
       if (item.close) {
         if (!gone) closeSocket(to, item.code, item.reason);
         continue;
       }
       if (sourceCut) {
-        // The stream from a cut source ends at the cut; nothing queued behind it passes.
+        // The stream from a cut source ends at the cut; nothing it sent later passes.
         record({ event: "discard", reason: "source-cut", ...item.label });
         if (pending) failAction(item.arm, "SOURCE_CUT", item.label);
         continue;
@@ -488,7 +498,8 @@ export async function startDocHoldProxy({
     const pair = {
       ordinal, pathOrdinal, path, up, socket, client: null, retired: false,
       queues: { [C2S]: { items: [], bytes: 0, sending: false }, [S2C]: { items: [], bytes: 0, sending: false } },
-      frames: { [C2S]: 0, [S2C]: 0 }, cut: { client: false, upstream: false }, ended: { client: false, upstream: false },
+      frames: { [C2S]: 0, [S2C]: 0 }, cut: { client: false, upstream: false },
+      cutAt: { client: null, upstream: null }, ended: { client: false, upstream: false },
     };
     pairs.add(pair);
     watch(socket);
@@ -637,13 +648,38 @@ export async function startDocHoldProxy({
     record({ event: "hold", rule: arm.id, ...entry.label, ...extra });
   }
 
+  /** Open a document request's public record and check it against every `forbid` rule. */
+  function openEntry(req, route, path) {
+    const entry = { seq: httpLog.length + 1, method: req.method, route: route.route, path, url: reportUrl(req.url),
+      status: null, outcome: "pending", rule: null };
+    // Bookkeeping kept off the public record.
+    Object.defineProperties(entry, Object.fromEntries(
+      ["done", "upstream", "pendingArm", "heldItem", "label"].map((key) => [key, { writable: true, enumerable: false, value: null }])));
+    entry.done = false;
+    entry.label = { request: entry.seq, method: req.method, route: route.route, path };
+    httpLog.push(entry);
+    record({ event: "http", request: entry.seq, method: entry.method, route: entry.route, path, url: entry.url });
+    for (const rule of forbidden) {
+      if ((rule.method === undefined || rule.method === req.method) && (rule.route === undefined || rule.route === route.route) &&
+          (rule.path === undefined || rule.path === path)) {
+        violations.push({ rule: rule.id, request: entry.seq, method: req.method, route: route.route, path });
+        record({ event: "forbidden", rule: rule.id, request: entry.seq, method: req.method, route: route.route, path });
+      }
+    }
+    return entry;
+  }
+
   async function onDocRequest(req, res, url, route) {
+    // A file request names its path in the URL, so it is recorded and checked
+    // before its body arrives: an upload cut short still counts.
+    let entry = route.route === "fs" ? openEntry(req, route, route.path) : null;
     let body;
     try {
       body = await readBody(req, "ABORTED");
     } catch (error) {
-      if (error.code === "BODY_LIMIT") proxyError("BODY_LIMIT", { method: req.method, route: route.route });
-      else record({ event: "http-aborted", method: req.method, route: route.route });
+      if (error.code === "BODY_LIMIT") proxyError("BODY_LIMIT", { request: entry?.seq, method: req.method, route: route.route });
+      else record({ event: "http-aborted", request: entry?.seq, method: req.method, route: route.route });
+      if (entry) finish(entry, null, error.code === "BODY_LIMIT" ? "body-limit" : closed ? "proxy-closed" : "client-cancelled");
       res.destroy();
       return;
     }
@@ -655,15 +691,7 @@ export async function startDocHoldProxy({
         if (typeof parsed?.path === "string") path = parsed.path;
       } catch { /* The server answers a body that is not JSON. */ }
     }
-    const entry = { seq: httpLog.length + 1, method: req.method, route: route.route, path, url: reportUrl(req.url),
-      status: null, outcome: "pending", rule: null };
-    // Bookkeeping kept off the public record.
-    Object.defineProperties(entry, Object.fromEntries(
-      ["done", "upstream", "pendingArm", "heldItem", "label"].map((key) => [key, { writable: true, enumerable: false, value: null }])));
-    entry.done = false;
-    entry.label = { request: entry.seq, method: req.method, route: route.route, path };
-    httpLog.push(entry);
-    record({ event: "http", request: entry.seq, method: entry.method, route: entry.route, path, url: entry.url });
+    entry ??= openEntry(req, route, path);
     res.on("close", () => {
       if (entry.done || res.writableFinished) return;
       entry.upstream?.destroy();
@@ -675,13 +703,6 @@ export async function startDocHoldProxy({
       finish(entry, null, closed ? "proxy-closed" : "client-cancelled");
     });
     const meta = { method: req.method, route: route.route, path, request: entry.seq, url: entry.url };
-    for (const rule of forbidden) {
-      if ((rule.method === undefined || rule.method === req.method) && (rule.route === undefined || rule.route === route.route) &&
-          (rule.path === undefined || rule.path === path)) {
-        violations.push({ rule: rule.id, request: entry.seq, method: req.method, route: route.route, path });
-        record({ event: "forbidden", rule: rule.id, request: entry.seq, method: req.method, route: route.route, path });
-      }
-    }
     const arm = claim("http", (rule) => (rule.method === undefined || rule.method === req.method) &&
       (rule.route === undefined || rule.route === route.route) && rule.path === path, meta, parsed ?? body);
     entry.rule = arm?.id ?? null;
@@ -760,9 +781,21 @@ export async function startDocHoldProxy({
     req.pipe(up);
   }
 
+  /** The request target as a URL, or null after refusing one that does not parse. */
+  function targetOf(req, refuse) {
+    try {
+      return new URL(req.url, target);
+    } catch {
+      proxyError("BAD_TARGET", { method: req.method });
+      refuse();
+      return null;
+    }
+  }
+
   const server = http.createServer((req, res) => {
     if (closed) { res.destroy(); return; }
-    const url = new URL(req.url, target);
+    const url = targetOf(req, () => { res.writeHead(400, { connection: "close" }); res.end(); });
+    if (!url) return;
     const route = httpRouteOf(req.method, url);
     if (route) void onDocRequest(req, res, url, route);
     else passThrough(req, res);
@@ -770,9 +803,11 @@ export async function startDocHoldProxy({
   server.on("connection", watch);
   server.on("upgrade", (req, socket, head) => {
     if (closed) { socket.destroy(); return; }
-    const path = docSocketPath(new URL(req.url, target));
-    if (path !== null) { connectDocument(req, socket, head, path); return; }
     watch(socket);
+    const url = targetOf(req, () => socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+    if (!url) return;
+    const path = docSocketPath(url);
+    if (path !== null) { connectDocument(req, socket, head, path); return; }
     record({ event: "upgrade-passthrough", url: reportUrl(req.url) });
     const up = watch(net.connect({ host: target.hostname, port: target.port || 80 }));
     up.on("connect", () => {
