@@ -9,7 +9,7 @@
   import Wysiwyg from "../editor/Wysiwyg.svelte";
   import Source from "../editor/Source.svelte";
   import { consumeLegacyEntry, watchRecoveryOffer, type RecoveryOffer } from "../state/editorBuffer";
-  import { COPY_FAILURE_SENTENCES, copyStatus, failedMidLife, needsCopy, storeCopyNow, type CopyFailure } from "../state/recoveryCopies.svelte";
+  import { COPY_FAILURE_SENTENCES, copyStatus, needsCopy, storeCopyNow, type CopyFailure } from "../state/recoveryCopies.svelte";
   import {
     copyOffers,
     discardCopyOffer,
@@ -829,8 +829,8 @@
       return { text: `The server refused this tab's edits (HTTP ${r.exchangeRefused}). ${STILL_IN_TAB}`, copy: true, download: true };
     }
     // A wait on another window's names ranks over the numbering limit: numbering held for want of the allocator's name is that wait, not the limit.
-    // Once the lock manager failed no name is waited for, so a suspended tab is one the failure stranded.
-    if (copy.suspended) return { text: failedMidLife() ? STRANDED_TEXT : SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
+    // A tab the lock manager's failure stranded reads suspended too, and says why in words of its own.
+    if (copy.suspended) return { text: copy.stranded ? STRANDED_TEXT : SUSPENDED_TEXT, keepCopy: true, ...copyOffered, download: true };
     if (r.awaitingOwner !== null && r.status !== "saved") return { text: AWAITING_TEXT, keepCopy: true, ...copyOffered, download: true };
     if (r.numberingHeld) {
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
@@ -984,7 +984,7 @@
   function existsOutcome(path: string, probe: SaveHereProbe): string {
     switch (probe.found) {
       case "absent":
-        return `${path} was there when this tab tried to save, but is gone now. ${STILL_IN_TAB}`;
+        return `The server said ${path} was taken, but no file is there now. ${STILL_IN_TAB}`;
       case "verified":
         return `${path} already holds this tab's text. The tab now edits that file.`;
       case "asked":

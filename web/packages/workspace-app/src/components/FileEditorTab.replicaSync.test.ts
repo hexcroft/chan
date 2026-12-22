@@ -972,19 +972,19 @@ describe("Close of a tab whose file is gone", () => {
     return out.sort();
   }
 
-  async function closeGone(): Promise<{ pressed: boolean; asked: boolean }> {
+  async function closeGone(): Promise<{ pressed: boolean; asked: boolean; target: HTMLElement }> {
     const target = await pumpedTab();
     await edit("hello!\n");
     await deliver({ type: "removed" });
     const pressed = await press(target, "Close");
     for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open && notes.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
-    return { pressed, asked: confirmState.open };
+    return { pressed, asked: confirmState.open, target };
   }
 
   test("asks nothing, closes the tab and keeps its text on this device", async () => {
-    const closed = await closeGone();
+    const { pressed, asked } = await closeGone();
 
-    expect({ ...closed, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
+    expect({ pressed, asked, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
       pressed: true, asked: false, open: false, kept: true,
     });
   });
@@ -1037,14 +1037,19 @@ describe("Close of a tab whose file is gone", () => {
     expect({ busy, asked: confirmState.open, open: readTab(TAB) !== undefined }).toEqual({ busy: { disabled: true, busy: "true" }, asked: false, open: false });
   });
 
-  test("where its text cannot be kept on this device, says why and leaves the tab open", async () => {
+  test("where its text cannot be kept on this device, says why and leaves the tab open, its Close no longer busy", async () => {
     const allow = refuseCopies();
     try {
-      const closed = await closeGone();
+      const { target, ...closed } = await closeGone();
+      await settle();
+      const button = [...target.querySelectorAll<HTMLButtonElement>(".recovery-banner button")].find((b) => b.textContent?.trim() === "Close");
 
-      expect({ ...closed, open: readTab(TAB) !== undefined, said: notes.at(-1)?.includes("Recovery copy not kept: this device's storage is full.") ?? false }).toEqual({
-        pressed: true, asked: false, open: true, said: true,
-      });
+      expect({
+        ...closed,
+        open: readTab(TAB) !== undefined,
+        said: notes.at(-1)?.includes("Recovery copy not kept: this device's storage is full.") ?? false,
+        close: { disabled: button?.disabled, busy: button?.getAttribute("aria-busy") },
+      }).toEqual({ pressed: true, asked: false, open: true, said: true, close: { disabled: false, busy: "false" } });
     } finally {
       allow();
     }
@@ -1438,7 +1443,7 @@ describe("a pumped tab whose file is gone", () => {
   test.each([
     ["created and read back holding the tab's text", null, "hello!\n", "Saved a.md to notes/a.md."],
     ["created and read back holding other text", null, "other\n", `Saved to ${PATH}, and the file and this tab now hold different text. ${STILL}`],
-    ["refused as taken (409) where no file is there now", taken, absent, `${PATH} was there when this tab tried to save, but is gone now. ${STILL}`],
+    ["refused as taken (409) where no file is there now", taken, absent, `The server said ${PATH} was taken, but no file is there now. ${STILL}`],
     ["refused as taken (409) where the file holds the tab's text", taken, "hello!\n", `${PATH} already holds this tab's text. The tab now edits that file.`],
     ["refused as taken (409) where the file holds other text", taken, "other\n", `${PATH} already exists with other text. ${STILL}`],
     ["refused as taken (409) where the file cannot be read", taken, unreadable, `${PATH} already exists, but this tab could not load it: reading it failed (disk full). ${STILL}`],

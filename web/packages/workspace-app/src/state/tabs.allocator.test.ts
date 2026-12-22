@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The allocator a pumped tab's load numbers under, in a page with Web Locks. Each load that installs a replica leases a fresh id, held by this window before the pump attaches or pushes under it, that becomes the tab lifetime's copy id once the install took it; a load that installs nothing gives it back. Edits made while that lock is pending are held unnumbered and go out once, in order, after it lands. A Reload that throws away unconfirmed numbers proves them spent under the old id's lock where its copy cannot be removed, and proves the runs it inherited from a resumed copy spent under their own ids; one it cannot prove gets no record. A full replica copy is stored for unconfirmed edits, the last number moves to a fresh leased allocator, and a tab closed by force lets go of its ids in the step that removes it.
+// The allocator a pumped tab's load numbers under, in a page with Web Locks. Each load that installs a replica leases a fresh id, held by this window before the pump attaches or pushes under it, that becomes the tab lifetime's copy id once the install took it; a load that installs nothing gives it back. Edits made while that lock is pending are held unnumbered and go out once, in order, after it lands. A Reload that throws away unconfirmed numbers proves them spent under the old id's lock where its copy cannot be removed, and proves the runs it inherited from a resumed copy spent under their own ids, owing a record storage refuses, with the id's name kept, until storage takes it. A full replica copy is stored for unconfirmed edits, the last number moves to a fresh leased allocator, and a tab closed by force lets go of its ids in the step that removes it.
 
 import { vi } from "vitest";
 
@@ -55,7 +55,7 @@ import { copyKey, encodeCopy, parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from
 import { copyFieldsOf, installRecoveryCopies, isOwnCopyId, pageLockManager } from "./recoveryCopies.svelte";
 import { installRecoveryOffers } from "./recoveryOffers.svelte";
 import type { PumpReading } from "./replica/pump";
-import { applyLocalTransaction, loadReplica, MAX_SEQ, queueOf, serializeForRecovery, type Replica } from "./replica/replica";
+import { applyLocalTransaction, loadReplica, MAX_SEQ, queueOf, serializeForRecovery, unprovedRetirements, type Replica } from "./replica/replica";
 import { readSpent } from "./replica/spent";
 import { hubFor, pumpBindingOf, replicaReading, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
@@ -481,8 +481,8 @@ describe("Reload from disk over a missing file's edits that include a resumed co
     stopOffers();
   });
 
-  /// A copy another page left of "hello\n" with "typed\n" appended, numbered 1 under `id` and not confirmed, its lock free.
-  function plantQueued(id: string): void {
+  /// A copy another page left of "hello\n" with "typed\n" appended, numbered 1 under `id` and not confirmed, its lock free; its lineage names `id` through `upTo`, so numbers past 1 are a run no queue carries.
+  function plantQueued(id: string, upTo = 1): void {
     const loaded = loadReplica({
       workspaceWindow: true, draft: false, editableText: true, content: "hello\n",
       authorityEpoch: L1, authorityVersion: 1, mtimeNs: "2000", maxEditableBytes: 2_097_152,
@@ -491,13 +491,13 @@ describe("Reload from disk over a missing file's edits that include a resumed co
     const at = { root: "/w", draft: false, part: PATH };
     localStorage.setItem(copyKey(at, id, null), encodeCopy({
       format: 2, kind: "replica", ...at, id, history: `h-${id}`, gen: 1, preds: [], writtenAt: Date.now(), lock: true,
-      lineage: [{ id, upTo: 1 }], unverifiedLost: [], copy,
+      lineage: [{ id, upTo }], unverifiedLost: [], copy,
     }));
   }
 
-  /// The tab loaded over "hello\n", which resumes the copy of `inherited`; the person types on; the file goes. The tab's own allocator.
-  async function resumedThenGone(inherited: string): Promise<string> {
-    plantQueued(inherited);
+  /// The tab loaded over "hello\n", which resumes the copy of `inherited` (its lineage through `upTo`); the person types on; the file goes. The tab's own allocator.
+  async function resumedThenGone(inherited: string, upTo = 1): Promise<string> {
+    plantQueued(inherited, upTo);
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     await settle();
@@ -550,7 +550,7 @@ describe("Reload from disk over a missing file's edits that include a resumed co
     }).toEqual({ text: "disk text\n", keptOld: true, spent: { own: 1, inherited: 1 }, writtenUnderLock: true });
   });
 
-  test("records nothing for an inherited run it cannot prove spent, and still proves the old allocator's numbers spent where the copy cannot be removed", async () => {
+  test("keeps owing an inherited run's spent record storage refuses, with its name held, and proves it once storage takes it, so the copy it cannot remove names no unspent run", async () => {
     const own = await resumedThenGone("x");
     const ownKey = (key: string) => key.startsWith(RECOVERY_PREFIX) && parseCopyKey(key)?.id === own && parseCopyKey(key)?.gen === null;
     const removeItem = Storage.prototype.removeItem;
@@ -558,20 +558,57 @@ describe("Reload from disk over a missing file's edits that include a resumed co
       if (ownKey(key)) throw new DOMException("refused", "InvalidStateError");
       removeItem.call(this, key);
     });
+    let full = true;
     const setItem = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
-      if (key === `${SPENT_PREFIX}x`) throw new DOMException("full", "QuotaExceededError");
+      if (full && key === `${SPENT_PREFIX}x`) throw new DOMException("full", "QuotaExceededError");
       setItem.call(this, key, value);
     });
 
     await reloadFromDisk();
-    const ownSpent = readSpent(own);
+    const owed = { spentX: readSpent("x").state, holderX: manager.holder(lockOf("x")) };
+    // Storage takes the record again from here on.
+    full = false;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    const old = storedCopies().filter((c) => c.id === own && c.protectedKey);
+    const covered = (client: string, seq: number) => {
+      const read = readSpent(client);
+      return read.state === "spent" && read.record.upTo >= seq;
+    };
 
     expect({
       text: hubFor(TAB)!.text(),
-      keptOld: storedCopies().some((c) => c.id === own && c.protectedKey),
-      spent: { own: ownSpent.state === "spent" ? ownSpent.record.upTo : ownSpent.state, inherited: readSpent("x").state },
-    }).toEqual({ text: "disk text\n", keptOld: true, spent: { own: 1, inherited: "absent" } });
+      owed,
+      spentX: readSpent("x").state,
+      oldCopies: old.length,
+      unspent: old.flatMap((c) => c.queue ?? []).filter(([client, seq]) => !covered(client, seq)),
+    }).toEqual({ text: "disk text\n", owed: { spentX: "absent", holderX: "this-window" }, spentX: "spent", oldCopies: 1, unspent: [] });
+  });
+
+  test("proves an inherited run spent through the highest number its copy's lineage retired, past its queue", async () => {
+    // Storage refuses the record of `x` until the reload, so the retired run past the queue is still unproved when the reload throws it away.
+    let full = true;
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (full && key === `${SPENT_PREFIX}x`) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    const own = await resumedThenGone("x", 2);
+    const ownKey = (key: string) => key.startsWith(RECOVERY_PREFIX) && parseCopyKey(key)?.id === own && parseCopyKey(key)?.gen === null;
+    const removeItem = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+      if (ownKey(key)) throw new DOMException("refused", "InvalidStateError");
+      removeItem.call(this, key);
+    });
+    const retired = unprovedRetirements(hubFor(TAB)!.replica());
+    full = false;
+
+    await reloadFromDisk();
+    const spent = readSpent("x");
+
+    expect({ retired, text: hubFor(TAB)!.text(), spentX: spent.state === "spent" ? spent.record.upTo : spent.state })
+      .toEqual({ retired: [{ id: "x", upTo: 2 }], text: "disk text\n", spentX: 2 });
   });
 });
 

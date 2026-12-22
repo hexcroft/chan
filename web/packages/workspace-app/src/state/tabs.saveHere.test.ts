@@ -11,6 +11,7 @@ await vi.hoisted(async () => {
   Object.defineProperty(globalThis.navigator, "locks", { value: { request: inner.request, query: inner.query }, configurable: true });
 });
 
+import { ChangeSet } from "@codemirror/state";
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { settleLocks } from "../__tests__/fakeLocks";
@@ -18,20 +19,23 @@ import { settleLocks } from "../__tests__/fakeLocks";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { hello, L2, peerEntry, resume, snapshot } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, turns, type DocSocket } from "../__tests__/replicaSync";
+import { hello, L1, L2, peerEntry, resume, snapshot } from "../__tests__/replicaPump";
+import { answer, blank, CAP, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, turns, type DocSocket } from "../__tests__/replicaSync";
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
-import { RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
+import { copyKey, encodeCopy, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, copyStatus, installRecoveryCopies } from "./recoveryCopies.svelte";
+import { installRecoveryOffers } from "./recoveryOffers.svelte";
 import type { Mirror } from "./replica/mirror";
+import { applyLocalTransaction, loadReplica, queueOf, serializeForRecovery } from "./replica/replica";
 import { hubFor, replicaReadingOf, replicaRisks, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
+  ownMoveIsOut,
   registerPendingEditFlush,
   rekeyTabsForRename,
   reloadTabFromDisk,
@@ -648,7 +652,7 @@ describe.each([
       });
   });
 
-  /// The tab moves on while the read of its path is out: a reload of it, which finds no file either, or a rename away and back, after which the path names the file the second rename moved there. The loads it ran.
+  /// The tab moves on while the read of its path is out: a reload of it, which finds no file either; a rename away and back, after which the path names the file the second rename moved there; or a move this page asked for, which takes the file from the path. The loads it ran.
   const movesOn = {
     "began another load": async () => {
       await reloadTabFromDisk(TAB);
@@ -659,6 +663,11 @@ describe.each([
       rekeyTabsForRename("notes/b.md", PATH);
       return 0;
     },
+    "is leaving its path by a move of this page": async () => {
+      ownMoveIsOut([PATH], true);
+      stops.push(() => ownMoveIsOut([PATH], false));
+      return 0;
+    },
   } as const;
 
   test.each([
@@ -666,6 +675,7 @@ describe.each([
     ["finds no file", "began another load"],
     ["finds a file", "was renamed away and back"],
     ["finds no file", "was renamed away and back"],
+    ["finds no file", "is leaving its path by a move of this page"],
   ] as const)("whose read of the path %s only after the tab %s changes nothing", async (found, moved) => {
     const { hub, client } = await missing();
     vi.spyOn(api, "create").mockRejectedValue(error());
@@ -726,5 +736,77 @@ describe("Save here of a gone file after a create whose answer was lost", () => 
         missing: false,
         text: "hello!\n",
       });
+  });
+});
+
+describe("the load that verifies a Save here, with the copies left at the path offered", () => {
+  let stopOffers: () => void = () => {};
+  beforeEach(() => {
+    stopOffers = installRecoveryOffers();
+  });
+  afterEach(() => {
+    stopOffers();
+  });
+
+  /// The offers' sweep, its lock answers and the pump's dial, each a few turns apart.
+  async function settleSweep(): Promise<void> {
+    for (let i = 0; i < 3; i += 1) await settle();
+  }
+
+  /// A copy another page left of `base` as the server holds it at version 1 of `epoch`, with "X" typed at its start and not confirmed, under its protected key, its lock free. Its key.
+  function plantForeign(base: string, epoch: string): string {
+    let r = loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: base, authorityEpoch: epoch, authorityVersion: 1, mtimeNs: "2000", maxEditableBytes: CAP,
+    }, "foreign");
+    r = applyLocalTransaction(r, ChangeSet.of({ from: 0, insert: "X" }, base.length)).replica;
+    const at = { root: "/w", draft: false, part: PATH };
+    const key = copyKey(at, "foreign", null);
+    localStorage.setItem(key, encodeCopy({
+      format: 2, kind: "replica", ...at, id: "foreign", history: "h-foreign", gen: 1, preds: [], writtenAt: Date.now(), lock: true,
+      lineage: [{ id: "foreign", upTo: 1 }], unverifiedLost: [], copy: serializeForRecovery(r),
+    }));
+    return key;
+  }
+
+  // A guard: the sweep is live here, so the reservation below is what keeps the copy out.
+  test("a plain reload of a clean tab resumes the free copy another page left", async () => {
+    await load(TAB, "hello\n");
+    await settleSweep();
+    goLive();
+    await settleSweep();
+    plantForeign("hello\n", L1);
+
+    await load(TAB, "hello\n");
+    await settleSweep();
+
+    expect({ text: hubFor(TAB)!.text(), queue: queueOf(hubFor(TAB)!.replica()).map((u) => [u.client, u.seq]) })
+      .toEqual({ text: "Xhello\n", queue: [["foreign", 1]] });
+  });
+
+  test("resumes no copy left at the path, keeps T and still verifies, and the copy stays", async () => {
+    await load(TAB, "hello\n");
+    await settleSweep();
+    goLive();
+    await settleSweep();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await settleSweep();
+    lastDocSocket().deliver({ type: "removed" });
+    await settleSweep();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    fileHolds("hello!\n");
+    const key = plantForeign("hello!\n", L2);
+
+    const saving = saveMissingReplicaHere(TAB);
+    await settleSweep();
+    const result = await saving;
+    await settleSweep();
+
+    expect({
+      result,
+      text: hubFor(TAB)!.text(),
+      verifying: replicaReadingOf(readTab(TAB)!)?.verifying,
+      queue: queueOf(hubFor(TAB)!.replica()).map((u) => [u.client, u.seq]),
+      planted: localStorage.getItem(key) !== null,
+    }).toEqual({ result: { kind: "verified" }, text: "hello!\n", verifying: true, queue: [], planted: true });
   });
 });

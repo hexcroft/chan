@@ -4196,7 +4196,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// `verify` reserves the load to verify the file at a Save here's path: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran, and tells `verify.read` whether the file it read holds T. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it.
 ///
-/// A replacement the person chose throws away what the pump before had not confirmed. Its own allocator's numbers are proved spent by the lease's commit where its copy cannot be removed (`AllocatorLease.commit`); the runs it carried under other ids (a resumed copy's) are proved spent under their names just before that commit, while the lifetime still holds them, since a copy that stays names them too. A run of those that cannot be proved gets no record.
+/// A replacement the person chose throws away what the pump before had not confirmed. The lease's commit is told of it (`AllocatorLease.commit`): its own allocator's numbers, proved spent where its copy cannot be removed, and the runs it carried under other ids (a resumed copy's), whose spent records are proved under the names the lifetime holds, and owed, with each name kept, until storage takes them.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4404,13 +4404,9 @@ async function loadTabContent(
       });
     } finally {
       if (lease !== null) {
-        if ((doc === "created" || doc === "reseeded") && pumpBindingOf(t)?.version === loadVersion) {
-          // The inherited runs the install threw away are proved spent while the lifetime still holds their names, which the commit may let go: the old copy names them too, and may stay where it cannot be removed. One that cannot be proved is recorded as nothing, and its copy is left to the commit as any other.
-          for (const s of inherited) proveSpentHeld(t.tabLifetimeId, s.id, s.upTo);
-          lease.commit(thrownAway);
-        } else {
-          lease.cancel();
-        }
+        // The inherited runs the install threw away go to the commit with the allocator's own: a copy that stays names them too.
+        if ((doc === "created" || doc === "reseeded") && pumpBindingOf(t)?.version === loadVersion) lease.commit(thrownAway, inherited);
+        else lease.cancel();
       }
     }
     if (doc === "busy") {
@@ -12329,7 +12325,7 @@ function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
 
 /// Saves T, the text a pumped tab holds, at the tab's own path whose file is gone: one exclusive create carrying all of T, never a write over the files route, never tried again. One per tab life at a time, counted as a write a close waits for (`writesOut`).
 ///
-/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A refusal of any kind (409, 413, an unknown outcome, a failure) keeps the tab, its text and its copy as they were.
+/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A create refused as too large (413) or failed keeps the tab, its text and its copy as they were; one refused because the name is taken (409), or whose answer was lost, reads the path as below.
 ///
 /// On 201 the file is read back whole. Where that read fails or the tab cannot reload from it, the outcome says the file was created and the tab kept its text (`not-loaded`), never that nothing was written. The tab otherwise reloads from it with its text kept, under a load reserved to verify it (`loadTabContent`'s `verify`): the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. What the reload's own read finds decides the outcome: where it found other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
 ///

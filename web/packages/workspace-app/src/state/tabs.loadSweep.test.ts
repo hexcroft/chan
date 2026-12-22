@@ -234,6 +234,33 @@ describe("a pumped load sweeps the copies at its path before its pump dials", ()
     expect({ afterSweep, sockets: docSockets.length, loading: readTab(TAB)!.loading }).toEqual({ afterSweep: 0, sockets: 1, loading: false });
   });
 
+  test("a load that begins while an earlier load still sweeps, left to start its pump, keeps that pump undialed while it reads", async () => {
+    resetLayout([blank(TAB)]);
+    const first = reload("one\n");
+    await settle();
+    vi.spyOn(api, "readStream").mockRejectedValue(new Error("connection reset"));
+    await reloadTabFromDisk(TAB);
+    await settle();
+    let failRead = (): void => {};
+    vi.spyOn(api, "readStream").mockReturnValue(new Promise((_, reject) => (failRead = () => reject(new Error("connection reset")))));
+    const third = reloadTabFromDisk(TAB);
+    await settle();
+
+    sweeps.runs[0]?.end();
+    await first;
+    await settle();
+    const whileReading = { sockets: docSockets.length, loading: readTab(TAB)!.loading };
+    failRead();
+    await third;
+    await settle();
+
+    expect({ whileReading, sockets: docSockets.length, loading: readTab(TAB)!.loading }).toEqual({
+      whileReading: { sockets: 0, loading: true },
+      sockets: 1,
+      loading: false,
+    });
+  });
+
   test("a load that verifies a Save here takes its turn reserved to verify, and a Reload an ordinary one", async () => {
     resetLayout([blank(TAB)]);
     const loading = reload("hello\n");
