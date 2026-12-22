@@ -821,14 +821,70 @@ test("a held frame the page's source sent before a cut from the other direction 
 
 test("an armed frame queued behind a source cut fails its rule", async (t) => {
   const { proxy, dial } = await scriptedRig(t);
+  // The held first frame keeps the cut queued until every frame behind it has
+  // reached its rule, however the frames were batched on the wire.
+  const first = proxy.armFrame({ id: "first", path: "a.md", direction: "server->client", type: "first" });
   proxy.armFrame({ id: "cut", path: "a.md", direction: "server->client", type: "second", action: "disconnect", side: "upstream" });
   const drop = proxy.armFrame({ id: "drop", path: "a.md", direction: "server->client", type: "third", action: "drop" });
   const { peer } = await dial();
-  for (const type of ["second", "third"]) peer.send(JSON.stringify({ type }));
+  for (const type of ["first", "second", "third"]) peer.send(JSON.stringify({ type }));
   await drop.waitForHit(1);
+  first.releaseOne();
   await proxy.waitFor((e) => (e.event === "discard" || e.event === "drop") && e.type === "third");
   const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
   assert.deepEqual(problems?.map((p) => [p.code, p.rule, p.reasons]), [["ARM_FAILED", "drop", ["SOURCE_CUT"]]]);
+});
+
+for (const [settle, expected] of [["release", [["ARM_FAILED", "late", ["SOURCE_CUT"]]]], ["dropHeld", undefined]]) {
+  test(`a hold behind a cut of its own source fails its rule when released, not when dropped (${settle})`, async (t) => {
+    const { proxy, dial } = await scriptedRig(t);
+    const first = proxy.armFrame({ id: "first", path: "a.md", direction: "server->client", type: "first" });
+    proxy.armFrame({ id: "cut", path: "a.md", direction: "server->client", type: "second", action: "disconnect", side: "upstream" });
+    const late = proxy.armFrame({ id: "late", path: "a.md", direction: "server->client", type: "third" });
+    const { peer } = await dial();
+    for (const type of ["first", "second", "third"]) peer.send(JSON.stringify({ type }));
+    await late.waitForHeld(1);
+    first.releaseOne();
+    await proxy.waitFor((e) => e.event === "disconnect" && e.rule === "cut");
+    assert.equal(late[settle](), 1);
+    const outcome = await proxy.waitFor((e) => (e.event === "forward" || e.event === "discard") && e.type === "third");
+    assert.deepEqual([outcome.event, outcome.reason], ["discard", "source-cut"]);
+    const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+    assert.deepEqual(problems?.map((p) => [p.code, p.rule, p.reasons]), expected);
+  });
+}
+
+test("a hold released to a page that is gone fails its rule", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  const hold = proxy.armFrame({ id: "hold", path: "a.md", direction: "server->client", type: "updates" });
+  proxy.armFrame({ id: "cut", path: "a.md", direction: "client->server", type: "push", action: "disconnect", side: "client" });
+  const { client, peer, closed } = await dial();
+  peer.send(JSON.stringify({ type: "updates" }));
+  await hold.waitForHeld(1);
+  client.send(JSON.stringify({ type: "push" }));
+  await closed;
+  assert.equal(hold.release(), 1);
+  const outcome = await proxy.waitFor((e) => (e.event === "forward" || e.event === "discard") && e.type === "updates");
+  assert.deepEqual([outcome.event, outcome.reason], ["discard", "destination-gone"]);
+  const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+  assert.deepEqual(problems?.map((p) => [p.code, p.rule, p.reasons]), [["ARM_FAILED", "hold", ["DESTINATION_GONE"]]]);
+});
+
+test("a hold released but still queued when its connection ends fails its rule", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  const first = proxy.armFrame({ id: "first", path: "a.md", direction: "server->client", type: "first" });
+  const second = proxy.armFrame({ id: "second", path: "a.md", direction: "server->client", type: "second" });
+  const { client, peer } = await dial();
+  for (const type of ["first", "second"]) peer.send(JSON.stringify({ type }));
+  await second.waitForHeld(1);
+  assert.equal(second.release(), 1, "released, and queued behind the frame still held");
+  peer.close(1000);
+  client.close(1000);
+  await proxy.waitFor((e) => e.event === "retire");
+  assert.equal(first.heldCount, 0);
+  const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+  assert.deepEqual(problems?.map((p) => [p.code, p.rule, p.reasons ?? p.held]),
+    [["HELD_UNRELEASED", "first", 1], ["ARM_FAILED", "second", ["CONNECTION_CLOSED"]]]);
 });
 
 test("a disconnect before forwarding fails when the side it names is already gone", async (t) => {
@@ -868,6 +924,23 @@ for (const bound of ["messages", "bytes"]) {
     assert.deepEqual(proxy.errors().map((e) => e.code), ["QUEUE_LIMIT"]);
   });
 }
+
+test("a hold released into a write that fails fails its rule", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  const hold = proxy.armFrame({ id: "hold", path: "a.md", direction: "server->client", type: "updates" });
+  const { client, peer } = await dial();
+  client.pause();
+  peer.send(bigFrame("updates", BIG), { binary: false });
+  await hold.waitForHeld(1);
+  assert.equal(hold.release(), 1);
+  await sleep(50);
+  assert.ok(!proxy.trace().some((e) => e.event === "forward"), "the released frame is still being written");
+  client._socket.resetAndDestroy();
+  const outcome = await proxy.waitFor((e) => (e.event === "forward" || e.event === "discard") && e.type === "updates");
+  assert.deepEqual([outcome.event, outcome.reason], ["discard", "send-failed"]);
+  const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+  assert.deepEqual(problems?.map((p) => [p.code, p.rule, p.reasons]), [["ARM_FAILED", "hold", ["SEND_FAILED"]]]);
+});
 
 test("a write that fails is discarded, never recorded as forwarded, and fails its rule", async (t) => {
   const { proxy, dial } = await scriptedRig(t);
@@ -917,6 +990,70 @@ test("a classic file write cut short is still counted and checked against forbid
   assert.deepEqual(verdicts(proxy), [[], ["FORBIDDEN_REQUEST"]]);
 });
 
+/** Write one raw request head to the proxy and resolve its status line, empty when none came within a second. */
+async function statusLine(port, head) {
+  const socket = net.connect(port, "127.0.0.1");
+  socket.on("error", () => {});
+  socket.setTimeout(1000, () => socket.destroy());
+  await once(socket, "connect");
+  socket.write(head);
+  const chunks = [];
+  socket.on("data", (chunk) => chunks.push(chunk));
+  await once(socket, "close");
+  return Buffer.concat(chunks).toString().split("\r\n")[0];
+}
+const UPGRADE = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+test("a target outside origin-form is refused before any rule, record or forbid sees it", async (t) => {
+  const seen = [];
+  const { proxy, server, targetUrl } = await scriptedRig(t, (req, res) => { seen.push(req.url); res.end("ok"); });
+  server.prependListener("upgrade", (req) => seen.push(req.url));
+  proxy.forbid({ id: "no-put", method: "PUT", path: "a.md" });
+  const hold = proxy.armHttp({ id: "hold", method: "PUT", route: "fs", path: "a.md", action: "holdRequest" });
+  const port = Number(new URL(proxy.url).port);
+  const host = new URL(targetUrl).host;
+  const targets = [
+    "//api/fs/a.md", // the first segment would be read as a host
+    `//${host}/api/fs/a.md`, // scheme-relative, even naming the server itself
+    "/\\example.invalid/api/fs/a.md", // URL parsing reads a backslash as a slash
+    `${targetUrl}/api/fs/a.md`, // absolute-form, even naming the server itself
+    "http://example.invalid/api/fs/a.md",
+    "*",
+  ];
+  const lines = [];
+  for (const target of targets) {
+    lines.push(await statusLine(port, `PUT ${target} HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi`));
+  }
+  lines.push(await statusLine(port, `GET //${host}/api/doc/ws?path=a.md HTTP/1.1\r\nHost: x\r\n${UPGRADE}\r\n`));
+  assert.deepEqual(lines, Array(targets.length + 1).fill("HTTP/1.1 400 Bad Request"));
+  assert.deepEqual(proxy.errors().map((e) => e.code), Array(targets.length + 1).fill("BAD_TARGET"));
+  assert.deepEqual(seen, [], "nothing reached the server");
+  assert.deepEqual(proxy.httpRecords(), []);
+  assert.equal(proxy.putCount("a.md"), 0);
+  assert.equal(hold.hits, 0);
+  assert.ok(!proxy.trace().some((e) => e.event === "connection" || e.event === "forbidden"));
+});
+
+test("a request is forwarded with the target its rules matched, not the raw one", async (t) => {
+  const seen = [];
+  const { proxy, server } = await scriptedRig(t, (req, res) => { seen.push(req.url); res.end("ok"); });
+  server.prependListener("upgrade", (req) => seen.push(req.url));
+  const port = Number(new URL(proxy.url).port);
+  const file = await statusLine(port, "GET /x/../api/fs/a.md?q=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  const page = await statusLine(port, "GET /x/../static/app.css HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  const raw = net.connect(port, "127.0.0.1");
+  raw.on("error", () => {});
+  await once(raw, "connect");
+  raw.write(`GET /x/../events?k=1 HTTP/1.1\r\nHost: x\r\n${UPGRADE}\r\n`);
+  await proxy.waitFor((e) => e.event === "upgrade-passthrough");
+  await once(raw, "data");
+  raw.destroy();
+  assert.deepEqual([file, page], ["HTTP/1.1 200 OK", "HTTP/1.1 200 OK"]);
+  assert.deepEqual(seen, ["/api/fs/a.md?q=1", "/static/app.css", "/events?k=1"]);
+  assert.deepEqual(proxy.httpRecords().map((r) => [r.method, r.route, r.path]), [["GET", "fs", "a.md"]]);
+});
+
 test("a request target that does not parse is refused without taking the proxy process down", async () => {
   // In a child process: an uncaught throw in a listener would end the process.
   const module = JSON.stringify(new URL("./doc-hold-proxy.mjs", import.meta.url).href);
@@ -925,7 +1062,12 @@ test("a request target that does not parse is refused without taking the proxy p
     import net from "node:net";
     import { once } from "node:events";
     const { startDocHoldProxy } = await import(${module});
+    const seen = [];
     const server = http.createServer((_req, res) => res.end("ok"));
+    server.on("upgrade", (req, s) => {
+      seen.push(req.url);
+      s.end("HTTP/1.1 404 Not Found\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n");
+    });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const proxy = await startDocHoldProxy({ targetUrl: "http://127.0.0.1:" + server.address().port });
@@ -941,13 +1083,18 @@ test("a request target that does not parse is refused without taking the proxy p
       return Buffer.concat(chunks).toString().split("\\r\\n")[0];
     }
     const plain = await first("GET // HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
-    const upgrade = await first("GET //?t=x HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n" +
-      "Sec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n");
+    const ws = (target) => first("GET " + target + " HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\n" +
+      "Upgrade: websocket\\r\\nSec-WebSocket-Version: 13\\r\\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\\r\\n\\r\\n");
+    const upgrade = await ws("//?t=x");
+    // Neither raw target makes a valid upstream socket URL; a throw in the
+    // upgrade listener would end the process.
+    const absolute = await ws("http://example.invalid/api/doc/ws?path=a.md");
+    const fragment = await ws("/api/doc/ws?path=a.md#f");
     const after = await new Promise((resolve) => http.get(proxy.url + "/static/app.css", { agent: false }, (res) => {
       res.resume();
       res.on("end", () => resolve(res.statusCode));
     }).on("error", () => resolve(null)));
-    console.log(JSON.stringify({ plain, upgrade, after, errors: proxy.errors().map((e) => e.code) }));
+    console.log(JSON.stringify({ plain, upgrade, absolute, fragment, after, seen, errors: proxy.errors().map((e) => e.code) }));
     await proxy.close();
     process.exit(0);
   `;
@@ -957,6 +1104,8 @@ test("a request target that does not parse is refused without taking the proxy p
   });
   assert.equal(result.code, 0, "the proxy process survived");
   assert.deepEqual(JSON.parse(result.stdout), {
-    plain: "HTTP/1.1 400 Bad Request", upgrade: "HTTP/1.1 400 Bad Request", after: 200, errors: ["BAD_TARGET", "BAD_TARGET"],
+    plain: "HTTP/1.1 400 Bad Request", upgrade: "HTTP/1.1 400 Bad Request", absolute: "HTTP/1.1 400 Bad Request",
+    fragment: "HTTP/1.1 404 Not Found", after: 200, seen: ["/api/doc/ws?path=a.md"],
+    errors: ["BAD_TARGET", "BAD_TARGET", "BAD_TARGET"],
   });
 });
