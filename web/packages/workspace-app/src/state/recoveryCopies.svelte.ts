@@ -942,7 +942,7 @@ function startLifetime(tab: FileTab): Lifetime {
   return l;
 }
 
-/// Gives up every name `l` holds or asks for: its allocator, the allocators it retired, the names it took, the names an escape set aside.
+/// Gives up every name `l` holds or asks for: its allocator, the allocators it retired, the names it took, the names an escape set aside. A name it took is left with no hold or request, so a caller still holding that want (a settle's proof pass, when a proof's listener ended the lifetime) reads it as not held.
 function releaseNames(l: Lifetime): void {
   l.take?.abort();
   l.take = null;
@@ -953,6 +953,8 @@ function releaseNames(l: Lifetime): void {
   for (const w of l.wants.values()) {
     w.take?.abort();
     w.hold?.release();
+    w.hold = null;
+    w.take = null;
   }
   l.wants.clear();
   l.waiting.clear();
@@ -1394,15 +1396,18 @@ function fireGranted(l: Lifetime): void {
   }
 }
 
-/// Drops the loss evidence and the records no longer owed (`dropSettledLost`), and proves the records still owed under names held. Then it gives back each name that owes no record, for a lost run or one a reload threw away (`owedRuns`), and that the tab's replica does not act under, held or still asked for, whoever waits for it: a request for a name nothing needs any more would only keep the names behind it from their turn, and a caller that needs the name later asks again. With no replica to say what acts, a name a caller waits for is kept. Then it asks for the next name wanted. The proofs come before the names are given back because nothing settles the names again where a proof leaves the tab nothing to store: a name whose record this turn proved goes in this turn, and the name behind it is asked for.
+/// Drops the loss evidence and the records no longer owed (`dropSettledLost`), and proves the records still owed under names held. Then it gives back each name that owes no record, for a lost run or one a reload threw away (`owedRuns`), and that the tab's replica does not act under, held or still asked for, whoever waits for it: a request for a name nothing needs any more would only keep the names behind it from their turn, and a caller that needs the name later asks again. With no replica to say what acts, a name a caller waits for is kept. Then it asks for the next name wanted. The proofs come before the names are given back because nothing settles the names again where a proof leaves the tab nothing to store: a name whose record this turn proved goes in this turn, and the name behind it is asked for. A proof stores the tab's copy and tells the lifetime's listeners of it, so the proofs stop at the first after which the lifetime ended, a doubt was armed or the lock manager failed: no later record is written under a hold given back, in doubt or no longer provable. Those still owed wait for the doubt's end; after a failed manager or the lifetime's end, the tab's copies keep naming their loss.
 function settleWants(l: Lifetime): void {
   if (l.ended || l.wants.size === 0) return;
   const r = replicaOfLifetime(l);
   if (r !== null) dropSettledLost(l, r);
   if (!doubtArmed() && pageLockManager() !== null) {
     // A record owed for a resumed claim's id is proved under the hold the lifetime keeps for it.
-    for (const w of [...l.wants.values()]) if (w.record && (w.hold !== null || heldBy(l, w.id))) proveLost(l, w);
-    // A proof stores the tab's copy and tells the lifetime's listeners of it: one of them may have ended the lifetime.
+    for (const w of [...l.wants.values()]) {
+      if (!(w.record && (w.hold !== null || heldBy(l, w.id)))) continue;
+      proveLost(l, w);
+      if (l.ended || doubtArmed() || pageLockManager() === null) break;
+    }
     if (l.ended) return;
   }
   // Read after the proofs: the store one of them triggered may have moved the replica.
@@ -1450,7 +1455,8 @@ function advanceWants(l: Lifetime): void {
     },
     () => {
       if (next.take === take) next.take = null;
-      tick(l.id);
+      // The lifetime's end withdraws the request, and its rejection lands after the end dropped the lifetime's status.
+      if (!l.ended) tick(l.id);
     },
   );
 }
