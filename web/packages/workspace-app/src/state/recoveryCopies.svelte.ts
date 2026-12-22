@@ -59,7 +59,7 @@ import {
   unprovedRetirements,
   type Replica,
 } from "./replica/replica";
-import { SPENT_TTL_MS, spentRecords, writeSpent } from "./replica/spent";
+import { readSpent, SPENT_TTL_MS, spentRecords, writeSpent } from "./replica/spent";
 import type { FileTab } from "./tabs.svelte";
 import { windowCaps } from "./windowCaps";
 import { workspace } from "./workspace.svelte";
@@ -436,8 +436,10 @@ interface Lifetime {
   idState: "pending" | "held" | "nolock";
   hold: Hold | null;
   take: AbortController | null;
-  /// Allocators this lifetime moved off, each with the hold it still keeps (null in a page without Web Locks): kept while a protected key of its is owned or the replica still acts under it.
+  /// Allocators this lifetime moved off, and the ids of copies it resumed under a claim, each with the hold it still keeps (null in a page without Web Locks): kept while a protected key of its is owned or the replica still acts under it.
   retired: Map<string, Hold | null>;
+  /// The ids in `retired` that are a resumed claim's, which `releaseName` may give back.
+  claimed: Set<string>;
   /// Callers of `wantName` for the allocator or a retired allocator, by id.
   waiting: Map<string, Array<() => void>>;
   /// Names taken through `wantName` or for a lost id's record, in request order.
@@ -735,6 +737,7 @@ function settleRetired(l: Lifetime): void {
     if (acting?.has(id) || ownsProtectedOf(l, id)) continue;
     hold?.release();
     l.retired.delete(id);
+    l.claimed.delete(id);
     l.waiting.delete(id);
     l.ids.delete(id);
   }
@@ -851,6 +854,7 @@ function startLifetime(tab: FileTab): Lifetime {
     hold: null,
     take: null,
     retired: new Map(),
+    claimed: new Set(),
     waiting: new Map(),
     wants: new Map(),
     ids: new Set(),
@@ -911,6 +915,7 @@ function releaseNames(l: Lifetime): void {
   l.hold = null;
   for (const hold of l.retired.values()) hold?.release();
   l.retired.clear();
+  l.claimed.clear();
   for (const w of l.wants.values()) {
     w.take?.abort();
     w.hold?.release();
@@ -1205,11 +1210,20 @@ export function wantName(lifetime: string, id: string, granted: () => void): voi
   else settleWants(l);
 }
 
-/// Gives `id` back for the tab of `lifetime`, or withdraws its request; a lost id whose spent record is still to prove stays wanted for that.
+/// Gives `id` back for the tab of `lifetime`, or withdraws its request; a lost id whose spent record is still to prove stays wanted for that. A resumed claim's hold goes too, its key left to whoever takes the id next and named by every later copy until it is seen gone.
 export function releaseName(lifetime: string, id: string): void {
   const l = lifetimes.get(lifetime);
   if (l === undefined) return;
   l.waiting.delete(id);
+  if (l.claimed.has(id) && l.retired.has(id)) {
+    keysToPreds(l, id);
+    l.retired.get(id)?.release();
+    l.retired.delete(id);
+    l.claimed.delete(id);
+    l.ids.delete(id);
+    tick(l.id);
+    return;
+  }
   const w = l.wants.get(id);
   if (w === undefined) return;
   w.granted = [];
@@ -1252,7 +1266,8 @@ function settleWants(l: Lifetime): void {
     tick(l.id);
   }
   if (!doubtArmed() && pageLockManager() !== null) {
-    for (const w of [...l.wants.values()]) if (w.record && w.hold !== null) proveLost(l, w);
+    // A record owed for a resumed claim's id is proved under the hold the lifetime keeps for it.
+    for (const w of [...l.wants.values()]) if (w.record && (w.hold !== null || heldBy(l, w.id))) proveLost(l, w);
   }
   advanceWants(l);
 }
@@ -1263,7 +1278,7 @@ function advanceWants(l: Lifetime): void {
   if (l.ended || locks === null || doubtArmed()) return;
   const wants = [...l.wants.values()];
   if (wants.some((w) => w.take !== null || w.hold !== null)) return;
-  const next = wants.find((w) => w.record || w.granted.length > 0);
+  const next = wants.find((w) => (w.record || w.granted.length > 0) && !heldBy(l, w.id));
   if (next === undefined) return;
   const take = new AbortController();
   next.take = take;
@@ -1326,6 +1341,57 @@ export function proveSpentHeld(lifetime: string, id: string, upTo: number): bool
   return written === "proved" || written === "unavailable";
 }
 
+/// The copy a claim resumed: the key it read under its hold, the generation and bytes it found there, and the loss evidence its envelope carried.
+export interface ClaimedSource {
+  readonly key: string;
+  readonly gen: number;
+  readonly value: string;
+  readonly unverifiedLost: readonly LostRef[];
+}
+
+/// The tab of `lifetime` resumed the copy of `id` it claimed: the lifetime keeps the claim's hold, so the page owns `id` for it (`ownsName`) and its pump attaches and pushes the inherited run under it, until no queued run, unproved retirement or attachment under `id` is left and its key is gone; `releaseName`, a loss and the lifetime's end let it go sooner.
+///
+/// With `source`, the claimed key is the lifetime's to remove under that hold, and only once a later write of its own is proved; every copy it writes names the key until it is seen gone. The loss evidence the claimed copy carried goes on in the lifetime's copies until each id's spent record is proved under its own grant, and every queued run it names, or whose spent record covers a queued number or cannot be read, is distrusted: the page that lost it may have sent it.
+export function adoptClaimHold(lifetime: string, id: string, hold: Hold, source: ClaimedSource | null = null): void {
+  const l = lifetimes.get(lifetime);
+  if (l === undefined || l.ended || noLock || id === l.copyId) {
+    hold.release();
+    return;
+  }
+  const prior = l.retired.get(id) ?? null;
+  if (prior !== null && prior !== hold) prior.release();
+  l.retired.set(id, hold);
+  l.claimed.add(id);
+  l.ids.add(id);
+  if (source !== null) l.owned.set(source.key, { gen: source.gen, value: source.value });
+  const tab = tabOf(l);
+  const bound = tab === null ? null : replicaOfTab(tab);
+  if (bound !== null) {
+    const r = bound.hub.replica();
+    const named = new Set(lineageOf(r).map((e) => e.id));
+    for (const lost of source?.unverifiedLost ?? []) {
+      if (!named.has(lost.id) || l.unverifiedLost.some((x) => x.id === lost.id)) continue;
+      l.unverifiedLost.push({ id: lost.id, key: lost.key, gen: lost.gen });
+      const w = l.wants.get(lost.id) ?? { id: lost.id, hold: null, take: null, granted: [], record: false };
+      w.record = true;
+      l.wants.set(lost.id, w);
+    }
+    const first = new Map<string, number>();
+    for (const u of queueOf(r)) if (!first.has(u.client)) first.set(u.client, u.seq);
+    const suspect = [...first].filter(([qid, seq]) => l.unverifiedLost.some((x) => x.id === qid) || spentCovers(qid, seq)).map(([qid]) => qid);
+    if (suspect.length > 0) bound.hub.applyStep(distrust(r, suspect));
+  }
+  tick(l.id);
+  fireGranted(l);
+  settleWants(l);
+}
+
+/// Whether storage says some number of `id` at or above `seq` was spent already, or cannot say.
+function spentCovers(id: string, seq: number): boolean {
+  const read = readSpent(id);
+  return read.state === "unreadable" || (read.state === "spent" && read.record.upTo >= seq);
+}
+
 const lostListeners = new Set<(names: ReadonlySet<string>) => void>();
 
 /// Listens for names the wake check found no longer this page's.
@@ -1350,6 +1416,7 @@ function loseNames(l: Lifetime, lost: ReadonlySet<string>): boolean {
   for (const id of [...l.retired.keys()]) {
     if (!lost.has(copyLockName(id))) continue;
     l.retired.delete(id);
+    l.claimed.delete(id);
     keysToPreds(l, id);
     lostIds.push(id);
   }
@@ -1439,6 +1506,7 @@ function onLockFailure(failure: LockManagerFailure): void {
     l.hold = null;
     for (const id of [...l.retired.keys()]) keysToPreds(l, id);
     l.retired.clear();
+    l.claimed.clear();
     l.wants.clear();
     l.waiting.clear();
     // A proof under the ended doubt or of a protected key proves nothing

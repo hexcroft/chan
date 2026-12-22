@@ -1332,10 +1332,11 @@ describe("Restore", () => {
   });
 
   // While a press waits on its confirmation, a reload decides its claim
-  // again on the key's new value, and a press of that offer applies it: the
-  // claim is answered, and the first press answers for an offer the page no
-  // longer shows.
-  test("a press confirmed after a later press of its claim's offer applied answers gone", async () => {
+  // again on the key's new value: a press of that offer meanwhile is turned
+  // away, since one Restore of a tab runs at a time; the first press, once
+  // confirmed, answers for an offer the page no longer shows; and a press
+  // after it applies the new value.
+  test("a press confirmed after its claim was decided again answers gone, and a press of the new offer after it applies", async () => {
     const key = plantUnchecked("q", "theirs");
     const b = await load();
     await seat(b);
@@ -1347,15 +1348,19 @@ describe("Restore", () => {
     tab(b).loading = false;
     await settle(b);
     const second = offers(b)[0]!;
-    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
-    const applied = await restore(b, second);
-    await settle(b);
+    const during = await restore(b, second);
     b.confirm.resolveConfirm(true);
     const answer = await pending;
     await settle(b);
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    const later = restore(b, second);
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const applied = await later;
+    await settle(b);
 
-    expect({ asked, second: second.text, applied, answer, content: tab(b).content, kept: stored(key)?.text }).toEqual({
-      asked: true, second: "theirs, rewritten", applied: "applied", answer: "gone", content: "theirs, rewritten", kept: "theirs, rewritten",
+    expect({ asked, second: second.text, during, answer, applied, content: tab(b).content, kept: stored(key)?.text }).toEqual({
+      asked: true, second: "theirs, rewritten", during: "busy", answer: "gone", applied: "applied", content: "theirs, rewritten", kept: "theirs, rewritten",
     });
   });
 
@@ -1474,35 +1479,30 @@ describe("Restore", () => {
     });
   });
 
-  // Two presses of one claimed offer whose lineage takes wait in turn: the
-  // first applies while the second waits, and the second, granted after,
-  // answers gone for an offer its claim already answered, with no decision
-  // again between them.
-  test("a press whose lineage take waits while an earlier press of the same claimed offer applies answers gone", async () => {
+  // A second press while the first one's lineage take waits is turned away
+  // at once, asking for no name, and the first applies once granted.
+  test("a press while an earlier press of the same tab waits on a lineage take answers busy and asks for nothing", async () => {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }, { id: "c", upTo: 1 }] });
     const b = await load();
     let grantC!: () => void;
     b.faults.late = { names: (n) => n === name("c"), until: new Promise<void>((resolve) => (grantC = resolve)) };
     await seat(b);
     const offer = offers(b)[0]!;
-    // The first press takes a and waits on c; the second then waits on a.
+    // The first press takes a and waits on c.
     const first = restore(b, offer);
     await settle(b);
-    let grantA!: () => void;
-    b.faults.late = { names: (n) => n === name("a"), until: new Promise<void>((resolve) => (grantA = resolve)) };
-    const second = restore(b, offer);
+    const asksBefore = asks(b, "a") + asks(b, "c");
+    const answer = await restore(b, offer);
+    const asksAfter = asks(b, "a") + asks(b, "c");
     await settle(b);
     // The tab's own copy cannot be stored, so the applied claim stays, answered.
     writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
     grantC();
     const applied = await first;
     await settle(b);
-    grantA();
-    const answer = await second;
-    await settle(b);
 
-    expect({ applied, answer, content: tab(b).content, kept: stored(key)?.text, offers: shown(b) }).toEqual({
-      applied: "applied", answer: "gone", content: "theirs", kept: "theirs", offers: [],
+    expect({ applied, answer, asked: asksAfter - asksBefore, content: tab(b).content, kept: stored(key)?.text, offers: shown(b) }).toEqual({
+      applied: "applied", answer: "busy", asked: 0, content: "theirs", kept: "theirs", offers: [],
     });
   });
 

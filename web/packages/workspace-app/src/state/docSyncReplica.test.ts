@@ -432,6 +432,21 @@ describe("a pumped tab takes no whole-text write", () => {
       .toEqual({ end: "kept", text: "hello\n", content: "hello\n", client, pump: true });
   });
 
+  // A reseed the hub refused let its pump go and left it holding the tab: its base is still the server's word, never the tab's fields.
+  test("nor does such an install over a hub a pump held once and no longer holds", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await pumped();
+    const client = hub.replica().clientId;
+    vi.spyOn(hub, "install").mockReturnValueOnce("refused");
+    await load(TAB, "disk text\n");
+    const unbound = { hub: tabDocFor(TAB) === hub, pump: pumpFor(TAB) === undefined };
+
+    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+
+    expect({ unbound, end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
+      .toEqual({ unbound: { hub: true, pump: true }, end: "kept", text: "hello\n", content: "hello\n", client });
+  });
+
   // A guard: with replica sync off the classic save path is as it was.
   test("a classic hub tab still autosaves over the files route", async () => {
     localStorage.removeItem("chan.replica.sync");

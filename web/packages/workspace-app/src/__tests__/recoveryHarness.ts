@@ -91,6 +91,8 @@ export type ReplicaModule = typeof import("../state/replica/replica");
 export type MirrorModule = typeof import("../state/replica/mirror");
 export type SvelteModule = typeof import("svelte");
 export type ReactivityModule = typeof import("svelte/reactivity");
+export type SyncDoubles = typeof import("./replicaSync");
+export type ClientModule = typeof import("../api/client");
 
 export interface Page {
   readonly id: string;
@@ -106,6 +108,10 @@ export interface Page {
   readonly mirror: MirrorModule;
   readonly svelte: SvelteModule;
   readonly reactivity: ReactivityModule;
+  /// The page's own api client, whose `readStream` a test stubs for a load.
+  readonly client: ClientModule;
+  /// With `sync`, the page's own socket doubles and load helpers (`docSockets`, `load`, `goLive`, `land`), installed through the page's own transport; null otherwise.
+  readonly sync: SyncDoubles | null;
   readonly win: PageWindow;
   readonly doc: PageDocument;
   readonly locks: LockRecord;
@@ -127,6 +133,8 @@ export interface PageOptions {
   root?: string | null;
   /// Whether `openPage` installs the registry and the offers.
   install?: boolean;
+  /// Loads pumped: replica sync on (`chan.replica` and `chan.replica.sync`), the sync module loaded in the page's module graph so a load binds a pump, and the page's document sockets recorded (`Page.sync`).
+  sync?: boolean;
 }
 
 const open: Page[] = [];
@@ -151,6 +159,15 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
   const replica = await import("../state/replica/replica");
   const mirror = await import("../state/replica/mirror");
   const reactivity = await import("svelte/reactivity");
+  const client = await import("../api/client");
+  let sync: SyncDoubles | null = null;
+  if (options.sync === true) {
+    localStorage.setItem("chan.replica", "1");
+    localStorage.setItem("chan.replica.sync", "1");
+    await import("../state/docSyncReplica.svelte");
+    sync = await import("./replicaSync");
+    sync.installDocSockets();
+  }
   const root = options.root === undefined ? ROOT : options.root;
   workspace.workspace.info = root === null ? null : ({ root, label: "w" } as never);
   const doc = new PageDocument();
@@ -169,6 +186,8 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
     mirror,
     svelte,
     reactivity,
+    client,
+    sync,
     win,
     doc,
     locks: record,
@@ -181,6 +200,7 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
     close() {
       for (const stop of stops.splice(0).reverse()) stop();
       harness.resetLayout([]);
+      if (sync !== null) tabDocs.resetTabDocsForTests();
       svelte.flushSync();
     },
   };

@@ -83,7 +83,9 @@ import { reportUncertainOutcome } from "./mutationReport";
 import {
   configureTabDocs,
   hubFor,
+  hubWasPumped,
   installTabDoc,
+  loadMayBePumped,
   loadsPumped,
   pumpBindingOf,
   pumpFor,
@@ -94,11 +96,14 @@ import {
   replicaOf,
   replicaReadingOf,
   replicaRisks,
+  resumeTabDoc,
   retireTabDoc,
   startReplicaSync,
   unconfirmedUnderAllocator,
   type ReplicaRisk,
 } from "./tabDocs.svelte";
+import { beginLoadSlot, endLoadSlot, sweepAtInstall, type InstallSweep, type LoadSlot } from "./recoveryOffers.svelte";
+import { queueOf, restoreFromRecovery, unprovedRetirements, type Replica } from "./replica/replica";
 import {
   clearCaretsUnder,
   readCaret,
@@ -4153,6 +4158,8 @@ function fileBackUnderText(t: FileTab, path: string): void {
 /// `keepsReplaced` says the person was told the text this load replaces stays available as a recovery copy. The tab's own copy belongs to its lifetime, which removes it once the tab holds the file's text, so the install waits on a copy no lifetime owns (`retainCopy`), proved stored just before it. Where none can be proved the load installs nothing and the tab keeps its text ("kept").
 ///
 /// A load the person did not choose over the tab's text (no `askedOver`, `replacesOnlyCopy`, re-open or `chosen`) does not make a pump the writer of a tab that holds classic unsaved text: it ends "edited", with the text stored and kept (`installTabDoc`). `chosen` says the person chose the file's text over the tab's where nothing else does (the write conflict's Reload).
+///
+/// A load that may install a pumped hub takes its turn among the loads of its path as it starts (`beginLoadSlot`). Once it has installed one and written the tab's fields, it sweeps the recovery copies left at the path with the tab still loading (`sweepAtInstall`), where a closed page's copy of the tab's text may resume into the hub. Only then does the tab stop loading and its pump start, so nothing dials before the sweep ends. A load a newer one superseded during the sweep ends without starting its pump; the newer load, however it ends, starts the one the tab's hub is bound to.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4210,8 +4217,8 @@ async function loadTabContent(
   // and start no bound, so the bound, cleared at the end, never fires for a
   // load that is over.
   let over = false;
-  // Whether the install put a hub in place whose pump starts once the tab's tokens are written and its loading has ended.
-  let startsPump = false;
+  // This load's turn among the loads of its path for the recovery copies left there, where it may install a pumped hub.
+  let slot: LoadSlot | null = null;
   // The stall bound fails the load itself rather than waiting for the abort
   // to end the read, which a transport that ignores the signal never does.
   let stallTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4227,6 +4234,8 @@ async function loadTabContent(
     }, TAB_LOAD_STALL_MS);
   };
   try {
+    // Taken as the load starts, so the copies at the path go to its loads in the order they started, however their reads end.
+    if (loadMayBePumped(path)) slot = beginLoadSlot(tabId, at.tabLifetimeId, loadVersion, path);
     const start = live();
     if (start) {
       // A document session that has the tab is released before the read, so
@@ -4346,7 +4355,6 @@ async function loadTabContent(
       if (hubFor(t.id)?.busy()) return editorBusy();
       return notApplied(replicaReadingOf(t) !== null ? "the server has not settled this tab's edits" : "the tab holds unsaved text");
     }
-    startsPump = doc === "created" || doc === "reseeded";
     tabInstalledLoads.set(tabId, loadVersion);
     // A hub created or reseeded here wrote the text through its sink.
     if (doc !== "created" && doc !== "reseeded") t.content = r.content;
@@ -4378,6 +4386,15 @@ async function loadTabContent(
     // banner (this load IS the reload the user opted into, or a
     // user-initiated replace).
     t.externalChange = false;
+    // A pump bound to this load is one its install created or reseeded the hub for.
+    if (slot !== null && pumpBindingOf(t)?.version === loadVersion) {
+      // The read is over: its stall bound has nothing left to cut.
+      clearTimeout(stallTimer);
+      await sweepCopiesAtInstall(slot, r.content, live, loadVersion, byOp);
+      // A newer load or the tab's close ended this one while the copies were swept: the pump it bound is not started here.
+      const after = live();
+      if (after === null || after.tabLifetimeId !== at.tabLifetimeId) return "ended";
+    }
     return "installed";
   } catch (e) {
     if (controller.signal.aborted && tabLoadVersions.get(tabId) !== loadVersion) {
@@ -4426,23 +4443,69 @@ async function loadTabContent(
   } finally {
     over = true;
     clearTimeout(stallTimer);
-    if (tabLoadVersions.get(tabId) === loadVersion) {
-      tabLoadControllers.delete(tabId);
-      tabLoadReopens.delete(tabId);
-      // An Overwrite clicked while the load ran marked a tab whose save
-      // builds no write, and the text it chose to write over may not be what
-      // the tab holds: the file's text, or a missing file. However the load
-      // ended, the tab's next save names what the load left, and so asks
-      // again where the file moved on.
-      overwritePending.delete(at.tabLifetimeId);
-      const t = live();
-      if (t) {
-        t.loading = false;
-        t.loadProgress = undefined;
-        if (startsPump) startReplicaSync(t.id);
+    try {
+      if (tabLoadVersions.get(tabId) === loadVersion) {
+        tabLoadControllers.delete(tabId);
+        tabLoadReopens.delete(tabId);
+        // An Overwrite clicked while the load ran marked a tab whose save
+        // builds no write, and the text it chose to write over may not be what
+        // the tab holds: the file's text, or a missing file. However the load
+        // ended, the tab's next save names what the load left, and so asks
+        // again where the file moved on.
+        overwritePending.delete(at.tabLifetimeId);
+        const t = live();
+        if (t) {
+          t.loading = false;
+          t.loadProgress = undefined;
+          // The pump bound to the tab's hub starts once its loading has ended: this load's, or, where this load installed nothing, the one a load it superseded while that load swept the copies bound and never started.
+          startReplicaSync(t.id);
+        }
       }
+    } finally {
+      // The path's copies are offered once the tab reads as loaded.
+      if (slot !== null) endLoadSlot(slot);
     }
   }
+}
+
+/// The sweep of the recovery copies at a load's path, run once the load has installed a pumped hub and written the tab's fields, with the tab still loading and its pump not started: a copy a closed page left of the tab's text may resume into the hub before anything dials, so its numbers go out under the ids that minted them, never beside them. `live` is the load's own tab while the load stands. The sweep ends however it fails: the tab keeps what the load installed.
+async function sweepCopiesAtInstall(slot: LoadSlot, loaded: string, live: () => FileTab | null, version: number, byOp?: string): Promise<void> {
+  // The load stands while it is the tab's latest, the tab of its life is still loading under the pump it bound, and no close holds the tab's writes.
+  const standing = (): FileTab | null => {
+    const t = live();
+    if (t === null || !t.loading || pumpBindingOf(t)?.version !== version || closeRefusesWrite(t, byOp)) return null;
+    return t;
+  };
+  const sweep: InstallSweep = {
+    slot,
+    loaded,
+    current: () => standing() !== null,
+    resume: (copy, envelope) => {
+      const t = standing();
+      const loadedReplica = t === null ? undefined : untrack(() => hubFor(t.id))?.replica();
+      if (t === null || loadedReplica === undefined || !numbersNothing(loadedReplica) || Object.hasOwn(copy.held, loadedReplica.clientId)) return "busy";
+      let replica;
+      try {
+        // The allocator the load leased, under which nothing is numbered yet, becomes the resumed replica's, from 1, beside every id the copy names.
+        replica = restoreFromRecovery(copy, loadedReplica.clientId, envelope.lineage);
+      } catch (err) {
+        console.error("[chan] a recovery copy could not be rebuilt", err);
+        return "busy";
+      }
+      return resumeTabDoc(t, replica, version);
+    },
+  };
+  try {
+    await sweepAtInstall(sweep);
+  } catch (err) {
+    console.error("[chan] sweeping the recovery copies at a load failed", err);
+  }
+}
+
+/// Whether a freshly loaded replica is still only the load: live from the file's text, its allocator unused, with nothing queued, held, retired, asked or stopped. A copy resumes only into such a one, which it replaces whole.
+function numbersNothing(r: Replica): boolean {
+  return r.synced !== null && r.stopped === null && r.question === null && r.heldInput === null && r.nextSeq === 1
+    && queueOf(r).length === 0 && unprovedRetirements(r).length === 0;
 }
 
 /// Peek whether `path` opens as text without downloading it whole. Reuses the
@@ -8338,6 +8401,20 @@ export function setTabContentByPerson(tab: FileTab, content: string): "applied" 
   return "applied";
 }
 
+/// The person's choice of a whole text for the tab, kept over what it holds: a recovery copy's Restore. A hub a pump holds, or held, takes it as one built update under its allocator (`personBuiltWrite`), which says only which whole lines differ and so never merges into a peer's edit of those lines unasked, with its line ends made "\n". "refused" means no number could be given now (numbering is held while the allocator's lock is pending or in doubt, or the last number has a run queued or no fresh allocator), or a view composes: nothing changed, and the caller tries again later. Any other tab takes it as `setTabContentByPerson` does.
+export function keepTabText(tab: FileTab, text: string): "applied" | "refused" {
+  const hub = hubFor(tab.id);
+  if (hub === undefined || !hubWasPumped(hub)) return setTabContentByPerson(tab, text);
+  const next = text.replace(/\r\n?/g, "\n");
+  const changes = next !== hub.text();
+  const result = hub.personBuiltWrite(next);
+  if (result === "applied" && changes) {
+    notePersonWrite(tab.tabLifetimeId);
+    bumpLocalEdit(tab.tabLifetimeId);
+  }
+  return result;
+}
+
 /// The person's strip of the tab's trailing whitespace (Remove trailing
 /// whitespace). A tab a hub holds takes it as the person's change of exactly
 /// the runs the strip deletes, built over the hub's text, so a live preedit
@@ -11717,6 +11794,8 @@ function restoreExtensionTabFromSer(sertab: SerTab): ExtensionTab | null {
 /// the file moved, so a draft leaves nothing here for a reopen to open
 /// beside the window that holds it.
 ///
+/// The buffer of a tab a hub holds is flushed by holding its editors' input into the hub's text, with nothing sent; input an editor could not read, or that a view still composes, keeps the tab here.
+///
 /// A save that fails leaves the tab open HERE, accepting a tab visible in both
 /// windows over destroying a buffer that never reached disk. So does a load
 /// that reads over unsaved text: the tab holds that text until the load's
@@ -11740,7 +11819,16 @@ export async function closeFileTabAfterMove(
   if (tab.kind === "file") {
     notePersonWrite(tab.tabLifetimeId);
     if (closeRefusesWrite(tab)) return;
-    sendTabEdits(tab.id);
+    if (hubFor(tab.id) !== undefined) {
+      // A hub's views take their input into its text with nothing sent: no live session holds such a tab. Input none of them could read is the person's and never reached the text the target window reads.
+      noteInputHold(tab.id, holdTabEdits(tab.id));
+      if (inputUncaptured(tab.tabLifetimeId) || tabInputAtRisk(tab.id)) {
+        notify(`${tabLabel(tab)} was not saved and stays in this window.`);
+        return;
+      }
+    } else {
+      sendTabEdits(tab.id);
+    }
   }
   if (tab.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
