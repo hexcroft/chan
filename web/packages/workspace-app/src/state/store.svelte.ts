@@ -197,6 +197,8 @@ import {
   flagExternalChange,
   followPromotedDraft,
   hasWorkspaceDraftTab,
+  isAtOrUnder,
+  openFileTabs,
   ownMoveIsOut,
   refreshTabFromDisk,
   type RefreshEnd,
@@ -7141,8 +7143,10 @@ async function performMove(
     // move was on its way (a watcher event that slipped past `movingPaths`,
     // a read of that path), is not of the file the tab went with. A load's
     // error is the tab's own and stays (`clearMovedTabMissing`).
-    for (const { tabId } of tabsForPath(target)) {
-      clearMovedTabMissing(tabId);
+    //
+    // A moved folder took the tabs under it along (`rekeyTabsForRename`), and each is the same case as a tab of a moved file.
+    for (const t of openFileTabs()) {
+      if (isAtOrUnder(t.path, target)) clearMovedTabMissing(t.id);
     }
     revealAndSelect(target, selection);
     // Nudge open tabs to re-check their underlying file. Server-side
@@ -7313,7 +7317,10 @@ async function performTransferInto(
     if (op === "move") {
       for (const { from, to } of resp.moved) {
         rekeyTabsForRename(from, to);
-        for (const { tabId } of tabsForPath(to)) clearMovedTabMissing(tabId);
+        // A moved folder took the tabs under it along, as a single move's does.
+        for (const t of openFileTabs()) {
+          if (isAtOrUnder(t.path, to)) clearMovedTabMissing(t.id);
+        }
       }
     }
     // What the server did that the caller did not ask for. `moved[].to` is the
