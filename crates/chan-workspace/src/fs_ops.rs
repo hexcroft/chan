@@ -1020,12 +1020,14 @@ pub fn persist_tempfile(tmp: tempfile::NamedTempFile, target: &Path) -> std::io:
 /// existing file. None when the target doesn't exist or when stat
 /// fails (we silently start fresh in those cases).
 #[cfg(unix)]
+#[derive(Clone, PartialEq)]
 struct PreservedMeta {
     mode: u32,
     xattrs: Vec<(std::ffi::OsString, Vec<u8>)>,
 }
 
 #[cfg(not(unix))]
+#[derive(Clone, PartialEq)]
 struct PreservedMeta;
 
 #[cfg(unix)]
@@ -2334,7 +2336,7 @@ pub(crate) fn climb_still_meets(
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
 /// folder a temporary was made in. A folder on the way that is gone, or is
 /// a file now, names none.
-fn named_folder(
+pub(crate) fn named_folder(
     dir: &cap_std::fs::Dir,
     rel: &Path,
     made_in: &cap_std::fs::Dir,
@@ -2554,12 +2556,7 @@ where
         .as_ref()
         .expect("atomic stream temp is present until commit");
     apply_metadata_in(tmp.as_file(), rel, preserved);
-    #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    durability_hooks::sync_file(tmp.as_file())
-        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
+    sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
     if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)? {
@@ -2568,6 +2565,14 @@ where
     Err(WriteFailure::none(ChanError::WriteConflict {
         current_mtime_ns: current_file_mtime_ns(dir, rel),
     }))
+}
+
+/// Sync a write's temporary, meeting the durability seam first.
+fn sync_temp(file: &cap_std::fs::File) -> Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_file(file).map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
+    file.sync_all()
+        .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))
 }
 
 /// Give a disposable cache its name by the same replacing rename as the
@@ -2587,6 +2592,45 @@ pub(crate) fn publish_cache(
 /// the write) on another thread. Dropping it unpublished removes the
 /// temporary.
 pub(crate) struct StagedStream {
+    tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
+    rel: PathBuf,
+    leaf: std::ffi::OsString,
+    /// The mode and extended attributes an ahead sync set on the temporary,
+    /// which it carries from then on ([`StagedStream::sync_ahead`]).
+    applied: Option<PreservedMeta>,
+    /// Whether the temporary was synced ahead and not written since.
+    synced: bool,
+    /// Whether a sync of the temporary failed, which spends the stage
+    /// ([`spent_stage`]).
+    spent: bool,
+}
+
+/// The answer to every later sync or commit of a staged write a sync of
+/// whose temporary failed: a second `fsync` after a failed one can answer
+/// success without the data having reached the disk, since the kernel may
+/// have dropped the dirty pages and reported the error once, so such a
+/// temporary is never synced again or published.
+fn spent_stage() -> ChanError {
+    ChanError::io_with_context(
+        std::io::Error::other("an earlier sync of the staged temporary failed"),
+        "fsync tmp",
+    )
+}
+
+/// Which commit an ahead sync readies a staged temporary for
+/// ([`StagedStream::sync_ahead`]).
+pub(crate) enum Ahead<'a> {
+    /// One that creates its file: nothing is taken from what is at the name.
+    Create,
+    /// One that replaces the regular file at the name.
+    Replace,
+    /// One that replaces the file this judgment judged.
+    Judged(&'a FileJudgment),
+}
+
+/// A staged write's temporary, made in the folder its path names and not
+/// yet fed ([`open_stage_in`]). Dropping it removes the temporary.
+pub(crate) struct OpenStream {
     tmp: AtomicWriteTemp<Box<cap_std::fs::Dir>>,
     rel: PathBuf,
     leaf: std::ffi::OsString,
@@ -2612,24 +2656,62 @@ where
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    // The temporary owns its parent's handle, so publication renames it in
-    // the directory it was made in, and only while the path still names
-    // that directory ([`StagedStream::commit_in`]).
     let parent = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(p) => dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?,
         None => dir.try_clone().map_err(|e| map_cap_err(e, rel))?,
     };
+    open_stage_in(parent, rel, destination)?.feed(kind, limit, validate_utf8, feed)
+}
+
+/// Make the temporary of a staged write of `rel` in `folder`, a handle of
+/// the folder `rel` names that the caller opened: no folder is made or
+/// opened by the path, and nothing is fed. The temporary owns `folder`'s
+/// handle from then on, so publication renames it in the directory it was
+/// made in, and only while the path still names that directory
+/// ([`StagedStream::commit_in`]).
+pub(crate) fn open_stage_in(
+    folder: cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+) -> Result<OpenStream> {
     let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
     let tmp =
-        AtomicWriteTemp::new(Box::new(parent), destination).map_err(|e| map_cap_err(e, rel))?;
-    let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
-    feed(&mut sink)?;
-    sink.finish()?;
-    Ok(StagedStream {
-        tmp: sink.take_temp(),
+        AtomicWriteTemp::new(Box::new(folder), destination).map_err(|e| map_cap_err(e, rel))?;
+    Ok(OpenStream {
+        tmp,
         rel: rel.to_path_buf(),
         leaf,
     })
+}
+
+impl OpenStream {
+    /// Stream `feed` into the temporary through a sink that holds the body
+    /// to `limit` and, with `validate_utf8`, to UTF-8, as
+    /// [`stream_and_publish_in`] streams a body, and stop short of
+    /// publishing it. A feed that fails removes the temporary.
+    pub(crate) fn feed<F>(
+        self,
+        kind: AtomicWriteKind,
+        limit: u64,
+        validate_utf8: bool,
+        feed: F,
+    ) -> Result<StagedStream>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let Self { tmp, rel, leaf } = self;
+        let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
+        feed(&mut sink)?;
+        sink.finish()?;
+        Ok(StagedStream {
+            tmp: sink.take_temp(),
+            rel,
+            leaf,
+            applied: None,
+            synced: false,
+            spent: false,
+        })
+    }
 }
 
 impl StagedStream {
@@ -2754,6 +2836,21 @@ impl StagedStream {
     /// is emptied and `body` written from its start before its mode and
     /// attributes are set and it is synced, so the name takes `body` in
     /// place of what was staged.
+    ///
+    /// A temporary synced ahead ([`sync_ahead`](Self::sync_ahead)) and not
+    /// written since is compared with what is captured here: the same mode
+    /// and attributes as it was given, or none given and none captured, and
+    /// it is neither set nor synced again; others captured (changed on the
+    /// replaced file since, or found where none were given), and they are
+    /// set and the temporary is synced again, so what takes the name was
+    /// synced after its last change. A temporary given a file's mode and
+    /// attributes ahead publishes nothing where nothing is captured here (a
+    /// create, or a replace whose name no longer holds a regular file),
+    /// since it carries the mode of a file that is not being replaced: it
+    /// is removed and the answer is `Ok(false)`, as for a folder no longer
+    /// named. A stage a sync of whose temporary failed is spent: its commit,
+    /// with a body or not, syncs nothing, meets no publish point, removes
+    /// the temporary and answers [`spent_stage`], [`Published::No`].
     fn commit_reported(
         self,
         dir: &cap_std::fs::Dir,
@@ -2762,14 +2859,25 @@ impl StagedStream {
         durability: Durability,
         point: &PublishPoint<'_>,
     ) -> std::result::Result<bool, WriteFailure> {
+        if self.spent {
+            return Err(WriteFailure::none(spent_stage()));
+        }
         // This early look keeps the metadata from being read in a folder
         // the path does not name; the look that decides is the one after
         // the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir).map_err(WriteFailure::none)? else {
             return Ok(false);
         };
-        let Self { mut tmp, rel, leaf } = self;
+        let Self {
+            mut tmp,
+            rel,
+            leaf,
+            applied,
+            mut synced,
+            spent: _,
+        } = self;
         if let Some(body) = body {
+            synced = false;
             replace_content(tmp.as_file_mut(), body)
                 .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "write tmp")))?;
         }
@@ -2778,10 +2886,14 @@ impl StagedStream {
         } else {
             None
         };
-        apply_metadata_in(tmp.as_file(), &rel, preserved);
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
+        if applied.is_some() && preserved.is_none() {
+            drop(tmp);
+            return Ok(false);
+        }
+        if !synced || applied != preserved {
+            apply_metadata_in(tmp.as_file(), &rel, preserved);
+            sync_temp(tmp.as_file()).map_err(WriteFailure::none)?;
+        }
         let parent = tmp
             .parent()
             .try_clone()
@@ -2791,6 +2903,41 @@ impl StagedStream {
 }
 
 impl StagedStream {
+    /// Sync the temporary ahead of its commit, through its own handle,
+    /// meeting the durability seam first, readied for the commit `ahead`
+    /// names. For a create nothing is taken from what is at the name. For a
+    /// replace, the mode and extended attributes are captured as that
+    /// commit captures them, through the folder the temporary was made in,
+    /// which is the folder the commit requires the path to name: from the
+    /// regular file at the name (none where none is), or from the judged
+    /// file. What is captured is set on the temporary before the sync, and
+    /// the temporary carries it from then on. The stage remembers it and,
+    /// once the sync returned success, that it is synced. A sync that fails
+    /// is the error and spends the stage: every later ahead sync or commit
+    /// of it answers [`spent_stage`] and syncs and publishes nothing, and
+    /// dropping it removes the temporary.
+    pub(crate) fn sync_ahead(&mut self, ahead: Ahead<'_>) -> Result<()> {
+        if self.spent {
+            return Err(spent_stage());
+        }
+        let leaf = Path::new(&self.leaf);
+        let captured = match ahead {
+            Ahead::Create => None,
+            Ahead::Replace => capture_metadata_in(self.tmp.parent(), leaf, None),
+            Ahead::Judged(judgment) => capture_metadata_in(self.tmp.parent(), leaf, Some(judgment)),
+        };
+        if captured.is_some() {
+            apply_metadata_in(self.tmp.as_file(), &self.rel, captured.clone());
+            self.applied = captured;
+        }
+        if let Err(error) = sync_temp(self.tmp.as_file()) {
+            self.spent = true;
+            return Err(error);
+        }
+        self.synced = true;
+        Ok(())
+    }
+
     /// Whether the folder the temporary was made in is the folder the
     /// target's path names under `dir` now. It only looks: a folder missing
     /// at the path is not made, and answers false.

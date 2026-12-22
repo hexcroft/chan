@@ -27,8 +27,8 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, JudgedLook, Look, MoveRefused, PutBack, RootedFs,
-    StagedWrite,
+    canonical_posix, describe_cap_file_kind, FolderRemoval, JudgedLook, Look, MadeFolder,
+    MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RootedFs, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -2437,6 +2437,109 @@ impl Workspace {
         self.fs.staged_folder_is_named(staged)
     }
 
+    /// Open a stage of the write [`stage_atomic_stream`](Self::stage_atomic_stream)
+    /// makes, which may replace a file, in the folder `rel` names, which
+    /// must already exist, and feed nothing yet.
+    ///
+    /// The gates, budget, UTF-8 policy and judgment of the target are
+    /// `stage_atomic_stream`'s, and the budget and policy are fixed here
+    /// for the feed. No folder is made anywhere: not the folders on the
+    /// way, and no probe temporary in the folder, whose own temporary, made
+    /// now, shows it takes one. A folder missing on the way is
+    /// [`ChanError::NotFound`] naming the folder `rel` names (`not found:
+    /// <folder>`), with nothing made; anything else on the way that is not
+    /// a folder is what [`missing_folders`](Self::missing_folders) answers
+    /// for it; a read-only folder is refused as the preflight refuses it.
+    ///
+    /// The answer holds the temporary, in the folder the path named when
+    /// the stage opened, and that folder's handle, and no byte of a body:
+    /// a caller may let its locks on the path go once it has it, and feed
+    /// it on another thread ([`feed_stage`](Self::feed_stage)). Its commit
+    /// publishes only while the path still names that folder.
+    pub fn open_stage_in_existing(&self, rel: &str, kind: AtomicWriteKind) -> Result<OpenStage> {
+        self.fs.open_stage_in_existing(rel, kind)
+    }
+
+    /// [`open_stage_in_existing`](Self::open_stage_in_existing) for the
+    /// write [`stage_create_stream`](Self::stage_create_stream) makes,
+    /// which must find no entry: any entry at `rel` is
+    /// [`ChanError::PathAlreadyExists`] before the folder is opened, the
+    /// editable-text gate is asked of a free name only, and the budget is a
+    /// new file's. Its commit is
+    /// [`commit_staged_create_new`](Self::commit_staged_create_new).
+    pub fn open_create_stage_in_existing(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+    ) -> Result<OpenStage> {
+        self.fs.open_create_stage_in_existing(rel, kind)
+    }
+
+    /// Stream the body from `feed` into the temporary of `open`, under the
+    /// budget and UTF-8 policy fixed when it opened, and answer the staged
+    /// write, as [`stage_atomic_stream`](Self::stage_atomic_stream) answers
+    /// it: [`staged_folder_is_named`](Self::staged_folder_is_named) and
+    /// every commit work on it as on any staged write. The root is checked
+    /// first. A feed that fails removes the temporary and is that failure.
+    pub fn feed_stage<F>(&self, open: OpenStage, feed: F) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.feed_stage(open, feed)
+    }
+
+    /// Sync the temporary of `staged` ahead of its commit, readied for a
+    /// commit that creates its file
+    /// ([`commit_staged_create_new`](Self::commit_staged_create_new),
+    /// [`commit_staged_create_only`](Self::commit_staged_create_only)):
+    /// nothing is taken from what is at the name.
+    ///
+    /// The stage remembers that it was synced and what was set on it. Its
+    /// commit captures the mode and attributes as that commit always does
+    /// and compares: the same as set ahead, or none either time, and it
+    /// neither sets nor syncs anything more; others captured, and it sets
+    /// them and syncs the temporary again before its publication, so the
+    /// file published was synced after its last change. A temporary that
+    /// was given a file's mode and attributes ahead publishes nothing where
+    /// its commit captures none (a create, or a replace whose name no
+    /// longer holds a regular file): the temporary is removed and the
+    /// answer is [`ChanError::WriteConflict`], as for a folder no longer
+    /// named. A sync that fails is the error and spends the stage, since a
+    /// second `fsync` after a failed one can answer success without the
+    /// data having reached the disk: every later ahead sync or commit of it
+    /// answers [`ChanError::Io`] saying an earlier sync of the temporary
+    /// failed, syncs nothing and publishes nothing, a commit removing the
+    /// temporary, and dropping it removes the temporary too. Every sync of
+    /// a staged temporary, ahead or at its commit, meets `durability_hooks`
+    /// first.
+    pub fn sync_staged_create(&self, staged: &mut StagedWrite) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Create)
+    }
+
+    /// [`sync_staged_create`](Self::sync_staged_create), readied for a
+    /// commit that replaces the regular file at the name
+    /// ([`commit_staged`](Self::commit_staged)): its mode and extended
+    /// attributes are captured as that commit captures them, through the
+    /// folder the temporary was made in, nothing where no regular file has
+    /// the name, and set on the temporary before it is synced.
+    pub fn sync_staged_replace(&self, staged: &mut StagedWrite) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Replace)
+    }
+
+    /// [`sync_staged_create`](Self::sync_staged_create), readied for a
+    /// commit that replaces the file `judgment` judged
+    /// ([`commit_staged_judged`](Self::commit_staged_judged)): that file's
+    /// mode and extended attributes are captured as that commit captures
+    /// them, through the folder the temporary was made in, and set on the
+    /// temporary before it is synced.
+    pub fn sync_staged_judged(
+        &self,
+        staged: &mut StagedWrite,
+        judgment: &crate::FileJudgment,
+    ) -> Result<()> {
+        self.fs.sync_staged(staged, fs_ops::Ahead::Judged(judgment))
+    }
+
     /// The body `staged` holds, as text: read from its start through the
     /// temporary's own handle, never by the path, and at most `limit` bytes.
     /// A body over `limit` is [`ChanError::WriteTooLarge`], as a text write
@@ -2748,6 +2851,20 @@ impl Workspace {
     /// destination, so no reader sees a part of it.
     pub fn create_file(&self, rel: &str, content: &str) -> Result<()> {
         self.fs.create_text_new(rel, content)
+    }
+
+    /// [`create_file`](Self::create_file) into the folder `rel` names,
+    /// which must already exist, with no folder made: the same look at the
+    /// name and editable-text gate, publish step, root look, exclusive
+    /// create of an empty file and create-new publication of content, and
+    /// the same answers, all in that folder, opened once. Each claims its
+    /// name only while the path still names that folder, an empty file as
+    /// content's publication does: where it names another folder or none,
+    /// nothing is made and the answer is the write conflict. A folder
+    /// missing on the way is [`ChanError::NotFound`] naming the folder
+    /// `rel` names (`not found: <folder>`), with nothing made.
+    pub fn create_file_in_existing(&self, rel: &str, content: &str) -> Result<()> {
+        self.fs.create_text_in_existing(rel, content)
     }
 
     /// Optimistic-concurrency write: succeeds only when the file's
@@ -3066,6 +3183,77 @@ impl Workspace {
     /// its name for instance, is that error, never `PathAlreadyExists`.
     pub fn create_dir_new(&self, rel: &str) -> Result<()> {
         self.fs.create_dir_new(rel)
+    }
+
+    /// The folders above `rel` that a create there would need, by a look
+    /// through the workspace's root that makes nothing: the deepest folder
+    /// above `rel` that exists ([`MissingFolders::existing`], `""` for the
+    /// root, which always does) and those between it and `rel` that are
+    /// missing, shallowest first. `rel`'s own last component is not looked
+    /// at. Each is workspace-relative, its components joined by `/`.
+    ///
+    /// A folder exists where it resolves to a directory as the facade's own
+    /// writes resolve it: a directory, or a symlink inside the root to one.
+    /// A name a look that follows no link does not find is missing, and so
+    /// is every folder below it. Anything else on the way (a file, a
+    /// symlink that leads nowhere or out of the root, a special file) is an
+    /// error, never a missing folder: the error
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) answers for that
+    /// path, on Unix `Not a directory` for a file, a special file or a link
+    /// to a file, `File exists` for a link that leads nowhere, and
+    /// [`ChanError::SymlinkEscape`] for a link out of the root. The answer
+    /// is one look at one moment: ordering it with the calls that make or
+    /// remove those folders is the caller's, under its own lock.
+    pub fn missing_folders(&self, rel: &str) -> Result<MissingFolders> {
+        self.fs.missing_folders(rel)
+    }
+
+    /// Make the folder `rel` in the folder above it, which must already
+    /// exist, by one exclusive `mkdir` through that folder's handle, and
+    /// answer it as the caller's ([`MadeFolder::Made`]) only where that
+    /// `mkdir` made it. Nothing else is made: no folder above it
+    /// (a missing one is [`ChanError::NotFound`] naming it, `not found:
+    /// <folder>`, and the caller makes the shallower folder first) and no
+    /// temporary in it.
+    ///
+    /// The [`OwnedFolder`] holds the path and the folder's identity, read
+    /// through the same handle right after the `mkdir`. A name the `mkdir`
+    /// finds taken confers nothing: a directory there, or a symlink inside
+    /// the root to one, is [`MadeFolder::AlreadyADirectory`]; a symlink out
+    /// of the root is [`ChanError::SymlinkEscape`]; any other entry is
+    /// [`ChanError::PathAlreadyExists`] naming `rel`, as
+    /// [`create_dir_new`](Self::create_dir_new) answers a taken leaf.
+    ///
+    /// Before the `mkdir`, as before `create_dir_new` makes its leaf, the
+    /// publish step runs and the root path must still name the root the
+    /// call resolved; then, as before a staged write's publication, the
+    /// path must still name the folder above as the handle the `mkdir` goes
+    /// through. Where either does not, nothing is made anywhere and the
+    /// answer is the root's loss, or the write conflict where the root is
+    /// not lost. What stays open is the step between those looks and the
+    /// `mkdir`, as for a publication. No folder is synced, the new one and
+    /// the one above it included.
+    ///
+    /// The identity is read after the `mkdir`, so a program that replaces
+    /// the fresh empty folder in between has its folder recorded as the
+    /// caller's; [`remove_owned_folder`](Self::remove_owned_folder) only
+    /// ever removes an empty directory with that identity.
+    pub fn make_folder(&self, rel: &str) -> Result<MadeFolder> {
+        self.fs.make_folder(rel)
+    }
+
+    /// Take back a folder [`make_folder`](Self::make_folder) made: remove
+    /// it by one nonrecursive `rmdir` through the handle of the folder
+    /// above it, only while its path names there a directory with the
+    /// identity `owned` holds and that directory is empty. Anything else is
+    /// kept untouched, and [`FolderRemoval::Kept`] says why: nothing has
+    /// the path any more, another entry has the name, the folder holds an
+    /// entry, or the root's check, the look or the removal failed. Nothing
+    /// is ever removed recursively. Removing a chain of owned folders
+    /// deepest first, and stopping at the first one kept
+    /// ([`FolderRemoval::is_removed`]), is the caller's.
+    pub fn remove_owned_folder(&self, owned: &OwnedFolder) -> FolderRemoval {
+        self.fs.remove_owned_folder(owned)
     }
 
     /// Soft-delete a file or directory: move it into the per-workspace
@@ -14782,6 +14970,93 @@ mod create_new_facade_tests {
             .write_text_judged_reported("note.md", judgment, "mine\n")
             .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine\n");
+    }
+
+    /// A create that makes its own folders, through the facade: the look
+    /// names the missing folders, each is made and owned, a stage opens in
+    /// the deepest and is fed on another thread, synced ahead and
+    /// committed, in each form; a one-shot create lands beside it; the
+    /// owned folders are taken back deepest first, stopping at the first
+    /// one kept.
+    #[test]
+    fn a_create_that_makes_its_own_folders_runs_through_the_facade() {
+        const TEXT: AtomicWriteKind = AtomicWriteKind::Text;
+        let (_cfg, root, workspace) = workspace();
+        let folders = workspace.missing_folders("a/b/c.md").unwrap();
+        assert_eq!(
+            (folders.existing.as_str(), folders.missing.as_slice()),
+            ("", ["a".to_string(), "a/b".to_string()].as_slice())
+        );
+        let owned: Vec<OwnedFolder> = folders
+            .missing
+            .iter()
+            .map(|rel| match workspace.make_folder(rel) {
+                Ok(MadeFolder::Made(owned)) => owned,
+                other => panic!("{rel}: {other:?}"),
+            })
+            .collect();
+        assert!(matches!(
+            workspace.make_folder("a"),
+            Ok(MadeFolder::AlreadyADirectory)
+        ));
+
+        let open = workspace
+            .open_create_stage_in_existing("a/b/c.md", TEXT)
+            .unwrap();
+        let mut staged = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.feed_stage(open, |sink| sink.write_chunk(b"mine"))
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        workspace.sync_staged_create(&mut staged).unwrap();
+        workspace.commit_staged_create_new(staged).unwrap();
+        workspace.create_file_in_existing("a/b/d.md", "").unwrap();
+        assert!(matches!(
+            workspace.create_file_in_existing("x/d.md", ""),
+            Err(ChanError::NotFound(_))
+        ));
+        let judgment = workspace.judge_file("a/b/c.md").unwrap();
+        let open = workspace.open_stage_in_existing("a/b/c.md", TEXT).unwrap();
+        let mut staged = workspace
+            .feed_stage(open, |sink| sink.write_chunk(b"judged"))
+            .unwrap();
+        workspace
+            .sync_staged_judged(&mut staged, &judgment)
+            .unwrap();
+        workspace.commit_staged_judged(staged, judgment).unwrap();
+        let open = workspace.open_stage_in_existing("a/b/d.md", TEXT).unwrap();
+        let mut staged = workspace
+            .feed_stage(open, |sink| sink.write_chunk(b"replaced"))
+            .unwrap();
+        workspace.sync_staged_replace(&mut staged).unwrap();
+        workspace.commit_staged(staged).unwrap();
+        let read = |rel: &str| std::fs::read_to_string(root.path().join(rel)).unwrap();
+        assert_eq!(
+            (read("a/b/c.md"), read("a/b/d.md")),
+            ("judged".into(), "replaced".into())
+        );
+
+        let take_back = || {
+            let mut answers = Vec::new();
+            for folder in owned.iter().rev() {
+                let removed = workspace.remove_owned_folder(folder).is_removed();
+                answers.push((folder.path().to_string(), removed));
+                if !removed {
+                    break;
+                }
+            }
+            answers
+        };
+        assert_eq!(take_back(), [("a/b".to_string(), false)]);
+        std::fs::remove_file(root.path().join("a/b/c.md")).unwrap();
+        std::fs::remove_file(root.path().join("a/b/d.md")).unwrap();
+        assert_eq!(
+            take_back(),
+            [("a/b".to_string(), true), ("a".to_string(), true)]
+        );
+        assert!(std::fs::symlink_metadata(root.path().join("a")).is_err());
     }
 }
 

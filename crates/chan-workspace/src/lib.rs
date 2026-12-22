@@ -130,6 +130,9 @@ pub use rooted_fs::loaded_text_sha256;
 pub use rooted_fs::look_hooks;
 pub use rooted_fs::StagedWrite;
 pub use rooted_fs::{ColdTextRead, JudgedLook, LargeTextReader, Look, LookedFile};
+pub use rooted_fs::{
+    FolderKept, FolderRemoval, MadeFolder, MissingFolders, OpenStage, OwnedFolder,
+};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
