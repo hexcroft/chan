@@ -8008,6 +8008,7 @@ mod create_and_judged_tests {
     /// point, and another folder made at its name: nothing is published in
     /// either folder, the write conflict says nothing of the text can be at
     /// the name, and the temporary is removed where it was made.
+    #[cfg(unix)]
     #[test]
     fn a_judged_text_publication_whose_folder_was_replaced_publishes_nothing() {
         for from_stage in [true, false] {
@@ -8048,6 +8049,60 @@ mod create_and_judged_tests {
                     in_new_folder
                 ),
                 (BEFORE.to_string(), Vec::<String>::new(), 0),
+                "{case}"
+            );
+        }
+    }
+
+    /// On Windows the folder cannot be replaced at the publish point: the
+    /// publisher holds its temporary open in it, and NTFS refuses to rename
+    /// a folder with an open handle inside (`ERROR_SHARING_VIOLATION`, 32).
+    /// The rename is refused there, and the judged publication then lands
+    /// whole: the new text at the name, no temporary left, nothing aside.
+    #[cfg(windows)]
+    #[test]
+    fn a_judged_text_publication_whose_folder_was_replaced_publishes_nothing() {
+        for from_stage in [true, false] {
+            let case = format!("from a stage {from_stage}");
+            let (root, rooted) = fixture();
+            let (sub, aside) = (root.path().join("sub"), root.path().join("aside"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("j.txt"), BEFORE).unwrap();
+            let judgment = rooted.judge_file("sub/j.txt").unwrap();
+            let renamed = Arc::new(std::sync::Mutex::new(None));
+            let (_guard, hook) = at_publish(&rooted, "sub/j.txt", {
+                let (sub, aside, renamed) = (sub.clone(), aside.clone(), Arc::clone(&renamed));
+                move || {
+                    *renamed.lock().unwrap() = Some(std::fs::rename(&sub, &aside));
+                }
+            });
+
+            let stat = publish_judged_text(&rooted, "sub/j.txt", judgment, "mine", from_stage)
+                .unwrap_or_else(|failure| panic!("{case}: {failure:?}"));
+
+            assert!(fired(&hook), "{case}");
+            let rename = renamed.lock().unwrap().take();
+            assert!(
+                matches!(
+                    &rename,
+                    Some(Err(refused)) if refused.raw_os_error() == Some(32)
+                        || refused.kind() == std::io::ErrorKind::PermissionDenied
+                ),
+                "{case}: the rename at the publish point: {rename:?}"
+            );
+            assert_eq!(
+                (
+                    std::fs::read_to_string(sub.join("j.txt")).unwrap(),
+                    stat,
+                    temporaries(&sub),
+                    aside.exists()
+                ),
+                (
+                    "mine".to_string(),
+                    rooted.stat("sub/j.txt").unwrap(),
+                    Vec::<String>::new(),
+                    false
+                ),
                 "{case}"
             );
         }
