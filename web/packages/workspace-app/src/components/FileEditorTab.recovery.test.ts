@@ -304,7 +304,7 @@ describe("the offer of a text an answer did not choose", () => {
     const { target } = await host(fileTab({ id: "o1", path: PATH, content: DISK, saved: DISK }));
 
     expect({ offered: bannerText(target), old: localStorage.getItem(old) }).toEqual({
-      offered: "This is the text you did not choose when this tab asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.",
+      offered: "This is the text you did not choose when a tab of this file asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.",
       old: null,
     });
   });

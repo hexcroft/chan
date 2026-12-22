@@ -62,6 +62,7 @@ import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import { lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
+import { resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import { setNotifyHandler } from "../state/notify.svelte";
@@ -141,6 +142,7 @@ const MAY_HAVE_LANDED = "Some of your edits may already be on the server.";
 const CHOICE = "Keep your edits, or use the current text shown below.";
 const ASKING = ["Keep my edits", "Use the current text", "Download"];
 const NOT_KEPT_OTHER = "The other text could not be kept on this device; choose again, or copy it first.";
+const NOT_KEPT_YOURS = "Your text could not be kept on this device; choose again, or copy it first.";
 const RESTORE_REFUSED = "This browser could not record what it needs before Restore, or this tab cannot take a new edit yet. The copy stays; try again in a moment.";
 const RESTORE = "Restore copy (may overwrite others' edits)";
 
@@ -929,7 +931,7 @@ describe("Download", () => {
     expect(notes.at(-1)).toBe("Download of a.md failed: no space left.");
   });
 
-  // Control: the banner's Download took the transfer helper before; the desktop's branch of it is pinned here.
+  // The banner's Download goes through the cross-shell transfer helper; this pins the desktop's branch of it.
   test("on the desktop saves the tab's own text to its Downloads folder through the host's transfer", async () => {
     const target = await pumpedTab();
     await recordFailed();
@@ -945,6 +947,15 @@ describe("Download", () => {
 
 describe("Close of a tab whose file is gone", () => {
   withCopies();
+  // The page's close controller runs, so a close that discarded the tab's copies would act on them.
+  let stopPreflight: () => void = () => {};
+  beforeEach(() => {
+    stopPreflight = startClosePreflight();
+  });
+  afterEach(() => {
+    stopPreflight();
+    resetClosePreflightForTests();
+  });
 
   /// The texts every stored copy holds: a text copy's, a whole replica copy's own text where it keeps one, else its synced text.
   function keptTexts(): string[] {
@@ -1249,6 +1260,52 @@ describe("the question of a pumped tab", () => {
     }
   });
 
+  test("where Use the current text cannot keep the tab's own text on this device, says so and offers to copy the tab's text", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    const write = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: write }, configurable: true });
+    const allow = refuseCopies();
+    try {
+      await press(target, "Use the current text");
+      const refused = banners(target);
+      await press(target, "Copy your text");
+
+      expect({ refused, text: hub().text(), other: otherText(target), copied: write.mock.calls.map(([t]) => t) }).toEqual({
+        refused: [{
+          text: `${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE} ${NOT_KEPT_YOURS}`,
+          role: "alert",
+          buttons: ["Keep my edits", "Use the current text", "Copy your text", "Download"],
+        }],
+        text: "hello!\n",
+        other: "other\n",
+        copied: ["hello!\n"],
+      });
+    } finally {
+      allow();
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  test("Keep my edits where no number is free takes nothing, keeps nothing of the other side and says why", async () => {
+    const target = await pumpedTab();
+    await askAfterLostAnswer();
+    exhaustNumbers();
+    await settle();
+    const before = lastDocSocket().pushes().length;
+
+    const pressed = await press(target, "Keep my edits");
+
+    expect({ pressed, text: hub().text(), why: hub().replica().question?.why, pushes: lastDocSocket().pushes().length - before, kept: notChosen(), shown: shown(target) }).toEqual({
+      pressed: true,
+      text: "hello!\n",
+      why: "unknown-outcome",
+      pushes: 0,
+      kept: [],
+      shown: [`${ASKS["unknown-outcome"]} ${MAY_HAVE_LANDED} ${CHOICE} Nothing was chosen: this tab cannot take a new edit yet. Try again in a moment.`],
+    });
+  });
+
   test("an answer while a close holds the tab's writes takes nothing and says why", async () => {
     const target = await pumpedTab();
     await askAfterLostAnswer();
@@ -1317,6 +1374,30 @@ describe("a pumped tab whose file is gone", () => {
     expect({ pressed, note: notes.at(-1), creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({
       pressed: true, note, creates: [[PATH, false, "hello!\n"]], writes: 0,
     });
+  });
+
+  test("Save here whose create landed but whose tab a close then held says the file was saved and the tab keeps its text", async () => {
+    const target = await gone();
+    const create = vi.spyOn(api, "create").mockImplementation(async () => {
+      // A close takes the tab while the create is out; the server creates the file.
+      raiseCloseBarrier("closing", { kind: "targets", lifetimes: new Set([readTab(TAB)!.tabLifetimeId]), panes: new Set() });
+    });
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+    try {
+      const pressed = await press(target, "Save here");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settle();
+
+      expect({ pressed, note: notes.at(-1), creates: create.mock.calls, text: hub().text() }).toEqual({
+        pressed: true,
+        note: `Saved to ${PATH}, but this tab could not load it again: a close holds this tab's writes. ${STILL}`,
+        creates: [[PATH, false, "hello!\n"]],
+        text: "hello!\n",
+      });
+    } finally {
+      lowerCloseBarrier("closing");
+    }
   });
 
   test("Save here that the tab refuses says why and sends nothing", async () => {
@@ -1411,6 +1492,21 @@ describe("a pumped tab whose file is gone", () => {
       actions: ["Save here", "Find", "Download", "Close"],
       saved: [["hello!\n", "a.md"]],
     });
+  });
+
+  test("the page's own missing-file state's Save here of a tab whose pump has not seen the file go creates the file with the tab's text", async () => {
+    const target = await pumpedTab();
+    await edit("hello!\n");
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "hello!\n"));
+    const write = vi.spyOn(api, "write").mockResolvedValue(undefined as never);
+    const { actions } = await marked(target);
+    const pumpSaw = replicaReading(TAB)?.missing;
+    actions.find((b) => b.textContent?.trim() === "Save here")?.click();
+    await settle();
+
+    expect({ pumpSaw, creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({ pumpSaw: false, creates: [[PATH, false, "hello!\n"]], writes: 0 });
   });
 
   test("the page's own missing-file state's Save here creates the file with the tab's text and writes nothing over it", async () => {

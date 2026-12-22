@@ -28,7 +28,7 @@ import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__
 import { setSocketFactory } from "../api/transport";
 import { parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, installRecoveryCopies } from "./recoveryCopies.svelte";
-import { queueOf, unprovedRetirements, type AskWhy, type Replica } from "./replica/replica";
+import { MAX_SEQ, queueOf, unprovedRetirements, type AskWhy, type Replica } from "./replica/replica";
 import type { PushFrame } from "./replica/wire";
 import { hubFor, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
@@ -140,6 +140,12 @@ function notChosen(): string[] {
   return storedCopies(PATH).filter((c) => c.kind === "not-chosen").map((c) => c.text);
 }
 
+/// The allocator has given out its last number: Keep of a T that differs from the other side needs a fresh one.
+function atLastNumber(): void {
+  const r = replica();
+  hubFor(TAB)!.applyStep({ replica: { ...r, nextSeq: MAX_SEQ }, viewChange: null, outcome: "seeded" });
+}
+
 /// Storage refuses, as a full device does, every write whose key or value `refuse` picks.
 function refuseWrites(refuse: (key: string, value: string) => boolean): void {
   const setItem = Storage.prototype.setItem;
@@ -237,6 +243,24 @@ describe("Keep my edits", () => {
     }).toEqual({ answer: "answered", updates: 1, server: "\naX", text: "\naX", synced: "\naX", queue: 0 });
   });
 
+  test("at the last number publishes T as one update numbered 1 under a fresh allocator the lifetime leases", async () => {
+    const shown = await asking();
+    atLastNumber();
+    const first = replica().clientId;
+
+    const answer = answerReplicaQuestion("mine", shown);
+    await settle();
+    const fresh = replica().clientId;
+
+    expect({
+      answer,
+      fresh: fresh !== first,
+      copyId: copyFieldsOf(readTab(TAB)!.tabLifetimeId).copyId === fresh,
+      queue: queueOf(replica()).map((u) => [u.client === fresh, u.seq]),
+      kept: notChosen(),
+    }).toEqual({ answer: { kind: "answered", outcome: "push" }, fresh: true, copyId: true, queue: [[true, 1]], kept: ["other\n"] });
+  });
+
   test("stores the tab's copy in the step that takes the answer, before anything is sent", async () => {
     const shown = await asking();
     const socket = lastDocSocket();
@@ -298,6 +322,24 @@ describe("an answer that changes nothing", () => {
     }).toEqual({ answer: { kind: "not-kept", other: "other\n" }, same: true, text: "hello!\n", pushes: 0, kept: [] });
   });
 
+  test("at the last number, where the other side cannot be kept, leaves the lifetime's allocator where it was", async () => {
+    const shown = await asking();
+    atLastNumber();
+    const allocator = replica().clientId;
+    refuseWrites((key, value) => key.startsWith(RECOVERY_PREFIX) && value.includes('"not-chosen"'));
+
+    const answer = answerReplicaQuestion("mine", shown);
+    await settle();
+
+    expect({
+      answer,
+      copyId: copyFieldsOf(readTab(TAB)!.tabLifetimeId).copyId === allocator,
+      numbering: replica().clientId === allocator,
+      same: replica().question === shown.question,
+      kept: notChosen(),
+    }).toEqual({ answer: { kind: "not-kept", other: "other\n" }, copyId: true, numbering: true, same: true, kept: [] });
+  });
+
   test("to a question whose other side moved since it was shown", async () => {
     const shown = await asking();
     lastDocSocket().deliver(peer(6, { from: 0, insert: "x" }, 2));
@@ -309,9 +351,27 @@ describe("an answer that changes nothing", () => {
 
   test("to a question that ended", async () => {
     const shown = await asking();
-    await edit("other\n");
+    // A peer's edit takes the other side to T, so the question ends with T as it was shown.
+    lastDocSocket().deliver(peer(6, { from: 0, to: 5, insert: "hello!" }, 2));
+    await settle();
+    const ended = { question: replica().question, text: hubFor(TAB)!.text() };
 
-    expect(answerReplicaQuestion("theirs", shown)).toEqual({ kind: "refused", why: "changed" });
+    expect({ ended, answer: answerReplicaQuestion("theirs", shown), kept: notChosen() })
+      .toEqual({ ended: { question: null, text: "hello!\n" }, answer: { kind: "refused", why: "changed" }, kept: [] });
+  });
+
+  test("after T moved since the question was shown", async () => {
+    const shown = await asking();
+    await edit("hello!!\n");
+    const sent = lastDocSocket().pushes().length;
+
+    expect({
+      same: replica().question === shown.question,
+      answer: answerReplicaQuestion("mine", shown),
+      pushes: lastDocSocket().pushes().length - sent,
+      text: hubFor(TAB)!.text(),
+      kept: notChosen(),
+    }).toEqual({ same: true, answer: { kind: "refused", why: "changed" }, pushes: 0, text: "hello!!\n", kept: [] });
   });
 
   test("over input the editor has not read", async () => {

@@ -222,7 +222,7 @@ describe("Restore into a pumped tab", () => {
     });
   });
 
-  // Control: the barrier refused the hub's own write before; it still refuses before the tab's write is called.
+  // Control: a close's barrier over the tab refuses Restore before the tab's write is called.
   test("is refused under a close's barrier over the tab before the tab's write is called, and keeps the offer", async () => {
     const b = await open({ sync: true });
     const offer = await offeredAfterLoad(b);

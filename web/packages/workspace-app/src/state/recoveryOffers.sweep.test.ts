@@ -246,7 +246,7 @@ describe("the sweep at a pumped load", () => {
     });
   });
 
-  // Control: the base never resumes, so this holds there too. The codec reads a replica copy that numbers under an id other than its key's as one it cannot check, so that copy is offered behind the confirmation; no copy read as valid numbers under another id.
+  // Control: the codec reads a replica copy that numbers under an id other than its key's as one it cannot check, so that copy is offered behind the confirmation; no copy read as valid numbers under another id.
   test("a copy whose replica numbers under another id, or whose lineage does not cover its queue, is offered and never resumed", async () => {
     const mismatch = copyKey({ root: "/w", draft: false, part: PATH }, "m", null);
     plantReplica({ path: PATH, id: "m", copy: queued("y", "M"), lineage: [{ id: "y", upTo: 1 }], writtenAt: Date.now() - 1_000 });
@@ -288,7 +288,7 @@ describe("the sweep at a pumped load", () => {
     });
   });
 
-  // Control: no Save here runs through a load yet, so a verifying load is driven through the slot API directly.
+  // Save here's reload takes a verifying slot through `loadTabContent`; the slot is driven directly here, so the sweep's answer to it is read without a Save here around it.
   test("a load that verifies a Save here resumes nothing: its copy is offered once the tab has loaded", async () => {
     plantQueued("x");
     const b = await pumped();

@@ -715,7 +715,7 @@
   /// The banner's offer: the side of an answered question that its answer did not keep, or another load's copy, by whether the writer is known gone.
   function recoveryOfferText(shown: ShownOffer, drawing: boolean): string {
     if (shown.kind === "copy" && shown.offer.alternative === true) {
-      return "This is the text you did not choose when this tab asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
+      return "This is the text you did not choose when a tab of this file asked which text to keep. It stays on this device for seven days. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
     }
     const writer = shown.offer.writer;
     if (writer === "unknown") {
@@ -901,8 +901,11 @@
     unproved: "Nothing was chosen: this browser could not record what it needs first. Try again in a moment.",
   };
 
-  /// Why the last answer to the question took nothing, said in its banner while the question it was read against stands, with the text the answer could not keep where that was why.
-  type QuestionNote = { readonly question: Question; readonly text: string; readonly line: string; readonly other: string | null };
+  /// Said where Use the current text could not keep the tab's own text, the text it would drop.
+  const YOURS_NOT_KEPT = "Your text could not be kept on this device; choose again, or copy it first.";
+
+  /// Why the last answer to the question took nothing, said in its banner while the question it was read against stands, with the text the answer could not keep where that was why; `yours` where that text is the tab's own (Use the current text), not the other side.
+  type QuestionNote = { readonly question: Question; readonly text: string; readonly line: string; readonly other: string | null; readonly yours: boolean };
   // Raw: the note is compared with the question shown by identity, which a deep state proxy would not keep.
   let questionNote = $state.raw<QuestionNote | null>(null);
   const questionLine = $derived(
@@ -924,16 +927,18 @@
     questionNote = {
       question: now.question,
       text: now.text,
-      line: answer.kind === "refused" ? QUESTION_REFUSALS[answer.why] : COPY_FAILURE_SENTENCES.alternative,
+      line: answer.kind === "refused" ? QUESTION_REFUSALS[answer.why] : choice === "theirs" ? YOURS_NOT_KEPT : COPY_FAILURE_SENTENCES.alternative,
       other: answer.kind === "not-kept" ? answer.other : null,
+      yours: choice === "theirs",
     };
   }
 
-  /// Puts the text an answer could not keep on the clipboard, so the person can keep it themselves before choosing again.
-  async function copyOtherText(other: string): Promise<void> {
-    await copyTextToClipboard(other, {
-      onSuccess: () => setTransientStatus("Copied the other text"),
-      onError: (msg) => notify(`Copy of the other text failed: ${msg}.`),
+  /// Puts the text an answer could not keep on the clipboard, so the person can keep it themselves before choosing again: the tab's own text where `yours`, else the other side.
+  async function copyNotKept(text: string, yours: boolean): Promise<void> {
+    const what = yours ? "your text" : "the other text";
+    await copyTextToClipboard(text, {
+      onSuccess: () => setTransientStatus(`Copied ${what}`),
+      onError: (msg) => notify(`Copy of ${what} failed: ${msg}.`),
     });
   }
 
@@ -945,6 +950,7 @@
     "not-missing": "the server no longer reports this file gone",
     unproved: "this browser could not record what it needs before writing",
     "not-stored": "this tab's text could not be kept on this device first",
+    "other-not-stored": "the other text this tab was asked about could not be kept on this device first",
     changed: "this tab changed while the save was getting ready",
   };
 
@@ -954,6 +960,8 @@
         return `Saved ${tabLabel(tab)} to ${path}.`;
       case "asked":
         return `Saved to ${path}, and the file and this tab now hold different text. ${STILL_IN_TAB}`;
+      case "not-loaded":
+        return `Saved to ${path}, but this tab could not load it again: ${result.reason}. ${STILL_IN_TAB}`;
       case "exists":
         return `${path} already exists. Nothing was written.`;
       case "too-large":
@@ -1946,7 +1954,8 @@
         <button type="button" class="recovery-banner-btn" onclick={() => answerQuestion("theirs")}>Use the current text</button>
         {#if questionLine?.other != null}
           {@const other = questionLine.other}
-          <button type="button" class="recovery-banner-btn" onclick={() => void copyOtherText(other)}>Copy the other text</button>
+          {@const yours = questionLine.yours}
+          <button type="button" class="recovery-banner-btn" onclick={() => void copyNotKept(other, yours)}>{yours ? "Copy your text" : "Copy the other text"}</button>
         {/if}
       {/if}
       {#if replicaBanner.reload}

@@ -4181,7 +4181,7 @@ function fileBackUnderText(t: FileTab, path: string): void {
 ///
 /// A load that may install a pumped hub takes its turn among the loads of its path as it starts (`beginLoadSlot`). Once it has installed one and written the tab's fields, it sweeps the recovery copies left at the path with the tab still loading (`sweepAtInstall`), where a closed page's copy of the tab's text may resume into the hub. Only then does the tab stop loading and its pump start, so nothing dials before the sweep ends. A load a newer one superseded during the sweep ends without starting its pump; the newer load, however it ends, starts the one the tab's hub is bound to.
 ///
-/// `verify` reserves the load to verify the file a Save here created: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it.
+/// `verify` reserves the load to verify the file a Save here created: it keeps T, the text the tab's hub holds as it installs, whatever the read found or the person typed while it ran. Where the file holds T the load installs it as any load does; otherwise it installs T over no server base, so the first attach answer can only be a snapshot. Either way its pump checks that first answer against T and asks where the file holds other text, the tab's copy keeps T until that answer settles, and no copy left at the path resumes into it. Its install throws no run away, so the copy that held T before it stays until a proved copy under its allocator replaces it.
 async function loadTabContent(
   tabId: string,
   path: string,
@@ -4369,10 +4369,10 @@ async function loadTabContent(
         return "kept";
       }
     }
-    // A pumped install numbers under an allocator of its own, leased here and locked before its pump attaches or pushes under it; it becomes the lifetime's copy id only once the install took it, and is given back otherwise. A replacement the person chose throws away what the pump before had not confirmed under its own allocator, which the commit says.
+    // A pumped install numbers under an allocator of its own, leased here and locked before its pump attaches or pushes under it; it becomes the lifetime's copy id only once the install took it, and is given back otherwise. A replacement the person chose throws away what the pump before had not confirmed under its own allocator, which the commit says. A verifying load throws nothing away: Save here proved those runs spent before its create, and the copy before, which holds T, stays until a proved copy under the new allocator replaces it.
     const discard = replacesOnlyCopy || reopen !== undefined;
     const lease = loadsPumped() ? leaseAllocator(t.tabLifetimeId) : null;
-    const thrownAway = discard ? unconfirmedUnderAllocator(t) : null;
+    const thrownAway = discard && !verify ? unconfirmedUnderAllocator(t) : null;
     // The lease is given back however the install ends, a throw included, so a load that installed nothing holds no lock.
     let doc: ReturnType<typeof installTabDoc> | undefined;
     try {
@@ -12188,7 +12188,7 @@ export function shownReplicaQuestion(tabId: string): ShownQuestion | null {
   return { tabId, lifetime: tab.tabLifetimeId, loads: untrack(() => tabLoadVersions.get(tabId)), hub: held.hub, question, text: held.hub.text() };
 }
 
-/// The person's answer to the question `shown`, in one synchronous step. "mine" (Keep my edits) publishes T over the other side as the question holds it now; "theirs" (Use the current text) takes that side. The answer is taken only where the tab's life, load, hub and pump are the ones shown, no close holds its writes, its input was all read, and the question and T are the ones shown. The text the answer drops is kept on this device first, as a copy every tab of the path offers for seven days; where it cannot be kept nothing changes. A dropped run's spent record is proved under each name the tab holds before the answer goes in; the copy of the tab is stored right after it, before the pump sends anything.
+/// The person's answer to the question `shown`, in one synchronous step. "mine" (Keep my edits) publishes T over the other side as the question holds it now; "theirs" (Use the current text) takes that side. The answer is taken only where the tab's life, load, hub and pump are the ones shown, no close holds its writes, its input was all read, and the question and T are the ones shown. The text the answer drops is kept on this device first, as a copy every tab of the path offers for seven days; where it cannot be kept nothing changes. A dropped run's spent record is proved under each name the tab holds next, and only then does Keep at the last number lease a fresh allocator, so a refused answer moves none. The copy of the tab is stored right after the answer goes in, before the pump sends anything.
 export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQuestion): ReplicaAnswer {
   return untrack(() => {
     const tab = liveFileTabById(shown.tabId);
@@ -12203,23 +12203,31 @@ export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQue
     const r = hub.replica();
     if (r.question !== shown.question || hub.text() !== shown.text) return { kind: "refused", why: "changed" };
     const lifetime = tab.tabLifetimeId;
-    // Keep at the last number publishes under a fresh allocator the lifetime leases and locks; T equal to the other side publishes nothing.
-    const needsFresh = choice === "mine" && r.nextSeq >= MAX_SEQ && hub.text() !== shown.question.theirs.text.toString();
-    const freshId = needsFresh ? freshAllocator(lifetime) ?? undefined : undefined;
-    const step = resolveQuestion(r, choice, freshId, shown.question);
-    if (step.outcome === "ignored" || step.notChosen === null) return { kind: "refused", why: "no-number" };
-    const alternative = storeAlternative(tab, step.notChosen, lineageOf(r));
-    if (alternative === null) return { kind: "not-kept", other: step.notChosen };
-    let replica = step.replica;
-    for (const s of unprovedRetirements(replica)) {
+    // The text the answer drops: the other side for Keep, T for Use the current text.
+    const dropped = choice === "mine" ? shown.question.theirs.text.toString() : shown.text;
+    const alternative = storeAlternative(tab, dropped, lineageOf(r));
+    if (alternative === null) return { kind: "not-kept", other: dropped };
+    // An answer retires nothing of its own, so the retirements its step carries are the replica's.
+    const proved: Array<{ id: string; upTo: number }> = [];
+    for (const s of unprovedRetirements(r)) {
       if (!ownsName(lifetime, s.id)) continue;
       if (!proveSpentHeld(lifetime, s.id, s.upTo)) {
         // Nothing changed, so the copy of the side not chosen is not one yet.
         removeCopyKey(alternative.key);
         return { kind: "refused", why: "unproved" };
       }
-      replica = markRetirementSpent(replica, s).replica;
+      proved.push(s);
     }
+    // Keep at the last number publishes under a fresh allocator the lifetime leases and locks; T equal to the other side publishes nothing. It is leased only once the dropped text is kept and the retirements proved, so an answer refused before this point leaves the lifetime's allocator where it was.
+    const needsFresh = choice === "mine" && r.nextSeq >= MAX_SEQ && shown.text !== dropped;
+    const freshId = needsFresh ? freshAllocator(lifetime) ?? undefined : undefined;
+    const step = resolveQuestion(r, choice, freshId, shown.question);
+    if (step.outcome === "ignored") {
+      removeCopyKey(alternative.key);
+      return { kind: "refused", why: "no-number" };
+    }
+    let replica = step.replica;
+    for (const s of proved) replica = markRetirementSpent(replica, s).replica;
     notePersonWrite(lifetime);
     bumpLocalEdit(lifetime);
     hub.applyStep({ replica, viewChange: step.viewChange, outcome: step.outcome });
@@ -12235,15 +12243,16 @@ function replicaFileMissing(t: FileTab): boolean {
   return reading !== null && (reading.missing || t.fileMissing !== null);
 }
 
-/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T and read back holding it, and the tab reloaded from it under a check of its first attach answer. `asked`: the file was created, but read back with other text or after the person edited T: the tab reloaded keeping T, and its first attach answer asks which text to keep. `exists` (409), `too-large` (413), `uncertain` and `failed` keep the tab, its text and its copy as they were, with nothing tried again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), or the tab moved on while the create waited or after it (`changed`).
+/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T and read back holding it, and the tab reloaded from it under a check of its first attach answer. `asked`: the file was created, but read back with other text or after the person edited T: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409), `too-large` (413), `uncertain` and `failed` keep the tab, its text and its copy as they were, with nothing tried again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), or the tab moved on while the create waited (`changed`).
 export type ReplicaSaveHere =
   | { kind: "verified" }
   | { kind: "asked" }
+  | { kind: "not-loaded"; reason: string }
   | { kind: "exists" }
   | { kind: "too-large" }
   | { kind: "uncertain" }
   | { kind: "failed"; reason: string }
-  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "not-missing" | "unproved" | "not-stored" | "changed" };
+  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "not-missing" | "unproved" | "not-stored" | "other-not-stored" | "changed" };
 
 /// Proves spent, under the names the tab of `lifetime` holds, every number its replica queued or retired and storage has not proved, and records each proof in the replica, so no push carries any of those numbers again: what Save here creates holds them already. False where one could not be proved; the proofs before it stay recorded.
 function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
@@ -12274,9 +12283,9 @@ function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
 
 /// Saves T, the text a pumped tab holds, at the tab's own path whose file is gone: one exclusive create carrying all of T, never a write over the files route, never tried again. One per tab life at a time, counted as a write a close waits for (`writesOut`).
 ///
-/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A refusal of any kind (409, 413, an unknown outcome, a failure) keeps the tab, its text and its copy as they were.
+/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A refusal of any kind (409, 413, an unknown outcome, a failure) keeps the tab, its text and its copy as they were.
 ///
-/// On 201 the file is read back whole. The tab then reloads from it with its text kept, under a load reserved to verify it (`loadTabContent`'s `verify`): the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. Where the file read back other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
+/// On 201 the file is read back whole. Where that read fails or the tab cannot reload from it, the outcome says the file was created and the tab kept its text (`not-loaded`), never that nothing was written. The tab otherwise reloads from it with its text kept, under a load reserved to verify it (`loadTabContent`'s `verify`): the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. Where the file read back other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
 export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSaveHere> {
   const tab = liveFileTabById(tabId);
   const hub = hubFor(tabId);
@@ -12298,6 +12307,10 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   const revision = localEditRevision(lifetime);
   if (!proveRunsSpent(lifetime, hub)) return { kind: "refused", why: "unproved" };
   if (!storeCopyNow(lifetime).stored) return { kind: "refused", why: "not-stored" };
+  const question = hub.replica().question;
+  const alternative = question === null ? null : storeAlternative(tab, question.theirs.text.toString(), lineageOf(hub.replica()));
+  if (question !== null && alternative === null) return { kind: "refused", why: "other-not-stored" };
+  let reloaded = false;
   // The tab as the create found it: of the same life, load, hub, pump and path.
   const bound = (now: FileTab | null): now is FileTab =>
     now !== null && now.path === path && tabLoadVersions.get(now.id) === loads && hubFor(now.id) === hub && pumpFor(now.id) === pump &&
@@ -12323,33 +12336,38 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       if (e instanceof ApiError && e.status === 413) return { kind: "too-large" };
       return { kind: "failed", reason: errorText(e) };
     }
+    // From here the file holds T: what keeps the tab from reloading is said against a create that landed.
+    const notLoaded = (reason: string): ReplicaSaveHere => ({ kind: "not-loaded", reason });
     let back: FileResponse;
     try {
       back = await api.read(path);
     } catch (e) {
-      return { kind: "failed", reason: `the saved file could not be read back: ${errorText(e)}` };
+      return notLoaded(`reading it failed (${errorText(e)})`);
     }
     const now = tabOfLife(tab);
-    if (!bound(now)) return { kind: "refused", why: "changed" };
-    if (closeRefusesWrite(now)) return { kind: "refused", why: "held" };
+    if (!bound(now)) return notLoaded("the tab changed meanwhile");
+    if (closeRefusesWrite(now)) return notLoaded("a close holds this tab's writes");
     hub.drainInput();
-    if (tabInputAtRisk(now.id)) return { kind: "refused", why: "input" };
+    if (tabInputAtRisk(now.id)) return notLoaded("the editor is still taking input");
     const readBack = back.content === text && hub.text() === text && localEditRevision(lifetime) === revision;
     const end = await loadTabContent(now.id, path, undefined, undefined, true, undefined, false, false, true);
     switch (end) {
       case "installed":
+        reloaded = true;
         // The reload keeps what the person typed while it read, which the file does not hold.
         return readBack && hub.text() === text ? { kind: "verified" } : { kind: "asked" };
       case "edited":
-        return { kind: "refused", why: "input" };
+        return notLoaded("the editor is still taking input");
       case "missing":
-        return { kind: "failed", reason: "the file was gone again when the tab read it back" };
+        return notLoaded("the file was gone again when the tab read it");
       case "failed":
-        return { kind: "failed", reason: "the saved file could not be read back" };
+        return notLoaded("reading it failed");
       default:
-        return { kind: "refused", why: "changed" };
+        return notLoaded("the tab changed meanwhile");
     }
   } finally {
+    // Nothing replaced the replica, so the question still holds its other side.
+    if (alternative !== null && !reloaded) removeCopyKey(alternative.key);
     replicaExports.delete(lifetime);
     settle();
   }

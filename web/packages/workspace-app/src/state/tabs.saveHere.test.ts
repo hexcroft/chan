@@ -25,11 +25,12 @@ import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__
 import { api } from "../api/client";
 import { ApiError, UncertainOutcomeError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
+import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, copyStatus, installRecoveryCopies } from "./recoveryCopies.svelte";
 import type { Mirror } from "./replica/mirror";
 import { hubFor, replicaReadingOf, replicaRisks, resetTabDocsForTests } from "./tabDocs.svelte";
-import { clearRecentlyClosedTabsForTest, saveMissingReplicaHere, setTabContentByPerson, shownReplicaQuestion } from "./tabs.svelte";
+import { clearRecentlyClosedTabsForTest, registerPendingEditFlush, saveMissingReplicaHere, setTabContentByPerson, shownReplicaQuestion } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -38,6 +39,7 @@ Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
 const TAB = "pumped-tab";
 
 let stop: () => void = () => {};
+const stops: Array<() => void> = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -51,6 +53,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  for (const s of stops.splice(0)) s();
   stop();
   resetTabDocsForTests();
   setSocketFactory(null);
@@ -107,9 +110,32 @@ function dialed(since: number): DocSocket[] {
   return docSockets.slice(since);
 }
 
+/// The texts of the protected copies storage holds for the path.
+function protectedTexts(): string[] {
+  return storedCopies(PATH).filter((c) => c.lock).map((c) => c.text);
+}
+
+/// The texts of the copies storage holds of a question's side an answer did not keep.
+function notChosen(): string[] {
+  return storedCopies(PATH).filter((c) => c.kind === "not-chosen").map((c) => c.text);
+}
+
+/// Storage refuses, as a full device does, every write whose key or value `refuse` picks.
+function refuseWrites(refuse: (key: string, value: string) => boolean): void {
+  const setItem = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+    if (refuse(key, value)) throw new DOMException("full", "QuotaExceededError");
+    return setItem.call(this, key, value);
+  });
+}
+
 describe("Save here of a gone file", () => {
   test("proves the tab's run spent and its copy stored, then creates the file once with all of T and writes nothing else", async () => {
     const { client } = await missing();
+    // Typed after the file went: no copy holds it until Save here stores one.
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!!\n")).toBe("applied");
+    await settle();
+    const before = copyStatus(lifetime()).stored;
     const order: string[] = [];
     const setItem = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
@@ -120,14 +146,15 @@ describe("Save here of a gone file", () => {
       order.push(`create, copy stored: ${copyStatus(lifetime()).stored}`);
     });
     const write = vi.spyOn(api, "write");
-    fileHolds("hello!\n");
+    fileHolds("hello!!\n");
 
     const result = await saveHere();
 
-    expect({ result, order, creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({
+    expect({ before, result, order, creates: create.mock.calls, writes: write.mock.calls.length }).toEqual({
+      before: false,
       result: { kind: "verified" },
-      order: ["spent 1", "create, copy stored: true"],
-      creates: [[PATH, false, "hello!\n"]],
+      order: ["spent 2", "create, copy stored: true"],
+      creates: [[PATH, false, "hello!!\n"]],
       writes: 0,
     });
   });
@@ -220,6 +247,33 @@ describe("Save here of a gone file", () => {
       .toEqual({ result: { kind: "asked" }, named: null, kept: { text: "hello!\n", risks: 1, copies: ["hello!\n"] }, why: "no-base", theirs: "other\n", text: "hello!\n" });
   });
 
+  test("read back with other text, keeps the stored copy of T where storage refuses the copy under the new allocator", async () => {
+    await missing();
+    vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "other\n", { authority_epoch: L2 }));
+    let full = false;
+    refuseWrites((key) => full && key.startsWith(RECOVERY_PREFIX));
+    vi.spyOn(api, "readStream").mockImplementation(async () => {
+      // Storage fills as the reload reads.
+      full = true;
+      return answer(PATH, "other\n", { authority_epoch: L2 });
+    });
+    const before = protectedTexts();
+
+    const result = await saveHere();
+
+    expect({ before, result, text: hubFor(TAB)!.text(), copies: protectedTexts() })
+      .toEqual({ before: ["hello!\n"], result: { kind: "asked" }, text: "hello!\n", copies: ["hello!\n"] });
+    // Once storage takes writes again, the copy under the new allocator replaces it.
+    full = false;
+    for (let i = 0; i < 70; i += 1) await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    const fresh = hubFor(TAB)!.replica().clientId;
+
+    expect(storedCopies(PATH).map((c) => ({ underFresh: c.id === fresh, lock: c.lock, text: c.text })))
+      .toEqual([{ underFresh: true, lock: true, text: "hello!\n" }]);
+  });
+
   test("read back holding T, keeps what the person typed while the tab reloaded and asks at the first attach", async () => {
     await missing();
     vi.spyOn(api, "create").mockResolvedValue(undefined);
@@ -271,6 +325,65 @@ describe("Save here of a gone file", () => {
     }).toEqual({ result: expected, creates: 1, writes: 0, reads: 0, hub: true, text: "hello!\n", missing: true, stored: true });
   });
 
+  test("whose create landed but whose file could not be read back says the file was created, and keeps the tab, its hub, T and its copy", async () => {
+    const { hub, client } = await missing();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "read").mockRejectedValue(new ApiError(500, "disk full"));
+    const write = vi.spyOn(api, "write");
+
+    const result = await saveHere();
+
+    expect({
+      result,
+      creates: create.mock.calls.length,
+      writes: write.mock.calls.length,
+      hub: hubFor(TAB) === hub && hub.replica().clientId === client,
+      text: hubFor(TAB)!.text(),
+      missing: replicaReadingOf(readTab(TAB)!)?.missing,
+      copies: protectedTexts(),
+    }).toEqual({
+      result: { kind: "not-loaded", reason: "reading it failed (disk full)" }, creates: 1, writes: 0, hub: true, text: "hello!\n", missing: true, copies: ["hello!\n"],
+    });
+  });
+
+  test("while a create of the tab is out, a second sends nothing", async () => {
+    await missing();
+    const out: Array<() => void> = [];
+    const create = vi.spyOn(api, "create").mockImplementation(() => new Promise<void>((resolve) => void out.push(resolve)));
+    fileHolds("hello!\n");
+
+    const first = saveMissingReplicaHere(TAB);
+    await settle();
+    const second = saveMissingReplicaHere(TAB);
+    await settle();
+    const creates = create.mock.calls.length;
+    for (const resolve of out) resolve();
+    await settle();
+
+    expect({ creates, second: await second, first: await first }).toEqual({ creates: 1, second: { kind: "refused", why: "busy" }, first: { kind: "verified" } });
+  });
+
+  test("over input the editor has not read sends nothing and proves nothing spent", async () => {
+    const { client } = await missing();
+    stops.push(registerPendingEditFlush(TAB, { send: () => {}, hold: () => false, pending: () => true }));
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    expect({ result: await saveMissingReplicaHere(TAB), creates: create.mock.calls.length, spent: localStorage.getItem(SPENT_PREFIX + client) })
+      .toEqual({ result: { kind: "refused", why: "input" }, creates: 0, spent: null });
+  });
+
+  test("while a close holds the tab's writes sends nothing and proves nothing spent", async () => {
+    const { client } = await missing();
+    raiseCloseBarrier("closing", { kind: "targets", lifetimes: new Set([lifetime()]), panes: new Set() });
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    try {
+      expect({ result: await saveMissingReplicaHere(TAB), creates: create.mock.calls.length, spent: localStorage.getItem(SPENT_PREFIX + client) })
+        .toEqual({ result: { kind: "refused", why: "held" }, creates: 0, spent: null });
+    } finally {
+      lowerCloseBarrier("closing");
+    }
+  });
+
   test("of a tab whose file is there sends nothing", async () => {
     await load(TAB, "hello\n");
     await settle();
@@ -309,5 +422,59 @@ describe("Save here of a gone file", () => {
 
     expect({ result: await saveMissingReplicaHere(TAB), creates: create.mock.calls.length, text: hubFor(TAB)!.text() })
       .toEqual({ result: { kind: "refused", why: "not-stored" }, creates: 0, text: "hello!!\n" });
+  });
+});
+
+describe("Save here of a gone file whose tab asks which text to keep", () => {
+  /// The tab's edit to "hello!\n" went out and its answer was lost with the socket; at the redial the server holds "theirs\n" and cannot say what landed, so the tab asks; then the file goes. The hub.
+  async function askingThenGone(): Promise<Mirror> {
+    await load(TAB, "hello\n");
+    await settle();
+    goLive();
+    await settle();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await settle();
+    const before = docSockets.length;
+    lastDocSocket().onclose?.({ code: 1006 });
+    await settle();
+    for (let spent = 0; docSockets.length === before && spent < 30_000; spent += 50) await vi.advanceTimersByTimeAsync(50);
+    lastDocSocket().deliver(hello(), snapshot("theirs\n", 2, "gap", "unknown"));
+    await settle();
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    const hub = hubFor(TAB)!;
+    expect({ missing: replicaReadingOf(readTab(TAB)!)?.missing, asking: hub.replica().question?.theirs.text.toString() }).toEqual({ missing: true, asking: "theirs\n" });
+    return hub;
+  }
+
+  test("keeps the other side on this device before the create, as the text not chosen", async () => {
+    await askingThenGone();
+    const atCreate: string[][] = [];
+    vi.spyOn(api, "create").mockImplementation(async () => void atCreate.push(notChosen()));
+    fileHolds("hello!\n");
+
+    const result = await saveHere();
+
+    expect({ result, atCreate, question: shownReplicaQuestion(TAB), text: hubFor(TAB)!.text(), kept: notChosen() })
+      .toEqual({ result: { kind: "verified" }, atCreate: [["theirs\n"]], question: null, text: "hello!\n", kept: ["theirs\n"] });
+  });
+
+  test("where the other side cannot be kept on this device sends nothing, and the question stays", async () => {
+    const hub = await askingThenGone();
+    const question = hub.replica().question;
+    refuseWrites((key, value) => key.startsWith(RECOVERY_PREFIX) && value.includes('"not-chosen"'));
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    expect({ result: await saveMissingReplicaHere(TAB), creates: create.mock.calls.length, same: hub.replica().question === question, text: hub.text() })
+      .toEqual({ result: { kind: "refused", why: "other-not-stored" }, creates: 0, same: true, text: "hello!\n" });
+  });
+
+  test("whose create is refused keeps no copy of the other side, which the question still holds", async () => {
+    const hub = await askingThenGone();
+    const question = hub.replica().question;
+    vi.spyOn(api, "create").mockRejectedValue(new ApiError(409, "exists"));
+
+    expect({ result: await saveHere(), same: hub.replica().question === question, kept: notChosen() })
+      .toEqual({ result: { kind: "exists" }, same: true, kept: [] });
   });
 });
