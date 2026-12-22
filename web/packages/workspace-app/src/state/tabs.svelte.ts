@@ -13546,6 +13546,8 @@ export async function reloadChangedOnDisk(tabId: string, byOp?: string): Promise
 /// A yes to a reload by a load is the person's choice over the text the question was asked over. It is carried out only while the tab is of the same life at the same path with no close refusing it (`stillChosenFor`), no load began or ended since (each ends the question's choice, `beginDiskChoice` and `endTabLoad`), and the person made no edit since and left no input unread in its editor (`reloadConsentStands`); otherwise nothing is installed and the tab keeps its text.
 ///
 /// A yes for a pumped tab, by either route, is carried out only where the person made no edit since, its editor holds no input left unread, and the tab shows the server text it showed as the question was asked (`pumpedPosition`); otherwise nothing is sent or installed and the tab keeps its text.
+///
+/// A pumped tab that reads clean is reloaded with no question asked. Where its editor still holds input once the flush has run, unread in a mounted body or a view of the hub (a composition, a read that threw, `tabInputAtRisk`), the reload would replace that input unseen, so the status line says so, nothing is sent or installed and the tab keeps its text.
 export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise<void> {
   if (barrierRefusesTab(tabId, byOp)) return;
   const before = findFileTabById(tabId);
@@ -13585,6 +13587,9 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     if (!reloadConsentStands(asked, editsAtQuestion, serverAtQuestion)) return;
     t = asked;
     keepsReplaced = !throughSession && copyKept === true;
+  } else if (replicaReadingOf(t) !== null && tabInputAtRisk(t.id)) {
+    notify(`Reload from disk of ${t.path} was not applied: the tab's editor held input in progress. The tab keeps its text.`);
+    return;
   }
   await takeDiskText(t, byOp, keepsReplaced);
 }
