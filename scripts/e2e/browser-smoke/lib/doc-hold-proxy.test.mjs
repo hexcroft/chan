@@ -4,7 +4,7 @@ import http from "node:http";
 import net from "node:net";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
-import { docSocketPath, httpRouteOf, startDocHoldProxy } from "./doc-hold-proxy.mjs";
+import { docSocketPath, httpRouteOf, reportUrl, startDocHoldProxy } from "./doc-hold-proxy.mjs";
 
 const SECRET = "s3cr3t-DO-NOT-RECORD";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -165,6 +165,9 @@ test("routes: document sockets under any prefix, the sync route and file paths",
   assert.deepEqual(httpRouteOf("PUT", u("/t/x/api/fs/notes/a%20b.md?t=x")), { route: "fs", path: "notes/a b.md" });
   assert.equal(httpRouteOf("GET", u("/api/fs/")), null);
   assert.equal(httpRouteOf("GET", u("/index.html")), null);
+  assert.deepEqual(httpRouteOf("POST", u("/t/x/api/fs/dir/api/doc/sync")), { route: "fs", path: "dir/api/doc/sync" },
+    "the file route's boundary wins over a file name that ends like the sync route");
+  assert.deepEqual(httpRouteOf("POST", u("/t/x/api/doc/sync")), { route: "sync", path: null });
 });
 
 test("refuses a non-loopback target and invalid arms", async (t) => {
@@ -436,4 +439,330 @@ test("close tears down held requests, open sockets and the listener", async (t) 
   assert.equal(await a.closed, 1006);
   assert.match(await answer, /ECONNRESET|socket hang up/);
   assert.throws(() => proxy.armFrame({ path: "a.md", direction: "client->server", action: "hold" }), { code: "PROXY_CLOSED" });
+});
+
+/**
+ * A bare upstream whose HTTP answers the test scripts, behind a proxy. Its
+ * document sockets send nothing on their own, so every frame is the test's.
+ */
+async function scriptedRig(t, onHttp = (_req, res) => res.end("ok"), options = {}) {
+  const server = http.createServer((req, res) => onHttp(req, res));
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => sockets.delete(socket));
+  });
+  const wss = new WebSocketServer({ server, perMessageDeflate: false });
+  wss.on("connection", (socket) => socket.on("error", () => {}));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const targetUrl = `http://127.0.0.1:${server.address().port}`;
+  const proxy = await startDocHoldProxy({ targetUrl, deadlineMs: 3000, ...options });
+  const clients = new Set();
+  t.after(async () => {
+    for (const client of clients) client.terminate();
+    await proxy.close();
+    for (const socket of wss.clients) socket.terminate();
+    for (const socket of sockets) socket.destroy();
+    await Promise.all([new Promise((r) => wss.close(r)), new Promise((r) => server.close(r))]);
+  });
+
+  /** A document socket through the proxy and its upstream peer, with what each received. */
+  async function dial(query = "") {
+    const accepted = once(wss, "connection");
+    const client = new WebSocket(`${proxy.url.replace("http:", "ws:")}/t/x/api/doc/ws?path=a.md${query}`);
+    clients.add(client);
+    const received = [];
+    const input = [];
+    client.on("error", () => {});
+    client.on("message", (data, binary) => received.push({ data, binary }));
+    const closed = new Promise((resolve) => client.once("close", (code) => resolve(code)));
+    await once(client, "open");
+    const [peer] = await accepted;
+    peer.on("message", (data, binary) => input.push({ data, binary }));
+    return { client, peer, received, input, closed };
+  }
+
+  /** One request; resolves `{ status, body }` or `{ error }` and never rejects. */
+  function request(path, method = "GET", body = undefined, { base = proxy.url, agent = false } = {}) {
+    return new Promise((resolve) => {
+      const req = http.request(new URL(path, base), { method, agent }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", (e) => resolve({ error: e.code }));
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }));
+      });
+      req.on("error", (e) => resolve({ error: e.code }));
+      req.end(body);
+    });
+  }
+  return { server, targetUrl, proxy, dial, request };
+}
+
+/** The problem codes `verifyArms` and `assertClean` throw, empty when one passes. */
+function verdicts(proxy) {
+  return ["verifyArms", "assertClean"].map((method) => {
+    try {
+      proxy[method]();
+      return [];
+    } catch (error) {
+      return error.problems.map((p) => p.code);
+    }
+  });
+}
+
+for (const direction of ["server->client", "client->server"]) {
+  test(`a disconnect after forwarding waits for the write: a 12 MiB frame reaches a slow reader whole (${direction})`, async (t) => {
+    const { proxy, dial } = await scriptedRig(t);
+    const down = direction === "server->client";
+    const type = down ? "updates" : "push";
+    const rule = proxy.armFrame({ path: "a.md", direction, type, action: "disconnect", when: "after", side: down ? "client" : "upstream" });
+    const { client, peer, received, input } = await dial();
+    const [from, to, got] = down ? [peer, client, received] : [client, peer, input];
+    to.pause();
+    const gone = once(to, "close");
+    const data = Buffer.from(JSON.stringify({ type, payload: "x".repeat(12 * 1024 * 1024) }));
+    setTimeout(() => to.resume(), 160);
+    from.send(data, { binary: false });
+    await gone;
+    assert.equal(got.length, 1, "the frame arrived before the cut");
+    assert.equal(Buffer.compare(got[0].data, data), 0);
+    const trace = proxy.trace();
+    const forward = trace.find((e) => e.event === "forward" && e.rule === rule.id);
+    const cut = trace.find((e) => e.event === "disconnect" && e.rule === rule.id);
+    assert.ok(forward && cut && forward.seq < cut.seq, "forward is recorded once written, then the cut");
+    proxy.assertClean();
+  });
+}
+
+test("a disconnect after forwarding fails when its destination is already gone", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  proxy.armFrame({ id: "first-cut", path: "a.md", direction: "server->client", type: "updates", action: "disconnect", side: "client" });
+  const late = proxy.armFrame({ id: "late-cut", path: "a.md", direction: "server->client", type: "push-ok",
+    action: "disconnect", when: "after", side: "client" });
+  const { peer, closed } = await dial();
+  peer.send(JSON.stringify({ type: "updates" }));
+  await closed;
+  peer.send(JSON.stringify({ type: "push-ok" }));
+  await proxy.waitFor((e) => e.event === "discard" && e.type === "push-ok");
+  assert.equal(late.hits, 1);
+  assert.ok(!proxy.trace().some((e) => e.event === "forward" && e.type === "push-ok"));
+  const [arms, clean] = verdicts(proxy);
+  assert.deepEqual(arms, ["ARM_FAILED"]);
+  assert.deepEqual(clean, ["ARM_FAILED"]);
+  const error = (() => { try { proxy.verifyArms(); } catch (e) { return e; } })();
+  assert.deepEqual(error.problems[0].reasons, ["DESTINATION_GONE"]);
+});
+
+for (const action of ["holdResponse", "dropResponse"]) {
+  test(`${action} stays pending until the server answers and keeps a deadline it missed`, async (t) => {
+    const gate = Promise.withResolvers();
+    const { proxy, request } = await scriptedRig(t, (_req, res) => gate.resolve(res));
+    const rule = proxy.armHttp({ id: "late", path: "a.md", method: "PUT", action, deadlineMs: 150 });
+    const answer = request("/t/x/api/fs/a.md", "PUT", "document");
+    const res = await gate.promise;
+    await rule.waitForHit(1);
+    await sleep(220);
+    assert.equal(proxy.httpRecords()[0].outcome, "pending");
+    const [arms, clean] = verdicts(proxy);
+    assert.deepEqual(arms, ["ARM_PENDING", "ARM_EXPIRED"], "the fault has not happened yet");
+    assert.ok(clean.includes("ARM_DEADLINE"));
+    res.end("committed");
+    if (action === "holdResponse") {
+      await rule.waitForHeld(1);
+      rule.release();
+      assert.equal((await answer).status, 200);
+    } else {
+      assert.ok((await answer).error, "the page lost the answer");
+    }
+    assert.deepEqual(verdicts(proxy)[0], ["ARM_EXPIRED"], "a late answer does not erase the expiry");
+  });
+}
+
+test("a response hold fails its action when the server's answer breaks off", async (t) => {
+  const { proxy, request } = await scriptedRig(t, (_req, res) => {
+    res.writeHead(200, { "content-length": "20" });
+    res.write("incomplete");
+    setTimeout(() => res.destroy(), 30);
+  });
+  const rule = proxy.armHttp({ path: "a.md", action: "holdResponse" });
+  const result = await request("/api/fs/a.md");
+  assert.equal(result.status, 502);
+  assert.equal(rule.heldCount, 0);
+  assert.deepEqual(verdicts(proxy)[0], ["ARM_FAILED"]);
+  assert.deepEqual(proxy.errors().map((e) => [e.code, e.cause]), [["UPSTREAM_ERROR", "UPSTREAM_TRUNCATED"]]);
+});
+
+test("a response that breaks off fails closed on file, sync and static routes", async (t) => {
+  const { proxy, request } = await scriptedRig(t, (req, res) => {
+    if (req.url.startsWith("/reset")) { res.destroy(); return; }
+    res.writeHead(200, { "content-length": "20" });
+    res.write("incomplete");
+    setTimeout(() => res.destroy(), 30);
+  });
+  assert.ok((await request("/t/x/api/fs/a.md")).error);
+  assert.ok((await request("/t/x/api/doc/sync", "POST", JSON.stringify({ path: "b.md" }))).error);
+  assert.ok((await request("/static/app.css")).error);
+  assert.equal((await request("/reset/api/fs/c.md")).status, 502, "a reset before any header is a 502");
+  assert.deepEqual(proxy.httpRecords().map((r) => [r.path, r.outcome]),
+    [["a.md", "upstream-truncated"], ["b.md", "upstream-truncated"], ["c.md", "upstream-error"]]);
+  assert.deepEqual(proxy.errors().map((e) => e.code),
+    ["UPSTREAM_TRUNCATED", "UPSTREAM_TRUNCATED", "UPSTREAM_TRUNCATED", "UPSTREAM_ERROR"]);
+  assert.throws(() => proxy.assertClean(), { code: "PROXY_NOT_CLEAN" });
+});
+
+test("a page that cancels its request and a proxy that closes are not upstream failures", async (t) => {
+  const answers = [];
+  const { proxy } = await scriptedRig(t, (_req, res) => {
+    res.writeHead(200, { "content-length": "20" });
+    res.write("slow");
+    answers.push(res);
+  });
+  for (const path of ["/api/fs/a.md", "/static/app.css"]) {
+    const req = http.get(`${proxy.url}${path}`, { agent: false }, (res) => { res.once("data", () => req.destroy()); });
+    req.on("error", () => {});
+    await new Promise((resolve) => req.once("close", resolve));
+  }
+  await proxy.waitFor((e) => e.event === "http-done" && e.outcome === "client-cancelled");
+  await sleep(50);
+  assert.deepEqual(proxy.errors(), []);
+  const open = new Promise((resolve) => {
+    http.get(`${proxy.url}/api/fs/b.md`, { agent: false }, (res) => { res.once("data", resolve); res.on("error", () => {}); })
+      .on("error", () => {});
+  });
+  await open;
+  await proxy.close();
+  await sleep(50);
+  assert.deepEqual(proxy.errors(), []);
+  assert.deepEqual(proxy.httpRecords().map((r) => r.outcome), ["client-cancelled", "proxy-closed"]);
+  for (const res of answers) res.destroy();
+});
+
+test("reports keep only the path and window values of a URL, whatever the token parameter's spelling", async (t) => {
+  assert.equal(reportUrl("/t/x/api/doc/ws?path=notes%2Fa%20b.md&w=win-1&t=a&%74=b&T=c&token=d"),
+    "/t/x/api/doc/ws?path=notes%2Fa%20b.md&w=win-1&t=<token>&t=<token>&<redacted>&<redacted>");
+  const { proxy, dial, request } = await scriptedRig(t);
+  await dial(`&t=first&%74=${SECRET}-ws&k=${SECRET}-other`);
+  await request(`/t/x/api/fs/a.md?t=first&%74=${SECRET}-http&t=${SECRET}-again`);
+  await request(`/static/app.css?%74=${SECRET}-static`);
+  const everything = JSON.stringify([proxy.trace(), proxy.dumpTrace(), proxy.httpRecords(), proxy.errors()]);
+  assert.ok(!everything.includes(SECRET), "a query value leaked into a report");
+  assert.equal(proxy.httpRecords()[0].url, "/t/x/api/fs/a.md?t=<token>&t=<token>&t=<token>");
+  proxy.assertClean();
+});
+
+test("a matcher that throws is reported by rule, never by its message", async (t) => {
+  const { proxy, request } = await scriptedRig(t);
+  proxy.armHttp({ id: "fragile", path: "a.md", action: "holdRequest",
+    match() { throw new Error(`Authorization: Bearer ${SECRET}`); } });
+  assert.equal((await request("/api/fs/a.md")).status, 200, "the request passes when no rule accepts it");
+  assert.deepEqual(proxy.errors(), [{ code: "MATCH_THREW", rule: "fragile", detail: "fragile" }]);
+  const thrown = (() => { try { proxy.assertClean(); } catch (e) { return e; } })();
+  const surfaces = JSON.stringify([proxy.trace(), proxy.dumpTrace(), proxy.httpRecords(), proxy.errors(),
+    thrown.message, thrown.problems]);
+  assert.ok(!surfaces.includes(SECRET), "a matcher's message leaked into a report");
+});
+
+for (const path of ["/api/fs/a.md", "/static/app.css"]) {
+  test(`closing the proxy leaves a direct request to the same server alone (${path})`, async (t) => {
+    const direct = Promise.withResolvers();
+    let proxied = null;
+    const { proxy, targetUrl, request } = await scriptedRig(t, (req, res) => {
+      if (req.url === path) { proxied = req.socket; res.end("ok"); return; }
+      direct.resolve({ res, shared: req.socket === proxied });
+    });
+    assert.equal((await request(path)).status, 200);
+    const answer = request("/control", "GET", undefined, { base: targetUrl, agent: http.globalAgent });
+    const { res, shared } = await direct.promise;
+    assert.equal(shared, false, "the proxy's upstream socket is its own");
+    await proxy.close();
+    res.end("ok");
+    assert.equal((await answer).status, 200);
+  });
+}
+
+test("held requests and answers count against the queue bounds and are let go on close", async (t) => {
+  const { proxy, request } = await scriptedRig(t, (_req, res) => res.end("12345"), { maxQueueMessages: 1, maxQueueBytes: 4 });
+  const hold = proxy.armHttp({ id: "hold", path: "a.md", method: "PUT", action: "holdRequest", count: Infinity });
+  const first = request("/api/fs/a.md", "PUT", "1234");
+  await hold.waitForHeld(1);
+  const second = request("/api/fs/a.md", "PUT", "5678");
+  assert.equal(await settled(second, 300), "resolved", "a second held body is refused, not retained");
+  assert.ok((await second).error);
+  assert.equal(hold.heldCount, 1);
+  const answer = proxy.armHttp({ id: "answer", path: "b.md", action: "holdResponse" });
+  const big = request("/api/fs/b.md");
+  assert.equal(await settled(big, 300), "resolved", "a 5-byte answer does not fit a 4-byte queue");
+  assert.ok((await big).error);
+  assert.equal(answer.heldCount, 0);
+  assert.deepEqual(proxy.errors().map((e) => [e.code, e.rule]), [["QUEUE_LIMIT", "hold"], ["QUEUE_LIMIT", "answer"]]);
+  await proxy.close();
+  assert.ok((await first).error);
+  assert.equal(hold.heldCount, 0, "close lets go of the held body");
+  const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+  assert.deepEqual(problems.map((p) => [p.code, p.rule, p.held ?? p.reasons]), [
+    ["ARM_FAILED", "hold", ["QUEUE_LIMIT"]], ["HELD_UNRELEASED", "hold", 1], ["ARM_FAILED", "answer", ["QUEUE_LIMIT"]],
+  ]);
+});
+
+test("a frame over the queue bound is refused before a rule holds it", async (t) => {
+  const { proxy, dial } = await scriptedRig(t, undefined, { maxQueueMessages: 1 });
+  const hold = proxy.armFrame({ path: "a.md", direction: "server->client", count: Infinity });
+  const { peer, closed } = await dial();
+  peer.send("one");
+  peer.send("two");
+  await closed;
+  assert.equal(hold.hits, 1, "the refused frame was never claimed");
+  await proxy.waitFor((e) => e.event === "retire");
+  assert.equal(hold.heldCount, 0);
+  const [arms, clean] = verdicts(proxy);
+  assert.deepEqual(arms, ["HELD_UNRELEASED"]);
+  assert.deepEqual(clean, ["HELD_UNRELEASED", "QUEUE_LIMIT"]);
+});
+
+test("a finished connection lets go of its held frames and still reports them unreleased", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  const hold = proxy.armFrame({ id: "kept", path: "a.md", direction: "client->server" });
+  const { client, peer } = await dial();
+  client.send("held");
+  await hold.waitForHeld(1);
+  peer.close(1000);
+  client.close(1000);
+  await proxy.waitFor((e) => e.event === "retire");
+  assert.equal(hold.heldCount, 0);
+  const problems = (() => { try { proxy.verifyArms(); } catch (e) { return e.problems; } })();
+  assert.deepEqual(problems, [{ code: "HELD_UNRELEASED", rule: "kept", held: 1 }]);
+});
+
+test("a source cut ends its stream at the frame boundary: frames queued behind it are discarded", async (t) => {
+  const { proxy, dial } = await scriptedRig(t);
+  const first = proxy.armFrame({ path: "a.md", direction: "server->client", type: "first" });
+  proxy.armFrame({ path: "a.md", direction: "server->client", type: "second", action: "disconnect", side: "upstream" });
+  const { client, peer, received } = await dial();
+  for (const type of ["first", "second", "third"]) peer.send(JSON.stringify({ type }));
+  await proxy.waitFor((e) => e.event === "frame" && e.type === "third");
+  const delivered = once(client, "message");
+  first.releaseOne();
+  await delivered;
+  const pong = once(client, "pong");
+  client.ping();
+  await pong;
+  assert.deepEqual(received.map((m) => JSON.parse(m.data).type), ["first"]);
+  assert.ok(proxy.trace().some((e) => e.event === "discard" && e.reason === "source-cut" && e.type === "third"));
+  assert.equal(client.readyState, WebSocket.OPEN, "an upstream-only cut leaves the page connected");
+  proxy.assertClean();
+});
+
+test("an upstream refusal of a document socket is relayed and reported once, not as an error", async (t) => {
+  const { proxy, server } = await scriptedRig(t);
+  server.removeAllListeners("upgrade");
+  server.on("upgrade", (_req, socket) => socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+  const socket = new WebSocket(`${proxy.url.replace("http:", "ws:")}/api/doc/ws?path=a.md`);
+  const message = await new Promise((resolve) => socket.once("error", (e) => resolve(e.message)));
+  assert.match(message, /404/);
+  await proxy.waitFor((e) => e.event === "retire");
+  await sleep(30);
+  assert.deepEqual(proxy.trace().filter((e) => e.event === "refused").map((e) => e.status), [404]);
+  assert.deepEqual(proxy.errors(), []);
 });

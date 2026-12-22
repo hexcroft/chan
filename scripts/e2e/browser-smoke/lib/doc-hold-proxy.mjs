@@ -13,28 +13,64 @@ const HTTP_ACTIONS = new Set(["holdRequest", "holdResponse", "dropResponse", "re
 const HTTP_ROUTES = new Set(["sync", "fs"]);
 const SIDES = new Set(["client", "upstream", "both"]);
 const WHENS = new Set(["before", "after"]);
+// Query parameters whose values a report may show. `t` is the session token;
+// every other parameter is reduced to a placeholder, name included.
+const SHOWN_QUERY = new Set(["path", "w"]);
+const TOKEN_QUERY = new Set(["t"]);
 const fault = (code, detail) =>
   Object.assign(new Error(detail === undefined ? code : `${code}: ${maskTokens(detail)}`), { code });
 const positive = (n) => Number.isSafeInteger(n) && n > 0;
 const optionalFunction = (f) => f === undefined || typeof f === "function";
 const optionalString = (s) => s === undefined || typeof s === "string";
+// An error's own code when it is a plain identifier (an errno name or one of
+// this module's codes). Messages are never copied: they can carry anything.
+const causeOf = (error) =>
+  (typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : "UNKNOWN");
 
 /** The workspace path a document socket names, or null when the URL is not one. */
 export function docSocketPath(url) {
   return url.pathname.endsWith("/api/doc/ws") ? url.searchParams.get("path") : null;
 }
 
-/** `{ route, path }` for a document sync or a file request, else null. */
+/**
+ * `{ route, path }` for a document sync or a file request, else null. The
+ * file route's boundary is resolved first, so a file whose name ends in
+ * `/api/doc/sync` stays a file.
+ */
 export function httpRouteOf(method, url) {
-  if (method === "POST" && url.pathname.endsWith("/api/doc/sync")) return { route: "sync", path: null };
   const at = url.pathname.indexOf("/api/fs/");
-  if (at < 0 || url.pathname.length === at + 8) return null;
-  const raw = url.pathname.slice(at + 8);
-  try {
-    return { route: "fs", path: decodeURIComponent(raw) };
-  } catch {
-    return { route: "fs", path: raw };
+  if (at >= 0) {
+    const raw = url.pathname.slice(at + 8);
+    if (!raw) return null;
+    try {
+      return { route: "fs", path: decodeURIComponent(raw) };
+    } catch {
+      return { route: "fs", path: raw };
+    }
   }
+  if (method === "POST" && url.pathname.endsWith("/api/doc/sync")) return { route: "sync", path: null };
+  return null;
+}
+
+/**
+ * A request target as reports may hold it: the path, the `path` and `w`
+ * query values, `t=<token>` for every token parameter however its name is
+ * spelled, and `<redacted>` for any other parameter.
+ */
+export function reportUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw, "http://127.0.0.1");
+  } catch {
+    return "<unparsed>";
+  }
+  const parts = [];
+  for (const [name, value] of url.searchParams) {
+    if (SHOWN_QUERY.has(name)) parts.push(`${name}=${encodeURIComponent(value)}`);
+    else if (TOKEN_QUERY.has(name)) parts.push(`${name}=<token>`);
+    else parts.push("<redacted>");
+  }
+  return maskTokens(url.pathname) + (parts.length ? `?${parts.join("&")}` : "");
 }
 
 /**
@@ -42,7 +78,14 @@ export function httpRouteOf(method, url) {
  * rules armed per document: frames on `/api/doc/ws` (matched by the decoded
  * `path` query parameter and the direction), and `POST /api/doc/sync` and
  * `/api/fs/<path>` requests. Every other request and socket passes through.
- * The trace never holds a header and masks `t=` tokens in every string.
+ *
+ * A rule's action counts only once it has taken effect: a frame is forwarded
+ * when its write completed, a disconnect after forwarding fires only then, and
+ * a response hold or drop only once the server answered. A disconnect cuts at
+ * a frame boundary: frames from a cut source that were queued behind the cut
+ * are discarded. Held frames and held HTTP bodies count against the queue
+ * bounds. The trace never holds a header or an error message, and reduces
+ * every URL with `reportUrl`.
  */
 export async function startDocHoldProxy({
   targetUrl, deadlineMs = 10000,
@@ -67,15 +110,19 @@ export async function startDocHoldProxy({
   const arms = [];
   const pairs = new Set();
   const sockets = new Set();
+  const heldHttp = new Set();
   const perPath = new Map();
+  // A private pool, so no upstream socket is shared with requests made
+  // outside the proxy and close() destroys only sockets the proxy opened.
+  const agent = new http.Agent({ keepAlive: false });
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
-  let seq = 0, connections = 0, armNumber = 0, traceFull = false, closed = false;
+  let seq = 0, connections = 0, armNumber = 0, traceFull = false, closed = false, heldHttpBytes = 0;
 
   function record(value) {
     if (traceFull) return null;
     if (trace.length >= maxTraceEvents) {
       traceFull = true;
-      errors.push({ code: "TRACE_LIMIT", detail: String(maxTraceEvents) });
+      errors.push({ code: "TRACE_LIMIT", limit: maxTraceEvents, detail: String(maxTraceEvents) });
       return null;
     }
     const entry = { seq: ++seq, t: Number((performance.now() - t0).toFixed(3)) };
@@ -86,10 +133,15 @@ export async function startDocHoldProxy({
     events.emit("record", entry);
     return entry;
   }
-  function proxyError(code, detail = "") {
-    const entry = { code, detail: maskTokens(detail) };
+  /** Record a failure from structured fields only; `detail` joins their values. */
+  function proxyError(code, meta = {}) {
+    const entry = { code };
+    for (const [key, value] of Object.entries(meta)) {
+      if (value !== undefined && value !== null) entry[key] = typeof value === "string" ? maskTokens(value) : value;
+    }
+    entry.detail = Object.entries(entry).filter(([key]) => key !== "code").map(([, value]) => value).join(" ");
     errors.push(entry);
-    record({ event: "error", code, detail: entry.detail });
+    record({ event: "error", ...entry });
   }
   function watch(socket) {
     if (sockets.has(socket)) return socket;
@@ -109,22 +161,29 @@ export async function startDocHoldProxy({
     }
     const arm = {
       id: id ?? `${kind}-${armNumber + 1}`, kind, ...fields, ordinal, count, match,
-      seen: 0, hits: 0, disabled: false, expired: false, held: [], timer: null, number: ++armNumber,
+      seen: 0, hits: 0, pending: 0, done: 0, failed: 0, failures: new Set(), abandoned: 0,
+      disabled: false, expired: false, held: [], timer: null, number: ++armNumber,
     };
     if (arms.some((other) => other.id === arm.id)) throw fault("DUPLICATE_ARM", arm.id);
     arm.timer = setTimeout(() => {
-      if (closed || satisfied(arm)) return;
+      if (closed || resolved(arm)) return;
       arm.expired = true;
-      proxyError("ARM_DEADLINE", `${arm.id} hits=${arm.hits}`);
+      proxyError("ARM_DEADLINE", { rule: arm.id, hits: arm.hits, done: arm.done });
     }, armDeadline);
     arm.timer.unref?.();
     arms.push(arm);
     record({ event: "arm", rule: arm.id, kind, action: arm.action, path: arm.path });
     return arm;
   }
-  const satisfied = (arm) => (arm.count === Infinity ? arm.hits > 0 : arm.hits >= arm.count);
+  const wanted = (arm, n) => (arm.count === Infinity ? n > 0 : n >= arm.count);
+  /** Every claimed action has taken effect or failed, and enough were claimed. */
+  const resolved = (arm) => arm.pending === 0 && wanted(arm, arm.done + arm.failed);
 
-  /** First enabled arm accepting this event, counting it as seen and hit. */
+  /**
+   * First enabled arm accepting this event. The slot is reserved here, so
+   * ordinal and count hold, and stays pending until the action takes effect
+   * (`complete`) or cannot (`failAction`).
+   */
   function claim(kind, filter, meta, payload) {
     for (const arm of arms) {
       if (arm.kind !== kind || arm.disabled || !filter(arm)) continue;
@@ -132,8 +191,8 @@ export async function startDocHoldProxy({
         let accepted;
         try {
           accepted = arm.match(payload, meta);
-        } catch (error) {
-          proxyError("MATCH_THREW", `${arm.id}: ${error?.message ?? error}`);
+        } catch {
+          proxyError("MATCH_THREW", { rule: arm.id });
           continue;
         }
         if (!accepted) continue;
@@ -141,20 +200,52 @@ export async function startDocHoldProxy({
       arm.seen++;
       if (arm.seen < arm.ordinal || (arm.count !== Infinity && arm.hits >= arm.count)) continue;
       arm.hits++;
-      if (satisfied(arm)) clearTimeout(arm.timer);
+      arm.pending++;
       events.emit("hit", arm);
       return arm;
     }
     return null;
   }
+  function complete(arm) {
+    arm.pending--;
+    arm.done++;
+    if (resolved(arm)) clearTimeout(arm.timer);
+    events.emit("hit", arm);
+  }
+  function failAction(arm, reason, label = {}) {
+    arm.pending--;
+    arm.failed++;
+    arm.failures.add(reason);
+    record({ event: "action-failed", rule: arm.id, reason, ...label });
+    if (resolved(arm)) clearTimeout(arm.timer);
+    events.emit("hit", arm);
+  }
 
-  function settle(item, state) {
-    if (item.state !== "held") return false;
+  function unhold(item, state) {
     item.state = state;
     item.arm.held = item.arm.held.filter((other) => other !== item);
+    if (item.http) {
+      heldHttp.delete(item);
+      heldHttpBytes -= item.size;
+    }
+  }
+  function settle(item, state) {
+    if (item.state !== "held") return false;
+    unhold(item, state);
     record({ event: state === "released" ? "release" : "drop-held", rule: item.arm.id, ...item.label });
-    item.settled(state);
+    const settled = item.settled;
+    item.settled = null;
+    settled(state);
     return true;
+  }
+  /** Retire a held item whose connection is gone; it still counts as unreleased. */
+  function abandon(item) {
+    if (item.state !== "held") return;
+    unhold(item, "abandoned");
+    item.arm.abandoned++;
+    item.settled = null;
+    item.bytes = null;
+    record({ event: "abandon-held", rule: item.arm.id, ...item.label });
   }
 
   function handle(arm) {
@@ -213,13 +304,18 @@ export async function startDocHoldProxy({
 
   // ---- Document sockets ----
 
+  /** Whether a frame of `size` bytes fits the direction's queue, counting the write in flight. */
+  function admit(pair, direction, size) {
+    const queue = pair.queues[direction];
+    const messages = queue.items.length + (queue.sending ? 1 : 0);
+    if (messages < maxQueueMessages && queue.bytes + size <= maxQueueBytes) return true;
+    proxyError("QUEUE_LIMIT", { connection: pair.ordinal, direction });
+    cut(pair, "both", null);
+    return false;
+  }
+
   function enqueue(pair, direction, item) {
     const queue = pair.queues[direction];
-    if (queue.items.length >= maxQueueMessages || queue.bytes + item.size > maxQueueBytes) {
-      proxyError("QUEUE_LIMIT", `connection ${pair.ordinal} ${direction}`);
-      cut(pair, "both", null);
-      return;
-    }
     queue.items.push(item);
     queue.bytes += item.size;
     pump(pair, direction);
@@ -244,9 +340,30 @@ export async function startDocHoldProxy({
     if (side !== "client") { pair.cut.upstream = true; pair.up.terminate(); }
   }
 
+  function live(pair, side) {
+    if (side === "client") {
+      return !pair.cut.client && (pair.client ? pair.client.readyState === WebSocket.OPEN : !pair.socket.destroyed);
+    }
+    return !pair.cut.upstream && (pair.up.readyState === WebSocket.OPEN || pair.up.readyState === WebSocket.CONNECTING);
+  }
+
+  /** Apply a disconnect action, failing it when no side it names is still connected. */
+  function applyCut(pair, item) {
+    const { side } = item.arm;
+    const any = side === "both" ? live(pair, "client") || live(pair, "upstream") : live(pair, side);
+    if (!any) { failAction(item.arm, "CUT_TARGET_GONE", item.label); return; }
+    cut(pair, side, item);
+    complete(item.arm);
+  }
+
+  /**
+   * Deliver one direction's queue in order, one write at a time: the next
+   * frame leaves only after the previous write completed, and its bytes stay
+   * counted against the queue until then.
+   */
   function pump(pair, direction) {
     const queue = pair.queues[direction];
-    while (queue.items.length) {
+    while (queue.items.length && !queue.sending) {
       const item = queue.items[0];
       if (item.state === "held") return;
       if (direction === S2C && !pair.client && !pair.cut.client) return;
@@ -254,27 +371,49 @@ export async function startDocHoldProxy({
       queue.bytes -= item.size;
       const to = direction === C2S ? pair.up : pair.client;
       const gone = direction === C2S ? pair.cut.upstream : pair.cut.client;
+      const sourceCut = direction === C2S ? pair.cut.client : pair.cut.upstream;
+      const pending = item.arm && item.action !== "hold";
       if (item.close) {
         if (!gone) closeSocket(to, item.code, item.reason);
         continue;
       }
-      if (item.state === "dropped" || item.action === "drop") {
-        record({ event: "drop", rule: item.arm?.id, ...item.label });
+      if (sourceCut) {
+        // The stream from a cut source ends at the cut; nothing queued behind it passes.
+        record({ event: "discard", reason: "source-cut", ...item.label });
+        if (pending) failAction(item.arm, "SOURCE_CUT", item.label);
         continue;
       }
-      if (item.action === "disconnect" && item.arm.when === "before") { cut(pair, item.arm.side, item); continue; }
-      if (gone || to?.readyState !== WebSocket.OPEN) {
-        record({ event: "discard", ...item.label });
-      } else {
-        to.send(item.bytes, { binary: item.binary });
-        record({ event: "forward", rule: item.arm?.id, ...item.label });
+      if (item.state === "dropped" || item.action === "drop") {
+        record({ event: "drop", rule: item.arm?.id, ...item.label });
+        if (pending) complete(item.arm);
+        continue;
       }
-      if (item.action === "disconnect") cut(pair, item.arm.side, item);
+      if (item.action === "disconnect" && item.arm.when === "before") { applyCut(pair, item); continue; }
+      if (gone || to?.readyState !== WebSocket.OPEN) {
+        record({ event: "discard", reason: "destination-gone", ...item.label });
+        if (pending) failAction(item.arm, "DESTINATION_GONE", item.label);
+        continue;
+      }
+      queue.sending = true;
+      queue.bytes += item.size;
+      to.send(item.bytes, { binary: item.binary }, (error) => {
+        queue.sending = false;
+        if (!pair.retired) queue.bytes -= item.size;
+        item.bytes = null;
+        if (error) {
+          record({ event: "discard", reason: "send-failed", ...item.label });
+          if (pending) failAction(item.arm, "SEND_FAILED", item.label);
+        } else {
+          record({ event: "forward", rule: item.arm?.id, ...item.label });
+          if (item.action === "disconnect") applyCut(pair, item);
+        }
+        pump(pair, direction);
+      });
     }
   }
 
   function onFrame(pair, direction, data, binary) {
-    if (closed) return;
+    if (closed || pair.retired) return;
     const bytes = Buffer.from(data);
     let type = null;
     let frame = null;
@@ -287,6 +426,7 @@ export async function startDocHoldProxy({
     const number = ++pair.frames[direction];
     const label = { connection: pair.ordinal, path: pair.path, direction, frame: number, type };
     record({ event: "frame", ...label, length: bytes.length, binary });
+    if (!admit(pair, direction, bytes.length)) return;
     const meta = { path: pair.path, direction, type, connection: pair.ordinal, pathConnection: pair.pathOrdinal, frame: number };
     const arm = claim("frame", (rule) => rule.path === pair.path && rule.direction === direction &&
       (rule.type === undefined || rule.type === type) &&
@@ -296,6 +436,7 @@ export async function startDocHoldProxy({
       item.state = "held";
       item.settled = () => pump(pair, direction);
       arm.held.push(item);
+      complete(arm);
       record({ event: "hold", rule: arm.id, ...label });
     }
     enqueue(pair, direction, item);
@@ -303,9 +444,33 @@ export async function startDocHoldProxy({
 
   function onClose(pair, direction, code, reason) {
     const side = direction === C2S ? "client" : "upstream";
-    if (pair.cut[side] || closed) return;
+    if (pair.cut[side] || closed || pair.retired) return;
     record({ event: "close", connection: pair.ordinal, path: pair.path, side, code });
     enqueue(pair, direction, { close: true, code, reason: Buffer.from(reason ?? "").toString(), size: 0, state: "open" });
+  }
+
+  /**
+   * Once both ends are gone nothing queued can be delivered: release every
+   * payload, count held frames as abandoned and fail actions still queued.
+   */
+  function retire(pair) {
+    if (pair.retired) return;
+    pair.retired = true;
+    pairs.delete(pair);
+    for (const queue of Object.values(pair.queues)) {
+      for (const item of queue.items) {
+        if (item.state === "held") abandon(item);
+        else if (item.arm && item.action !== "hold") failAction(item.arm, "CONNECTION_CLOSED", item.label);
+        item.bytes = null;
+      }
+      queue.items = [];
+      queue.bytes = 0;
+    }
+    record({ event: "retire", connection: pair.ordinal, path: pair.path });
+  }
+  function ended(pair, side) {
+    pair.ended[side] = true;
+    if (pair.ended.client && pair.ended.upstream) retire(pair);
   }
 
   function connectDocument(req, socket, head, path) {
@@ -321,23 +486,25 @@ export async function startDocHoldProxy({
       headers, perMessageDeflate: false, handshakeTimeout: deadlineMs,
     });
     const pair = {
-      ordinal, pathOrdinal, path, up, socket, client: null,
-      queues: { [C2S]: { items: [], bytes: 0 }, [S2C]: { items: [], bytes: 0 } },
-      frames: { [C2S]: 0, [S2C]: 0 }, cut: { client: false, upstream: false },
+      ordinal, pathOrdinal, path, up, socket, client: null, retired: false,
+      queues: { [C2S]: { items: [], bytes: 0, sending: false }, [S2C]: { items: [], bytes: 0, sending: false } },
+      frames: { [C2S]: 0, [S2C]: 0 }, cut: { client: false, upstream: false }, ended: { client: false, upstream: false },
     };
     pairs.add(pair);
     watch(socket);
-    record({ event: "connection", connection: ordinal, path, pathConnection: pathOrdinal, url: req.url });
+    record({ event: "connection", connection: ordinal, path, pathConnection: pathOrdinal, url: reportUrl(req.url) });
     up.on("unexpected-response", (_request, response) => {
       record({ event: "refused", connection: ordinal, path, status: response.statusCode });
+      // The refusal is the outcome; terminating the handshake below is cleanup, not an upstream error.
       pair.cut.client = true;
+      pair.cut.upstream = true;
       if (socket.writable) {
         socket.end(`HTTP/1.1 ${response.statusCode} ${response.statusMessage ?? ""}\r\n` +
           "Connection: close\r\nContent-Length: 0\r\n\r\n");
       }
       response.resume();
       up.terminate();
-      pairs.delete(pair);
+      retire(pair);
     });
     up.on("open", () => {
       if (closed || pair.cut.client) { up.terminate(); return; }
@@ -346,85 +513,137 @@ export async function startDocHoldProxy({
         pair.client = client;
         client.on("error", () => {});
         client.on("message", (data, binary) => onFrame(pair, C2S, data, binary));
-        client.on("close", (code, reason) => onClose(pair, C2S, code, reason));
+        client.on("close", (code, reason) => {
+          onClose(pair, C2S, code, reason);
+          ended(pair, "client");
+        });
         record({ event: "open", connection: ordinal, path });
         pump(pair, S2C);
       });
     });
     up.on("message", (data, binary) => onFrame(pair, S2C, data, binary));
     up.on("error", (error) => {
-      if (!pair.cut.upstream && !closed) proxyError("UPSTREAM_ERROR", `connection ${ordinal}: ${error.message}`);
+      if (!pair.cut.upstream && !closed) proxyError("UPSTREAM_ERROR", { connection: ordinal, cause: causeOf(error) });
     });
     up.on("close", (code, reason) => {
       if (!pair.client && !pair.cut.client) socket.destroy();
       onClose(pair, S2C, code, reason);
+      ended(pair, "upstream");
     });
-    socket.on("close", () => { if (!pair.client && up.readyState !== WebSocket.CLOSED) up.terminate(); });
+    socket.on("close", () => {
+      if (pair.client) return;
+      if (up.readyState !== WebSocket.CLOSED) up.terminate();
+      ended(pair, "client");
+    });
   }
 
   // ---- HTTP ----
 
-  function readBody(stream) {
+  /** The whole body, or a rejection with `abortCode` when the stream ends early. */
+  function readBody(stream, abortCode) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
       stream.on("data", (chunk) => {
         size += chunk.length;
-        if (size > maxBodyBytes) { stream.destroy(); reject(fault("BODY_LIMIT")); return; }
+        if (size > maxBodyBytes) { reject(fault("BODY_LIMIT")); stream.destroy(); return; }
         chunks.push(chunk);
       });
       stream.on("end", () => resolve(Buffer.concat(chunks)));
-      stream.on("error", reject);
-      stream.on("aborted", () => reject(fault("ABORTED")));
+      stream.on("error", () => reject(fault(abortCode)));
+      stream.on("close", () => { if (!stream.complete) reject(fault(abortCode)); });
     });
   }
 
-  function upstreamRequest(req, body) {
+  function upstreamRequest(req, body, entry) {
     return new Promise((resolve, reject) => {
-      const up = http.request(target, { method: req.method, path: req.url, headers: req.headers }, resolve);
+      const up = http.request(target, { method: req.method, path: req.url, headers: req.headers, agent }, resolve);
+      entry.upstream = up;
       up.on("socket", watch);
       up.on("error", reject);
       up.end(body);
     });
   }
 
+  /** Close the record once; later outcomes (a cancel racing an answer) are ignored. */
   function finish(entry, status, outcome) {
+    if (entry.done) return;
+    entry.done = true;
     entry.status = status;
     entry.outcome = outcome;
+    entry.upstream = null;
     record({ event: "http-done", request: entry.seq, method: entry.method, route: entry.route, path: entry.path,
       status, outcome, rule: entry.rule });
   }
+  const requestMeta = (entry) => ({ request: entry.seq, method: entry.method, route: entry.route, path: entry.path });
+
+  /** The upstream failed before a whole answer arrived. */
+  function upstreamFailed(entry, res, error) {
+    if (entry.done) return;
+    if (closed) { finish(entry, null, "proxy-closed"); return; }
+    proxyError("UPSTREAM_ERROR", { ...requestMeta(entry), cause: causeOf(error) });
+    if (entry.pendingArm) { failAction(entry.pendingArm, "UPSTREAM_ERROR", entry.label); entry.pendingArm = null; }
+    finish(entry, 502, "upstream-error");
+    if (!res.headersSent) { res.writeHead(502); res.end(); } else res.destroy();
+  }
 
   async function forwardAndStream(req, res, body, entry) {
-    if (res.destroyed || res.writableEnded) { finish(entry, null, "abandoned"); return; }
+    if (entry.done) return;
     let response;
     try {
-      response = await upstreamRequest(req, body);
+      response = await upstreamRequest(req, body, entry);
     } catch (error) {
-      proxyError("UPSTREAM_ERROR", `${entry.method} ${entry.path}: ${error.message}`);
-      if (!res.headersSent) { res.writeHead(502); res.end(); }
-      finish(entry, 502, "upstream-error");
+      upstreamFailed(entry, res, error);
       return;
     }
+    if (entry.done) { response.destroy(); return; }
     res.writeHead(response.statusCode, response.headers);
-    response.on("error", () => res.destroy());
-    response.pipe(res);
+    response.on("error", () => {});
     response.on("end", () => finish(entry, response.statusCode, "forwarded"));
+    response.on("close", () => {
+      if (entry.done || response.complete) return;
+      if (closed) { finish(entry, response.statusCode, "proxy-closed"); return; }
+      proxyError("UPSTREAM_TRUNCATED", requestMeta(entry));
+      finish(entry, response.statusCode, "upstream-truncated");
+      res.destroy();
+    });
+    response.pipe(res);
   }
 
   async function forwardBuffered(req, body, entry) {
-    const response = await upstreamRequest(req, body);
-    const payload = await readBody(response);
+    const response = await upstreamRequest(req, body, entry);
+    const payload = await readBody(response, "UPSTREAM_TRUNCATED");
     record({ event: "upstream-answered", request: entry.seq, status: response.statusCode, rule: entry.rule });
     return { response, payload };
+  }
+
+  /** Retain a held HTTP item within the shared queue bounds, or fail its action closed. */
+  function holdHttp(entry, res, arm, size, settled, extra = {}) {
+    if (heldHttp.size + 1 > maxQueueMessages || heldHttpBytes + size > maxQueueBytes) {
+      proxyError("QUEUE_LIMIT", { ...requestMeta(entry), rule: arm.id });
+      failAction(arm, "QUEUE_LIMIT", entry.label);
+      entry.pendingArm = null;
+      finish(entry, null, "queue-limit");
+      res.destroy();
+      return;
+    }
+    const item = { arm, label: entry.label, state: "held", http: true, size, settled };
+    heldHttp.add(item);
+    heldHttpBytes += size;
+    arm.held.push(item);
+    entry.heldItem = item;
+    entry.pendingArm = null;
+    complete(arm);
+    record({ event: "hold", rule: arm.id, ...entry.label, ...extra });
   }
 
   async function onDocRequest(req, res, url, route) {
     let body;
     try {
-      body = await readBody(req);
+      body = await readBody(req, "ABORTED");
     } catch (error) {
-      proxyError(error.code ?? "REQUEST_READ", `${req.method} ${url.pathname}`);
+      if (error.code === "BODY_LIMIT") proxyError("BODY_LIMIT", { method: req.method, route: route.route });
+      else record({ event: "http-aborted", method: req.method, route: route.route });
       res.destroy();
       return;
     }
@@ -436,10 +655,25 @@ export async function startDocHoldProxy({
         if (typeof parsed?.path === "string") path = parsed.path;
       } catch { /* The server answers a body that is not JSON. */ }
     }
-    const entry = { seq: httpLog.length + 1, method: req.method, route: route.route, path, url: maskTokens(req.url),
+    const entry = { seq: httpLog.length + 1, method: req.method, route: route.route, path, url: reportUrl(req.url),
       status: null, outcome: "pending", rule: null };
+    // Bookkeeping kept off the public record.
+    Object.defineProperties(entry, Object.fromEntries(
+      ["done", "upstream", "pendingArm", "heldItem", "label"].map((key) => [key, { writable: true, enumerable: false, value: null }])));
+    entry.done = false;
+    entry.label = { request: entry.seq, method: req.method, route: route.route, path };
     httpLog.push(entry);
     record({ event: "http", request: entry.seq, method: entry.method, route: entry.route, path, url: entry.url });
+    res.on("close", () => {
+      if (entry.done || res.writableFinished) return;
+      entry.upstream?.destroy();
+      if (entry.heldItem) abandon(entry.heldItem);
+      if (entry.pendingArm) {
+        failAction(entry.pendingArm, closed ? "PROXY_CLOSED" : "CLIENT_GONE", entry.label);
+        entry.pendingArm = null;
+      }
+      finish(entry, null, closed ? "proxy-closed" : "client-cancelled");
+    });
     const meta = { method: req.method, route: route.route, path, request: entry.seq, url: entry.url };
     for (const rule of forbidden) {
       if ((rule.method === undefined || rule.method === req.method) && (rule.route === undefined || rule.route === route.route) &&
@@ -451,66 +685,78 @@ export async function startDocHoldProxy({
     const arm = claim("http", (rule) => (rule.method === undefined || rule.method === req.method) &&
       (rule.route === undefined || rule.route === route.route) && rule.path === path, meta, parsed ?? body);
     entry.rule = arm?.id ?? null;
-    const label = { request: entry.seq, method: req.method, route: route.route, path };
     if (!arm) { await forwardAndStream(req, res, body, entry); return; }
+    entry.pendingArm = arm;
     if (arm.action === "respond") {
       const payload = arm.json === undefined ? Buffer.from(arm.body ?? "") : Buffer.from(JSON.stringify(arm.json));
+      entry.pendingArm = null;
+      complete(arm);
+      finish(entry, arm.status, "synthetic");
       res.writeHead(arm.status, { ...(arm.json === undefined ? {} : { "content-type": "application/json" }),
         ...arm.headers, "content-length": payload.length });
       res.end(payload);
-      finish(entry, arm.status, "synthetic");
       return;
     }
     if (arm.action === "holdRequest") {
-      const item = { arm, label, state: "held" };
-      item.settled = (state) => {
+      holdHttp(entry, res, arm, body.length, (state) => {
+        entry.heldItem = null;
         if (state === "released") void forwardAndStream(req, res, body, entry);
-        else { res.destroy(); finish(entry, null, "dropped-held"); }
-      };
-      arm.held.push(item);
-      record({ event: "hold", rule: arm.id, ...label });
+        else { finish(entry, null, "dropped-held"); res.destroy(); }
+      });
       return;
     }
     let answer;
     try {
       answer = await forwardBuffered(req, body, entry);
     } catch (error) {
-      proxyError("UPSTREAM_ERROR", `${entry.method} ${entry.path}: ${error.message}`);
-      if (!res.headersSent) { res.writeHead(502); res.end(); }
-      finish(entry, 502, "upstream-error");
+      upstreamFailed(entry, res, error);
       return;
     }
+    if (entry.done) return;
+    const status = answer.response.statusCode;
     if (arm.action === "dropResponse") {
+      entry.pendingArm = null;
+      complete(arm);
+      finish(entry, status, "dropped-response");
       res.destroy();
       req.socket.destroy();
-      finish(entry, answer.response.statusCode, "dropped-response");
       return;
     }
-    const item = { arm, label, state: "held" };
-    item.settled = (state) => {
-      if (state === "dropped" || res.destroyed) { res.destroy(); finish(entry, null, "dropped-held"); return; }
+    holdHttp(entry, res, arm, answer.payload.length, (state) => {
+      entry.heldItem = null;
+      if (state === "dropped") { finish(entry, null, "dropped-held"); res.destroy(); return; }
       const headers = { ...answer.response.headers, "content-length": answer.payload.length };
       delete headers["transfer-encoding"];
-      res.writeHead(answer.response.statusCode, headers);
+      finish(entry, status, "released");
+      res.writeHead(status, headers);
       res.end(answer.payload);
-      finish(entry, answer.response.statusCode, "released");
-    };
-    arm.held.push(item);
-    record({ event: "hold", rule: arm.id, ...label, status: answer.response.statusCode });
+    }, { status });
   }
 
   function passThrough(req, res) {
-    const up = http.request(target, { method: req.method, path: req.url, headers: req.headers }, (response) => {
+    let over = false;
+    const fail = (code, meta) => {
+      if (over) return;
+      over = true;
+      if (closed) return;
+      proxyError(code, { method: req.method, url: reportUrl(req.url), ...meta });
+      if (res.headersSent) res.destroy();
+      else { res.writeHead(502); res.end(); }
+    };
+    const up = http.request(target, { method: req.method, path: req.url, headers: req.headers, agent }, (response) => {
       res.writeHead(response.statusCode, response.headers);
-      response.on("error", () => res.destroy());
+      response.on("error", () => {});
+      response.on("end", () => { over = true; });
+      response.on("close", () => { if (!response.complete) fail("UPSTREAM_TRUNCATED", { status: response.statusCode }); });
       response.pipe(res);
     });
     up.on("socket", watch);
-    up.on("error", () => {
-      if (res.headersSent) res.destroy();
-      else { res.writeHead(502); res.end(); }
+    up.on("error", (error) => fail("UPSTREAM_ERROR", { cause: causeOf(error) }));
+    res.on("close", () => {
+      if (res.writableFinished || over) return;
+      over = true;
+      up.destroy();
     });
-    res.on("close", () => { if (!res.writableFinished) up.destroy(); });
     req.pipe(up);
   }
 
@@ -527,7 +773,7 @@ export async function startDocHoldProxy({
     const path = docSocketPath(new URL(req.url, target));
     if (path !== null) { connectDocument(req, socket, head, path); return; }
     watch(socket);
-    record({ event: "upgrade-passthrough", url: req.url });
+    record({ event: "upgrade-passthrough", url: reportUrl(req.url) });
     const up = watch(net.connect({ host: target.hostname, port: target.port || 80 }));
     up.on("connect", () => {
       up.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n` +
@@ -546,9 +792,12 @@ export async function startDocHoldProxy({
     const found = [];
     for (const arm of arms) {
       if (arm.hits === 0) found.push({ code: "ARM_UNUSED", rule: arm.id, disabled: arm.disabled });
-      else if (!satisfied(arm)) found.push({ code: "ARM_SHORT", rule: arm.id, hits: arm.hits, count: arm.count });
+      else if (!wanted(arm, arm.hits)) found.push({ code: "ARM_SHORT", rule: arm.id, hits: arm.hits, count: arm.count });
+      if (arm.pending) found.push({ code: "ARM_PENDING", rule: arm.id, pending: arm.pending });
+      if (arm.failed) found.push({ code: "ARM_FAILED", rule: arm.id, failed: arm.failed, reasons: [...arm.failures] });
       if (arm.expired) found.push({ code: "ARM_EXPIRED", rule: arm.id });
-      if (arm.held.length) found.push({ code: "HELD_UNRELEASED", rule: arm.id, held: arm.held.length });
+      const held = arm.held.length + arm.abandoned;
+      if (held) found.push({ code: "HELD_UNRELEASED", rule: arm.id, held });
     }
     return found;
   }
@@ -610,7 +859,7 @@ export async function startDocHoldProxy({
       }, timeoutMs, "RECORD_TIMEOUT").then(() => ({ ...hit }));
     },
 
-    /** Throw unless every arm fired its full count in time and holds nothing. */
+    /** Throw unless every arm's actions took effect in full, in time, and nothing is held. */
     verifyArms() {
       const found = problems();
       if (found.length) {
@@ -623,7 +872,7 @@ export async function startDocHoldProxy({
     assertClean() {
       const found = [
         ...problems(),
-        ...errors.map((entry) => ({ code: entry.code, detail: entry.detail })),
+        ...errors.map((entry) => ({ ...entry })),
         ...violations.map((entry) => ({ code: "FORBIDDEN_REQUEST", ...entry })),
       ];
       if (found.length) {
@@ -636,20 +885,23 @@ export async function startDocHoldProxy({
       closed = true;
       for (const arm of arms) clearTimeout(arm.timer);
       events.emit("closed");
-      const ended = [];
-      for (const pair of pairs) {
+      const ending = [];
+      for (const pair of [...pairs]) {
         for (const socket of [pair.client, pair.up]) {
           if (!socket || socket.readyState === WebSocket.CLOSED) continue;
-          ended.push(new Promise((resolve) => socket.once("close", resolve)));
+          ending.push(new Promise((resolve) => socket.once("close", resolve)));
           socket.terminate();
         }
         pair.socket.destroy();
+        retire(pair);
       }
+      for (const item of [...heldHttp]) abandon(item);
       for (const socket of sockets) socket.destroy();
+      agent.destroy();
       await Promise.all([
         new Promise((resolve) => server.close(resolve)),
         new Promise((resolve) => wss.close(resolve)),
-        ...ended,
+        ...ending,
       ]);
     },
   };
