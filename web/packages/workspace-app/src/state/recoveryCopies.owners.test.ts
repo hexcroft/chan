@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Which copy ids count as this page's own, and for how long. A tab's lifetime counts its allocator, the copies it retained for itself and the ids it lost as its own only while it lives, so a copy it leaves at its close is offered to the next tab of its path, in this page too, while another open tab's ids stay its own. Ending a tab's lifetime by call does it at once: every name it held is given back and every request withdrawn before its listeners hear that it ended, and the tracking effect never starts it again. A copy of the side of a question its answer does not keep is no lifetime's own, so this page offers it too.
+// Which copy ids count as this page's own, and for how long. A tab's lifetime counts its allocator, the copies it retained for itself and the ids it lost as its own only while it lives, so a copy it leaves at its close is offered to the next tab of its path, in this page too, while another open tab's ids stay its own. Ending a tab's lifetime by call does it at once: every name it held is given back and every request withdrawn before its listeners hear that it ended. Lifetimes start only for the tabs the layout holds, so a closed tab's never starts again, while a tab the layout still holds is never left without one. A copy of the side of a question its answer does not keep is no lifetime's own, so this page offers it too.
 //
 // Each page is loaded through `openPage` over the one jsdom localStorage and one FakeLockManager, with fake timers for the 500 ms debounce.
 
@@ -88,7 +88,7 @@ describe("own ids", () => {
     });
   });
 
-  test("endTabLifetime gives every name back and withdraws every request at once, drops the lifetime's ids before telling its listeners, and is never undone by the tracking effect", async () => {
+  test("endTabLifetime gives every name back and withdraws every request at once, drops the lifetime's ids before telling its listeners, and the tracking effect does not start it again once its tab is gone", async () => {
     const p = await twoTabs();
     const lifetime = tab(p, "t1").tabLifetimeId;
     const allocator = copyId(p, "t1");
@@ -131,6 +131,35 @@ describe("own ids", () => {
       lifetimes: ["t2"],
       status: false,
       kept: ["unsaved one"],
+    });
+  });
+});
+
+describe("a lifetime ended while the layout still holds its tab", () => {
+  test("starts afresh for that tab at the next store, under a fresh allocator, so the tab's text is still kept", async () => {
+    const p = await twoTabs();
+    const lifetime = tab(p, "t1").tabLifetimeId;
+    const allocator = copyId(p, "t1");
+    p.copies.endTabLifetime(lifetime);
+    await settle(p);
+    const ended = { tracked: p.copies.lifetimeTabs().map((x) => x.tab.id), holder: manager.holder(lock(allocator)) };
+    p.tabs.setTabContentByPerson(tab(p, "t1"), "unsaved again");
+    const status = p.copies.storeCopyNow(lifetime);
+    await settle(p);
+    const fresh = p.copies.copyFieldsOf(lifetime).copyId;
+
+    expect({
+      ended,
+      tracked: p.copies.lifetimeTabs().map((x) => x.tab.id).sort(),
+      fresh: fresh !== null && fresh !== allocator,
+      holder: fresh === null ? null : manager.holder(lock(fresh)),
+      stored: status.stored,
+    }).toEqual({
+      ended: { tracked: ["t2"], holder: null },
+      tracked: ["t1", "t2"],
+      fresh: true,
+      holder: "a",
+      stored: true,
     });
   });
 });

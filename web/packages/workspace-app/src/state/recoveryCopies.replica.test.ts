@@ -8,6 +8,7 @@
 //
 // Each tab here is bound to a hub made with the page's own mirror module, with no pump: the test plays the server's part through the engine. Each page is loaded through `openPage` over the one jsdom localStorage and one FakeLockManager, with fake timers for the 500 ms debounce.
 
+import { ChangeSet } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { FakeLockManager } from "../__tests__/fakeLocks";
@@ -15,11 +16,14 @@ import {
   closePages,
   copyPath,
   echoHead,
+  EPOCH,
+  HUB_BUDGET,
   holdName,
   liveReplica,
   openPage,
   pagehide,
   pageshow,
+  plantReplica,
   pushHead,
   recoveryKeys,
   replicaHost,
@@ -28,11 +32,14 @@ import {
   stored,
   watchStorage,
   type Page,
+  type ReplicaHost,
   type StorageWatch,
 } from "../__tests__/recoveryHarness";
 import { storedCopies } from "../__tests__/recoveryStorage";
-import { copyKey, copyPathPrefix, parseCopyKey } from "./recoveryCodec";
+import { copyKey, copyPathPrefix, copyUnits, encodeCopy, parseCopyKey, RECOVERY_BUDGET_UNITS, type Lineage } from "./recoveryCodec";
 import type { Mirror } from "./replica/mirror";
+import { applyLocalTransaction, loadReplica, replicaText, restoreFromRecovery, serializeForRecovery } from "./replica/replica";
+import type { ReplicaCopy } from "./replica/wire";
 import type { FileTab } from "./tabs.svelte";
 
 const PATH = "notes/a.md";
@@ -75,6 +82,7 @@ function keyOf(id: string): string {
 
 interface Pumped {
   p: Page;
+  host: ReplicaHost;
   hub: Mirror;
   /// The allocator the replica numbers under: the lifetime's copy id.
   id: string;
@@ -92,7 +100,7 @@ async function pumped(numbering: () => boolean = () => true): Promise<Pumped> {
   const id = p.copies.copyFieldsOf(lifetime).copyId!;
   const hub = host.bind("t1", liveReplica(p, SAVED, id), { numbering });
   p.flush();
-  return { p, hub, id, lifetime };
+  return { p, host, hub, id, lifetime };
 }
 
 /// The person's edit of the hub's whole text, as a view's typing reaches it.
@@ -120,6 +128,32 @@ function lastCopy(): Record<string, unknown> | null {
 
 function lostIds(value: Record<string, unknown> | null): string[] {
   return ((value?.unverifiedLost as Array<{ id: string }> | undefined) ?? []).map((x) => x.id);
+}
+
+/// The allocator of `t` is lost in a back/forward cache stay and window "w" takes it, as a claimer of its copy would, while its first number is queued and sent. Answers the lost id.
+async function loseToW(t: Pumped): Promise<string> {
+  type(t, "saved\none\n");
+  pushHead(t.p, t.hub);
+  await debounce(t.p);
+  pagehide(t.p, true);
+  manager.evict("a");
+  holdName(manager, "w", lock(t.id));
+  pageshow(t.p, true);
+  await settle(t.p);
+  return t.id;
+}
+
+/// A load of `text` that installs a fresh replica under an allocator it leased and commits it, as a reload's install does: `discarded` names what it threw away of the allocator before.
+function reload(t: Pumped, text: string, discarded: { upTo: number } | null = null, load = 2): Mirror {
+  const lease = t.p.copies.leaseAllocator(t.lifetime);
+  const hub = t.host.bind("t1", liveReplica(t.p, text, lease.id), {}, load);
+  t.p.tabs.setTabContent(tab(t.p), text);
+  lease.commit(discarded);
+  return hub;
+}
+
+function requestsFor(p: Page, name: string): number {
+  return p.locks.requests.filter((r) => r.name === name).length;
 }
 
 describe("the whole replica", () => {
@@ -319,7 +353,7 @@ describe("a lost allocator", () => {
 });
 
 describe("keeping the text as a copy", () => {
-  test("proves a text copy of its own with the whole lineage, proves the held allocator's record, removes the protected copy under its lock and lets the lock go", async () => {
+  test("proves a text copy of its own with the whole lineage, proves the held allocator's record, removes the protected copy under its lock, and keeps the lock until the next load installs", async () => {
     const t = await pumped();
     type(t, "saved\nmine\n");
     await debounce(t.p);
@@ -333,6 +367,10 @@ describe("keeping the text as a copy", () => {
     const parts = escape.length === 1 ? parseCopyKey(escape[0]!) : null;
     const value = escape.length === 1 ? stored(escape[0]!) : null;
     await debounce(t.p);
+    const status = t.p.copies.copyStatus(t.lifetime);
+    const kept = { holder: manager.holder(lock(t.id)), owns: t.p.copies.ownsName(t.lifetime, t.id), status: { stored: status.stored, form: status.form } };
+    reload(t, "disk\n");
+    await settle(t.p);
 
     expect({
       result,
@@ -349,24 +387,22 @@ describe("keeping the text as a copy", () => {
       record: since.filter((o) => o.key === SPENT + t.id).map((o) => [o.op, o.holder]),
       removed: since.filter((o) => o.key === protectedKey).map((o) => [o.op, o.holder]),
       gone: localStorage.getItem(protectedKey),
-      holder: manager.holder(lock(t.id)),
-      owns: t.p.copies.ownsName(t.lifetime, t.id),
+      kept,
+      reloaded: manager.holder(lock(t.id)),
       after: recoveryKeys().filter((k) => k.startsWith(PREFIX)),
-      status: { stored: t.p.copies.copyStatus(t.lifetime).stored, form: t.p.copies.copyStatus(t.lifetime).form },
     }).toEqual({
       result: "kept",
       escape: { count: 1, gen: 1, fresh: true, kind: "text", text: "saved\nmine\n", lineage: [{ id: t.id, upTo: 1 }], history: true, own: false },
       record: [["set", "a"]],
       removed: [["remove", "a"]],
       gone: null,
-      holder: null,
-      owns: false,
+      kept: { holder: "a", owns: false, status: { stored: true, form: "text" } },
+      reloaded: null,
       after: escape,
-      status: { stored: true, form: "text" },
     });
   });
 
-  test("waits while a doubt is armed, keeping the one proved copy across its retries, and lets go once the doubt ends", async () => {
+  test("waits while a doubt is armed, keeping the one proved copy across its retries, and is kept once the doubt ends", async () => {
     const t = await pumped();
     type(t, "saved\nmine\n");
     await debounce(t.p);
@@ -391,7 +427,7 @@ describe("keeping the text as a copy", () => {
       last,
       escapes: escapes().length === 1 && escapes()[0] === kept[0],
       protectedGone: localStorage.getItem(protectedKey),
-      holder: manager.holder(lock(t.id)),
+      owns: t.p.copies.ownsName(t.lifetime, t.id),
       record: localStorage.getItem(SPENT + t.id) !== null,
     }).toEqual({
       first: "waiting",
@@ -401,8 +437,379 @@ describe("keeping the text as a copy", () => {
       last: "kept",
       escapes: true,
       protectedGone: null,
-      holder: null,
+      owns: false,
       record: true,
+    });
+  });
+
+  test("sets the names it held aside until the next load installs: none takes a number, is owned or is asked for again, and no other window takes one meanwhile", async () => {
+    const allowed = { numbering: (): boolean => true };
+    const t = await pumped(() => allowed.numbering());
+    allowed.numbering = () => t.p.copies.numberingAllowed(t.lifetime);
+    const F = t.id;
+    type(t, "saved\nmine\n");
+    await debounce(t.p);
+    const result = t.p.copies.keepTextAsCopy(t.lifetime);
+    await settle(t.p);
+    // The tab's pump, bound to the replica until the next load installs, asks for F to push its run; another window asks for F too.
+    let granted = 0;
+    t.p.copies.wantName(t.lifetime, F, () => (granted += 1));
+    holdName(manager, "w", lock(F));
+    await settle(t.p);
+    type(t, "saved\nmine\nmore\n");
+    const r = t.hub.replica();
+    const aside = {
+      result,
+      numbering: t.p.copies.numberingAllowed(t.lifetime),
+      owns: t.p.copies.ownsName(t.lifetime, F),
+      proves: t.p.copies.proveSpentHeld(t.lifetime, F, 2),
+      asked: requestsFor(t.p, lock(F)),
+      granted,
+      suspended: t.p.copies.copyStatus(t.lifetime).suspended,
+      holder: manager.holder(lock(F)),
+      queue: t.p.replica.queueOf(r).map((u) => [u.client === F, u.seq]),
+      held: r.heldInput !== null,
+    };
+    reload(t, "disk\n");
+    await settle(t.p);
+
+    expect({ aside, granted, holder: manager.holder(lock(F)) }).toEqual({
+      aside: {
+        result: "kept",
+        numbering: false,
+        owns: false,
+        proves: false,
+        asked: 1,
+        granted: 0,
+        suspended: false,
+        holder: "a",
+        queue: [[true, 1]],
+        held: true,
+      },
+      granted: 0,
+      holder: "w",
+    });
+  });
+
+  test("sets aside with them the name of a lost id the tab took to prove its record, kept until the next load installs", async () => {
+    const t = await pumped();
+    const F = await loseToW(t);
+    manager.kill("w");
+    await settle(t.p);
+    const took = { owns: t.p.copies.ownsName(t.lifetime, F), record: localStorage.getItem(SPENT + F) !== null };
+    const result = t.p.copies.keepTextAsCopy(t.lifetime);
+    holdName(manager, "w2", lock(F));
+    await settle(t.p);
+    const aside = { result, owns: t.p.copies.ownsName(t.lifetime, F), holder: manager.holder(lock(F)) };
+    reload(t, "disk\n");
+    await settle(t.p);
+
+    expect({ took, aside, holder: manager.holder(lock(F)) }).toEqual({
+      took: { owns: true, record: true },
+      aside: { result: "kept", owns: false, holder: "a" },
+      holder: "w2",
+    });
+  });
+});
+
+describe("a copy kept of the text a load replaces", () => {
+  test("holds T with the replica's whole lineage and the lifetime's loss evidence, as the tab's own copies do", async () => {
+    const t = await pumped();
+    const F = await loseToW(t);
+    t.p.copies.storeCopyNow(t.lifetime);
+    const own = lastCopy();
+    const retained = t.p.copies.retainCopy(tab(t.p));
+    const value = retained === null ? null : stored(retained.key);
+
+    expect({
+      own: { lineage: own?.lineage, lost: lostIds(own) },
+      retained: { kind: value?.kind, lock: value?.lock, text: value?.text, lineage: value?.lineage, lost: lostIds(value) },
+      holder: manager.holder(lock(F)),
+    }).toEqual({
+      own: { lineage: [{ id: F, upTo: 1 }], lost: [F] },
+      retained: { kind: "text", lock: false, text: "saved\none\n", lineage: [{ id: F, upTo: 1 }], lost: [F] },
+      holder: "w",
+    });
+  });
+
+  test("says its lineage is unknown where the ids alone would not fit", async () => {
+    const t = await pumped();
+    // The units a retained copy of `text` takes with `lineage`, its ids and time spelled at their real lengths.
+    const unitsOf = (text: string, lineage: Lineage): number => {
+      const id = "0".repeat(36);
+      const path = copyPath(PATH);
+      return copyUnits(copyKey(path, id, 1), encodeCopy({
+        format: 2, kind: "text", ...path, id, history: id, gen: 1, preds: [], writtenAt: Date.now(), lock: false, lineage, unverifiedLost: [], text,
+      }));
+    };
+    // A text whose copy fills the budget but for two units once its lineage reads unknown: each control character is stored escaped, six units for one byte.
+    const room = RECOVERY_BUDGET_UNITS - 2 - unitsOf("", "unknown");
+    const text = "\u0001".repeat(Math.floor(room / 6)) + "a".repeat(room % 6);
+    t.hub.personWrite(text);
+    t.p.flush();
+    const lineage = t.p.replica.lineageOf(t.hub.replica());
+    const retained = t.p.copies.retainCopy(tab(t.p));
+    const value = retained === null ? null : stored(retained.key);
+
+    expect({
+      over: unitsOf(text, lineage) > RECOVERY_BUDGET_UNITS,
+      lineage: lineage.map((e) => [e.id === t.id, e.upTo]),
+      retained: { kind: value?.kind, lineage: value?.lineage, text: value?.text === text },
+    }).toEqual({ over: true, lineage: [[true, 1]], retained: { kind: "text", lineage: "unknown", text: true } });
+  });
+});
+
+describe("a lost id whose record a load made needless", () => {
+  test("is given up at the load's commit even while its take waits, with the callers of the pump before, so the clean tab is not suspended and the next name is asked for", async () => {
+    const t = await pumped();
+    const F = await loseToW(t);
+    // The pump of the replica the load replaces waits for F.
+    let before = 0;
+    t.p.copies.wantName(t.lifetime, F, () => (before += 1));
+    await settle(t.p);
+    const waited = { suspended: t.p.copies.copyStatus(t.lifetime).suspended, waiting: manager.waiting(lock(F)) };
+    const hub = reload(t, "disk\n");
+    const atCommit = { suspended: t.p.copies.copyStatus(t.lifetime).suspended, waiting: manager.waiting(lock(F)) };
+    await settle(t.p);
+    await debounce(t.p);
+    let granted = 0;
+    t.p.copies.wantName(t.lifetime, "Y-free", () => (granted += 1));
+    await settle(t.p);
+    manager.kill("w");
+    await settle(t.p);
+
+    expect({
+      waited,
+      atCommit,
+      lineage: t.p.replica.lineageOf(hub.replica()).map((e) => e.id === F),
+      needed: t.p.copies.copyStatus(t.lifetime).needed,
+      next: { asked: requestsFor(t.p, lock("Y-free")), granted },
+      before,
+      holder: manager.holder(lock(F)),
+    }).toEqual({
+      waited: { suspended: true, waiting: 1 },
+      atCommit: { suspended: false, waiting: 0 },
+      lineage: [],
+      needed: false,
+      next: { asked: 1, granted: 1 },
+      before: 0,
+      holder: null,
+    });
+  });
+});
+
+describe("a load that threw away its allocator's queue over a copy storage will not remove", () => {
+  /// A pumped tab whose first number is stored whole under its allocator's protected key, a key storage then refuses to remove, and whose spent record storage refuses while `refusing.on` holds.
+  async function unremovable(): Promise<{ t: Pumped; F: string; K: string; refusing: { on: boolean }; attempts: () => number }> {
+    const t = await pumped();
+    type(t, "saved\nthrown away\n");
+    await debounce(t.p);
+    const F = t.id;
+    const K = keyOf(F);
+    watch.removeFault = (k) => k === K;
+    const refusing = { on: true };
+    let attempts = 0;
+    watch.writeFault = (k) => {
+      if (k !== SPENT + F) return undefined;
+      attempts += 1;
+      return refusing.on ? quota() : undefined;
+    };
+    return { t, F, K, refusing, attempts: () => attempts };
+  }
+
+  function record(F: string): number | null {
+    return (JSON.parse(localStorage.getItem(SPENT + F) ?? "null") as { upTo: number } | null)?.upTo ?? null;
+  }
+
+  test("tries a refused spent record again every 30 s, keeping the allocator's hold, and the record stands after the lifetime ends", async () => {
+    const { t, F, K, refusing, attempts } = await unremovable();
+    reload(t, "disk\n", { upTo: 1 });
+    await settle(t.p);
+    const refused = { tried: attempts() > 0, record: record(F), kept: localStorage.getItem(K) !== null, holder: manager.holder(lock(F)) };
+    refusing.on = false;
+    vi.advanceTimersByTime(29_000);
+    await settle(t.p);
+    const early = record(F);
+    vi.advanceTimersByTime(1_000);
+    await settle(t.p);
+    const proved = { record: record(F), holder: manager.holder(lock(F)) };
+    t.p.harness.resetLayout([]);
+    t.p.copies.endTabLifetime(t.lifetime);
+    await settle(t.p);
+
+    expect({ refused, early, proved, end: { record: record(F), kept: stored(K)?.kind, holder: manager.holder(lock(F)) } }).toEqual({
+      refused: { tried: true, record: null, kept: true, holder: "a" },
+      early: null,
+      proved: { record: 1, holder: "a" },
+      end: { record: 1, kept: "replica", holder: null },
+    });
+  });
+
+  test("tries it again at the next write trigger", async () => {
+    const { t, F, refusing } = await unremovable();
+    const hub = reload(t, "disk\n", { upTo: 1 });
+    await settle(t.p);
+    const refused = record(F);
+    refusing.on = false;
+    hub.personWrite("disk\nnext\n");
+    t.p.flush();
+    await debounce(t.p);
+
+    expect({ refused, record: record(F) }).toEqual({ refused: null, record: 1 });
+  });
+
+  test("makes a last try as the lifetime ends", async () => {
+    const { t, F, refusing } = await unremovable();
+    reload(t, "disk\n", { upTo: 1 });
+    await settle(t.p);
+    const refused = record(F);
+    refusing.on = false;
+    t.p.harness.resetLayout([]);
+    t.p.copies.endTabLifetime(t.lifetime);
+    const atEnd = record(F);
+    await settle(t.p);
+
+    expect({ refused, atEnd, holder: manager.holder(lock(F)) }).toEqual({ refused: null, atEnd: 1, holder: null });
+  });
+
+  test("committed under an armed doubt, proves the record once the doubt ends, where the copy written meanwhile goes with the clean tab", async () => {
+    const { t, F, K, refusing } = await unremovable();
+    refusing.on = false;
+    pagehide(t.p, true);
+    type(t, "saved\nthrown away\nin the doubt\n");
+    t.p.copies.storeCopyNow(t.lifetime);
+    const doubtKey = recoveryKeys().find((k) => k.startsWith(PREFIX) && parseCopyKey(k)!.gen !== null && stored(k)?.text === "saved\nthrown away\nin the doubt\n");
+    const names = doubtKey === undefined ? false : ((stored(doubtKey)?.preds as Array<{ key: string }>) ?? []).some((x) => x.key === K);
+    reload(t, "disk\n", { upTo: 2 });
+    await settle(t.p);
+    const inDoubt = { record: record(F), kept: localStorage.getItem(K) !== null };
+    pageshow(t.p, true);
+    await settle(t.p);
+
+    expect({
+      names,
+      inDoubt,
+      after: { record: record(F), kept: localStorage.getItem(K) !== null, doubtKey: doubtKey === undefined ? "none" : localStorage.getItem(doubtKey), holder: manager.holder(lock(F)) },
+    }).toEqual({
+      names: true,
+      inDoubt: { record: null, kept: true },
+      after: { record: 2, kept: true, doubtKey: null, holder: "a" },
+    });
+  });
+
+  test("leaves the record unwritten while the tab's current copy names the key, and writes it once the tab is clean and that copy gone", async () => {
+    const { t, F, K, refusing } = await unremovable();
+    const hub = reload(t, "disk\n", { upTo: 1 });
+    await settle(t.p);
+    hub.personWrite("disk\nnext\n");
+    t.p.flush();
+    await debounce(t.p);
+    const successor = lastCopy();
+    const named = ((successor?.preds as Array<{ key: string }>) ?? []).some((x) => x.key === K);
+    refusing.on = false;
+    vi.advanceTimersByTime(30_000);
+    await settle(t.p);
+    const whileNamed = record(F);
+    pushHead(t.p, hub);
+    echoHead(t.p, hub);
+    t.p.flush();
+    await settle(t.p);
+
+    expect({ named, whileNamed, clean: { needed: t.p.copies.copyStatus(t.lifetime).needed, record: record(F), kept: localStorage.getItem(K) !== null } }).toEqual({
+      named: true,
+      whileNamed: null,
+      clean: { needed: false, record: 1, kept: true },
+    });
+  });
+});
+
+describe("an allocator minted in the middle of a load", () => {
+  test("is answered again to every call until the tab's replica takes it, and only then is a newer one minted", async () => {
+    const t = await pumped();
+    const F2 = t.p.copies.freshAllocator(t.lifetime)!;
+    const again = [t.p.copies.freshAllocator(t.lifetime), t.p.copies.freshAllocator(t.lifetime)];
+    await settle(t.p);
+    const unused = {
+      again: again.map((id) => id === F2),
+      copyId: t.p.copies.copyFieldsOf(t.lifetime).copyId === F2,
+      asked: requestsFor(t.p, lock(F2)),
+      copyLocks: t.p.locks.requests.filter((r) => r.name.startsWith("chan:copy:")).length,
+      holder: manager.holder(lock(F2)),
+    };
+    t.hub.applyStep(t.p.replica.rekey(t.hub.replica(), F2));
+    t.p.flush();
+    const F3 = t.p.copies.freshAllocator(t.lifetime);
+
+    expect({ unused, F3: F3 !== null && F3 !== F2 && F3 !== t.id, copyId: t.p.copies.copyFieldsOf(t.lifetime).copyId === F3 }).toEqual({
+      unused: { again: [true, true], copyId: true, asked: 1, copyLocks: 2, holder: "a" },
+      F3: true,
+      copyId: true,
+    });
+  });
+});
+
+describe("a copy a load resumed under a claim", () => {
+  /// The copy another page load left under "x": SAVED with one edit of its own, numbered x:1 and never confirmed.
+  function queuedCopy(): ReplicaCopy {
+    const r = loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: SAVED, authorityEpoch: EPOCH, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: HUB_BUDGET,
+    }, "x");
+    return serializeForRecovery(applyLocalTransaction(r, ChangeSet.of({ from: 0, insert: "X" }, SAVED.length)).replica);
+  }
+
+  /// A pumped tab of PATH that resumed the copy of "x" under the claim's hold, as a load's sweep does, and stored its own copy at once; with `refused`, storage refuses every recovery copy but the claimed one.
+  async function resumed(refused: boolean): Promise<{ t: Pumped; xKey: string; hub: Mirror }> {
+    const t = await pumped();
+    const copy = queuedCopy();
+    const xKey = plantReplica({ path: PATH, id: "x", copy, lineage: [{ id: "x", upTo: 1 }] });
+    if (refused) watch.writeFault = (key) => (key.startsWith(PREFIX) && key !== xKey ? quota() : undefined);
+    const hold = await t.p.copies.pageLockManager()!.take(lock("x"), {}, { ifAvailable: true });
+    const hub = t.host.bind("t1", t.p.replica.restoreFromRecovery(copy, t.id, [{ id: "x", upTo: 1 }]), {}, 2);
+    t.p.copies.adoptClaimHold(t.lifetime, "x", hold!, { key: xKey, gen: 1, value: localStorage.getItem(xKey)!, unverifiedLost: [] });
+    t.p.copies.storeCopyNow(t.lifetime);
+    await settle(t.p);
+    return { t, xKey, hub };
+  }
+
+  /// Whether a stored copy of PATH holds `text`, whole or as its text.
+  function textStored(text: string): boolean {
+    return recoveryKeys().some((k) => {
+      const v = stored(k);
+      if (v?.kind === "replica") return replicaText(restoreFromRecovery(v.copy as ReplicaCopy, "reader")) === text;
+      return v?.text === text;
+    });
+  }
+
+  test("keeps the claimed key through the lifetime's end while no copy of the tab's own was proved", async () => {
+    const { t, xKey, hub } = await resumed(true);
+    const status = t.p.copies.copyStatus(t.lifetime);
+    const before = { text: hub.text(), stored: status.stored, failure: status.failure, kept: localStorage.getItem(xKey) !== null };
+    t.p.harness.resetLayout([]);
+    t.p.copies.endTabLifetime(t.lifetime);
+    await settle(t.p);
+
+    expect({ before, after: { kept: stored(xKey)?.kind, recovered: textStored("Xsaved\n"), holder: manager.holder(lock("x")) } }).toEqual({
+      before: { text: "Xsaved\n", stored: false, failure: "quota", kept: true },
+      after: { kept: "replica", recovered: true, holder: null },
+    });
+  });
+
+  test("lets the claimed key go once a copy of the tab's own that names it is proved, and that copy keeps the text past the lifetime's end", async () => {
+    const { t, xKey, hub } = await resumed(false);
+    const own = lastCopy();
+    const proved = {
+      text: hub.text(),
+      stored: t.p.copies.copyStatus(t.lifetime).stored,
+      names: ((own?.preds as Array<{ key: string }> | undefined) ?? []).some((x) => x.key === xKey),
+      xGone: localStorage.getItem(xKey) === null,
+    };
+    t.p.harness.resetLayout([]);
+    t.p.copies.endTabLifetime(t.lifetime);
+    await settle(t.p);
+
+    expect({ proved, recovered: textStored("Xsaved\n") }).toEqual({
+      proved: { text: "Xsaved\n", stored: true, names: true, xGone: true },
+      recovered: true,
     });
   });
 });
