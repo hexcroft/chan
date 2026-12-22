@@ -505,8 +505,8 @@ fn spawn_push(
 /// Holds a test sets, one per tenant root: the signal that the hold is
 /// reached, and its release. Tests hold a push between the socket reading
 /// its frame and the task starting, until a deadline or a competing attach
-/// has passed, and a sync exchange between the end of its attachment and
-/// its forced flush.
+/// has passed, and a sync exchange right after its attach and between the
+/// end of its attachment and its forced flush.
 #[cfg(test)]
 type PushTaskWaits = std::collections::HashMap<
     std::path::PathBuf,
@@ -525,6 +525,12 @@ static TEST_PUSH_TASK_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>
 /// its forced flush, keyed by the tenant's root as [`PushTaskWaits`] are.
 #[cfg(test)]
 static TEST_FORCED_FLUSH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Test seam: holds of a sync exchange whose attach has just succeeded,
+/// keyed by the tenant's root as [`PushTaskWaits`] are.
+#[cfg(test)]
+static TEST_SYNC_ATTACH_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Signal the read of the next push on this tenant, then wait for release.
@@ -548,6 +554,18 @@ fn test_wait_before_next_forced_flush(
     tokio::sync::oneshot::Sender<()>,
 ) {
     test_hold_next(&TEST_FORCED_FLUSH_WAITS, root)
+}
+
+/// Signal the next sync exchange on this tenant whose attach succeeds, then
+/// hold it there, attached, until released.
+#[cfg(test)]
+fn test_wait_after_next_sync_attach(
+    root: &std::path::Path,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    test_hold_next(&TEST_SYNC_ATTACH_WAITS, root)
 }
 
 /// Set a hold in `waits` for the tenant at `root`: the receiver hears when
@@ -582,6 +600,13 @@ async fn wait_before_push_task(state: &AppState) {
 #[cfg(test)]
 async fn wait_before_forced_flush(state: &AppState) {
     wait_if_held(&TEST_FORCED_FLUSH_WAITS, state).await;
+}
+
+/// The hold [`test_wait_after_next_sync_attach`] set for `state`'s tenant,
+/// taken once.
+#[cfg(test)]
+async fn wait_after_sync_attach(state: &AppState) {
+    wait_if_held(&TEST_SYNC_ATTACH_WAITS, state).await;
 }
 
 /// The hold `waits` has for `state`'s tenant, taken once: say it is reached,
@@ -1050,6 +1075,12 @@ fn non_negative_i64(text: &str) -> bool {
 const SYNC_UNANSWERED: &str = "the document sync did not answer in time; what it did is not \
      known, and an attach of the same client at the same base tells it";
 
+/// What a sync is told whose session closed as the server stopped, before
+/// its attachment ended: the close told the attachment nothing, so what the
+/// exchange did is not known, and an attach of its client tells it.
+const SYNC_CLOSED_AT_EXIT: &str = "the document session closed as the server stopped; what the \
+     sync did is not known, and an attach of the same client at the same base tells it";
+
 /// One exchange of a document socket over HTTP: `POST /api/doc/sync`. A body
 /// no exchange can start from is refused 400 before the registry is asked
 /// for anything ([`SyncBody::refusal`]). The exchange itself runs in a task
@@ -1090,7 +1121,11 @@ async fn doc_sync(state: Arc<AppState>, body: SyncBody, answer_limit: Duration) 
 /// named attach and its answer, the push after a resume, the attachment
 /// ended and its frames taken, then the forced flush. A refusal a socket
 /// hears as an `error` frame is the answer's last frame; a missing workspace
-/// and a rotation a later attach of the same request can take are 503.
+/// and a rotation a later attach of the same request can take are 503, and
+/// so is a session that a close at the process's exit took before the
+/// attachment ended, which tells the attachment nothing, neither `closed`
+/// nor an `error` ([`SYNC_CLOSED_AT_EXIT`]): the frames would stop short
+/// with nothing saying why.
 async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) -> Response {
     state
         .last_activity
@@ -1144,6 +1179,8 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
             return frames_answer(&frames);
         }
     };
+    #[cfg(test)]
+    wait_after_sync_attach(&state).await;
     // Only a forced flush reads the workspace past the attach.
     let workspace = body.flush.then_some(workspace);
     // A reset names no base the push was made on: the push is not tried. The
@@ -1201,18 +1238,31 @@ async fn sync_exchange(state: Arc<AppState>, mut body: SyncBody, read: Instant) 
     // stream: no flush follows, as none would on the socket.
     let mut over = !live;
     let mut failed = false;
+    // Whether the stream says why it ended: a terminal item, or a close's
+    // `closed`.
+    let mut told = false;
     for (position, item) in (1..).zip(items) {
         match item {
             OutItem::Frame(frame) => {
                 failed |= answered_at == Some(position) && frame_is(&frame, "push-failed");
+                told |= !live && frame_is(&frame, "closed");
                 frames.push(frame);
             }
             OutItem::ErrorClose { frame, .. } => {
                 frames.push(frame);
                 over = true;
+                told = true;
                 break;
             }
         }
+    }
+    // Only a close at the process's exit ends an attachment telling it
+    // nothing: what the exchange did is not known.
+    if !live && !told {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SYNC_CLOSED_AT_EXIT.to_string(),
+        );
     }
     // The attachment is gone, so no flush waits with one registered.
     if let Some(workspace) = workspace.filter(|_| !over && !failed) {
@@ -6134,6 +6184,167 @@ pub(crate) mod tests {
                 "{answer}"
             );
             assert_eq!(heard[4], json!({"type": "closed", "reason": "reset"}));
+        }
+
+        /// The tenant's shutdown close of its documents as a shutdown runs
+        /// it: every record written first, then the close of `stop`.
+        async fn shut_down(
+            state: &AppState,
+            workspace: &Arc<Workspace>,
+            stop: chan_library::StopKind,
+        ) {
+            state.doc_sessions.record_all(workspace).await;
+            let _closed = state
+                .doc_sessions
+                .close_all_at_shutdown(Some(workspace), &state.self_writes, stop)
+                .await;
+        }
+
+        /// A close at the process's exit while the sync's push is held tells
+        /// the attachment nothing, neither `closed` nor an `error`, so the
+        /// list would stop short of the push's answer and the forced flush
+        /// with nothing saying why: the answer is 503 in words of its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_exit_while_the_push_is_held_is_answered_503() {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let (read, release) = test_wait_before_next_push_task(root.path());
+            let body = with(
+                with(
+                    at(&epoch, 0, "one note\n"),
+                    "push",
+                    push(&epoch, 0, 1, json!([9, [0, "x"]])),
+                ),
+                "flush",
+                json!(true),
+            );
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { sync_within(&state, body, HELD).await }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, read)
+                .await
+                .expect("the push is read within the window")
+                .expect("the hold says so");
+            shut_down(&state, &workspace, chan_library::StopKind::Exit).await;
+            let _ = release.send(());
+            let (status, answer) = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": SYNC_CLOSED_AT_EXIT})
+                )
+            );
+        }
+
+        /// A sync with `flush: true` and no push, on a session holding a
+        /// failed write's error, which its attach restates after the snapshot,
+        /// held right after the attach while the tenant shuts down with
+        /// `stop`: the status and the answer's body. The error is a real
+        /// failed flush's, whose file became a folder once its preflight
+        /// passed.
+        async fn closed_after_a_restated_flush_error(
+            stop: chan_library::StopKind,
+        ) -> (StatusCode, Value) {
+            let (_cfg, root, state) = note_state();
+            let (epoch, _) = opened(&state).await;
+            let workspace = state.try_workspace().unwrap();
+            let peer = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "peer", None)
+                .await
+                .unwrap();
+            peer.push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![UpdateJson {
+                    client_id: "p".to_string(),
+                    changes: serde_json::from_value(json!([9, [0, "y"]])).unwrap(),
+                }],
+            )
+            .await
+            .expect("fixture: the peer's push commits");
+            let session = state.doc_sessions.get("a.md").unwrap();
+            session.test_fail_after_preflight();
+            assert!(
+                !flush_session(&session, &workspace, &state.self_writes).await,
+                "fixture: the flush fails"
+            );
+            assert!(
+                session.test_flush_failures().1.is_some(),
+                "fixture: the session holds the failed write's error"
+            );
+            let (attached, release) = test_wait_after_next_sync_attach(root.path());
+            let answering = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move {
+                    sync_within(
+                        &state,
+                        json!({"path": "a.md", "w": "win-1", "client": "c1", "flush": true}),
+                        HELD,
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(ATTACH_WINDOW, attached)
+                .await
+                .expect("the sync attaches within the window")
+                .expect("the hold says so");
+            shut_down(&state, &workspace, stop).await;
+            let _ = release.send(());
+            let answered = tokio::time::timeout(ATTACH_WINDOW, answering)
+                .await
+                .expect("the sync answers")
+                .unwrap();
+            drop(peer);
+            answered
+        }
+
+        /// A close at the process's exit that takes the session once the
+        /// sync attached, its attach having restated a standing flush error:
+        /// the list would end with that error, a whole answer's form for a
+        /// forced flush that failed, though no forced flush ran. The answer
+        /// is 503 in words of its own.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_exit_after_an_attach_restating_a_flush_error_is_answered_503() {
+            let (status, answer) =
+                closed_after_a_restated_flush_error(chan_library::StopKind::Exit).await;
+            assert_eq!(
+                (status, answer),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": SYNC_CLOSED_AT_EXIT})
+                )
+            );
+        }
+
+        /// The same close for good tells the attachment `closed`, which ends
+        /// the list: 200, after the restated error, with no forced flush.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_close_for_good_after_an_attach_restating_a_flush_error_ends_the_answer_closed() {
+            let (status, answer) =
+                closed_after_a_restated_flush_error(chan_library::StopKind::Close).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let heard = frames(&answer);
+            assert_eq!(
+                (
+                    &heard[1]["type"],
+                    heard[2]["type"] == "flush" && heard[2]["error"].is_string()
+                ),
+                (&json!("snapshot"), true),
+                "the attach's snapshot and its restated error: {answer}"
+            );
+            assert_eq!(
+                heard.last(),
+                Some(&json!({"type": "closed", "reason": "shutdown"})),
+                "{answer}"
+            );
         }
 
         /// A close of the registry that lands once the exchange's attachment
