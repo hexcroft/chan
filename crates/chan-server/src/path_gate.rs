@@ -40,9 +40,11 @@
 //!
 //! A mutation of a set of prefixes (a create, a delete, a move, a transfer)
 //! is admitted in one order ([`PathGate::admit_mutation`]). It plans from its
-//! inventory, the sorted paths it must hold: the prefixes, and every indexed
-//! history and live document and drawing at or under them. With the tree and
-//! those keys held and no fence over them, it takes the inventory again and
+//! inventory, the sorted paths it must hold: the prefixes, any paths it
+//! holds by their exact keys alone beside them (a create's folders, the
+//! root's key [`ROOT_KEY`] among them), and every indexed history and live
+//! document and drawing at or under the prefixes. With the tree and those
+//! keys held and no fence over them, it takes the inventory again and
 //! requires it equal, claims the prefixes without waiting, which raises
 //! their fences, takes the inventory a third time and requires it equal, and
 //! checks its life. A difference or a refused claim lets go of everything,
@@ -213,6 +215,14 @@ pub(crate) fn under(path: &str, prefix: &str) -> bool {
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('/'))
 }
+
+/// The key of the workspace root, the empty path: the key a create holds
+/// for the root where it creates there. An exact key only, never a claim
+/// prefix and never a prefix a session registry is asked about: [`under`]
+/// puts every path under the empty prefix, so a claim at it would fence the
+/// whole tree and an inventory at it would name every history, while the
+/// registries' lookups at or under a path put no path under it.
+pub(crate) const ROOT_KEY: &str = "";
 
 /// The tenant's raised fences: component-prefix claims, each covering its
 /// prefix and every path under it, present or absent. No admission enters a

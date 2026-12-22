@@ -4713,7 +4713,7 @@ pub struct CreateBody {
 pub async fn api_create_file(
     State(state): State<Arc<AppState>>,
     Query(window): Query<MutationWindowQuery>,
-    Json(body): Json<CreateBody>,
+    Json(mut body): Json<CreateBody>,
 ) -> Response {
     if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
         return workspace_post_tag_refusal();
@@ -4726,16 +4726,12 @@ pub async fn api_create_file(
         Ok(path) => path,
         Err(error) => return err_from(&error),
     };
+    // The look at the folders, the keys and the facade's calls all take the
+    // spelling the admission holds.
+    body.path.clone_from(&path);
     crate::routes::run_to_end("create file", async move {
-        let paths = match admit_mutation(
-            &state,
-            &workspace,
-            crate::path_gate::Op::Create,
-            std::slice::from_ref(&path),
-        )
-        .await
-        {
-            Ok(paths) => paths,
+        let (paths, folders) = match admit_create(&state, &workspace, &path).await {
+            Ok(admitted) => admitted,
             Err(refusal) => return refusal,
         };
         if editors_closing(&state) {
@@ -4756,11 +4752,15 @@ pub async fn api_create_file(
         let reservation = state.self_writes.reserve_from(&path, window.window());
         let result = run_blocking("create file", {
             let state = Arc::clone(&state);
+            // The job holds a share of the lease, so the folders it makes,
+            // and takes back where the create fails, stay held until it ends.
+            let cover = paths.lease.share();
             move || {
+                let _cover = cover;
                 if editors_closing(&state) {
                     return None;
                 }
-                Some(create_file_sync(&workspace, body))
+                Some(create_with_folders(&workspace, &folders.missing, body))
             }
         })
         .await;
@@ -4778,6 +4778,172 @@ pub async fn api_create_file(
     .into_response()
 }
 
+/// Admit a create of `path` with the folders it needs held, and hand back
+/// its lease with those folders. A look at the folders above `path`
+/// ([`chan_workspace::Workspace::missing_folders`]), off the runtime and
+/// with nothing held, plans the admission ([`AppState::admit_mutation`]):
+/// the claim on `path` alone, and beside it, as exact keys, the folder it
+/// creates in and each missing folder ([`create_folder_keys`]), so two
+/// creates in one folder take turns on its key and never refuse each
+/// other. With them held the folders are looked at again: a different
+/// answer lets everything go and plans again from it, once, and a second
+/// answers 503 `path_busy`. The admission after a changed plan ends at the
+/// first one's deadline, so a create waits at most one admission wait
+/// before its work starts. A look that fails is the answer, with nothing
+/// held.
+async fn admit_create(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+) -> Result<(MutationPaths, chan_workspace::MissingFolders), Response> {
+    let leaf = [path.to_owned()];
+    let mut folders = look_at_folders(workspace, path).await?;
+    // Once the plan changed: the first admission's deadline, which the
+    // next shares.
+    let mut cutoff = None;
+    let mut replanned = false;
+    loop {
+        #[cfg(test)]
+        create_plan_hold::run(workspace.root(), path).await;
+        let start = tokio::time::Instant::now();
+        let paths = admit_mutation(
+            state,
+            workspace,
+            crate::path_gate::Op::Create,
+            &leaf,
+            &create_folder_keys(&folders),
+            cutoff,
+        )
+        .await?;
+        let again = look_at_folders(workspace, path).await?;
+        if again == folders {
+            return Ok((paths, folders));
+        }
+        drop(paths);
+        if replanned {
+            return Err(crate::error::path_busy_response());
+        }
+        replanned = true;
+        if cutoff.is_none() {
+            cutoff = Some(start + crate::path_gate::ADMISSION_WAIT);
+        }
+        folders = again;
+    }
+}
+
+/// The folders above `path` ([`chan_workspace::Workspace::missing_folders`]),
+/// looked at on the blocking pool. A look that fails is the answer.
+async fn look_at_folders(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+) -> Result<chan_workspace::MissingFolders, Response> {
+    let looked = run_blocking("look at a create's folders", {
+        let (workspace, path) = (Arc::clone(workspace), path.to_owned());
+        move || workspace.missing_folders(&path)
+    })
+    .await;
+    match looked {
+        Ok(Ok(folders)) => Ok(folders),
+        Ok(Err(error)) => Err(err_from(&error)),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
+/// The exact keys a create holds beside its claim: the folder it creates
+/// in, whose key is the root's ([`crate::path_gate::ROOT_KEY`]) where that
+/// is the root, and each folder it must make.
+fn create_folder_keys(folders: &chan_workspace::MissingFolders) -> Vec<String> {
+    let parent = match folders.existing.as_str() {
+        "" => crate::path_gate::ROOT_KEY,
+        existing => existing,
+    };
+    std::iter::once(parent)
+        .chain(folders.missing.iter().map(String::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Make `missing`, the folders a create of `body.path` needs, then its leaf
+/// ([`create_file_sync`]). A file's name is judged first, so a name that is
+/// not editable text makes no folder. Where a folder or the leaf fails, the
+/// folders this create made are taken back ([`take_back_folders`]) and the
+/// answer is that failure as it is.
+fn create_with_folders(
+    workspace: &chan_workspace::Workspace,
+    missing: &[String],
+    body: CreateBody,
+) -> chan_workspace::Result<()> {
+    // Before a folder is made, in the order the create at the leaf judges
+    // them: a taken name is left to the leaf's own refusal, and a free one
+    // is judged by the editable-text gate. A free name has no file for the
+    // facade's gate to sniff, so its name alone decides, and the facade's
+    // gate stays the judge at the create.
+    if !body.is_dir
+        && !missing.is_empty()
+        && !create_target_exists(workspace, &body.path)
+        && !chan_workspace::fs_ops::is_editable_text(&body.path)
+    {
+        return Err(chan_workspace::ChanError::NotEditableText(body.path));
+    }
+    let mut made = Vec::new();
+    let result = make_folders(workspace, missing, &mut made)
+        .and_then(|()| create_file_sync(workspace, body));
+    if result.is_err() {
+        take_back_folders(workspace, &made);
+    }
+    result
+}
+
+/// Make each of `missing`, shallowest first, by one exclusive mkdir
+/// ([`chan_workspace::Workspace::make_folder`]), and keep in `made` the
+/// token of each folder that mkdir made. A folder already there confers
+/// nothing and is no error: another program made it since the look.
+fn make_folders(
+    workspace: &chan_workspace::Workspace,
+    missing: &[String],
+    made: &mut Vec<chan_workspace::OwnedFolder>,
+) -> chan_workspace::Result<()> {
+    for folder in missing {
+        if let chan_workspace::MadeFolder::Made(owned) = workspace.make_folder(folder)? {
+            made.push(owned);
+        }
+    }
+    Ok(())
+}
+
+/// Take back the folders a failed create made (`made`, shallowest first),
+/// deepest first, each by the facade's owned removal
+/// ([`chan_workspace::Workspace::remove_owned_folder`]), which removes only
+/// the empty folder the create's own mkdir made, and stop at the first one
+/// kept: the folders above a kept one hold it, or held it until another
+/// program moved it, and are left as they are. The kept folder is logged
+/// with why, at warn where its look or its removal failed and at debug
+/// where it is gone, replaced or holds an entry, which keeps it on purpose.
+fn take_back_folders(workspace: &chan_workspace::Workspace, made: &[chan_workspace::OwnedFolder]) {
+    for owned in made.iter().rev() {
+        let chan_workspace::FolderRemoval::Kept(kept) = workspace.remove_owned_folder(owned) else {
+            continue;
+        };
+        match kept {
+            chan_workspace::FolderKept::Failed(error) => tracing::warn!(
+                path = owned.path(),
+                %error,
+                "a failed create kept a folder it made: its removal failed"
+            ),
+            kept => tracing::debug!(
+                path = owned.path(),
+                reason = ?kept,
+                "a failed create kept a folder it made"
+            ),
+        }
+        break;
+    }
+}
+
+/// Create the leaf of `body.path` in its folder, which exists: a file by a
+/// create into that folder that makes no folder
+/// ([`chan_workspace::Workspace::create_file_in_existing`]), a folder by an
+/// exclusive mkdir ([`chan_workspace::Workspace::make_folder`]).
 fn create_file_sync(
     workspace: &chan_workspace::Workspace,
     body: CreateBody,
@@ -4792,10 +4958,16 @@ fn create_file_sync(
     if body.is_dir {
         // The look above is an early refusal only: the leaf is made by an
         // exclusive mkdir, so an entry of any kind that takes the name after
-        // it is kept and the create is `PathAlreadyExists`, never adopted.
-        workspace.create_dir_new(&body.path)
+        // it, a folder included, is kept and the create is
+        // `PathAlreadyExists`, never adopted.
+        match workspace.make_folder(&body.path)? {
+            chan_workspace::MadeFolder::Made(_) => Ok(()),
+            chan_workspace::MadeFolder::AlreadyADirectory => {
+                Err(chan_workspace::ChanError::PathAlreadyExists(body.path))
+            }
+        }
     } else {
-        workspace.create_file(&body.path, &body.content.unwrap_or_default())
+        workspace.create_file_in_existing(&body.path, &body.content.unwrap_or_default())
     }
 }
 
@@ -4823,6 +4995,45 @@ mod create_race_window {
     pub(super) fn open() {
         if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
+        }
+    }
+}
+
+/// Runs a test's step in a create, after the look at its folders that its
+/// next admission is planned from and before that admission, on the
+/// blocking pool, so the test can change the folders in between or wait
+/// there for a step of its own.
+#[cfg(test)]
+pub(super) mod create_plan_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next create of `rel` under `root`, before its next
+    /// admission.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) async fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            // On the pool: a step may wait for its test, which the runtime
+            // runs.
+            tokio::task::spawn_blocking(step)
+                .await
+                .expect("a create's plan step returns");
         }
     }
 }
@@ -10242,6 +10453,63 @@ mod write_tests {
         );
     }
 
+    /// `POST /api/fs` for a directory refuses a name that a link out of the
+    /// root has, there before the request or made just before the create's
+    /// mkdir, with 409 and the taken name, as it refuses any other entry:
+    /// the link is kept, nothing is made where it leads, and the create's
+    /// watcher note is withdrawn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_create_refuses_a_link_out_of_the_root_at_its_name() {
+        let mut answers = Vec::new();
+        for late in [false, true] {
+            let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+            let outside = tempfile::TempDir::new().unwrap();
+            let link = root.path().join("made");
+            let make = {
+                let (outside, link) = (outside.path().to_path_buf(), link.clone());
+                move || std::os::unix::fs::symlink(outside, link).unwrap()
+            };
+            let _hook = if late {
+                let key = state.try_workspace().unwrap().root().join("made");
+                Some(chan_workspace::judged_publish_hooks::set(&key, make))
+            } else {
+                make();
+                None
+            };
+            let (status, body) = super::doc_divert_tests::http(
+                &state,
+                "POST",
+                "/api/fs?w=w-create",
+                r#"{"path":"made","is_dir":true}"#,
+            )
+            .await;
+            answers.push((
+                late,
+                status,
+                body["error"].as_str().map(str::to_string),
+                std::fs::read_link(&link).ok() == Some(outside.path().to_path_buf()),
+                std::fs::read_dir(outside.path()).unwrap().count(),
+                state.self_writes.should_suppress("made"),
+            ));
+        }
+        let expected = [false, true].map(|late| {
+            (
+                late,
+                StatusCode::CONFLICT,
+                Some("path already exists: made".to_string()),
+                true,
+                0,
+                false,
+            )
+        });
+        assert_eq!(
+            answers, expected,
+            "(taken late, the status, the error, the link kept, the entries where it leads, a \
+             watcher note left)"
+        );
+    }
+
     #[test]
     fn write_file_sync_reports_seconds_conflict() {
         let cfg = tempfile::TempDir::new().unwrap();
@@ -10364,6 +10632,8 @@ async fn delete_file(
         &workspace,
         crate::path_gate::Op::Delete,
         std::slice::from_ref(&path),
+        &[],
+        None,
     )
     .await
     {
@@ -10496,18 +10766,21 @@ fn file_not_empty_response(kept_as: Option<String>) -> Response {
     )
 }
 
-/// Admit `op` to a mutation of `prefixes` through the tenant's one entry
-/// ([`AppState::admit_mutation`]), answering its refusal: 503 `path_busy`
-/// where the gate did not admit it in time, the workspace's error where its
-/// inventory failed.
+/// Admit `op` to a mutation of `prefixes`, with `exact` held beside them by
+/// their keys alone, by `cutoff` if it comes first, through the tenant's
+/// one entry ([`AppState::admit_mutation`]), answering its refusal: 503
+/// `path_busy` where the gate did not admit it in time, the workspace's
+/// error where its inventory failed.
 async fn admit_mutation(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     op: crate::path_gate::Op,
     prefixes: &[String],
+    exact: &[String],
+    cutoff: Option<tokio::time::Instant>,
 ) -> Result<MutationPaths, Response> {
     state
-        .admit_mutation(workspace, op, prefixes)
+        .admit_mutation(workspace, op, prefixes, exact, cutoff)
         .await
         .map_err(|refused| match refused {
             crate::path_gate::Refused::Busy => crate::error::path_busy_response(),
@@ -10832,6 +11105,8 @@ pub async fn api_move(
             &workspace,
             crate::path_gate::Op::Move,
             &[from.clone(), to.clone()],
+            &[],
+            None,
         )
         .await
         {
@@ -11233,8 +11508,15 @@ impl TransferPlan {
             }
             prefixes.sort();
             prefixes.dedup();
-            let paths =
-                admit_mutation(state, workspace, crate::path_gate::Op::Transfer, &prefixes).await?;
+            let paths = admit_mutation(
+                state,
+                workspace,
+                crate::path_gate::Op::Transfer,
+                &prefixes,
+                &[],
+                None,
+            )
+            .await?;
             let checked = Self::resolve_async(workspace, body).await?;
             if &checked == planned {
                 return Ok((checked, paths));
@@ -14697,9 +14979,10 @@ mod doc_divert_tests {
 
     /// A mutation's lease holds the key of each of its prefixes, also of one
     /// that no history row and no live session names: a create's
-    /// destination, which its preparation works on under that lease. The
-    /// prefix is claimed while the mutation holds, and nothing is left once
-    /// it drops.
+    /// destination, which its preparation works on under that lease, beside
+    /// the exact key of the folder it creates in, the root's here. The
+    /// prefix is claimed while the mutation holds, the root's key is not,
+    /// and nothing is left once it drops.
     #[tokio::test]
     async fn a_mutations_lease_holds_the_key_of_a_prefix_nothing_names_yet() {
         let (_cfg, _root, state) = divert_app();
@@ -14708,6 +14991,8 @@ mod doc_divert_tests {
             &workspace,
             crate::path_gate::Op::Create,
             &["new.md".to_owned()],
+            &[crate::path_gate::ROOT_KEY.to_owned()],
+            None,
         ))
         .await
         .expect("a free path admits");
@@ -14717,9 +15002,19 @@ mod doc_divert_tests {
                 paths.lease.holds("new.md"),
                 state.gate.test_users("new.md"),
                 state.gate.fences().covers("new.md"),
+                paths.lease.holds(crate::path_gate::ROOT_KEY),
+                state.gate.fences().covers(crate::path_gate::ROOT_KEY),
             ),
-            (vec!["new.md".to_owned()], true, 1, true),
-            "(the inventory, the lease holds the key, the key's users, the prefix claimed)"
+            (
+                vec![crate::path_gate::ROOT_KEY.to_owned(), "new.md".to_owned()],
+                true,
+                1,
+                true,
+                true,
+                false
+            ),
+            "(the inventory, the lease holds the key, the key's users, the prefix claimed, the \
+             lease holds the root's key, the root's key claimed)"
         );
         drop(paths);
         assert_eq!(
@@ -14728,6 +15023,720 @@ mod doc_divert_tests {
                 state.gate.fences().is_empty()
             ),
             (0, true)
+        );
+    }
+
+    // ---- a create's folders ------------------------------------------------
+
+    /// A create of `path`, whose content is its path, through the tenant's
+    /// router on a task of its own: its status, its `Retry-After` header and
+    /// its JSON body.
+    fn spawn_create(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> tokio::task::JoinHandle<(StatusCode, Option<String>, Value)> {
+        let state = Arc::clone(state);
+        let body = serde_json::json!({"path": path, "is_dir": false, "content": path}).to_string();
+        tokio::spawn(async move { answered(&state, "POST", "/api/fs", &body).await })
+    }
+
+    /// Yield until `path`'s key in `state`'s gate has `count` holders and
+    /// waiters, failing where one of `requests` answered first.
+    async fn until_queued<T>(
+        state: &AppState,
+        path: &str,
+        count: usize,
+        requests: &[&tokio::task::JoinHandle<T>],
+    ) {
+        while state.gate.test_users(path) < count {
+            assert!(
+                !requests.iter().any(|request| request.is_finished()),
+                "{path:?} never had {count} holders and waiters: a request answered first"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Run `then` at the publish step of the next exclusive mkdir or create
+    /// of `rel` in `workspace`, and tell whether one reached it.
+    fn asked_to_make(
+        workspace: &chan_workspace::Workspace,
+        rel: &str,
+        then: impl FnOnce() + Send + 'static,
+    ) -> (
+        chan_workspace::judged_publish_hooks::HookGuard,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = chan_workspace::judged_publish_hooks::set(&workspace.root().join(rel), {
+            let asked = Arc::clone(&asked);
+            move || {
+                asked.store(true, Ordering::SeqCst);
+                then();
+            }
+        });
+        (hook, asked)
+    }
+
+    /// The names in the folder `dir`, sorted, or None where no folder is
+    /// there.
+    fn entries_in(dir: &std::path::Path) -> Option<Vec<String>> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        Some(names)
+    }
+
+    /// A create three folders deep holds, at its deepest mkdir, the key of
+    /// the folder it creates in, of each folder it makes and of its path,
+    /// each by its own admission alone and no other key, with a fence on its
+    /// path alone, and makes the folders and then its leaf, a file or a
+    /// folder. Nothing is held once it answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_holds_its_parent_its_missing_folders_and_its_leaf() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::create_dir(root.join("top")).unwrap();
+        for (leaf, is_dir, deepest) in [
+            ("top/a/b/c/x.md", false, "top/a/b/c"),
+            ("top/d/e/f/g", true, "top/d/e/f/g"),
+        ] {
+            let parts: Vec<&str> = leaf.split('/').collect();
+            let keys: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let (_hook, _) = asked_to_make(&workspace, deepest, {
+                let (state, seen, keys) = (Arc::clone(&state), Arc::clone(&seen), keys.clone());
+                move || {
+                    let gate = &state.gate;
+                    *seen.lock().unwrap() = Some((
+                        keys.iter()
+                            .map(|key| gate.test_users(key))
+                            .collect::<Vec<_>>(),
+                        gate.test_keys_in_use(),
+                        keys.iter()
+                            .map(|key| gate.fences().covers(key))
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            });
+            let body =
+                serde_json::json!({"path": leaf, "is_dir": is_dir, "content": "made"}).to_string();
+            let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+            assert_eq!(status, StatusCode::CREATED, "{leaf}: {answer}");
+            let mut fenced = vec![false; keys.len()];
+            fenced[keys.len() - 1] = true;
+            assert_eq!(
+                seen.lock().unwrap().take(),
+                Some((vec![1; keys.len()], keys.len(), fenced)),
+                "{leaf}: (the holders and waiters of each of {keys:?}, the keys in use, the keys \
+                 a fence covers) at the deepest mkdir"
+            );
+            for folder in &keys[..keys.len() - 1] {
+                assert!(root.join(folder).is_dir(), "{folder}");
+            }
+            if is_dir {
+                assert!(root.join(leaf).is_dir(), "{leaf}");
+            } else {
+                assert_eq!(std::fs::read_to_string(root.join(leaf)).unwrap(), "made");
+            }
+            assert_eq!(
+                (
+                    state.gate.test_keys_in_use(),
+                    state.gate.test_tree_free(),
+                    state.gate.fences().is_empty()
+                ),
+                (0, true, true),
+                "{leaf}: (the keys in use, the tree free, no fence) once it answered"
+            );
+        }
+    }
+
+    /// A create at the root holds the root's key beside its path's and
+    /// claims its path alone: a standing claim on another path at the root
+    /// does not stand in its way, and one on its own path makes it answer
+    /// 503 `path_busy` at the admission's deadline, with nothing made.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_at_the_root_holds_the_root_key_and_claims_its_leaf_alone() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("other/a.md", "one\n").unwrap();
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let claim = |prefix: &str| {
+            let prefixes = [prefix.to_owned()];
+            let planned = state.doc_sessions.indexed_paths(&prefixes).unwrap();
+            state
+                .doc_sessions
+                .try_claim(&prefixes, &planned)
+                .unwrap()
+                .expect("the test claims the path")
+        };
+        let other = claim("other");
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (_hook, _) = asked_to_make(&workspace, "new.md", {
+            let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+            move || {
+                let gate = &state.gate;
+                *seen.lock().unwrap() = Some((
+                    gate.test_users(crate::path_gate::ROOT_KEY),
+                    gate.test_users("new.md"),
+                    gate.test_keys_in_use(),
+                ));
+            }
+        });
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"new.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some((1, 1, 2)),
+            "(the root key's holders and waiters, the path's, the keys in use) at the create"
+        );
+        drop(other);
+
+        let mine = claim("mine.md");
+        let start = tokio::time::Instant::now();
+        let answer = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"mine.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(answer, path_busy());
+        assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+        assert!(!workspace.root().join("mine.md").exists());
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        drop(mine);
+    }
+
+    /// Two creates of different names in one folder take turns on the
+    /// folder's key, which a test holds for part of their wait, and neither
+    /// is refused by the other's claim: both make their files. With the
+    /// folder's key held past the admission's deadline, a create answers
+    /// 503 `path_busy` and makes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn creates_in_one_folder_take_turns_on_the_folders_key() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        let folder = state.gate.test_hold_key("notes").await;
+        let x = spawn_create(&state, "notes/x.md");
+        let y = spawn_create(&state, "notes/y.md");
+        until_queued(&state, "notes", 3, &[&x, &y]).await;
+        tokio::time::sleep(crate::path_gate::ADMISSION_WAIT / 2).await;
+        drop(folder);
+        let (x, y) = (x.await.unwrap(), y.await.unwrap());
+        assert_eq!(
+            (x.0, y.0),
+            (StatusCode::CREATED, StatusCode::CREATED),
+            "{x:?} {y:?}"
+        );
+        for leaf in ["notes/x.md", "notes/y.md"] {
+            assert_eq!(std::fs::read_to_string(root.join(leaf)).unwrap(), leaf);
+        }
+
+        let folder = state.gate.test_hold_key("notes").await;
+        let start = tokio::time::Instant::now();
+        let answer = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"notes/z.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(answer, path_busy());
+        assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+        assert!(!root.join("notes/z.md").exists());
+        assert_eq!(state.gate.test_keys_in_use(), 1, "the test's key alone");
+        drop(folder);
+    }
+
+    /// A folder of a create's chain that another program makes between the
+    /// create's look and its admission is found by the look the create
+    /// makes again under its keys: the create plans again once, from that
+    /// look, and makes only the folder still missing, never asking to make
+    /// the other. A chain that changed again by the next look answers 503
+    /// `path_busy`, with nothing made and nothing held.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_whose_folders_changed_plans_again_once() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let made_by_another = |rel: &str| -> Box<dyn FnOnce() + Send> {
+            let at = root.join(rel);
+            Box::new(move || std::fs::create_dir(at).unwrap())
+        };
+
+        let (_a, asked_a) = asked_to_make(&workspace, "a", || {});
+        let (_b, asked_b) = asked_to_make(&workspace, "a/b", || {});
+        super::create_plan_hold::set(&root, "a/b/x.md", made_by_another("a"));
+        let before = state.gate.test_attempts();
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"a/b/x.md","is_dir":false,"content":"x"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+                state.gate.test_attempts() - before
+            ),
+            (StatusCode::CREATED, false, true, 2),
+            "(the status, asked to make a, asked to make a/b, admission attempts): {answer}"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a/b/x.md")).unwrap(), "x");
+
+        let (_c, asked_c) = asked_to_make(&workspace, "c", || {});
+        let (_d, asked_d) = asked_to_make(&workspace, "c/d", || {});
+        super::create_plan_hold::set(&root, "c/d/x.md", {
+            let (root, again) = (root.clone(), made_by_another("c/d"));
+            Box::new(move || {
+                std::fs::create_dir(root.join("c")).unwrap();
+                super::create_plan_hold::set(&root, "c/d/x.md", again);
+            })
+        });
+        let answer = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"c/d/x.md","is_dir":false,"content":"x"}"#,
+        )
+        .await;
+        assert_eq!(answer, path_busy());
+        assert_eq!(
+            (
+                asked_c.load(Ordering::SeqCst),
+                asked_d.load(Ordering::SeqCst),
+                root.join("c/d/x.md").exists(),
+                state.gate.test_keys_in_use(),
+                state.gate.test_tree_free(),
+                state.gate.fences().is_empty()
+            ),
+            (false, false, false, 0, true, true),
+            "(asked to make c, asked to make c/d, the leaf made, the keys in use, the tree free, \
+             no fence)"
+        );
+    }
+
+    /// A create planned again is admitted again within its first
+    /// admission's deadline: with its path's key taken by a test before its
+    /// second admission, it answers 503 `path_busy` one admission wait after
+    /// its first admission began, though that one waited for most of its
+    /// wait, and makes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_planned_again_keeps_its_first_deadline() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let (reached, at_second) = tokio::sync::oneshot::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let second: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = reached.send(());
+            let _ = wait.recv();
+        });
+        super::create_plan_hold::set(&root, "a/b/x.md", {
+            let root = root.clone();
+            Box::new(move || {
+                std::fs::create_dir(root.join("a")).unwrap();
+                super::create_plan_hold::set(&root, "a/b/x.md", second);
+            })
+        });
+        let parent = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
+        let start = tokio::time::Instant::now();
+        let mut create = spawn_create(&state, "a/b/x.md");
+        until_queued(&state, crate::path_gate::ROOT_KEY, 2, &[&create]).await;
+        tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 5).await;
+        drop(parent);
+        let leaf = tokio::select! {
+            _ = at_second => state.gate.test_hold_key("a/b/x.md").await,
+            answer = &mut create => {
+                panic!("the create answered {answer:?} before a second admission")
+            }
+        };
+        go.send(()).unwrap();
+        let answer = create.await.unwrap();
+        assert_eq!(
+            (answer, start.elapsed()),
+            (path_busy(), crate::path_gate::ADMISSION_WAIT),
+            "(the answer, the time from the first admission)"
+        );
+        assert!(!root.join("a/b").exists());
+        drop(leaf);
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A text one byte past the write limit: its create is refused at the
+    /// leaf, after the leaf's folders are made, and the refusal takes the
+    /// leaf's temporary with it.
+    fn past_the_write_limit() -> String {
+        "x".repeat(chan_workspace::TEXT_WRITE_LIMIT as usize + 1)
+    }
+
+    /// The JSON body of a file create of `path` with `content`.
+    fn create_body(path: &str, content: &str) -> String {
+        serde_json::json!({"path": path, "is_dir": false, "content": content}).to_string()
+    }
+
+    /// What a create of `content` at a free name in the root answers, with
+    /// no folder in play: the leaf's own refusal, which a create elsewhere
+    /// answers as it is. It is the write limit's 413.
+    async fn refused_at_the_root(state: &Arc<AppState>, content: &str) -> (StatusCode, Value) {
+        let body = create_body("refused.md", content);
+        let (status, _, answer) = answered(state, "POST", "/api/fs", &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+        (status, answer)
+    }
+
+    /// A create of a file whose name is not editable text, under folders
+    /// that are missing, is refused by the name before any folder is made:
+    /// 415, as the create at the leaf answers it, with no folder's mkdir
+    /// asked for and nothing made.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_of_a_name_that_is_not_text_makes_no_folder() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let entries = entries_in(&root);
+        let (_a, asked_a) = asked_to_make(&workspace, "a", || {});
+        let (_b, asked_b) = asked_to_make(&workspace, "a/b", || {});
+        let body = create_body("a/b/x.png", "x");
+        let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+        let refusal = chan_workspace::ChanError::NotEditableText("a/b/x.png".to_owned());
+        assert_eq!(
+            (
+                status,
+                answer["error"].as_str(),
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+                entries_in(&root) == entries,
+                state.gate.test_keys_in_use()
+            ),
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some(refusal.to_string().as_str()),
+                false,
+                false,
+                true,
+                0
+            ),
+            "(the status, the error, asked to make a, asked to make a/b, the root unchanged, the \
+             keys in use)"
+        );
+    }
+
+    /// A create whose leaf is refused after it made two folders, one at a
+    /// time, takes both back, deepest first, and answers the leaf's refusal
+    /// as it is: a text past the write limit, whose temporary goes with the
+    /// refusal and leaves the deeper folder empty.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_leaf_takes_back_the_folders_its_create_made() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let text = past_the_write_limit();
+        let (refused, refusal) = refused_at_the_root(&state, &text).await;
+        let shallower = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_hook, asked) = asked_to_make(&workspace, "a/b", {
+            let (at, shallower) = (root.join("a"), Arc::clone(&shallower));
+            move || shallower.store(at.is_dir(), Ordering::SeqCst)
+        });
+        let body = create_body("a/b/x.md", &text);
+        let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+        assert_eq!(
+            (
+                asked.load(Ordering::SeqCst),
+                shallower.load(Ordering::SeqCst),
+                status,
+                answer
+            ),
+            (true, true, refused, refusal),
+            "(asked to make a/b, a made before it, the status, the body)"
+        );
+        assert!(!root.join("a").exists(), "a folder the create made is left");
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A create whose leaf's name another program takes at the leaf's
+    /// publish step answers the leaf's 409 as it is and keeps both folders
+    /// it made: that file is in the deeper one, whose take-back keeps it as
+    /// not empty, and the take-back stops there.
+    #[tokio::test(start_paused = true)]
+    async fn a_take_back_stops_at_a_folder_that_holds_an_entry() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let (_made, asked) = asked_to_make(&workspace, "a/b", || {});
+        let (_leaf, _) = asked_to_make(&workspace, "a/b/x.md", {
+            let at = root.join("a/b/x.md");
+            move || std::fs::write(at, "theirs").unwrap()
+        });
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"a/b/x.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                asked.load(Ordering::SeqCst),
+                status,
+                answer["error"].as_str()
+            ),
+            (
+                true,
+                StatusCode::CONFLICT,
+                Some("path already exists: a/b/x.md")
+            ),
+            "(asked to make a/b, the status, the error)"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.join("a/b/x.md")).ok(),
+                entries_in(&root.join("a")),
+                entries_in(&root.join("a/b"))
+            ),
+            (
+                Some("theirs".to_owned()),
+                Some(vec!["b".to_owned()]),
+                Some(vec!["x.md".to_owned()])
+            ),
+            "(the file at the leaf's name, what a holds, what a/b holds)"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A folder of a create's chain that a file takes at the folder's own
+    /// mkdir is the create's answer, naming that entry, and the leaf is
+    /// never asked for: the folder the create made above it holds the file,
+    /// so its take-back keeps it.
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_taken_by_a_file_at_its_mkdir_is_the_answer() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let (_made, _) = asked_to_make(&workspace, "a/b", {
+            let at = root.join("a/b");
+            move || std::fs::write(at, "theirs").unwrap()
+        });
+        let (_leaf, asked_leaf) = asked_to_make(&workspace, "a/b/x.md", || {});
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"a/b/x.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer["error"].as_str(),
+                asked_leaf.load(Ordering::SeqCst)
+            ),
+            (
+                StatusCode::CONFLICT,
+                Some("path already exists: a/b"),
+                false
+            ),
+            "(the status, the error, asked to make the leaf)"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.join("a/b")).ok(),
+                entries_in(&root.join("a"))
+            ),
+            (Some("theirs".to_owned()), Some(vec!["b".to_owned()])),
+            "(the file at a/b, what a holds)"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A create whose deeper folder another program moves away at the
+    /// leaf's publish step answers the leaf's write conflict as it is; the
+    /// take-back finds that folder gone from its path and stops there, so
+    /// the shallower folder the create made is kept, though empty.
+    #[tokio::test(start_paused = true)]
+    async fn a_take_back_stops_at_a_folder_gone_from_its_path() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let (_leaf, _) = asked_to_make(&workspace, "a/b/x.md", {
+            let (from, to) = (root.join("a/b"), root.join("moved"));
+            move || std::fs::rename(from, to).unwrap()
+        });
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs",
+            r#"{"path":"a/b/x.md","is_dir":false}"#,
+        )
+        .await;
+        assert_eq!(
+            (status, answer["code"].as_str()),
+            (StatusCode::CONFLICT, Some("write_conflict")),
+            "{answer}"
+        );
+        assert_eq!(
+            (entries_in(&root.join("a")), entries_in(&root.join("moved"))),
+            (Some(Vec::new()), Some(Vec::new())),
+            "(what a holds, what the moved folder holds)"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A folder of a create's chain that another program makes at the
+    /// folder's own mkdir is not the create's: the mkdir finds a folder
+    /// there and the create goes on, and where its leaf is then refused (a
+    /// text past the write limit) it takes back only the folder it made
+    /// below that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_take_back_keeps_a_folder_another_program_made() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let text = past_the_write_limit();
+        let (refused, _) = refused_at_the_root(&state, &text).await;
+        let (_theirs, asked) = asked_to_make(&workspace, "a", {
+            let at = root.join("a");
+            move || std::fs::create_dir(at).unwrap()
+        });
+        let body = create_body("a/b/x.md", &text);
+        let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+        assert_eq!(
+            (asked.load(Ordering::SeqCst), status),
+            (true, refused),
+            "(asked to make a, the status): {answer}"
+        );
+        assert_eq!(
+            (entries_in(&root.join("a")), entries_in(&root.join("a/b"))),
+            (Some(Vec::new()), None),
+            "(what a holds, what a/b holds)"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// Two creates under one missing chain, each planned from a look taken
+    /// before either is admitted, both make their files: the one admitted
+    /// second finds the chain made under its keys, plans again once and
+    /// makes only its file, so the chain is made once.
+    #[tokio::test(start_paused = true)]
+    async fn two_creates_under_one_missing_chain_both_make_their_files() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let looked = Arc::new(std::sync::Barrier::new(2));
+        for leaf in ["a/b/x.md", "a/b/y.md"] {
+            let looked = Arc::clone(&looked);
+            super::create_plan_hold::set(
+                &root,
+                leaf,
+                Box::new(move || {
+                    looked.wait();
+                }),
+            );
+        }
+        let before = state.gate.test_attempts();
+        let (x, y) = (
+            spawn_create(&state, "a/b/x.md"),
+            spawn_create(&state, "a/b/y.md"),
+        );
+        let (x, y) = (x.await.unwrap(), y.await.unwrap());
+        assert_eq!(
+            (x.0, y.0, state.gate.test_attempts() - before),
+            (StatusCode::CREATED, StatusCode::CREATED, 3),
+            "(x, y, admission attempts): {x:?} {y:?}"
+        );
+        assert_eq!(
+            (entries_in(&root.join("a")), entries_in(&root.join("a/b"))),
+            (
+                Some(vec!["b".to_owned()]),
+                Some(vec!["x.md".to_owned(), "y.md".to_owned()])
+            )
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A create whose path runs through a file answers what the look at its
+    /// folders answers for that path, before any admission, and makes
+    /// nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_through_a_file_answers_its_look_and_makes_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::write(root.join("f"), "file").unwrap();
+        let entries = entries_in(&root);
+        for leaf in ["f/x.md", "f/a/b/x.md"] {
+            let looked = crate::error::err_from(&workspace.missing_folders(leaf).unwrap_err());
+            let status = looked.status();
+            let looked = to_bytes(looked.into_body(), usize::MAX).await.unwrap();
+            let looked: Value = serde_json::from_slice(&looked).unwrap();
+            let before = state.gate.test_attempts();
+            let body = serde_json::json!({"path": leaf, "is_dir": false}).to_string();
+            let (answered_status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+            assert_eq!(
+                (answered_status, answer, state.gate.test_attempts() - before),
+                (status, looked, 0),
+                "{leaf}: (the status, the body, admission attempts)"
+            );
+        }
+        assert_eq!(entries_in(&root), entries);
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "file");
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// A create holds one admission from its first folder to its answer,
+    /// the take-back of the folders it made included: its keys are held by
+    /// that admission alone while it makes its folders, the gate counts one
+    /// attempt for it, and the take-back admits nothing more, which the
+    /// gate's check of nested admissions would refuse while the create holds
+    /// its lease.
+    #[tokio::test(start_paused = true)]
+    async fn a_create_and_its_take_back_run_under_one_admission() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let text = past_the_write_limit();
+        let (refused, _) = refused_at_the_root(&state, &text).await;
+        let keys = [crate::path_gate::ROOT_KEY, "a", "a/b", "a/b/x.md"];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (_hook, _) = asked_to_make(&workspace, "a/b", {
+            let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+            move || {
+                let gate = &state.gate;
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| gate.test_users(key)),
+                    gate.test_keys_in_use(),
+                ));
+            }
+        });
+        let before = state.gate.test_attempts();
+        let body = create_body("a/b/x.md", &text);
+        let (status, _, answer) = answered(&state, "POST", "/api/fs", &body).await;
+        assert_eq!(
+            (
+                status,
+                seen.lock().unwrap().take(),
+                state.gate.test_attempts() - before,
+                root.join("a").exists(),
+                state.gate.test_keys_in_use()
+            ),
+            (refused, Some(([1; 4], 4)), 1, false, 0),
+            "(the status, the holders and waiters of each of {keys:?} and the keys in use at the \
+             last mkdir, admission attempts, a left, the keys in use after): {answer}"
         );
     }
 

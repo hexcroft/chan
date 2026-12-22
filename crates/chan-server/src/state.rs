@@ -292,8 +292,9 @@ pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 /// work it does on those paths. The claim goes first when it drops, then the
 /// keys and the tree.
 pub(crate) struct MutationPaths {
-    /// The paths whose keys the lease holds, sorted: the prefixes, and every
-    /// indexed history and live document and drawing at or under them.
+    /// The paths whose keys the lease holds, sorted: the prefixes, the paths
+    /// held by their exact keys beside them, and every indexed history and
+    /// live document and drawing at or under the prefixes.
     pub(crate) keys: Vec<String>,
     _claim: crate::doc_sessions::Claim,
     pub(crate) lease: crate::path_gate::Lease,
@@ -360,20 +361,23 @@ impl AppState {
     }
 
     /// The sorted unique paths a mutation of `prefixes` must hold: the
-    /// prefixes themselves and every indexed history at or under them, as the
-    /// document index names them
+    /// prefixes themselves, the paths `exact` names beside them, and every
+    /// indexed history at or under the prefixes, as the document index names
+    /// them
     /// ([`DocRegistry::indexed_paths`](crate::doc_sessions::DocRegistry::indexed_paths)),
     /// and every live document and drawing at or under them. An index whose
     /// inventory is incomplete is the error.
     fn mutation_inventory(
         &self,
         prefixes: &[String],
+        exact: &[String],
     ) -> Result<Vec<String>, chan_workspace::ChanError> {
         let mut paths = self.doc_sessions.indexed_paths(prefixes)?;
         for prefix in prefixes {
             paths.extend(self.doc_sessions.paths_at_or_under(prefix));
             paths.extend(self.scene_sessions.paths_at_or_under(prefix));
         }
+        paths.extend_from_slice(exact);
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
@@ -390,20 +394,34 @@ impl AppState {
     /// changed under the keys is planned again once, and a second change
     /// answers busy at once. An inventory that fails is the admission's
     /// failure.
+    ///
+    /// `exact` names paths held by their exact keys alone beside the
+    /// prefixes, a create's folders: they join the inventory, so the lease
+    /// holds them in the gate's one order and each look again at the
+    /// inventory takes them, and they are neither claimed nor looked under,
+    /// so a create never fences the folder it creates in and the root's key
+    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
+    /// `cutoff` ends the admission earlier than its own deadline, as the
+    /// gate's cutoff does.
     pub(crate) async fn admit_mutation(
         &self,
         workspace: &Arc<Workspace>,
         op: crate::path_gate::Op,
         prefixes: &[String],
+        exact: &[String],
+        cutoff: Option<tokio::time::Instant>,
     ) -> Result<MutationPaths, crate::path_gate::Refused<chan_workspace::ChanError>> {
         let docs = &self.doc_sessions;
         docs.ensure_inventory(workspace).await;
-        let inventory = || self.mutation_inventory(prefixes);
+        let inventory = || self.mutation_inventory(prefixes, exact);
         let claim = |_: &[String]| {
             let indexed = docs.indexed_paths(prefixes)?;
             docs.try_claim(prefixes, &indexed)
         };
-        let admitted = self.gate.admit_mutation(op, None, inventory, claim).await?;
+        let admitted = self
+            .gate
+            .admit_mutation(op, cutoff, inventory, claim)
+            .await?;
         Ok(MutationPaths {
             keys: admitted.keys,
             _claim: admitted.claim,
