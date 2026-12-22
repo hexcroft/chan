@@ -4,6 +4,7 @@ import {
   applyLocalTransaction,
   applyReset,
   applyResume,
+  askAgainst,
   beginAttach,
   buildPushBatch,
   loadReplica,
@@ -11,9 +12,11 @@ import {
   queueOf,
   receiveUpdates,
   replicaText,
+  requestSnapshot,
   resolveQuestion,
   restoreFromRecovery,
   serializeForRecovery,
+  stopReplica,
   type Replica,
   type ResetOutcome,
   type Step,
@@ -21,7 +24,7 @@ import {
 import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 import { lineChange } from "./lines";
 import { sha256Hex } from "./sha256";
-import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
+import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } from "./wire";
 
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
@@ -361,5 +364,140 @@ describe("Use the current text", () => {
   it("has nothing to resolve without a question", () => {
     const r = live("a");
     expect(ok(resolveQuestion(r, "theirs"))).toMatchObject({ outcome: "ignored", notChosen: null, replica: r });
+  });
+});
+
+describe("an answer to the question shown", () => {
+  it("is ignored once the question has been refreshed, and applies to the question as it stands", () => {
+    const r = asking();
+    const shown = r.question!;
+    const refreshed = ok(receiveUpdates(r, frame(4, L2, [peer(1, { from: 1, insert: "c" })])));
+    expect(refreshed.outcome).toBe("refreshed");
+    const now = refreshed.replica;
+    expect(now.question).not.toBe(shown);
+    for (const choice of ["mine", "theirs"] as const) {
+      const res = ok(resolveQuestion(now, choice, undefined, shown));
+      expect(res, choice).toMatchObject({ outcome: "ignored", viewChange: null, notChosen: null });
+      expect(res.replica, choice).toBe(now);
+    }
+    const kept = ok(resolveQuestion(now, "mine", undefined, now.question!));
+    expect(kept).toMatchObject({ outcome: "push", notChosen: "bc" });
+    expect(ok(resolveQuestion(now, "theirs")).outcome).toBe("adopted");
+  });
+
+  it("is ignored once the question has ended, and still once another question is open", () => {
+    const r = asking();
+    const shown = r.question!;
+    const ended = ok(resolveQuestion(r, "theirs", undefined, shown)).replica;
+    expect(ended.question).toBeNull();
+    expect(ok(resolveQuestion(ended, "mine", undefined, shown))).toMatchObject({ outcome: "ignored", replica: ended });
+    // An edit, then another lineage with another text: a new question, which the old answer must not settle.
+    const reopened = answer(edit(ended, { from: 1, insert: "Y" }).replica, "c", 6, L3, "lineage", 0).replica;
+    expect(reopened.question?.why).toBe("lineage");
+    for (const choice of ["mine", "theirs"] as const) {
+      expect(ok(resolveQuestion(reopened, choice, undefined, shown)), choice).toMatchObject({ outcome: "ignored", replica: reopened, notChosen: null });
+    }
+    expect(ok(resolveQuestion(reopened, "theirs", undefined, reopened.question!)).outcome).toBe("adopted");
+  });
+});
+
+describe("a verification answer of another text", () => {
+  /// A load of `content`, the text the page just wrote, under a fresh id, attaching to verify it.
+  function verifying(content: string): Replica {
+    return attaching(holds(loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content,
+      authorityEpoch: L1, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: 2097152,
+    }, "f1")));
+  }
+
+  function snapshot(doc: string, version = 2): SnapshotFrame {
+    return { type: "snapshot", path: "n.md", doc, version, epoch: L1, dirty: false, conflicted: false, mtime_ns: null, cursors: [], reset: "gap", landed: 0 };
+  }
+
+  it("asks with no base and keeps T over an empty queue, where the reset table would adopt theirs", () => {
+    const r = verifying("mine");
+    const res = ok(askAgainst(r, snapshot("theirs"), "mine"));
+    expect(res.outcome).toBe("asked");
+    expect(res.viewChange).toBeNull();
+    expect(res.replica.question).toMatchObject({ why: "no-base", base: null, unknownOutcome: false, theirs: { epoch: L1, version: 2 } });
+    expect(res.replica.question?.theirs.text.toString()).toBe("theirs");
+    expect(replicaText(res.replica)).toBe("mine");
+    expect(queueOf(res.replica)).toEqual([]);
+    expect([res.replica.attachingClient, res.replica.attachedClient]).toEqual([null, "f1"]);
+    expect(replicaText(ok(applyReset(r, snapshot("theirs"))).replica)).toBe("theirs");
+  });
+
+  it("asks over an empty T, and Keep mine publishes it over theirs as one built update", () => {
+    const res = ok(askAgainst(verifying(""), snapshot("x\ny"), ""));
+    expect(res.outcome).toBe("asked");
+    expect(replicaText(res.replica)).toBe("");
+    const kept = ok(resolveQuestion(res.replica, "mine"));
+    expect(kept.outcome).toBe("push");
+    expect(replicaText(kept.replica)).toBe("");
+    expect(kept.replica.synced?.toString()).toBe("x\ny");
+    expect(queueOf(kept.replica).map((u) => [u.client, u.seq, u.built])).toEqual([["f1", 1, true]]);
+    expect(ok(buildPushBatch(kept.replica, OPEN_BOUNDS)).batch?.updates).toEqual([
+      { clientID: "f1", seq: 1, changes: lineChange("x\ny", "").toJSON() },
+    ]);
+  });
+
+  it("keeps edits made before the answer in T and retires their numbers", () => {
+    const r = edit(verifying("mine"), { from: 4, insert: "!" }).replica;
+    const res = ok(askAgainst(r, snapshot("theirs"), "mine"));
+    expect(res.outcome).toBe("asked");
+    expect(replicaText(res.replica)).toBe("mine!");
+    expect(res.replica.retired).toEqual(new Map([["f1", 1]]));
+    expect(res.replica.question?.unknownOutcome).toBe(false);
+  });
+
+  it("says an edit may have landed for a poisoned history, a question already unsure or a number a push may have carried, never for a snapshot only requested", () => {
+    const r = edit(verifying("mine"), { from: 4, insert: "!" }).replica;
+    const requested = ok(askAgainst(ok(requestSnapshot(r)).replica, snapshot("theirs"), "mine"));
+    expect(requested.replica).toMatchObject({ pendingReset: false, question: { unknownOutcome: false } });
+    const poisoned = ok(askAgainst({ ...r, pendingReset: true, poisoned: true }, snapshot("theirs"), "mine"));
+    expect(poisoned.replica).toMatchObject({ pendingReset: false, poisoned: false, question: { unknownOutcome: true } });
+    const sent = ok(askAgainst({ ...r, held: new Map([["f1", { ...r.held.get("f1")!, sentUpTo: 1 }]]) }, snapshot("theirs"), "mine"));
+    expect(sent.replica.question?.unknownOutcome).toBe(true);
+    // A frame that cannot be the log while asking makes the question unsure and requests a snapshot, poisoning nothing.
+    const mismatched = ok(receiveUpdates(asking(), frame(4, L2, [{ clientID: "c1", changes: ChangeSet.of({ from: 0, insert: "q" }, 1).toJSON() }])));
+    expect(mismatched.replica).toMatchObject({ pendingReset: true, poisoned: false, question: { unknownOutcome: true } });
+    const unsure = ok(askAgainst(attaching(mismatched.replica), snapshot("theirs"), "mine"));
+    expect(unsure.replica.question).toMatchObject({ why: "no-base", unknownOutcome: true });
+  });
+
+  it("adopts a snapshot T already equals, with nothing to ask", () => {
+    const r = typeText(verifying("mine"), "theirs").replica;
+    const res = ok(askAgainst(r, snapshot("theirs", 5), "mine"));
+    expect(res.outcome).toBe("adopted");
+    expect(res.replica.question).toBeNull();
+    expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
+    expect(queueOf(res.replica)).toEqual([]);
+    expect(res.replica.retired).toEqual(new Map([["f1", 1]]));
+  });
+
+  it("leaves a snapshot of the expected text to the reset table", () => {
+    const r = verifying("mine");
+    const res = ok(askAgainst(r, snapshot("mine"), "mine"));
+    expect(res.outcome).toBe("ignored");
+    expect(res.replica).toBe(r);
+  });
+
+  it("stops on a carriage return or an unsafe version, and takes nothing malformed, unasked or stopped", () => {
+    const r = verifying("mine");
+    const crlf = ok(askAgainst(r, snapshot("a\r\nb"), "mine"));
+    expect([crlf.outcome, crlf.replica.stopped, replicaText(crlf.replica)]).toEqual(["stopped", "crlf", "mine"]);
+    const unsafe = ok(askAgainst(r, snapshot("theirs", Number.MAX_SAFE_INTEGER + 2), "mine"));
+    expect([unsafe.outcome, unsafe.replica.stopped]).toEqual(["stopped", "version-overflow"]);
+    const malformed = ok(askAgainst(r, { ...snapshot("theirs"), reset: undefined } as unknown as SnapshotFrame, "mine"));
+    expect([malformed.outcome, malformed.replica]).toEqual(["resync", r]);
+    const answered = ok(applyResume(r, frame(1, L1, []))).replica;
+    expect(ok(askAgainst(answered, snapshot("theirs"), "mine"))).toMatchObject({ outcome: "resync", replica: answered });
+    const idle = holds(loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: "mine",
+      authorityEpoch: L1, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: 2097152,
+    }, "f1"));
+    expect(ok(askAgainst(idle, snapshot("theirs"), "mine"))).toMatchObject({ outcome: "ignored", replica: idle });
+    const stopped = ok(stopReplica(r, "moved")).replica;
+    expect(ok(askAgainst(stopped, snapshot("theirs"), "mine"))).toMatchObject({ outcome: "ignored", replica: stopped });
   });
 });

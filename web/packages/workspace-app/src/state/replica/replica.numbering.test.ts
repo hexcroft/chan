@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
 import {
+  actingIds,
   applyLocalTransaction,
   applyReset,
   applyResume,
   beginAttach,
   buildPushBatch,
   holdInput,
+  lineageOf,
   loadReplica,
+  markRetirementSpent,
   MAX_SEQ,
   noteHello,
   numberHeldInput,
@@ -20,6 +23,7 @@ import {
   restoreFromRecovery,
   serializeForRecovery,
   stopReplica,
+  unprovedRetirements,
   type QueuedUpdate,
   type Replica,
   type ResetOutcome,
@@ -206,6 +210,25 @@ describe("the last number", () => {
     const res = answer(beforeMerge(MAX_SEQ - 1), snap("A\nb\nc\nD", 2, L1, "gap", "unknown"));
     expect(res.outcome).toBe("adopted");
     expect(replicaText(res.replica)).toBe("A\nb\nc\nD");
+  });
+
+  it("a merge that asks at MAX retires the run, which lineage counts and which stays unproved and acting beside Keep's fresh run until it is marked spent", () => {
+    const asked = answer(beforeMerge(MAX_SEQ - 1), MERGE_N).replica;
+    expect(asked.question?.why).toBe("conflict");
+    expect(asked.retired).toEqual(new Map([["c1", MAX_SEQ - 1]]));
+    expect(unprovedRetirements(asked)).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }]);
+    expect(lineageOf(asked)).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }]);
+
+    const kept = ok(resolveQuestion(asked, "mine", "c2")).replica;
+    expect(seqs(kept)).toEqual([["c2", 1]]);
+    expect(lineageOf(kept)).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }, { id: "c2", upTo: 1 }]);
+    expect(unprovedRetirements(kept)).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }]);
+    expect(new Set(actingIds(kept))).toEqual(new Set(["c1", "c2"]));
+
+    const proved = ok(markRetirementSpent(kept, { id: "c1", upTo: MAX_SEQ - 1 })).replica;
+    expect(unprovedRetirements(proved)).toEqual([]);
+    expect(lineageOf(proved)).toEqual(lineageOf(kept));
+    expect([...actingIds(proved)]).toEqual(["c2"]);
   });
 
   it("carries a pending reset into the question asked at MAX", () => {
@@ -488,6 +511,26 @@ describe("reset rows with held input", () => {
       expect(res.replica.heldInput, row).toBeNull();
       expect(serializeForRecovery(res.replica).text, row).toBe(T);
     }
+  });
+
+  it("every row that drops the numbered run over held input retires it", () => {
+    const cases: [string, SnapshotFrame, ResetOutcome][] = [
+      ["row 1", snap("a\r\nb", 2, L1, "gap", receipt), "stopped"],
+      ["row 4", snap("z", 0, L1, "lost", "unknown"), "asked"],
+      ["row 6", snap(T, 5, L1, "gap", receipt), "adopted"],
+      ["row 7", snap("q\nb\nc\nd\ne", 3, L1, "first", "unknown"), "asked"],
+      ["row 9", snap("a\nb\nc\nd\nz", 3, L2, "lineage", 0), "asked"],
+      ["row 10", snap("p\nq\nr\ns\nt", 3, L1, "gap", receipt), "asked"],
+      ["row 11", snap("Za\nb\nc\nd\ne", 3, L1, "gap", receipt), "asked"],
+      ["row 12", snap("a\nb\nC\nd\ne", 3, L1, "gap", receipt), "asked"],
+    ];
+    for (const [row, f, outcome] of cases) {
+      const res = answer(holding(), f);
+      expect(res.outcome, row).toBe(outcome);
+      expect(res.replica.retired, row).toEqual(new Map([["c1", MAX_SEQ - 1]]));
+    }
+    // Row 8 keeps the run queued, so nothing retires.
+    expect(answer(holding(), snap("a\nb\nc\nd\ne", 3, L1, "gap", receipt)).replica.retired.size).toBe(0);
   });
 
   it("row 12 asks with input held even when numbers are left", () => {

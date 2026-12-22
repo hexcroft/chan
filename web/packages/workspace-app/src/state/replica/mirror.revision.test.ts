@@ -5,8 +5,25 @@
 import { ChangeSet, EditorState, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
-import { createMirror, type Mirror } from "./mirror";
-import { beginAttach, loadReplica, type Replica, type Step } from "./replica";
+import { createMirror, type Mirror, type MirrorOptions } from "./mirror";
+import {
+  applyResume,
+  beginAttach,
+  buildPushBatch,
+  loadReplica,
+  markRecoveryStored,
+  markRetirementSpent,
+  markSpent,
+  noteDetached,
+  noteHello,
+  queueOf,
+  receiveUpdates,
+  restoreFromRecovery,
+  serializeForRecovery,
+  type Replica,
+  type Step,
+} from "./replica";
+import { OPEN_BOUNDS } from "../../__tests__/replicaBounds";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -249,4 +266,95 @@ test("a hub with no changed sink still counts its revisions", () => {
   hub.applyStep(beginAttach(hub.replica()));
 
   expect(hub.revision()).toBe(2);
+});
+
+describe("the content revision", () => {
+  const L1 = "1".repeat(32);
+
+  /// A replica attached at (L1, 1) on a server that numbers edits.
+  function attachedOf(text: string): Replica {
+    const r = loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: text,
+      authorityEpoch: L1, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: BUDGET,
+    }, "self");
+    const at = noteHello(beginAttach(r).replica, ["lineage"]).replica;
+    return applyResume(at, { type: "updates", version: 1, epoch: L1, updates: [] }).replica;
+  }
+
+  function hubOver(r: Replica, options: MirrorOptions = {}): Mirror {
+    return createMirror(r, BUDGET, { text() {}, caret() {} }, options);
+  }
+
+  test("stays across attach bookkeeping, store and spent marks and a step that changes nothing, while the revision counts each", () => {
+    const hub = hubOver(attachedOf("abc"));
+    type(open(hub), { from: 3, insert: "d" });
+    expect([hub.contentRevision(), hub.revision()]).toEqual([1, 1]);
+    const steps: [(r: Replica) => Step<string>, string][] = [
+      [(r) => beginAttach(r), "attaching"],
+      [(r) => noteHello(r, ["lineage"]), "lineage"],
+      [(r) => markRecoveryStored(r, r.revision), "stored"],
+      [(r) => markSpent(r, { id: "self", upTo: 1 }), "marked"],
+      [(r) => noteDetached(r), "detached"],
+      [(r) => ({ replica: r, viewChange: null, outcome: "ignored" }), "ignored"],
+    ];
+    for (const [make, outcome] of steps) {
+      const step = make(hub.replica());
+      expect(step.outcome).toBe(outcome);
+      hub.applyStep(step);
+      expect(hub.contentRevision(), outcome).toBe(1);
+    }
+    expect(hub.revision()).toBe(1 + steps.length);
+  });
+
+  test("moves once for an echo that settles the queue with T unchanged", () => {
+    const hub = hubOver(attachedOf("abc"));
+    type(open(hub), { from: 3, insert: "d" });
+    hub.applyStep(buildPushBatch(hub.replica(), OPEN_BOUNDS));
+    const before = hub.contentRevision();
+    const u = queueOf(hub.replica())[0]!;
+    const echo = receiveUpdates(hub.replica(), { type: "updates", version: 1, epoch: L1, updates: [{ clientID: u.client, changes: u.changes.toJSON(), seq: u.seq }] });
+    expect(echo.outcome).toBe("applied");
+    hub.applyStep(echo);
+    expect(queueOf(hub.replica())).toEqual([]);
+    expect(hub.text()).toBe("abcd");
+    expect(hub.contentRevision()).toBe(before + 1);
+  });
+
+  test("moves once for an install, even of an equal text", () => {
+    const hub = hubOver(attachedOf("abc"));
+    open(hub);
+    expect(hub.install(replicaOf("abc", "fresh"), BUDGET)).toBe("applied");
+    expect(hub.contentRevision()).toBe(1);
+    expect(hub.install(replicaOf("abc", "fresh"), BUDGET)).toBe("applied");
+    expect(hub.contentRevision()).toBe(2);
+  });
+
+  test("moves once for each edit held unnumbered", () => {
+    const hub = hubOver(attachedOf("abc"), { numbering: () => false });
+    const view = open(hub);
+    type(view, { from: 3, insert: "d" });
+    expect(hub.replica().heldInput).not.toBeNull();
+    expect(hub.contentRevision()).toBe(1);
+    type(view, { from: 4, insert: "e" });
+    expect(hub.contentRevision()).toBe(2);
+  });
+
+  test("stays when a retirement is proved", () => {
+    const restored = restoreFromRecovery(serializeForRecovery(attachedOf("abc")), "fresh", [{ id: "self", upTo: 3 }]);
+    const hub = hubOver(attachedOf("abc"));
+    expect(hub.install(restored, BUDGET)).toBe("applied");
+    const before = hub.contentRevision();
+    const proved = markRetirementSpent(hub.replica(), { id: "self", upTo: 3 });
+    expect(proved.outcome).toBe("marked");
+    hub.applyStep(proved);
+    expect(hub.contentRevision()).toBe(before);
+  });
+
+  test("has moved by the time changed is called", () => {
+    const at: number[] = [];
+    const hub: Mirror = createMirror(attachedOf("abc"), BUDGET, { text() {}, caret() {}, changed: () => at.push(hub.contentRevision()) });
+    type(open(hub), { from: 3, insert: "d" });
+    hub.applyStep(beginAttach(hub.replica()));
+    expect(at).toEqual([1, 1]);
+  });
 });

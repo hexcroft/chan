@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
 import {
+  actingIds,
   applyLocalTransaction,
   applyReset,
   applyResume,
@@ -8,7 +9,9 @@ import {
   blocksPublication,
   buildPushBatch,
   distrust,
+  lineageOf,
   loadReplica,
+  markRetirementSpent,
   markSpent,
   MAX_SEQ,
   noteHello,
@@ -21,6 +24,7 @@ import {
   restoreFromRecovery,
   serializeForRecovery,
   stopReplica,
+  unprovedRetirements,
   type PushBounds,
   type QueuedUpdate,
   type Replica,
@@ -247,6 +251,26 @@ describe("an unsent run over the budget", () => {
     expect(replicaText(next)).toBe("a\nb");
   });
 
+  it("records the replaced run's retirement as proved, since the step goes in only once its record is", () => {
+    const below = planOversizeRepair(confirm(pasteUndone()), CAP);
+    if (below.kind !== "replace") throw new Error(`planned ${below.kind}`);
+    const r = ok(below.step).replica;
+    expect(r.retired).toEqual(new Map([["c1", 3]]));
+    expect(unprovedRetirements(r)).toEqual([]);
+    expect(lineageOf(r)).toEqual([{ id: "c1", upTo: 4 }]);
+    expect(ok(markRetirementSpent(r, below.spent)).outcome).toBe("ignored");
+
+    let last = attached(numbered(loaded("a\nb"), MAX_SEQ - 2));
+    last = edit(last, { from: 3, insert: PASTE });
+    last = edit(last, { from: 3, to: 3 + PASTE.length });
+    const atMax = planOversizeRepair(last, CAP, "c2");
+    if (atMax.kind !== "replace") throw new Error(`planned ${atMax.kind}`);
+    const next = ok(atMax.step).replica;
+    expect(unprovedRetirements(next)).toEqual([]);
+    expect(lineageOf(next)).toEqual([{ id: "c1", upTo: MAX_SEQ - 1 }, { id: "c2", upTo: 1 }]);
+    expect([...actingIds(next)]).toEqual(["c2"]);
+  });
+
   it("at MAX takes the held undo into the built update", () => {
     let r = attached(numbered(loaded("a\nb"), MAX_SEQ - 1));
     r = edit(r, { from: 3, insert: PASTE });
@@ -360,6 +384,32 @@ describe("a sent or inherited update over the budget", () => {
       const sent = ok(buildPushBatch(kept.replica, SOCKET));
       expect(sent.outcome).toBe("sent");
       expect(sent.batch?.updates.map((u) => u.seq)).toEqual([3]);
+    });
+
+    it("a proved distrust of a sent run recovers through the snapshot, which retires the run it drops", () => {
+      const r = undoneAfter();
+      const plan = planOversizeRepair(r, CAP);
+      expect(plan).toEqual({ kind: "distrust", spent: { id: "c1", upTo: 2 } });
+      if (plan.kind !== "distrust") return;
+      const d = distrusted(ok(markSpent(r, plan.spent)).replica);
+      expect(ok(beginAttach(d)).query.snapshot).toBe(1);
+
+      // T equal to N settles silently, the dropped run retired.
+      const same = answer(d, snap(`${S}!`, 3, L1, "gap", "unknown"));
+      expect(same.outcome).toBe("adopted");
+      expect(same.replica.retired).toEqual(new Map([["c1", 2]]));
+
+      // Another text asks and retires the run; Keep mine numbers past the spent record, and marking the retirement spent leaves nothing unproved. The batch the engine builds is the same either way: holding it back until that proof is the pump's.
+      const asked = answer(d, snap(S, 2, L1, "gap", 0));
+      expect(asked.outcome).toBe("asked");
+      expect(asked.replica.retired).toEqual(new Map([["c1", 2]]));
+      expect(unprovedRetirements(asked.replica)).toEqual([{ id: "c1", upTo: 2 }]);
+      const kept = ok(resolveQuestion(asked.replica, "mine")).replica;
+      expect(seqs(kept)).toEqual([["c1", 3]]);
+      expect(lineageOf(kept)).toEqual([{ id: "c1", upTo: 3 }]);
+      const proved = ok(markRetirementSpent(kept, plan.spent)).replica;
+      expect(unprovedRetirements(proved)).toEqual([]);
+      expect(ok(buildPushBatch(proved, SOCKET)).batch?.updates.map((u) => u.seq)).toEqual([3]);
     });
 
     it("asks only for the distrusted id's own run", () => {
