@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The recovery-copy registry across a back/forward cache round trip whose lock snapshot hides the page's own locks, as WebKit's does: after `pageshow` with `persisted: true` its `navigator.locks.query()` answers empty held and pending lists while the page still holds its locks, and another `ifAvailable` request for them is refused. A proved copy keeps its id, its protected key and its lock across that trip. A lock the page really lost still reads lost: one the browser let go, took back or another window stole, and one the snapshot lists under another window.
+// The recovery-copy registry across a back/forward cache round trip whose lock snapshot hides the page's own locks, as WebKit's does: after `pageshow` with `persisted: true` its `navigator.locks.query()` answers empty held and pending lists while the page still holds its locks, and another `ifAvailable` request for them is refused. A proved copy keeps its id, its protected key and its lock across that trip. A lock the page really lost still reads lost: one the browser let go, took back or another window stole, and one another window took once the browser let every lock of the page go.
 //
 // Each page is loaded through `openPage` over the one jsdom localStorage and one FakeLockManager, with fake timers for the 500 ms debounce.
 
@@ -117,11 +117,11 @@ describe("a back/forward cache round trip whose snapshot hides the page's locks"
     });
   });
 
-  test("with the snapshot answering, a copy lock another window took while the page slept reads lost", async () => {
+  test("with the snapshot answering, a copy lock another window took once the browser let every lock of the sleeping page go reads lost", async () => {
     const { p, key } = await proved();
     const id = idOf(key);
     pagehide(p, true);
-    manager.release(`chan:copy:${id}`);
+    manager.releaseAll("a");
     holdName(manager, "w", `chan:copy:${id}`);
     pageshow(p, true);
     await settle(p);

@@ -10,7 +10,6 @@ import { FakeLockManager } from "../__tests__/fakeLocks";
 import {
   closePages,
   copyPath,
-  holdName,
   openPage,
   pagehide,
   pageshow,
@@ -347,8 +346,7 @@ describe("a retired allocator the page loses", () => {
     lease.commit(null);
     await settle(p);
     pagehide(p, true);
-    manager.release(lock(prior));
-    holdName(manager, "w", lock(prior));
+    manager.client("w").request(lock(prior), { steal: true }, () => new Promise<void>(() => {})).catch(() => {});
     pageshow(p, true);
     await settle(p);
     watch.removeFault = null;

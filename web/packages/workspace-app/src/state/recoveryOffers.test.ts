@@ -345,10 +345,9 @@ describe("what is offered", () => {
     const b = await load();
     await seat(b);
     const first = shown(b).map((o) => o.text);
-    // The page loses x2's lock while asleep; its claim is made again and
-    // waits until the window that took the name lets it go.
+    // The page loses its locks while asleep, the browser letting them go together, and another window takes x2's name: its claim is made again and waits until that window lets it go.
     pagehide(b, true);
-    manager.release(name("x2"));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name("x2"));
     pageshow(b, true);
     await settle(b);
@@ -644,8 +643,9 @@ describe("under every grant", () => {
     const b = await load();
     await seat(b);
     const first = shown(b).map((o) => o.text);
+    // The browser lets the sleeping page's locks go together, and another window takes x's name before the wake check.
     pagehide(b, true);
-    manager.release(name("x"));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name("x"));
     pageshow(b, true);
     await settle(b);
@@ -1535,11 +1535,10 @@ describe("Restore", () => {
 });
 
 describe("an offer whose claim the page lost", () => {
-  /// Loses the claim of `id` while the page sleeps: the browser lets the
-  /// name go and the window `w2` takes it before the wake check.
+  /// Loses the claim of `id` while the page sleeps: the browser lets the page's locks go together and the window `w2` takes the name before the wake check.
   async function loseClaim(b: Page, id: string): Promise<void> {
     pagehide(b, true);
-    manager.release(name(id));
+    manager.releaseAll(b.id);
     holdName(manager, "w2", name(id));
     pageshow(b, true);
     await settle(b);
@@ -1627,7 +1626,7 @@ describe("a manager that fails mid-life", () => {
     await seat(b);
     const offer = offers(b)[0]!;
     const before = tab(b).content;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     pageshow(b, false);
     await settle(b);
     const answer = await restore(b, offer);
@@ -1645,7 +1644,7 @@ describe("a manager that fails mid-life", () => {
     await seat(b);
     const pending = restore(b, offers(b)[0]!);
     const asked = b.confirm.confirmState.open;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     b.confirm.resolveConfirm(true);
@@ -1668,7 +1667,7 @@ describe("a manager that fails mid-life", () => {
     const offer = offers(b)[0]!;
     const first = await restore(b, offer);
     const disabled = b.offers.offerBlocked(offer);
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const now = offers(b)[0]!;
@@ -1691,7 +1690,7 @@ describe("a manager that fails mid-life", () => {
     const b = await load();
     await seat(b);
     const offer = offers(b)[0]!;
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const after = { armed: b.copies.doubtArmed(), offers: shown(b) };
@@ -1724,7 +1723,7 @@ describe("a manager that fails mid-life", () => {
     const b = await load();
     await seat(b);
     const before = manager.holder(name("x"));
-    b.faults.query = "reject";
+    b.faults.request = "throw";
     focus(b);
     await settle(b);
     const after = manager.holder(name("x"));
