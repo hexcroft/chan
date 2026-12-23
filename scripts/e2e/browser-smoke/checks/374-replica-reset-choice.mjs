@@ -27,7 +27,9 @@
 // shows the question banner with Keep my edits and Use the current text and
 // the other side's text exactly as B holds it, and the tab text is A's. A
 // second marker typed while asking must land in the tab text, the queue
-// must stay empty, and no push may leave A while it asks.
+// must stay empty, and no push may leave A while it asks: no socket `push`
+// frame and no `POST /api/doc/sync` carrying one (the page's own record of
+// each sync body, checked against the proxy's count of sync requests).
 //
 // Keep my edits (same line): the tab's text T, both markers and nothing of
 // B's, is published once: B and the disk end with exactly T, and the text
@@ -41,14 +43,47 @@
 // once.
 //
 // Use the current text (mostly replaced): A adopts the disk text with no
-// push, the disk keeps it, and A's text with both markers is the
-// `not-chosen` copy.
+// push on the socket or in a sync request, the disk keeps it, and A's text
+// with both markers is the `not-chosen` copy.
+//
+// Keep my edits over an edit that already landed (stale copy): the history
+// `keep-mine-takes-tab-text-doubling-history` names, where Keep is asked
+// with an unknown outcome while the server already holds the tab's own
+// edit. A crash makes the stale copy. A recovery copy is written 500 ms
+// after the tab's last change (`WRITE_DEBOUNCE_MS`) and nothing writes it
+// sooner when a push goes out, so a renderer that dies inside that window
+// leaves the copy from before its last edits, while the server may already
+// hold those edits. Here: A opens the file (base version 0) and types X; the
+// proxy cuts A's socket on that push before forwarding it, and holds the
+// redial's `hello`. A stores its replica copy: X alone, queued as (c1, 1)
+// under its allocator c1, under the protected key and lock `chan:copy:c1`.
+// A then makes two more edits, P and Q, in one task, the redial is let
+// through at once, and A's push carries (c1, 1..3) to the server, which
+// lands them; its echo and `push-ok` are dropped, so A still counts them
+// unconfirmed, and Chrome's renderer is crashed (`Page.crash`) the moment
+// the `push-ok` reaches the proxy, inside the copy's debounce. Before any
+// page reads the copy again the check proves: peer B and the disk hold X, P
+// and Q; the one current copy of the file (read from a page of the proxy's
+// origin that runs no app script) is A's replica copy with the queue (c1, 1)
+// and X only, and nothing holds or waits for `chan:copy:c1`. A new window of
+// the same origin then opens the file, resumes the copy (T is the seed with
+// X) and attaches as c1 at version 0; the server's catch-up names c1's
+// numbers past 1, which the page never minted, so it must not trust its
+// account, attach again with `snapshot=1` and ask: the hub's `question` is
+// `unknown-outcome` with `unknownOutcome: true`, the banner says some edits
+// may already be on the server, the tab holds T and the banner's other text
+// is the server's (X, P and Q), and nothing is pushed while it asks. Keep my
+// edits must publish exactly T under a fresh id: the new window, B and the
+// disk end with T, X once, and P and Q gone, and the server's text is the
+// `not-chosen` copy. A Keep that merged the tab's run into the server's text
+// would hold X twice.
 //
 // The tab then offers that copy with the seven-day wording. The seven-day
 // expiry itself is a sweep at app load, which a browser run cannot reach
 // without a clock: a named gap. Every leg forbids a
 // PUT of its file and ends with `verifyArms()` and `assertClean()`.
 
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
@@ -66,6 +101,11 @@ const QUESTION = ".editor-tab .recovery-banner.recovery-banner-question";
 const RECOVERY_PREFIX = "chan:recovery:";
 // From FileEditorTab.svelte: the offer of a text an answer did not choose.
 const NOT_CHOSEN_OFFER = "This is the text you did not choose when a tab of this file asked which text to keep. It stays on this device for seven days.";
+// From FileEditorTab.svelte: the question's reason when the server could
+// not confirm which edits it took, and the sentence beside any reason where
+// some of the tab's edits may have landed.
+const QUESTION_UNKNOWN = "The server could not confirm which of this tab's edits it received, and the file now holds other text.";
+const UNKNOWN_OUTCOME = "Some of your edits may already be on the server.";
 const ARM_DEADLINE = 180_000;
 
 function withFirstLine(text, marker) {
@@ -164,6 +204,119 @@ async function steady(label, ms, timeoutMs, probe, describe) {
   }, describe);
 }
 
+/// Every `POST /api/doc/sync` the page sends, read from the browser's own
+/// network events before the proxy: the body's path, client, whether it
+/// carries a push (and its entries) and whether it asks for a flush. A body
+/// the event leaves out is fetched; `read` says whether it was.
+async function watchSyncs(page) {
+  const rows = [];
+  const cdp = await page.createCDPSession();
+  cdp.on("Network.requestWillBeSent", ({ requestId, request }) => {
+    let url;
+    try { url = new URL(request.url); } catch { return; }
+    if (request.method !== "POST" || !url.pathname.endsWith("/api/doc/sync")) return;
+    const row = { at: Date.now(), path: null, client: null, carried: null, push: [], flush: null, read: "pending" };
+    rows.push(row);
+    const take = (raw) => {
+      let body = null;
+      try { body = JSON.parse(raw); } catch {}
+      if (body === null || typeof body !== "object") { row.read = "unparsed"; return; }
+      Object.assign(row, { path: body.path ?? null, client: body.client ?? null, carried: body.push != null, push: entriesOf(body.push), flush: body.flush === true, read: "read" });
+    };
+    const entries = request.postDataEntries;
+    if (typeof request.postData === "string") take(request.postData);
+    else if (Array.isArray(entries) && entries.length) take(entries.map((e) => Buffer.from(e.bytes ?? "", "base64").toString("utf8")).join(""));
+    else if (request.hasPostData) cdp.send("Network.getRequestPostData", { requestId }).then((r) => take(r.postData), () => { row.read = "unread"; });
+    else row.read = "empty";
+  });
+  await cdp.send("Network.enable");
+  return { rows, detach: () => cdp.detach().catch(() => {}) };
+}
+
+/// Where a window of sync requests starts: the proxy's sync records of `doc`
+/// and the page's own rows so far.
+function syncMark(proxy, syncs, doc) {
+  return { proxy: proxy.httpRecords().filter((r) => r.route === "sync" && r.path === doc).length, page: syncs.rows.length };
+}
+
+/// The sync requests of `doc` since `mark`: how many the proxy saw, how many
+/// the page sent, and of those how many carried a push or could not be read.
+/// Throws when one carried a push, could not be read, or the proxy saw one
+/// the page's record lacks.
+async function assertNoSyncPush(proxy, syncs, doc, mark, label) {
+  const mine = () => syncs.rows.slice(mark.page).filter((r) => r.path === doc || r.read !== "read");
+  await until(`${label}: every sync body read`, 5_000, () => mine().every((r) => r.read !== "pending"), () => mine());
+  const rows = mine();
+  const seen = proxy.httpRecords().filter((r) => r.route === "sync" && r.path === doc).slice(mark.proxy);
+  const out = {
+    proxy: seen.length, page: rows.length,
+    pushing: rows.filter((r) => r.carried).map((r) => ({ client: r.client, push: r.push, flush: r.flush })),
+    unread: rows.filter((r) => r.read !== "read").length,
+  };
+  check(out.unread === 0, `${label}: ${out.unread} sync request bodies could not be read: ${JSON.stringify(rows)}`);
+  check(out.page >= out.proxy, `${label}: the proxy saw ${out.proxy} sync requests, the page's record ${out.page}`);
+  check(out.pushing.length === 0, `${label}: ${out.pushing.length} sync request(s) carried a push: ${JSON.stringify(out.pushing)}`);
+  return out;
+}
+
+/// The current recovery copies of `path` in the page's storage (format 2):
+/// those no stored copy names in `preds` at their generation and no later
+/// generation of their history replaced.
+async function readCopies(page, path) {
+  const stored = await page.evaluate((prefix) => {
+    const pairs = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix)) pairs.push([key, localStorage.getItem(key)]);
+    }
+    return pairs;
+  }, RECOVERY_PREFIX);
+  const copies = [];
+  for (const [key, raw] of stored) {
+    let value;
+    try { value = JSON.parse(raw ?? "null"); } catch { continue; }
+    if (value?.format !== 2 || typeof value.history !== "string" || !Number.isSafeInteger(value.gen)) continue;
+    copies.push({ ...value, key });
+  }
+  const named = new Set();
+  const top = new Map();
+  for (const c of copies) {
+    for (const p of Array.isArray(c.preds) ? c.preds : []) named.add(`${p?.key}#${p?.gen}`);
+    top.set(c.history, Math.max(top.get(c.history) ?? -1, c.gen));
+  }
+  return copies.filter((c) => c.draft === false && c.part === path && !named.has(`${c.key}#${c.gen}`) && c.gen === top.get(c.history));
+}
+
+/// A copy as a result may hold it: no text, its queue by id and number, and
+/// which of `markers` its body holds.
+function copySummary(c, markers) {
+  const body = c.kind === "replica" ? c.copy : null;
+  const raw = JSON.stringify(body ?? c.text ?? null);
+  return {
+    kind: c.kind, id: c.id, gen: c.gen, lock: c.lock,
+    queue: body?.queue?.map((u) => ({ client: u.client, seq: u.seq })) ?? null,
+    held: body ? Object.fromEntries(Object.entries(body.held ?? {}).map(([id, h]) => [id === c.id ? "own" : "other", { minted: h?.minted ?? null }])) : null,
+    base: body?.base ? { version: body.base.version } : null,
+    markers: Object.fromEntries(markers.map((m) => [m.trim(), countIn(raw, m.trim())])),
+    lineage: Array.isArray(c.lineage) ? c.lineage.map((e) => ({ own: e?.id === c.id, upTo: e?.upTo ?? null })) : c.lineage ?? null,
+  };
+}
+
+/// Crash the page's renderer and wait until puppeteer hears of it.
+async function crash(page) {
+  const crashed = new Promise((resolve) => page.once("error", resolve));
+  const cdp = await page.createCDPSession();
+  cdp.send("Page.crash").catch(() => {});
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("the renderer did not report its crash within 10 s")), 10_000); });
+  try {
+    await Promise.race([crashed, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+  await page.close({ runBeforeUnload: false }).catch(() => {});
+}
+
 const bulk = (tag, n, width) => Array.from({ length: n }, (_, i) => `${tag} ${i} ${RUN} ${"x".repeat(width)}`).join("\n") + "\n";
 
 const SETUPS = {
@@ -225,6 +378,7 @@ async function askLeg(ctx, legs, dir, name, setupName, answer) {
   const bTab = await openTab(bPage, doc, seed);
   const { page, wire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-${RUN}`));
   Object.assign(leg, { page, wire });
+  leg.syncs = await watchSyncs(page);
   const aTab = await openTab(page, doc, seed);
   await settled(page, doc, aTab, seed, "A saved after its load");
   record.replica = { a: aTab !== null, b: bTab !== null };
@@ -244,6 +398,7 @@ async function askLeg(ctx, legs, dir, name, setupName, answer) {
     return hub?.question && banner ? { question: hub.question, banner } : null;
   }, async () => ({ hub: aTab ? hubOf(await readHubs(page), aTab)?.question ?? null : "no hub", banner: await readBanner(page, doc), received: wire.received(doc).map((f) => f.type) }));
   const askedSeq = proxy.trace().at(-1).seq;
+  const askedSyncs = syncMark(proxy, leg.syncs, doc);
   const snapshot = wire.received(doc, "snapshot").at(-1)?.frame ?? null;
   record.question = {
     ...asked.question, buttons: asked.banner.buttons, otherIsTheirs: asked.banner.other === theirs,
@@ -266,6 +421,7 @@ async function askLeg(ctx, legs, dir, name, setupName, answer) {
   const whileAsking = proxy.trace().filter((e) => e.seq > askedSeq && e.event === "frame" && e.direction === C2S && e.type === "push").length;
   record.pushesWhileAsking = whileAsking;
   check(whileAsking === 0, `A sent ${whileAsking} push(es) while asking`);
+  record.syncsWhileAsking = await assertNoSyncPush(proxy, leg.syncs, doc, askedSyncs, "while asking");
 
   const answeredAt = Date.now();
   if (answer === "mine") await keepMine({ leg, doc, file, aTab, bTab, theirs, gone, mineE, markA, markE, answeredAt });
@@ -349,14 +505,227 @@ async function keepMine({ leg, doc, file, aTab, bTab, theirs, gone, mineE, markA
 async function useTheirs({ leg, doc, file, aTab, theirs, mineE, answeredAt }) {
   const { proxy, page, record, bPage } = leg;
   const before = proxy.trace().at(-1).seq;
+  const beforeSyncs = syncMark(proxy, leg.syncs, doc);
   await clickAnswer(page, doc, "Use the current text");
   const end = await settled(page, doc, aTab, theirs, "A holding the current text after Use the current text");
   await assertAlternative(page, mineE, answeredAt, record);
   const pushes = proxy.trace().filter((e) => e.seq > before && e.event === "frame" && e.direction === C2S && e.type === "push").length;
   record.use = { pushes, question: end.hub?.question ?? null, disk: diskText(file) === theirs, b: (await readEditor(bPage, doc)) === theirs };
   check(pushes === 0, `Use the current text sent ${pushes} push(es)`);
+  record.use.syncs = await assertNoSyncPush(proxy, leg.syncs, doc, beforeSyncs, "after Use the current text");
   check(end.hub?.question === null, "A still asks after Use the current text");
   check(record.use.disk && record.use.b, `the disk or B moved off the current text: ${JSON.stringify(record.use)}`);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+
+/// Keep my edits asked with an unknown outcome over a stale copy whose edit
+/// the server already holds (see the header).
+async function staleCopyLeg(ctx, legs, dir) {
+  const name = "keep-stale-doubling-history";
+  const proxy = await startDocHoldProxy({ targetUrl: new URL(ctx.serverUrl).origin + "/" });
+  const record = {};
+  const leg = { name, proxy, record, more: [] };
+  legs.push(leg);
+  const doc = `${dir}/${name}-${RUN}.md`;
+  const file = join(ctx.workspaceDir, doc);
+  const seed = `stale head ${RUN}\n\nstale tail ${RUN}\n`;
+  writeFileSync(file, seed);
+  proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
+  const markX = ` X${RUN}x`;
+  const markP = ` P${RUN}p`;
+  const markQ = ` Q${RUN}q`;
+  const marks = [markX, markP, markQ];
+  const counts = (text) => Object.fromEntries(marks.map((m) => [m.trim(), countIn(text, m.trim())]));
+  // T, the stale copy's text: the seed with X. Theirs: X, then P on the
+  // last line and Q on the empty one, as the server lands them.
+  const mine = withFirstLine(seed, markX);
+  const lines = mine.split("\n");
+  lines[2] += markP;
+  lines[1] += markQ;
+  const theirs = lines.join("\n");
+  record.texts = { mine: { length: mine.length, sha256: sha(mine) }, theirs: { length: theirs.length, sha256: sha(theirs) } };
+
+  const direct = new URL(ctx.serverUrl);
+  direct.searchParams.set("w", `replica-374-${name}-peer-${RUN}`);
+  const { page: bPage } = await openReplicaPage(ctx.browser, direct.href);
+  leg.bPage = bPage;
+  const bTab = await openTab(bPage, doc, seed);
+  const { page: aPage, wire: aWire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-${RUN}`));
+  leg.more.push(aPage);
+  Object.assign(leg, { page: aPage, wire: aWire });
+  const aTab = await openTab(aPage, doc, seed);
+  record.replica = { a: aTab !== null, b: bTab !== null };
+  check(aTab !== null && bTab !== null, `a page holds the file without a replica hub: ${JSON.stringify(record.replica)}`);
+  await settled(aPage, doc, aTab, seed, "A saved after its load");
+
+  // X's push is cut before the server sees it; the redial's hello waits.
+  // On that redial, the echo of A's landed push and its push-ok are dropped.
+  const cut = proxy.armFrame({ id: "cut-x-push", path: doc, direction: C2S, type: "push", connection: 1, action: "disconnect", deadlineMs: ARM_DEADLINE });
+  const redial = proxy.armFrame({ id: "hold-redial", path: doc, direction: S2C, type: "hello", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
+  let landed = null;
+  const pushOk = new Promise((resolve) => { landed = resolve; });
+  proxy.armFrame({
+    id: "lose-landed-replies", path: doc, direction: S2C, connection: 2, action: "drop", count: Infinity, deadlineMs: ARM_DEADLINE,
+    match: (frame) => {
+      if (frame?.type === "push-ok") { landed(frame); return true; }
+      return frame?.type === "updates" && Array.isArray(frame.updates) && frame.updates.length > 0;
+    },
+  });
+  await insertAt(aPage, doc, 1, markX);
+  await cut.waitForHit(1, 10_000).catch(() => { throw new Error("A sent no push for X"); });
+  const copy = await until("A's replica copy holding X alone as its allocator's first number", 15_000, async () => {
+    const current = (await readCopies(aPage, doc)).filter((c) => c.kind === "replica" && c.lock === true);
+    if (current.length !== 1) return null;
+    const [c] = current;
+    const q = c.copy?.queue ?? [];
+    return q.length === 1 && q[0].client === c.id && q[0].seq === 1 && countIn(JSON.stringify(c.copy), markX.trim()) === 1 ? c : null;
+  }, async () => (await readCopies(aPage, doc)).map((c) => copySummary(c, marks)));
+  const copyId = copy.id;
+  record.copyBefore = copySummary(copy, marks);
+  await redial.waitForHeld(1, 15_000).catch(() => { throw new Error("A dialed no socket after X's push was cut"); });
+  check(diskText(file) === seed && (await readEditor(bPage, doc)) === seed, "X reached the server before A's redial");
+
+  // P and Q in one task, then the redial goes through at once, all inside
+  // the copy's debounce: A pushes (c1, 1..3) and the server lands them.
+  const typed = await aPage.evaluate((wanted, p, q) => {
+    const tab = [...document.querySelectorAll(".pane .tab")].find((el) => el.getAttribute("title") === wanted);
+    const view = tab?.closest(".pane")?.querySelector(".editor-wrap .editor-tab .cm-content")?.cmTile?.root?.view;
+    if (!view) return null;
+    view.dispatch({ changes: { from: view.state.doc.line(3).to, insert: p }, userEvent: "input.type" });
+    view.dispatch({ changes: { from: view.state.doc.line(2).to, insert: q }, userEvent: "input.type" });
+    return { at: Date.now(), doc: view.state.doc.toString() };
+  }, doc, markP, markQ);
+  check(typed?.doc === theirs, `A's editor does not hold X, P and Q: ${JSON.stringify(typed && counts(typed.doc))}`);
+  redial.release();
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("the server never answered A's push of X, P and Q")), 15_000); });
+  let ok;
+  try {
+    ok = await Promise.race([pushOk, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+  const typedToLanded = Date.now() - typed.at;
+  await crash(aPage);
+  const crashedAt = Date.now();
+  const landedPush = aWire.sent(doc, "push").at(-1);
+  const landedEntries = entriesOf(landedPush?.frame);
+  record.crash = {
+    typedToLandedMs: typedToLanded, typedToCrashMs: crashedAt - typed.at, pushOkVersion: ok?.version ?? null,
+    landedPush: landedEntries.map((e) => ({ client: e.client === copyId ? "c1" : "other", seq: e.seq })),
+  };
+  check(landedEntries.length >= 2 && landedEntries.every((e) => e.client === copyId) && landedEntries[0].seq === 1,
+    `A's last push before the crash was not its allocator's run from 1: ${JSON.stringify(record.crash.landedPush)}`);
+
+  // The server holds X, P and Q before any page reads the copy again.
+  await settled(bPage, doc, bTab, theirs, "B holding X, P and Q from A's landed push");
+  await until("the disk holding X, P and Q", 30_000, () => diskText(file) === theirs, () => ({ disk: counts(diskText(file)) }));
+  record.serverBefore = { disk: counts(diskText(file)), b: counts(await readEditor(bPage, doc)), diskIsTheirs: diskText(file) === theirs };
+  check(record.serverBefore.disk[markX.trim()] === 1, `the server does not hold X before the copy is read: ${JSON.stringify(record.serverBefore)}`);
+
+  // The copy the crash left, read from a page of the proxy's origin that
+  // runs no app script: X alone at (c1, 1), and its lock free.
+  const origin = new URL(proxiedUrl(ctx.serverUrl, proxy.url, "peek")).origin;
+  const peek = await ctx.browser.newPage();
+  leg.more.push(peek);
+  await peek.goto(`${origin}/api/smoke-374-peek-${RUN}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  const app = await peek.evaluate(() => ({ scripts: document.scripts.length, probe: typeof globalThis.__chanReplicaProbe }));
+  check(app.scripts === 0 && app.probe === "undefined", `the storage page runs scripts: ${JSON.stringify(app)}`);
+  const lockName = `chan:copy:${copyId}`;
+  const lock = await until(`nothing holding or waiting for ${lockName}`, 15_000, async () => {
+    const s = await peek.evaluate(async (wanted) => {
+      const q = await navigator.locks.query();
+      return { held: q.held.filter((l) => l.name === wanted).length, pending: q.pending.filter((l) => l.name === wanted).length };
+    }, lockName);
+    return s.held === 0 && s.pending === 0 ? s : null;
+  });
+  const left = await readCopies(peek, doc);
+  record.copyAfterCrash = { copies: left.map((c) => copySummary(c, marks)), lock };
+  await peek.close().catch(() => {});
+  const stale = left.length === 1 ? left[0] : null;
+  const staleQueue = stale?.copy?.queue ?? [];
+  check(stale && stale.kind === "replica" && stale.id === copyId && stale.lock === true && staleQueue.length === 1 && staleQueue[0].client === copyId && staleQueue[0].seq === 1,
+    `the crash did not leave the copy from before P and Q (the copy was written again inside ${typedToLanded} ms?): ${JSON.stringify(record.copyAfterCrash)}`);
+  const staleMarks = counts(JSON.stringify(stale.copy));
+  check(staleMarks[markX.trim()] === 1 && staleMarks[markP.trim()] === 0 && staleMarks[markQ.trim()] === 0, `the stale copy holds ${JSON.stringify(staleMarks)}`);
+  check(stale.copy.held?.[copyId]?.minted === 1, `the stale copy's allocator minted ${stale.copy.held?.[copyId]?.minted}, not 1`);
+
+  // A new window of the origin opens the file and resumes the copy.
+  const { page, wire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-after-${RUN}`));
+  Object.assign(leg, { page, wire });
+  leg.syncs = await watchSyncs(page);
+  const openedSeq = proxy.trace().at(-1).seq;
+  const openedSyncs = syncMark(proxy, leg.syncs, doc);
+  const sTab = await openTab(page, doc, mine);
+  check(sTab !== null, "the new window holds the copy's text without a hub");
+  const asked = await until("the new window asking which text to keep", 30_000, async () => {
+    const hub = hubOf(await readHubs(page), sTab);
+    const banner = await readBanner(page, doc);
+    return hub?.question && banner ? { hub, banner } : null;
+  }, async () => ({ hub: hubOf(await readHubs(page), sTab), banner: await readBanner(page, doc), received: wire.received(doc).map((f) => f.type) }));
+  const attaches = wire.socketsFor(doc).map((s) => ({ client: s.query.client === copyId ? "c1" : "other", version: s.query.version ?? null, base: "base_sha256" in s.query, snapshot: s.query.snapshot ?? null }));
+  const catchUp = wire.received(doc, "updates").flatMap((f) => entriesOf(f.frame)).filter((e) => e.client === copyId).map((e) => e.seq);
+  const snap = wire.received(doc, "snapshot").at(-1)?.frame ?? null;
+  const editorText = await readEditor(page, doc);
+  record.question = {
+    ...asked.hub.question, buttons: asked.banner.buttons,
+    unknownSentence: asked.banner.text.includes(UNKNOWN_OUTCOME), why: asked.hub.question.why,
+    mine: { length: editorText?.length ?? null, sha256: editorText === null ? null : sha(editorText), isT: editorText === mine && asked.hub.text === mine, markers: counts(editorText) },
+    theirs: { length: asked.banner.other?.length ?? null, sha256: asked.banner.other === null ? null : sha(asked.banner.other), isServerText: asked.banner.other === theirs, markers: counts(asked.banner.other) },
+    attaches, catchUpSeqsOfC1: catchUp, snapshot: snap && { version: snap.version, reset: snap.reset ?? null },
+  };
+  check(asked.hub.question.unknownOutcome === true, `the question's unknownOutcome is ${asked.hub.question.unknownOutcome}`);
+  check(asked.hub.question.why === "unknown-outcome", `the question asks for ${asked.hub.question.why}, not unknown-outcome`);
+  check(asked.banner.text.includes(QUESTION_UNKNOWN) && asked.banner.text.includes(UNKNOWN_OUTCOME), `the banner reads ${JSON.stringify(asked.banner.text)}`);
+  check(asked.banner.buttons.includes("Keep my edits") && asked.banner.buttons.includes("Use the current text"), `the question offers ${JSON.stringify(asked.banner.buttons)}`);
+  check(record.question.mine.isT, `the tab does not hold the copy's text T while it asks: ${JSON.stringify(record.question.mine)}`);
+  check(record.question.theirs.isServerText, `the question's other text is not the server's: ${JSON.stringify(record.question.theirs)}`);
+  check(attaches[0]?.client === "c1" && attaches[0].version === "0" && attaches[0].base && attaches[0].snapshot === null,
+    `the new window's first attach is not c1 at its stale base: ${JSON.stringify(attaches)}`);
+  check(catchUp.some((seq) => seq > 1), `the server's catch-up named no number of c1 past 1: ${JSON.stringify(catchUp)}`);
+  check(attaches.slice(1).some((a) => a.snapshot === "1") && snap !== null, `no attach with snapshot=1 answered by a snapshot: ${JSON.stringify(attaches)}`);
+  check(diskText(file) === theirs, "the disk moved before the answer");
+
+  // Nothing goes out while it asks.
+  await sleep(1_000);
+  const asking = proxy.trace().filter((e) => e.seq > openedSeq && e.event === "frame" && e.direction === C2S && e.type === "push").length;
+  record.pushesWhileAsking = asking;
+  check(asking === 0, `the new window sent ${asking} push(es) before the answer`);
+  record.syncsWhileAsking = await assertNoSyncPush(proxy, leg.syncs, doc, openedSyncs, "before the answer");
+
+  // Keep my edits: exactly T, under a fresh id.
+  const answeredAt = Date.now();
+  const pushesBefore = wire.sent(doc, "push").length;
+  await clickAnswer(page, doc, "Keep my edits");
+  const end = await settled(page, doc, sTab, mine, "the new window holding exactly T after Keep my edits");
+  await settled(bPage, doc, bTab, mine, "B holding exactly T after Keep my edits");
+  await until("the disk holding exactly T", 30_000, () => diskText(file) === mine, () => ({ disk: counts(diskText(file)) }));
+  const keep = wire.sent(doc, "push").slice(pushesBefore).flatMap((f) => entriesOf(f.frame));
+  const disk = diskText(file);
+  const bText = await readEditor(bPage, doc);
+  record.keep = {
+    entries: keep.map((e) => ({ client: e.client === copyId ? "c1" : "fresh", seq: e.seq })),
+    question: end.hub?.question ?? null,
+    markers: { window: counts(end.doc), b: counts(bText), disk: counts(disk) },
+    exact: { window: end.doc === mine, b: bText === mine, disk: disk === mine },
+  };
+  check(keep.length > 0 && keep.every((e) => e.client !== copyId) && keep[0].seq === 1, `Keep my edits did not go out under a fresh id from 1: ${JSON.stringify(record.keep.entries)}`);
+  check(end.hub?.question === null, `the new window still asks after Keep my edits: ${JSON.stringify(end.hub?.question)}`);
+  for (const [where, m] of Object.entries(record.keep.markers)) {
+    check(m[markX.trim()] === 1 && m[markP.trim()] === 0 && m[markQ.trim()] === 0, `${where} after Keep my edits holds ${JSON.stringify(m)}`);
+  }
+  check(Object.values(record.keep.exact).every(Boolean), `the new window, B and the disk do not all hold exactly T: ${JSON.stringify(record.keep.exact)}`);
+  await assertAlternative(page, theirs, answeredAt, record);
+
+  record.prompts = await readPrompts(page);
+  record.putCount = proxy.putCount(doc);
+  record.arms = proxy.verifyArms();
+  proxy.assertClean();
+  check(record.putCount === 0, `${record.putCount} PUT of the replica file`);
+  for (const p of [page, bPage]) await p.close().catch(() => {});
+  await proxy.close();
 }
 
 export default {
@@ -370,9 +739,14 @@ export default {
       gaps: [{ skipped: "seven-day-expiry", reason: "the not-chosen copy's 7-day sweep runs at app load against COPY_TTL_MS; a browser run cannot move the clock (unit tests)" }],
     };
     try {
-      for (const [name, setup, answer] of [["same-line-keep", "sameLine", "mine"], ["mostly-replaced-use", "mostlyReplaced", "theirs"]]) {
+      const runs = [
+        ["same-line-keep", () => askLeg(ctx, legs, dir, "same-line-keep", "sameLine", "mine")],
+        ["mostly-replaced-use", () => askLeg(ctx, legs, dir, "mostly-replaced-use", "mostlyReplaced", "theirs")],
+        ["keep-stale-doubling-history", () => staleCopyLeg(ctx, legs, dir)],
+      ];
+      for (const [name, runLeg] of runs) {
         try {
-          await askLeg(ctx, legs, dir, name, setup, answer);
+          await runLeg();
         } finally {
           const leg = legs.find((l) => l.name === name);
           if (leg) record.legs[name] = leg.record;
@@ -392,7 +766,7 @@ export default {
       throw error;
     } finally {
       for (const leg of legs) {
-        for (const page of [leg.page, leg.bPage]) if (page && !page.isClosed()) await page.close().catch(() => {});
+        for (const page of [leg.page, leg.bPage, ...(leg.more ?? [])]) if (page && !page.isClosed()) await page.close().catch(() => {});
         await leg.proxy.close().catch(() => {});
       }
       rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
