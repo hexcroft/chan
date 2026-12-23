@@ -89,6 +89,8 @@
     answerReplicaQuestion,
     shownReplicaQuestion,
     saveMissingReplicaHere,
+    pathLeavesByOwnMove,
+    SAVE_HERE_MOVING_REASON,
     closeMissingReplicaTab,
     keepReplicaTextAsCopy,
     keepTabText,
@@ -727,6 +729,8 @@
   /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the fields its load left on the tab say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
+  /// Whether a move this page asked for is taking the tab's path away. The server's session there says the file is gone before it answers the move, which is no word of a file that went: the file is where the move puts it, and the answer takes the tab there. Until then Save here would create a second file at the path the first one is leaving, so it is not offered; a move that ends with the tab still at the path offers it again.
+  const leavingByOwnMove = $derived(pathLeavesByOwnMove(tab.path));
 
   const STILL_IN_TAB = "Your text is still in this tab.";
   const STOP_TEXT: Record<StopReason, string> = {
@@ -789,6 +793,8 @@
     const copyOffered: { copy?: true } = replicaCopyGrounds(r).length > 0 ? { copy: true } : {};
     if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
     if (r.missing) {
+      // The pump has stopped and the text is kept, as for any file that went; what the tab says and offers waits for the move's end.
+      if (leavingByOwnMove) return null;
       return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, saveHere: true, find: true, copy: true, download: true, close: true };
     }
     if (r.unchecked) {
@@ -940,6 +946,7 @@
     "not-stored": "this tab's text could not be kept on this device first",
     "other-not-stored": "the other text this tab was asked about could not be kept on this device first",
     changed: "this tab changed while the save was getting ready",
+    moving: SAVE_HERE_MOVING_REASON,
   };
 
   function saveHereOutcome(path: string, result: ReplicaSaveHere): string {
@@ -2421,7 +2428,7 @@
       {/if}
       <div class="missing-actions">
         {#if missingHoldsEdits || missingHoldsText}
-          <button type="button" disabled={pumped && savingHere} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
+          <button type="button" disabled={(pumped && savingHere) || leavingByOwnMove} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
           </button>

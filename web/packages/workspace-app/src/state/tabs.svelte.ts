@@ -11962,7 +11962,7 @@ export type SaveHereProbe =
   | { found: "asked" }
   | { found: "unread"; reason: string };
 
-/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), or the tab moved on while the create waited (`changed`).
+/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), the tab moved on while the create waited (`changed`), or a move this page asked for is taking the tab's path away, where the create would put a second file (`moving`).
 export type ReplicaSaveHere =
   | { kind: "verified" }
   | { kind: "asked" }
@@ -11971,7 +11971,7 @@ export type ReplicaSaveHere =
   | { kind: "too-large" }
   | { kind: "uncertain"; probe: SaveHereProbe }
   | { kind: "failed"; reason: string }
-  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "not-missing" | "unproved" | "not-stored" | "other-not-stored" | "changed" };
+  | { kind: "refused"; why: "no-replica" | "busy" | "held" | "input" | "not-missing" | "unproved" | "not-stored" | "other-not-stored" | "changed" | "moving" };
 
 /// Proves spent, under the names the tab of `lifetime` holds, every number its replica queued or retired and storage has not proved, and records each proof in the replica, so no push carries any of those numbers again: what Save here creates holds them already. False where one could not be proved; the proofs before it stay recorded.
 function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
@@ -12002,7 +12002,7 @@ function proveRunsSpent(lifetime: string, hub: Mirror): boolean {
 
 /// Saves T, the text a pumped tab holds, at the tab's own path whose file is gone: one exclusive create carrying all of T, never a write over the files route, never tried again. One per tab life at a time, counted as a write a close waits for (`writesOut`).
 ///
-/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab and its input was all read. A create refused as too large (413) or failed keeps the tab, its text and its copy as they were; one refused because the name is taken (409), or whose answer was lost, reads the path as below.
+/// Before the create every run the tab holds is proved spent and its copy stored, so neither the runs nor the create can bring the same edits twice, and T stays kept whatever comes of it. Where the tab holds a question, its other side is kept on this device too, as an answer keeps the side it does not choose: the reload drops it with the replica. That copy stays only once the reload took the tab; otherwise the question still holds that side and the copy goes. The create goes out only while the tab, its load, hub and pump, T and the count of the person's edits are what they were, no close holds the tab, its input was all read and no move this page asked for is taking its path away (`leavesByOwnMove`). A create refused as too large (413) or failed keeps the tab, its text and its copy as they were; one refused because the name is taken (409), or whose answer was lost, reads the path as below.
 ///
 /// On 201 the file is read back whole, once, by the reload itself: a load reserved to verify it (`loadTabContent`'s `verify`), with the tab's text kept. Where that read fails, finds the file gone again, or the tab cannot reload from it, the outcome says the file was created and the tab kept its text (`not-loaded`), never that nothing was written. Otherwise the replica numbers under a fresh allocator, and its pump checks the first attach answer against T, so a change of the file before that answer asks rather than being taken, even where T is empty or nothing was queued. What the reload's read finds decides the outcome: where it found other text, or the person edited T meanwhile, the reload keeps the latest T over no server base and its first attach answer asks which text to keep (`asked`).
 ///
@@ -12022,6 +12022,8 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
   if (!untrack(() => replicaFileMissing(tab))) return { kind: "refused", why: "not-missing" };
   const path = tab.path;
+  // The server's session at a path this page's own move is taking away says the file is gone before the move is answered. The file is where the move puts it, so nothing is proved spent, stored or created for the path it left.
+  if (leavesByOwnMove(path)) return { kind: "refused", why: "moving" };
   const loads = tabLoadVersions.get(tabId);
   const renames = renamesFollowed(tabId);
   const binding = pumpBindingOf(tab);
@@ -12042,7 +12044,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   const admitted = (): boolean => {
     const now = tabOfLife(tab);
     return bound(now) && !closeRefusesWrite(now) && !tabInputAtRisk(now.id) && localEditRevision(lifetime) === revision &&
-      hub.text() === text && untrack(() => replicaFileMissing(now));
+      hub.text() === text && untrack(() => replicaFileMissing(now)) && !leavesByOwnMove(path);
   };
   // The reload that verifies the file at the path against T, the text the tab holds as it installs, for a file the create made or one a refused create may have found there. Its read is the one read of the path, and what it found decides: T there (`verified`), other text, which its first attach answer asks about with T kept (`asked`), or no file (`absent`). Otherwise the tab stays as it was, for the reason given.
   const verifyFile = async (): Promise<"verified" | "asked" | "absent" | { reason: string }> => {
@@ -12088,6 +12090,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       if (e instanceof WriteNotAdmittedError) {
         const now = tabOfLife(tab);
         if (now !== null && closeRefusesWrite(now)) return { kind: "refused", why: "held" };
+        if (leavesByOwnMove(path)) return { kind: "refused", why: "moving" };
         return { kind: "refused", why: now !== null && tabInputAtRisk(now.id) ? "input" : "changed" };
       }
       if (e instanceof UncertainOutcomeError) return { kind: "uncertain", probe: await probe() };
@@ -13348,6 +13351,9 @@ export function cancelMissingFileCheck(tabId: string): void {
 /// taken its file.
 const ownMovesOut = new Map<string, number>();
 
+/// Counts the changes of `ownMovesOut`, for what shows whether a path is leaving (`pathLeavesByOwnMove`): it hears a move's start and its end alike.
+let ownMovesChanged = $state(0);
+
 /// The tabs whose load found no file at a path the page's own move was
 /// taking away, by id: the read reached the server after the move's rename.
 /// Each is read again at the path the move takes it to, or asked about at
@@ -13362,6 +13368,7 @@ export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
     if (n > 0) ownMovesOut.set(source, n);
     else ownMovesOut.delete(source);
   }
+  ownMovesChanged = untrack(() => ownMovesChanged) + 1;
   if (out) return;
   for (const source of sources) {
     if (ownMovesOut.has(source)) continue;
@@ -13383,6 +13390,23 @@ export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
 export function leavesByOwnMove(path: string): boolean {
   for (const source of ownMovesOut.keys()) if (isAtOrUnder(path, source)) return true;
   return false;
+}
+
+/// `leavesByOwnMove`, read reactively: asked in a derived or an effect, it is asked again once a move this page asked for begins or ends. A tab's body asks it to offer no Save here at a path such a move is taking away.
+export function pathLeavesByOwnMove(path: string): boolean {
+  // Read for the dependency alone.
+  void ownMovesChanged;
+  return leavesByOwnMove(path);
+}
+
+/// What a Save here says where it wrote nothing because a move this page asked for is taking the tab's path away.
+export const SAVE_HERE_MOVING_REASON = "a move of this file is still under way";
+
+/// Whether a classic Save here at `path` writes nothing because a move this page asked for is taking that path away (`leavesByOwnMove`), which it then says. The file is where the move puts it and the move's answer takes the tab there, so a create at the path would put a second file where the first one left.
+function saveHereRefusedByOwnMove(path: string): boolean {
+  if (!leavesByOwnMove(path)) return false;
+  notify(`Not saved: ${SAVE_HERE_MOVING_REASON}. Nothing was written.`);
+  return true;
 }
 
 /// Whether `path` is `root` or a path under the folder `root`.
@@ -13617,6 +13641,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
   // A pumped tab's Save here is one exclusive create of the text its pump holds (`saveMissingReplicaHere`): nothing here reads, adopts or writes for it.
   if (pumpedLoad(found.tab)) return;
   if (closeBarrierRefuses({ lifetimes: [found.tab.tabLifetimeId] })) return;
+  if (saveHereRefusedByOwnMove(found.tab.path)) return;
   notePersonWrite(found.tab.tabLifetimeId);
   const path = found.tab.path;
   let back: FileResponse | null;
@@ -13648,6 +13673,8 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
       return;
     }
   } else {
+    // A move that began while the path was read left no file there by its own rename.
+    if (saveHereRefusedByOwnMove(path)) return;
     if (!isDocSavePaused(live)) {
       live.savedMtime = null;
       live.savedMtimeNs = null;
