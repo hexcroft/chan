@@ -1188,14 +1188,15 @@ async fn sync_exchange(
         // a cause met once the attach settled the session's publication: the
         // publication still unresolved or owed, the registry's freeze taken
         // meanwhile, an intent standing in the repaired slot, or an owed
-        // look. No identity changed and nothing was registered. A freeze or a
-        // move's mark met at the attach's start, and a failed repair at
-        // arrival, are task failures, `attach-failed` below as on the socket.
+        // look. No identity changed and nothing was registered. A freeze met
+        // at the attach's start, and a failed repair at arrival, are task
+        // failures, `attach-failed` below as on the socket.
         Err(AttachError::Unsettled(sentence)) => {
             return err(StatusCode::SERVICE_UNAVAILABLE, sentence.to_string());
         }
-        // The path gate did not admit the attach before its budget ran out:
-        // nothing was attached, pushed or flushed.
+        // The path gate did not admit the attach before its budget ran out,
+        // or a move holds the session: nothing was attached, pushed or
+        // flushed.
         Err(AttachError::Busy) => return crate::error::path_busy_response(),
         Err(e) => {
             let reason = match e {
@@ -1558,6 +1559,11 @@ pub(crate) mod tests {
             /// The socket of a page that dials `path` with no client, as an
             /// upgrade runs it: its hello first.
             fn upgraded(state: &Arc<AppState>, path: &str) -> Self {
+                Self::upgraded_naming(state, path, None)
+            }
+
+            /// [`Route::upgraded`], the page naming `client`, if any.
+            fn upgraded_naming(state: &Arc<AppState>, path: &str, client: Option<&str>) -> Self {
                 let (page, from_page) = mpsc::unbounded_channel();
                 let (told, seen) = mpsc::unbounded_channel();
                 let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(TAKES_ALL)));
@@ -1565,7 +1571,7 @@ pub(crate) mod tests {
                     h: None,
                     path: path.to_string(),
                     w: "win-1".to_string(),
-                    client: None,
+                    client: client.map(str::to_string),
                     base_sha256: None,
                     snapshot: None,
                     version: None,
@@ -1634,6 +1640,64 @@ pub(crate) mod tests {
                 (redial.next().await, redial.next().await),
                 ("hello".to_string(), "snapshot".to_string()),
                 "a redial attaches once the path is free"
+            );
+        }
+
+        /// A dial of a session a move holds, its mark set and its io lock let
+        /// go, hears its hello, a `path-busy` error and a 1008 close naming
+        /// it, with no wait for a deadline, whether it names a client or none;
+        /// once the move takes its mark back, a redial attaches. On a paused
+        /// clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_dial_of_a_session_a_move_holds_hears_path_busy_and_a_redial_attaches() {
+            let (_cfg, _root, state) = note_state();
+            let workspace = state.try_workspace().unwrap();
+            let _page = state
+                .doc_sessions
+                .attach(&workspace, "a.md", "win-0", None)
+                .await
+                .unwrap();
+            let (crate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+                .doc_sessions
+                .test_write_for_move("a.md", &workspace, &state.self_writes)
+                .await
+            else {
+                panic!("the move's write marks the session");
+            };
+            drop(io);
+            let mut heard = Vec::new();
+            for client in [Some("c1"), None] {
+                let start = tokio::time::Instant::now();
+                let mut socket = Route::upgraded_naming(&state, "a.md", client);
+                let (texts, close) = socket.written_until_close().await;
+                let frames: Vec<Value> = texts
+                    .iter()
+                    .map(|text| serde_json::from_str(text).expect("server frames are JSON"))
+                    .collect();
+                heard.push((client, frames, close, start.elapsed()));
+            }
+            leaving.settle(false);
+            let mut redial = Route::upgraded(&state, "a.md");
+            let redialed = (redial.next().await, redial.next().await);
+            let busy = |client| {
+                (
+                    client,
+                    vec![
+                        serde_json::json!({"type": "hello", "caps": ["durable-ack", "lineage"]}),
+                        serde_json::json!({"type": "error", "reason": "path-busy", "message": "path busy"}),
+                    ],
+                    Some((1008, "path-busy".to_string())),
+                    Duration::ZERO,
+                )
+            };
+            assert_eq!(
+                (heard, redialed),
+                (
+                    vec![busy(Some("c1")), busy(None)],
+                    ("hello".to_string(), "snapshot".to_string())
+                ),
+                "(per dial (its client, its frames, its close, the paused clock at its close), \
+                 a redial once the mark is taken back)"
             );
         }
 

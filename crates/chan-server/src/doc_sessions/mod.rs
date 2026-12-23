@@ -48,7 +48,9 @@
 //! baseline, echo) before it lets go, so a caller dropped mid-write cannot
 //! split the write from what the session knows of it. A move of a session's
 //! file holds the lock from its last write of the session through its
-//! rename, the session marked removed meanwhile ([`Leaving`]).
+//! rename, the session marked removed meanwhile ([`MoveIo`]). The move's hold
+//! on the session, its flag from its preparation and then its mark, is a
+//! token held apart from the lock ([`Leaving`]).
 //!
 //! Every write and removal of a session's pair in the editor-session store
 //! (its recovery record and the journal beside it) runs under the session's
@@ -3147,12 +3149,18 @@ struct DocState {
     /// registered. A changed classic write that arrived before that instant
     /// is refused; see `replace_document`.
     snapshot_fence: Option<Instant>,
-    /// While a move of the file holds the session, from the move's write to
-    /// its settle: the state the move's removed mark replaced, which the
-    /// settle puts back where the rename failed ([`Leaving`]). A push
-    /// meanwhile is refused `moving`, not `removed`, so its page dials again
-    /// and meets the settled session rather than take its file for gone.
-    move_mark: Option<SessionState>,
+    /// What a move of the file holds of the session ([`MoveState`]), from the
+    /// move's preparation of the session to its settle: its flag, then, from
+    /// the move's write, its mark, which keeps the state the move's removed
+    /// mark replaced for the settle to put back where the rename failed. A
+    /// push meanwhile is refused `moving`, not `removed`, so its page dials
+    /// again and meets the settled session rather than take its file for
+    /// gone. Only the token that set the hold takes it back ([`Leaving`]).
+    move_state: Option<MoveState>,
+    /// The owner given to the last move's hold of the session: each
+    /// preparation gives the next ([`DocRegistry::prepare_for_move`]), so no
+    /// two tokens of one session own its hold.
+    last_move_owner: u64,
     /// Whether the record slot holds an outstanding intent ([`SlotIntent`]),
     /// as the slot's last holder left it: written under the slot and this
     /// lock where a [`SlotHeld`] lets go, and read by the flusher's pass
@@ -3215,10 +3223,46 @@ impl OwedLookTries {
     }
 }
 
+/// What a move of a session's file holds of the session
+/// ([`DocState::move_state`]): set by the move's preparation and its write,
+/// and taken back by the token that set it ([`Leaving`]), whose `owner` it
+/// names.
+#[derive(Debug)]
+enum MoveState {
+    /// The move prepared the session ([`DocRegistry::prepare_for_move`]): a
+    /// push is refused `moving`, and nothing else of the session differs.
+    Flagged { owner: u64 },
+    /// The move wrote the session and holds it as removed
+    /// ([`DocRegistry::write_for_move`]); `left` is the state its mark
+    /// replaced.
+    Marked { owner: u64, left: SessionState },
+}
+
+impl MoveState {
+    /// The token that set the hold.
+    fn owner(&self) -> u64 {
+        match self {
+            Self::Flagged { owner } | Self::Marked { owner, .. } => *owner,
+        }
+    }
+}
+
 impl DocState {
     /// Whether the session holds a protected conflict.
     fn protected(&self) -> bool {
         self.protected && matches!(self.session_state, SessionState::Conflicted(_))
+    }
+
+    /// Whether a move holds the session, by its flag or by its mark
+    /// ([`MoveState`]).
+    fn held_by_move(&self) -> bool {
+        self.move_state.is_some()
+    }
+
+    /// Whether a move's write holds the session as removed
+    /// ([`MoveState::Marked`]).
+    fn marked_by_move(&self) -> bool {
+        matches!(self.move_state, Some(MoveState::Marked { .. }))
     }
 
     /// The disk is in step again: no failure to report or restate.
@@ -3392,16 +3436,17 @@ pub enum AttachError {
     /// No identity changed and nothing was registered, though a settlement
     /// attempt and a repair may have run before the refusal. A socket hears
     /// it as `attach-failed` in the words of a [`Self::Task`] failure; the
-    /// sync route answers 503 with the sentence alone. A freeze or a move's
-    /// mark that a named attach meets at its start is refused before any
-    /// settlement as a [`Self::Task`] failure, "document is not ready", as is
-    /// a slot whose repair at arrival fails, "document history repair
-    /// failed": `attach-failed` on both transports.
+    /// sync route answers 503 with the sentence alone. A freeze that a named
+    /// attach meets at its start is refused before any settlement as a
+    /// [`Self::Task`] failure, "document is not ready", as is a slot whose
+    /// repair at arrival fails, "document history repair failed":
+    /// `attach-failed` on both transports. A session a move holds is
+    /// [`Self::Busy`] to every attach.
     #[error("doc session read task failed: {0}")]
     Unsettled(&'static str),
-    /// The path gate did not admit the attach in time ([`Busy`]): a socket
-    /// hears `path-busy` and dials again, the sync route answers 503
-    /// `path_busy`.
+    /// The path gate did not admit the attach in time ([`Busy`]), or a move
+    /// holds the session at the path, by its flag or its mark: a socket hears
+    /// `path-busy` and dials again, the sync route answers 503 `path_busy`.
     #[error("path busy")]
     Busy,
     /// The document's recovery record would not fit its budget, so the
@@ -3449,12 +3494,12 @@ pub enum PushError {
     /// again with nobody asked. The page keeps the edit as unsaved text.
     #[error("the file is gone; the edit was not applied, and none is until the file is back")]
     Removed,
-    /// A move of the file holds the session, from the move's write to its
-    /// settle ([`DocRegistry::write_for_move`]), and it takes no edit then.
-    /// The refusal passes: the page keeps the edit and dials again, and the
-    /// dial waits for the move and meets the session as the move left it,
-    /// the same session at the path where the rename failed and a removed
-    /// one where the file went.
+    /// A move of the file holds the session, from the move's preparation of
+    /// it ([`DocRegistry::prepare_for_move`]) to its settle, and it takes no
+    /// edit then. The refusal passes: the page keeps the edit and dials
+    /// again, and the dial waits for the move and meets the session as the
+    /// move left it, the same session at the path where the rename failed
+    /// and a removed one where the file went.
     #[error("the file is being moved; the edit was not applied and is sent again later")]
     Moving,
     /// The push was not recorded in the editor-session store by its deadline,
@@ -4304,7 +4349,8 @@ impl DocSession {
                 last_flush_error: None,
                 disk_echo,
                 snapshot_fence: None,
-                move_mark: None,
+                move_state: None,
+                last_move_owner: 0,
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
@@ -4784,7 +4830,8 @@ impl DocSession {
                 last_flush_error: None,
                 disk_echo,
                 snapshot_fence: None,
-                move_mark: None,
+                move_state: None,
+                last_move_owner: 0,
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
@@ -8013,7 +8060,7 @@ impl DocSession {
             let next = {
                 let mut st = self.lock_state();
                 if self.closed.load(Ordering::SeqCst)
-                    || st.move_mark.is_some()
+                    || st.marked_by_move()
                     || matches!(st.session_state, SessionState::Removed)
                 {
                     return io;
@@ -9305,6 +9352,16 @@ impl DocSession {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
 
+    /// Whether a move holds this session ([`MoveState`]), read under the
+    /// state lock: a reconcile then leaves it as it is, its fold owed
+    /// (`fold_owed`) for the flusher's tick once the hold has ended.
+    fn owes_fold_while_held(&self) -> bool {
+        let mut st = self.lock_state();
+        let held = st.held_by_move();
+        st.fold_owed |= held;
+        held
+    }
+
     /// The slot excludes commits and named registrations. No new
     /// identity is visible until both stores agree on its owner.
     async fn rotate(
@@ -9320,7 +9377,7 @@ impl DocSession {
             if matches!(st.session_state, SessionState::Removed) {
                 return Err(AttachError::Task("document cannot be rotated".into()));
             }
-            if st.move_mark.is_some()
+            if st.marked_by_move()
                 || held.slot.look_owed
                 || held.slot.unsettled()
                 || held.slot.intent.is_some()
@@ -9801,7 +9858,7 @@ impl DocAttachHandle {
     /// first polled, in this order:
     ///
     /// 1. The reserved client ids, then, under the state lock alone, a
-    ///    close, a freeze, another object, a move's mark and the removed
+    ///    close, a freeze, another object, a move's hold and the removed
     ///    state, each refused by its own reason before any wait.
     /// 2. The record slot, awaited until the deadline; then the checks of 1
     ///    again under the slot, and the deadline: one that has passed refuses
@@ -10109,8 +10166,9 @@ impl DocAttachHandle {
     }
 
     /// What refuses a push into the session as `st` holds it, in this order:
-    /// a close, the registry's freeze, another session object, a move's mark
-    /// and the removed state. Read under the state lock.
+    /// a close, the registry's freeze, another session object, a move's hold
+    /// (its flag or its mark) and the removed state. Read under the state
+    /// lock.
     fn refusal(&self, st: &DocState, epoch: Option<&str>) -> Option<PushError> {
         if let Some(reason) = self.terminal.refusal() {
             return Some(reason);
@@ -10127,8 +10185,9 @@ impl DocAttachHandle {
             return Some(PushError::WrongEpoch);
         }
         // A move holds the session: the page dials again, and its attach
-        // waits for the move and meets the session it left.
-        if st.move_mark.is_some() {
+        // waits for the move and meets the session it left. A session
+        // removed before the move flagged it is held all the same.
+        if st.held_by_move() {
             return Some(PushError::Moving);
         }
         // A removed session takes no edit, whatever version the push names:
@@ -11927,7 +11986,7 @@ impl DocRegistry {
         if !slot.slot.reapable()
             || !session.is_removed()
             || session.closed.load(Ordering::SeqCst)
-            || session.lock_state().move_mark.is_some()
+            || session.lock_state().marked_by_move()
             || !self
                 .get(&session.path)
                 .is_some_and(|s| Arc::ptr_eq(&s, session))
@@ -11947,7 +12006,7 @@ impl DocRegistry {
             .is_some_and(|live| Arc::ptr_eq(live, session))
         {
             let mut st = session.lock_state();
-            if st.move_mark.is_some() || !matches!(st.session_state, SessionState::Removed) {
+            if st.marked_by_move() || !matches!(st.session_state, SessionState::Removed) {
                 return Err(ChanError::Io("document removal changed".into()));
             }
             session.closed.store(true, Ordering::SeqCst);
@@ -12501,6 +12560,16 @@ impl DocRegistry {
                 .admit_pinned(Op::Attach, path, request.admit_by)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
+            // A move holds the session: the page dials again and meets the
+            // session the move leaves. From here to its registration the
+            // attach holds the path's key, under which alone a move's hold is
+            // set, so no later look of the attach meets one.
+            if self
+                .get(path)
+                .is_some_and(|session| session.lock_state().held_by_move())
+            {
+                return Err(AttachError::Busy);
+            }
             if let Some(session) = self.get(path) {
                 if session.is_removed() && file_is_back(workspace, path).await {
                     let cover = guards.0.share();
@@ -12534,9 +12603,7 @@ impl DocRegistry {
                 );
             }
             if request.client.is_some()
-                && (self.freezes.held()
-                    || session.lock_state().move_mark.is_some()
-                    || held.as_ref().is_some_and(|s| s.slot.unsettled()))
+                && (self.freezes.held() || held.as_ref().is_some_and(|s| s.slot.unsettled()))
             {
                 return Err(AttachError::Task("document is not ready".into()));
             }
@@ -12570,9 +12637,7 @@ impl DocRegistry {
             }
             let handle = {
                 let sessions = self.lock_sessions();
-                if request.client.is_some()
-                    && (self.freezes.held() || session.lock_state().move_mark.is_some())
-                {
+                if request.client.is_some() && self.freezes.held() {
                     return Err(AttachError::Task("document is not ready".into()));
                 }
                 sessions
@@ -12869,11 +12934,12 @@ impl DocRegistry {
     ///
     /// The sweep never waits for a path: a session that owes work is tried
     /// at the path gate without waiting ([`PathGate::try_admit`]), and one
-    /// whose path is busy is left as it is for the next tick. What it owes
-    /// stays in its state, which only the work itself clears: its text's
-    /// change (`dirty_since`) or the flush asked for (`flush_now`), the
-    /// record step owed (`recovery_pending`, a look owed among it as
-    /// `look_owed`), and the intent its slot holds (`intent_outstanding`).
+    /// whose path is busy is left as it is for the next tick, as is one a
+    /// move holds ([`MoveState`]). What it owes stays in its state, which
+    /// only the work itself clears: its text's change (`dirty_since`) or the
+    /// flush asked for (`flush_now`), the record step owed
+    /// (`recovery_pending`, a look owed among it as `look_owed`), and the
+    /// intent its slot holds (`intent_outstanding`).
     pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
         path_gate::entry(self.flush_due(workspace, self_writes)).await;
     }
@@ -12899,6 +12965,11 @@ impl DocRegistry {
             let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
                 continue;
             };
+            // A move holds the session: what it owes stays in its state for a
+            // tick once the hold has ended.
+            if session.lock_state().held_by_move() {
+                continue;
+            }
             if intent {
                 if settle_session_under(&session, workspace, self_writes, cover.share())
                     .await
@@ -12938,7 +13009,8 @@ impl DocRegistry {
     /// failed), and one whose slot is not absent and settled with nothing
     /// owed ([`RecordSlot::reapable`]): a closed session writes no record,
     /// and the one it would leave would bring back text the person chose
-    /// against.
+    /// against. So is one a move holds ([`MoveState`]), whose token takes its
+    /// hold back from the session it set it on.
     pub fn reap_pass(&self) {
         path_gate::entry_now(|| self.reap_detached());
     }
@@ -12974,6 +13046,7 @@ impl DocRegistry {
                 && session.writers.load(Ordering::Relaxed) == 0
                 && !st.session_state.is_dirty()
                 && !st.recovery_pending
+                && !st.held_by_move()
                 && detached_at > 0
                 && now.saturating_sub(detached_at) >= DOC_DETACH_GRACE.as_millis() as i64
             {
@@ -13377,34 +13450,99 @@ impl DocRegistry {
         Ok(session.holds_unwritten_text())
     }
 
-    /// Write the live session at `path` for a move of its file, under the
-    /// session's io lock, until it holds no text its file lacks, and mark it
-    /// removed in the same look at its state. A push takes no lock the move
-    /// holds, so one read after the mark is refused `moving` and stays
-    /// unsent in its page, which dials again and meets the session once the
-    /// move settles it, and one read before it is in the file the move
-    /// takes. The answer's [`Leaving`] keeps the io lock, so no reconcile
-    /// reads the disk into the session until the move settles it. A session
-    /// in a conflict is not asked to write, as [`Self::flush_path`] says. A
-    /// pair the session's load left unproven is removed in each round before
-    /// the mark, behind a look of the move's own
-    /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
-    /// [`MoveWrite::Unproven`].
+    /// Prepare the live session at `path` for a move of its file: flag it,
+    /// under its record slot and then its state lock, so that a push is
+    /// refused `moving` from here on ([`PushError::Moving`]) and nothing else
+    /// of the session differs, whatever its state, the removed one included.
+    /// The answer is the flag's token ([`Leaving`]), which the move's write
+    /// turns into its mark ([`Self::write_for_move`]) and its settle or its
+    /// drop takes back; none where no live session is at `path`, or where it
+    /// is closed by the time the slot is had.
+    ///
+    /// Under the move's lease, the slot's one holder is a push in flight, or
+    /// the job of one that gave up waiting for it: the preparation waits for
+    /// it, so what such a push committed is in the session the move writes,
+    /// and one that takes the slot after the flag is refused at its look under
+    /// the slot. The wait ends at `by`, the move's one deadline for its batch:
+    /// a slot not had by then is [`Refused::Busy`], with nothing set, as is a
+    /// session another move holds, its hold left as it is. The preparation
+    /// reads and changes nothing of the slot, so it takes the slot's lock
+    /// alone, never a step's hold on it ([`SlotHeld`]), and lets go of the
+    /// slot and the state lock before it answers.
     ///
     /// Under `held`, the move's lease, which must cover `path`
-    /// ([`Self::covering`]): a share of it goes with the [`Leaving`]'s io
-    /// lock. One that does not cover the path is the error.
-    pub(crate) async fn write_for_move(
+    /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
+    /// anything is taken.
+    pub(crate) async fn prepare_for_move(
         &self,
         path: &str,
+        by: tokio::time::Instant,
+        held: &Lease,
+    ) -> Result<Option<Leaving>, Refused<ChanError>> {
+        let _cover = self.covering(held, path).map_err(Refused::Failed)?;
+        let Some(session) = self.get(path) else {
+            return Ok(None);
+        };
+        // The slot's guard is held to the end: the flag is set under it, so
+        // no push's step is in flight when the flag is set, and a push that
+        // takes the slot after it meets the flag at its look under the slot.
+        let slot = Arc::clone(&session.record_slot).lock_owned();
+        let Ok(_slot) = tokio::time::timeout_at(by, slot).await else {
+            return Err(Refused::Busy);
+        };
+        let mut st = session.lock_state();
+        if session.closed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if st.held_by_move() {
+            return Err(Refused::Busy);
+        }
+        st.last_move_owner += 1;
+        let owner = st.last_move_owner;
+        st.move_state = Some(MoveState::Flagged { owner });
+        drop(st);
+        Ok(Some(Leaving {
+            session: Arc::clone(&session),
+            owner,
+        }))
+    }
+
+    /// Write the session `leaving` prepared for a move of its file, under the
+    /// session's io lock, until it holds no text its file lacks, and turn the
+    /// token's flag into its mark, the session held as removed, in the same
+    /// look at its state, under the record slot. A push the flag refused
+    /// stays unsent in its page, which dials again and meets the session once
+    /// the move settles it; one that committed before the flag is in the file
+    /// the move takes. The answer's [`MoveIo`] keeps the io lock, so no
+    /// reconcile reads the disk into the session until the move lets it go. A
+    /// session in a conflict is not asked to write, as [`Self::flush_path`]
+    /// says. A pair the session's load left unproven is removed in each round
+    /// before the mark, behind a look of the move's own
+    /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
+    /// [`MoveWrite::Unproven`]. Any answer but [`MoveWrite::Marked`] leaves
+    /// the token's flag as it is, for the token to take back.
+    ///
+    /// The mark is set only over the token's own flag: a session whose hold
+    /// is anything else by then is the error, with no mark set, answered once
+    /// the record step any answer but a mark runs has run. A session closed
+    /// before the write begins answers [`MoveWrite::Nothing`] before any
+    /// lock.
+    ///
+    /// Under `held`, the move's lease, which must cover the session's path
+    /// ([`Self::covering`]): a share of it goes with the [`MoveIo`]'s io lock.
+    /// One that does not cover the path is the error.
+    pub(crate) async fn write_for_move(
+        &self,
+        leaving: &Leaving,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
         held: &Lease,
     ) -> Result<MoveWrite, ChanError> {
-        let cover = self.covering(held, path)?;
-        let Some(session) = self.get(path) else {
+        let session = &leaving.session;
+        let cover = self.covering(held, &session.path)?;
+        if session.closed.load(Ordering::SeqCst) {
             return Ok(MoveWrite::Nothing);
-        };
+        }
         if session.conflict_baseline().is_some() {
             return Ok(MoveWrite::Unwritten);
         }
@@ -13414,7 +13552,7 @@ impl DocRegistry {
             rounds += 1;
             session.lock_state().flush_now = true;
             let durable;
-            (durable, io) = flush_session_locked(&session, workspace, self_writes, io).await;
+            (durable, io) = flush_session_locked(session, workspace, self_writes, io).await;
             // A pair the load left unproven is settled before the mark, by a
             // look of the move's own under the io lock it holds: once marked,
             // the session's removed state says nothing of the file. A pair
@@ -13441,7 +13579,7 @@ impl DocRegistry {
                     .await
                 {
                     (Some(held), Ok(())) => held,
-                    _ => break MoveWrite::Unproven,
+                    _ => break Ok(MoveWrite::Unproven),
                 }
             } else {
                 held
@@ -13450,30 +13588,37 @@ impl DocRegistry {
             if session.closed.load(Ordering::SeqCst)
                 || matches!(st.session_state, SessionState::Removed)
             {
-                break MoveWrite::Nothing;
+                break Ok(MoveWrite::Nothing);
             }
             if unproven {
-                break MoveWrite::Unproven;
+                break Ok(MoveWrite::Unproven);
             }
             if durable && !st.session_state.is_dirty() {
                 if !held.slot.reapable() || held.slot.intent.is_some() || held.slot.look_owed {
-                    break MoveWrite::Unproven;
+                    break Ok(MoveWrite::Unproven);
+                }
+                // The token's flag becomes its mark, and nothing else does.
+                if !matches!(
+                    st.move_state,
+                    Some(MoveState::Flagged { owner }) if owner == leaving.owner
+                ) {
+                    break Err(ChanError::Io("the move does not hold the session".into()));
                 }
                 let left = st.set_session_state(SessionState::Removed);
-                st.move_mark = Some(left);
-                break MoveWrite::Leaving(Leaving {
-                    session: Arc::clone(&session),
-                    _io: io,
+                st.move_state = Some(MoveState::Marked {
+                    owner: leaving.owner,
+                    left,
                 });
+                break Ok(MoveWrite::Marked(MoveIo { _io: io }));
             }
             // A write that failed, or met a conflict, keeps text from the
             // file; an edit taken after the write's capture is written in
             // another round, as a close writes it.
             if !durable || rounds == CLOSE_WRITE_ROUNDS {
-                break MoveWrite::Unwritten;
+                break Ok(MoveWrite::Unwritten);
             }
         };
-        if !matches!(written, MoveWrite::Leaving(_)) {
+        if !matches!(written, Ok(MoveWrite::Marked(_))) {
             // Under the move's own lease, which the io guard is held under.
             if let Err(error) = session
                 .record_step_under(workspace, Recording::Always, held.share())
@@ -13482,24 +13627,60 @@ impl DocRegistry {
                 tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
             }
         }
-        Ok(written)
+        written
     }
 
-    /// [`Self::write_for_move`] under a move's lease of the test's own on
-    /// `path`, let go once the answer is back: a [`Leaving`] keeps its share.
+    /// [`Self::prepare_for_move`] under a move's lease of the test's own on
+    /// `path`, let go once the answer is back.
+    #[cfg(test)]
+    pub(crate) async fn test_prepare_for_move(
+        &self,
+        path: &str,
+        by: tokio::time::Instant,
+    ) -> Result<Option<Leaving>, Refused<ChanError>> {
+        let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
+            .await
+            .expect("the test's move is admitted");
+        self.prepare_for_move(path, by, &lease).await
+    }
+
+    /// [`Self::prepare_for_move`] by [`path_gate::ADMISSION_WAIT`], then
+    /// [`Self::write_for_move`] of its token, under a move's lease of the
+    /// test's own on `path`, let go once the answer is back: a [`MoveIo`]
+    /// keeps its share. The answer is the write's, with the token where the
+    /// write marked the session; a refused session's token is let go before
+    /// the answer, and a path with no session to prepare answers
+    /// [`MoveWrite::Nothing`] and no token. A preparation refused busy, or
+    /// failed, panics.
     #[cfg(test)]
     pub(crate) async fn test_write_for_move(
         &self,
         path: &str,
         workspace: &Arc<Workspace>,
         self_writes: &SelfWrites,
-    ) -> MoveWrite {
+    ) -> (MoveWrite, Option<Leaving>) {
         let lease = path_gate::top_level(self.gate.admit(Op::Move, vec![path.to_owned()], None))
             .await
             .expect("the test's move is admitted");
-        self.write_for_move(path, workspace, self_writes, &lease)
+        let by = tokio::time::Instant::now() + path_gate::ADMISSION_WAIT;
+        let leaving = match self.prepare_for_move(path, by, &lease).await {
+            Ok(Some(leaving)) => leaving,
+            Ok(None) => return (MoveWrite::Nothing, None),
+            Err(Refused::Busy) => panic!("the test's preparation of {path} was busy"),
+            Err(Refused::Failed(error)) => {
+                panic!("the test's preparation of {path} failed: {error}")
+            }
+        };
+        let written = self
+            .write_for_move(&leaving, workspace, self_writes, &lease)
             .await
-            .expect("the test's lease covers the path")
+            .expect("the test's write of its own token is no error");
+        if matches!(written, MoveWrite::Marked(_)) {
+            (written, Some(leaving))
+        } else {
+            drop(leaving);
+            (written, None)
+        }
     }
 
     /// Route one raw watcher event into the affected session, if any.
@@ -13579,6 +13760,10 @@ impl DocRegistry {
     /// (`fold_owed`), which the flusher's next tick reconciles again
     /// ([`Self::reconcile_pending`]).
     ///
+    /// A session a move holds ([`MoveState`]) is not reconciled once
+    /// admitted: its fold stays owed the same way, for a tick once the hold
+    /// has ended.
+    ///
     /// Re-entry for a replacement starts in path order. The watcher must
     /// release the old object's I/O lock before its admission to the path.
     async fn reconcile_live(
@@ -13600,6 +13785,9 @@ impl DocRegistry {
                 session.lock_state().fold_owed = true;
                 return;
             };
+            if session.owes_fold_while_held() {
+                return;
+            }
             reconcile_session_under(session, workspace, cover).await;
             return;
         }
@@ -13624,6 +13812,9 @@ impl DocRegistry {
         {
             return;
         }
+        if session.owes_fold_while_held() {
+            return;
+        }
         if !file_is_back(workspace, &session.path).await {
             session.lock_state().fold_owed = false;
             return;
@@ -13646,11 +13837,12 @@ pub(crate) enum Wait {
     Never,
 }
 
-/// What a move's write of the live session at a path left
-/// ([`DocRegistry::write_for_move`]).
+/// What a move's write of a session it prepared left
+/// ([`DocRegistry::write_for_move`]). Any answer but [`Self::Marked`] leaves
+/// the token's flag as it is.
 pub(crate) enum MoveWrite {
-    /// No live session is there, or it is closed or already removed: the
-    /// move takes nothing of it.
+    /// The session is closed or already removed: the move takes nothing of
+    /// it.
     Nothing,
     /// The session still holds text its file lacks: the move must not go
     /// ahead.
@@ -13661,22 +13853,39 @@ pub(crate) enum MoveWrite {
     /// ([`DocSession::settle_owed_removal`]). The move must not go ahead, and
     /// may be asked again shortly.
     Unproven,
-    /// The session's text is in its file, and the session is marked removed
-    /// until the move settles it.
-    Leaving(Leaving),
+    /// The session's text is in its file, and the token's flag is its mark,
+    /// the session held as removed until the move settles it: the io lock the
+    /// write took, held apart from the token.
+    Marked(MoveIo),
 }
 
-/// A session a move of its file wrote and marked removed, with its io lock,
-/// until the move settles it once its rename is done or has failed. Marked,
-/// it takes no push (refused `moving`) and no classic write and serves no
-/// read, and its pages are told nothing until the move settles it.
+/// The io lock a move's write of a session took
+/// ([`DocRegistry::write_for_move`]), under a share of the move's lease, held
+/// through the rename so that no reconcile reads the disk into the session
+/// meanwhile. Dropping it lets the io lock go, then the share; the session
+/// stays marked, its mark the token's ([`Leaving`]).
+pub(crate) struct MoveIo {
+    _io: IoGuard,
+}
+
+/// A move's hold on a session, from the move's preparation of it
+/// ([`DocRegistry::prepare_for_move`]) until the move settles it once its
+/// rename is done or has failed: its flag, which the move's write turns into
+/// its mark ([`DocRegistry::write_for_move`]). Flagged, the session takes no
+/// push (refused `moving`) and is otherwise as it was. Marked, it also takes
+/// no classic write and serves no read, and its pages are told nothing until
+/// the move settles it. The token holds no lock, no slot and no share of a
+/// lease: a marked session's io lock is the write's [`MoveIo`], and either
+/// may go first.
 ///
-/// Dropped unsettled (a move's job that never ran, or panicked), it takes
-/// its mark back: the session is as it was, and the watcher's report of its
-/// path settles it as any change on disk.
+/// Dropped unsettled (a move refused, a move's job that never ran, or
+/// panicked), it takes its hold back: the session is as it was, and the
+/// watcher's report of its path settles it as any change on disk.
 pub(crate) struct Leaving {
     session: Arc<DocSession>,
-    _io: IoGuard,
+    /// The hold's owner ([`MoveState`]): given by the session to this token
+    /// alone.
+    owner: u64,
 }
 
 impl Leaving {
@@ -13685,18 +13894,45 @@ impl Leaving {
         &self.session.path
     }
 
-    /// The move is done with the file. `gone` says no file is at the
-    /// session's path any more: the session stays removed, with no conflict
-    /// and no record, and tells its pages so. Otherwise the file is still
-    /// there (the rename failed), and the session is as it was before the
-    /// mark, its pages told nothing.
+    /// The move is done with the file. A flag goes, the session as it was
+    /// and its pages told nothing, whatever `gone` says: a session the move
+    /// never marked is not removed by it. A mark goes with the state it
+    /// replaced put back, and `gone` says no file is at the session's path
+    /// any more: the session stays removed, with no conflict and no record,
+    /// and tells its pages so. Otherwise the file is still there (the rename
+    /// failed), and the session is as it was before the mark, its pages told
+    /// nothing.
     pub(crate) fn settle(self, gone: bool) {
         let mut st = self.session.lock_state();
-        if let Some(left) = st.move_mark.take() {
-            st.set_session_state(left);
-            if gone {
-                DocSession::removed_locked(&mut st);
+        if self.take_back(&mut st) && gone {
+            DocSession::removed_locked(&mut st);
+        }
+    }
+
+    /// Whether the session is marked by this token, read under its state
+    /// lock.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests read a token's mark")
+    )]
+    pub(crate) fn owns_mark(&self) -> bool {
+        matches!(
+            self.session.lock_state().move_state,
+            Some(MoveState::Marked { owner, .. }) if owner == self.owner
+        )
+    }
+
+    /// Take this token's hold off the session, under its state lock `st`: a
+    /// flag goes, and a mark goes with the state it replaced put back.
+    /// Answers whether a mark went. A hold another token set, or none, is
+    /// left as it is.
+    fn take_back(&self, st: &mut DocState) -> bool {
+        match st.move_state.take_if(|held| held.owner() == self.owner) {
+            Some(MoveState::Marked { left, .. }) => {
+                st.set_session_state(left);
+                true
             }
+            Some(MoveState::Flagged { .. }) | None => false,
         }
     }
 }
@@ -13704,9 +13940,7 @@ impl Leaving {
 impl Drop for Leaving {
     fn drop(&mut self) {
         let mut st = self.session.lock_state();
-        if let Some(left) = st.move_mark.take() {
-            st.set_session_state(left);
-        }
+        self.take_back(&mut st);
     }
 }
 
@@ -31335,12 +31569,12 @@ mod tests {
             ))
             .await;
             drop(refusing);
-            assert!(matches!(blocked, MoveWrite::Unproven));
+            assert!(matches!(blocked, (MoveWrite::Unproven, None)));
             assert!(attempts.load(Ordering::SeqCst) > 0);
             assert!(!session.is_removed());
             assert!(session.record_slot.try_lock().unwrap().lineage_unsettled);
 
-            let MoveWrite::Leaving(leaving) = bounded(fx.registry.test_write_for_move(
+            let (MoveWrite::Marked(io), Some(leaving)) = bounded(fx.registry.test_write_for_move(
                 "a.md",
                 &fx.workspace,
                 &fx.self_writes,
@@ -31353,6 +31587,7 @@ mod tests {
             assert!(fx.workspace.paths().editor_sessions.join(KEY).is_file());
             // A late collision leaves the original source in place.
             leaving.settle(false);
+            drop(io);
             assert!(!session.is_removed());
             let restarted = Arc::new(DocRegistry::new());
             let fresh = restarted
@@ -35745,11 +35980,11 @@ mod tests {
                 ))
                 .await;
                 drop(watching);
-                let answer = match &moved {
+                let answer = match &moved.0 {
                     MoveWrite::Nothing => "nothing",
                     MoveWrite::Unwritten => "unwritten",
                     MoveWrite::Unproven => "unproven",
-                    MoveWrite::Leaving(_) => "leaving",
+                    MoveWrite::Marked(_) => "leaving",
                 };
                 let after = (
                     answer,
@@ -35826,7 +36061,7 @@ mod tests {
                 &fx.self_writes,
             ))
             .await;
-            let leaving = matches!(moved, MoveWrite::Leaving(_));
+            let leaving = matches!(moved.0, MoveWrite::Marked(_));
             drop(moved);
             drop(handle);
             bounded(
@@ -36086,11 +36321,11 @@ mod tests {
                             &fx.self_writes,
                         ))
                         .await;
-                        match moved {
+                        match moved.0 {
                             MoveWrite::Nothing => "nothing",
                             MoveWrite::Unwritten => "unwritten",
                             MoveWrite::Unproven => "unproven",
-                            MoveWrite::Leaving(_) => "leaving",
+                            MoveWrite::Marked(_) => "leaving",
                         }
                         .to_string()
                     }
@@ -48203,7 +48438,7 @@ mod tests {
                 })
             };
             let entered = hold.entered();
-            session.lock_state().move_mark = Some(SessionState::Clean);
+            session.lock_state().move_state = Some(MoveState::Flagged { owner: 1 });
             hold.release();
             let (_ha, pushed) = tokio::time::timeout(Duration::from_secs(10), pushing)
                 .await
@@ -48721,7 +48956,9 @@ mod tests {
                 let _freeze = (path == "frozen.md").then(|| fx.registry.freeze());
                 match path {
                     "closed.md" => session.closed.store(true, Ordering::SeqCst),
-                    "moving.md" => session.lock_state().move_mark = Some(SessionState::Clean),
+                    "moving.md" => {
+                        session.lock_state().move_state = Some(MoveState::Flagged { owner: 1 })
+                    }
                     _ => {}
                 }
                 let epoch = (path == "other.md").then_some("another object");
@@ -52227,6 +52464,1354 @@ mod tests {
             .await;
             assert_eq!(fx.workspace.read_text("a.md").unwrap(), "hello!");
             assert_eq!(state_of(&session), ("hello!".to_string(), "clean"));
+        }
+    }
+
+    mod move_hold {
+        use super::census::{attached, bounded, fail_every, reconcile, state_of};
+        use super::pair_load::fail_stage;
+        use super::*;
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        /// The frame types `rx` holds now, in order.
+        fn kinds(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            drain(rx)
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
+                .collect()
+        }
+
+        /// What `handle`'s push of `text` at the end of its session's text, at
+        /// the session's version, answers, as its Debug form without the
+        /// position.
+        async fn push_end(handle: &DocAttachHandle, fx: &Fixture, text: &str) -> String {
+            let (end, version) = {
+                let st = handle.session().lock_state();
+                (st.text.encode_utf16().count(), st.image.version)
+            };
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    version,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// A deadline far enough ahead that it never decides a test.
+        fn far() -> tokio::time::Instant {
+            tokio::time::Instant::now() + Duration::from_secs(3600)
+        }
+
+        /// The session at `path` prepared for a move: the flag's token.
+        async fn prepared(fx: &Fixture, path: &str) -> Leaving {
+            bounded(fx.registry.test_prepare_for_move(path, far()))
+                .await
+                .expect("the preparation is not refused")
+                .expect("a live session is at the path")
+        }
+
+        /// The session at `path` written for a move, the write's io lock let
+        /// go: the mark's token.
+        async fn marked(fx: &Fixture, path: &str) -> Leaving {
+            let (MoveWrite::Marked(io), Some(leaving)) = bounded(fx.registry.test_write_for_move(
+                path,
+                &fx.workspace,
+                &fx.self_writes,
+            ))
+            .await
+            else {
+                panic!("the move's write marks the session at {path}");
+            };
+            drop(io);
+            leaving
+        }
+
+        /// A move of `path` of the test's own, admitted as the seams admit
+        /// theirs.
+        async fn own_move(fx: &Fixture, path: &str) -> Lease {
+            path_gate::top_level(
+                fx.registry
+                    .gate
+                    .admit(Op::Move, vec![path.to_owned()], None),
+            )
+            .await
+            .expect("the test's move is admitted")
+        }
+
+        /// The session at `path` prepared under `lease`: the flag's token.
+        async fn prepare(fx: &Fixture, path: &str, lease: &Lease) -> Leaving {
+            bounded(fx.registry.prepare_for_move(path, far(), lease))
+                .await
+                .expect("the preparation is not refused")
+                .expect("a live session is at the path")
+        }
+
+        /// A move's write, by its name.
+        fn written(answer: Result<MoveWrite, ChanError>) -> String {
+            match answer {
+                Ok(MoveWrite::Nothing) => "nothing".to_string(),
+                Ok(MoveWrite::Unwritten) => "unwritten".to_string(),
+                Ok(MoveWrite::Unproven) => "unproven".to_string(),
+                Ok(MoveWrite::Marked(_)) => "marked".to_string(),
+                Err(ChanError::Io(text)) => format!("io: {text}"),
+                Err(other) => format!("{other:?}"),
+            }
+        }
+
+        /// A move's hold on `session`, as its Debug form.
+        fn hold_of(session: &DocSession) -> String {
+            format!("{:?}", session.lock_state().move_state)
+        }
+
+        /// Whether `session`'s io lock is free, and how many keys of `fx`'s
+        /// gate are in use, now.
+        fn let_go(fx: &Fixture, session: &DocSession) -> (bool, usize) {
+            (
+                session.test_io_lock().try_lock().is_ok(),
+                fx.registry.gate().test_keys_in_use(),
+            )
+        }
+
+        /// Backdate `session`'s pending observation of a content past the
+        /// corroboration window, as if it had held that long.
+        fn backdate_observation(session: &DocSession) {
+            let past = Instant::now()
+                .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                .unwrap();
+            if let Some(seen) = session.lock_state().session_state.content_observation_mut() {
+                *seen = past;
+            }
+        }
+
+        /// `session`'s text, version, object and state.
+        fn image_of(session: &DocSession) -> (String, u64, String, &'static str) {
+            let (text, state) = state_of(session);
+            let st = session.lock_state();
+            (text, st.image.version, st.image.id.clone(), state)
+        }
+
+        /// Yield to the runtime until `ready`, within ten seconds of the real
+        /// clock: a test on a paused clock waits so for work on another task,
+        /// since a look that sleeps would move the clock.
+        async fn yielding_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let start = std::time::Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// `page`'s push of `text` at the end of its session's text, held at
+        /// its commit with its record slot: the push's task, which hands the
+        /// page back with the push's answer, and the hold's release, once the
+        /// push is there.
+        async fn push_held(
+            page: DocAttachHandle,
+            fx: &Arc<Fixture>,
+            text: &'static str,
+        ) -> (
+            tokio::task::JoinHandle<(DocAttachHandle, String)>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, mut at_commit) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            page.session().test_hold_next_push_commit(RecordGate {
+                entered,
+                release: released,
+            });
+            let pushing = tokio::spawn({
+                let fx = Arc::clone(fx);
+                async move {
+                    let pushed = push_end(&page, &fx, text).await;
+                    (page, pushed)
+                }
+            });
+            yielding_until("the push is held at its commit", || {
+                at_commit.try_recv().is_ok()
+            })
+            .await;
+            (pushing, release)
+        }
+
+        /// A move's flag refuses a push `moving` and changes nothing else of
+        /// the session: its text, version, object and state, its removal, its
+        /// file and its pages are as they were. The flag's token settled with
+        /// `true` frees the flag, removes nothing and tells the pages nothing;
+        /// prepared again and the token dropped, the next push is taken.
+        #[tokio::test]
+        async fn a_flag_refuses_pushes_and_changes_nothing_else() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (page, mut frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            assert_eq!(
+                push_end(&page, &fx, "Y").await,
+                "Ok(())",
+                "fixture: a confirmed edit"
+            );
+            drain(&mut frames);
+            let before = image_of(&session);
+            let leaving = prepared(&fx, "a.md").await;
+            let pushed = push_end(&page, &fx, "Z").await;
+            let flagged = (
+                pushed,
+                image_of(&session),
+                session.is_removed(),
+                fx.workspace.read_text("a.md").unwrap(),
+                kinds(&mut frames),
+            );
+            leaving.settle(true);
+            let settled = (hold_of(&session), image_of(&session), kinds(&mut frames));
+            drop(prepared(&fx, "a.md").await);
+            let next = push_end(&page, &fx, "Z").await;
+            assert_eq!(
+                (flagged, settled, next),
+                (
+                    (
+                        "Err(Moving)".to_string(),
+                        before.clone(),
+                        false,
+                        "hello".to_string(),
+                        Vec::<String>::new()
+                    ),
+                    ("None".to_string(), before, Vec::<String>::new()),
+                    "Ok(())".to_string()
+                ),
+                "((a push while flagged, the session, removed, the file, the frames), (the \
+                 hold, the session, the frames) once the token is settled with true, a push \
+                 once a second token is dropped)"
+            );
+        }
+
+        /// The preparation waits for a push that holds the record slot and
+        /// flags the session once it has committed: the push is taken, its
+        /// edit is in the session's text, and the next push is refused
+        /// `moving`.
+        #[tokio::test]
+        async fn the_preparation_waits_for_a_push_in_flight_and_flags_after_it() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            fx.registry
+                .test_set_push_deadline(Duration::from_secs(3600));
+            let (page, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            let (pushing, release) = push_held(page, &fx, "X").await;
+            let preparing = tokio::spawn({
+                let fx = Arc::clone(&fx);
+                async move { fx.registry.test_prepare_for_move("a.md", far()).await }
+            });
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            let waited = !preparing.is_finished();
+            release.send(()).unwrap();
+            let (page, pushed) = bounded(pushing).await.unwrap();
+            let leaving = bounded(preparing)
+                .await
+                .unwrap()
+                .expect("the preparation is not refused")
+                .expect("a live session is at the path");
+            let after = (state_of(&session).0, push_end(&page, &fx, "Z").await);
+            drop(leaving);
+            assert_eq!(
+                (waited, pushed, after),
+                (
+                    true,
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), "Err(Moving)".to_string())
+                ),
+                "(the preparation waited for the push, the push, (the text, a push) once the \
+                 preparation answered)"
+            );
+        }
+
+        /// A preparation that does not have the record slot by its deadline
+        /// answers busy at that deadline, with nothing set and nothing of the
+        /// gate held; the push that held the slot, let go, is taken. On a
+        /// paused clock, waited for within a longer bound of it.
+        #[tokio::test(start_paused = true)]
+        async fn the_preparation_gives_up_at_its_deadline() {
+            const BOUND: Duration = Duration::from_secs(5);
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            fx.registry
+                .test_set_push_deadline(Duration::from_secs(3600));
+            let (page, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            let (pushing, release) = push_held(page, &fx, "X").await;
+            let start = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(
+                BOUND,
+                fx.registry
+                    .test_prepare_for_move("a.md", start + path_gate::ADMISSION_WAIT),
+            )
+            .await
+            .expect("the preparation answers within the bound");
+            let elapsed = start.elapsed();
+            let gate = fx.registry.gate();
+            let refused = (
+                matches!(answer, Err(Refused::Busy)),
+                elapsed,
+                hold_of(&session),
+                gate.test_keys_in_use(),
+                gate.test_tree_free(),
+            );
+            release.send(()).unwrap();
+            yielding_until("the push is answered", || pushing.is_finished()).await;
+            let (_page, pushed) = pushing.await.unwrap();
+            assert_eq!(
+                (refused, pushed),
+                (
+                    (true, path_gate::ADMISSION_WAIT, "None".to_string(), 0, true),
+                    "Ok(())".to_string()
+                ),
+                "((busy, the paused clock at the answer, the hold, the keys in use, the tree \
+                 free), the push let go)"
+            );
+        }
+
+        /// The preparation holds the record slot by its lock alone, as no
+        /// push's step holds it: a test's hook on the release of a push's hold
+        /// on the slot has not fired by the time the preparation has answered
+        /// and its token is dropped, and fires at the next push.
+        #[tokio::test]
+        async fn the_preparation_holds_the_slot_as_no_push_does() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (page, _frames) = attached(&fx, "a.md").await;
+            let released = Arc::new(AtomicUsize::new(0));
+            page.session().test_on_next_push_release({
+                let released = Arc::clone(&released);
+                move |_| {
+                    released.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            drop(prepared(&fx, "a.md").await);
+            let at_preparation = released.load(Ordering::SeqCst);
+            let pushed = push_end(&page, &fx, "Y").await;
+            assert_eq!(
+                (at_preparation, pushed, released.load(Ordering::SeqCst)),
+                (0, "Ok(())".to_string(), 1),
+                "(the hook's calls once the preparation answered and its token went, the \
+                 next push, the hook's calls after it)"
+            );
+        }
+
+        /// A preparation, or a write, under a lease that does not cover the
+        /// session's path is refused before it takes anything: the
+        /// preparation sets no flag, so a push is taken; the write sets no
+        /// mark and leaves the token's flag, so a push is refused `moving`.
+        #[tokio::test]
+        async fn a_lease_that_does_not_cover_the_path_is_refused() {
+            let fx = fixture(&[("a.md", "hello"), ("b.md", "other")]);
+            let (page, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            let other = own_move(&fx, "b.md").await;
+            let prepared_under_other =
+                match bounded(fx.registry.prepare_for_move("a.md", far(), &other)).await {
+                    Err(Refused::Failed(ChanError::Io(text))) => format!("failed: {text}"),
+                    Err(Refused::Failed(other)) => format!("failed: {other:?}"),
+                    Err(Refused::Busy) => "busy".to_string(),
+                    Ok(Some(_)) => "flagged".to_string(),
+                    Ok(None) => "nothing".to_string(),
+                };
+            let after_preparation = (hold_of(&session), push_end(&page, &fx, "Y").await);
+            let lease = own_move(&fx, "a.md").await;
+            let leaving = prepare(&fx, "a.md", &lease).await;
+            let written_under_other = written(
+                bounded(fx.registry.write_for_move(
+                    &leaving,
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &other,
+                ))
+                .await,
+            );
+            let held = session.lock_state().held_by_move();
+            let after_write = (
+                session.is_removed(),
+                leaving.owns_mark(),
+                held,
+                push_end(&page, &fx, "Z").await,
+            );
+            drop(leaving);
+            drop(lease);
+            drop(other);
+            assert_eq!(
+                (
+                    prepared_under_other,
+                    after_preparation,
+                    written_under_other,
+                    after_write
+                ),
+                (
+                    "failed: the lease held does not cover the path".to_string(),
+                    ("None".to_string(), "Ok(())".to_string()),
+                    "io: the lease held does not cover the path".to_string(),
+                    (false, false, true, "Err(Moving)".to_string())
+                ),
+                "(the preparation under another path's lease, (the hold, a push) after it, a \
+                 token's write under that lease, (removed, the token owns a mark, held, a \
+                 push) after it)"
+            );
+        }
+
+        /// A move's hold has one owner. A second preparation of a flagged
+        /// session is refused busy, the first token's flag standing. A hold
+        /// another owner set, a flag or a mark, is left as it is by a token's
+        /// drop and by its settle with either answer, and the token owns no
+        /// mark there.
+        #[tokio::test]
+        async fn a_hold_has_one_owner() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (page, mut frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            drain(&mut frames);
+            let first = prepared(&fx, "a.md").await;
+            let flag = format!("{:?}", Some(MoveState::Flagged { owner: first.owner }));
+            let second = bounded(fx.registry.test_prepare_for_move("a.md", far())).await;
+            let refused = (
+                matches!(second, Err(Refused::Busy)),
+                hold_of(&session) == flag,
+            );
+            drop(second);
+            drop(first);
+            let mut ends = Vec::new();
+            for other in ["flag", "mark"] {
+                for end in ["drop", "settle false", "settle true"] {
+                    let leaving = prepared(&fx, "a.md").await;
+                    let owner = leaving.owner + 1;
+                    let held = if other == "flag" {
+                        MoveState::Flagged { owner }
+                    } else {
+                        MoveState::Marked {
+                            owner,
+                            left: SessionState::Clean,
+                        }
+                    };
+                    let set = format!("{:?}", Some(&held));
+                    session.lock_state().move_state = Some(held);
+                    let owns = leaving.owns_mark();
+                    match end {
+                        "drop" => drop(leaving),
+                        "settle false" => leaving.settle(false),
+                        _ => leaving.settle(true),
+                    }
+                    ends.push((
+                        other,
+                        end,
+                        owns,
+                        hold_of(&session) == set,
+                        state_of(&session),
+                        kinds(&mut frames),
+                    ));
+                    session.lock_state().move_state = None;
+                }
+            }
+            let left = |other, end| {
+                (
+                    other,
+                    end,
+                    false,
+                    true,
+                    ("hello".to_string(), "clean"),
+                    Vec::<String>::new(),
+                )
+            };
+            assert_eq!(
+                (refused, ends),
+                (
+                    (true, true),
+                    vec![
+                        left("flag", "drop"),
+                        left("flag", "settle false"),
+                        left("flag", "settle true"),
+                        left("mark", "drop"),
+                        left("mark", "settle false"),
+                        left("mark", "settle true"),
+                    ]
+                ),
+                "((a second preparation busy, the first flag standing), per hold another owner \
+                 set and per end of a token: (the token owns a mark, the hold left as it was, \
+                 the session, the frames))"
+            );
+        }
+
+        /// A move's write turns its token's flag into its mark: the session's
+        /// text is in its file, the session is held as removed and refuses a
+        /// push `moving`. The token alone keeps the mark: with the write's io
+        /// lock let go, nothing of the gate is held and the io lock is free,
+        /// and the session is still marked. The token settled with `false`, or
+        /// dropped, puts the session back as it was, its pages told nothing,
+        /// and the next push is taken; settled with `true`, the session is
+        /// removed, its pages are told so, and a push is refused `removed`. A
+        /// token dropped, or settled with `true`, on a thread of its own with
+        /// no runtime ends the same.
+        #[tokio::test]
+        async fn the_write_turns_the_flag_into_the_mark_and_the_token_alone_keeps_it() {
+            fn send_sync_static<T: Send + Sync + 'static>() {}
+            fn send<T: Send>() {}
+            send_sync_static::<Leaving>();
+            send::<MoveIo>();
+            let mut arms = Vec::new();
+            let mut expected = Vec::new();
+            for end in [
+                "settle false",
+                "drop",
+                "settle true",
+                "drop on a thread",
+                "settle true on a thread",
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                assert_eq!(
+                    push_end(&page, &fx, "Y").await,
+                    "Ok(())",
+                    "fixture: a confirmed edit"
+                );
+                let (MoveWrite::Marked(io), Some(leaving)) = bounded(
+                    fx.registry
+                        .test_write_for_move("a.md", &fx.workspace, &fx.self_writes),
+                )
+                .await
+                else {
+                    panic!("the move's write marks the session");
+                };
+                let marked = (
+                    session.is_removed(),
+                    leaving.owns_mark(),
+                    fx.workspace.read_text("a.md").unwrap(),
+                    push_end(&page, &fx, "Z").await,
+                );
+                drop(io);
+                let gate = fx.registry.gate();
+                let let_go = (
+                    gate.test_users("a.md"),
+                    gate.test_keys_in_use(),
+                    session.test_io_lock().try_lock().is_ok(),
+                    leaving.owns_mark(),
+                    push_end(&page, &fx, "Z").await,
+                );
+                drain(&mut frames);
+                match end {
+                    "settle false" => leaving.settle(false),
+                    "drop" => drop(leaving),
+                    "settle true" => leaving.settle(true),
+                    "drop on a thread" => std::thread::spawn(move || drop(leaving))
+                        .join()
+                        .expect("the token drops on its thread"),
+                    _ => std::thread::spawn(move || leaving.settle(true))
+                        .join()
+                        .expect("the token settles on its thread"),
+                }
+                arms.push((
+                    end,
+                    marked,
+                    let_go,
+                    state_of(&session),
+                    kinds(&mut frames),
+                    push_end(&page, &fx, "Z").await,
+                ));
+                let gone = end.starts_with("settle true");
+                expected.push((
+                    end,
+                    (true, true, "helloY".to_string(), "Err(Moving)".to_string()),
+                    (0, 0, true, true, "Err(Moving)".to_string()),
+                    ("helloY".to_string(), if gone { "removed" } else { "clean" }),
+                    if gone {
+                        vec!["removed".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    if gone { "Err(Removed)" } else { "Ok(())" }.to_string(),
+                ));
+            }
+            assert_eq!(
+                arms, expected,
+                "(the token's end, (removed, the token owns the mark, the file, a push) once \
+                 written, (the path's key's users, the keys in use, the io lock free, the token \
+                 owns the mark, a push) with the write's io lock let go, the session, the \
+                 frames, a push) once the token ended"
+            );
+        }
+
+        /// A move whose write refuses leaves its token's flag, and a write
+        /// whose token does not hold the session is the error. A session in a
+        /// conflict is refused before any lock, one whose write of its file
+        /// fails is refused after its rounds, and one whose pair's repair
+        /// fails is refused as not proven: a push is still refused `moving`,
+        /// and once the token is dropped a push is answered as with no move
+        /// near it. A session whose flag went from behind its token is the
+        /// error, neither removed nor held, and the token owns no mark. A
+        /// session removed before its preparation is flagged all the same,
+        /// its push refused `moving` before its write and after it; its write
+        /// takes nothing of it, and its token settled with `true` leaves it
+        /// removed as it was, its pages told nothing more. Once each write has
+        /// answered and the test's lease is let go, the session's io lock is
+        /// free and no key is in use.
+        #[tokio::test]
+        async fn a_write_that_refuses_leaves_the_flag_and_one_without_the_hold_is_the_error() {
+            const KEY: &str = "lineage/f/a.md/record";
+            let conflict = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                assert_eq!(
+                    push_end(&page, &fx, "Y").await,
+                    "Ok(())",
+                    "fixture: an edit"
+                );
+                let stat = fx.workspace.stat("a.md").unwrap();
+                session.test_force_conflict("theirs\n".to_string(), &stat);
+                let lease = own_move(&fx, "a.md").await;
+                let leaving = prepare(&fx, "a.md", &lease).await;
+                let answer = written(
+                    bounded(fx.registry.write_for_move(
+                        &leaving,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let pushed = push_end(&page, &fx, "Z").await;
+                drop(leaving);
+                (answer, freed, pushed, push_end(&page, &fx, "Z").await)
+            };
+            let failed = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                assert_eq!(
+                    push_end(&page, &fx, "Y").await,
+                    "Ok(())",
+                    "fixture: an edit"
+                );
+                let file = fx.root.path().join("a.md");
+                let writable = std::fs::metadata(&file).unwrap().permissions();
+                let mut readonly = writable.clone();
+                readonly.set_readonly(true);
+                std::fs::set_permissions(&file, readonly).unwrap();
+                let lease = own_move(&fx, "a.md").await;
+                let leaving = prepare(&fx, "a.md", &lease).await;
+                let answer = written(
+                    bounded(fx.registry.write_for_move(
+                        &leaving,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let pushed = push_end(&page, &fx, "Z").await;
+                drop(leaving);
+                std::fs::set_permissions(&file, writable).unwrap();
+                (answer, freed, pushed, push_end(&page, &fx, "Z").await)
+            };
+            let unproven = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let epoch = session.epoch();
+                let (failing, _fired) = fail_stage(&fx, Stage::PublishEnd, KEY);
+                let lost = bounded(fx.registry.attach_wire(
+                    &fx.workspace,
+                    "a.md",
+                    "other",
+                    Some(Resume {
+                        version: 0,
+                        epoch: Some(&epoch),
+                    }),
+                    Some("other"),
+                    Some(&journal::sha256_hex(b"wrong")),
+                    false,
+                ))
+                .await;
+                drop(failing);
+                assert!(lost.is_err(), "fixture: a lost base whose rotation fails");
+                let (refusing, _attempts) = fail_every(&fx, Stage::PublishStart, KEY);
+                let lease = own_move(&fx, "a.md").await;
+                let leaving = prepare(&fx, "a.md", &lease).await;
+                let answer = written(
+                    bounded(fx.registry.write_for_move(
+                        &leaving,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let pushed = push_end(&page, &fx, "Z").await;
+                drop(refusing);
+                drop(leaving);
+                (answer, freed, pushed, push_end(&page, &fx, "Z").await)
+            };
+            let freed = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let lease = own_move(&fx, "a.md").await;
+                let leaving = prepare(&fx, "a.md", &lease).await;
+                session.lock_state().move_state = None;
+                let owns = leaving.owns_mark();
+                let answer = written(
+                    bounded(fx.registry.write_for_move(
+                        &leaving,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let after = (session.is_removed(), session.lock_state().held_by_move());
+                drop(leaving);
+                (owns, answer, freed, after)
+            };
+            let removed = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                drain(&mut frames);
+                std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                bounded(session.mark_removed(&fx.workspace, None)).await;
+                let told = kinds(&mut frames);
+                let lease = own_move(&fx, "a.md").await;
+                let Ok(Some(leaving)) =
+                    bounded(fx.registry.prepare_for_move("a.md", far(), &lease)).await
+                else {
+                    panic!("a removed session is prepared for a move, and has a token");
+                };
+                let pushed = push_end(&page, &fx, "Z").await;
+                let answer = written(
+                    bounded(fx.registry.write_for_move(
+                        &leaving,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let pushed_after = push_end(&page, &fx, "Z").await;
+                let owns = leaving.owns_mark();
+                leaving.settle(true);
+                (
+                    told,
+                    pushed,
+                    answer,
+                    freed,
+                    pushed_after,
+                    owns,
+                    state_of(&session).1,
+                    kinds(&mut frames),
+                    push_end(&page, &fx, "Z").await,
+                )
+            };
+            let refused = |answer: &str| {
+                (
+                    answer.to_string(),
+                    (true, 0),
+                    "Err(Moving)".to_string(),
+                    "Ok(())".to_string(),
+                )
+            };
+            assert_eq!(
+                (conflict, failed, unproven, freed, removed),
+                (
+                    refused("unwritten"),
+                    refused("unwritten"),
+                    refused("unproven"),
+                    (
+                        false,
+                        "io: the move does not hold the session".to_string(),
+                        (true, 0),
+                        (false, false)
+                    ),
+                    (
+                        vec!["removed".to_string()],
+                        "Err(Moving)".to_string(),
+                        "nothing".to_string(),
+                        (true, 0),
+                        "Err(Moving)".to_string(),
+                        false,
+                        "removed",
+                        Vec::<String>::new(),
+                        "Err(Removed)".to_string()
+                    ),
+                ),
+                "((the write, (the io lock free, the keys in use) once it answered and the \
+                 lease went, a push, a push once the token is dropped) in a conflict, with its \
+                 file's write failing and with its pair's repair failing, (the token owns a \
+                 mark, the write, (the io lock free, the keys in use), (removed, held)) with \
+                 the flag gone from behind the token, (the frames of the removal, a push, the \
+                 write, (the io lock free, the keys in use), a push, the token owns a mark, the \
+                 state, the frames, a push) once settled with true, for a session removed \
+                 before its preparation)"
+            );
+        }
+
+        /// A token whose hold went from behind it owns nothing of the hold a
+        /// later token set. With a session's flag freed behind its first token
+        /// and the session prepared again, the two tokens' owners differ; the
+        /// first token's write is the error and leaves the second's flag, as
+        /// does the first token settled with `true`, or dropped. The second
+        /// token's write marks the session, a stale token made the same way
+        /// and dropped leaves that mark, and the second token dropped puts the
+        /// session back.
+        #[tokio::test]
+        async fn a_stale_token_neither_marks_nor_takes_back_a_later_tokens_hold() {
+            let mut runs = Vec::new();
+            for end in ["settle true", "drop"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                drain(&mut frames);
+                let lease = own_move(&fx, "a.md").await;
+                let first = prepare(&fx, "a.md", &lease).await;
+                session.lock_state().move_state = None;
+                let second = prepare(&fx, "a.md", &lease).await;
+                let owners_differ = first.owner != second.owner;
+                let stale_write = written(
+                    bounded(fx.registry.write_for_move(
+                        &first,
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await,
+                );
+                let after_write = (
+                    push_end(&page, &fx, "Y").await,
+                    session.is_removed(),
+                    second.owns_mark(),
+                );
+                match end {
+                    "settle true" => first.settle(true),
+                    _ => drop(first),
+                }
+                let after_end = (
+                    push_end(&page, &fx, "Y").await,
+                    state_of(&session),
+                    kinds(&mut frames),
+                );
+                let written_second = bounded(fx.registry.write_for_move(
+                    &second,
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &lease,
+                ))
+                .await;
+                let marked = matches!(written_second, Ok(MoveWrite::Marked(_)));
+                let mark = session.lock_state().move_state.take();
+                let stale = prepare(&fx, "a.md", &lease).await;
+                session.lock_state().move_state = mark;
+                drop(stale);
+                let kept = (second.owns_mark(), session.is_removed());
+                drop(written_second);
+                drop(second);
+                drop(lease);
+                runs.push((
+                    end,
+                    owners_differ,
+                    stale_write,
+                    after_write,
+                    after_end,
+                    marked,
+                    kept,
+                    state_of(&session),
+                    push_end(&page, &fx, "Z").await,
+                ));
+            }
+            let run = |end| {
+                (
+                    end,
+                    true,
+                    "io: the move does not hold the session".to_string(),
+                    ("Err(Moving)".to_string(), false, false),
+                    (
+                        "Err(Moving)".to_string(),
+                        ("hello".to_string(), "clean"),
+                        Vec::<String>::new(),
+                    ),
+                    true,
+                    (true, true),
+                    ("hello".to_string(), "clean"),
+                    "Ok(())".to_string(),
+                )
+            };
+            assert_eq!(
+                runs,
+                [run("settle true"), run("drop")],
+                "(the first token's end, the owners differ, the first token's write, (a push, \
+                 removed, the second owns a mark) after it, (a push, the session, the frames) \
+                 after the first token's end, the second token's write marks, (the second owns \
+                 the mark, removed) after a stale token's drop, the session and a push once \
+                 the second token is dropped)"
+            );
+        }
+
+        /// The move's own write of a flagged session takes in a change
+        /// another program made to its file, as a plain flush of the same
+        /// session with no move near it does. A session with an edit its file
+        /// lacks, whose file another program changed and which has held that
+        /// change past the corroboration window, ends with both merged in its
+        /// text and its file, clean, once the move's mark is taken back.
+        #[tokio::test]
+        async fn the_moves_write_folds_a_changed_file_into_a_flagged_session() {
+            let mut ends = Vec::new();
+            for moved in [false, true] {
+                let fx = fixture(&[("a.md", "one\ntwo\n")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let pushed = page
+                    .push(
+                        Ok(&fx.workspace),
+                        0,
+                        None,
+                        vec![update("c1", json!([8, [0, "three", ""]]))],
+                    )
+                    .await;
+                assert_eq!(
+                    format!("{:?}", pushed.map(|_| ())),
+                    "Ok(())",
+                    "fixture: an edit"
+                );
+                fx.external_write("a.md", "zero\none\ntwo\n");
+                reconcile(&session, &fx).await;
+                backdate_observation(&session);
+                let observed = state_of(&session);
+                let lease = own_move(&fx, "a.md").await;
+                let answer = if moved {
+                    let leaving = prepare(&fx, "a.md", &lease).await;
+                    let answer = written(
+                        bounded(fx.registry.write_for_move(
+                            &leaving,
+                            &fx.workspace,
+                            &fx.self_writes,
+                            &lease,
+                        ))
+                        .await,
+                    );
+                    drop(leaving);
+                    answer
+                } else {
+                    let unwritten = bounded(fx.registry.flush_path(
+                        "a.md",
+                        &fx.workspace,
+                        &fx.self_writes,
+                        &lease,
+                    ))
+                    .await
+                    .expect("the test's lease covers the path");
+                    format!("unwritten: {unwritten}")
+                };
+                drop(lease);
+                ends.push((
+                    moved,
+                    observed,
+                    answer,
+                    state_of(&session),
+                    fx.workspace.read_text("a.md").unwrap(),
+                ));
+            }
+            let merged = "zero\none\ntwo\nthree\n".to_string();
+            let observing = ("one\ntwo\nthree\n".to_string(), "dirty, observing");
+            assert_eq!(
+                ends,
+                [
+                    (
+                        false,
+                        observing.clone(),
+                        "unwritten: false".to_string(),
+                        (merged.clone(), "clean"),
+                        merged.clone()
+                    ),
+                    (
+                        true,
+                        observing,
+                        "marked".to_string(),
+                        (merged.clone(), "clean"),
+                        merged
+                    ),
+                ],
+                "(written through a move, the session before, the write's answer, the \
+                 session after it, the file)"
+            );
+        }
+
+        /// The flusher's tick leaves a session a move holds as it is, its
+        /// debt kept for a tick once the hold has ended. Flagged, a session
+        /// with an edit its file lacks and a flush asked for is not written
+        /// and the flush stays asked for; marked, its due record step does not
+        /// run and its record slot is never asked for. Once the hold ends, one
+        /// tick does what was owed.
+        #[tokio::test]
+        async fn the_tick_leaves_a_held_session_and_meets_its_debt_once_the_hold_ends() {
+            let flag_arm = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                assert_eq!(
+                    push_end(&page, &fx, "Y").await,
+                    "Ok(())",
+                    "fixture: an edit"
+                );
+                session.lock_state().flush_now = true;
+                let leaving = prepared(&fx, "a.md").await;
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let held = (
+                    fx.workspace.read_text("a.md").unwrap(),
+                    session.lock_state().flush_now,
+                );
+                drop(leaving);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let flush_now = session.lock_state().flush_now;
+                (held, (fx.workspace.read_text("a.md").unwrap(), flush_now))
+            };
+            let mark_arm = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let leaving = marked(&fx, "a.md").await;
+                let due = session.lock_state().recovery_pending;
+                let mut parked = session.test_on_next_slot_wait();
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let held = (
+                    due,
+                    parked.try_recv().is_ok(),
+                    session.lock_state().recovery_pending,
+                );
+                leaving.settle(false);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let due = session.lock_state().recovery_pending;
+                (held, due)
+            };
+            assert_eq!(
+                (flag_arm, mark_arm),
+                (
+                    (("hello".to_string(), true), ("helloY".to_string(), false)),
+                    ((true, false, true), false)
+                ),
+                "(((the file, the flush asked for) after a tick while flagged, the same after \
+                 a tick once the token is dropped), ((the record due, the slot asked for, the \
+                 record due) around a tick while marked, the record due after a tick once the \
+                 token is settled))"
+            );
+        }
+
+        /// Whether one flusher tick over `fx` reaches a record step of
+        /// `session`: the step, held at the record's gate, is let go there.
+        /// A gate the tick did not reach is taken off, so no later step meets
+        /// it.
+        async fn tick_reaches_a_record_step(fx: &Arc<Fixture>, session: &DocSession) -> bool {
+            let (entered, mut at_record) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_record(RecordGate {
+                entered,
+                release: released,
+            });
+            let mut tick = tokio::spawn(path_gate::top_level({
+                let fx = Arc::clone(fx);
+                async move { fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await }
+            }));
+            let reached = bounded(async {
+                tokio::select! {
+                    _ = &mut at_record => true,
+                    _ = &mut tick => false,
+                }
+            })
+            .await;
+            if reached {
+                let _ = release.send(());
+                bounded(tick).await.unwrap();
+            } else {
+                session.record_gate.lock().unwrap().take();
+            }
+            reached
+        }
+
+        /// The flusher's tick takes no step of the intent a flagged session's
+        /// record slot holds: after a tick the intent stands, no record step
+        /// was reached and the slot was never asked for. Once the hold ends,
+        /// the next tick takes the intent's settlement to its record step;
+        /// the intent, published over a pair the store does not hold, stands
+        /// after it.
+        #[tokio::test]
+        async fn the_tick_leaves_a_held_sessions_intent_for_after_the_hold() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (page, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(page.session());
+            let (intent, text) = {
+                let st = session.lock_state();
+                (
+                    journal::Intent::of(st.image.version, &st.text),
+                    st.text.clone(),
+                )
+            };
+            session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent = Some(Box::new(SlotIntent {
+                intent,
+                bytes: Arc::from(text.as_str()),
+                overwrite: false,
+                over: Over::Baseline(text),
+                note: IntentNote::Published,
+            }));
+            session.lock_state().intent_outstanding = true;
+            let intent_of = |session: &DocSession| {
+                (
+                    session.lock_state().intent_outstanding,
+                    session
+                        .record_slot
+                        .try_lock()
+                        .expect("no step holds the slot")
+                        .intent
+                        .is_some(),
+                )
+            };
+            let leaving = prepared(&fx, "a.md").await;
+            let mut parked = session.test_on_next_slot_wait();
+            let stepped = tick_reaches_a_record_step(&fx, &session).await;
+            let held = (intent_of(&session), stepped, parked.try_recv().is_ok());
+            drop(leaving);
+            let stepped = tick_reaches_a_record_step(&fx, &session).await;
+            assert_eq!(
+                (held, (stepped, intent_of(&session))),
+                (((true, true), false, false), (true, (true, true))),
+                "(((the intent outstanding, in the slot), a record step reached, the slot asked \
+                 for) after a tick while flagged, (a record step reached, (the intent \
+                 outstanding, in the slot)) after a tick once the token is dropped)"
+            );
+        }
+
+        /// The reaper leaves a session a move holds open, though it is
+        /// detached past its grace, owes no record and its slot is reapable;
+        /// once the hold has ended and the session owes nothing, the next pass
+        /// closes it. Flagged and marked alike: a mark taken back leaves its
+        /// record due until a tick's record step.
+        #[tokio::test]
+        async fn the_reaper_leaves_a_held_session_and_closes_it_once_the_hold_ends() {
+            let mut arms = Vec::new();
+            for hold in ["flag", "mark"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                drop(page);
+                let leaving = if hold == "flag" {
+                    prepared(&fx, "a.md").await
+                } else {
+                    let leaving = marked(&fx, "a.md").await;
+                    session.lock_state().recovery_pending = false;
+                    leaving
+                };
+                backdate_detach(&session);
+                let owes = (
+                    session.lock_state().recovery_pending,
+                    session.record_slot.try_lock().unwrap().reapable(),
+                );
+                fx.registry.reap_pass();
+                let spared = (
+                    session.closed.load(Ordering::SeqCst),
+                    fx.registry
+                        .get("a.md")
+                        .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                );
+                leaving.settle(false);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let owed = session.lock_state().recovery_pending;
+                fx.registry.reap_pass();
+                arms.push((hold, owes, spared, owed, fx.registry.get("a.md").is_none()));
+            }
+            assert_eq!(
+                arms,
+                [
+                    ("flag", (false, true), (false, true), false, true),
+                    ("mark", (false, true), (false, true), false, true),
+                ],
+                "(the hold, (the record due, the slot reapable), (closed, in the registry) \
+                 after a pass, the record due once the hold ended and a tick ran, closed by \
+                 the next pass)"
+            );
+        }
+
+        /// A watcher's report of another program's write leaves a session a
+        /// move holds as it is: its text unchanged, nothing fanned, its fold
+        /// owed and, marked, its record slot never asked for. The hold taken
+        /// back, the flusher's next reconcile takes the write in. A session
+        /// removed before it was flagged, whose file is back at its path, is
+        /// left registered, open and removed, its slot never asked for and its
+        /// fold owed; the hold taken back, the next reconcile evicts it, as it
+        /// evicts any removed session whose file is back.
+        #[tokio::test]
+        async fn a_watchers_report_leaves_a_held_session_and_its_fold_stays_owed() {
+            let mut arms = Vec::new();
+            for hold in ["flag", "mark"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let leaving = if hold == "flag" {
+                    prepared(&fx, "a.md").await
+                } else {
+                    marked(&fx, "a.md").await
+                };
+                drain(&mut frames);
+                let mut parked = session.test_on_next_slot_wait();
+                fx.external_write("a.md", "theirs");
+                bounded(fx.registry.reconcile_event(&fx.workspace, modified("a.md"))).await;
+                let left = (
+                    state_of(&session).0,
+                    kinds(&mut frames),
+                    session.lock_state().fold_owed,
+                    parked.try_recv().is_ok(),
+                );
+                leaving.settle(false);
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                arms.push((hold, left, state_of(&session).0));
+            }
+            let removed = {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                bounded(session.mark_removed(&fx.workspace, None)).await;
+                fx.external_write("a.md", "theirs");
+                let leaving = prepared(&fx, "a.md").await;
+                drain(&mut frames);
+                let mut parked = session.test_on_next_slot_wait();
+                bounded(fx.registry.reconcile_event(&fx.workspace, modified("a.md"))).await;
+                let left = (
+                    fx.registry
+                        .get("a.md")
+                        .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                    session.closed.load(Ordering::SeqCst),
+                    session.is_removed(),
+                    parked.try_recv().is_ok(),
+                    session.lock_state().fold_owed,
+                    kinds(&mut frames),
+                );
+                drop(leaving);
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                (
+                    left,
+                    (
+                        fx.registry.get("a.md").is_none(),
+                        session.closed.load(Ordering::SeqCst),
+                    ),
+                )
+            };
+            let left = ("hello".to_string(), Vec::<String>::new(), true, false);
+            assert_eq!(
+                (arms, removed),
+                (
+                    vec![
+                        ("flag", left.clone(), "theirs".to_string()),
+                        ("mark", left, "theirs".to_string()),
+                    ],
+                    (
+                        (true, false, true, false, true, Vec::<String>::new()),
+                        (true, true)
+                    )
+                ),
+                "(per hold (the hold, (the text, the frames, the fold owed, the slot asked for) \
+                 after the report, the text after a reconcile once the hold ended), ((the \
+                 registry's, closed, removed, the slot asked for, the fold owed, the frames) \
+                 after the report, (gone from the registry, closed) after a reconcile once the \
+                 hold ended) for a flagged session removed before its file came back)"
+            );
+        }
+
+        /// An attach of a session a move holds answers busy, one that names a
+        /// client and one that names none, flagged and marked alike: nothing is
+        /// registered, the slot is never asked for, the session stays the
+        /// registry's and held, and its pages hear nothing. The hold taken
+        /// back, both attach.
+        #[tokio::test]
+        async fn an_attach_of_a_held_session_answers_busy() {
+            let mut arms = Vec::new();
+            for hold in ["flag", "mark"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (page, mut frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(page.session());
+                let leaving = if hold == "flag" {
+                    prepared(&fx, "a.md").await
+                } else {
+                    marked(&fx, "a.md").await
+                };
+                drain(&mut frames);
+                let mut answers = Vec::new();
+                for named in [true, false] {
+                    let mut parked = session.test_on_next_slot_wait();
+                    let attached = if named {
+                        bounded(fx.registry.attach_wire(
+                            &fx.workspace,
+                            "a.md",
+                            "w2",
+                            None,
+                            Some("c2"),
+                            None,
+                            false,
+                        ))
+                        .await
+                    } else {
+                        bounded(fx.registry.attach(&fx.workspace, "a.md", "w3", None)).await
+                    };
+                    answers.push((
+                        named,
+                        attached.err().map(|error| format!("{error:?}")),
+                        parked.try_recv().is_ok(),
+                    ));
+                }
+                let left = (
+                    session.attach_count(),
+                    fx.registry
+                        .get("a.md")
+                        .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                    session.lock_state().held_by_move(),
+                    kinds(&mut frames),
+                );
+                leaving.settle(false);
+                let named = bounded(fx.registry.attach_wire(
+                    &fx.workspace,
+                    "a.md",
+                    "w4",
+                    None,
+                    Some("c4"),
+                    None,
+                    false,
+                ))
+                .await
+                .is_ok();
+                let unnamed = bounded(fx.registry.attach(&fx.workspace, "a.md", "w5", None))
+                    .await
+                    .is_ok();
+                arms.push((hold, answers, left, named, unnamed));
+            }
+            let busy = vec![
+                (true, Some("Busy".to_string()), false),
+                (false, Some("Busy".to_string()), false),
+            ];
+            let left = (1, true, true, Vec::<String>::new());
+            assert_eq!(
+                arms,
+                [
+                    ("flag", busy.clone(), left.clone(), true, true),
+                    ("mark", busy, left, true, true),
+                ],
+                "(the hold, per attach (named, its error, the slot asked for), (the \
+                 attachments, the registry's session, held, the frames), a named attach and \
+                 an unnamed one once the hold ended)"
+            );
         }
     }
 }

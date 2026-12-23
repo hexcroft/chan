@@ -12237,9 +12237,19 @@ async fn write_sessions_a_copy_reads(
 
 use chan_workspace::workspace::RenameDestination;
 
-/// Drop unsettled marks before releasing the claim and exact locks.
+/// What a move holds of the sessions it takes, with its admission, from
+/// [`write_sessions_a_move_takes`] through its rename to [`Self::settle`]:
+/// each document's token, a flag from the move's preparation and a mark from
+/// its write; each marked document's io lock, held apart from its token; and
+/// each drawing the move wrote and marked, with its io lock. The fields are
+/// declared so that a hold dropped unsettled (a refused move, a job that
+/// never ran or panicked) lets go in this order: the documents' tokens, each
+/// flag and mark taken back; the documents' io locks, each with its share of
+/// the lease; the drawings, each mark taken back and its io lock let go; then
+/// the claim, the keys and the tree.
 struct MoveHold {
     documents: Vec<crate::doc_sessions::Leaving>,
+    documents_io: Vec<crate::doc_sessions::MoveIo>,
     drawings: Vec<crate::scene_sessions::Leaving>,
     gone: std::collections::BTreeSet<String>,
     destination: RenameDestination,
@@ -12275,21 +12285,32 @@ impl MoveHold {
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
     ) -> chan_workspace::Result<()> {
-        for leaving in self.documents {
-            let gone = self.gone.contains(leaving.path());
+        let Self {
+            documents,
+            documents_io,
+            drawings,
+            gone,
+            paths,
+            ..
+        } = self;
+        for leaving in documents {
+            let gone = gone.contains(leaving.path());
             leaving.settle(gone);
         }
-        for leaving in self.drawings {
-            let gone = self.gone.contains(leaving.path());
+        // A retirement takes its session's io lock itself, so the documents'
+        // io locks go before it.
+        drop(documents_io);
+        for leaving in drawings {
+            let gone = gone.contains(leaving.path());
             leaving.settle(gone);
         }
         // Finish all successful entries even when one history needs repair,
         // each under the move's lease.
         let mut result = Ok(());
-        for path in self.gone {
+        for path in gone {
             if let Err(error) = state
                 .doc_sessions
-                .retire_removed(&path, workspace, &self.paths.lease)
+                .retire_removed(&path, workspace, &paths.lease)
                 .await
             {
                 result = Err(error);
@@ -12310,13 +12331,20 @@ impl MoveHold {
 /// so a moved file never leaves behind an edit its pages were told was
 /// taken.
 ///
-/// A push takes no path lock. So once every session is written, each is
-/// written again under its io lock until it holds no text its file lacks
-/// and is marked removed in the same look at its state: a push read after
-/// that is refused `moving` and stays unsent in its page, which dials again
-/// and meets the session once the move settles it, one read before it is in
-/// the moved file, and no session at a path the file left keeps an edit
-/// there. A refusal marks no session, or takes its marks back.
+/// A push takes no path lock. So before anything is written, each document
+/// session is flagged
+/// ([`DocRegistry::prepare_for_move`](crate::doc_sessions::DocRegistry::prepare_for_move)),
+/// in the order of the keys, under its record slot by one deadline for the
+/// batch, after any push that holds the slot: a push read after its flag is
+/// refused `moving` and stays unsent in its page, which dials again and meets
+/// the session once the move settles it, and one committed before it is in
+/// the moved file. A slot not had by the deadline answers 503 `path_busy`
+/// with nothing written. Once every session is written, each is written again
+/// under its io lock until it holds no text its file lacks: a document's flag
+/// becomes its mark in the same look at its state, its io lock held apart
+/// from its token, and a drawing is marked there with its io lock, a canvas's
+/// push read after that refused `moving`. No session at a path the file left
+/// keeps an edit there. A refusal takes every flag and mark back.
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -12344,11 +12372,29 @@ async fn write_sessions_a_move_takes(
         .map_err(|error| err_from(&error))?;
     let mut hold = MoveHold {
         documents: Vec::new(),
+        documents_io: Vec::new(),
         drawings: Vec::new(),
         gone: Default::default(),
         destination,
         paths: locked,
     };
+    // Every document session is flagged before any is written, by one
+    // deadline for the batch. A refusal drops the hold, every flag with it.
+    let by = tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT;
+    for path in &paths {
+        match state
+            .doc_sessions
+            .prepare_for_move(path, by, &hold.paths.lease)
+            .await
+        {
+            Ok(Some(leaving)) => hold.documents.push(leaving),
+            Ok(None) => {}
+            Err(crate::path_gate::Refused::Busy) => {
+                return Err(crate::error::path_busy_response());
+            }
+            Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
+        }
+    }
     // Every session first, so a refusal names each file that holds text it
     // lacks and marks no session.
     let mut unwritten = Vec::new();
@@ -12379,18 +12425,23 @@ async fn write_sessions_a_move_takes(
             .await
             .map_err(|error| err_from(&error))?;
     }
+    // A document is written by the token its preparation made: no session
+    // comes to a source path under the move's lease. A drawing by its path.
+    let mut documents = hold.documents.iter().peekable();
     for path in &paths {
         let mut held_back = false;
-        match state
-            .doc_sessions
-            .write_for_move(path, workspace, &state.self_writes, &hold.paths.lease)
-            .await
-            .map_err(|error| err_from(&error))?
-        {
-            crate::doc_sessions::MoveWrite::Leaving(leaving) => hold.documents.push(leaving),
-            crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
-            crate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
-            crate::doc_sessions::MoveWrite::Nothing => {}
+        if let Some(leaving) = documents.next_if(|leaving| leaving.path() == path.as_str()) {
+            match state
+                .doc_sessions
+                .write_for_move(leaving, workspace, &state.self_writes, &hold.paths.lease)
+                .await
+                .map_err(|error| err_from(&error))?
+            {
+                crate::doc_sessions::MoveWrite::Marked(io) => hold.documents_io.push(io),
+                crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
+                crate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
+                crate::doc_sessions::MoveWrite::Nothing => {}
+            }
         }
         match state
             .scene_sessions
@@ -16749,6 +16800,56 @@ mod doc_divert_tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
+    }
+
+    /// A sync exchange of a session a move holds, its mark set and its io
+    /// lock let go, answers 503 `path_busy` with `Retry-After: 1`, the
+    /// session's text unchanged and nothing attached; once the move takes its
+    /// mark back, the same request is answered with the exchange's frames.
+    #[tokio::test]
+    async fn a_sync_of_a_session_a_move_holds_answers_path_busy_and_changes_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let (crate::doc_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+            .doc_sessions
+            .test_write_for_move("a.md", &workspace, &state.self_writes)
+            .await
+        else {
+            panic!("the move's write marks the session");
+        };
+        drop(io);
+        let sync = serde_json::json!({"path": "a.md", "w": "w2", "client": "c1"}).to_string();
+        let busy = answered(&state, "POST", "/api/doc/sync", &sync).await;
+        let held = (
+            page.session().http_read_view().content,
+            page.session().attach_count(),
+        );
+        leaving.settle(false);
+        let (status, _, body) = answered(&state, "POST", "/api/doc/sync", &sync).await;
+        let types: Vec<_> = body["frames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(2)
+            .map(|frame| frame["type"].clone())
+            .collect();
+        assert_eq!(
+            (busy, held, status, types),
+            (
+                path_busy(),
+                ("one\n".to_string(), 1),
+                StatusCode::OK,
+                vec![serde_json::json!("hello"), serde_json::json!("snapshot")]
+            ),
+            "(the sync while marked, (the text, the attachments) then, the sync's status once \
+             the mark is taken back, its first frames)"
+        );
     }
 
     /// A delete whose path a standing prefix claim covers tries again on the
@@ -24284,6 +24385,461 @@ mod text_safety_tests {
             answers, expected,
             "(route, the write waited for the path's lock, it was answered while the move held \
              it, the move, the write, its code, a file at the source, the moved file)"
+        );
+    }
+
+    /// What `page`'s push of `text` at the end of its session's text, at the
+    /// session's version and object, answers, as its Debug form without the
+    /// position.
+    async fn push_at_end(
+        page: &DocAttachHandle,
+        workspace: &Arc<chan_workspace::Workspace>,
+        text: &str,
+    ) -> String {
+        let view = page.session().http_read_view();
+        let end = view.content.encode_utf16().count();
+        let pushed = page
+            .push(
+                Ok(workspace),
+                view.authority_version,
+                view.epoch.as_deref(),
+                vec![update("page", json!([end, [0, text]]))],
+            )
+            .await;
+        format!("{:?}", pushed.map(|_| ()))
+    }
+
+    /// `page`'s push of `text` at the end of its session's text
+    /// ([`push_at_end`]), held at its commit with its record slot: the push's
+    /// task, which hands the page back with the push's answer, and the hold's
+    /// release, once the push is there. Waited for by yielding, so a test on a
+    /// paused clock moves no clock.
+    async fn push_held_at_commit(
+        page: DocAttachHandle,
+        workspace: &Arc<chan_workspace::Workspace>,
+        text: &'static str,
+    ) -> (
+        tokio::task::JoinHandle<(DocAttachHandle, String)>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, mut at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        page.session()
+            .test_hold_next_push_commit(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+        let pushing = tokio::spawn({
+            let workspace = Arc::clone(workspace);
+            async move {
+                let pushed = push_at_end(&page, &workspace, text).await;
+                (page, pushed)
+            }
+        });
+        super::workspace_upload_ordering_tests::until_yielding(
+            "the push is held at its commit",
+            || at_commit.try_recv().is_ok(),
+        )
+        .await;
+        (pushing, release)
+    }
+
+    /// A page types through a move of its file: the move flags the session
+    /// before its first write of it, once a push in flight has committed.
+    /// While a push is held at its commit the move neither answers nor
+    /// reaches its first write of the session; let go, the push is taken.
+    /// Once that write is reached, a later push is refused `moving`; the
+    /// move answers 200, the moved file holds the first push's edit and not
+    /// the later one's, and the session at the old path is removed. A move of
+    /// the file, a move of the folder that holds it and a transfer of the
+    /// file alike. On a paused clock, waited for by answers and by yielding:
+    /// the preparation's deadline runs while the first push is held, and it
+    /// must not decide the test.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_before_a_moves_flag_is_taken_and_one_after_it_is_refused_moving() {
+        use super::workspace_upload_ordering_tests::until_yielding;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, path, uri, body, moved_to) in [
+            (
+                "move",
+                "a.md",
+                "/api/move",
+                r#"{"from":"a.md","to":"b.md"}"#,
+                "b.md",
+            ),
+            (
+                "folder move",
+                "d/a.md",
+                "/api/move",
+                r#"{"from":"d","to":"e"}"#,
+                "e/a.md",
+            ),
+            (
+                "transfer",
+                "a.md",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
+                "shelf/a.md",
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            state
+                .doc_sessions
+                .test_set_push_deadline(std::time::Duration::from_secs(3600));
+            workspace.write_text(path, "hello").unwrap();
+            let (page, _frames, _) = attach_page(&state, path, "w-page").await;
+            let session = Arc::clone(page.session());
+            let (pushing, release_push) = push_held_at_commit(page, &workspace, "X").await;
+            let (entered, mut at_write) = tokio::sync::oneshot::channel();
+            let (release_write, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+            let moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { http(&state, "POST", uri, body).await }
+            });
+            until_yielding("the move holds the session's key", || {
+                state.gate.test_users(path) > 0
+            })
+            .await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            let while_held = (moving.is_finished(), at_write.try_recv().is_ok());
+            release_push.send(()).unwrap();
+            until_yielding("the first push is answered", || pushing.is_finished()).await;
+            let (page, first) = pushing.await.unwrap();
+            until_yielding("the move's first write of the session is reached", || {
+                while_held.1 || at_write.try_recv().is_ok()
+            })
+            .await;
+            let second = push_at_end(&page, &workspace, "Z").await;
+            release_write.send(()).unwrap();
+            until_yielding("the move is answered", || moving.is_finished()).await;
+            let (moved, _) = moving.await.unwrap();
+            answers.push((
+                route,
+                while_held,
+                first,
+                second,
+                moved,
+                std::fs::read_to_string(root.path().join(moved_to)).ok(),
+                session.is_removed(),
+            ));
+            expected.push((
+                route,
+                (false, false),
+                "Ok(())".to_string(),
+                "Err(Moving)".to_string(),
+                StatusCode::OK,
+                Some("helloX".to_string()),
+                true,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, (the move answered, its first write of the session reached) while a push \
+             was held at its commit, that push once let go, a push once the move's first write \
+             of the session is reached, the move, the moved file, the session at the old path \
+             removed)"
+        );
+    }
+
+    /// A move whose preparation does not have a session's record slot by its
+    /// one deadline for the batch answers 503 `path_busy` with `Retry-After:
+    /// 1` one admission wait after it was asked, and changes nothing: no
+    /// session was written, none stays flagged, so a push to the session it
+    /// flagged is taken, and nothing of the gate stays held. A folder with two
+    /// live documents, `d/a.md` with an edit its file lacks and `d/b.md` with
+    /// a push held at its commit: the folder's move; the same with a push of
+    /// `d/a.md` held too and let go 900 ms in, whose move still answers at the
+    /// batch's one deadline; and a transfer of the two files. Once the held
+    /// pushes are taken, the same request answers 200. On a paused clock, so
+    /// the clock reads the deadline alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_that_cannot_flag_a_session_in_time_answers_path_busy_and_changes_nothing() {
+        use super::doc_divert_tests::{answered, path_busy};
+        use super::workspace_upload_ordering_tests::until_yielding;
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (arm, uri, body, moved_to) in [
+            (
+                "folder",
+                "/api/move",
+                r#"{"from":"d","to":"e"}"#,
+                ["e/a.md", "e/b.md"],
+            ),
+            (
+                "folder, d/a.md let go 900 ms in",
+                "/api/move",
+                r#"{"from":"d","to":"e"}"#,
+                ["e/a.md", "e/b.md"],
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["d/a.md","d/b.md"],"dest_dir":"shelf"}"#,
+                ["shelf/a.md", "shelf/b.md"],
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            state
+                .doc_sessions
+                .test_set_push_deadline(std::time::Duration::from_secs(3600));
+            let (page_a, _frames_a) = confirmed_unwritten_edit(&state, "d/a.md").await;
+            workspace.write_text("d/b.md", "hello").unwrap();
+            let (page_b, _frames_b, _) = attach_page(&state, "d/b.md", "w-b").await;
+            let (pushing_b, release_b) = push_held_at_commit(page_b, &workspace, "B").await;
+            let (page_a, held_a) = if arm == "folder, d/a.md let go 900 ms in" {
+                (
+                    None,
+                    Some(push_held_at_commit(page_a, &workspace, "A").await),
+                )
+            } else {
+                (Some(page_a), None)
+            };
+            let start = tokio::time::Instant::now();
+            let moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { answered(&state, "POST", uri, body).await }
+            });
+            let (page_a, held_push_a) = match (page_a, held_a) {
+                (_, Some((pushing_a, release_a))) => {
+                    tokio::time::sleep_until(start + std::time::Duration::from_millis(900)).await;
+                    release_a.send(()).unwrap();
+                    until_yielding("the push of d/a.md is answered", || pushing_a.is_finished())
+                        .await;
+                    let (page_a, pushed) = pushing_a.await.unwrap();
+                    (page_a, Some(pushed))
+                }
+                (Some(page_a), None) => (page_a, None),
+                (None, None) => unreachable!("d/a.md's page is held or the test's"),
+            };
+            let answer = tokio::time::timeout(BOUND, moving)
+                .await
+                .expect("the move answers within the bound")
+                .unwrap();
+            let elapsed = start.elapsed();
+            let stayed = root.path().join("d/a.md").exists()
+                && root.path().join("d/b.md").exists()
+                && moved_to.iter().all(|path| !root.path().join(path).exists());
+            let file_a = workspace.read_text("d/a.md").ok();
+            let pushed_a = push_at_end(&page_a, &workspace, "Z").await;
+            let gate = (
+                state.gate.test_keys_in_use(),
+                state.gate.fences().is_empty(),
+                state.gate.test_tree_free(),
+            );
+            release_b.send(()).unwrap();
+            until_yielding("the held push of d/b.md is answered", || {
+                pushing_b.is_finished()
+            })
+            .await;
+            let (_page_b, pushed_b) = pushing_b.await.unwrap();
+            let (again, _, _) = answered(&state, "POST", uri, body).await;
+            answers.push((
+                arm,
+                answer,
+                elapsed,
+                stayed,
+                file_a,
+                held_push_a,
+                pushed_a,
+                gate,
+                pushed_b,
+                again,
+                moved_to.map(|path| root.path().join(path).exists()),
+            ));
+            expected.push((
+                arm,
+                path_busy(),
+                crate::path_gate::ADMISSION_WAIT,
+                true,
+                Some("hello".to_string()),
+                (arm == "folder, d/a.md let go 900 ms in").then(|| "Ok(())".to_string()),
+                "Ok(())".to_string(),
+                (0, true, true),
+                "Ok(())".to_string(),
+                StatusCode::OK,
+                [true, true],
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(arm, the move's answer, the paused clock when it came, nothing moved, d/a.md's \
+             file, the push of d/a.md held 900 ms, a push of d/a.md after the answer, (the keys \
+             in use, no fence, the tree free), the held push of d/b.md let go, the same request \
+             again, the moved files)"
+        );
+    }
+
+    /// A refused move takes back every flag it set. A transfer of a drawing
+    /// in a conflict, a document in a conflict and a document with an edit
+    /// its file lacks is refused 409 `unwritten_edits`, naming the drawing and
+    /// the conflicted document in the order of the keys; afterwards the
+    /// document with the edit takes its next push, and the document in a
+    /// conflict answers a push as it does with no move near it. A move whose
+    /// rename fails late, another program taking the destination's name at
+    /// the rename, answers 409, no page hears `removed`, and the document
+    /// takes its page's next push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_move_frees_every_flag() {
+        let refused = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (conflicted, _conflicted_frames) = confirmed_unwritten_edit(&state, "c.md").await;
+            let stat = workspace.stat("c.md").unwrap();
+            conflicted
+                .session()
+                .test_force_conflict("theirs\n".to_string(), &stat);
+            workspace.write_text("d.excalidraw", BOARD).unwrap();
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, "d.excalidraw", "w-page")
+                .await
+                .unwrap();
+            let _canvas_frames = canvas.take_frames();
+            canvas.push(vec![element("drawn", 1)], None, None).unwrap();
+            let stat = workspace.stat("d.excalidraw").unwrap();
+            canvas
+                .session()
+                .test_force_conflict(board_with("theirs"), &stat);
+            let (edited, _edited_frames) = confirmed_unwritten_edit(&state, "e.md").await;
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["c.md","d.excalidraw","e.md"],"dest_dir":"shelf"}"#,
+            )
+            .await;
+            (
+                status,
+                answer,
+                push_at_end(&edited, &workspace, "Z").await,
+                push_at_end(&conflicted, &workspace, "Z").await,
+            )
+        };
+        let late = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let (moving, held) = held_move(&state, "a.md", "b.md").await;
+            workspace.write_text("b.md", "taken\n").unwrap();
+            let (moved, _) = release_move(moving, held).await;
+            (
+                moved,
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+                push_at_end(&page, &workspace, "Z").await,
+            )
+        };
+        assert_eq!(
+            (refused, late),
+            (
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was moved: c.md and d.excalidraw hold edits not yet \
+                                  written to their files; move again once they are saved or \
+                                  their conflicts are resolved",
+                        "code": "unwritten_edits",
+                        "paths": ["c.md", "d.excalidraw"],
+                    }),
+                    "Ok(())".to_string(),
+                    "Ok(())".to_string(),
+                ),
+                (StatusCode::CONFLICT, false, "Ok(())".to_string()),
+            ),
+            "((the transfer, its answer, a push of the document with an edit, a push of the \
+             document in a conflict), (the move whose rename failed late, a page heard \
+             `removed`, the page's next push))"
+        );
+    }
+
+    /// A move whose request is dropped while it writes a session runs to its
+    /// end all the same, and takes back the flag it set: held at its first
+    /// write of the session, its request dropped, then the write let go, the
+    /// file reaches its destination, the session at the old path is removed
+    /// and no longer held, a push refused `removed` and not `moving`, and no
+    /// key is in use. The move route and a transfer's move alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_whose_request_left_runs_to_its_end_and_takes_its_flag_back() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, uri, body, moved_to) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"b.md"}"#,
+                "b.md",
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
+                "shelf/a.md",
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let (entered, at_write) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            page.session()
+                .test_hold_next_write(crate::doc_sessions::RecordGate {
+                    entered,
+                    release: released,
+                });
+            let moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { http(&state, "POST", uri, body).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_write)
+                .await
+                .expect("the move reaches its first write of the session")
+                .unwrap();
+            moving.abort();
+            let _ = moving.await;
+            let _ = release.send(());
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.gate.test_keys_in_use() != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok();
+            answers.push((
+                route,
+                ended,
+                std::fs::read_to_string(root.path().join(moved_to)).ok(),
+                root.path().join("a.md").exists(),
+                page.session().is_removed(),
+                push_at_end(&page, &workspace, "Z").await,
+            ));
+            expected.push((
+                route,
+                true,
+                Some("helloY".to_string()),
+                false,
+                true,
+                "Err(Removed)".to_string(),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, the move ended and let go of every key, the moved file, a file at the old \
+             path, the session there removed, a push to it)"
         );
     }
 
