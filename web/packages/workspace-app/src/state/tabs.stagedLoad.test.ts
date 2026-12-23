@@ -560,18 +560,18 @@ describe("a Reload during Hybrid Nav", () => {
   // A guard: the install ends the marks with the buffer they were about, and
   // the commit keeps the tab as the install left it.
   test("over the marks of an unanswered push, with nothing typed in the mode: the committed tab holds the file's text without those marks, so its save goes out", async () => {
-    resetLayout([heldTab({ unresolvedLivePush: true, lastLivePushText: "importantY" })]);
+    resetLayout([heldTab({ unresolvedLivePush: true })]);
     enterPaneMode();
     await reloadTabFromDisk(TAB);
     commitPaneMode();
     const t = readTab(TAB)!;
     const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
-      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null };
+      push: t.unresolvedLivePush === true, line: t.saveError ?? null };
     t.content = "theirs to!";
     await saveTab(t);
 
     expect({ committed, writes }).toEqual({
-      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null },
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, line: null },
       writes: [{ token: "150", body: "theirs to!" }],
     });
   });
@@ -1087,14 +1087,14 @@ describe("text typed under Hybrid Nav before a Reload or while it reads", () => 
   });
 
   test("typed before a Reload over the marks of an unanswered push: the Reload gives the tab the file's text and base and ends the marks with the text they were about, so the committed tab's save writes the file's text and its close asks nothing", async () => {
-    resetLayout([heldTab({ content: "old", unresolvedLivePush: true, lastLivePushText: "old", externalChange: false })]);
+    resetLayout([heldTab({ content: "old", unresolvedLivePush: true, externalChange: false })]);
     enterPaneMode();
     shownCopy().content = "old plus mine";
     await reloadTabFromDisk(TAB);
     commitPaneMode();
     const t = readTab(TAB)!;
     const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
-      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null,
+      push: t.unresolvedLivePush === true, line: t.saveError ?? null,
       banner: t.externalChange };
     await saveTab(t);
     const saved = [...writes];
@@ -1105,7 +1105,7 @@ describe("text typed under Hybrid Nav before a Reload or while it reads", () => 
     await closing;
 
     expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
-      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null,
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, line: null,
         banner: false },
       saved: [{ token: "150", body: "theirs to" }],
       asked: false,
@@ -1122,7 +1122,6 @@ describe("text typed under Hybrid Nav before a Reload or while it reads", () => 
     // a session's end does.
     onRelease = (id) => {
       const live = liveFileTabById(id)!;
-      live.lastLivePushText = "important plus mine";
       withholdUnresolvedLiveSave(live);
     };
     await reloadTabFromDisk(TAB);
@@ -1130,7 +1129,7 @@ describe("text typed under Hybrid Nav before a Reload or while it reads", () => 
     commitPaneMode();
     const t = readTab(TAB)!;
     const committed = { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, mark: t.unresolvedLiveSave === true,
-      push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null, line: t.saveError ?? null };
+      push: t.unresolvedLivePush === true, line: t.saveError ?? null };
     await saveTab(t);
     const saved = [...writes];
     const closing = closeTab("pane-test", TAB);
@@ -1140,7 +1139,7 @@ describe("text typed under Hybrid Nav before a Reload or while it reads", () => 
     await closing;
 
     expect({ committed, saved, asked, open: readTab(TAB) !== undefined }).toEqual({
-      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, sent: null, line: null },
+      committed: { content: "theirs to", saved: "theirs to", token: "150", mark: false, push: false, line: null },
       saved: [{ token: "150", body: "theirs to" }],
       asked: false,
       open: false,
@@ -1672,54 +1671,17 @@ describe("a missing file's re-open by a pick", () => {
 describe("a Reload's install over a push an ended session left in doubt", () => {
   // A guard: the install ends the push's mark with the buffer it replaces.
   test("ends the mark of the push, so the tab's next save is not held for it", async () => {
-    resetLayout([heldTab({ unresolvedLivePush: true, lastLivePushText: "importantY" })]);
+    resetLayout([heldTab({ unresolvedLivePush: true })]);
     await reloadTabFromDisk(TAB);
     const t = readTab(TAB)!;
-    const installed = { push: t.unresolvedLivePush === true, sent: t.lastLivePushText ?? null };
+    const installed = { push: t.unresolvedLivePush === true };
     t.content = "theirs to!";
     await saveTab(t);
 
     expect({ installed, writes }).toEqual({
-      installed: { push: false, sent: null },
+      installed: { push: false },
       writes: [{ token: "150", body: "theirs to!" }],
     });
-  });
-});
-
-describe("a push left in doubt at a path a rename takes the tab from", () => {
-  const DOUBT = { unresolvedLivePush: true, lastLivePushText: "importantY", authorityVersion: 3, authorityEpoch: "object-1" };
-  const left = () => readTab(TAB)!.pushesLeftBehind ?? null;
-
-  test("is recorded for that path with the object and version it can land at, and once: a second rename before any session judged it records it for no other path", () => {
-    resetLayout([heldTab(DOUBT)]);
-    rekeyTabsForRename(PATH, "notes/b.md");
-    const once = left();
-    rekeyTabsForRename("notes/b.md", "notes/c.md");
-
-    const record = [{ path: PATH, epoch: "object-1", version: 3, sent: "importantY" }];
-    expect({ once, twice: left() }).toEqual({ once: record, twice: record });
-  });
-
-  // A guard: a tab with no push in doubt, or none whose text it knows, leaves
-  // nothing behind.
-  test.each([
-    ["no push in doubt", { ...DOUBT, unresolvedLivePush: false }],
-    ["a push given up for the server's text, whose text the tab does not hold", { ...DOUBT, lastLivePushText: undefined }],
-  ])("%s records nothing", (_what, over) => {
-    resetLayout([heldTab(over)]);
-    rekeyTabsForRename(PATH, "notes/b.md");
-
-    expect(left()).toBeNull();
-  });
-
-  test("ends at a Reload's install, with the buffer the push's edit was in", async () => {
-    resetLayout([heldTab(DOUBT)]);
-    rekeyTabsForRename(PATH, "notes/b.md");
-    rekeyTabsForRename("notes/b.md", PATH);
-    const recorded = left()?.length ?? 0;
-    await reloadTabFromDisk(TAB);
-
-    expect({ recorded, after: left() }).toEqual({ recorded: 1, after: null });
   });
 });
 

@@ -1200,7 +1200,7 @@ function signature(): string {
     other === undefined ? null : [other.path, other.content === other.saved, other.content === t?.content],
     file !== undefined, w.http.map((h) => `${h.label}${h.judged ? "" : "?"}${h.abandoned ? "!" : ""}`), w.slow, w.watch.map((n) => n.kind),
     confirmState.open ? confirmState.title : null,
-    conflictDialog.open ? conflictDialog.kind : null,
+    conflictDialog.open,
   ]);
 }
 

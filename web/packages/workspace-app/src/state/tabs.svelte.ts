@@ -314,42 +314,14 @@ export type SlidePreviewTabState = {
   mode: SlidePreviewMode;
 };
 
-/// Connection state of a tab's live session, a document's (see
-/// state/docSync.svelte.ts) or a drawing's (state/sceneSync.svelte.ts):
-///   - `connecting`: the session has not attached yet. It owns the tab's
-///     saves from its creation, so the classic autosave is quiet in this
-///     state as in the next two (`isDocAttached`).
-///   - `attached`: the server authority owns the document; saves flush
-///     through the session and the classic PUT path is suppressed.
-///   - `reconnecting`: transient socket loss inside the grace window;
-///     autosave stays suppressed so a blip cannot race the authority's
-///     flush with a CAS PUT.
-///   - `degraded`: the session has no working channel past the reconnect
-///     grace or the post-hello snapshot bound, or the server answered a
-///     permanent error. A document session that is still dialing keeps the
-///     tab's saves, as it does in every state until it stops for good: a
-///     save is held and nothing is written by the classic path. One the
-///     server stopped for good leaves the tab to the classic autosave+CAS,
-///     which runs against the last authority-flushed mtime token unless a
-///     push of the session's is still unanswered. A drawing's session also
-///     reaches this state when a save's flush fails, and leaves the tab to
-///     the classic path in it but for two waits: a push whose outcome is
-///     unknown, and a socket that is down and still being redialed
-///     (`isDocSavePaused`).
-///   - `off`: the session has stopped for good and the classic paths run.
-///     The page's first dial of the session's kind closed with no frame,
-///     which reads as a server without the route and turns that kind of
-///     sync off for the page, or the server closed the session. For a
-///     document that close is the server's: a dial the session's own
-///     attach timeout closed proves nothing of the server and is dialed
-///     again. For a drawing it is any close, that timeout's included. A
-///     tab with sync disabled, or one that is ineligible, has no session
-///     and so no state.
+/// Connection state of a drawing's live session (state/sceneSync.svelte.ts), mirrored on its tab:
+///   - `connecting`: the session has not attached yet. The classic autosave is quiet in this state as in the next two (`isDocAttached`).
+///   - `attached`: the server authority owns the drawing; saves flush through the session and the classic PUT path is suppressed.
+///   - `reconnecting`: transient socket loss inside the grace window; autosave stays suppressed so a blip cannot race the authority's flush with a CAS PUT.
+///   - `degraded`: the session has no working channel past the reconnect grace or the post-hello snapshot bound, the server answered a permanent error, or a save's flush failed. The tab is left to the classic autosave+CAS in it but for two waits: a push whose outcome is unknown, and a socket that is down and still being redialed (`isDocSavePaused`).
+///   - `off`: the session has stopped for good and the classic paths run. The page's first dial closed with no frame, which reads as a server without the route and turns drawing sync off for the page, or the server closed the session; any close counts, the session's own attach timeout included. A tab with sync disabled, or one that is ineligible, has no session and so no state.
 ///
-/// One save is refused in `degraded` and in `off` alike, where the classic
-/// path would otherwise run: a drawing's whose session has no board bound.
-/// Its buffer is the text of its load, and writing it would delete what
-/// the authority holds beyond it (`refusesFallback` in sceneSync).
+/// One save is refused in `degraded` and in `off` alike, where the classic path would otherwise run: a drawing's whose session has no board bound. Its buffer is the text of its load, and writing it would delete what the authority holds beyond it (`refusesFallback` in sceneSync).
 export type DocSyncStatus =
   | "connecting"
   | "attached"
@@ -357,32 +329,11 @@ export type DocSyncStatus =
   | "degraded"
   | "off";
 
-export type DocChoiceReason = "first_attach" | "unconfirmed" | "combine" | "commit";
-
 /// Complete save sentences are shared by their producers and every wrapper.
 export const DOC_SAVE_SENTENCES = {
-  waitingForEditor: "Waiting for this editor to attach before saving.",
-  choosing: "Saving paused: choose which text to keep.",
-  overwriteOffline: "Saving paused: reconnect before overwriting the server text.",
-  overwriteReadOnly: "Saving paused: this tab is read-only, so its text is not sent over the server's. Make the tab writable before overwriting the server text, or choose Use server text.",
-  // The two waits on a version of one session object name what ends them.
-  // A packet whose socket died is never answered, so neither waits on an
-  // answer: both end when the document's version moves on the server.
-  // Overwrite's tab sends nothing while its choice is open, so the sent
-  // edits arriving or another writer's edit ends it and its own typing
-  // does not: with no other writer and the edits lost, nothing does, and
-  // Use server text is the way on. After Use server text the tab's own
-  // next edit ends the wait too.
-  overwriteWaiting: "Overwrite waits for the server's document to change: the last sent edits may still arrive. Those edits or another writer's edit end the wait; this tab's typing does not. With no other writer it may never end: choose Use server text to go on.",
-  discardedWaiting: "Saving resumes when the server's document changes: your next edit, another writer's edit or the last sent edits arriving ends the wait.",
-  checking: "Save unconfirmed: checking whether the last sent edits reached the server.",
-  disconnected: "Save unconfirmed: reconnecting. Your text is still in this tab.",
-  timedOut: "Save unconfirmed: reconnecting after the server did not answer.",
   stopped: "Save unconfirmed: live editing stopped before the server confirmed the last sent edits. Your text is still in this tab.",
   stoppedUnwritten: "Save unconfirmed: live editing stopped before the server confirmed it wrote the document to disk. Your text is still in this tab.",
-  stoppedUnsent: "Save unconfirmed: the server did not take the last sent edits before live editing stopped. Your text is still in this tab.",
   stoppedUnpushed: "Save unconfirmed: live editing stopped before the server confirmed the last edits. Your text is still in this tab.",
-  readOnlyUnsent: "Save unconfirmed: nothing was sent, because the tab or its file is read-only. Your text is still in this tab.",
   waitingForDisk: "Save unconfirmed: waiting for the server to write the document to disk.",
   diskConflict: "Not saved to disk: the live document conflicts with the disk file.",
   classicRefusal: "Not saved: the file changed before this save.",
@@ -395,49 +346,18 @@ export function formatSaveErrorLine(reason: string): string {
   return `${prefix}: ${reason}`;
 }
 
-export const DOC_CHOICE_COPY = {
-  first_attach: {
-    banner: "Your text differs from the server text. Automatic saving is paused.",
-    body: "This tab and the server contain different edits.",
-  },
-  unconfirmed: {
-    banner: "Save confirmation is missing. Your text is still in this tab; automatic saving is paused.",
-    body: "It is not known whether your last sent edits reached the server. Your text is still in this tab.",
-  },
-  combine: {
-    banner: "Automatic syncing could not combine these edits. Your text is still in this tab.",
-    body: "Automatic syncing could not combine these edits. Your text is still in this tab.",
-  },
-  commit: {
-    banner: "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text.",
-    body: "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text.",
-  },
-} satisfies Record<DocChoiceReason, { banner: string; body: string }>;
-
-/// Why a choice's Overwrite server text is not offered on a tab that sends
-/// nothing (`tabSendsNothing`).
-export const DOC_OVERWRITE_READ_ONLY = "This tab is read-only: its text cannot be sent over the server's.";
-
 /// Whether a live session sends nothing of `t`'s text: the tab is in read
 /// mode, or its file refuses writes.
 export function tabSendsNothing(t: FileTab): boolean {
   return t.readMode || !t.fsWritable;
 }
 
-export const DOC_RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
 export const DOC_DISK_CONFLICT_BODY = "Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.";
 
 
-/// Live doc-session presence mirrored onto a FileTab (`FileTab.doc`).
+/// A drawing's live session mirrored onto its FileTab (`FileTab.doc`).
 export type DocTabState = {
   state: DocSyncStatus;
-  /// The live answer cannot reconcile this tab's edits. The session
-  /// keeps save authority while the user chooses what to keep.
-  firstAttachChoice?: boolean;
-  /// Presentation only; these fields do not grant or release save ownership.
-  choiceReason?: DocChoiceReason;
-  answerTimedOut?: boolean;
-  saveUnconfirmedReason?: string;
   /// Number of distinct OTHER WINDOWS with a live cursor on the same
   /// path. Self-window attaches are excluded and a peer's split panes
   /// collapse to one: the badge counts people, not editor mounts.
@@ -588,22 +508,8 @@ export type FileTab = {
   /// on reload (loadTabContent) or dismiss.
   /// Ephemeral - not serialized into the URL hash / session.json.
   externalChange?: boolean;
-  /// Live doc-session sync state for this tab, mirrored from
-  /// state/docSync.svelte.ts while the tab is attached to the server's
-  /// document authority. `state` drives save/autosave routing and the
-  /// editor's degraded-mode affordances; `peers` (other live attaches
-  /// on the same path) drives the tab-strip presence badge. Undefined
-  /// when doc sync is off or the tab is ineligible. Ephemeral - never
-  /// serialized into the URL hash / session.json.
+  /// A drawing's live session state for this tab, mirrored from state/sceneSync.svelte.ts while a session holds the tab. `state` drives save/autosave routing; `peers` counts the other windows on the same drawing. Undefined for a tab no session holds. Ephemeral - never serialized into the URL hash / session.json.
   doc?: DocTabState;
-  /// Text of the last unconfirmed document push across a session release.
-  /// The next first snapshot can distinguish our own landed edit from a
-  /// different writer without guessing from an acknowledgement timeout.
-  lastLivePushText?: string;
-  /// The pushes this tab's document sessions left in doubt at paths a rename
-  /// has since taken the tab from, one a path (`leavePushBehind`). Not
-  /// persisted.
-  pushesLeftBehind?: PushLeftBehind[];
   /// Whether the floating style toolbar (top-left of the editor
   /// canvas) is mounted for this tab. The user's explicit show /
   /// hide preference from the tab menu (a layer above the hover-
@@ -1792,8 +1698,6 @@ function emptiedForLoad(record: FileTab): void {
   record.refusedUnwritten = false;
   record.createOnly = false;
   record.fileMissing = null;
-  record.lastLivePushText = undefined;
-  record.pushesLeftBehind = undefined;
 }
 
 /// A closed tab that leaves the recently-closed stack is not coming back
@@ -4467,11 +4371,7 @@ async function loadTabContent(
     t.fsWritable = r.writable;
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
-    t.lastLivePushText = undefined;
     noteBufferEnded(t.id);
-    // A push left in doubt at another path carried an edit of the buffer this
-    // install replaces.
-    t.pushesLeftBehind = undefined;
     // A read that names the file's time gives the tab a token, so a Save
     // here's create only ends, on the tab's own path or a re-open's.
     if (namesFileTime(r)) t.createOnly = false;
@@ -4482,6 +4382,8 @@ async function loadTabContent(
     // banner (this load IS the reload the user opted into, or a
     // user-initiated replace).
     t.externalChange = false;
+    // A classic conflict's question is about a write that is not the tab's to make once a pump is its writer: the dialog does not outlive the load that bound one, or its Overwrite would adopt the dialog's tokens for a write beside the pump.
+    if (pumpedLoad(t) && conflictDialog.open && conflictDialog.tabId === t.id) dismissConflict();
     // A pump bound to this load is one its install created or reseeded the hub for.
     if (slot !== null && pumpBindingOf(t)?.version === loadVersion) {
       // The read is over: its stall bound has nothing left to cut.
@@ -7038,8 +6940,6 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   externalChange: "carry",
   fileKind: "carry",
   fileMissing: "carry",
-  lastLivePushText: "carry",
-  pushesLeftBehind: "carry",
   filters: "carry",
   fsWritable: "carry",
   group: "carry",
@@ -7210,7 +7110,6 @@ function cloneTab(src: Tab): Tab {
   if (clone.slidePreview) clone.slidePreview = { ...clone.slidePreview };
   if (clone.caret) clone.caret = { ...clone.caret };
   if (clone.doc) clone.doc = { ...clone.doc };
-  if (clone.pushesLeftBehind) clone.pushesLeftBehind = clone.pushesLeftBehind.map((p) => ({ ...p }));
   return clone;
 }
 
@@ -8939,14 +8838,6 @@ function answerOverwrite(choice: OverwriteChoice | undefined): boolean {
   overwritePending.delete(choice.lifetime);
   return true;
 }
-/// A live session named a base with a file's time on the tab, through its
-/// one gate: the tab names the file by that token now, so a Save here's
-/// create only (`FileTab.createOnly`) ends.
-export function endCreateOnly(tabId: string): void {
-  const t = liveFileTabById(tabId);
-  if (t) t.createOnly = false;
-}
-
 /// Whether an answer names the file by a time the tab can name it by.
 function namesFileTime(answer: { mtime?: number | null; mtime_ns?: string | null }): boolean {
   return answer.mtime_ns != null || answer.mtime != null;
@@ -8964,7 +8855,6 @@ let pendingMissingFileReopen: { tabId: string; by: "pick" | "open"; consented: b
 /// its tab.
 export const conflictDialog = $state<{
   open: boolean;
-  kind: "classic" | "first_attach";
   /// Tab the conflict is for. Null when the dialog is closed.
   tabId: string | null;
   /// Tab path for display in the dialog (the user shouldn't have to
@@ -8991,7 +8881,6 @@ export const conflictDialog = $state<{
   diskSide?: string;
 }>({
   open: false,
-  kind: "classic",
   tabId: null,
   path: "",
   currentMtime: null,
@@ -9004,44 +8893,11 @@ export const conflictDialog = $state<{
 type ConflictEntry = Omit<typeof conflictDialog, "open">;
 
 function showConflict(entry: ConflictEntry): void {
-  // A held tab has its own banner and save-line reason. It never evicts
-  // another tab's modal; a classic refusal keeps its existing behavior.
-  if (entry.kind === "first_attach" && conflictDialog.open &&
-      conflictDialog.tabId !== entry.tabId) return;
   Object.assign(conflictDialog, entry, { open: true });
-}
-
-/// The first-attach choice uses the same window-level modal as classic CAS
-/// conflicts. A second tab keeps its own banner if the modal is occupied.
-export function showFirstAttachConflict(t: FileTab): void {
-  showConflict({
-    kind: "first_attach",
-    tabId: t.id,
-    path: t.path,
-    currentMtime: null,
-    currentMtimeNs: null,
-    currentAuthorityVersion: null,
-    currentAuthorityEpoch: null,
-    diskConflicted: t.diskConflicted ?? false,
-  });
-}
-
-export function clearFirstAttachConflict(tabId: string): void {
-  if (conflictDialog.open && conflictDialog.tabId === tabId && conflictDialog.kind === "first_attach") {
-    dismissConflict();
-  }
-}
-
-/// The per-tab banner uses the same answer as the modal, even when another
-/// tab currently owns that window-level dialog.
-export function chooseFirstAttachForTab(tabId: string, action: "reload" | "overwrite", byOp?: string): void {
-  if (barrierRefusesTab(tabId, byOp)) return;
-  for (const choose of docFirstAttachChoices) if (choose(tabId, action)) return;
 }
 
 export function dismissConflict(): void {
   conflictDialog.open = false;
-  conflictDialog.kind = "classic";
   conflictDialog.tabId = null;
   conflictDialog.path = "";
   conflictDialog.currentMtime = null;
@@ -9357,14 +9213,9 @@ export async function reloadConflictedTab(byOp?: string): Promise<void> {
   if (barrierRefusesTab(conflictDialog.tabId, byOp)) return;
   const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
-  const kind = conflictDialog.kind;
   const diskConflicted = conflictDialog.diskConflicted;
   dismissConflict();
   if (!tabId) return;
-  if (kind === "first_attach") {
-    chooseFirstAttachForTab(tabId, "reload", byOp);
-    return;
-  }
   const found = findFileTabById(tabId);
   if (!found) return;
   if (diskConflicted) {
@@ -9501,31 +9352,15 @@ function chosenInDialog(asked: ConflictEntry): ChosenOver {
   return { version: asked.currentAuthorityVersion, epoch: asked.currentAuthorityEpoch };
 }
 
-/// What a tab showed of its session when the person chose: the version and
-/// object of the base it names. While an editor carries the tab's text
-/// through collab that base is the session's shadow, as the editor shows it;
-/// otherwise it is the base the tab's text descends from, which the session
-/// may have passed, and the server then refuses the choice and the page asks
-/// again.
+/// What a tab showed of the server's document when the person chose: the version and object of the base it names. A pumped tab names the server text its replica last took; any other names the version its load or its drawing's session left on it, which the server's session may have passed, and the server then refuses the choice and the page asks again.
 ///
-/// A tab that names no version has shown none of a session's text: its text
-/// was read over the files route, and a choice holds it, or no editor has
-/// taken the session's text in, or its session has not heard the server yet.
-/// Where a live session of the page holds such a tab, or has heard the
-/// server for it, the server's session can hold text the person never saw
-/// (another writer's, or this page's sent after a request it gave up on), and
-/// a resolution that names nothing would be judged with no guard and decide
-/// over all of it: null, and nothing is sent (`notShownSentence`). With no
-/// such session the tab names nothing, and its resolution is judged as one
-/// from the previous release is.
+/// A tab that names no version has shown none of a session's text: its text was read over the files route. Where a live session of the page holds such a tab, the server's session can hold text the person never saw (another writer's, or this page's sent after a request it gave up on), and a resolution that names nothing would be judged with no guard and decide over all of it: null, and nothing is sent (`notShownSentence`). With no such session the tab names nothing, and its resolution is judged as one from the previous release is.
 function chosenOnTab(t: FileTab): ChosenOver | null {
   // A pumped tab shows the server text its replica last took, whatever its load's fields still say.
   const base = replicaReadingOf(t) === null ? undefined : replicaBase(t.id);
   if (base !== undefined) return base === null ? null : { version: base.version, epoch: base.epoch };
   if (t.authorityVersion != null) return { version: t.authorityVersion, epoch: t.authorityEpoch ?? null };
-  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id)) || sessionHeardQueries.some((heard) => heard(t.id) !== null)) {
-    return null;
-  }
+  if (isDocAttached(t) || docSavePausedQueries.some((q) => q(t.id))) return null;
   return { version: null, epoch: null };
 }
 
@@ -9597,13 +9432,12 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
   if (barrierRefusesTab(conflictDialog.tabId, byOp)) return;
   const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
-  const kind = conflictDialog.kind;
   const currentMtime = conflictDialog.currentMtime;
   const currentMtimeNs = conflictDialog.currentMtimeNs;
   const currentAuthorityVersion = conflictDialog.currentAuthorityVersion;
   const currentAuthorityEpoch = conflictDialog.currentAuthorityEpoch;
   const diskConflicted = conflictDialog.diskConflicted;
-  if (tabId && kind === "classic" && !diskConflicted) {
+  if (tabId && !diskConflicted) {
     const tab = liveFileTabById(tabId);
     if (tab) {
       notePersonWrite(tab.tabLifetimeId);
@@ -9612,10 +9446,6 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
   }
   dismissConflict();
   if (!tabId) return;
-  if (kind === "first_attach") {
-    chooseFirstAttachForTab(tabId, "overwrite", byOp);
-    return;
-  }
   const found = findFileTabById(tabId);
   if (!found) return;
   if (diskConflicted) {
@@ -9691,13 +9521,9 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 // tab holds at most one live session KIND, so consumers iterate in
 // registration order and the first non-classic answer wins.
 
-/// Save-funnel delegate: "saved" consumed the save (every local edit is confirmed and the authority flushed to disk); "degraded" and "classic" fall through to the PUT path below. "unresolved" keeps the buffer without starting a competing PUT. "refused" writes nothing either: the buffer is not the tab's to write, in any state of its session, and a session that is still the tab's has written on the save line why the file was not saved. "held" writes nothing: the session keeps the save and could not complete it, and has marked the tab unsaved with the reason on its save line (`withholdLiveSave`). "unproved" consumed the save as "saved" does, except that newer edits reached the authority before its flush answered, so the file is not proved to hold the tab's text.
+/// Save-funnel delegate: "saved" consumed the save (every local edit is confirmed and the authority flushed to disk); "degraded" and "classic" fall through to the PUT path below. "unresolved" keeps the buffer without starting a competing PUT. "refused" writes nothing either: the buffer is not the tab's to write, in any state of its session, and a session that is still the tab's has written on the save line why the file was not saved. "held" is a pump's answer for a Save it did not complete: nothing is written another way, and its reason is on the tab's save line. "unproved" consumed the save as "saved" does, except that newer edits reached the authority before its flush answered, so the file is not proved to hold the tab's text.
 ///
-/// A document session answers "saved", "refused", "held" or "classic",
-/// and "classic" only once it has stopped for good or was released: it is
-/// the tab's one writer until then, so it never hands a save to the PUT
-/// path while it lives. A drawing's session answers "degraded" and
-/// "unresolved" for a save its flush could not complete.
+/// A pump answers "saved", "unproved" or "held" for the tab it holds, and "classic" for any other; it never hands a save to the PUT path. A drawing's session answers "degraded" and "unresolved" for a save its flush could not complete.
 ///
 /// `beforeSave` is the caller's step for the turn a pump takes the Save: a pump's delegate runs it just before it hands the Save to its pump, so an edit it makes goes out in that Save's own exchange and not by a push ahead of it. Every other delegate ignores it.
 export type DocSaveDelegate = (
@@ -9706,32 +9532,6 @@ export type DocSaveDelegate = (
 ) => Promise<"saved" | "unproved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
-
-/// A push a document session sent at `path` that nothing answered before a
-/// rename took its tab from that path: the server session object it was sent
-/// to (`epoch`), the version of that object it can land at, and the text it
-/// makes of that version.
-export type PushLeftBehind = { path: string; epoch: string | null; version: number; sent: string };
-
-/// Record on `t`, which a rename is taking from its path, the push its
-/// session there left in doubt. The server object that push was sent to
-/// stays at that path and can still take it, whatever the session at the
-/// tab's next path hears: that session meets another object, whose first
-/// snapshot rightly ends the tab's own mark of the push, since the push
-/// cannot land there. A rename back meets the first object again, and the
-/// session that takes the tab there reads this record, so the tab does not
-/// send beside a push that can still land the edit that push carries. The
-/// tab names that object and version as its base while the push is in doubt.
-/// A push already recorded for a path the tab left earlier, which no session
-/// has judged since, is not recorded again for this one.
-function leavePushBehind(t: FileTab): void {
-  if (t.unresolvedLivePush !== true || t.lastLivePushText === undefined || t.authorityVersion == null) return;
-  const left: PushLeftBehind = { path: t.path, epoch: t.authorityEpoch ?? null, version: t.authorityVersion,
-    sent: t.lastLivePushText };
-  const others = (t.pushesLeftBehind ?? []).filter((p) => p.path !== left.path);
-  if (others.some((p) => p.epoch === left.epoch && p.version === left.version && p.sent === left.sent)) return;
-  t.pushesLeftBehind = [...others, left];
-}
 
 export const UNRESOLVED_LIVE_PUSH_REASON = "the previous live push has not been confirmed";
 
@@ -9743,8 +9543,7 @@ export function withholdUnresolvedLiveSave(t: FileTab): void {
   const live = liveFileTabById(t.id) ?? t;
   live.unresolvedLivePush = true;
   live.unresolvedLiveSave = true;
-  live.saveError = live.doc?.saveUnconfirmedReason ??
-    (live.saveError?.startsWith("Save unconfirmed:") ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON);
+  live.saveError = live.saveError?.startsWith("Save unconfirmed:") ? live.saveError : UNRESOLVED_LIVE_PUSH_REASON;
 }
 
 /// Mark a tab whose text the live session cannot say is written (a save it
@@ -9781,7 +9580,7 @@ export type UnsavedMarkEnd = "written" | "chosen" | "classic-save";
 /// the text that save did not write is written now. A line about a state
 /// that still holds stays, and a drawing keeps its line as it is. A chosen
 /// text or an accepted save leaves nothing to say.
-export function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
+function endUnsavedMark(t: FileTab, cause: UnsavedMarkEnd): void {
   t.unresolvedLiveSave = false;
   if (cause !== "written") {
     t.saveError = null;
@@ -9825,11 +9624,6 @@ export type LiveSessionKind = {
   /// that its file went while that move was on its way asks the server again
   /// where the session is still at a path under `source`.
   ownMoveEnded?: (source: string) => void;
-  /// The version and object `tabId`'s session last heard the server at, or
-  /// null where it holds the tab with nothing heard, or does not hold it. A
-  /// tab that names no version of its own has shown none of what its session
-  /// heard, so no resolution is sent for it (`chosenOnTab`).
-  heard?: (tabId: string) => ChosenOver | null;
   /// The disk side `tabId`'s session's conflict named, its file time and its
   /// name, while it holds one: its time null over a file that is gone;
   /// undefined with no conflict or none named. What Overwrite disk decides
@@ -9895,9 +9689,6 @@ export type LiveSessionKind = {
   /// scene, and keeps the scene and the conflict with the disk as its frames
   /// said them. An answer of false leaves the classic adoption standing.
   tookResolution: (tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean;
-  /// Optional first-document-attach choice handler. Only the owning
-  /// session kind answers; classic and scene conflicts use their paths.
-  firstAttachChoice?: (tabId: string, action: "reload" | "overwrite") => boolean;
   /// `tabId`'s buffer ended: a load put the file's text in it, or the tab
   /// closed. What a released session of the tab kept for a push of its own
   /// that the server had not written protects that buffer, and ends with it
@@ -9915,11 +9706,9 @@ const docTookDiskHooks: ((tabId: string) => void)[] = [];
 const keptPastReloadHooks: ((tabId: string) => boolean)[] = [];
 const docResolvingHooks: ((path: string, out: boolean) => void)[] = [];
 const ownMoveEndedHooks: ((source: string) => void)[] = [];
-const sessionHeardQueries: ((tabId: string) => ChosenOver | null)[] = [];
 const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
-const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
 const bufferEndedHooks: ((tabId: string) => void)[] = [];
 
 /// Tell the live-session kinds that `tabId`'s buffer ended
@@ -9942,11 +9731,9 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.keptPastReload) keptPastReloadHooks.push(kind.keptPastReload);
   if (kind.resolving) docResolvingHooks.push(kind.resolving);
   if (kind.ownMoveEnded) ownMoveEndedHooks.push(kind.ownMoveEnded);
-  if (kind.heard) sessionHeardQueries.push(kind.heard);
   if (kind.diskConflictAt) diskConflictQueries.push(kind.diskConflictAt);
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
-  if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
   if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
 }
 
@@ -10041,15 +9828,10 @@ function noteSessionRetake(tabId: string): void {
   sessionRetakeCounts[tabId] = untrack(() => sessionRetakes(tabId)) + 1;
 }
 
-/// True while the tab's mirrored status says a live session has a channel
-/// or is inside its first connect or reconnect grace, or holds a choice
-/// open. The external-change banner and the missing-file probe stay quiet
-/// in these states. It is not the whole of who owns the tab's saves:
-/// `isDocSavePaused` is, and also asks the session itself, whose answer
-/// covers `degraded`.
+/// True while the tab's mirrored status says a live session has a channel or is inside its first connect or reconnect grace. The external-change banner and the missing-file probe stay quiet in these states. It is not the whole of who owns the tab's saves: `isDocSavePaused` is, and also asks the session itself, whose answer covers `degraded`.
 export function isDocAttached(t: FileTab): boolean {
   const s = t.doc?.state;
-  return t.doc?.firstAttachChoice === true || s === "attached" || s === "connecting" || s === "reconnecting";
+  return s === "attached" || s === "connecting" || s === "reconnecting";
 }
 
 /// True when the classic autosave/PUT path must stay quiet for this tab:
@@ -10081,9 +9863,7 @@ function pumpedLoad(t: FileTab): boolean {
   return pumpBindingOf(t) !== null;
 }
 
-/// Mirror mutator for docSync's status/peers writes. Called from socket
-/// callbacks (never effects); deduped so keystroke-scale frame traffic
-/// does not wake reactive consumers spuriously.
+/// Mirror mutator for a drawing session's status and peers writes. Called from socket callbacks (never effects); deduped so frame traffic does not wake reactive consumers spuriously.
 export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
   const was = t.doc?.state;
   if (doc === null) {
@@ -10091,10 +9871,7 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
     settleRemovalHeard(t, false);
     return;
   }
-  if (t.doc && t.doc.state === doc.state && t.doc.peers === doc.peers &&
-      t.doc.firstAttachChoice === doc.firstAttachChoice &&
-      t.doc.choiceReason === doc.choiceReason && t.doc.answerTimedOut === doc.answerTimedOut &&
-      t.doc.saveUnconfirmedReason === doc.saveUnconfirmedReason) return;
+  if (t.doc && t.doc.state === doc.state && t.doc.peers === doc.peers) return;
   t.doc = doc;
   settleRemovalHeard(t, was !== "attached" && doc.state === "attached");
 }
@@ -10243,13 +10020,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // mine to answer, ask the next one", which a session that has stopped
   // owning saves also answers for a buffer the classic path may write.
   //
-  // A document session owns the tab's saves until it has stopped for
-  // good. A save it cannot complete is "held": nothing is written, the
-  // session has marked the tab unsaved and said why on the save line,
-  // and its own redial is what saves the text. It answers "classic" for
-  // a save that was waiting when it stopped or was released, which the
-  // path below then writes in this same call.
-  //
   // A drawing's flush failure degrades its session, stops its pump and
   // waits a finite time for any in-flight push. An unresolved result
   // retains the buffer and reason; a positive answer permits the classic
@@ -10287,7 +10057,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
           if (live !== null) withholdUnresolvedLiveSave(live);
           return null;
         }
-        if (r === "held") return null;
         if (r === "refused") return "refused";
         break;
       }
@@ -10313,26 +10082,11 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   if (live.loading) return null;
   // A save asked for before a close began refusing the tab's writes writes nothing once it refuses them. The request below is checked once more after its base is hashed, just before it goes out (`classicWriteAdmitted`).
   if (closeRefusesWrite(live, byOp)) return "held";
-  // The gate every classic write of a tab's text passes. A document
-  // session that has not stopped for good holds the save whatever its
-  // socket's state, and its delegate has answered for it above, so the
-  // gate holds for a document only past its session's end: a push whose
-  // outcome is unknown, or a mirror that still reads a choice open on a
-  // session that stopped. A drawing's session holds it while a
-  // dead-server outage is still being retried: a classic PUT would hit
-  // the same unreachable server, and the edits live in the buffer (and
-  // editorBuffer) for the reattach diff-push; a reachable degraded
-  // drawing may PUT only after its prior push has a known outcome.
+  // The gate every classic write of a tab's text passes. A drawing's session holds it while a dead-server outage is still being retried: a classic PUT would hit the same unreachable server, and the edits live in the buffer (and editorBuffer) for the reattach diff-push; a reachable degraded drawing may PUT only after its prior push has a known outcome. A push a session that ended left with no answer holds it too.
   //
-  // A hold says why on the save line and leaves the tab unsaved. The
-  // sentence is the one the session mirrored onto the tab for a save it
-  // has not confirmed. A session that mirrors no sentence, as a
-  // drawing's does, pauses with nothing said here.
+  // A push in doubt says why on the save line and leaves the tab unsaved. An outage's pause says nothing here.
   if (isDocSavePaused(live)) {
     if (live.unresolvedLivePush) withholdUnresolvedLiveSave(live);
-    else if (live.doc?.saveUnconfirmedReason !== undefined) {
-      withholdLiveSave(live, live.doc.saveUnconfirmedReason);
-    }
     return "paused";
   }
   // A drawing's buffer must parse: a source-mode typo would otherwise
@@ -10603,7 +10357,6 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         return null;
       }
       showConflict({
-        kind: "classic",
         tabId: live.id,
         path: live.path,
         currentMtime: data?.current_mtime ?? null,
@@ -10872,12 +10625,11 @@ function markFileMissing(t: FileTab): void {
   t.loading = false;
   t.fileMissing = {
     path: t.path,
-    fragment: missingFragment(t.content || t.saved),
+    // A pumped tab's text is its hub's alone: its saved text is its load's, which the file may have left long since.
+    fragment: missingFragment(pumpedLoad(t) ? t.content : t.content || t.saved),
   };
-  // An external-edit prompt has nothing left to ask of a file that is gone,
-  // and its Reload would empty the tab. A live session's first-attach choice
-  // is ended by the session itself when its file goes.
-  if (conflictDialog.open && conflictDialog.tabId === t.id && conflictDialog.kind === "classic") {
+  // An external-edit prompt has nothing left to ask of a file that is gone, and its Reload would empty the tab.
+  if (conflictDialog.open && conflictDialog.tabId === t.id) {
     dismissConflict();
   }
 }
@@ -13932,7 +13684,6 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     if (live.savedMtimeNs == null && live.savedMtime == null) {
       live.createOnly = true;
       showConflict({
-        kind: "classic",
         tabId,
         path,
         currentMtime: back.mtime ?? null,
@@ -14107,7 +13858,9 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
   let t = found.tab;
   const copyKept = replicaReadingOf(t) === null ? null : storeCopyNow(t.tabLifetimeId).stored;
   let keepsReplaced = false;
-  if (holdsOnlyCopyText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
+  // A pumped tab asks by its pump's reading alone, which reads unsaved while the pump holds a disk conflict or anything unsettled (`holdsOnlyCopyText`): the conflict flag its load left on the tab can be stale, and no live session answers for it.
+  const asks = holdsOnlyCopyText(t) || (replicaReadingOf(t) === null && (t.diskConflicted === true || isDocUnflushed(t.id)));
+  if (asks) {
     const choice = diskQuestion(t, byOp);
     const throughSession = sessionReloads(t);
     const editsAtQuestion = localEditRevision(t.tabLifetimeId);
@@ -14316,11 +14069,11 @@ export async function overwriteDiskConflict(tabId: string, byOp?: string): Promi
   await askOverwriteDisk(found.tab, DOC_DISK_CONFLICT_BODY, diskQuestion(found.tab, byOp));
 }
 
-/// Whether Overwrite disk can decide `t`'s disk conflict: a pumped tab's by its pump's reading alone, while that pump still holds the server's session at the path (`sessionReloads`), since the flag a load or a resolution's answer leaves on the tab can be stale; any other tab's by its own flag, outside a first-attach choice.
+/// Whether Overwrite disk can decide `t`'s disk conflict: a pumped tab's by its pump's reading alone, while that pump still holds the server's session at the path (`sessionReloads`), since the flag a load or a resolution's answer leaves on the tab can be stale; any other tab's by its own flag.
 function overwritesDisk(t: FileTab): boolean {
   const reading = replicaReadingOf(t);
   if (reading !== null) return reading.conflict && sessionReloads(t);
-  return t.diskConflicted === true && !t.doc?.firstAttachChoice;
+  return t.diskConflicted === true;
 }
 
 /// Ask Overwrite disk's question with `message` and, on yes, send it, naming
@@ -14467,17 +14220,11 @@ export function rekeyTabsForRename(from: string, to: string): void {
       if (t.kind !== "file") continue;
       const before = t.path;
       if (t.path === from) {
-        // The doc session is keyed to the old path server-side; detach
-        // now and let the acquire effect re-attach under the new path. The
-        // session is told the tab leaves its path: text the server took and
-        // has not written stays with the object at that path, and the file
-        // that moved may never hold it.
+        // What holds the tab live is keyed to the old path server-side: it is released at once and told the tab leaves its path, since text the server took and has not written stays with the object at that path, and the file that moved may never hold it.
         releaseDocSessionForTab(t.id, true, true);
-        leavePushBehind(t);
         t.path = to;
       } else if (t.path.startsWith(dirPrefix)) {
         releaseDocSessionForTab(t.id, true, true);
-        leavePushBehind(t);
         t.path = newDirPrefix + t.path.slice(dirPrefix.length);
       } else {
         continue;
@@ -14560,7 +14307,6 @@ registerRecoveryHost({
     const pumped = pumpedTabRisks(t);
     if (pumped !== null) return pumped.length > 0;
     return (t.saved !== undefined && holdsOnlyCopyText(t)) ||
-      t.doc?.firstAttachChoice === true ||
       t.unresolvedLivePush === true ||
       isLocalUnflushed(t.id) ||
       saveInFlightOrFailed(t) ||

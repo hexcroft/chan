@@ -3,7 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
-  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
+  import { conflictDialog, DOC_SAVE_SENTENCES, formatSaveErrorLine, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -83,7 +83,6 @@
     saveMissingTabHere,
     saveGoneDraftAsNewDraft,
     closeTab,
-    chooseFirstAttachForTab,
     exportReplicaCopy,
     offerReplicaCopy,
     replicaCopyGrounds,
@@ -100,8 +99,6 @@
     type ReplicaSaveHere,
     type SaveHereProbe,
     type ShownQuestion,
-    DOC_OVERWRITE_READ_ONLY,
-    tabSendsNothing,
     dismissExternalChange,
     flipHybrid,
     forceReloadFromDisk,
@@ -584,15 +581,9 @@
     sourceRef?.remeasure();
   });
 
-  // Recovery copies are written, proved and removed for the tab's lifetime
-  // by recoveryCopies.svelte.ts, whether this body is mounted or not. Here
-  // the tab shows what they say: a warning while its copy is not kept, what
-  // the first-attach choice says of a copy, and the copies other page loads
-  // left for its path, this release's first (recoveryOffers.svelte.ts), then
-  // an earlier release's entry (editorBuffer.ts).
+  // Recovery copies are written, proved and removed for the tab's lifetime by recoveryCopies.svelte.ts, whether this body is mounted or not. Here the tab shows what they say: a warning while its copy is not kept, and the copies other page loads left for its path, this release's first (recoveryOffers.svelte.ts), then an earlier release's entry (editorBuffer.ts).
   const copy = $derived(copyStatus(tab.tabLifetimeId));
   const copyWarning = $derived(copy.needed && copy.failure !== null ? COPY_FAILURE_SENTENCES[copy.failure] : null);
-  const recoveryUnavailable = $derived(tab.doc?.firstAttachChoice === true && !copy.proved);
 
   /// The text the tab knows its file to hold, which an earlier release's entry is compared with. A pumped tab's is the server's text its replica last took, read again as its pump's reading moves: it changes when the server confirms or brings text, never at a keystroke, and is null while the replica holds none. Any other tab's is its saved text.
   const fileText = $derived.by(() => (replicaReadingOf(tab) === null ? tab.saved : (replicaSynced(tab.id) ?? null)));
@@ -1067,9 +1058,9 @@
   const notSaved = $derived(
     replicaReading !== null
       ? replicaNotSaved(replicaReading)
-      : tab.diskConflicted && !tab.doc?.firstAttachChoice
+      : tab.diskConflicted
         ? DOC_SAVE_SENTENCES.diskConflict
-        : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
+        : conflictDialog.open && conflictDialog.tabId === tab.id
           ? DOC_SAVE_SENTENCES.classicRefusal
           : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
@@ -1996,36 +1987,7 @@
       </button>
     </div>
   {/if}
-  {#if !pumped && tab.doc?.firstAttachChoice}
-    <div class="recovery-banner" role="alert">
-      <span class="recovery-banner-text">
-        {DOC_CHOICE_COPY[tab.doc.choiceReason ?? "first_attach"].banner}
-        {#if recoveryUnavailable}<span>{DOC_RECOVERY_UNAVAILABLE}</span>{/if}
-      </span>
-      <button
-        type="button"
-        class="recovery-banner-btn recovery-banner-restore"
-        onclick={() => chooseFirstAttachForTab(tab.id, "reload")}
-      >
-        Use server text (discard this tab's edits)
-      </button>
-      <button
-        type="button"
-        class="recovery-banner-btn"
-        disabled={tabSendsNothing(tab)}
-        title={tabSendsNothing(tab) ? DOC_OVERWRITE_READ_ONLY : ""}
-        onclick={() => chooseFirstAttachForTab(tab.id, "overwrite")}
-      >
-        Overwrite server text (revert others' edits)
-      </button>
-    </div>
-  {/if}
-  {#if !pumped && tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
-    <div class="recovery-banner" role="alert">
-      <span class="recovery-banner-text">The server has not answered yet. Your text is still in this tab. Reconnecting...</span>
-    </div>
-  {/if}
-  {#if !pumped && tab.diskConflicted && !tab.doc?.firstAttachChoice}
+  {#if !pumped && tab.diskConflicted}
     <!-- The live session's authority and an external disk write both
          changed the same region: the server paused flushing and holds
          both sides. Not dismissable -- the divergence is real until

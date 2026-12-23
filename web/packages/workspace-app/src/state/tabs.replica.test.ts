@@ -303,7 +303,7 @@ describe("a conflict's answer over a tab with no hub", () => {
     await prepare();
     const before = tabDocFor(TAB);
     Object.assign(conflictDialog, {
-      open: true, kind: "classic", tabId: TAB, path: PATH, currentMtime: 1, currentMtimeNs: "100",
+      open: true, tabId: TAB, path: PATH, currentMtime: 1, currentMtimeNs: "100",
       currentAuthorityVersion: 3, currentAuthorityEpoch: "object-1", diskConflicted: true,
     });
     vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));

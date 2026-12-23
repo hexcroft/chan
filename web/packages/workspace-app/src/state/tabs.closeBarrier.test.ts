@@ -19,7 +19,6 @@ import {
   adoptCrossWindowTab,
   broadcastTerminalInput,
   cancelPaneMode,
-  chooseFirstAttachForTab,
   clearRecentlyClosedTabsForTest,
   closePane,
   closeTab,
@@ -48,7 +47,6 @@ import {
   paneTabs,
   reattachTerminalInPane,
   reconcileLayout,
-  registerLiveSessionKind,
   registerPendingEditFlush,
   registerTerminalInputSink,
   reloadChangedOnDisk,
@@ -59,7 +57,6 @@ import {
   saveTab,
   setTerminalBroadcastEnabled,
   setTerminalBroadcastTarget,
-  showFirstAttachConflict,
   splitPane,
   stripTabTrailingWhitespace,
   type FileTab,
@@ -69,21 +66,13 @@ import {
 } from "./tabs.svelte";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 
-/// The first-attach answers the live session kind is asked for, by tab.
-const firstAttachAnswers: string[] = [];
-registerLiveSessionKind({
-  save: async () => "classic",
-  release: () => {},
-  savePaused: () => false,
-  unflushed: () => false,
-  fallbackSaved: () => {},
-  tookDisk: () => {},
-  tookResolution: () => false,
-  firstAttachChoice: (tabId, action) => {
-    firstAttachAnswers.push(`${tabId}:${action}`);
-    return true;
-  },
-});
+/// Opens the conflict dialog over `tabId` as a refused classic save leaves it.
+function classicConflict(tabId: string): void {
+  Object.assign(conflictDialog, {
+    open: true, tabId, path: readTab(tabId)!.path, currentMtime: 2, currentMtimeNs: "2000000000",
+    currentAuthorityVersion: null, currentAuthorityEpoch: null, diskConflicted: false,
+  });
+}
 
 const PANE_A = "pane-a";
 const PANE_B = "pane-b";
@@ -133,14 +122,13 @@ const targets = (lifetimes: string[], panes: string[] = []): BarrierScope => ({
 const outside = () => targets([lifetime("tab-c")], [PANE_C]);
 
 /// What a refused entry point must leave as it was: every pane's tabs in
-/// order with its active tab, every file tab's text, the dialogs, and the
-/// first-attach answers.
+/// order with its active tab, every file tab's text, and the dialogs.
 function snapshot(): string {
   const panes = Object.values(layout.nodes)
     .filter((n): n is LeafNode => n.kind === "leaf")
     .map((n) => ({ id: n.id, active: n.activeTabId, tabs: n.tabs.map((t) => (t.kind === "file" ? `${t.id}=${t.content}` : t.id)) }))
     .sort((x, y) => (x.id < y.id ? -1 : 1));
-  return JSON.stringify({ panes, conflict: conflictDialog.open, confirm: confirmState.open, answers: firstAttachAnswers });
+  return JSON.stringify({ panes, conflict: conflictDialog.open, confirm: confirmState.open });
 }
 
 /// One entry point: what it is set up with, the barrier that covers what it
@@ -212,23 +200,23 @@ const entryPoints: EntryPoint[] = [
     name: "reloadConflictedTab",
     nothing: undefined,
     setup: () => {
-      threePanes();
-      showFirstAttachConflict(readTab("tab-a")!);
+      threePanes({ a: { content: "edited" } });
+      classicConflict("tab-a");
     },
     covering: () => targets([lifetime("tab-a")]),
     call: (byOp) => reloadConflictedTab(byOp),
-    acted: () => !conflictDialog.open && firstAttachAnswers.includes("tab-a:reload"),
+    acted: () => !conflictDialog.open && readStream.mock.calls.length > 0,
   },
   {
     name: "overwriteConflictedTab",
     nothing: undefined,
     setup: () => {
-      threePanes();
-      showFirstAttachConflict(readTab("tab-a")!);
+      threePanes({ a: { content: "edited" } });
+      classicConflict("tab-a");
     },
     covering: () => targets([lifetime("tab-a")]),
     call: (byOp) => overwriteConflictedTab(byOp),
-    acted: () => !conflictDialog.open && firstAttachAnswers.includes("tab-a:overwrite"),
+    acted: () => !conflictDialog.open && write.mock.calls.length > 0,
   },
   {
     name: "overwriteDiskConflict",
@@ -240,13 +228,6 @@ const entryPoints: EntryPoint[] = [
       void overwriteDiskConflict("tab-a", byOp);
     },
     acted: () => confirmState.open,
-  },
-  {
-    name: "chooseFirstAttachForTab",
-    nothing: undefined,
-    covering: () => targets([lifetime("tab-a")]),
-    call: (byOp) => chooseFirstAttachForTab("tab-a", "reload", byOp),
-    acted: () => firstAttachAnswers.includes("tab-a:reload"),
   },
   {
     name: "saveTab",
@@ -416,7 +397,6 @@ const entryPoints: EntryPoint[] = [
 
 beforeEach(() => {
   localStorage.setItem("chan.docsync", "0");
-  firstAttachAnswers.length = 0;
   readStream = vi.spyOn(api, "readStream").mockImplementation(async (path) => disk(path));
   write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
   threePanes();

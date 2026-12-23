@@ -85,7 +85,6 @@ import {
   reloadTabFromDisk,
   saveTab,
   setTabContentByPerson,
-  type DocTabState,
 } from "../state/tabs.svelte";
 
 class TestResizeObserver {
@@ -1137,22 +1136,14 @@ describe("the save line of a pumped tab", () => {
 });
 
 describe("the legacy banners of a pumped tab", () => {
-  test("the changed-on-disk banner and the legacy session's banners never show", async () => {
+  test("the changed-on-disk banner never shows", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
     // A reload over edits the server has not confirmed installs nothing and marks the file changed.
     await load(TAB, "disk text\n");
     await settle();
-    const changed = { flag: readTab(TAB)!.externalChange, banners: shown(target) };
-    // Each legacy state on its own: a first-attach choice hides the others' banners by itself, and an attached state hides the changed-on-disk one.
-    readTab(TAB)!.doc = { state: "degraded", answerTimedOut: true, peers: 0 } satisfies DocTabState;
-    await settle();
-    const timedOut = shown(target);
-    readTab(TAB)!.doc = { state: "degraded", firstAttachChoice: true, peers: 0 } satisfies DocTabState;
-    await settle();
 
-    expect({ changed, timedOut, firstAttach: shown(target) })
-      .toEqual({ changed: { flag: true, banners: [] }, timedOut: [], firstAttach: [] });
+    expect({ flag: readTab(TAB)!.externalChange, banners: shown(target) }).toEqual({ flag: true, banners: [] });
   });
 });
 

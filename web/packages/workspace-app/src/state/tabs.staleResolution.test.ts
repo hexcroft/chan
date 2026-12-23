@@ -64,7 +64,7 @@ function conflicted(kind: Kind): FileTab {
 /// naming version 3 of the kind's object.
 function dialogFor(kind: Kind): void {
   Object.assign(conflictDialog, {
-    open: true, kind: "classic", tabId: TAB, path: KINDS[kind].path, currentMtime: 1, currentMtimeNs: "100",
+    open: true, tabId: TAB, path: KINDS[kind].path, currentMtime: 1, currentMtimeNs: "100",
     currentAuthorityVersion: 3, currentAuthorityEpoch: KINDS[kind].epoch, diskConflicted: true,
   });
 }

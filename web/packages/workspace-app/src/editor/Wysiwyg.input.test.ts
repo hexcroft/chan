@@ -17,7 +17,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { installEditorDom, settle } from "../__tests__/wysiwyg";
 import { createMirror, mirrored, type Mirror } from "../state/replica/mirror";
 import { loadReplica } from "../state/replica/replica";
-import { externalValue, sessionChange } from "./base";
+import { externalValue } from "./base";
 import type { FindAdapter } from "./find";
 import Source from "./Source.svelte";
 import Wysiwyg from "./Wysiwyg.svelte";
@@ -451,7 +451,6 @@ describe.each(EDITORS)("%s", (_name, component) => {
     test.each([
       ["a peer update (Transaction.remote)", Transaction.remote.of(true)],
       ["the bound value applied from outside (externalValue)", externalValue.of(true)],
-      ["a live session's own change (sessionChange)", sessionChange.of(true)],
       ["a hub's change (mirrored)", mirrored.of(true)],
     ] as const)("is not called for %s", async (_what, annotation) => {
       const onLocalEdit = vi.fn();

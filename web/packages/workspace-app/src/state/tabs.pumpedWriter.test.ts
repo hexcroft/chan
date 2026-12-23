@@ -13,7 +13,7 @@ import "./docSyncReplica.svelte";
 import "./closePreflight.svelte";
 import { diskState, flushFrame, hello, peer, resume } from "../__tests__/replicaPump";
 import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
-import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
+import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
@@ -29,6 +29,7 @@ import {
   forceReloadFromDisk,
   holdClassicWrites,
   holdsUnsavedText,
+  markTabFileMissing,
   refreshTabFromDisk,
   releaseClassicWrites,
   saveTab,
@@ -214,6 +215,39 @@ describe("Reload from disk of a pumped tab whose disk write the server failed", 
   });
 });
 
+describe("a pumped tab marked as missing its file", () => {
+  test("names no text to look for once the person emptied it, whatever its load read", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello there\n");
+    expect(pumpBindingOf(readTab(TAB)!), "the load bound a pump").not.toBeNull();
+    goLive();
+    await turns();
+    vi.spyOn(api, "search").mockResolvedValue([]);
+    await edit("");
+    land();
+    await turns();
+    const before = { text: readTab(TAB)!.content, loaded: readTab(TAB)!.saved };
+
+    markTabFileMissing(TAB);
+
+    expect({ before, missing: readTab(TAB)!.fileMissing }).toEqual({
+      before: { text: "", loaded: "hello there\n" },
+      missing: { path: PATH, fragment: null },
+    });
+  });
+});
+
+describe("a classic tab marked as missing its file", () => {
+  test("names its saved text to look for where the person emptied it (control)", () => {
+    resetLayout([fileTab({ id: TAB, path: PATH, content: "", saved: "hello there\n" })]);
+    vi.spyOn(api, "search").mockResolvedValue([]);
+
+    markTabFileMissing(TAB);
+
+    expect(readTab(TAB)!.fileMissing).toEqual({ path: PATH, fragment: "hello there" });
+  });
+});
+
 describe("a watcher's word that the file changed", () => {
   test("raises no changed-on-disk state on a pumped tab, whose server brings the change, and raises a classic tab's", async () => {
     await bothKinds();
@@ -291,9 +325,11 @@ describe("a Reload of a pumped tab whose read is out", () => {
 });
 
 describe("Reload from disk of a pumped tab, through the resolve route", () => {
-  /// A pumped tab whose load read a disk conflict, with its Reload from disk agreed to and its request out: `answer` ends the request.
+  /// A pumped tab whose load read a disk conflict and whose pump holds it, with its Reload from disk agreed to and its request out: `answer` ends the request.
   async function reloadOut(): Promise<{ done: Promise<void>; answer(r: FileResponse): void }> {
     await pumped({ disk_conflicted: true, conflict_disk_mtime_ns: "200", conflict_disk_side: "side@200" });
+    lastDocSocket().deliver({ type: "conflict", active: true, disk_mtime_ns: "200", disk_side: "side@200" });
+    await turns();
     let finish: (r: FileResponse) => void = () => {};
     const resolve = vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => new Promise((done) => (finish = done)));
     const done = forceReloadFromDisk(TAB);
@@ -341,8 +377,8 @@ describe("Reload from disk of a pumped tab, through the resolve route", () => {
     out.answer(answer(PATH, "", { disk_conflicted: false, authority_version: 2 }));
     await out.done;
     await turns();
-    // The pump attaches again and takes what the server holds now: the empty text.
-    lastDocSocket().deliver(hello(), resume(1, L1), peer(6, { from: 0, to: 6 }, 1));
+    // The pump attaches again and takes what the server holds now: its conflict over, and the empty text.
+    lastDocSocket().deliver(hello(), resume(1, L1), ...diskState(), peer(6, { from: 0, to: 6 }, 1));
     await turns();
     const t = readTab(TAB)!;
     const emptied = { content: t.content, unsaved: holdsUnsavedText(t), openedEmpty: t.openedEmpty };

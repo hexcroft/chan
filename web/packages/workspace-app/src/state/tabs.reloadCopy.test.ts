@@ -553,7 +553,7 @@ describe("the write conflict's Reload over classic unsaved text", () => {
     await load(TAB, "hello\n");
     if (page === "opted in since") localStorage.removeItem("chan.docsync");
     await edit("classic unsaved\n");
-    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: TAB, path: PATH, diskConflicted: false });
+    Object.assign(conflictDialog, { open: true, tabId: TAB, path: PATH, diskConflicted: false });
     vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, DISK));
     await reloadConflictedTab();
     await settle();

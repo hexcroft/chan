@@ -245,9 +245,9 @@ async function proved(text = "unsaved one", options: PageOptions = {}): Promise<
 // ---------------------------------------------------------------------------
 
 describe("writes", () => {
-  test("a first-attach choice whose text equals the saved text is needed, written and stored", async () => {
+  test("a push in doubt whose text equals the saved text is needed, written and stored", async () => {
     const p = await load();
-    seat(p, { doc: { state: "attached", peers: 0, firstAttachChoice: true } });
+    seat(p, { unresolvedLivePush: true });
     await settle(p);
     vi.advanceTimersByTime(500);
     await settle(p);

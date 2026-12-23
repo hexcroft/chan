@@ -3,8 +3,7 @@
 // FileEditorTab saying what its recovery copy is, mounted over the in-memory
 // demo workspace with the registry and the offers installed as the app root
 // installs them: the warning a copy that is not kept shows on its own,
-// whatever else the tab shows; the first-attach banner's sentence while no
-// stored copy proves the tab's text; and the banner that offers another page
+// whatever else the tab shows; and the banner that offers another page
 // load's copy, with Restore and Discard acting on it.
 //
 // A live-synced tab says a copy that is not kept on the same warning line, beside its own banner, and a copy that is kept never makes its edits read saved.
@@ -69,7 +68,6 @@ const PANE = "recovery-pane";
 const PATH = "notes/plan.md";
 const DISK = "# Plan\n";
 const QUOTA = "Recovery copy not kept: this device's storage is full.";
-const NO_COPY = "No recovery copy is available.";
 
 const mounted: Array<Record<string, unknown>> = [];
 const stops: Array<() => void> = [];
@@ -223,58 +221,17 @@ describe("a live-synced tab whose edit the server could not record", () => {
     refuse = true;
     storeCopyNow(tab.tabLifetimeId);
     flushSync();
-    const refused = { banner: target.querySelector(".recovery-banner") !== null, warning: warning(target), noCopy: target.textContent!.includes(NO_COPY) };
+    const refused = { banner: target.querySelector(".recovery-banner") !== null, warning: warning(target) };
     refuse = false;
     const kept = storeCopyNow(tab.tabLifetimeId);
     flushSync();
 
     expect({ refused, kept: kept.stored, warning: warning(target), banner: target.querySelector(".recovery-banner") !== null, unsaved: holdsUnsavedText(tab) }).toEqual({
-      refused: { banner: true, warning: { text: QUOTA, role: "status", inToolbar: false }, noCopy: false },
+      refused: { banner: true, warning: { text: QUOTA, role: "status", inToolbar: false } },
       kept: true,
       warning: null,
       banner: true,
       unsaved: true,
-    });
-  });
-});
-
-describe("the first-attach banner", () => {
-  const held = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } as const;
-
-  test("says no recovery copy is available while the workspace root has not arrived, and stops once storeCopyNow proves the copy", async () => {
-    install();
-    const root = workspace.info;
-    workspace.info = null;
-    const { target, tab } = await host(fileTab({ id: "c1", path: PATH, content: "local text", saved: DISK, doc: { ...held } }));
-    const pending = { sentence: target.textContent!.includes(NO_COPY), status: copyStatus(tab.tabLifetimeId) };
-    workspace.info = root;
-    const proved = storeCopyNow(tab.tabLifetimeId);
-    flushSync();
-
-    expect({
-      pending: { sentence: pending.sentence, needed: pending.status.needed, proved: pending.status.proved, pending: pending.status.pending, failure: pending.status.failure },
-      proved: proved.stored,
-      sentence: target.textContent!.includes(NO_COPY),
-    }).toEqual({
-      pending: { sentence: true, needed: true, proved: false, pending: true, failure: null },
-      proved: true,
-      sentence: false,
-    });
-  });
-
-  test("says so while the store refuses the copy, beside the warning, and stops once a write is kept", async () => {
-    install();
-    refuse = true;
-    const { target, tab } = await host(fileTab({ id: "c1", path: PATH, content: DISK, saved: DISK, doc: { ...held } }));
-    storeCopyNow(tab.tabLifetimeId);
-    flushSync();
-    const refused = { sentence: target.textContent!.includes(NO_COPY), warning: warning(target)?.text };
-    refuse = false;
-    storeCopyNow(tab.tabLifetimeId);
-    flushSync();
-
-    expect({ refused, sentence: target.textContent!.includes(NO_COPY), warning: warning(target) }).toEqual({
-      refused: { sentence: true, warning: QUOTA }, sentence: false, warning: null,
     });
   });
 });

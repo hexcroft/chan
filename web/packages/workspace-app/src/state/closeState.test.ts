@@ -116,7 +116,6 @@ describe("what puts a tab with no live session at risk", () => {
       "unsaved-text",
       "save",
     ]],
-    ["a first-attach question it shows", { doc: { state: "attached", peers: 0, firstAttachChoice: true } }, ["first-attach"]],
     ["a push of its text in doubt", { unresolvedLivePush: true }, ["unresolved-push"]],
   ])("%s keeps it at risk, and its copy needed", (_name, partial, reasons) => {
     install();

@@ -56,8 +56,6 @@ export type RiskReason =
   /// on the tab's live session is not one: the session's terms below say
   /// what it has not settled.
   | "save"
-  /// A first attach asks the person which text to keep.
-  | "first-attach"
   /// A push of its text whose outcome is not known.
   | "unresolved-push"
   /// With no live session for it: a change of this window's no file is
@@ -113,7 +111,6 @@ function reasonsBesideInput(tab: FileTab): RiskReason[] {
     if (holdsUncheckedFileText(tab)) out.push("unchecked-file");
   }
   if (saveInFlightOrFailed(tab)) out.push("save");
-  if (tab.doc?.firstAttachChoice === true) out.push("first-attach");
   const scene = sceneSessionForClose(tab.id)?.closeReading();
   // A released drawing session no longer reads the tab's mark of a push in
   // doubt, so the tab's own mark is read beside it.

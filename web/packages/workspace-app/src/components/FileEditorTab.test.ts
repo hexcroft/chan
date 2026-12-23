@@ -11,7 +11,6 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
-import ConflictModal from "./ConflictModal.svelte";
 import Pane from "./Pane.svelte";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -21,7 +20,7 @@ import { demoSocketFactory } from "../demo/socket";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
-import { COPY_FAILURE_SENTENCES, copyStatus, isOwnCopyId, storeAllCopiesNow } from "../state/recoveryCopies.svelte";
+import { copyStatus, isOwnCopyId, storeAllCopiesNow } from "../state/recoveryCopies.svelte";
 import { installRecovery, storedCopies, storedCopyText } from "../__tests__/recoveryStorage";
 import { loadLockName } from "../state/editorLiveness";
 import { settleLocks } from "../__tests__/fakeLocks";
@@ -69,7 +68,6 @@ import {
   reloadTabFromDisk,
   saveTab,
   scheduleAutosave,
-  showFirstAttachConflict,
   setMode,
   setTabContent,
   type FileTab,
@@ -3013,13 +3011,13 @@ describe("the not-saved line", () => {
   test("keeps the editor and unsaved line when a live push has no answer", async () => {
     const tab = seat(fileTab({
       id: "not-saved-3",
-      saveError: "Save unconfirmed: checking whether the last sent edits reached the server.",
+      saveError: "Save unconfirmed: live editing stopped before the server confirmed the last edits. Your text is still in this tab.",
       unresolvedLivePush: true,
       unresolvedLiveSave: true,
     }));
     const { target } = await render(tab);
     expect({ line: line(target), editor: target.querySelector(".cm-content") !== null }).toEqual({
-      line: "Save unconfirmed: checking whether the last sent edits reached the server.",
+      line: "Save unconfirmed: live editing stopped before the server confirmed the last edits. Your text is still in this tab.",
       editor: true,
     });
   });
@@ -3460,16 +3458,13 @@ describe("recovery copies of two tabs of one file", () => {
     });
   });
 
-  test.each(["choice", "unresolved-save"] as const)("a %s hold keeps a copy even when the editor equals its saved text", async (hold) => {
+  test("an unresolved-save hold keeps a copy even when the editor equals its saved text", async () => {
     const { dirty, clean } = await siblings();
-    flushSync(() => {
-      if (hold === "choice") dirty.doc = { state: "attached", peers: 0, firstAttachChoice: true };
-      else dirty.unresolvedLiveSave = true;
-    });
+    flushSync(() => { dirty.unresolvedLiveSave = true; });
     expect(copies(dirty.path), "the held tab has a recovery copy").toEqual([DOC]);
     flushSync(() => { clean.content = clean.saved = "peer saved text"; });
     expect(copies(dirty.path), "the clean sibling cannot clear the hold").toEqual([DOC]);
-    flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
+    flushSync(() => { dirty.unresolvedLiveSave = false; });
     expect(copies(dirty.path), "the hold ended clean").toEqual([]);
   });
 
@@ -3497,21 +3492,21 @@ describe("recovery copies of two tabs of one file", () => {
     });
   });
 
-  const NO_COPY = "No recovery copy is available.";
   /// The copies stored for `path` as the debounce left them, sorted.
   const entry = (path: string) => storedCopies(path).map((c) => c.text).sort();
+  /// The tab's unsaved mark stands: a save of it was withheld.
   const hold = (tab: FileTab) => {
-    tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "unconfirmed" };
+    tab.unresolvedLiveSave = true;
   };
 
   test("a held tab, then the other tab of the file is unsaved long enough to store its copy and becomes clean: the held text stays stored", async () => {
-    const { dirty: a, clean: b, owner } = await siblings();
+    const { dirty: a, clean: b } = await siblings();
     vi.useFakeTimers();
     try {
       flushSync(() => { a.content = "held text"; hold(a); });
       await tick();
       await vi.advanceTimersByTimeAsync(600);
-      const atHold = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY) };
+      const atHold = { entry: entry(a.path) };
       flushSync(() => { b.content = "typed in the other pane"; });
       await tick();
       await vi.advanceTimersByTimeAsync(600);
@@ -3519,10 +3514,10 @@ describe("recovery copies of two tabs of one file", () => {
       flushSync(() => { b.saved = b.content; });
       await tick();
       await vi.advanceTimersByTimeAsync(3000);
-      const end = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY), held: a.doc?.firstAttachChoice === true, text: a.content };
-      expect({ atHold, bothUnsaved, end }).toEqual({ atHold: { entry: ["held text"], warned: false },
+      const end = { entry: entry(a.path), held: a.unresolvedLiveSave === true, text: a.content };
+      expect({ atHold, bothUnsaved, end }).toEqual({ atHold: { entry: ["held text"] },
         bothUnsaved: ["held text", "typed in the other pane"],
-        end: { entry: ["held text"], warned: false, held: true, text: "held text" } });
+        end: { entry: ["held text"], held: true, text: "held text" } });
     } finally { vi.useRealTimers(); }
   });
 
@@ -3572,7 +3567,7 @@ describe("recovery copies of two tabs of one file", () => {
       flushSync(() => { a.content = "held text"; hold(a); });
       await tick(); await vi.advanceTimersByTimeAsync(600);
       const both = entry(a.path);
-      flushSync(() => { a.content = "server"; a.saved = "server"; a.doc = { state: "attached", peers: 0, firstAttachChoice: false }; });
+      flushSync(() => { a.content = "server"; a.saved = "server"; a.unresolvedLiveSave = false; });
       await tick(); await vi.advanceTimersByTimeAsync(3000);
       expect({ both, end: entry(a.path), stillUnsaved: b.content !== b.saved }).toEqual({
         both: ["held text", "unsaved in the other pane"], end: ["unsaved in the other pane"], stillUnsaved: true,
@@ -3583,73 +3578,15 @@ describe("recovery copies of two tabs of one file", () => {
 });
 
 
-describe("document save notices", () => {
+describe("a complete save sentence", () => {
   withRecovery();
   beforeEach(() => { localStorage.setItem("chan.docsync", "0"); });
 
-  test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
-    const tab = seat(fileTab({ content: "base", saved: "base" }));
+  test("shows whole on the save line and goes with its state", async () => {
+    const tab = seat(fileTab({ unresolvedLiveSave: true, saveError: "Save unconfirmed: waiting for the server to write the document to disk." }));
     const { target } = await render(tab);
-    vi.useFakeTimers();
-    try {
-      if (fail) vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
-      flushSync(() => {
-        tab.content = "local";
-        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
-      });
-      await tick();
-      expect(target.textContent).toContain("Your text differs from the server text. Automatic saving is paused.");
-      expect(target.textContent).not.toContain("Save confirmation is missing.");
-      expect(target.textContent).toContain("No recovery copy is available.");
-      await vi.advanceTimersByTimeAsync(600);
-      expect(storedCopyText(tab.path)).toBe(fail ? null : "local");
-      expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
-      expect(target.querySelector(".copy-warning")?.textContent ?? null, "a copy not kept says why").toBe(fail ? COPY_FAILURE_SENTENCES.quota : null);
-      flushSync(() => { tab.doc!.firstAttachChoice = false; });
-      expect(target.textContent).not.toContain("No recovery copy is available.");
-      expect(target.textContent).not.toContain("Your text differs from the server text.");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  test("a slow store clears both copy warnings after its write", async () => {
-    const modal = document.createElement("div");
-    document.body.append(modal);
-    mounted.push(mount(ConflictModal, { target: modal }));
-    const tab = seat(fileTab({ content: "base", saved: "base" }));
-    const { target } = await render(tab);
-    vi.useFakeTimers();
-    try {
-      const setItem = Storage.prototype.setItem;
-      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
-        // Model a busy page between the notice and the copy's store.
-        if (key.startsWith("chan:recovery:")) vi.advanceTimersByTime(20);
-        return setItem.call(this, key, value);
-      });
-      flushSync(() => {
-        tab.content = "local";
-        tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" };
-        showFirstAttachConflict(tab);
-      });
-      await tick();
-      for (const surface of [target, modal]) expect(surface.textContent).toContain("No recovery copy is available.");
-      await vi.advanceTimersByTimeAsync(600);
-      expect(storedCopyText(tab.path)).toBe("local");
-      expect([target, modal].map(surface => surface.textContent?.includes("No recovery copy is available."))).toEqual([false, false]);
-    } finally {
-      dismissConflict();
-      vi.useRealTimers();
-    }
-  });
-
-  test("the silence banner and complete save sentence disappear with their state", async () => {
-    const tab = seat(fileTab({ unresolvedLiveSave: true, saveError: "Save unconfirmed: reconnecting after the server did not answer.", doc: { state: "degraded", peers: 0, answerTimedOut: true } }));
-    const { target } = await render(tab);
-    expect(target.textContent).toContain("The server has not answered yet. Your text is still in this tab. Reconnecting...");
-    expect(target.querySelector(".editor-toolbar .error")?.textContent).toBe("Save unconfirmed: reconnecting after the server did not answer.");
-    tab.doc!.answerTimedOut = false; tab.unresolvedLiveSave = false; tab.saveError = null; await settle();
-    expect(target.textContent).not.toContain("The server has not answered yet.");
+    expect(target.querySelector(".editor-toolbar .error")?.textContent).toBe("Save unconfirmed: waiting for the server to write the document to disk.");
+    tab.unresolvedLiveSave = false; tab.saveError = null; await settle();
     expect(target.querySelector(".editor-toolbar .error")).toBeNull();
   });
 });

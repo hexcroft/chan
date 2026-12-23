@@ -99,7 +99,7 @@ describe("a tab whose hub's pump let go", () => {
     const hub = await hubWithoutPump("hello\n");
     Object.assign(readTab(TAB)!, { diskConflicted: true, diskConflictMtimeNs: "200", diskConflictSide: "side@200" });
     Object.assign(conflictDialog, {
-      open: true, kind: "classic", tabId: TAB, path: PATH, currentMtime: 2, currentMtimeNs: "2000",
+      open: true, tabId: TAB, path: PATH, currentMtime: 2, currentMtimeNs: "2000",
       currentAuthorityVersion: 1, currentAuthorityEpoch: readTab(TAB)!.authorityEpoch, diskConflicted: true,
     });
     vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(PATH, "theirs\n", { authority_version: 2, disk_conflicted: false }));

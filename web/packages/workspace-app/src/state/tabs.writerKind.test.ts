@@ -401,7 +401,41 @@ describe("a classic write refused as the write conflict", () => {
     await saveTab(readTab(TAB)!);
     await settle();
 
-    expect({ open: conflictDialog.open, kind: conflictDialog.kind, tab: conflictDialog.tabId }).toEqual({ open: true, kind: "classic", tab: TAB });
+    expect({ open: conflictDialog.open, tab: conflictDialog.tabId }).toEqual({ open: true, tab: TAB });
+  });
+
+  test("whose dialog is open when a pumped load the person chose installs is closed with that load", async () => {
+    await classicTab("base\n");
+    await edit("mine\n");
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "theirs\n", { mtime: 5, mtime_ns: "5000" }));
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: null }));
+    await saveTab(readTab(TAB)!);
+    await settle();
+    const asked = { open: conflictDialog.open, tab: conflictDialog.tabId };
+    await reloadChosen("theirs\n");
+
+    expect({ asked, pump: pumpFor(TAB) !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId })
+      .toEqual({ asked: { open: true, tab: TAB }, pump: true, open: false, tab: null });
+  });
+
+  test("whose dialog is open stays open across a classic load the person chose, and across a pumped load of another tab (control)", async () => {
+    localStorage.setItem("chan.docsync", "0");
+    resetLayout([blank(TAB), blank("other-tab", "notes/b.md")]);
+    await load(TAB, "base\n");
+    await edit("mine\n");
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "theirs\n", { mtime: 5, mtime_ns: "5000" }));
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: null }));
+    await saveTab(readTab(TAB)!);
+    await settle();
+    const asked = conflictDialog.open;
+    await reloadChosen("theirs\n");
+    const classic = { pump: pumpFor(TAB) !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId };
+    localStorage.removeItem("chan.docsync");
+    await load("other-tab", "other\n");
+    await settle();
+
+    expect({ asked, classic, otherPumped: pumpFor("other-tab") !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId })
+      .toEqual({ asked: true, classic: { pump: false, open: true, tab: TAB }, otherPumped: true, open: true, tab: TAB });
   });
 });
 
@@ -662,7 +696,7 @@ describe("Reopen closed tab of a pumped tab", () => {
     Object.assign(readTab(TAB)!, {
       savedMtime: 5, authorityVersion: 7, authorityEpoch: "e7", diskConflicted: true, diskConflictMtimeNs: "9", diskConflictSide: "side@9",
       loadProgress: { loadedBytes: 3, totalBytes: 6 }, error: "an error", saveError: "a save line", unresolvedLivePush: true, unresolvedLiveSave: true,
-      refusedUnwritten: true, createOnly: true, fileMissing: { path: PATH, fragment: null }, lastLivePushText: "pushed", pushesLeftBehind: [{ path: "notes/old.md", text: "left" }],
+      refusedUnwritten: true, createOnly: true, fileMissing: { path: PATH, fragment: null },
       mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true,
     });
     await closeTab("pane-test", TAB, { force: true });
@@ -677,7 +711,6 @@ describe("Reopen closed tab of a pumped tab", () => {
       authorityEpoch: t.authorityEpoch ?? null, diskConflicted: t.diskConflicted ?? false, diskConflictMtimeNs: t.diskConflictMtimeNs, diskConflictSide: t.diskConflictSide,
       loading: t.loading, loadProgress: t.loadProgress, error: t.error, saveError: t.saveError ?? null, unresolvedLivePush: t.unresolvedLivePush ?? false,
       unresolvedLiveSave: t.unresolvedLiveSave ?? false, refusedUnwritten: t.refusedUnwritten ?? false, createOnly: t.createOnly ?? false, fileMissing: t.fileMissing,
-      lastLivePushText: t.lastLivePushText, pushesLeftBehind: t.pushesLeftBehind,
       shown: { path: t.path, mode: t.mode, caret: t.caret, readMode: t.readMode },
     }).toEqual({
       content: "", saved: "", savedMtime: null, savedMtimeNs: null, authorityVersion: null,
@@ -685,7 +718,6 @@ describe("Reopen closed tab of a pumped tab", () => {
       // The load the reopen started is reading.
       loading: true, loadProgress: { loadedBytes: 0, totalBytes: null }, error: null, saveError: null, unresolvedLivePush: false,
       unresolvedLiveSave: false, refusedUnwritten: false, createOnly: false, fileMissing: null,
-      lastLivePushText: undefined, pushesLeftBehind: undefined,
       shown: { path: PATH, mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true },
     });
   });
