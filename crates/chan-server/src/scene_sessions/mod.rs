@@ -1331,6 +1331,20 @@ impl SceneSession {
         self.lock_state().flushed_mtime_ns
     }
 
+    /// The session's durable side, as a test outside this module reads it:
+    /// its baseline's text, its file token and size, and whether it holds
+    /// a scene its file lacks.
+    #[cfg(test)]
+    pub(crate) fn test_durable(&self) -> (String, Option<i64>, Option<u64>, bool) {
+        let st = self.lock_state();
+        (
+            st.baseline.content.clone(),
+            st.flushed_mtime_ns,
+            st.flushed_size,
+            st.session_state.is_dirty(),
+        )
+    }
+
     /// Replace the whole authority scene from a file body (the `$http`
     /// divert). Changed elements fan to every attachment with bumped
     /// versions and the session turns dirty; equal content is a no-op.
@@ -1408,6 +1422,91 @@ impl SceneSession {
         }
         self.apply_parsed_locked(&mut st, incoming)?;
         // The replacement is already authoritative even if its flush fails.
+        st.fence_attaches();
+        Ok(HttpReplaceOutcome::Applied {
+            version: st.version,
+        })
+    }
+
+    /// Take a replacing upload's body as the scene, under the upload's
+    /// lease on the path. `judged` is the stat of the file the upload judged
+    /// before its body arrived, as a look through that judgment found it
+    /// under the lease: none where the folder the body was staged in is no
+    /// longer the one the path names, or the path no longer names the judged
+    /// file, unwritten. No precondition of a classic write is used: the
+    /// upload names no version, and the judged file stands in for a token.
+    ///
+    /// In order: the body is parsed before the state lock is taken, as
+    /// [`Self::apply_http_replace`] parses one; under it, frozen editors, a
+    /// close, the removed state and a conflict each refuse as they refuse a
+    /// whole-scene write; then a body that is no scene; then a judged file
+    /// that is not the one the session last wrote or read, its time and
+    /// size those of the session's token, is [`HttpReplaceOutcome::Stale`],
+    /// and so is any file where the session holds no token. A session that
+    /// holds nothing its file lacks takes the body as a whole-scene write
+    /// takes it. A dirty session merges the body three ways from its durable
+    /// baseline, the body as the other side, by the rule a fold of the file
+    /// into it follows, within its write budget, and a body the merge cannot
+    /// take or a merge that conflicts takes nothing and is `Stale`; one that
+    /// holds the body's scene already has nothing to merge. The body never
+    /// reaches the file here, so the merge moves the scene alone: the
+    /// baseline, the token and size, the budget and the echo ring stay the
+    /// file's, the session stays dirty, and its own flush makes the merge
+    /// durable. Every attachment is then fenced, as after any whole-scene
+    /// write, and the answer names the version the session holds. Blocking:
+    /// the caller runs it on the pool.
+    pub(crate) fn apply_upload(
+        &self,
+        body: &str,
+        judged: Option<&FileStat>,
+        editors: &Freezes,
+    ) -> Result<HttpReplaceOutcome, SceneError> {
+        let incoming = Scene::parse(body);
+        let mut st = self.lock_state();
+        if editors.held() {
+            return Ok(HttpReplaceOutcome::Frozen);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(HttpReplaceOutcome::Closed);
+        }
+        if matches!(st.session_state, SessionState::Removed) {
+            return Ok(HttpReplaceOutcome::Removed);
+        }
+        if let SessionState::Conflicted(conflict) = &st.session_state {
+            return Ok(HttpReplaceOutcome::Conflicted {
+                disk_mtime_ns: conflict.disk_mtime_ns,
+                disk_side: conflict.disk_side(),
+            });
+        }
+        let incoming = incoming?;
+        let stale = |st: &SceneState| HttpReplaceOutcome::Stale {
+            current_version: st.version,
+            disk_mtime_ns: st.flushed_mtime_ns,
+        };
+        let written = judged.is_some_and(|stat| {
+            st.flushed_mtime_ns.is_some()
+                && stat.mtime_ns == st.flushed_mtime_ns
+                && st.flushed_size == Some(stat.size)
+        });
+        if !written {
+            return Ok(stale(&st));
+        }
+        if !st.session_state.is_dirty() {
+            self.apply_parsed_locked(&mut st, incoming)?;
+        } else if !incoming.file_content_eq(&st.scene) {
+            if scene::validate_merge_input(body).is_err() {
+                return Ok(stale(&st));
+            }
+            let Ok(merged) = scene::merge_three_way_with_limit(
+                &st.baseline.content,
+                &st.scene,
+                body,
+                st.write_budget,
+            ) else {
+                return Ok(stale(&st));
+            };
+            self.apply_parsed_locked(&mut st, Scene::parse(&merged)?)?;
+        }
         st.fence_attaches();
         Ok(HttpReplaceOutcome::Applied {
             version: st.version,
@@ -1978,6 +2077,12 @@ impl SceneSession {
     /// in a conflict.
     fn holds_unwritten_text(&self) -> bool {
         self.lock_state().session_state.is_dirty()
+    }
+
+    /// The size of the file the session last wrote or read, beside its
+    /// token; none where it holds no token.
+    pub(crate) fn flushed_size(&self) -> Option<u64> {
+        self.lock_state().flushed_size
     }
 
     /// Whether the file is gone and the session holds nothing it lacks: the

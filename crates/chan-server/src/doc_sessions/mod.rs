@@ -315,6 +315,15 @@ pub(crate) struct DiskWriter {
     pub(crate) create_only: bool,
 }
 
+impl DiskWriter {
+    /// The admission's lease on the path, with the key of the folder it
+    /// names, which a replace through a drawing's session runs its work
+    /// under.
+    pub(crate) fn lease(&self) -> &Lease {
+        &self._hold.lease
+    }
+}
+
 /// What an upload is admitted to at its path ([`DocRegistry::upload_writer`]).
 pub(crate) enum UploadWriter {
     /// No session holds the path and no history is stored for it: the

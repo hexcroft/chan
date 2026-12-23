@@ -5700,6 +5700,7 @@ async fn workspace_upload_response(
                     export_job,
                     source_w,
                     documents: Arc::clone(&state.doc_sessions),
+                    drawings: Arc::clone(&state.scene_sessions),
                     tenant: Some(Arc::downgrade(&state)),
                     gate: Arc::clone(&state.gate),
                 },
@@ -6141,6 +6142,9 @@ struct WorkspaceUploadWriter {
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
     documents: Arc<crate::doc_sessions::DocRegistry>,
+    /// The tenant's drawings: a replace of a path a live drawing holds goes
+    /// through that drawing's session ([`DrawingUploadFinalizer`]).
+    drawings: Arc<crate::scene_sessions::SceneRegistry>,
     /// The tenant the upload is served by, asked again where the upload
     /// would go through a document session ([`Tenancy`]); none for a writer
     /// with no tenant behind it.
@@ -6222,7 +6226,7 @@ type UploadReservation = crate::bulk_transfer::Staged<(), Infallible>;
 ///    folder, each raced against the job's end ([`commit_parked_upload`]).
 /// 5. Commit: the job is claimed at its admission, and a task of its own
 ///    ends it, off the lane's queue ([`DiskUploadCommit`],
-///    [`UploadFinalizer`]).
+///    [`UploadFinalizer`], [`DrawingUploadFinalizer`]).
 ///
 /// The body's feed is polled only while the upload holds nothing of the
 /// path gate: while the reservation is queued, and from the moment every
@@ -6252,6 +6256,7 @@ async fn stream_workspace_upload(
         export_job,
         source_w,
         documents,
+        drawings,
         tenant,
         gate,
     } = writer;
@@ -6364,7 +6369,7 @@ async fn stream_workspace_upload(
         admission: &mut admission,
         registration,
     };
-    match commit_parked_upload(parked, documents, commit, &folder, tracking).await {
+    match commit_parked_upload(parked, documents, drawings, commit, &folder, tracking).await {
         ParkedCommit::Lane(outcome) => render_upload(
             outcome,
             |error| workspace_upload_refusal(&rel, error),
@@ -6462,11 +6467,14 @@ enum ParkedCommit {
 /// remove its body, and after it nothing does. What the claimed upload
 /// owns moves into one task, and this waits only for that task's answer: a
 /// request dropped meanwhile drops the wait and nothing else. A replace
-/// admitted to a document session goes through it ([`UploadFinalizer`]),
-/// and an upload admitted to the disk commits on the blocking pool
-/// ([`DiskUploadCommit`]): nothing waits for a lane worker under the
-/// publication's lease, and no session lock, record slot, io lock or
-/// registry lock is taken on a lane worker.
+/// admitted to a document session goes through it ([`UploadFinalizer`]). A
+/// replace admitted to the disk, to replace and not only to create, whose
+/// path a live drawing session holds that takes whole-scene writes, looked
+/// for in `drawings` under the admission, goes through that drawing's
+/// session ([`DrawingUploadFinalizer`]). Any other upload admitted to the
+/// disk commits on the blocking pool ([`DiskUploadCommit`]). Nothing waits
+/// for a lane worker under the publication's lease, and no session lock,
+/// record slot, io lock or registry lock is taken on a lane worker.
 ///
 /// A replace that would go through a session is not claimed while a close
 /// of the editors is under way, or where the tenant no longer serves the
@@ -6478,6 +6486,7 @@ enum ParkedCommit {
 async fn commit_parked_upload(
     parked: crate::bulk_transfer::ParkedBulkJob<ParkedUpload>,
     documents: Arc<crate::doc_sessions::DocRegistry>,
+    drawings: Arc<crate::scene_sessions::SceneRegistry>,
     commit: WorkspaceUploadCommit,
     folder: &str,
     tracking: UploadTracking<'_>,
@@ -6534,7 +6543,44 @@ async fn commit_parked_upload(
             drop(parked);
             return ParkedCommit::Answered(refusal);
         }
-        Ok(UploadWriter::Disk(path_lock)) => path_lock,
+        Ok(UploadWriter::Disk(path_lock)) => 'disk: {
+            let drawing = if replaces && !path_lock.create_only {
+                drawings
+                    .get(&key)
+                    .filter(|session| session.diverts_http_write())
+            } else {
+                None
+            };
+            let Some(session) = drawing else {
+                break 'disk path_lock;
+            };
+            if let Some(refusal) = commit.tenancy_refusal(&documents, &parked.staged().rel) {
+                drop(parked);
+                return ParkedCommit::Answered(refusal);
+            }
+            let claimed = match parked.claim() {
+                Ok(claimed) => claimed,
+                Err(ended) => return ParkedCommit::Lane(ended),
+            };
+            let Some(claimed) = ClaimedUpload::new(claimed) else {
+                return ParkedCommit::Answered(upload_incomplete());
+            };
+            let finalizer = DrawingUploadFinalizer {
+                path_lock,
+                claimed,
+                session,
+                drawings,
+                documents,
+                commit,
+                _tracking: (tracking.admission.take(), tracking.registration.take()),
+            };
+            let answered =
+                crate::routes::run_to_end("drawing upload finalizer", finalizer.run()).await;
+            return ParkedCommit::Answered(answered.unwrap_or_else(|failed| {
+                tracing::error!(error = %failed.error, "an upload's finalizer did not return");
+                upload_incomplete()
+            }));
+        }
         // A create over a document's history, and an upload whose path's
         // retirement the freeze put off, publish nothing: the lane's 409.
         // The staged body goes with the parked job, on a lane worker.
@@ -7032,6 +7078,243 @@ impl UploadFinalizer {
     }
 }
 
+/// What a replace through a live drawing's session owns from its claim
+/// until it ends, in a task of its own, whether or not its request is still
+/// there to be answered: the publication's lease on the path and its
+/// folder, with the path's history pin; the claimed job, with its slot and
+/// the home of the staged body; the session; and the upload's tracking, so
+/// its transfer metric, queue reporter and cancel registration end with the
+/// upload and not with the request.
+///
+/// The fields are declared in the order they are let go, wherever that is:
+/// a finalizer dropped before its first poll, its task unwinding, or its
+/// return. The lease goes first, then the claimed job, which hands the
+/// body, resting in its home, to a lane worker that removes it and then
+/// releases the slot; the tracking last.
+struct DrawingUploadFinalizer {
+    path_lock: crate::doc_sessions::DiskWriter,
+    claimed: Arc<ClaimedUpload>,
+    session: Arc<SceneSession>,
+    drawings: Arc<crate::scene_sessions::SceneRegistry>,
+    documents: Arc<crate::doc_sessions::DocRegistry>,
+    commit: WorkspaceUploadCommit,
+    _tracking: (
+        Option<UploadAdmission<UploadReservation>>,
+        Option<crate::routes::transfer::TransferRegistration>,
+    ),
+}
+
+impl DrawingUploadFinalizer {
+    /// End the claimed upload and answer it ([`Self::take`]): the export
+    /// job's permit is taken first and settled with the answer, as a commit
+    /// on the disk takes and settles it, and everything the finalizer owns
+    /// is then let go, in the order its fields are declared.
+    async fn run(self) -> Response {
+        let (rel, _) = self.claimed.names();
+        let export_job = self.commit.export_job.clone();
+        let mut permit = match export_job.as_deref().map(|job| job.begin_commit(&rel)) {
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(error)) => return workspace_upload_refusal(&rel, &error),
+            None => None,
+        };
+        let (response, failure) = self.take(&rel).await;
+        if let Some(permit) = permit.as_mut() {
+            match failure {
+                None => permit.mark_committed(),
+                Some(failure) => permit.mark_failed(failure),
+            }
+        }
+        drop(self);
+        response
+    }
+
+    /// The session's take of the claimed upload, with why it failed where
+    /// it did, for the export job's permit.
+    ///
+    /// Under the publication's lease, checked to be the tenant's and to
+    /// hold the drawing's path, and never under an admission of its own:
+    /// one job of the blocking pool, holding a share of the lease, reads the
+    /// body from its staged temporary as text within the session's write
+    /// budget, read from the session just before, and looks at the judged
+    /// file through the upload's judgment ([`staged_drawing`]); the session
+    /// takes the text on the pool ([`SceneSession::apply_upload`]); and a
+    /// session that took it is flushed under a share of the lease
+    /// ([`flush_scene_session_under`]), which writes the session's own form
+    /// of the scene by its compare-and-swap, and its record. The staged
+    /// temporary is never published: the body rests in its home.
+    ///
+    /// - Taken and written, or a body whose scene the session held with
+    ///   nothing to write: 200, with the size of the file as the session
+    ///   holds it.
+    /// - A session in conflict, a file that is not the one the session last
+    ///   wrote or read, a merge that conflicts, and a session a close took or
+    ///   that turned removed: the upload's 409 `write_conflict`.
+    /// - A body that is no scene: 400, as a whole-scene write of it is
+    ///   answered.
+    /// - A body over the session's write budget, as it is read or as the
+    ///   session takes it: 413; one that is not UTF-8: 415.
+    /// - Refused because the editors froze after the claim: 503 with
+    ///   `Retry-After`, as a classic write the session refuses so.
+    /// - Taken and not written: [`drawing_upload_unflushed_response`].
+    async fn take(&self, rel: &str) -> (Response, Option<String>) {
+        let incomplete = || {
+            (
+                upload_incomplete(),
+                Some("the upload did not complete".to_string()),
+            )
+        };
+        let Ok(cover) = self
+            .drawings
+            .covering(self.path_lock.lease(), &self.session.path)
+        else {
+            return incomplete();
+        };
+        let Some(body) = self.claimed.body() else {
+            return incomplete();
+        };
+        let budget = self.session.http_write_view().write_budget;
+        let read = run_blocking("read an upload for its drawing", {
+            let (workspace, rel, cover) = (
+                Arc::clone(&self.commit.workspace),
+                rel.to_owned(),
+                cover.share(),
+            );
+            move || {
+                #[cfg(test)]
+                upload_commit_hold::run(workspace.root(), &rel);
+                let read = staged_drawing(&workspace, &rel, &body, budget);
+                // The look at the judged file is made under the lease.
+                drop(cover);
+                read
+            }
+        })
+        .await;
+        let (text, judged) = match read {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) => {
+                return (
+                    workspace_upload_refusal(rel, &error),
+                    Some(error.to_string()),
+                );
+            }
+            Err(failed) => {
+                tracing::error!(error = %failed.error, "an upload's read did not return");
+                return incomplete();
+            }
+        };
+        let taken = run_blocking("an upload to its drawing", {
+            let (session, drawings) = (Arc::clone(&self.session), Arc::clone(&self.drawings));
+            move || session.apply_upload(&text, judged.as_ref(), drawings.freezes())
+        })
+        .await;
+        let outcome = match taken {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                let status = match error {
+                    SceneError::Invalid(_) => StatusCode::BAD_REQUEST,
+                    SceneError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                };
+                return (err(status, error.to_string()), Some(error.to_string()));
+            }
+            Err(failed) => {
+                tracing::error!(error = %failed.error, "an upload's drawing did not return");
+                return incomplete();
+            }
+        };
+        match outcome {
+            HttpReplaceOutcome::Applied { version } => {
+                let flushed = flush_scene_session_under(
+                    &self.session,
+                    &self.commit.workspace,
+                    &self.commit.self_writes,
+                    cover,
+                )
+                .await;
+                if !flushed {
+                    return (
+                        drawing_upload_unflushed_response(version, self.session.http_write_view()),
+                        Some(
+                            "the upload was taken by its drawing but its write of the file did \
+                             not land"
+                                .to_string(),
+                        ),
+                    );
+                }
+                tracing::debug!(path = rel, version, "an upload was taken by its drawing");
+                // A session that took an upload holds a token, and with it a
+                // size ([`SceneSession::apply_upload`]).
+                let size = self.session.flushed_size().unwrap_or_default();
+                (upload_done(rel, size), None)
+            }
+            HttpReplaceOutcome::Frozen => (
+                self.commit.unserved(&self.documents, rel),
+                Some("a close of the editors is under way".to_string()),
+            ),
+            HttpReplaceOutcome::Conflicted { .. }
+            | HttpReplaceOutcome::Stale { .. }
+            | HttpReplaceOutcome::PreconditionRequired { .. }
+            | HttpReplaceOutcome::FileAtPath { .. }
+            | HttpReplaceOutcome::Closed
+            | HttpReplaceOutcome::Removed => (
+                upload_write_conflict(rel, None),
+                Some("the upload's target changed or its drawing refused it".to_string()),
+            ),
+        }
+    }
+}
+
+/// A replacing upload's body, read from its staged temporary as text within
+/// `budget`, and the stat of the file the upload judged as one look through
+/// its judgment finds it now: none where the folder the body was staged in
+/// is no longer the one the path names
+/// ([`chan_workspace::Workspace::staged_folder_is_named`]), or the path no
+/// longer names the judged file, unwritten
+/// ([`chan_workspace::Workspace::judged_look`]). Blocking.
+fn staged_drawing(
+    workspace: &chan_workspace::Workspace,
+    rel: &str,
+    body: &crate::doc_sessions::JudgedBody,
+    budget: u64,
+) -> chan_workspace::Result<(String, Option<FileStat>)> {
+    let text = workspace.read_staged_text(&body.staged, budget)?;
+    if !workspace.staged_folder_is_named(&body.staged)? {
+        return Ok((text, None));
+    }
+    let judged = match workspace.judged_look(rel, &body.judgment)? {
+        chan_workspace::JudgedLook::Moved => None,
+        chan_workspace::JudgedLook::Live { stat, .. } => Some(stat),
+    };
+    Ok((text, judged))
+}
+
+/// The answer to a replacing upload a live drawing took whose write of the
+/// file did not land: 503 `write_unflushed` with the version the session
+/// took it at and no history, since a drawing has none, and no
+/// `Retry-After`; where the session holds a conflict by then, the 409 a
+/// whole-scene write is answered there. The session holds the scene and
+/// writes it at its next flush.
+fn drawing_upload_unflushed_response(version: u64, view: HttpWriteView) -> Response {
+    if let Some(side) = view.conflict_mtime_ns {
+        return session_disk_conflict_response(
+            side,
+            side,
+            view.conflict_disk_side.clone(),
+            view.authority(),
+        );
+    }
+    err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the upload was taken by its drawing but its write of the file did not land; the drawing \
+         holds the scene and writes it at its next flush"
+            .into(),
+        "write_unflushed",
+        WriteUnflushedBody {
+            authority_version: version,
+            authority_epoch: None,
+        },
+    )
+}
+
 /// The answer to a workspace upload that published its file, or found it
 /// holding the upload's text already: its path and the file's size.
 fn upload_done(rel: &str, size: u64) -> Response {
@@ -7391,10 +7674,11 @@ pub(super) fn upload_write_conflict(rel: &str, current_mtime_ns: Option<i64>) ->
     )
 }
 
-/// Runs a test's step in a workspace upload's disk commit, on the blocking
-/// pool, once its job is claimed and under its publication's admission,
-/// before the commit's checks, so a test can act on an upload that cannot
-/// be cancelled any more and has published nothing yet.
+/// Runs a test's step in a workspace upload's commit on the disk, or in a
+/// live drawing's read of a replace, on the blocking pool, once its job is
+/// claimed and under its publication's admission, before the commit's
+/// checks or the read, so a test can act on an upload that cannot be
+/// cancelled any more and has published or applied nothing yet.
 #[cfg(test)]
 pub(super) mod upload_commit_hold {
     use std::collections::HashMap;
@@ -10344,6 +10628,7 @@ mod write_tests {
                         source_w: None,
                         gate: Arc::clone(documents.gate()),
                         documents,
+                        drawings: Default::default(),
                         tenant: None,
                     },
                     destination,
@@ -17189,7 +17474,7 @@ mod scene_divert_tests {
     };
     use super::{api_read_file, ReadFileQuery, WriteBody};
 
-    fn scene_body(elements: Value) -> String {
+    pub(super) fn scene_body(elements: Value) -> String {
         json!({
             "type": "excalidraw",
             "version": 2,
@@ -17201,7 +17486,7 @@ mod scene_divert_tests {
         .to_string()
     }
 
-    fn elem(id: &str, version: u64, nonce: u64, index: &str) -> Value {
+    pub(super) fn elem(id: &str, version: u64, nonce: u64, index: &str) -> Value {
         json!({
             "id": id,
             "type": "rectangle",
@@ -18285,7 +18570,7 @@ mod scene_divert_tests {
 
     /// Move the file time of `path` a second on, so a write within one tick
     /// of the last still gives the file another time.
-    fn advance_mtime(root: &std::path::Path, path: &str) {
+    pub(super) fn advance_mtime(root: &std::path::Path, path: &str) {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(root.join(path))
@@ -18299,7 +18584,10 @@ mod scene_divert_tests {
     /// The watcher reports a change of each of `paths` on disk, and the
     /// change holds past the corroboration window: each session at one of
     /// them reconciles it as the watcher's loop and the flusher's tick do.
-    async fn watcher_reports(state: &std::sync::Arc<crate::state::AppState>, paths: &[&str]) {
+    pub(super) async fn watcher_reports(
+        state: &std::sync::Arc<crate::state::AppState>,
+        paths: &[&str],
+    ) {
         watcher_saw(state, paths).await;
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let workspace = state.try_workspace().unwrap();
@@ -18365,7 +18653,7 @@ mod scene_divert_tests {
 
     /// The ids and version nonces of the elements of the drawing `text`
     /// holds that are not deleted, by id.
-    fn board_elements(text: &str) -> Vec<(String, u64)> {
+    pub(super) fn board_elements(text: &str) -> Vec<(String, u64)> {
         let board: Value = serde_json::from_str(text).unwrap();
         let mut elements: Vec<(String, u64)> = board["elements"]
             .as_array()
@@ -29431,9 +29719,12 @@ mod workspace_upload_ordering_tests {
     use axum::http::{header, HeaderMap, Request, StatusCode};
     use axum::response::Response;
     use futures::StreamExt;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use tempfile::TempDir;
 
+    use super::scene_divert_tests::{
+        advance_mtime, board_elements, elem, scene_body, watcher_reports,
+    };
     use crate::bulk_transfer::{test_support, BulkTransferLane, BulkTransferTenant};
     use crate::extract::{Multipart, Query};
     use crate::state::AppState;
@@ -29627,6 +29918,12 @@ mod workspace_upload_ordering_tests {
         fn finish(&mut self, bytes: &'static [u8]) {
             self.send(bytes);
             self.body = None;
+        }
+
+        /// Send `text` as the body's last bytes and end it.
+        fn finish_text(&mut self, text: String) {
+            let body = self.body.take().expect("the body is open");
+            body.send(Bytes::from(text)).unwrap();
         }
 
         async fn response(self) -> Response {
@@ -33250,5 +33547,1115 @@ mod workspace_upload_ordering_tests {
             "(the status, the code, the file)"
         );
         assert_clean(&fx, &[""], "a.bin", Some(true)).await;
+    }
+
+    // ---- a replace over a live drawing --------------------------------------
+
+    /// A canvas on the drawing at `rel` in `fx`, its snapshot heard.
+    async fn canvas(
+        fx: &Fixture,
+        rel: &str,
+    ) -> (
+        crate::scene_sessions::SceneAttachHandle,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let workspace = fx.state.try_workspace().unwrap();
+        let mut handle = fx
+            .state
+            .scene_sessions
+            .attach(&workspace, rel, WINDOW)
+            .await
+            .unwrap();
+        let mut frames = handle.take_frames();
+        heard(&mut frames);
+        (handle, frames)
+    }
+
+    /// The ids of the elements the drawing `text` holds that are not
+    /// deleted, sorted.
+    fn drawn(text: &str) -> Vec<String> {
+        board_elements(text).into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// The ids `ids` name, as [`drawn`] answers them.
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// The frame types `types` name, as [`heard`] answers them.
+    fn frames(types: &[&str]) -> Vec<String> {
+        types.iter().map(|kind| (*kind).to_owned()).collect()
+    }
+
+    /// A replacing upload of the drawing `text` over `rel` in `fx`, answered.
+    async fn replace_drawing(fx: &Fixture, rel: &str, text: String) -> Response {
+        let mut upload = Upload::start(&fx.state, Target::Replace(rel), HeaderMap::new());
+        upload.finish_text(text);
+        upload.response().await
+    }
+
+    /// Hold `session`'s next write of its file at its gate, once the flush
+    /// has taken what it writes: the receiver hears the write there, and the
+    /// sender lets it go on.
+    fn hold_next_flush(
+        session: &crate::scene_sessions::SceneSession,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, at_gate) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        session.test_hold_next_write(crate::doc_sessions::RecordGate {
+            entered,
+            release: resume,
+        });
+        (at_gate, release)
+    }
+
+    /// [`assert_clean`] for a test on a paused clock, waited for as
+    /// [`until_yielding`] waits.
+    async fn assert_clean_yielding(fx: &Fixture, dirs: &[&str], rel: &str, noted: Option<bool>) {
+        until_yielding("a temporary, a slot or a waiting job stays", || {
+            dirs.iter().all(|dir| temps(&fx.path(dir)).is_empty())
+                && test_support::lane_counts(&fx.tenant) == (0, 0)
+        })
+        .await;
+        if let Some(noted) = noted {
+            assert_eq!(
+                fx.state.self_writes.should_suppress(rel),
+                noted,
+                "the watcher note of {rel}"
+            );
+        }
+    }
+
+    /// A replace upload of a path a clean live drawing holds goes through
+    /// the drawing's session: the session's scene is the upload's, each of
+    /// its canvases hears one update and then the flush, the file holds the
+    /// session's own form of that scene rather than the upload's bytes, and
+    /// the answer is 200 with the file's size. The forced flush runs with
+    /// the path's key held by the publication alone, and the upload makes
+    /// two admissions in all, its first and its publication's. A canvas's
+    /// next push is refused, as after any whole-scene write.
+    #[tokio::test]
+    async fn a_replace_upload_of_a_clean_drawing_becomes_its_sessions_scene() {
+        const REL: &str = "b.excalidraw";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (first, mut first_frames) = canvas(&fx, REL).await;
+        let (_second, mut second_frames) = canvas(&fx, REL).await;
+        heard(&mut first_frames);
+        let session = Arc::clone(first.session());
+        let (mut at_flush, release) = hold_next_flush(&session);
+        let before = fx.state.gate.test_attempts();
+        let body = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
+        let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+        upload.finish_text(body.clone());
+        tokio::time::timeout(HANG_GUARD, &mut at_flush)
+            .await
+            .expect("the upload's forced flush reaches its write")
+            .unwrap();
+        let during = fx.users(REL);
+        release.send(()).unwrap();
+        let (status, answer) = upload.answer().await;
+        let admissions = fx.state.gate.test_attempts() - before;
+        let held = session.http_read_view();
+        let file = std::fs::read_to_string(fx.path(REL)).unwrap();
+        let heard_by = (heard(&mut first_frames), heard(&mut second_frames));
+        let pushed = first.push(vec![elem("z", 1, 3, "a3")], None, None);
+        assert_eq!(
+            (
+                status,
+                answer["path"].as_str(),
+                answer["size"].as_u64() == Some(file.len() as u64),
+                drawn(&held.content),
+                (file == held.content, file == body),
+                heard_by,
+                (during, admissions),
+                matches!(pushed, Err(crate::scene_sessions::PushError::Replaced)),
+            ),
+            (
+                StatusCode::OK,
+                Some(REL),
+                true,
+                ids(&["x", "y"]),
+                (true, false),
+                (frames(&["update", "flush"]), frames(&["update", "flush"])),
+                (1, 2),
+                true,
+            ),
+            "(the status, the path, the size is the file's, the session's elements, (the file \
+             holds the session's form, the file holds the upload's bytes), the frames each \
+             canvas heard, (the path's holders and waiters at the flush, the admissions), a \
+             canvas's next push refused as replaced)"
+        );
+        assert_clean(&fx, &[""], REL, Some(true)).await;
+    }
+
+    /// A replace upload whose publication waits for its path while a
+    /// drawing's first attach holds it goes through the session that attach
+    /// built: the drawing is looked for under the publication's admission.
+    #[tokio::test(start_paused = true)]
+    async fn a_replace_upload_waits_for_a_drawings_first_attach_and_goes_through_its_session() {
+        const REL: &str = "b.excalidraw";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+        upload.send(b" ");
+        until_yielding("the upload's body streaming into its temporary", || {
+            temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
+        })
+        .await;
+        let (entered, mut at_read) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        fx.state
+            .scene_sessions
+            .test_hold_next_read(crate::doc_sessions::RecordGate {
+                entered,
+                release: resume,
+            });
+        let attach = tokio::spawn(crate::path_gate::top_level({
+            let (drawings, workspace) =
+                (Arc::clone(&fx.state.scene_sessions), Arc::clone(&workspace));
+            async move {
+                let mut handle = drawings.attach(&workspace, REL, WINDOW).await.unwrap();
+                let frames = handle.take_frames();
+                (handle, frames)
+            }
+        }));
+        until_yielding("the drawing's first attach holding the path", || {
+            at_read.try_recv().is_ok()
+        })
+        .await;
+        upload.finish_text(scene_body(json!([
+            elem("x", 1, 1, "a1"),
+            elem("y", 1, 2, "a2")
+        ])));
+        until_yielding("the upload's publication waiting for the path", || {
+            fx.users(REL) == 2
+        })
+        .await;
+        release.send(()).unwrap();
+        let (status, _) = json(response_yielding(upload).await).await;
+        until_yielding("the attach returned", || attach.is_finished()).await;
+        let (handle, mut attached) = attach.await.unwrap();
+        let held = handle.session().http_read_view();
+        let file = std::fs::read_to_string(fx.path(REL)).unwrap();
+        assert_eq!(
+            (
+                status,
+                drawn(&held.content),
+                file == held.content,
+                heard(&mut attached),
+            ),
+            (
+                StatusCode::OK,
+                ids(&["x", "y"]),
+                true,
+                frames(&["snapshot", "update", "flush"]),
+            ),
+            "(the status, the session's elements, the file holds the session's form, the \
+             frames the attached canvas heard)"
+        );
+        assert_clean_yielding(&fx, &[""], REL, Some(true)).await;
+    }
+
+    /// A replace upload of a path a dirty live drawing holds is merged with
+    /// the session's scene from the scene its file holds: an edit the session
+    /// holds of another element than the upload's ends in the session and in
+    /// the file beside the upload's, and the session is written; an edit of
+    /// a field the upload changes too refuses the upload with 409
+    /// `write_conflict`, the session and the file as they were and the
+    /// session still holding its edit unwritten.
+    #[tokio::test]
+    async fn a_replace_upload_of_a_dirty_drawing_is_merged_with_its_edits() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let angled = |mut element: Value, angle: u64| {
+            element["angle"] = json!(angle);
+            element
+        };
+
+        let rel = "apart.excalidraw";
+        workspace
+            .write_text(rel, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (apart, mut apart_frames) = canvas(&fx, rel).await;
+        apart.push(vec![elem("y", 1, 2, "a2")], None, None).unwrap();
+        heard(&mut apart_frames);
+        let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("z", 1, 3, "a3")]));
+        let (status, _) = json(replace_drawing(&fx, rel, upload).await).await;
+        let merged = (
+            status,
+            drawn(&apart.session().http_read_view().content),
+            drawn(&std::fs::read_to_string(fx.path(rel)).unwrap()),
+            apart.session().test_durable().3,
+            heard(&mut apart_frames),
+            fx.state.self_writes.should_suppress(rel),
+        );
+        assert_clean(&fx, &[""], rel, None).await;
+
+        let rel = "same.excalidraw";
+        workspace
+            .write_text(rel, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (same, mut same_frames) = canvas(&fx, rel).await;
+        same.push(vec![angled(elem("x", 2, 4, "a1"), 10)], None, None)
+            .unwrap();
+        heard(&mut same_frames);
+        let file = std::fs::read_to_string(fx.path(rel)).unwrap();
+        let before = same.session().http_read_view();
+        let upload = scene_body(json!([angled(elem("x", 1, 1, "a1"), 20)]));
+        let (status, body) = json(replace_drawing(&fx, rel, upload).await).await;
+        let after = same.session().http_read_view();
+        let collided = (
+            status,
+            body["code"].as_str().map(str::to_owned),
+            (
+                after.content == before.content,
+                after.authority_version == before.authority_version,
+            ),
+            std::fs::read_to_string(fx.path(rel)).unwrap() == file,
+            same.session().test_durable().3,
+            heard(&mut same_frames),
+            fx.state.self_writes.should_suppress(rel),
+        );
+        assert_clean(&fx, &[""], rel, None).await;
+        assert_eq!(
+            (merged, collided),
+            (
+                (
+                    StatusCode::OK,
+                    ids(&["x", "y", "z"]),
+                    ids(&["x", "y", "z"]),
+                    false,
+                    frames(&["update", "flush"]),
+                    true,
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    Some("write_conflict".to_owned()),
+                    (true, true),
+                    true,
+                    true,
+                    Vec::new(),
+                    false,
+                ),
+            ),
+            "((the status, the session's elements, the file's elements, the session unwritten, \
+             the frames its canvas heard, the watcher note) of edits apart, (the status, the \
+             code, (the session's scene and version as they were), the file as it was, the \
+             session unwritten, the frames its canvas heard, the watcher note) of edits of one \
+             field)"
+        );
+    }
+
+    /// A replace upload of a path a live drawing holds whose body is no
+    /// scene answers 400, as a whole-scene write of it is answered: nothing
+    /// reaches the session or its canvases, and the file is as it was. The
+    /// body never reaches the file, so once the watcher reports the path the
+    /// session's look at the file finds nothing to hold a conflict over.
+    #[tokio::test]
+    async fn a_replace_upload_that_is_no_scene_leaves_its_drawing_as_it_was() {
+        const REL: &str = "b.excalidraw";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, mut frames) = canvas(&fx, REL).await;
+        let file = std::fs::read_to_string(fx.path(REL)).unwrap();
+        let before = handle.session().http_read_view();
+        let (status, _) = json(replace_drawing(&fx, REL, "{not a scene".to_owned()).await).await;
+        let kept = std::fs::read_to_string(fx.path(REL)).unwrap() == file;
+        let heard_then = heard(&mut frames);
+        watcher_reports(&fx.state, &[REL]).await;
+        let after = handle.session().http_read_view();
+        assert_eq!(
+            (
+                status,
+                kept,
+                heard_then,
+                (
+                    after.content == before.content,
+                    after.authority_version == before.authority_version,
+                    after.disk_conflicted,
+                ),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                true,
+                Vec::new(),
+                (true, true, false)
+            ),
+            "(the status, the file as it was, the frames the canvas heard, (the session's scene \
+             and version as they were, a conflict held) once the watcher reported the path)"
+        );
+        assert_clean(&fx, &[""], REL, Some(false)).await;
+    }
+
+    /// A replace upload of a path a live drawing holds that is over the
+    /// session's write budget answers 413, with nothing taken: a body longer
+    /// than the budget is refused as it is read, before it is parsed, and a
+    /// scene whose files the session keeps beside its own would grow the
+    /// session's scene over the budget and is refused as the session takes
+    /// it.
+    #[tokio::test]
+    async fn a_replace_upload_over_its_drawings_budget_answers_413() {
+        use tower::ServiceExt as _;
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let mut rows = Vec::new();
+
+        let rel = "long.excalidraw";
+        workspace
+            .write_text(rel, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (long, mut long_frames) = canvas(&fx, rel).await;
+        let file = std::fs::read_to_string(fx.path(rel)).unwrap();
+        // Through the app's router, which lifts the request body's limit for
+        // this route as the server does.
+        let status = {
+            let mut body = format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{rel}\r\n\
+                 --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"upload.bin\"\r\n\r\n"
+            )
+            .into_bytes();
+            body.resize(
+                body.len() + chan_workspace::TEXT_WRITE_LIMIT as usize + 1,
+                b'a',
+            );
+            body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+            let request = Request::post("/api/fs/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from(body))
+                .unwrap();
+            crate::router(fx.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+        let noted = fx.state.self_writes.should_suppress(rel);
+        assert_clean(&fx, &[""], rel, None).await;
+        rows.push((
+            "longer than the budget",
+            status,
+            long.session().http_read_view().authority_version,
+            std::fs::read_to_string(fx.path(rel)).unwrap() == file,
+            heard(&mut long_frames),
+            noted,
+        ));
+
+        let rel = "wide.excalidraw";
+        let board = |element: &str, file: &str, index: &str, length: usize| {
+            let mut files = serde_json::Map::new();
+            files.insert(
+                file.to_owned(),
+                json!({
+                    "id": file,
+                    "mimeType": "image/png",
+                    "dataURL": format!("data:image/png;base64,{}", "A".repeat(length)),
+                }),
+            );
+            json!({
+                "type": "excalidraw",
+                "version": 2,
+                "source": "t",
+                "elements": [{
+                    "id": element,
+                    "type": "image",
+                    "version": 1,
+                    "versionNonce": 1,
+                    "index": index,
+                    "isDeleted": false,
+                    "fileId": file,
+                }],
+                "appState": {},
+                "files": files,
+            })
+            .to_string()
+        };
+        workspace
+            .write_text(rel, &board("one", "f1", "a1", 1_200_000))
+            .unwrap();
+        let (wide, mut wide_frames) = canvas(&fx, rel).await;
+        let file = std::fs::read_to_string(fx.path(rel)).unwrap();
+        let (status, _) =
+            json(replace_drawing(&fx, rel, board("two", "f2", "a2", 1_000_000)).await).await;
+        let noted = fx.state.self_writes.should_suppress(rel);
+        assert_clean(&fx, &[""], rel, None).await;
+        rows.push((
+            "growing the scene over the budget",
+            status,
+            wide.session().http_read_view().authority_version,
+            std::fs::read_to_string(fx.path(rel)).unwrap() == file,
+            heard(&mut wide_frames),
+            noted,
+        ));
+        assert_eq!(
+            rows,
+            [
+                "longer than the budget",
+                "growing the scene over the budget"
+            ]
+            .map(|over| (
+                over,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                0,
+                true,
+                Vec::new(),
+                false
+            )),
+            "(the upload, the status, the session's version, the file as it was, the frames \
+             its canvas heard, the watcher note)"
+        );
+    }
+
+    /// A replace upload of a path a live drawing holds takes nothing where
+    /// the file is not the one the session last wrote or read, and answers
+    /// 409 `write_conflict`: a file another program rewrote after the upload
+    /// judged it and before its publication, and one another program
+    /// rewrote before the upload judged it, which the session has not read
+    /// since. The session and its canvases take nothing, and the file is
+    /// the other program's.
+    #[tokio::test]
+    async fn a_replace_upload_of_a_drawing_whose_file_changed_answers_409() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let other = scene_body(json!([elem("q", 1, 9, "a1"), elem("r", 1, 8, "a2")]));
+        let mut rows = Vec::new();
+        for (rel, judged_first) in [("after.excalidraw", true), ("before.excalidraw", false)] {
+            workspace
+                .write_text(rel, &scene_body(json!([elem("x", 1, 1, "a1")])))
+                .unwrap();
+            let (handle, mut frames) = canvas(&fx, rel).await;
+            let before = handle.session().http_read_view();
+            if judged_first {
+                let (at, other) = (fx.path(rel), other.clone());
+                super::upload_commit_hold::set(
+                    workspace.root(),
+                    rel,
+                    Box::new(move || std::fs::write(at, other).unwrap()),
+                );
+            } else {
+                std::fs::write(fx.path(rel), &other).unwrap();
+                advance_mtime(fx.root.path(), rel);
+            }
+            let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
+            let (status, body) = json(replace_drawing(&fx, rel, upload).await).await;
+            let noted = fx.state.self_writes.should_suppress(rel);
+            assert_clean(&fx, &[""], rel, None).await;
+            let after = handle.session().http_read_view();
+            rows.push((
+                rel,
+                status,
+                body["code"].as_str().map(str::to_owned),
+                (
+                    after.content == before.content,
+                    after.authority_version == before.authority_version,
+                ),
+                std::fs::read_to_string(fx.path(rel)).unwrap() == other,
+                heard(&mut frames),
+                noted,
+            ));
+        }
+        assert_eq!(
+            rows,
+            ["after.excalidraw", "before.excalidraw"].map(|rel| (
+                rel,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_owned()),
+                (true, true),
+                true,
+                Vec::new(),
+                false
+            )),
+            "(the file changed after the upload judged it, or before, the status, the code, \
+             (the session's scene and version as they were), the file is the other program's, \
+             the frames the canvas heard, the watcher note)"
+        );
+    }
+
+    /// A replace upload of a path a live drawing holds that the drawing may
+    /// not take takes nothing: a session in conflict answers the upload's
+    /// 409 `write_conflict`; the drawings frozen before the upload's claim
+    /// or after it, and the tenant stopping, answer 503 with `Retry-After`,
+    /// as a classic write of the file is answered while a close of the
+    /// editors is under way.
+    #[tokio::test]
+    async fn a_replace_upload_its_drawing_refuses_takes_nothing() {
+        const REL: &str = "b.excalidraw";
+        let mut rows = Vec::new();
+        for refusal in [
+            "a conflict",
+            "frozen before the claim",
+            "frozen after the claim",
+            "the tenant stopping",
+        ] {
+            let (fx, stop) = stoppable();
+            let workspace = fx.state.try_workspace().unwrap();
+            let seed = scene_body(json!([elem("x", 1, 1, "a1")]));
+            workspace.write_text(REL, &seed).unwrap();
+            let (handle, mut frames) = canvas(&fx, REL).await;
+            let session = Arc::clone(handle.session());
+            let frozen = Arc::new(std::sync::Mutex::new(None));
+            match refusal {
+                "a conflict" => {
+                    let on_disk = std::fs::read_to_string(fx.path(REL)).unwrap();
+                    session.test_force_conflict(on_disk, &workspace.stat(REL).unwrap());
+                    heard(&mut frames);
+                }
+                "frozen before the claim" => {
+                    *frozen.lock().unwrap() = Some(fx.state.scene_sessions.freeze());
+                }
+                "frozen after the claim" => {
+                    let (drawings, frozen) =
+                        (Arc::clone(&fx.state.scene_sessions), Arc::clone(&frozen));
+                    super::upload_commit_hold::set(
+                        workspace.root(),
+                        REL,
+                        Box::new(move || *frozen.lock().unwrap() = Some(drawings.freeze())),
+                    );
+                }
+                _ => stop.send(true).unwrap(),
+            }
+            let file = std::fs::read_to_string(fx.path(REL)).unwrap();
+            let before = session.http_read_view();
+            let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
+            let response = replace_drawing(&fx, REL, upload).await;
+            let retry = retry_after(&response);
+            let (status, body) = json(response).await;
+            frozen.lock().unwrap().take();
+            let noted = fx.state.self_writes.should_suppress(REL);
+            assert_clean(&fx, &[""], REL, None).await;
+            let after = session.http_read_view();
+            rows.push((
+                refusal,
+                status,
+                retry,
+                body["code"].as_str().map(str::to_owned),
+                (
+                    after.content == before.content,
+                    after.authority_version == before.authority_version,
+                ),
+                std::fs::read_to_string(fx.path(REL)).unwrap() == file,
+                heard(&mut frames),
+                noted,
+            ));
+        }
+        let closing = |refusal| {
+            (
+                refusal,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                None,
+                (true, true),
+                true,
+                Vec::new(),
+                false,
+            )
+        };
+        assert_eq!(
+            rows,
+            [
+                (
+                    "a conflict",
+                    StatusCode::CONFLICT,
+                    None,
+                    Some("write_conflict".to_owned()),
+                    (true, true),
+                    true,
+                    Vec::new(),
+                    false,
+                ),
+                closing("frozen before the claim"),
+                closing("frozen after the claim"),
+                closing("the tenant stopping"),
+            ],
+            "(the refusal, the status, the Retry-After, the code, (the session's scene and \
+             version as they were), the file as it was, the frames the canvas heard, the watcher \
+             note)"
+        );
+    }
+
+    /// A replace upload a live drawing took whose forced flush did not land
+    /// (the session's own failure of its next write) answers 503
+    /// `write_unflushed` naming the version the session took it at and no
+    /// history, with no `Retry-After`: the session holds the upload's scene,
+    /// unwritten.
+    #[tokio::test]
+    async fn a_replace_upload_a_drawing_took_and_did_not_write_answers_write_unflushed() {
+        const REL: &str = "b.excalidraw";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, _frames) = canvas(&fx, REL).await;
+        let session = Arc::clone(handle.session());
+        session.test_fail_after_preflight();
+        let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
+        let response = replace_drawing(&fx, REL, upload).await;
+        let retry = retry_after(&response);
+        let (status, body) = json(response).await;
+        let held = session.http_read_view();
+        assert_eq!(
+            (
+                status,
+                retry,
+                body["code"].as_str(),
+                body["authority_version"].as_u64(),
+                body.get("authority_epoch").is_none(),
+                (drawn(&held.content), held.authority_version),
+                session.test_durable().3,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                Some("write_unflushed"),
+                Some(1),
+                true,
+                (ids(&["x", "y"]), 1),
+                true,
+            ),
+            "(the status, the Retry-After, the code, the version named, no history named, (the \
+             session's elements and version), the session unwritten)"
+        );
+        assert_clean(&fx, &[""], REL, None).await;
+    }
+
+    /// A request dropped once its replace of a live drawing's file is
+    /// claimed does not end the upload: the session and the file still take
+    /// it, and the upload's tracking lives as long as the task that ends it:
+    /// a cancel meanwhile is not cancellable, and once the upload has ended
+    /// the transfer is not found.
+    #[tokio::test]
+    async fn a_drawing_upload_whose_request_is_dropped_after_its_claim_still_lands() {
+        const REL: &str = "b.excalidraw";
+        const TRANSFER: &str = "t-drawing";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, _frames) = canvas(&fx, REL).await;
+        let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        super::upload_commit_hold::set(
+            workspace.root(),
+            REL,
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = wait.recv_timeout(HANG_GUARD);
+            }),
+        );
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Replace(REL),
+            headers(None, Some(TRANSFER)),
+        );
+        upload.finish_text(scene_body(json!([
+            elem("x", 1, 1, "a1"),
+            elem("y", 1, 2, "a2")
+        ])));
+        tokio::time::timeout(HANG_GUARD, reached.recv())
+            .await
+            .expect("the upload reaches its hold after its claim")
+            .unwrap();
+        upload.drop_request().await;
+        let during = cancel(&fx.state, TRANSFER).await;
+        drop(release);
+        until("the drawing and its file took the upload", || {
+            drawn(&handle.session().http_read_view().content) == ids(&["x", "y"])
+                && std::fs::read_to_string(fx.path(REL))
+                    .is_ok_and(|file| drawn(&file) == ids(&["x", "y"]))
+        })
+        .await;
+        assert_clean(&fx, &[""], REL, Some(true)).await;
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        let mut after = cancel(&fx.state, TRANSFER).await;
+        while after != "not_found" && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            after = cancel(&fx.state, TRANSFER).await;
+        }
+        assert_eq!(
+            (during.as_str(), after.as_str()),
+            ("not_cancellable", "not_found"),
+            "(a cancel while the upload is held with its request gone, once it has ended)"
+        );
+    }
+
+    /// A replace of a live drawing's file cancelled while its publication
+    /// waits for the path, before its claim, takes nothing: the client's
+    /// cancel is answered as the client's, no canvas hears anything, the
+    /// session and the file are as they were, and the staged body is
+    /// removed and the slot released.
+    #[tokio::test(start_paused = true)]
+    async fn a_drawing_upload_cancelled_before_its_claim_takes_nothing() {
+        const REL: &str = "b.excalidraw";
+        const TRANSFER: &str = "t-before-claim";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, mut frames) = canvas(&fx, REL).await;
+        let file = std::fs::read_to_string(fx.path(REL)).unwrap();
+        let before = handle.session().http_read_view();
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Replace(REL),
+            headers(None, Some(TRANSFER)),
+        );
+        upload.send(b" ");
+        until_yielding("the upload's body streaming into its temporary", || {
+            temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
+        })
+        .await;
+        let key = fx.state.gate.test_hold_key(REL).await;
+        upload.finish_text(scene_body(json!([
+            elem("x", 1, 1, "a1"),
+            elem("y", 1, 2, "a2")
+        ])));
+        until_yielding("the upload's publication waiting for the path", || {
+            fx.users(REL) == 2
+        })
+        .await;
+        let answered = cancel(&fx.state, TRANSFER).await;
+        let (status, body) = json(response_yielding(upload).await).await;
+        drop(key);
+        assert_clean_yielding(&fx, &[""], REL, Some(false)).await;
+        let after = handle.session().http_read_view();
+        assert_eq!(
+            (
+                answered,
+                status,
+                body["code"].as_str().map(str::to_owned),
+                (
+                    after.content == before.content,
+                    after.authority_version == before.authority_version,
+                ),
+                std::fs::read_to_string(fx.path(REL)).unwrap() == file,
+                heard(&mut frames),
+            ),
+            (
+                "cancel_requested".to_owned(),
+                StatusCode::BAD_REQUEST,
+                Some("upload_incomplete".to_owned()),
+                (true, true),
+                true,
+                Vec::new(),
+            ),
+            "(the cancel's answer, the status, the code, (the session's scene and version as \
+             they were), the file as it was, the frames the canvas heard)"
+        );
+    }
+
+    /// An upload no live drawing takes publishes on the disk, as it did
+    /// before drawings were looked for, its bytes as they came: a replace of
+    /// a drawing no session holds, a create whose name a live drawing holds
+    /// (its file gone, which the session has not seen), and a replace of a
+    /// drawing whose session is in the removed state; the session takes
+    /// nothing in either case.
+    #[tokio::test]
+    async fn a_replace_upload_no_live_drawing_takes_publishes_on_the_disk() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let seed = scene_body(json!([elem("x", 1, 1, "a1")]));
+        let upload = scene_body(json!([elem("x", 1, 1, "a1"), elem("y", 1, 2, "a2")]));
+        let mut rows = Vec::new();
+
+        workspace.write_text("none.excalidraw", &seed).unwrap();
+        let (status, body) =
+            json(replace_drawing(&fx, "none.excalidraw", upload.clone()).await).await;
+        assert_clean(&fx, &[""], "none.excalidraw", Some(true)).await;
+        rows.push((
+            "no session",
+            status,
+            body["size"].as_u64(),
+            std::fs::read_to_string(fx.path("none.excalidraw")).unwrap() == upload,
+            None,
+        ));
+
+        workspace.write_text("created.excalidraw", &seed).unwrap();
+        let (created, _created_frames) = canvas(&fx, "created.excalidraw").await;
+        let before = created.session().http_read_view();
+        std::fs::remove_file(fx.path("created.excalidraw")).unwrap();
+        let mut create = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "created.excalidraw",
+            },
+            HeaderMap::new(),
+        );
+        create.finish_text(upload.clone());
+        let (status, body) = create.answer().await;
+        assert_clean(&fx, &[""], "created.excalidraw", Some(true)).await;
+        let after = created.session().http_read_view();
+        rows.push((
+            "a create",
+            status,
+            body["size"].as_u64(),
+            std::fs::read_to_string(fx.path("created.excalidraw")).unwrap() == upload,
+            Some(
+                after.content == before.content
+                    && after.authority_version == before.authority_version,
+            ),
+        ));
+
+        workspace.write_text("removed.excalidraw", &seed).unwrap();
+        let (removed, _removed_frames) = canvas(&fx, "removed.excalidraw").await;
+        std::fs::remove_file(fx.path("removed.excalidraw")).unwrap();
+        fx.state
+            .scene_sessions
+            .reconcile_event(
+                &workspace,
+                chan_workspace::WatchEvent::file(
+                    chan_workspace::WatchKind::Removed,
+                    "removed.excalidraw",
+                    chan_workspace::WorkspaceGeneration::default(),
+                ),
+            )
+            .await;
+        removed.session().test_backdate_pending_removal();
+        fx.state.scene_sessions.reconcile_pending(&workspace).await;
+        assert_eq!(
+            removed.session().token(),
+            None,
+            "fixture: the session is in the removed state"
+        );
+        workspace.write_text("removed.excalidraw", &seed).unwrap();
+        let before = removed.session().http_read_view();
+        let (status, body) =
+            json(replace_drawing(&fx, "removed.excalidraw", upload.clone()).await).await;
+        assert_clean(&fx, &[""], "removed.excalidraw", Some(true)).await;
+        let after = removed.session().http_read_view();
+        rows.push((
+            "a removed session",
+            status,
+            body["size"].as_u64(),
+            std::fs::read_to_string(fx.path("removed.excalidraw")).unwrap() == upload,
+            Some(
+                after.content == before.content
+                    && after.authority_version == before.authority_version
+                    && removed.session().token().is_none(),
+            ),
+        ));
+        let size = Some(upload.len() as u64);
+        assert_eq!(
+            rows,
+            [
+                ("no session", StatusCode::OK, size, true, None),
+                ("a create", StatusCode::OK, size, true, Some(true)),
+                ("a removed session", StatusCode::OK, size, true, Some(true)),
+            ],
+            "(the case, the status, the size, the file holds the upload's bytes, the session \
+             as it was)"
+        );
+    }
+
+    /// A replace of a live drawing's file holds one lease of the gate at a
+    /// time: its first admission's, its folder's key and its path's, let go
+    /// before its body is fed; then its publication's, the same two keys,
+    /// under which its job is claimed and the session's forced flush runs,
+    /// with no other admission. Its staged body is never published: it is
+    /// removed on a lane worker once the upload is answered, so with every
+    /// worker held the upload is answered with its temporary still there
+    /// and its slot taken, and both go once a worker is free.
+    #[tokio::test(start_paused = true)]
+    async fn a_drawing_upload_holds_one_lease_and_frees_its_slot_after_its_answer() {
+        const REL: &str = "d/b.excalidraw";
+        let fx = Fixture::new();
+        std::fs::create_dir(fx.path("d")).unwrap();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, _frames) = canvas(&fx, REL).await;
+        let session = Arc::clone(handle.session());
+        let gate = Arc::clone(&fx.state.gate);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noting = |at: &'static str| -> Box<dyn FnOnce() + Send> {
+            let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
+            Box::new(move || {
+                seen.lock().unwrap().push((
+                    at,
+                    gate.test_users("d"),
+                    gate.test_users(REL),
+                    gate.test_keys_in_use(),
+                ));
+            })
+        };
+        super::stage_open_hold::set(workspace.root(), REL, noting("the stage's opening"));
+        super::upload_lane_hold::set(
+            workspace.root(),
+            REL,
+            super::upload_lane_hold::At::Feed,
+            noting("the feed"),
+        );
+        super::upload_commit_hold::set(workspace.root(), REL, noting("the claimed upload"));
+        let (mut at_flush, release) = hold_next_flush(&session);
+        let before = gate.test_attempts();
+        let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+        upload.send(b" ");
+        until_yielding("the upload's body streaming into its temporary", || {
+            temps(&fx.path("d")).iter().any(|(_, len)| *len > 0)
+        })
+        .await;
+        let key = gate.test_hold_key(REL).await;
+        upload.finish_text(scene_body(json!([
+            elem("x", 1, 1, "a1"),
+            elem("y", 1, 2, "a2")
+        ])));
+        until_yielding("the upload's publication waiting for the path", || {
+            fx.users(REL) == 2
+        })
+        .await;
+        let first = hold_a_worker(&fx);
+        let second = hold_a_worker(&fx);
+        drop(key);
+        until_yielding("the upload's forced flush at its write", || {
+            at_flush.try_recv().is_ok()
+        })
+        .await;
+        noting("the flush")();
+        release.send(()).unwrap();
+        let (status, _) = json(response_yielding(upload).await).await;
+        let answered = (
+            status,
+            test_support::lane_counts(&fx.tenant),
+            temps(&fx.path("d")).len(),
+            gate.test_attempts() - before,
+        );
+        drop(first);
+        assert_clean_yielding(&fx, &["d"], REL, Some(true)).await;
+        drop(second);
+        assert_eq!(
+            (seen.lock().unwrap().clone(), answered),
+            (
+                vec![
+                    ("the stage's opening", 1, 1, 2),
+                    ("the feed", 0, 0, 0),
+                    ("the claimed upload", 1, 1, 2),
+                    ("the flush", 1, 1, 2),
+                ],
+                (StatusCode::OK, (1, 0), 1, 2),
+            ),
+            "((where, the folder's and the path's holders and waiters, the keys in use) at each \
+             step, (the status, the lane, the temporaries, the admissions) once answered with \
+             every worker held)"
+        );
+    }
+
+    /// A dirty live drawing that takes a replace upload merged with its
+    /// edits, and whose forced flush then does not land (its folder made
+    /// read-only), answers 503 `write_unflushed` naming the version of the
+    /// merge: the session holds both sides, unwritten, and its durable side
+    /// is the file's still, its baseline, its file token and size and its
+    /// budget, since the upload's body never reached the file, which is as
+    /// it was. The session's next flush then writes the merge.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_merged_upload_a_drawing_did_not_write_leaves_its_durable_side() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const REL: &str = "b.excalidraw";
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace
+            .write_text(REL, &scene_body(json!([elem("x", 1, 1, "a1")])))
+            .unwrap();
+        let (handle, _frames) = canvas(&fx, REL).await;
+        let session = Arc::clone(handle.session());
+        let file = std::fs::read(fx.path(REL)).unwrap();
+        let durable = session.test_durable();
+        let budget = session.http_write_view().write_budget;
+        handle
+            .push(vec![elem("y", 1, 2, "a2")], None, None)
+            .unwrap();
+        let mut upload = Upload::start(&fx.state, Target::Replace(REL), HeaderMap::new());
+        upload.send(b" ");
+        until_yielding("the upload's body streaming into its temporary", || {
+            temps(fx.root.path()).iter().any(|(_, len)| *len > 0)
+        })
+        .await;
+        let key = fx.state.gate.test_hold_key(REL).await;
+        upload.finish_text(scene_body(json!([
+            elem("x", 1, 1, "a1"),
+            elem("z", 1, 3, "a3")
+        ])));
+        until_yielding("the upload's publication waiting for the path", || {
+            fx.users(REL) == 2
+        })
+        .await;
+        // The staged body is removed on a worker once the upload is answered:
+        // with every worker held it waits until the folder is writable again.
+        let first = hold_a_worker(&fx);
+        let second = hold_a_worker(&fx);
+        let permissions = std::fs::metadata(fx.root.path()).unwrap().permissions();
+        std::fs::set_permissions(fx.root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        drop(key);
+        let response = response_yielding(upload).await;
+        std::fs::set_permissions(fx.root.path(), permissions).unwrap();
+        drop(first);
+        drop(second);
+        let retry = retry_after(&response);
+        let (status, body) = json(response).await;
+        let held = session.http_read_view();
+        let left = session.test_durable();
+        let unflushed = (
+            (status, retry, body["code"].as_str().map(str::to_owned)),
+            body["authority_version"].as_u64(),
+            (drawn(&held.content), held.authority_version),
+            (
+                left.0 == durable.0,
+                left.1 == durable.1,
+                left.2 == durable.2,
+                left.3,
+            ),
+            session.http_write_view().write_budget == budget,
+            (
+                std::fs::read(fx.path(REL)).unwrap() == file,
+                workspace.stat(REL).unwrap().mtime_ns == durable.1,
+            ),
+        );
+        let written =
+            crate::scene_sessions::flush_session(&session, &workspace, &fx.state.self_writes).await;
+        let landed = drawn(&std::fs::read_to_string(fx.path(REL)).unwrap());
+        assert_eq!(
+            (unflushed, (written, landed)),
+            (
+                (
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        None,
+                        Some("write_unflushed".to_owned())
+                    ),
+                    Some(2),
+                    (ids(&["x", "y", "z"]), 2),
+                    (true, true, true, true),
+                    true,
+                    (true, true),
+                ),
+                (true, ids(&["x", "y", "z"])),
+            ),
+            "(((the status, the Retry-After, the code), the version named, (the session's \
+             elements and version), (the baseline, the file token and the size the file's \
+             still, the session unwritten), the budget as it was, (the file's bytes and time as \
+             they were)), (the next flush written, the file's elements then))"
+        );
+        assert_clean_yielding(&fx, &[""], REL, None).await;
     }
 }
