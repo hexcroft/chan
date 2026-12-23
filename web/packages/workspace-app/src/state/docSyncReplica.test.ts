@@ -357,13 +357,14 @@ describe("a pumped tab takes no whole-text write", () => {
     resetLayout([blank(TAB)]);
     await pumped();
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
-    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
     const write = vi.spyOn(api, "write");
     syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
 
     await saveMissingTabHere(TAB);
 
-    expect({ writes: write.mock.calls.length, token: readTab(TAB)!.savedMtimeNs }).toEqual({ writes: 0, token: "2000" });
+    // The classic Save here does not start on a pumped tab: it reads nothing, so no answer of its read can reach the tab.
+    expect({ reads: read.mock.calls.length, writes: write.mock.calls.length, token: readTab(TAB)!.savedMtimeNs }).toEqual({ reads: 0, writes: 0, token: "2000" });
   });
 
   test("not by a close's save, which waits on the pump instead", async () => {
