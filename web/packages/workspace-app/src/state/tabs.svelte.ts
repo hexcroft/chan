@@ -8606,6 +8606,9 @@ const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// is another life: its save is its own, and never the closed life's, whose
 /// write may still be out. Reactive, for `saveInFlightOrFailed`.
 const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
+/// The tab as the running classic save's current pass found it when the pass began: its path, the load whose text it held (`tabInstalledLoads`) and the count of its buffer replacements (`tabBufferReplacements`). Each pass writes the tab as it then is, so a failure is that pass's, whatever a call that joined the save found; a person's Save judges a failure by it (`saveTabByPerson`). One object per running save, by the tab's lifetime, updated as each pass begins (`runSave`).
+type ClassicSaveIssue = { path: string; installed: number | undefined; replaced: number | undefined };
+const classicSaveIssues = new Map<string, ClassicSaveIssue>();
 const savingTabActivity = $state<Record<string, boolean>>({});
 /// The lifetimes whose running save is with the tab's live session: the
 /// session was asked and has not answered. Such a save writes through no
@@ -9849,9 +9852,20 @@ function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) 
     return running;
   }
   if (closeRefusesWrite(t, byOp)) return Promise.resolve("held");
-  const run = runSave(t, byOp);
+  const issue = classicSaveIssue(t);
+  const run = runSave(t, issue, byOp);
   savingTabs.set(t.tabLifetimeId, run);
+  classicSaveIssues.set(t.tabLifetimeId, issue);
   return run;
+}
+
+/// The tab of `t`'s life as a classic save's pass finds it now (`ClassicSaveIssue`). Read untracked, as a save started from an effect reads the tab.
+function classicSaveIssue(t: FileTab): ClassicSaveIssue {
+  return untrack(() => ({
+    path: (tabOfLife(t) ?? t).path,
+    installed: tabInstalledLoads.get(t.id),
+    replaced: tabBufferReplacements.get(t.id),
+  }));
 }
 
 /// Whether a close refuses a classic write of `t`'s text now: one holds the
@@ -9884,13 +9898,15 @@ function tabOfLife(t: FileTab): FileTab | null {
 /// Why a save's last pass left the buffer unwritten without a reason on the tab's save line: a live session refused the buffer, the session's connection outage paused the save, or a close holds the tab's writes. "unsettled": a pump did not answer its Save as saved, whatever its reading says of the text; the session says why on the save line.
 type SaveHold = "refused" | "paused" | "held" | "unsettled" | "unproved" | null;
 
-async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
+async function runSave(t: FileTab, issue: ClassicSaveIssue, byOp?: string): Promise<SaveHold> {
   const lifetime = t.tabLifetimeId;
   savingTabActivity[lifetime] = true;
   try {
     let held: SaveHold;
     do {
       saveAgainAfterCurrent.delete(lifetime);
+      // Each pass writes the tab as it is when the pass begins: for a queued pass, a load or a resolution since the last one may have replaced its buffer.
+      Object.assign(issue, classicSaveIssue(t));
       // A pass queued behind a close's own attempt is not the close's: it
       // writes nothing while the close holds the tab (`performSaveOnce`).
       held = await performSaveOnce(t, byOp);
@@ -9902,6 +9918,7 @@ async function runSave(t: FileTab, byOp?: string): Promise<SaveHold> {
     return held;
   } finally {
     savingTabs.delete(lifetime);
+    classicSaveIssues.delete(lifetime);
     delete savingTabActivity[lifetime];
     saveAgainAfterCurrent.delete(lifetime);
   }
@@ -13080,17 +13097,20 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
 }
 
-/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab it was asked of: the same life at the same path, holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved, reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab whose text it carried: the same life at the path the write went to, holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved, reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+///
+/// A Save asked for while a classic save of the tab's life runs joins that save and fails with it (`performSave`), so the write it is judged by is the running save's pass (`ClassicSaveIssue`), not the tab as the Save found it: a write sent before a reload fails over the old load's text, whoever asked last.
 export async function saveTabByPerson(t: FileTab): Promise<void> {
-  const path = t.path;
-  const installed = tabInstalledLoads.get(t.id);
-  const replaced = tabBufferReplacements.get(t.id);
+  const own = classicSaveIssue(t);
+  const saving = saveTab(t);
+  // The classic save of the tab's life that runs once this Save has started or joined it: `saveTab` reaches `performSave` in the call's own turn. A Save a pump takes may read here a save still running for an earlier load, whose identity the tab no longer holds; nothing is said to a pumped tab anyway (`sayClassicSaveFailure`).
+  const issue = classicSaveIssues.get(t.tabLifetimeId) ?? own;
   try {
-    await saveTab(t);
+    await saving;
   } catch (e) {
     const live = tabOfLife(t);
-    if (live === null || live.path !== path) return;
-    if (tabInstalledLoads.get(live.id) !== installed || tabBufferReplacements.get(live.id) !== replaced) return;
+    if (live === null || live.path !== issue.path) return;
+    if (tabInstalledLoads.get(live.id) !== issue.installed || tabBufferReplacements.get(live.id) !== issue.replaced) return;
     sayClassicSaveFailure(live, e);
   }
 }
