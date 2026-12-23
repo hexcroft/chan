@@ -5,7 +5,7 @@
 // `visibilitychange` (`hidden` -> `visible`), persisted `pageshow`, or
 // `online` on short background/resume cycles well below `WAKE_GAP_MS`.
 //
-// A page the browser froze (Page Lifecycle) runs no timers while frozen and hears `resume` at its document as it thaws, however short the freeze; the browser may end the page's sockets then.
+// A page the browser froze (Page Lifecycle) hears `freeze` at its document, runs no timers while frozen and hears `resume` there as it thaws, however short the freeze; the browser may end the page's sockets then. A thaw from a hidden freeze can fire `visibilitychange` before `resume`.
 
 export interface WakeGapOptions {
   /** How often to sample the wall clock. */
@@ -22,7 +22,7 @@ export const WAKE_PROBE_MS = 2000;
 export const WAKE_GAP_MS = 6000;
 export const WAKE_COALESCE_MS = 250;
 
-/** Why a resume wake fired: a wall-clock gap between two probe ticks, a return to visible, a persisted `pageshow`, a return online, or a thaw from a freeze. A burst of signals coalesced into one wake carries the first signal's reason. */
+/** Why a resume wake fired: a wall-clock gap between two probe ticks, a return to visible, a persisted `pageshow`, a return online, or a thaw from a freeze (`resume` at the document, or whichever signal is the first after a `freeze`). A burst of signals coalesced into one wake carries the first signal's reason. */
 export type WakeReason = "gap" | "visible" | "pageshow" | "online" | "resume";
 
 /** Call `onWake()` once per detected wall-clock jump greater than `gapMs`. */
@@ -56,6 +56,8 @@ function createResumeWakeDetector(
 
   let lastSample = now();
   let lastWakeAt = Number.NEGATIVE_INFINITY;
+  // A `freeze` was heard and no wake has followed it yet.
+  let frozen = false;
 
   const triggerWake = (reason: WakeReason, resetSample: boolean): void => {
     const t = now();
@@ -64,7 +66,10 @@ function createResumeWakeDetector(
     // A negative delta means the wall clock stepped backwards: treat as not recent.
     if (sinceLast >= 0 && sinceLast < coalesceMs) return;
     lastWakeAt = t;
-    onWake(reason);
+    // The first wake after a freeze is the thaw, whichever signal brings it, so its subscribers hear the suspension even when `visibilitychange` beats `resume`.
+    const thaw = frozen;
+    frozen = false;
+    onWake(thaw ? "resume" : reason);
   };
 
   const timer = setInterval(() => {
@@ -100,15 +105,22 @@ function createResumeWakeDetector(
   const onResume = (): void => {
     triggerWake("resume", true);
   };
+  // A thaw is a new wake however soon after the last one it comes, so a freeze ends that wake's coalescing window: only the signals of one thaw are a burst.
+  const onFreeze = (): void => {
+    lastWakeAt = Number.NEGATIVE_INFINITY;
+    frozen = true;
+  };
 
   document.addEventListener("visibilitychange", onVisibility);
-  // The browser fires `resume` at the document, without bubbling, so a window listener never hears it.
+  // The browser fires `freeze` and `resume` at the document, without bubbling, so a window listener never hears them.
+  document.addEventListener("freeze", onFreeze);
   document.addEventListener("resume", onResume);
   window.addEventListener("pageshow", onPageshow);
   window.addEventListener("online", onOnline);
   return () => {
     disposeTimer();
     document.removeEventListener("visibilitychange", onVisibility);
+    document.removeEventListener("freeze", onFreeze);
     document.removeEventListener("resume", onResume);
     window.removeEventListener("pageshow", onPageshow);
     window.removeEventListener("online", onOnline);
@@ -133,7 +145,7 @@ function notifySharedResume(reason: WakeReason): void {
 }
 
 /** Call `onWake(reason)` once per resume of a suspended, backgrounded or frozen page: a wall-clock jump, a `hidden` -> `visible` transition, a persisted `pageshow`, the browser returning `online`, or a thaw from a Page Lifecycle freeze (`resume` at the document). Plain focus changes while already visible do not trigger it.
- *  Burst signals belonging to one wake are coalesced into the first one's wake, and every event-driven wake resets the wall-clock gap sample so the delayed interval tick does not fire a second time. Default-option callers share a single underlying detector and timer, and each hears every wake's reason. */
+ *  Burst signals belonging to one wake are coalesced into the first one's wake, and every event-driven wake resets the wall-clock gap sample so the delayed interval tick does not fire a second time. A `freeze` at the document starts a new wake: the first signal after it, whichever it is, wakes with the reason `"resume"`, and the rest of that thaw's signals coalesce into it. Default-option callers share a single underlying detector and timer, and each hears every wake's reason. */
 export function installResumeWakeListeners(
   onWake: (reason: WakeReason) => void,
   options: WakeGapOptions = {},

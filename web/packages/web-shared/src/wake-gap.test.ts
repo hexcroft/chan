@@ -279,3 +279,107 @@ describe("a wake's reason and a thaw from a freeze", () => {
     }
   });
 });
+
+describe("a freeze and the thaw after it", () => {
+  function freeze(): void {
+    document.dispatchEvent(new Event("freeze"));
+  }
+
+  test.each<[string, () => void]>([
+    ["an earlier thaw", () => {
+      freeze();
+      document.dispatchEvent(new Event("resume"));
+    }],
+    ["a return online", () => window.dispatchEvent(new Event("online"))],
+  ])("a thaw 100 ms after the wake of %s, with a freeze between them, is a wake of its own", (_, earlier) => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    earlier();
+    const first = onWake.mock.calls.length;
+    freeze();
+    clock += 100;
+    document.dispatchEvent(new Event("resume"));
+
+    expect({ first, after: onWake.mock.calls.length, last: onWake.mock.calls.at(-1) }).toEqual({ first: 1, after: 2, last: ["resume"] });
+    dispose();
+  });
+
+  test.each<[string, (clock: { t: number }) => void]>([
+    ["visible", () => setVisibility("visible")],
+    ["pageshow", () => dispatchPersistedPageshow()],
+    ["online", () => window.dispatchEvent(new Event("online"))],
+    ["gap", (clock) => {
+      clock.t += WAKE_GAP_MS + 1;
+      vi.advanceTimersByTime(WAKE_PROBE_MS);
+    }],
+  ])("a %s as the first signal after a freeze wakes with the reason resume", (_, signal) => {
+    const clock = { t: 1_000 };
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock.t });
+
+    setVisibility("hidden");
+    freeze();
+    signal(clock);
+
+    expect(onWake.mock.calls).toEqual([["resume"]]);
+    dispose();
+  });
+
+  test("the other signals of the thaw coalesce into its first, and a wake past the window has its own reason", () => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    setVisibility("hidden");
+    freeze();
+    clock += 2_000;
+    setVisibility("visible");
+    clock += 10;
+    document.dispatchEvent(new Event("resume"));
+    clock += 10;
+    dispatchPersistedPageshow();
+    clock += 10;
+    window.dispatchEvent(new Event("online"));
+    const thaw = onWake.mock.calls.map((c) => c[0]);
+    clock += WAKE_COALESCE_MS;
+    window.dispatchEvent(new Event("online"));
+
+    expect({ thaw, after: onWake.mock.calls.map((c) => c[0]) }).toEqual({ thaw: ["resume"], after: ["resume", "online"] });
+    dispose();
+  });
+
+  test("the first signal after a freeze resets the sample, so the first tick after a frozen spell past WAKE_GAP_MS does not wake again", () => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    setVisibility("hidden");
+    freeze();
+    clock += WAKE_GAP_MS + 2_000;
+    setVisibility("visible");
+    clock += WAKE_PROBE_MS;
+    vi.advanceTimersByTime(WAKE_PROBE_MS);
+
+    expect(onWake.mock.calls).toEqual([["resume"]]);
+    dispose();
+  });
+
+  test("a freeze with no thaw after it wakes nothing, however long the probe ticks on", () => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    freeze();
+    for (let i = 0; i < 3; i += 1) {
+      clock += WAKE_PROBE_MS;
+      vi.advanceTimersByTime(WAKE_PROBE_MS);
+    }
+    const frozen = onWake.mock.calls.length;
+    document.dispatchEvent(new Event("resume"));
+
+    expect({ frozen, thaw: onWake.mock.calls }).toEqual({ frozen: 0, thaw: [["resume"]] });
+    dispose();
+  });
+});
