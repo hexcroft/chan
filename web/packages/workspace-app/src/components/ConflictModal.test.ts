@@ -14,17 +14,12 @@ vi.mock("../state/tabs.svelte", async (importOriginal) => {
   };
 });
 
-import { fileTab, resetLayout, readTab } from "../__tests__/tabs";
 import ConflictModal from "./ConflictModal.svelte";
-import { installRecovery } from "../__tests__/recoveryStorage";
-import { copyStatus } from "../state/recoveryCopies.svelte";
-import { workspace } from "../state/workspace.svelte";
 import {
   conflictDialog,
   dismissConflict,
   overwriteConflictedTab,
   reloadConflictedTab,
-  type DocChoiceReason,
 } from "../state/tabs.svelte";
 import {
   clickBackdrop,
@@ -152,52 +147,6 @@ describe("ConflictModal", () => {
 
 
 describe("document conflict wording", () => {
-  test.each([
-    ["first_attach", "This tab and the server contain different edits."],
-    ["unconfirmed", "It is not known whether your last sent edits reached the server. Your text is still in this tab."],
-    ["combine", "Automatic syncing could not combine these edits. Your text is still in this tab."],
-    ["commit", "The editor could not prepare your text for syncing. Your text is still in this tab. Try again before overwriting the server text."],
-  ] as const)("the %s hold explains its own reason", async (reason, body) => {
-    resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: reason as DocChoiceReason } })]);
-    const target = mountDialog(ConflictModal);
-    conflictDialog.kind = "first_attach";
-    await open(target);
-    expect(dialogName(dialogIn(target)!)).toBe("Choose which text to keep");
-    expect(target.textContent).toContain(body);
-    expect(target.textContent).toContain("Use server text replaces this tab with the last server text received. Overwrite server text sends this tab's text and reverts other people's edits that are missing from it. Decide later changes neither text and leaves saving paused.");
-    expect(target.textContent).not.toContain("changed on disk since");
-    expect(target.textContent).toContain("No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.");
-    button(target, "Use server text (discard this tab's edits)").click();
-    button(target, "Overwrite server text (revert others' edits)").click();
-    expect(reloadConflictedTab).toHaveBeenCalledOnce();
-    expect(overwriteConflictedTab).toHaveBeenCalledOnce();
-    readTab("tab-1")!.doc!.choiceReason = reason === "first_attach" ? "unconfirmed" : "first_attach";
-    await settle();
-    expect(target.textContent).not.toContain(body);
-  });
-
-  test.each([
-    ["in read mode", { readMode: true }],
-    ["of a file the disk refuses writes to", { fsWritable: false }],
-  ] as const)("Overwrite server text is disabled for a tab %s and says why, and Use server text is not", async (_how, how) => {
-    resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", ...how,
-      doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } })]);
-    const target = mountDialog(ConflictModal);
-    conflictDialog.kind = "first_attach";
-    await open(target);
-    const overwrite = button(target, "Overwrite server text (revert others' edits)");
-    const readOnly = { overwrite: overwrite.disabled, title: overwrite.title, reload: button(target, "Use server text (discard this tab's edits)").disabled };
-    overwrite.click();
-    Object.assign(readTab("tab-1")!, { readMode: false, fsWritable: true });
-    await settle();
-
-    expect({ readOnly, clicked: vi.mocked(overwriteConflictedTab).mock.calls.length,
-      writable: { overwrite: overwrite.disabled, title: overwrite.title } }).toEqual({
-      readOnly: { overwrite: true, title: "This tab is read-only: its text cannot be sent over the server's.", reload: false },
-      clicked: 0, writable: { overwrite: false, title: "" },
-    });
-  });
-
   test("a retained disk conflict names the shared live text and the disk file", async () => {
     const target = mountDialog(ConflictModal);
     conflictDialog.diskConflicted = true;
@@ -208,28 +157,5 @@ describe("document conflict wording", () => {
     button(target, "Overwrite disk (revert external edits)").click();
     expect(reloadConflictedTab).toHaveBeenCalledOnce();
     expect(overwriteConflictedTab).toHaveBeenCalledOnce();
-  });
-});
-
-describe("the first-attach hold over a tab whose copy waits for the workspace root", () => {
-  // A workspace window whose root has not arrived keeps the tab's copy
-  // pending and unproved: the hold says no recovery copy is available.
-  test("says no recovery copy is available while the copy is pending", async () => {
-    const stop = installRecovery();
-    const root = workspace.info;
-    workspace.info = null;
-    try {
-      resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } })]);
-      const target = mountDialog(ConflictModal);
-      conflictDialog.kind = "first_attach";
-      await open(target);
-      const status = copyStatus(readTab("tab-1")!.tabLifetimeId);
-
-      expect({ needed: status.needed, pending: status.pending, proved: status.proved, sentence: (target.textContent ?? "").includes("No recovery copy is available.") })
-        .toEqual({ needed: true, pending: true, proved: false, sentence: true });
-    } finally {
-      workspace.info = root;
-      stop();
-    }
   });
 });

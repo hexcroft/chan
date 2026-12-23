@@ -120,8 +120,6 @@ function loadedFileTab(): FileTab {
     refusedUnwritten: true,
     createOnly: true,
     unresolvedLivePush: true,
-    lastLivePushText: "body",
-    pushesLeftBehind: [{ path: "notes/earlier.md", epoch: "object-0", version: 2, sent: "body" }],
     unresolvedLiveSave: true,
     fileMissing: { path: "notes/loaded.md", fragment: null, suggestedPath: null },
     inspectorOpen: true,

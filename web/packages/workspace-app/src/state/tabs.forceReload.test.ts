@@ -9,13 +9,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { answer, blank, docSockets, goLive, installDocSockets, L1, load, PATH, turns } from "../__tests__/replicaSync";
+import { flushFrame } from "../__tests__/replicaPump";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
-import { hubFor, resetTabDocsForTests } from "./tabDocs.svelte";
+import { hubFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
 import { clearRecentlyClosedTabsForTest, forceReloadFromDisk, registerPendingEditFlush } from "./tabs.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -30,8 +31,6 @@ let cleanups: (() => void)[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
   installDocSockets();
@@ -160,11 +159,54 @@ describe("Reload from disk of a live pumped tab that reads clean", () => {
   });
 });
 
+describe("Reload from disk of a pumped tab asks by its pump's reading alone", () => {
+  /// What the tab's own flag and its pump's reading say of a disk conflict.
+  const conflictOf = () => {
+    const t = readTab(TAB)!;
+    const reading = replicaReadingOf(t);
+    expect(reading, "a pump holds the tab").not.toBeNull();
+    return { flag: t.diskConflicted === true, pump: reading!.conflict, status: reading!.status };
+  };
+
+  test("a conflict flag its load left, which the server has ended since, asks nothing: one reload goes out", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n", { disk_conflicted: true });
+    expect(hubFor(TAB) !== undefined, "the load installed a hub").toBe(true);
+    goLive();
+    lastDocSocket().deliver({ type: "conflict", active: false }, flushFrame(false));
+    await turns();
+    const resolve = vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(answer(PATH, "disk text\n", { authority_version: 2 }));
+    const before = conflictOf();
+
+    const asked = await reloadUnasked();
+
+    expect({ before, asked, chosen: resolve.mock.calls.map((c) => [c[1], c[2]]) }).toEqual({
+      before: { flag: true, pump: false, status: "saved" },
+      asked: false,
+      chosen: [["reload", { version: 1, epoch: L1 }]],
+    });
+  });
+
+  test("a conflict its pump holds, which the tab's own flag does not show, asks before anything is sent", async () => {
+    const resolve = await livePumped();
+    lastDocSocket().deliver({ type: "conflict", active: true, disk_mtime_ns: "9000", disk_side: "side@9" });
+    await turns();
+    const before = conflictOf();
+
+    const asked = await reloadUnasked();
+
+    expect({ before, asked, resolves: resolve.mock.calls.length }).toEqual({
+      before: { flag: false, pump: true, status: "unsaved" },
+      asked: true,
+      resolves: 0,
+    });
+  });
+});
+
 describe("Reload from disk of a clean tab no pump holds", () => {
   // A guard: the input check is a pumped tab's; a classic tab's reload reads the disk as it always has.
   test("reads the file again while its editor holds input, and the status line says nothing of that input", async () => {
-    localStorage.removeItem("chan.replica");
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "disk text\n"));

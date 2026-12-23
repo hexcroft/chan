@@ -1,20 +1,18 @@
 // @vitest-environment jsdom
 
-// The saved file's tree entry, which the Details card reads, follows the
-// file's disk state as a save reports it: a live session's flush frame and
-// snapshot (doc and scene) and a classic save's answer give the entry their
-// modified time and size, since a save through a session sends no watch frame
-// and only a listing writes the tree otherwise.
+// The saved file's tree entry, which the Details card reads, follows the file's disk state as a save reports it: a drawing session's flush frame and snapshot, a pump's, and a classic save's answer give the entry their modified time and size, since a save through a session or a pump sends no watch frame and only a listing writes the tree otherwise.
 
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { TreeEntry } from "../api/types";
-import { acquireDocSession, resetDocSyncForTests } from "./docSync.svelte";
 import { acquireSceneSession, resetSceneSyncForTests } from "./sceneSync.svelte";
 import { tree } from "./store.svelte";
 import { saveTab, type FileTab } from "./tabs.svelte";
+import { hello, L1, resume, snapshot } from "../__tests__/replicaPump";
+import { blank, load } from "../__tests__/replicaSync";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { pumpFor, resetTabDocsForTests } from "./tabDocs.svelte";
 
 class FakeSocket {
   url: string;
@@ -74,21 +72,6 @@ function installed(tab: FileTab): FileTab {
   return readTab(tab.id)!;
 }
 
-function docSnap(extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    type: "snapshot",
-    path: DOC,
-    version: 0,
-    doc: "hello",
-    dirty: false,
-    conflicted: false,
-    mtime_ns: SNAP_NS,
-    size: 9,
-    cursors: [],
-    ...extra,
-  };
-}
-
 function sceneSnap(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     type: "snapshot",
@@ -104,15 +87,6 @@ function sceneSnap(extra: Record<string, unknown> = {}): Record<string, unknown>
     cursors: [],
     ...extra,
   };
-}
-
-/// A doc session on a clean document tab, its socket open.
-function docSocket(): FakeSocket {
-  const tab = installed(fileTab({ id: "doc-tab", path: DOC, content: "hello", saved: "hello", mode: "source" }));
-  expect(acquireDocSession(tab)).not.toBeNull();
-  const sock = sockets[sockets.length - 1]!;
-  sock.open();
-  return sock;
 }
 
 /// A scene session on a clean drawing tab, its socket open.
@@ -134,7 +108,6 @@ function sceneSocket(): FakeSocket {
 }
 
 beforeEach(() => {
-  localStorage.setItem("chan.docsync", "1");
   localStorage.setItem("chan.scenesync", "1");
   sockets.length = 0;
   setSocketFactory((url) => new FakeSocket(url) as unknown as WebSocket);
@@ -142,25 +115,12 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  resetDocSyncForTests();
   resetSceneSyncForTests();
+  resetTabDocsForTests();
   setSocketFactory(null);
   vi.restoreAllMocks();
   localStorage.clear();
   tree.entries = [];
-});
-
-test("a doc session's flush frame gives the entry the saved time and size", () => {
-  const sock = docSocket();
-  sock.frame(docSnap());
-  sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS, size: 12 });
-  expect(entryOf(DOC), "the entry after the flush frame").toMatchObject({ mtime: FLUSH_S, size: 12 });
-});
-
-test("a doc session's snapshot gives the entry the authority's time and size", () => {
-  const sock = docSocket();
-  sock.frame(docSnap());
-  expect(entryOf(DOC), "the entry after the snapshot").toMatchObject({ mtime: SNAP_S, size: 9 });
 });
 
 test("a scene session's flush frame gives the entry the saved time and size", () => {
@@ -193,31 +153,6 @@ test("a classic save a live session took gives the entry its time and leaves the
   expect(entryOf(DOC), "the entry after the diverted answer").toMatchObject({ mtime: FLUSH_S, size: LISTED.size });
 });
 
-test("a flush frame without a size leaves the entry's size", () => {
-  const sock = docSocket();
-  sock.frame(docSnap({ size: undefined }));
-  sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS });
-  expect(entryOf(DOC)?.size, "the size after a sizeless flush frame").toBe(LISTED.size);
-});
-
-test("a frame with no token leaves the entry", () => {
-  const sock = docSocket();
-  sock.frame(docSnap({ mtime_ns: null, size: undefined }));
-  expect(entryOf(DOC), "the entry after a tokenless snapshot").toMatchObject(LISTED);
-});
-
-test("a conflicted doc session's frames leave the entry", () => {
-  const sock = docSocket();
-  // The token and size of a conflicted authority are its last flush's, not
-  // the disk's the conflict found.
-  sock.frame(docSnap({ conflicted: true }));
-  expect(entryOf(DOC), "the entry after a conflicted snapshot").toMatchObject(LISTED);
-  // A reattach across a conflict restates it ahead of the flush frame.
-  sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1751235555000000000" });
-  sock.frame({ type: "flush", dirty: true, mtime_ns: SNAP_NS, size: 9 });
-  expect(entryOf(DOC), "the entry after a flush frame in a conflict").toMatchObject(LISTED);
-});
-
 test("a conflicted scene session's snapshot leaves the entry", () => {
   const sock = sceneSocket();
   // A scene session restates its conflict in every snapshot, its only
@@ -226,10 +161,62 @@ test("a conflicted scene session's snapshot leaves the entry", () => {
   expect(entryOf(SCENE), "the entry after a conflicted snapshot").toMatchObject(LISTED);
 });
 
-test("a frame for a file the tree does not hold changes no entry", () => {
-  tree.entries = [listed(SCENE)];
-  const sock = docSocket();
-  sock.frame(docSnap());
-  sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS, size: 12 });
-  expect(tree.entries, "the tree after frames for an unlisted file").toEqual([listed(SCENE)]);
+describe("a pumped tab", () => {
+  /// A tab of DOC whose load bound a pump, with the socket that pump dialed; `base` is whether the load's read named a version, so that the attach is answered with a resume, not a snapshot.
+  async function pumpSocket(base = true): Promise<FakeSocket> {
+    resetLayout([blank("pumped-tab", DOC)]);
+    await load("pumped-tab", "hello\n", base ? {} : { authority_version: null, authority_epoch: undefined });
+    expect(pumpFor("pumped-tab"), "the load bound a pump").toBeDefined();
+    return sockets[sockets.length - 1]!;
+  }
+
+  /// The pump's socket, live at the load's base.
+  async function liveSocket(): Promise<FakeSocket> {
+    const sock = await pumpSocket();
+    sock.frame(hello());
+    sock.frame(resume(1, L1));
+    return sock;
+  }
+
+  test("a flush frame gives the entry the saved time and size", async () => {
+    const sock = await liveSocket();
+    sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS, size: 12 });
+    expect(entryOf(DOC), "the entry after the flush frame").toMatchObject({ mtime: FLUSH_S, size: 12 });
+  });
+
+  test("the snapshot its attach is answered with gives the entry the server's time and size", async () => {
+    const sock = await pumpSocket(false);
+    sock.frame(hello());
+    sock.frame(snapshot("hello\n", 3, "first", "unknown", { mtime_ns: SNAP_NS, size: 9 }));
+    expect(entryOf(DOC), "the entry after the snapshot").toMatchObject({ mtime: SNAP_S, size: 9 });
+  });
+
+  test("a flush frame without a size leaves the entry's size", async () => {
+    const sock = await liveSocket();
+    sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS });
+    expect(entryOf(DOC), "the entry after a sizeless flush frame").toMatchObject({ mtime: FLUSH_S, size: LISTED.size });
+  });
+
+  test("a frame with no token leaves the entry", async () => {
+    const sock = await pumpSocket(false);
+    sock.frame(hello());
+    sock.frame(snapshot("hello\n", 3, "first", "unknown", { mtime_ns: null }));
+    sock.frame({ type: "flush", dirty: false });
+    expect(entryOf(DOC), "the entry after a tokenless snapshot and flush").toMatchObject(LISTED);
+  });
+
+  test("the frames of a server that holds a disk conflict leave the entry", async () => {
+    const sock = await liveSocket();
+    // The token and size of a conflicted server are its last flush's, not the disk's the conflict found.
+    sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1751235555000000000", disk_side: "side" });
+    sock.frame({ type: "flush", dirty: true, mtime_ns: SNAP_NS, size: 9 });
+    expect(entryOf(DOC), "the entry after a flush frame in a conflict").toMatchObject(LISTED);
+  });
+
+  test("a frame for a file the tree does not hold changes no entry", async () => {
+    tree.entries = [listed(SCENE)];
+    const sock = await liveSocket();
+    sock.frame({ type: "flush", dirty: false, mtime_ns: FLUSH_NS, size: 12 });
+    expect(tree.entries, "the tree after a frame for an unlisted file").toEqual([listed(SCENE)]);
+  });
 });

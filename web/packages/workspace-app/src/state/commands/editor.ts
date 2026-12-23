@@ -40,6 +40,7 @@ import {
   isDirty,
   openTerminalInActivePane,
   saveDraftTabToWorkspace,
+  saveTabByPerson,
   saveTabEdits,
   setTabHighlightTrailingWhitespace,
   setTabInspectorOpen,
@@ -51,6 +52,7 @@ import {
   tabHasOutline,
   tabHasStyleToolbar,
   tabLabel,
+  tabSendsNothing,
   type FileTab,
 } from "../tabs.svelte";
 import { notify } from "../notify.svelte";
@@ -80,6 +82,12 @@ function onFile(fn: (tab: FileTab) => void): () => void {
 function onPlacedFile(ctx: CommandContext): boolean {
   const tab = activeFileTab();
   return onSurface(ctx, "file") && !(tab !== null && isDraftClientPath(tab.path));
+}
+
+/// The active file tab where its text may be written: it is not in read mode, and its file takes writes (`tabSendsNothing`). Null otherwise, and when no file tab is active.
+function activeWritableFile(): FileTab | null {
+  const tab = activeFileTab();
+  return tab !== null && !tabSendsNothing(tab) ? tab : null;
 }
 
 /// The active file tab's value for a toggle's state, null when no file tab
@@ -534,6 +542,30 @@ registerCommands([
     // a terminal-only window has no file surface to create in.
     available: (ctx) => workspaceOnly(ctx),
     run: () => dispatchChanCommand("app.file.new"),
+  },
+  {
+    // Saves the active tab now (`saveTab`): a classic tab writes its text, and a tab a live session or a pump holds asks that session or pump. No chord is bound to it; the launcher lists it, and a person may assign one.
+    id: "app.file.save",
+    title: "Save file",
+    category: "Editor",
+    scope: "app",
+    surface: "file",
+    requirement: "files",
+    keywords: ["write", "disk", "store"],
+    available: (ctx) => onSurface(ctx, "file") && activeWritableFile() !== null,
+    unavailableReason: () => "Needs a writable file",
+    // The tab is read again at the run: one closed or turned read-only since the launcher listed the command is not written. Its mounted editor commits the input it buffers first (a board's stroke waits out a debounce), so the Save writes what the person sees; a commit that throws saves nothing, as the text would lack that input, and says so. A failed write is said on the tab's save line (`saveTabByPerson`).
+    run: () => {
+      const tab = activeWritableFile();
+      if (tab === null) return;
+      try {
+        flushTabEdits([tab]);
+      } catch (err) {
+        notify(`${tabLabel(tab)} was not saved because its editor could not commit its input (${(err as Error).message}).`);
+        return;
+      }
+      void saveTabByPerson(tab);
+    },
   },
   {
     id: "app.editor.toggleCollapse",

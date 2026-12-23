@@ -1,14 +1,8 @@
 // Remote peer cursors for co-edited documents.
 //
-// Presentation layer for the doc-session `cursor` frames: a StateField
-// keyed by the server ATTACH id (not window_id - two panes of one window
-// attach the same doc separately) renders every remote peer as a
-// translucent selection plus a zero-width caret widget carrying the
-// peer's name flag. docSync owns the socket and dispatches the effects
-// below; this module never talks to the network and never imports
-// docSync.
+// Presentation layer for the document socket's `cursor` frames: a StateField keyed by the server ATTACH id (not window_id - two panes of one window attach the same doc separately) renders every remote peer as a translucent selection plus a zero-width caret widget carrying the peer's name flag. One caller owns a socket and dispatches the effects below: the presence of a live-synced tab's hub (`state/docSyncReplica.svelte.ts`), which takes its pump's frames. This module never talks to the network and does not import its caller.
 //
-// Contract for the docSync pump (server frame -> dispatch):
+// What the caller dispatches for each server frame (server frame -> dispatch):
 //
 //   cursor {id, w, anchor, head}  -> cursorFrameEffects(frame)
 //   cursor-gone {id}              -> removePeerEffect.of({ id })
@@ -20,13 +14,7 @@
 //                                    dispatch when nonempty (silent
 //                                    rename, no flag flash)
 //
-// One dispatch may batch any number of these effects. An editor remount
-// starts from an empty field; docSync re-seeds presence from its own
-// peer cache. Anchor/head are CM doc offsets (UTF-16 code units, the
-// wire unit); out-of-range positions are clamped, never rejected - a
-// cursor frame may race a concurrent edit by design (the server does
-// not rebase cursors; clients map peers through their own transactions
-// and the peer's next throttled frame corrects any residue).
+// One dispatch may batch any number of these effects. An editor remount starts from an empty field; the caller re-seeds presence from its own peer cache. Anchor/head are CM doc offsets (UTF-16 code units, the wire unit); out-of-range positions are clamped, never rejected - a cursor frame may race a concurrent edit by design (the server does not rebase cursors; clients map peers through their own transactions and the peer's next throttled frame corrects any residue).
 
 import {
   type ChangeDesc,
@@ -124,7 +112,7 @@ export function resolvePeerName(windowId: string): string {
 /// both boundaries (insertions at an edge stay outside the highlight,
 /// the findField convention) and preserve anchor/head orientation; a
 /// deletion spanning the whole range collapses it to a caret.
-function mapPeerRange(
+export function mapPeerRange(
   anchor: number,
   head: number,
   changes: ChangeDesc,
@@ -361,8 +349,7 @@ export function rosterRestampEffects(
   return out;
 }
 
-/// Read-only view of the held peers, mainly for tests and debugging;
-/// docSync keeps its own peer-count cache for the tab badge.
+/// Read-only view of the held peers, mainly for tests and debugging; each caller keeps its own peer count for the tab badge.
 export function peersIn(state: EditorState): ReadonlyMap<PeerId, PeerCursor> {
   return state.field(remoteCursorsField, false)?.peers ?? NO_PEERS;
 }

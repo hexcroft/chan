@@ -344,7 +344,7 @@ describe("the conflict dialog's Overwrite, whose read of the disk side answers o
   function asked() {
     resetLayout([fileTab({ id: TAB, path: "notes/a.md", mode: "source", content: "mine", saved: "hello", savedMtimeNs: "1000000000", authorityVersion: 3, diskConflicted: true })]);
     Object.assign(conflictDialog, {
-      open: true, kind: "classic", tabId: TAB, path: "notes/a.md", currentMtime: 5, currentMtimeNs: "5",
+      open: true, tabId: TAB, path: "notes/a.md", currentMtime: 5, currentMtimeNs: "5",
       currentAuthorityVersion: 3, currentAuthorityEpoch: null, diskConflicted: true, diskMtimeNs: undefined, diskSide: undefined,
     });
     const reading = deferred<FileResponse>();
@@ -492,7 +492,7 @@ describe("an outstanding session resolution", () => {
       return asking;
     }
     Object.assign(conflictDialog, {
-      open: true, kind: "classic", tabId: TAB, path, currentAuthorityVersion: 3,
+      open: true, tabId: TAB, path, currentAuthorityVersion: 3,
       diskConflicted: true, diskMtimeNs: "5", diskSide: "first",
     });
     return action === "Reload" ? reloadConflictedTab() : overwriteConflictedTab();
@@ -648,7 +648,7 @@ describe("an outstanding session resolution", () => {
     const reply = deferred<FileResponse>();
     vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise);
     const resolving = choose("Overwrite");
-    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: TAB, path, diskConflicted: false, currentMtimeNs: "60" });
+    Object.assign(conflictDialog, { open: true, tabId: TAB, path, diskConflicted: false, currentMtimeNs: "60" });
     vi.spyOn(api, "write").mockResolvedValue({ mtime: 7, mtime_ns: "70" });
     await overwriteConflictedTab();
     const before = tab().savedMtimeNs;

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The body of a tab whose text a pump holds: the one banner its reading shows, by rank, with the ways out that keep the tab's text (Reload of a stopped load, Save a copy to another file, Download of the tab's own text, Save here, Find and Close of a tab whose file is gone, Keep my text as a copy of a tab that waits), the question that asks which text to keep with the other side's current text, Restore of an earlier release's entry as one built update, and a save line read from the reading alone. A classic tab and a hub with replica sync off show the legacy banners and line as before. The pump runs over a fake document socket behind the transport's factory; the files route, the download helpers and the registry's name and status answers are spies.
+// The body of a tab whose text a pump holds: the one banner its reading shows, by rank, with the ways out that keep the tab's text (Reload of a stopped load, Save a copy to another file, Download of the tab's own text, Save here, Find and Close of a tab whose file is gone, Keep my text as a copy of a tab that waits), the question that asks which text to keep with the other side's current text, Restore of an earlier release's entry as one built update, and a save line read from the reading alone. A classic tab shows the legacy banners and line as before. The pump runs over a fake document socket behind the transport's factory; the files route, the download helpers and the registry's name and status answers are spies.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -85,7 +85,6 @@ import {
   reloadTabFromDisk,
   saveTab,
   setTabContentByPerson,
-  type DocTabState,
 } from "../state/tabs.svelte";
 
 class TestResizeObserver {
@@ -152,8 +151,6 @@ let notes: string[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   stores.calls.length = 0;
   stores.stored = null;
@@ -476,11 +473,11 @@ describe("the banner of a pumped tab, by its reading", () => {
     expect(banners(target)).toEqual([{ text: FLUSH, role: "alert", buttons: [] }]);
   });
 
-  test("a disk conflict says writing is paused and offers nothing", async () => {
+  test("a disk conflict says writing is paused and offers Use disk text and Overwrite disk", async () => {
     const target = await pumpedTab();
     await deliver({ type: "conflict", active: true });
 
-    expect(banners(target)).toEqual([{ text: CONFLICT, role: "alert", buttons: [] }]);
+    expect(banners(target)).toEqual([{ text: CONFLICT, role: "alert", buttons: ["Use disk text (replace everyone's live edits)", "Overwrite disk (revert external edits)"] }]);
   });
 
   test("a sync request the server refused names its status and offers Save a copy and Download", async () => {
@@ -710,7 +707,7 @@ describe("Reload of a stopped pump", () => {
 
   // A guard: a classic tab's Reload from disk stores nothing and asks as it always has.
   test("a classic tab's question is unchanged", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
@@ -1057,8 +1054,10 @@ describe("Close of a tab whose file is gone", () => {
 });
 
 describe("the save line of a pumped tab", () => {
-  test("reads the reading alone: a load's disk conflict shows neither the legacy banner nor its line", async () => {
+  test("reads the reading alone: the conflict flag a load left on the tab shows no banner and no line once the socket has said the conflict is over", async () => {
     const target = await pumpedTab({ extra: { disk_conflicted: true } });
+    lastDocSocket().deliver({ type: "conflict", active: false });
+    await settle();
     const before = { flag: readTab(TAB)!.diskConflicted, banners: shown(target), line: saveLine(target) };
     // The resume's own disk state, the flush error the server restates, then the final flush the Save asked for.
     vi.spyOn(api, "docSync").mockResolvedValue({
@@ -1139,31 +1138,20 @@ describe("the save line of a pumped tab", () => {
 });
 
 describe("the legacy banners of a pumped tab", () => {
-  test("the changed-on-disk banner and the legacy session's banners never show", async () => {
+  test("the changed-on-disk banner never shows", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
     // A reload over edits the server has not confirmed installs nothing and marks the file changed.
     await load(TAB, "disk text\n");
     await settle();
-    const changed = { flag: readTab(TAB)!.externalChange, banners: shown(target) };
-    // Each legacy state on its own: a first-attach choice hides the others' banners by itself, and an attached state hides the changed-on-disk one.
-    readTab(TAB)!.doc = { state: "degraded", answerTimedOut: true, peers: 0 } satisfies DocTabState;
-    await settle();
-    const timedOut = shown(target);
-    readTab(TAB)!.doc = { state: "degraded", firstAttachChoice: true, peers: 0 } satisfies DocTabState;
-    await settle();
 
-    expect({ changed, timedOut, firstAttach: shown(target) })
-      .toEqual({ changed: { flag: true, banners: [] }, timedOut: [], firstAttach: [] });
+    expect({ flag: readTab(TAB)!.externalChange, banners: shown(target) }).toEqual({ flag: true, banners: [] });
   });
 });
 
 describe("a tab no pump holds", () => {
-  test.each([
-    ["a classic tab", { "chan.replica": null }],
-    ["a hub with replica sync off", { "chan.replica.sync": null }],
-  ] as const)("%s shows the legacy disk conflict banner and line as before", async (_what, unset) => {
-    for (const key of Object.keys(unset)) localStorage.removeItem(key);
+  test("a classic tab shows the legacy disk conflict banner and line as before", async () => {
+    localStorage.setItem("chan.docsync", "0");
     const target = await pumpedTab({ live: false, extra: { disk_conflicted: true } });
 
     expect({ reading: replicaReading(TAB), banners: shown(target), line: saveLine(target) }).toEqual({
@@ -1171,6 +1159,73 @@ describe("a tab no pump holds", () => {
       banners: ["The live document and the file on disk differ. Writing the live document to disk is paused."],
       line: formatSaveErrorLine(DOC_SAVE_SENTENCES.diskConflict),
     });
+  });
+
+  test("a tab loaded in a page opted out of live sync keeps an editor of its own, no pump and no session across a remount, with the key still stored and once it is removed, and what is typed in it is saved by a whole-text write either way", async () => {
+    // What a page that once turned live sync on by hand may still hold.
+    localStorage.setItem("chan.replica", "1");
+    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.setItem("chan.docsync", "0");
+    const editorOf = (target: HTMLElement) => EditorView.findFromDOM(target.querySelector<HTMLElement>(".cm-content")!)!;
+    const held = (target: HTMLElement) => ({
+      doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined, reading: replicaReading(TAB), session: readTab(TAB)!.doc ?? null,
+      text: editorOf(target).state.doc.toString(), sockets: docSockets.length,
+    });
+    const saves = async (target: HTMLElement, at: number): Promise<Array<[string, string]>> => {
+      write.mockClear();
+      editorOf(target).dispatch({ changes: { from: at, insert: "!" }, userEvent: "input.type" });
+      await settle();
+      await saveTab(readTab(TAB)!);
+      return write.mock.calls.map((call) => [call[0], call[1]]);
+    };
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    const remount = async (target: HTMLElement): Promise<HTMLElement> => {
+      unmount(mounted.pop()!);
+      target.remove();
+      return host();
+    };
+
+    const first = await pumpedTab({ live: false });
+    const loaded = held(first);
+    const second = await remount(first);
+    const remounted = held(second);
+    const saved = await saves(second, 5);
+    localStorage.removeItem("chan.docsync");
+    const third = await remount(second);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const classic = { doc: "legacy", pump: false, reading: null, session: null, sockets: 0 };
+    expect({ loaded, remounted, saved, optedIn: held(third) }).toEqual({
+      loaded: { ...classic, text: "hello\n" },
+      remounted: { ...classic, text: "hello\n" },
+      saved: [[PATH, "hello!\n"]],
+      optedIn: { ...classic, text: "hello!\n" },
+    });
+    const savedSince = await saves(third, 6);
+
+    expect({ savedSince, after: held(third) }).toEqual({
+      savedSince: [[PATH, "hello!!\n"]],
+      after: { ...classic, text: "hello!!\n" },
+    });
+  });
+
+  test.each([
+    ["text with a carriage return", "a\r\nb\r\n", {}],
+    ["text over the server's editable cap", "hello\n", { max_editable_bytes: 4 }],
+  ] as const)("a tab loaded with nothing stored from %s takes no pump and no session: its body dials nothing, and what is typed in it is saved by a whole-text write", async (_what, text, extra) => {
+    const target = await pumpedTab({ live: false, text, extra });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const held = () => ({ doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined, session: readTab(TAB)!.doc ?? null, sockets: docSockets.length });
+    const classic = { doc: "legacy", pump: false, session: null, sockets: 0 };
+    expect(held()).toEqual(classic);
+    const view = EditorView.findFromDOM(target.querySelector<HTMLElement>(".cm-content")!)!;
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    view.dispatch({ changes: { from: 1, insert: "!" }, userEvent: "input.type" });
+    await settle();
+    await saveTab(readTab(TAB)!);
+    // The editor's own document ends each line with a line feed.
+    const typed = text.replaceAll("\r\n", "\n");
+
+    expect({ ...held(), writes: write.mock.calls.map((call) => [call[0], call[1]]) }).toEqual({ ...classic, writes: [[PATH, `${typed.slice(0, 1)}!${typed.slice(1)}`]] });
   });
 });
 
@@ -1788,6 +1843,22 @@ describe("Restore of an earlier release's entry in a pumped tab", () => {
     }).toEqual({ offered: 1, text: "restored\n", built: [true], edits: 1, banners: [] });
   });
 
+  // The entry is compared with the text the server holds for the tab, which moves with the pump and not with the tab's saved text: here the tab still holds an edit the server has not confirmed, so nothing has touched its saved text.
+  test("is offered no more once another writer's change makes the server's text the entry's", async () => {
+    plantLegacy("peer hello\n");
+    const target = await pumpedTab({ live: false });
+    expect(pumpFor(TAB), "the load bound a pump").toBeDefined();
+    goLive();
+    await settle();
+    const offered = shown(target).length;
+    await edit("hello\nmine\n");
+
+    await deliver(peer(6, { from: 0, insert: "peer " }, 1));
+
+    expect({ offered, text: hub().text(), saved: readTab(TAB)!.saved, status: replicaReading(TAB)?.status, banners: shown(target) })
+      .toEqual({ offered: 1, text: "peer hello\nmine\n", saved: "hello\n", status: "unsaved", banners: [] });
+  });
+
   test("that the tab cannot number now says why and keeps the offer", async () => {
     plantLegacy("restored\n");
     const target = await pumpedTab();
@@ -1819,6 +1890,22 @@ describe("Restore of another load's copy in a pumped tab", () => {
       lock: false, lineage: [], unverifiedLost: [], text,
     }));
   }
+
+  // The copy is compared with the text the server holds for the tab, and the offers are decided again when that text moves, though the tab still holds an edit the server has not confirmed and no field of the tab has changed.
+  test("is offered no more once another writer's change makes the server's text the copy's", async () => {
+    plantLoose("loose1", "peer hello\n");
+    const target = await pumpedTab({ live: false });
+    expect(pumpFor(TAB), "the load bound a pump").toBeDefined();
+    goLive();
+    await settle();
+    const offered = shown(target).length;
+    await edit("hello\nmine\n");
+
+    await deliver(peer(6, { from: 0, insert: "peer " }, 1));
+
+    expect({ offered, text: hub().text(), saved: readTab(TAB)!.saved, status: replicaReading(TAB)?.status, banners: shown(target) })
+      .toEqual({ offered: 1, text: "peer hello\nmine\n", saved: "hello\n", status: "unsaved", banners: [] });
+  });
 
   test("puts its text in the tab as one built update, counted as one edit of the person's", async () => {
     plantLoose("loose1", "restored\n");

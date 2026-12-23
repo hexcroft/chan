@@ -91,8 +91,6 @@ beforeEach(() => {
   manager = locks.manager;
   vi.useFakeTimers();
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   requested.length = 0;
   fault.install = false;
@@ -827,7 +825,7 @@ describe("a pumped tab closed by force", () => {
 
 test("a run held for want of a fresh allocator offers Save a copy", () => {
   const reading: PumpReading = {
-    status: "unsaved", recordFailure: null, flushError: null, conflict: false, stop: null, missing: false, unchecked: false,
+    status: "unsaved", recordFailure: null, flushError: null, conflict: false, conflictDisk: null, stop: null, missing: false, unchecked: false,
     sizeBlocked: "no-allocator", exchangeRefused: null, numberingHeld: false, awaitingOwner: null, verifying: false,
   };
 

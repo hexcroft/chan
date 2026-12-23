@@ -1,14 +1,6 @@
 // @vitest-environment jsdom
 //
-// FileEditorTab on Android Chrome, mounted in the real pane layout over the
-// demo workspace. There the IME writes a composition's commit into the DOM
-// and CodeMirror reads it at its next animation frame. A mode switch, a pane
-// move or a Reload that comes before that frame tears the editor down or
-// makes it read-only, and each must leave the commit in the tab, the hub and
-// the editor that shows the tab next, with the flag on and with it off.
-// CodeMirror reads the user agent once, when it loads, so the agent is set
-// before anything imports it. Every test fails on a logged or thrown error
-// and on a tab body that failed to draw.
+// FileEditorTab on Android Chrome, mounted in the real pane layout over the demo workspace. There the IME writes a composition's commit into the DOM and CodeMirror reads it at its next animation frame. A mode switch, a pane move or a Reload that comes before that frame tears the editor down or makes it read-only, and each must leave the commit in the tab, the hub and the editor that shows the tab next, in a tab with a hub and in one with none. CodeMirror reads the user agent once, when it loads, so the agent is set before anything imports it. The demo speaks no document protocol, so each hub's pump dials a socket of the test's own, answered where a test needs the server to confirm the tab's edits. Every test fails on a logged or thrown error and on a tab body that failed to draw.
 
 import { vi } from "vitest";
 
@@ -41,21 +33,22 @@ import { afterEach, beforeEach, describe, expect, test, type MockInstance } from
 
 import Workspace from "./Workspace.svelte";
 import { api } from "../api/client";
-import { setFetchImpl, setSocketFactory } from "../api/transport";
+import { setFetchImpl } from "../api/transport";
 import { DemoGraph } from "../demo/graph";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { MockReports } from "../demo/report";
 import { createDemoFetch } from "../demo/router";
 import { demoSocketFactory } from "../demo/socket";
-import type { MockWorkspaceStore } from "../demo/store";
+import { DEMO_MAX_EDITABLE_BYTES, type MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { goLiveOver, installDocSocketsOver, land } from "../__tests__/replicaSync";
 import { resetLayout } from "../__tests__/tabs";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { KEYBOARD_OWNER_ATTR, LAUNCHER_SHOWN_ATTR, ownerTag } from "../state/keyboardOwner.svelte";
 import type { Mirror } from "../state/replica/mirror";
+import { queueOf } from "../state/replica/replica";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { closeOverlay, refreshWorkspace, searchPanel, syncOverlayStack, teardown } from "../state/store.svelte";
-import { configureTabDocs, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
+import { configureTabDocs, pumpFor, replicaSynced, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
@@ -121,13 +114,13 @@ const onRejection = (e: PromiseRejectionEvent): void => {
 
 beforeEach(async () => {
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
   timers = trackTimers();
   disk = installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 1, textCount: 1 },
     files: [{ path: PATH, kind: "document", size: 3, mtime: 100, content: "abc" }],
-  });
-  setSocketFactory(demoSocketFactory);
+  }, { editableCap: DEMO_MAX_EDITABLE_BYTES });
+  // The demo speaks no document protocol: a hub's pump dials a socket of the test's own, which a test answers where it needs the server's word.
+  installDocSocketsOver(demoSocketFactory);
   await refreshWorkspace();
   resetLayout([]);
   uncaught = [];
@@ -146,7 +139,6 @@ afterEach(async () => {
   const failures = { console: consoleError.mock.calls.map((call) => call.map(String).join(" ")), uncaught, failed };
   window.removeEventListener("error", onError);
   window.removeEventListener("unhandledrejection", onRejection);
-  resetDocSyncForTests();
   resetSceneSyncForTests();
   resetTabDocsForTests();
   clearRecentlyClosedTabsForTest();
@@ -227,7 +219,20 @@ function live(id: string): FileTab {
 
 function hubOf(id: string): Mirror | undefined {
   const doc = tabDocFor(id);
-  return doc === undefined || doc === "legacy" ? undefined : doc;
+  if (doc === undefined || doc === "legacy") return undefined;
+  if (pumpFor(id) === undefined) throw new Error(`the hub of tab ${id} has no pump`);
+  return doc;
+}
+
+/// The server answers the tab's first attach with the text its load read, which names no version over the demo, and confirms each push the pump then sends: nothing the tab holds is left unconfirmed.
+async function confirmEdits(id: string): Promise<void> {
+  goLiveOver(replicaSynced(id) ?? "");
+  await settle();
+  for (let i = 0; i < 8 && queueOf(hubOf(id)!.replica()).length > 0; i += 1) {
+    land();
+    await settle();
+  }
+  expect(pumpFor(id)!.settledNow(), "the server confirmed every edit").toBe(true);
 }
 
 /// The one editor mounted.
@@ -389,9 +394,7 @@ describe("a commit the IME wrote before CodeMirror's frame", () => {
     });
   });
 
-  // The Reload's read answers the file's own text, which the cancelled
-  // composition left the tab holding, so it installs and nothing of the
-  // preedit is left anywhere.
+  // The Reload's read answers the file's own text, which the cancelled composition left the tab holding, so nothing of the preedit is left anywhere, whether the load installs or leaves the tab's own text.
   test("cancelled before a Reload's read returns, leaves the file's text", async () => {
     expect(await endThen("source", "cancel", "a Reload whose read is out")).toEqual({
       hub: "abc", tab: "abc", view: "abc", loadingAfterStep: true, loading: false,
@@ -431,6 +434,8 @@ describe("a Reload asked while a composition is live", () => {
     endInDom(view, `ab${N}c`, N);
     await frames();
     const landed = { hub: hubOf(id)!.text(), tab: live(id).content, view: onlyView(target).state.doc.toString() };
+    // A Reload replaces only what the server has confirmed.
+    await confirmEdits(id);
     await reloadTabFromDisk(id);
     await settle();
     expect({ during, ended, landed, after: live(id).content }).toEqual({
@@ -1029,9 +1034,9 @@ describe("Find asked for again, then its pane left after the request's tick and 
   });
 });
 
-describe("with the flag off, a commit the IME wrote before CodeMirror's frame", () => {
+describe("in a page opted out of live sync, a commit the IME wrote before CodeMirror's frame", () => {
   beforeEach(() => {
-    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.docsync", "0");
   });
 
   test.each(steps)("lands in the tab and the next editor after %s, from %s", async (step, mode) => {

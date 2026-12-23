@@ -62,6 +62,8 @@ let notes: string[];
 
 beforeEach(() => {
   localStorage.clear();
+  // The tabs here are classic, in a page opted out of live sync, but for the pumped one at the end.
+  localStorage.setItem("chan.docsync", "0");
   workspace.info = { root: "/w", label: "w" } as never;
   reads = [];
   notes = [];
@@ -418,8 +420,7 @@ describe("a missing tab a pump holds, moved while its Save here reads the path",
 
   beforeEach(() => {
     vi.useFakeTimers();
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     installDocSockets();
     stop = installRecoveryCopies();
     resetLayout([blank(TAB)]);

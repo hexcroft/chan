@@ -3,7 +3,7 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
-  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
+  import { conflictDialog, DOC_SAVE_SENTENCES, formatSaveErrorLine, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
@@ -83,13 +83,14 @@
     saveMissingTabHere,
     saveGoneDraftAsNewDraft,
     closeTab,
-    chooseFirstAttachForTab,
     exportReplicaCopy,
     offerReplicaCopy,
     replicaCopyGrounds,
     answerReplicaQuestion,
     shownReplicaQuestion,
     saveMissingReplicaHere,
+    pathLeavesByOwnMove,
+    SAVE_HERE_MOVING_REASON,
     closeMissingReplicaTab,
     keepReplicaTextAsCopy,
     keepTabText,
@@ -100,8 +101,6 @@
     type ReplicaSaveHere,
     type SaveHereProbe,
     type ShownQuestion,
-    DOC_OVERWRITE_READ_ONLY,
-    tabSendsNothing,
     dismissExternalChange,
     flipHybrid,
     forceReloadFromDisk,
@@ -176,12 +175,6 @@
   } from "../state/tabs.svelte";
   import { csvDelimiter, isCsv, isExcalidraw, isJson, isMarkdown } from "../state/fileTypes";
   import {
-    acquireDocSession,
-    isDocSyncEligible,
-    releaseDocSession,
-    type DocSession,
-  } from "../state/docSync.svelte";
-  import {
     acquireSceneSession,
     isSceneSyncEligible,
     releaseSceneSession,
@@ -211,9 +204,9 @@
     openTabMenu,
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
-  import { registerFocusProbe, replicaFlagOn, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { registerFocusProbe, replicaReadingOf, replicaSynced, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { notify } from "../state/notify.svelte";
-  import { downloadReplicaText, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
+  import { downloadReplicaText, replicaPresence, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
   import type { AskWhy, Question, StopReason } from "../state/replica/replica";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
@@ -255,11 +248,7 @@
   const doc = $derived(tabDocFor(tab.id));
   const hub = $derived(doc === undefined || doc === "legacy" ? undefined : doc);
   const editorKey = $derived(hub?.key ?? "legacy");
-  // With the flag on when this body is made, a tab whose first load has not
-  // installed yet mounts no editor: the editor mounts once, over the text
-  // the install leaves, as a hub's or a legacy one, with no empty mount
-  // before it to write a caret at 0 or to be replaced. Read once, so the
-  // flag turned on later leaves a mounted body as it is.
+  // A tab whose first load has not installed yet mounts no editor: the editor mounts once, over the text the install leaves, as a hub's or a legacy one, with no empty mount before it to write a caret at 0 or to be replaced. Every install leaves an entry, a hub or "legacy", so a classic tab's editor mounts as its first load installs too.
   //
   // The gate holds only until this body has text to show: an entry, or a
   // tab that is not loading and shows no error or missing file (text a
@@ -268,12 +257,11 @@
   // other tab does, so its focus, scroll, history and unread input stay.
   // A load that failed with nothing to show leaves the gate up for the
   // next one.
-  const gateOn = replicaFlagOn();
   let textShown = false;
   $effect(() => {
     if (doc !== undefined || (!tab.loading && !tab.error && !tab.fileMissing)) textShown = true;
   });
-  const gated = $derived(gateOn && !textShown && tab.loading && doc === undefined);
+  const gated = $derived(!textShown && tab.loading && doc === undefined);
 
   // On a phone or tablet the style toolbar rides the keyboard: it docks in
   // the bar over it while the text has focus, where the system's own bar is
@@ -595,24 +583,18 @@
     sourceRef?.remeasure();
   });
 
-  // Recovery copies are written, proved and removed for the tab's lifetime
-  // by recoveryCopies.svelte.ts, whether this body is mounted or not. Here
-  // the tab shows what they say: a warning while its copy is not kept, what
-  // the first-attach choice says of a copy, and the copies other page loads
-  // left for its path, this release's first (recoveryOffers.svelte.ts), then
-  // an earlier release's entry (editorBuffer.ts).
+  // Recovery copies are written, proved and removed for the tab's lifetime by recoveryCopies.svelte.ts, whether this body is mounted or not. Here the tab shows what they say: a warning while its copy is not kept, and the copies other page loads left for its path, this release's first (recoveryOffers.svelte.ts), then an earlier release's entry (editorBuffer.ts).
   const copy = $derived(copyStatus(tab.tabLifetimeId));
   const copyWarning = $derived(copy.needed && copy.failure !== null ? COPY_FAILURE_SENTENCES[copy.failure] : null);
-  const recoveryUnavailable = $derived(tab.doc?.firstAttachChoice === true && !copy.proved);
 
+  /// The text the tab knows its file to hold, which an earlier release's entry is compared with. A pumped tab's is the server's text its replica last took, read again as its pump's reading moves: it changes when the server confirms or brings text, never at a keystroke, and is null while the replica holds none. Any other tab's is its saved text.
+  const fileText = $derived.by(() => (replicaReadingOf(tab) === null ? tab.saved : (replicaSynced(tab.id) ?? null)));
   /// An earlier release's entry for this path, decided by its rules.
   let legacyOffer: RecoveryOffer | null = $state(null);
   $effect(() => {
-    // Decided at each disk load and when the stored entry changes or its
-    // writer goes; never at a keystroke, so the person's own edits are
-    // never read as another load's.
-    const saved = tab.saved;
-    if (saved === undefined || tab.loading) return;
+    // Decided at each disk load, when the file's text moves, and when the stored entry changes or its writer goes; never at a keystroke, so the person's own edits are never read as another load's.
+    const saved = fileText;
+    if (saved == null || tab.loading) return;
     return watchRecoveryOffer(tab.path, tab.path, saved, (offer) => {
       legacyOffer = offer;
     });
@@ -744,9 +726,11 @@
       ? `loading ${formatSize(tab.loadProgress.loadedBytes)} / ${formatSize(tab.loadProgress.totalBytes)}`
       : "loading...",
   );
-  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, a hub with replica sync off, a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the load's legacy fields and the legacy session's banners say nothing of what its pump holds.
+  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the fields its load left on the tab say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
+  /// Whether a move this page asked for is taking the tab's path away. The server's session there says the file is gone before it answers the move, which is no word of a file that went: the file is where the move puts it, and the answer takes the tab there. Until then Save here would create a second file at the path the first one is leaving, and Find would look for a file whose place the move already names, so neither is offered, by the live banner or by the missing-file state a tab the page marked missing shows; a move that ends with the tab still at the path offers both again.
+  const leavingByOwnMove = $derived(pathLeavesByOwnMove(tab.path));
 
   const STILL_IN_TAB = "Your text is still in this tab.";
   const STOP_TEXT: Record<StopReason, string> = {
@@ -793,12 +777,14 @@
     copy?: true;
     download?: true;
     close?: true;
+    useDisk?: true;
+    overwriteDisk?: true;
   };
 
   /// The question this pumped tab asks now, if any, with the other side's current text; it follows each refresh and ends when the texts agree or the question is answered.
   const shownQuestion = $derived(replicaReading === null ? null : shownReplicaQuestion(tab.id));
 
-  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then a question, then what holds its edits back from the server, then what only delays the disk write. A flush error and a conflict offer nothing: the server holds the edits either way, and a Save reports them again.
+  /// The one banner a pumped tab shows. What ends live editing for this load ranks first, then a question, then what holds its edits back from the server, then what only delays the disk write. A flush error alone offers nothing: the server holds the edits, and a Save reports it again. A disk conflict, which also fails every flush the server tries while it holds, offers its two resolutions on either row, Use disk text and Overwrite disk, until the server says it is over.
   ///
   /// Save a copy is offered exactly where the reading has a ground for it (`replicaCopyGrounds`), which the copy checks again once its name is given: also beside a banner that ranks above that ground's own.
   const replicaBanner = $derived.by((): ReplicaBanner | null => {
@@ -807,6 +793,8 @@
     const copyOffered: { copy?: true } = replicaCopyGrounds(r).length > 0 ? { copy: true } : {};
     if (r.stop !== null) return { text: `${STOP_TEXT[r.stop]} ${STILL_IN_TAB}`, reload: true, copy: true, download: true };
     if (r.missing) {
+      // The pump has stopped and the text is kept, as for any file that went; what the tab says and offers waits for the move's end.
+      if (leavingByOwnMove) return null;
       return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, saveHere: true, find: true, copy: true, download: true, close: true };
     }
     if (r.unchecked) {
@@ -836,8 +824,9 @@
       return { text: `Your newest edits are held at the numbering limit until the server settles the edits before them. ${STILL_IN_TAB}`, copy: true, download: true };
     }
     if (r.verifying) return { text: VERIFYING_TEXT, download: true };
-    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.` };
-    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused." };
+    const resolveOffered: { useDisk?: true; overwriteDisk?: true } = r.conflict ? { useDisk: true, overwriteDisk: true } : {};
+    if (r.flushError !== null) return { text: `The server could not write the file: ${r.flushError}.`, ...resolveOffered };
+    if (r.conflict) return { text: "The file on disk changed outside the live document. Writing it is paused.", ...resolveOffered };
     return null;
   });
 
@@ -957,6 +946,7 @@
     "not-stored": "this tab's text could not be kept on this device first",
     "other-not-stored": "the other text this tab was asked about could not be kept on this device first",
     changed: "this tab changed while the save was getting ready",
+    moving: SAVE_HERE_MOVING_REASON,
   };
 
   function saveHereOutcome(path: string, result: ReplicaSaveHere): string {
@@ -1075,9 +1065,9 @@
   const notSaved = $derived(
     replicaReading !== null
       ? replicaNotSaved(replicaReading)
-      : tab.diskConflicted && !tab.doc?.firstAttachChoice
+      : tab.diskConflicted
         ? DOC_SAVE_SENTENCES.diskConflict
-        : conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id
+        : conflictDialog.open && conflictDialog.tabId === tab.id
           ? DOC_SAVE_SENTENCES.classicRefusal
           : tab.saveError && (isDirty(tab) || isDocUnflushed(tab.id)) ? tab.saveError : null,
   );
@@ -1104,51 +1094,11 @@
   const slidesSpec = $derived(parseSlidesSpec(tab.content));
   const slideShortcutOS = currentOS();
 
-  /// Live doc-session lifecycle. The effect tracks ONLY the eligibility
-  /// inputs (path, mode, loading, fileMissing via isDocSyncEligible);
-  /// the acquire itself runs untracked so its size-gate read of
-  /// tab.content does not re-fire the effect on every keystroke (which
-  /// would release + reacquire the session and re-mint the editor's
-  /// extension per character). The cleanup release lingers briefly so a
-  /// cross-pane move (a full remount) keeps the socket + shadow. Tab
-  /// close and rename release immediately through the tabs hook instead.
-  /// So does a mounted tab that stops being eligible (a mode with no live
-  /// session, a load, a missing file): a session holds the tab's classic
-  /// save for as long as it lives, and one that is leaving must not hold
-  /// it through the linger, nor outlive a load whose text it never saw.
-  /// The effect also tracks `sessionRetakes`: a resolution that let go of
-  /// the tab's session for a file no session holds leaves the eligibility
-  /// as it was, and the tab takes a session again at once, as after a load.
-  let docSession: DocSession | null = $state(null);
-  $effect(() => {
-    const eligible = isDocSyncEligible(tab);
-    const tabId = tab.id;
-    sessionRetakes(tabId);
-    untrack(() => {
-      docSession = eligible ? acquireDocSession(tab) : null;
-      if (!eligible) releaseDocSession(tabId, { immediate: true });
-    });
-    return () =>
-      untrack(() => {
-        docSession = null;
-        releaseDocSession(tabId);
-      });
-  });
-  /// Live scene-session lifecycle for canvas tabs, the shape of the doc
-  /// effect above: eligibility inputs tracked, the acquire untracked (its
-  /// size gate reads tab.content), release lingering so a cross-pane move
-  /// keeps the socket + shadow. A drawing that stops being eligible (Source
-  /// mode, a load, a missing file) releases at once, as a document does: a
-  /// session left to linger would read the tab as attached while no board
-  /// shows it, and judge a Reload answered meanwhile by the board's edits,
-  /// of which typing in Source makes none. A board that leaves for Source
-  /// with its last stroke's push on the wire, or acked and not yet written,
-  /// still lets the tab go at once, and the push's socket stays for its
-  /// answer or that flush, which the text typed there is saved after
-  /// (`awaitAnswerAfterRelease`). The effect tells sceneSync when the board
-  /// leaves for Source and when it comes back, where text typed there is
-  /// written before the board takes a session. It tracks `sessionRetakes` as
-  /// the doc effect does.
+  /// Live scene-session lifecycle for canvas tabs. The effect tracks only what decides eligibility (`isSceneSyncEligible`: path, mode, loading, a missing file); the acquire runs untracked, since it reads the tab's text for its size gate and must not run the effect again at every stroke, releasing and taking the session each time. The cleanup's release lingers, so a cross-pane move (a full remount) keeps the socket and the shadow; a tab's close and a rename release at once through the tabs hook instead.
+  ///
+  /// A drawing that stops being eligible (Source mode, a load, a missing file) releases at once too: a session left to linger would read the tab as attached while no board shows it, and judge a Reload answered meanwhile by the board's edits, of which typing in Source makes none. A board that leaves for Source with its last stroke's push on the wire, or acked and not yet written, still lets the tab go at once, and the push's socket stays for its answer or that flush, which the text typed there is saved after (`awaitAnswerAfterRelease`). The effect tells sceneSync when the board leaves for Source and when it comes back, where text typed there is written before the board takes a session.
+  ///
+  /// The effect also tracks `sessionRetakes`: a resolution that let go of the tab's session for a file no session holds leaves the eligibility as it was, and the tab takes a session again at once, as after a load.
   let sceneSession: SceneSession | null = $state(null);
   /// The mode the scene effect saw last.
   let sceneModeSeen: string | null = null;
@@ -1170,27 +1120,14 @@
         releaseSceneSession(tabId);
       });
   });
-  /// A classic save that began before source/canvas acquisition owns its
-  /// request until it settles. This effect only fills an empty slot after
-  /// that save; a save on an existing session never releases the session.
+  /// A classic save that began before the board took its session owns its request until it settles. This effect only fills an empty slot after that save; a save on an existing session never releases the session.
   $effect(() => {
     if (isClassicSaveRunning(tab.id)) return;
     untrack(() => {
-      if (docSession === null && isDocSyncEligible(tab)) {
-        docSession = acquireDocSession(tab);
-      }
       if (sceneSession === null && isSceneSyncEligible(tab)) {
         sceneSession = acquireSceneSession(tab);
       }
     });
-  });
-  // A document session builds no edit of a read-only tab's text and sends
-  // nothing of what its editor holds, so it is told when the tab can be
-  // written again: what it held back goes then, with no other event to pump
-  // it.
-  $effect(() => {
-    const session = docSession;
-    if (session && !tabSendsNothing(tab)) untrack(() => session.tabTurnedWritable());
   });
   // A read-only tab pushes nothing, so its scene session is told when the
   // tab turns read only and drops an appState claim no push can then end.
@@ -1242,33 +1179,13 @@
       }
     }),
   ];
-  /// Per-editor-mount collab + presence extension bundle, minted ONCE
-  /// per (session, mode) and memoized. session.extension() mints a fresh
-  /// compartment + ViewPlugin every call, and the ViewPlugin's
-  /// constructor drives bindView -> tryAttach -> dispatch; returning a
-  /// fresh bundle on every derived recompute would reconstruct the
-  /// plugin on each attach-driven state write and storm microtasks. A
-  /// stable reference per (session, mode) means the editors'
-  /// extraExtensions compartment only reconfigures on a real change (new
-  /// session, or a mode toggle that mounts a fresh editor - the toggle
-  /// is where collab genuinely needs a fresh compartment).
-  let docExtCache: { key: string; ext: Extension[] } | null = null;
-  const docExtensions = $derived.by((): Extension[] => {
-    const key = docSession ? `${docSession.token}:${tab.mode}` : "none";
-    if (docExtCache?.key === key) return docExtCache.ext;
-    const ext = docSession ? [...outlineTracking, docSession.extension()] : outlineTracking;
-    docExtCache = { key, ext };
-    return ext;
-  });
-  /// A hub editor's bundle, one per (hub, mode), as above: a new array would
-  /// have the mounted editor reconfigure its compartment, a dispatch into a
-  /// view that may be composing or holding input CodeMirror has not read.
+  /// A hub editor's bundle, minted once per (hub, mode) and kept: a new array would have the mounted editor reconfigure its compartment, a dispatch into a view that may be composing or holding input CodeMirror has not read. The hub's presence (its peers' carets, and the tab's own going out) is one value for the hub's life too. An editor of a tab with no hub takes `outlineTracking` alone, which is one array for the component's life.
   let hubExtCache: { key: string; ext: Extension[] } | null = null;
   const hubExtensions = $derived.by((): Extension[] => {
     if (!hub) return outlineTracking;
     const key = `${hub.key}:${tab.mode}`;
     if (hubExtCache?.key === key) return hubExtCache.ext;
-    const ext = [...outlineTracking, hub.extension()];
+    const ext = [...outlineTracking, hub.extension(), replicaPresence(tab.id, hub)];
     hubExtCache = { key, ext };
     return ext;
   });
@@ -1995,7 +1912,7 @@
     <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
   {#if replicaBanner}
-    <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text. Reuses the recovery-banner palette + layout. -->
+    <!-- A pumped tab's one banner: why its edits stop, wait or stay off the disk, with the ways out that keep its text, and a disk conflict's two resolutions. Reuses the recovery-banner palette + layout. -->
     <div class="recovery-banner" class:recovery-banner-question={replicaBanner.question !== undefined} role="alert">
       <span class="recovery-banner-text">{replicaBanner.text}{#if replicaBanner.question && questionLine}{" "}<span class="recovery-banner-note">{questionLine.line}</span>{/if}</span>
       {#if replicaBanner.question}
@@ -2011,6 +1928,12 @@
         <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>
           Reload
         </button>
+      {/if}
+      {#if replicaBanner.useDisk}
+        <button type="button" class="recovery-banner-btn recovery-banner-restore" onclick={() => void forceReloadFromDisk(tab.id)}>Use disk text (replace everyone's live edits)</button>
+      {/if}
+      {#if replicaBanner.overwriteDisk}
+        <button type="button" class="recovery-banner-btn" onclick={() => void overwriteDiskConflict(tab.id)}>Overwrite disk (revert external edits)</button>
       {/if}
       {#if replicaBanner.saveHere}
         <button type="button" class="recovery-banner-btn recovery-banner-restore" disabled={savingHere} aria-busy={savingHere} onclick={() => void saveReplicaHere()}>Save here</button>
@@ -2071,36 +1994,7 @@
       </button>
     </div>
   {/if}
-  {#if !pumped && tab.doc?.firstAttachChoice}
-    <div class="recovery-banner" role="alert">
-      <span class="recovery-banner-text">
-        {DOC_CHOICE_COPY[tab.doc.choiceReason ?? "first_attach"].banner}
-        {#if recoveryUnavailable}<span>{DOC_RECOVERY_UNAVAILABLE}</span>{/if}
-      </span>
-      <button
-        type="button"
-        class="recovery-banner-btn recovery-banner-restore"
-        onclick={() => chooseFirstAttachForTab(tab.id, "reload")}
-      >
-        Use server text (discard this tab's edits)
-      </button>
-      <button
-        type="button"
-        class="recovery-banner-btn"
-        disabled={tabSendsNothing(tab)}
-        title={tabSendsNothing(tab) ? DOC_OVERWRITE_READ_ONLY : ""}
-        onclick={() => chooseFirstAttachForTab(tab.id, "overwrite")}
-      >
-        Overwrite server text (revert others' edits)
-      </button>
-    </div>
-  {/if}
-  {#if !pumped && tab.doc?.answerTimedOut && !tab.doc.firstAttachChoice}
-    <div class="recovery-banner" role="alert">
-      <span class="recovery-banner-text">The server has not answered yet. Your text is still in this tab. Reconnecting...</span>
-    </div>
-  {/if}
-  {#if !pumped && tab.diskConflicted && !tab.doc?.firstAttachChoice}
+  {#if !pumped && tab.diskConflicted}
     <!-- The live session's authority and an external disk write both
          changed the same region: the server paused flushing and holds
          both sides. Not dismissable -- the divergence is real until
@@ -2534,7 +2428,7 @@
       {/if}
       <div class="missing-actions">
         {#if missingHoldsEdits || missingHoldsText}
-          <button type="button" disabled={pumped && savingHere} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
+          <button type="button" disabled={(pumped && savingHere) || leavingByOwnMove} aria-busy={pumped && savingHere} onclick={doSaveMissingHere}>
             <Save size={15} strokeWidth={1.75} aria-hidden="true" />
             <span>Save here</span>
           </button>
@@ -2562,7 +2456,7 @@
             <span>Re-open</span>
           </button>
         {/if}
-        <button type="button" onclick={pumped ? findMissingReplica : doFindMissing}>
+        <button type="button" disabled={leavingByOwnMove} onclick={pumped ? findMissingReplica : doFindMissing}>
           <SearchIcon size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Find</span>
         </button>
@@ -2665,7 +2559,7 @@
                 shown={active}
                 readonly={readOnly}
                 frozen={editorsFrozen}
-                extraExtensions={docExtensions}
+                extraExtensions={outlineTracking}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
                 onLocalEdit={countLocalEdit}
@@ -2792,7 +2686,7 @@
                 path={tab.path}
                 readonly={readOnly}
                 frozen={editorsFrozen}
-                extraExtensions={docExtensions}
+                extraExtensions={outlineTracking}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}

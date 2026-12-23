@@ -60,6 +60,7 @@ app.file.delete files
 app.file.duplicate files
 app.file.new files
 app.file.rename files
+app.file.save files
 app.files.toggle files
 app.find.close any
 app.find.next any
@@ -235,6 +236,7 @@ app.file.delete files
 app.file.duplicate files
 app.file.new files
 app.file.rename files
+app.file.save files
 app.files.toggle files
 app.find.close any
 app.find.next any
@@ -339,6 +341,7 @@ app.file.delete files
 app.file.duplicate files
 app.file.new files
 app.file.rename files
+app.file.save files
 app.files.toggle files
 app.find.close any
 app.find.next any

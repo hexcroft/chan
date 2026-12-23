@@ -393,7 +393,7 @@ describe("each caller of a mutation with no answer", () => {
       loading: false })]);
     vi.spyOn(api, "resolveSessionConflict").mockRejectedValue(uncertain("POST", "/api/session-conflicts/resolve"));
     const read = vi.spyOn(api, "read");
-    Object.assign(conflictDialog, { open: true, kind: "classic", tabId: "conflicted", diskConflicted: true });
+    Object.assign(conflictDialog, { open: true, tabId: "conflicted", diskConflicted: true });
     await overwriteConflictedTab();
     await settle();
 

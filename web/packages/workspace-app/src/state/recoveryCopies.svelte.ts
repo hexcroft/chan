@@ -119,9 +119,7 @@ export interface RecoveryHost {
   openFileTabs(): readonly FileTab[];
   /// The file tab the layout holds for `tabId` now.
   tabById(tabId: string): FileTab | null;
-  /// The terms of `needsCopy` the tabs module decides: text that may be the
-  /// tab's only copy, a first-attach choice, a local edit its session has
-  /// not flushed, a save in flight or failed.
+  /// The terms of `needsCopy` the tabs module decides: text that may be the tab's only copy, a push in doubt, a local edit its session has not flushed, a save in flight or failed.
   protects(tab: FileTab): boolean;
   /// Tabs whose mounted editors registered a pending-edit flush.
   flushTabIds(): readonly string[];

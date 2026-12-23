@@ -66,10 +66,6 @@ vi.mock("../state/sceneSync.svelte", async (original) => {
   const actual = await original<typeof import("../state/sceneSync.svelte")>();
   return { ...actual, isSceneSyncEligible: (tab: FileTab) => scene.live && actual.isSceneSyncEligible(tab) };
 });
-vi.mock("../state/docSync.svelte", async (original) => ({
-  ...await original<typeof import("../state/docSync.svelte")>(),
-  isDocSyncEligible: () => false,
-}));
 
 installEditorDom();
 const INITIAL = '{"type":"excalidraw","version":2,"source":"chan","elements":[],"appState":{},"files":{}}';

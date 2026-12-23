@@ -58,7 +58,7 @@ import {
   type SurveyCloseReason,
 } from "./survey.svelte";
 import { applySessionRoster, isFollower, sessionState, showHandover, type SessionParticipant } from "./session.svelte";
-import { docSyncRosterChanged } from "./docSync.svelte";
+import { replicaRosterChanged } from "./docSyncReplica.svelte";
 import { refreshExtensions } from "./extensions.svelte";
 import { sceneSyncRosterChanged } from "./sceneSync.svelte";
 import { clearWindowHidden, isWindowEnded, markWindowClosed, markWindowClosePending, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
@@ -197,6 +197,8 @@ import {
   flagExternalChange,
   followPromotedDraft,
   hasWorkspaceDraftTab,
+  isAtOrUnder,
+  openFileTabs,
   ownMoveIsOut,
   refreshTabFromDisk,
   type RefreshEnd,
@@ -1351,7 +1353,7 @@ export function onWatchEvent(e: unknown): void {
     );
     // Peer caret name flags resolve through this roster; restamp any
     // bound editors so a rename swaps flag text without flashing it.
-    docSyncRosterChanged();
+    replicaRosterChanged();
     // Scene collaborator labels resolve through the same roster.
     sceneSyncRosterChanged();
     return;
@@ -1794,18 +1796,7 @@ function paneTabTitle(tab: Tab): string {
   return tab.kind === "file" ? basename(tab.path) : tab.title;
 }
 
-/// The close-blocker for a tab, or null when it closes freely. A non-null
-/// reason means `cs pane close*` needs `--force`: a file tab that holds text
-/// that may be its only copy, or a live terminal. Mirrors the query's
-/// `dirty` / `live` flags from public fields. For a tab attached to a live
-/// doc session, `content !== saved` means "local edits the authority has not
-/// confirmed yet" (tab.saved tracks the confirmed shadow), which is exactly
-/// what should block an unforced close. A tab whose file went, or whose
-/// draft is gone, may hold the only copy of its text however it reads
-/// (`holdsOnlyCopyText`), and so may one whose file a check has not
-/// answered for, which may be gone (`holdsUncheckedFileText`): the UI close
-/// asks before it drops that text, and an unforced close from the CLI is
-/// refused, saying so.
+/// The close-blocker for a tab, or null when it closes freely. A non-null reason means `cs pane close*` needs `--force`: a file tab that holds text that may be its only copy, or a live terminal. Mirrors the query's `dirty` / `live` flags from public fields. A tab a pump holds reads unsaved from its pump while anything it holds is unconfirmed or failed, and for a drawing attached to its live session `content !== saved` means "local edits the authority has not confirmed yet" (tab.saved tracks the confirmed scene): either is exactly what should block an unforced close. A tab whose file went, or whose draft is gone, may hold the only copy of its text however it reads (`holdsOnlyCopyText`), and so may one whose file a check has not answered for, which may be gone (`holdsUncheckedFileText`): the UI close asks before it drops that text, and an unforced close from the CLI is refused, saying so.
 function paneCloseBlock(tab: Tab): string | null {
   if (tab.kind === "file") {
     if (holdsUnsavedText(tab)) return "unsaved changes";
@@ -1837,10 +1828,7 @@ function paneQueryTab(
     title: paneTabTitle(tab),
     active: tab.id === activeTabId,
   };
-  // For attached tabs `saved` is the doc session's confirmed shadow, so
-  // `dirty` reads as "unconfirmed local edits" (sub-second transient);
-  // for classic tabs it stays "unsaved against disk". A missing file's or a
-  // gone draft's text reads dirty too: it may be the only copy.
+  // For a pumped tab `dirty` follows its pump's reading, and for an attached drawing `saved` is its session's confirmed scene, so `dirty` reads as "unconfirmed local edits" (sub-second transient); for classic tabs it stays "unsaved against disk". A missing file's or a gone draft's text reads dirty too: it may be the only copy.
   if (tab.kind === "file") snap.dirty = holdsOnlyCopyText(tab);
   if (tab.kind === "terminal") snap.live = !!tab.terminalSessionId;
   return snap;
@@ -7141,8 +7129,10 @@ async function performMove(
     // move was on its way (a watcher event that slipped past `movingPaths`,
     // a read of that path), is not of the file the tab went with. A load's
     // error is the tab's own and stays (`clearMovedTabMissing`).
-    for (const { tabId } of tabsForPath(target)) {
-      clearMovedTabMissing(tabId);
+    //
+    // A moved folder took the tabs under it along (`rekeyTabsForRename`), and each is the same case as a tab of a moved file.
+    for (const t of openFileTabs()) {
+      if (isAtOrUnder(t.path, target)) clearMovedTabMissing(t.id);
     }
     revealAndSelect(target, selection);
     // Nudge open tabs to re-check their underlying file. Server-side
@@ -7313,7 +7303,10 @@ async function performTransferInto(
     if (op === "move") {
       for (const { from, to } of resp.moved) {
         rekeyTabsForRename(from, to);
-        for (const { tabId } of tabsForPath(to)) clearMovedTabMissing(tabId);
+        // A moved folder took the tabs under it along, as a single move's does.
+        for (const t of openFileTabs()) {
+          if (isAtOrUnder(t.path, to)) clearMovedTabMissing(t.id);
+        }
       }
     }
     // What the server did that the caller did not ask for. `moved[].to` is the

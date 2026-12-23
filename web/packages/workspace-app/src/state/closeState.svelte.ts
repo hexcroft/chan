@@ -6,7 +6,6 @@
 // sessions first, then reads here.
 
 import { isTauriDesktop, isTauriMobileShell } from "../api/desktop";
-import { docSessionFor } from "./docSync.svelte";
 import {
   copyFieldsOf,
   copyStatus,
@@ -57,8 +56,6 @@ export type RiskReason =
   /// on the tab's live session is not one: the session's terms below say
   /// what it has not settled.
   | "save"
-  /// A first attach asks the person which text to keep.
-  | "first-attach"
   /// A push of its text whose outcome is not known.
   | "unresolved-push"
   /// With no live session for it: a change of this window's no file is
@@ -66,20 +63,6 @@ export type RiskReason =
   | "unflushed"
   /// Its editor holds input the last hold could not read.
   | "input"
-  // A document's live session.
-  /// An edit the server has not echoed.
-  | "doc-unechoed"
-  /// A batch given up for the server's text that can still land.
-  | "doc-discard-fence"
-  /// The server could not write the document.
-  | "doc-write-error"
-  /// The server holds a conflict with the disk.
-  | "doc-conflict"
-  /// A stale answer named an update the session has not heard.
-  | "doc-stale-latch"
-  /// A landed push not known written, and no exact echo after a durable
-  /// `hello` on the current socket covers it.
-  | "doc-disk-only"
   // A drawing's session.
   | "scene-push-in-flight"
   | "scene-queued"
@@ -113,14 +96,9 @@ export type RiskReason =
   /// Anything else the pump has not settled, such as a Save in flight.
   | "replica-unsettled";
 
-/// The reasons a tab is at risk, but unread input. A tab whose text has not
-/// arrived (its first load runs or failed) holds a placeholder, never text of
-/// its own, so its text terms say nothing. A document with a live session
-/// reads its push and first-attach terms from the session, whose exact echo
-/// on a durable socket is the only proof that narrows them; the tab's
-/// unsaved mark is never narrowed. A drawing has no such proof.
+/// The reasons a tab is at risk, but unread input. A tab whose text has not arrived (its first load runs or failed) holds a placeholder, never text of its own, so its text terms say nothing. A drawing's session adds its own terms and narrows none of the tab's.
 ///
-/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks are projections the pump writes for older readers, and a fresh load's base is no risk.
+/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks say nothing of it, and a fresh load's base is no risk.
 function reasonsBesideInput(tab: FileTab): RiskReason[] {
   const pumped = pumpedTabRisks(tab);
   if (pumped !== null) return pumped;
@@ -133,20 +111,6 @@ function reasonsBesideInput(tab: FileTab): RiskReason[] {
     if (holdsUncheckedFileText(tab)) out.push("unchecked-file");
   }
   if (saveInFlightOrFailed(tab)) out.push("save");
-  const doc = docSessionFor(tab.id);
-  if (doc !== undefined) {
-    const r = doc.closeReading();
-    if (r.firstAttachChoice) out.push("first-attach");
-    if (r.unresolved) out.push("unresolved-push");
-    if (r.unechoed) out.push("doc-unechoed");
-    if (r.discardFence) out.push("doc-discard-fence");
-    if (r.writeError) out.push("doc-write-error");
-    if (r.conflict) out.push("doc-conflict");
-    if (r.staleLatch) out.push("doc-stale-latch");
-    if (r.diskOnly && !r.diskOnlyNarrowable) out.push("doc-disk-only");
-    return out;
-  }
-  if (tab.doc?.firstAttachChoice === true) out.push("first-attach");
   const scene = sceneSessionForClose(tab.id)?.closeReading();
   // A released drawing session no longer reads the tab's mark of a push in
   // doubt, so the tab's own mark is read beside it.

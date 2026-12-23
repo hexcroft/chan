@@ -12,8 +12,9 @@
 // that holds no input counts as read, so a flush that lands behind a close's
 // barrier leaves the close's later check standing; where the editor cannot
 // tell whether it holds input, it counts as not read.
+//
+// A live-synced tab's socket is closed in the call that freezes it, so a peer's caret or edit the socket still delivers reaches no frozen view, and input the view has not read stays unread.
 
-import { ChangeSet } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -53,9 +54,10 @@ vi.mock("../state/recoveryCopies.svelte", async (original) => {
 
 import FileEditorTab from "./FileEditorTab.svelte";
 import { fileTab } from "../__tests__/tabs";
+import { peer } from "../__tests__/replicaPump";
+import { blank, goLive, installDocSocketsOver, load, type DocSocket } from "../__tests__/replicaSync";
 import { boardPropsFromRender, excalidrawBoard } from "../__tests__/excalidrawLibrary";
 import { installRecovery } from "../__tests__/recoveryStorage";
-import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { demoSocketFactory } from "../demo/socket";
 import { trackTimers, type TimerTrack } from "../demo/timers";
@@ -71,10 +73,10 @@ import {
   recordLocalConsent,
   resetClosePreflightForTests,
 } from "../state/closePreflight.svelte";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import { copyStatus, flushEditsToRecovery, inputUncaptured, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
+import { pumpBindingOf, resetTabDocsForTests } from "../state/tabDocs.svelte";
 import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, sendTabEdits, tabInputPending, type FileTab, type LeafNode } from "../state/tabs.svelte";
 import { installEditorDom } from "../__tests__/wysiwyg";
 
@@ -113,7 +115,7 @@ afterEach(async () => {
   stopRecovery();
   stopRecovery = () => {};
   clearRecentlyClosedTabsForTest();
-  resetDocSyncForTests();
+  resetTabDocsForTests();
   uninstallDemoWorkspace();
   timers.release();
   localStorage.clear();
@@ -322,13 +324,18 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab a close holds frozen who
 const textModes = ["source", "wysiwyg"] as const;
 type TextMode = (typeof textModes)[number];
 
-async function frozenEditor(mode: TextMode, content = "hello", attach?: () => void) {
+/// A tab under a close's barrier. With `pumped` the tab loaded `content` under a pump whose socket was live when the close took the tab; `socket` is that socket.
+async function frozenEditor(mode: TextMode, content = "hello", pumped = false) {
   stopRecovery = installRecovery();
-  const [{ tab, target, pane }] = await host(fileTab({ id: "checked-tab", path: PATH, mode, content, saved: content }));
-  if (attach) {
-    attach();
+  const seed = pumped ? blank("checked-tab", PATH, { mode }) : fileTab({ id: "checked-tab", path: PATH, mode, content, saved: content });
+  const [{ tab, target, pane }] = await host(seed);
+  let socket: DocSocket | null = null;
+  if (pumped) {
+    await load(tab.id, content);
     await settle(2);
-    expect(tab.doc?.state).toBe("attached");
+    expect(pumpBindingOf(tab) !== null, "the load bound a pump").toBe(true);
+    socket = goLive();
+    await settle(2);
   }
   const close = beginLocalClose([tab.tabLifetimeId], [pane])!;
   recordLocalConsent(close, (await drainLocalClose(close))!);
@@ -345,28 +352,16 @@ async function frozenEditor(mode: TextMode, content = "hello", attach?: () => vo
     finishLocalClose(close, "restored");
     return { pending, held, later };
   }
-  return { tab, view, close, recheck };
+  return { tab, view, close, recheck, socket };
 }
 
-/// The demo socket opens on its own. Deliver the attach and peer frames to
-/// the session so the editor takes the same transactions as a live tab.
+/// A pumped tab's frozen editor, and a peer's frames delivered on the socket the tab had when the close took it.
 async function frozenWithPeer(mode: TextMode) {
-  localStorage.setItem("chan.docsync", "1");
-  let doc!: WebSocket;
-  setSocketFactory((url) => {
-    const socket = demoSocketFactory(url);
-    if (url.includes("/api/doc/ws")) doc = socket;
-    return socket;
-  });
-  const frame = (data: unknown) => doc.onmessage!(new MessageEvent("message", { data: JSON.stringify(data) }));
-  const editor = await frozenEditor(mode, "hello", () => {
-    frame({ type: "hello" });
-    frame({ type: "snapshot", path: PATH, version: 0, doc: "hello", dirty: false, mtime_ns: "1000000000", size: 5, cursors: [] });
-  });
-  function edit() {
-    const changes = ChangeSet.of({ from: 5, insert: "!" }, 5).toJSON();
-    frame({ type: "updates", version: 0, updates: [{ clientID: "peer", changes }] });
-  }
+  localStorage.removeItem("chan.docsync");
+  installDocSocketsOver(demoSocketFactory);
+  const editor = await frozenEditor(mode, "hello", true);
+  const frame = (data: unknown) => editor.socket!.deliver(data);
+  const edit = () => frame(peer(5, { from: 5, insert: "!" }, 1));
   return { ...editor, frame, edit };
 }
 
@@ -403,20 +398,19 @@ describe("a close's later check after a frozen editor update", () => {
     expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
   });
 
-  test.each(textModes)("stops after a peer cursor reaches a %s view with unread DOM input", async (mode) => {
-    const { view, frame, recheck } = await frozenWithPeer(mode);
+  test.each(textModes)("stops over unread DOM input in a pumped tab's %s view, which a peer's caret delivered meanwhile does not reach", async (mode) => {
+    const { view, frame, socket, recheck } = await frozenWithPeer(mode);
     typeIntoDom(view, "X");
-    frame({ type: "cursor", id: 7, w: "peer", anchor: 1, head: 3, version: 0 });
-    expect(peersIn(view.state).get(7)).toMatchObject({ anchor: 1, head: 3 });
-    expect(view.state.doc.toString()).toBe("hello");
+    frame({ type: "cursor", id: 7, w: "peer", anchor: 1, head: 3, version: 1 });
+    expect({ closed: socket!.closed, carets: peersIn(view.state).size, doc: view.state.doc.toString() }).toEqual({ closed: true, carets: 0, doc: "hello" });
     expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
   });
 
-  test.each(textModes)("stops after a peer edit reaches a %s view with unread DOM input", async (mode) => {
-    const { view, edit, recheck } = await frozenWithPeer(mode);
+  test.each(textModes)("stops over unread DOM input in a pumped tab's %s view, which a peer's edit delivered meanwhile does not reach", async (mode) => {
+    const { view, edit, socket, recheck } = await frozenWithPeer(mode);
     typeIntoDom(view, "X");
     edit();
-    expect(view.state.doc.toString()).toBe("hello!");
+    expect({ closed: socket!.closed, doc: view.state.doc.toString() }).toEqual({ closed: true, doc: "hello" });
     expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
   });
 
@@ -459,20 +453,11 @@ describe("a close's later check after a frozen editor update", () => {
     expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
   });
 
-  test.each(textModes)("stays clear after a peer edit reaches a clean %s view", async (mode) => {
+  test.each(textModes)("stays clear after a peer's edit is delivered to a pumped tab's clean %s view, which it does not reach", async (mode) => {
     const { tab, view, edit, recheck } = await frozenWithPeer(mode);
     edit();
     await settle(2);
-    expect({ doc: view.state.doc.toString(), text: tab.content, saved: tab.saved }).toEqual({ doc: "hello!", text: "hello!", saved: "hello!" });
-    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
-  });
-
-  test.each(textModes)("stays clear when a peer edit repaints a clean %s line", async (mode) => {
-    const { view, edit, recheck } = await frozenWithPeer(mode);
-    edit();
-    expect(view.state.doc.toString()).toBe("hello!");
-    view.contentDOM.querySelector(".cm-line")!.setAttribute("data-loaded", "true");
-    await settle(2);
+    expect({ doc: view.state.doc.toString(), text: tab.content }).toEqual({ doc: "hello", text: "hello" });
     expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
   });
 });

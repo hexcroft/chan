@@ -4,14 +4,13 @@
 // - window-owned sockets (`/ws` watcher and root color/theme watches) never
 //   probe, reconnect, or redial as a live window after `window_discarded`
 //   (even if a failed close later clears local `sessionDiscarded`).
-// - file-content channels (`DocSession` and `SceneSession`) stay out of the
-//   window discard latch so edits typed while a doc or scene socket is down
-//   still push to the server once the socket comes back.
-// Deliberately does NOT import `state/windowReload.ts` so the latch works
-// whenever `store.svelte.ts` is loaded on its own.
+// - file-content channels (a live-synced document's pump and `SceneSession`)
+//   stay out of the window discard latch so edits typed while a doc or scene
+//   socket is down still push to the server once the socket comes back.
+// Imports `state/windowReload.ts` nowhere itself: the store loads it with the
+// close controller, so the latch's reader is registered whenever
+// `store.svelte.ts` is loaded.
 
-import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import "./desktop";
 import { api, ApiError, sessionWindowId } from "./client";
@@ -21,13 +20,9 @@ import {
   openWatch,
   setSocketFactory,
 } from "./transport";
-import { fileTab as harnessFileTab, resetLayout } from "../__tests__/tabs";
-import {
-  acquireDocSession,
-  releaseDocSession,
-  resetDocSyncForTests,
-  type DocSession,
-} from "../state/docSync.svelte";
+import { echo, flushFrame, hello, L1, pushOk, resume } from "../__tests__/replicaPump";
+import { blank, load } from "../__tests__/replicaSync";
+import { fileTab as harnessFileTab, readTab, resetLayout } from "../__tests__/tabs";
 import {
   acquireSceneSession,
   releaseSceneSession,
@@ -45,7 +40,9 @@ import {
   scheduleSessionSave,
   teardown,
 } from "../state/store.svelte";
-import type { FileTab } from "../state/tabs.svelte";
+import type { PushFrame } from "../state/replica/wire";
+import { pumpFor, resetTabDocsForTests } from "../state/tabDocs.svelte";
+import { setTabContentByPerson } from "../state/tabs.svelte";
 import { __resetWindowLifecycle } from "../state/windowLifecycle.svelte";
 import { WAKE_GAP_MS, WAKE_PROBE_MS } from "../wakeGap";
 
@@ -61,7 +58,7 @@ class FakeSocket {
   closedByClient = false;
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((e: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
 
   constructor(url: string) {
@@ -89,7 +86,7 @@ class FakeSocket {
 
   drop(): void {
     this.readyState = FakeSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.({ code: 1006 });
   }
 
   frames(type?: string): Record<string, unknown>[] {
@@ -103,8 +100,8 @@ let visibility: DocumentVisibilityState = "visible";
 const tauriListeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
 let nextSeq = 1;
 
+/// The listeners stay registered from test to test: the pumps subscribe once for the page's life, so the handler a first pump installed must still hear a later test's events.
 function installTauriEventStub(): void {
-  tauriListeners.clear();
   Object.defineProperty(window, "__TAURI__", {
     configurable: true,
     value: {
@@ -166,30 +163,6 @@ async function discardByLibraryAndFailClose(source: "frame" | "PUT"): Promise<vo
   expect(isWindowDiscardedByLibrary()).toBe(true);
 }
 
-function mountEditor(tab: FileTab, session: DocSession) {
-  const target = document.createElement("div");
-  document.body.append(target);
-  const view = new EditorView({
-    state: EditorState.create({
-      doc: tab.content,
-      extensions: [
-        session.extension(),
-        EditorView.updateListener.of((u) => {
-          if (u.docChanged) tab.content = u.state.doc.toString();
-        }),
-      ],
-    }),
-    parent: target,
-  });
-  return {
-    view,
-    cleanup() {
-      view.destroy();
-      target.remove();
-    },
-  };
-}
-
 beforeEach(() => {
   vi.useFakeTimers();
   sockets.length = 0;
@@ -204,13 +177,12 @@ beforeEach(() => {
   __resetWindowLifecycle();
   __testResetSessionDiscarded();
   __testResetSessionWrites();
-  resetDocSyncForTests();
   resetSceneSyncForTests();
 });
 
 afterEach(() => {
   teardown();
-  resetDocSyncForTests();
+  resetTabDocsForTests();
   resetSceneSyncForTests();
   __testResetSessionWrites();
   __testResetSessionDiscarded();
@@ -294,71 +266,50 @@ describe("library-discarded window socket guards vs file-content sync", () => {
     disposeTheme();
   });
 
-  test("DocSession stays out of the window discard latch: an edit typed while down is pushed once when the socket comes back", async () => {
-    const tab = harnessFileTab({
-      id: "doc-1",
-      path: "notes/discard.md",
-      content: "hello",
-      saved: "hello",
-    });
-    resetLayout([tab]);
-    const session = acquireDocSession(tab)!;
-    const ed = mountEditor(tab, session);
-    try {
-      await Promise.resolve();
-      expect(sockets).toHaveLength(1);
-      const first = sockets[0]!;
-      first.open();
-      first.frame({ type: "hello", client_id: 1, peer_count: 1 });
-      first.frame({
-        type: "snapshot",
-        path: "notes/discard.md",
-        version: 1,
-        doc: "hello",
-        dirty: false,
-        mtime_ns: "1000000000",
-        size: 5,
-        conflicted: false,
-        cursors: [],
-      });
+  test("a live-synced document's pump stays out of the window discard latch: an edit typed while down is pushed once when the socket comes back", async () => {
+    // The sync route is as unreachable as the socket while it is down.
+    vi.spyOn(api, "docSync").mockRejectedValue(new Error("connection refused"));
+    resetLayout([blank("doc-1", "notes/discard.md")]);
+    await load("doc-1", "hello");
+    expect(sockets).toHaveLength(1);
+    const first = sockets[0]!;
+    first.open();
+    first.frame(hello());
+    first.frame(resume(1, L1));
 
-      // Socket drops; user types while down; window_discarded arrives before redial.
-      first.drop();
-      ed.view.dispatch({ changes: { from: 5, insert: "!" } });
-      expect(ed.view.state.doc.toString()).toBe("hello!");
+    // Socket drops; user types while down; window_discarded arrives before redial.
+    first.drop();
+    expect(setTabContentByPerson(readTab("doc-1")!, "hello!")).toBe("applied");
 
-      await discardByLibraryAndFailClose("frame");
+    await discardByLibraryAndFailClose("frame");
 
-      // Wake / backoff brings the doc socket back; the edit must push once.
-      setVisibility("hidden");
-      setVisibility("visible");
-      await vi.advanceTimersByTimeAsync(1_000);
+    // Wake / backoff brings the doc socket back; the edit must push once.
+    setVisibility("hidden");
+    setVisibility("visible");
+    await vi.advanceTimersByTimeAsync(1_000);
 
-      expect(sockets).toHaveLength(2);
-      const second = sockets[1]!;
-      expect(second.url).toContain("version=1");
-      second.open();
-      second.frame({ type: "hello", client_id: 2, peer_count: 1 });
+    expect(sockets).toHaveLength(2);
+    const second = sockets[1]!;
+    expect(second.url).toContain("version=1");
+    second.open();
+    second.frame(hello());
+    second.frame(resume(1, L1));
 
-      const pushes = second.frames("push");
-      expect(pushes).toHaveLength(1);
-      expect(JSON.stringify(pushes[0])).toContain("!");
+    const pushes = second.frames("push");
+    expect(pushes).toHaveLength(1);
+    expect(JSON.stringify(pushes[0])).toContain("!");
 
-      // Echo + ack + flushed settles the edit cleanly and sends no second push.
-      const updates = pushes[0]!.updates as { clientID: string; changes: unknown }[];
-      second.frame({ type: "updates", version: 1, updates });
-      second.frame({ type: "push-ok", version: 1 + updates.length });
-      second.frame({ type: "flush", version: 1 + updates.length, mtime_ns: "2000000000", size: 6 });
-      expect(second.frames("push")).toHaveLength(1);
-      expect(session.hasUnflushedState()).toBe(false);
+    // Echo + ack + flushed settles the edit cleanly and sends no second push.
+    const push = pushes[0] as unknown as PushFrame;
+    second.frame(echo(push));
+    second.frame(pushOk(1 + push.updates.length));
+    second.frame(flushFrame(false));
+    expect(second.frames("push")).toHaveLength(1);
+    expect(pumpFor("doc-1")!.reading().status).toBe("saved");
 
-      // Mobile transport replacement also remains active for doc sessions.
-      emitMobileTransportReplaced();
-      expect(sockets).toHaveLength(3);
-    } finally {
-      ed.cleanup();
-      releaseDocSession(tab.id, { immediate: true });
-    }
+    // Mobile transport replacement also remains active for pumps.
+    emitMobileTransportReplaced();
+    expect(sockets).toHaveLength(3);
   });
 
   test("SceneSession stays out of the window discard latch: an edit queued while down is pushed once when the socket comes back", async () => {

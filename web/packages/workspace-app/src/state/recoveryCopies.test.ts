@@ -245,9 +245,9 @@ async function proved(text = "unsaved one", options: PageOptions = {}): Promise<
 // ---------------------------------------------------------------------------
 
 describe("writes", () => {
-  test("a first-attach choice whose text equals the saved text is needed, written and stored", async () => {
+  test("a push in doubt whose text equals the saved text is needed, written and stored", async () => {
     const p = await load();
-    seat(p, { doc: { state: "attached", peers: 0, firstAttachChoice: true } });
+    seat(p, { unresolvedLivePush: true });
     await settle(p);
     vi.advanceTimersByTime(500);
     await settle(p);
@@ -1485,30 +1485,6 @@ describe("the TTL at app load", () => {
   });
 });
 
-describe("a hub tab", () => {
-  // A hub tab saves classically and its own save never empties its queue,
-  // so the queue is no term of needsCopy: a saved hub tab keeps no copy.
-  test("saved with edits still queued under its allocator is not needed, and keeps no copy", async () => {
-    localStorage.setItem("chan.replica", "1");
-    const p = await load();
-    seat(p);
-    p.tabDocs.configureTabDocs({
-      liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
-      setContent: p.tabs.setTabContent,
-      setCaret: p.tabs.setTabCaret,
-    });
-    const end = p.tabDocs.installTabDoc(tab(p), {
-      path: PATH, content: SAVED, mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
-    } as FileResponse);
-    type(p, "typed through the hub\n");
-    const queued = p.replica.queueOf(p.tabDocs.hubFor("t1")!.replica()).length;
-    tab(p).saved = tab(p).content;
-    p.flush();
-
-    expect({ end, queued: queued > 0, needed: status(p).needed, keys: keysOf() }).toEqual({ end: "created", queued: true, needed: false, keys: [] });
-  });
-});
-
 // ---------------------------------------------------------------------------
 // A close's discard: the page frozen for one close operation, its targets
 // read, then committed in one turn, as the close's controller runs them.
@@ -2030,27 +2006,30 @@ describe("a close's discard", () => {
     // fence is the matched case: it writes, so a fenced case that writes
     // nothing writes nothing because of the fence. `armed` is whether the
     // first write of the lifted case comes while the doubt is armed.
-    const writers: Array<[string, (p: Page, key: string) => void, boolean]> = [
+    const writers: Array<[string, (p: Page, key: string) => void | Promise<void>, boolean]> = [
       ["the debounce", (p) => {
         p.tabs.setTabContent(tab(p), "synced after the discard");
         p.flush();
         vi.advanceTimersByTime(500);
       }, false],
-      ["the debounce after a hub's creation, reseed and retire", (p) => {
-        localStorage.setItem("chan.replica", "1");
+      ["the debounce after a hub's creation, reseed and retire", async (p) => {
+        // A hub is installed only where the sync module is loaded: each install binds a pump, which nothing starts here.
+        await import("./docSyncReplica.svelte");
         p.tabDocs.configureTabDocs({
           liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
           setContent: p.tabs.setTabContent,
           setCaret: p.tabs.setTabCaret,
         });
-        const created = p.tabDocs.installTabDoc(tab(p), {
-          path: PATH, content: "loaded into a hub\n", mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
+        const file = (content: string): FileResponse => ({
+          path: PATH, content, mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
         } as FileResponse);
-        const reseeded = p.tabDocs.reinstallTabDoc(tab(p), "reseeded into the hub\n", 1_000_000);
+        const created = p.tabDocs.installTabDoc(tab(p), file("loaded into a hub\n"), { version: 1, discard: true });
+        const pumped = p.tabDocs.pumpFor("t1") !== undefined;
+        const reseeded = p.tabDocs.installTabDoc(tab(p), file("reseeded into the hub\n"), { version: 2, discard: true });
         p.tabDocs.retireTabDoc("t1");
         p.flush();
-        expect({ created, reseeded, retired: p.tabDocs.hubFor("t1") === undefined, text: tab(p).content }).toEqual({
-          created: "created", reseeded: "reseeded", retired: true, text: "reseeded into the hub\n",
+        expect({ created, pumped, reseeded, retired: p.tabDocs.hubFor("t1") === undefined, text: tab(p).content }).toEqual({
+          created: "created", pumped: true, reseeded: "reseeded", retired: true, text: "reseeded into the hub\n",
         });
         vi.advanceTimersByTime(500);
       }, false],
@@ -2096,7 +2075,7 @@ describe("a close's discard", () => {
       if (!fenced) p.copies.clearDiscardFences(OP, [life(p)]);
       watched = p;
       const mark = ops.length;
-      writer(p, key);
+      await writer(p, key);
       await settle(p);
       const writes = writesSince(mark);
 

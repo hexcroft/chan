@@ -46,8 +46,6 @@ let notes: string[] = [];
 
 beforeEach(async () => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   h.transfer = false;
   h.pageBytes = true;
   h.desktop.length = 0;

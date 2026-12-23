@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { answer, blank, goLive, installDocSockets, land, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -18,7 +18,7 @@ import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import type { SaveResult } from "./replica/pump";
-import { hubFor, pumpFor, resetTabDocsForTests } from "./tabDocs.svelte";
+import { hubFor, pumpFor, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeTab,
@@ -27,7 +27,6 @@ import {
   forgetFileChecksForTests,
   holdsOnlyCopyText,
   holdsUnsavedText,
-  isDocSavePaused,
   rekeyTabsForRename,
   reloadTabFromDisk,
   reopenClosedTab,
@@ -46,8 +45,6 @@ let notes: string[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   setNotifyHandler((m) => notes.push(m));
   installDocSockets();
@@ -87,13 +84,13 @@ async function edit(text: string): Promise<void> {
   await settle();
 }
 
-/// A tab loaded with replica sync off: a classic hub, saved by its own write. Replica sync is on again after, so the next load is pumped.
+/// A tab loaded in a page opted out of live sync: a legacy tab, saved by its own write. The page is opted in again after, so the next load is pumped.
 async function classicTab(text: string): Promise<void> {
-  localStorage.removeItem("chan.replica.sync");
+  localStorage.setItem("chan.docsync", "0");
   resetLayout([blank(TAB)]);
   await load(TAB, text);
-  localStorage.setItem("chan.replica.sync", "1");
-  expect({ hub: hubFor(TAB) !== undefined, pump: pumpFor(TAB) !== undefined }).toEqual({ hub: true, pump: false });
+  localStorage.removeItem("chan.docsync");
+  expect({ doc: tabDocFor(TAB), pump: pumpFor(TAB) !== undefined }).toEqual({ doc: "legacy", pump: false });
 }
 
 /// A pumped tab whose socket is live.
@@ -172,7 +169,7 @@ describe("a classic write whose base is hashed", () => {
 
   test("after a classic load the person chose installed other text sends nothing", async () => {
     const out = await classicSaveHashing();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("other\n", { mtime_ns: "4000" });
     out.release();
     await out.saving;
@@ -181,8 +178,8 @@ describe("a classic write whose base is hashed", () => {
     expect({ puts: out.puts(), content: readTab(TAB)!.content, token: readTab(TAB)!.savedMtimeNs }).toEqual({ puts: 0, content: "other\n", token: "4000" });
   });
 
-  test.each(["chan.replica.sync", "chan.replica"])("after a classic load the person chose installed the very text and tokens it was built over sends nothing (%s off)", async (flag) => {
-    localStorage.removeItem(flag);
+  test("after a classic load the person chose installed the very text and tokens it was built over sends nothing", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "base\n");
     await edit("mine\n");
@@ -227,7 +224,7 @@ describe("a classic write whose base is hashed", () => {
 
   test("after a read of the tab failed and left its buffer as it was goes out over that buffer", async () => {
     const out = await classicSaveHashing();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(503, "read unavailable"));
     await reloadTabFromDisk(TAB);
     const t = readTab(TAB)!;
@@ -329,7 +326,7 @@ describe("a classic write admitted once its base is hashed", () => {
     const saving = saveTab(readTab(TAB)!);
     await settle();
     expect(readToken).toHaveBeenCalledTimes(2);
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("base\n");
     expect(pumpFor(TAB)).toBeUndefined();
     again.resolve("t2");
@@ -386,7 +383,7 @@ describe("a classic write refused as the write conflict", () => {
     const saving = saveTab(readTab(TAB)!);
     await settle();
     expect({ checked: readFile.mock.calls.length, open: conflictDialog.open }).toEqual({ checked: 1, open: false });
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     await reloadChosen("base\n");
     checking.resolve(answer(PATH, "base\n"));
     await saving;
@@ -404,7 +401,41 @@ describe("a classic write refused as the write conflict", () => {
     await saveTab(readTab(TAB)!);
     await settle();
 
-    expect({ open: conflictDialog.open, kind: conflictDialog.kind, tab: conflictDialog.tabId }).toEqual({ open: true, kind: "classic", tab: TAB });
+    expect({ open: conflictDialog.open, tab: conflictDialog.tabId }).toEqual({ open: true, tab: TAB });
+  });
+
+  test("whose dialog is open when a pumped load the person chose installs is closed with that load", async () => {
+    await classicTab("base\n");
+    await edit("mine\n");
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "theirs\n", { mtime: 5, mtime_ns: "5000" }));
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: null }));
+    await saveTab(readTab(TAB)!);
+    await settle();
+    const asked = { open: conflictDialog.open, tab: conflictDialog.tabId };
+    await reloadChosen("theirs\n");
+
+    expect({ asked, pump: pumpFor(TAB) !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId })
+      .toEqual({ asked: { open: true, tab: TAB }, pump: true, open: false, tab: null });
+  });
+
+  test("whose dialog is open stays open across a classic load the person chose, and across a pumped load of another tab (control)", async () => {
+    localStorage.setItem("chan.docsync", "0");
+    resetLayout([blank(TAB), blank("other-tab", "notes/b.md")]);
+    await load(TAB, "base\n");
+    await edit("mine\n");
+    vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "theirs\n", { mtime: 5, mtime_ns: "5000" }));
+    vi.spyOn(api, "write").mockRejectedValue(new ApiError(409, "write conflict", { code: "write_conflict", current_mtime: null }));
+    await saveTab(readTab(TAB)!);
+    await settle();
+    const asked = conflictDialog.open;
+    await reloadChosen("theirs\n");
+    const classic = { pump: pumpFor(TAB) !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId };
+    localStorage.removeItem("chan.docsync");
+    await load("other-tab", "other\n");
+    await settle();
+
+    expect({ asked, classic, otherPumped: pumpFor("other-tab") !== undefined, open: conflictDialog.open, tab: conflictDialog.tabId })
+      .toEqual({ asked: true, classic: { pump: false, open: true, tab: TAB }, otherPumped: true, open: true, tab: TAB });
   });
 });
 
@@ -575,10 +606,10 @@ describe("a load over classic unsaved text", () => {
 });
 
 describe("the watcher's word on a pumped tab's file", () => {
-  test("never reloads it, whatever the flags say now", async () => {
+  test("never reloads it, whatever the page has stored since", async () => {
     await pumpedTab();
     const pump = pumpFor(TAB);
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     const read = vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, "from the watcher\n"));
     read.mockClear();
     scheduleMissingFileCheck(TAB, PATH);
@@ -607,13 +638,41 @@ describe("the watcher's word on a pumped tab's file", () => {
 });
 
 describe("Reopen closed tab of a pumped tab", () => {
-  test("closed with an edit the server had not confirmed holds every classic write of its text", async () => {
+  /// The reopened tab as the reopen leaves it, before its load's read answers.
+  function atReopen() {
+    const t = readTab(TAB)!;
+    return { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, loading: t.loading, pump: pumpFor(TAB) !== undefined };
+  }
+
+  /// Every whole-text write and every exchange on the sync route from here on.
+  function writers() {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" } as FileWriteResponse);
+    const sync = vi.spyOn(api, "docSync").mockResolvedValue({ status: 503, body: null });
+    return { writes: () => write.mock.calls.length, flushes: () => sync.mock.calls.map((call) => (call[0] as { flush?: boolean }).flush) };
+  }
+
+  test.each([
+    ["an edit the server had not confirmed", false],
+    ["its edits confirmed", true],
+  ])("closed with %s comes back as a tab opened to load, with none of the closed tab's text or tokens, and its load binds a pump: its saves go out by that pump, never as a whole-text write", async (_what, confirmed) => {
     await pumpedTab();
     await edit("hello!\n");
+    if (confirmed) {
+      land();
+      await settle();
+    }
     await closeTab("pane-test", TAB, { force: true });
+    const before = docSockets.length;
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, confirmed ? "hello!\n" : "hello\n"));
+
     expect(reopenClosedTab()).toBe(true);
+    const reopened = atReopen();
     await settle();
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" } as FileWriteResponse);
+    const loaded = { content: readTab(TAB)!.content, pump: pumpFor(TAB) !== undefined, dialed: docSockets.length - before };
+    goLive(lastDocSocket(), 1);
+    const out = writers();
+    await edit(confirmed ? "hello!!\n" : "hello?\n");
+    const pushes = lastDocSocket().pushes().length;
     await saveTab(readTab(TAB)!);
     scheduleAutosave("pane-test", TAB);
     await vi.advanceTimersByTimeAsync(2_000);
@@ -621,21 +680,46 @@ describe("Reopen closed tab of a pumped tab", () => {
     const saved = await saveTabEdits(readTab(TAB)!);
     await settle();
 
-    expect({ content: readTab(TAB)!.content, paused: isDocSavePaused(readTab(TAB)!), unsaved: holdsUnsavedText(readTab(TAB)!), saved, writes: write.mock.calls.length })
-      .toEqual({ content: "hello!\n", paused: true, unsaved: true, saved: false, writes: 0 });
+    expect({ reopened, loaded, pushes, saved, writes: out.writes(), flushes: out.flushes() }).toEqual({
+      reopened: { content: "", saved: "", token: null, loading: true, pump: false },
+      loaded: { content: confirmed ? "hello!\n" : "hello\n", pump: true, dialed: 1 },
+      pushes: 1,
+      saved: false,
+      writes: 0,
+      // The explicit Save and the save of the tab's edits each ask the pump; the autosave timer asks nothing.
+      flushes: [true, true],
+    });
   });
 
-  test("closed with an edit and its undo the server had not confirmed comes back unsaved over its own saved text", async () => {
+  test("comes back with nothing a load or a writer left on the closed tab, and with what it showed", async () => {
     await pumpedTab();
-    await edit("hello!\n");
-    await edit("hello\n");
+    Object.assign(readTab(TAB)!, {
+      savedMtime: 5, authorityVersion: 7, authorityEpoch: "e7", diskConflicted: true, diskConflictMtimeNs: "9", diskConflictSide: "side@9",
+      loadProgress: { loadedBytes: 3, totalBytes: 6 }, error: "an error", saveError: "a save line", unresolvedLivePush: true, unresolvedLiveSave: true,
+      refusedUnwritten: true, createOnly: true, fileMissing: { path: PATH, fragment: null },
+      mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true,
+    });
     await closeTab("pane-test", TAB, { force: true });
-    expect(reopenClosedTab()).toBe(true);
-    await settle();
-    const t = readTab(TAB)!;
+    // The reopen's read never answers here: the tab is read as the reopen leaves it.
+    vi.spyOn(api, "readStream").mockReturnValue(new Promise(() => {}));
 
-    expect({ content: t.content, saved: t.saved, unsaved: holdsUnsavedText(t), paused: isDocSavePaused(t) })
-      .toEqual({ content: "hello\n", saved: "hello\n", unsaved: true, paused: true });
+    expect(reopenClosedTab()).toBe(true);
+
+    const t = readTab(TAB)!;
+    expect({
+      content: t.content, saved: t.saved, savedMtime: t.savedMtime, savedMtimeNs: t.savedMtimeNs ?? null, authorityVersion: t.authorityVersion ?? null,
+      authorityEpoch: t.authorityEpoch ?? null, diskConflicted: t.diskConflicted ?? false, diskConflictMtimeNs: t.diskConflictMtimeNs, diskConflictSide: t.diskConflictSide,
+      loading: t.loading, loadProgress: t.loadProgress, error: t.error, saveError: t.saveError ?? null, unresolvedLivePush: t.unresolvedLivePush ?? false,
+      unresolvedLiveSave: t.unresolvedLiveSave ?? false, refusedUnwritten: t.refusedUnwritten ?? false, createOnly: t.createOnly ?? false, fileMissing: t.fileMissing,
+      shown: { path: t.path, mode: t.mode, caret: t.caret, readMode: t.readMode },
+    }).toEqual({
+      content: "", saved: "", savedMtime: null, savedMtimeNs: null, authorityVersion: null,
+      authorityEpoch: null, diskConflicted: false, diskConflictMtimeNs: undefined, diskConflictSide: undefined,
+      // The load the reopen started is reading.
+      loading: true, loadProgress: { loadedBytes: 0, totalBytes: null }, error: null, saveError: null, unresolvedLivePush: false,
+      unresolvedLiveSave: false, refusedUnwritten: false, createOnly: false, fileMissing: null,
+      shown: { path: PATH, mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true },
+    });
   });
 
   test("whose last Save's answer was lost comes back without that Save's line", async () => {
@@ -665,15 +749,4 @@ describe("Reopen closed tab of a pumped tab", () => {
     expect(readTab(TAB)!.saveError).toBe("the save request failed (disk on fire)");
   });
 
-  test("closed with its edits confirmed comes back with its classic writes open (control)", async () => {
-    await pumpedTab();
-    await edit("hello!\n");
-    land();
-    await settle();
-    await closeTab("pane-test", TAB, { force: true });
-    expect(reopenClosedTab()).toBe(true);
-    await settle();
-
-    expect({ paused: isDocSavePaused(readTab(TAB)!), content: readTab(TAB)!.content }).toEqual({ paused: false, content: "hello!\n" });
-  });
 });

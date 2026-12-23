@@ -291,11 +291,7 @@ describe("the recovery record of a tab whose file went", () => {
 // word that the file is back answers the check, and the record of a tab that
 // reads saved goes.
 describe("the recovery record of a tab whose file a check has not answered for", () => {
-  test.each([
-    ["held by its live session", true],
-    ["with no live session", false],
-  ] as const)("%s: is written as the check is asked, kept while it has no answer, and let go once the file is back", async (_what, live) => {
-    if (!live) localStorage.setItem("chan.docsync", "0");
+  test("with no live session: is written as the check is asked, kept while it has no answer, and let go once the file is back", async () => {
     const { tabs } = await host(fileTab({ id: "checked-tab", path: OTHER, content: "# Other\n", saved: "# Other\n", savedMtime: 100 }));
     const tab = tabs[0]!;
     vi.spyOn(api, "readStream").mockRejectedValue(new TypeError("Failed to fetch"));
@@ -316,7 +312,7 @@ describe("the recovery record of a tab whose file a check has not answered for",
     await settle(2);
 
     expect({ before, asked, unanswered, answered: stored(OTHER) }).toEqual({
-      before: { record: null, session: live },
+      before: { record: null, session: false },
       asked: "# Other\n",
       unanswered: { record: "# Other\n", onlyCopy: true, loading: false, content: "# Other\n" },
       answered: null,

@@ -65,7 +65,6 @@ import { isLifetimeFrozen, closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier 
 import { nativeCloseOccupancy } from "./closeConfirm.svelte";
 import { readClose, type CloseReading, type CloseScope } from "./closeState.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
-import { docSessionFor } from "./docSync.svelte";
 // Loaded with the close controller, which the store loads at startup, so the pumps' live session kind is registered before any tab loads.
 import "./docSyncReplica.svelte";
 import { newUuid } from "./ids";
@@ -488,7 +487,6 @@ function pendingSessions(tabs: readonly FileTab[]): Settles[] {
   for (const tab of tabs) {
     const pump = pumpFor(tab.id);
     const sessions: Array<Settles | undefined> = [
-      docSessionFor(tab.id),
       sceneSessionForClose(tab.id),
       pump === undefined ? undefined : pumpSettles(pump),
     ];

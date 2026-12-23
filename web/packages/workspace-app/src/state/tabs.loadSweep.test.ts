@@ -57,7 +57,7 @@ import { copyFieldsOf, installRecoveryCopies } from "./recoveryCopies.svelte";
 import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { applyLocalTransaction, loadReplica, queueOf, restoreFromRecovery, serializeForRecovery, unprovedRetirements } from "./replica/replica";
 import type { ReplicaCopy } from "./replica/wire";
-import { hubFor, pumpBindingOf, pumpFor, replicaSynced, resetTabDocsForTests, resumeTabDoc } from "./tabDocs.svelte";
+import { hubFor, pumpBindingOf, pumpFor, replicaSynced, resetTabDocsForTests, resumeTabDoc, tabDocFor } from "./tabDocs.svelte";
 import { clearRecentlyClosedTabsForTest, reloadTabFromDisk, saveMissingReplicaHere, setTabContentByPerson } from "./tabs.svelte";
 import { workspace } from "./workspace.svelte";
 
@@ -71,8 +71,6 @@ let stop: () => void = () => {};
 
 beforeEach(() => {
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   sweeps.begun.length = 0;
   sweeps.ended.length = 0;
@@ -286,14 +284,14 @@ describe("a pumped load sweeps the copies at its path before its pump dials", ()
     expect({ result, turns: sweeps.begun.map((s) => s.opts?.verify === true) }).toEqual({ result: { kind: "verified" }, turns: [false, true] });
   });
 
-  // A guard: with replica sync off a load is what it always was.
-  test("with replica sync off a load takes no turn, sweeps nothing and ends loading with its install", async () => {
-    localStorage.removeItem("chan.replica.sync");
+  // A guard: in a page opted out of live sync a load is what it always was.
+  test("in a page opted out of live sync a load takes no turn, sweeps nothing and ends loading with its install", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await reload("hello\n");
 
-    expect({ begun: sweeps.begun.length, sweeps: sweeps.runs.length, loading: readTab(TAB)!.loading, sockets: docSockets.length, hub: hubFor(TAB) !== undefined })
-      .toEqual({ begun: 0, sweeps: 0, loading: false, sockets: 0, hub: true });
+    expect({ begun: sweeps.begun.length, sweeps: sweeps.runs.length, loading: readTab(TAB)!.loading, sockets: docSockets.length, doc: tabDocFor(TAB) })
+      .toEqual({ begun: 0, sweeps: 0, loading: false, sockets: 0, doc: "legacy" });
   });
 });
 

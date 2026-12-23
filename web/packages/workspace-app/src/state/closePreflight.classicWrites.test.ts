@@ -491,14 +491,15 @@ describe("a close the host asks about", () => {
 
   test.each(["replace", "strip"])("a hub edit after a report releases the hold on %s", async (action) => {
     const b = await boot(SAVED);
-    localStorage.setItem("chan.replica", "1");
     const t = tab(b);
     vi.spyOn(b.api, "readStream").mockResolvedValue({
       path: t.path, content: SAVED, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: 2097152,
     });
+    // The load binds a pump, whose document socket is never answered here.
+    (await import("../__tests__/replicaSync")).installDocSockets();
+    const { pumpFor, tabDocFor } = await import("./tabDocs.svelte");
     expect(await b.p.tabs.refreshTabFromDisk(t.id)).toBe("installed");
-    const { tabDocFor } = await import("./tabDocs.svelte");
-    expect(typeof tabDocFor(t.id)).toBe("object");
+    expect({ hub: typeof tabDocFor(t.id), pump: pumpFor(t.id) !== undefined }).toEqual({ hub: "object", pump: true });
     b.p.tabs.setTabContentByPerson(t, "unsaved  ");
     request(b, "req-1", "report_only");
     await settled(b);

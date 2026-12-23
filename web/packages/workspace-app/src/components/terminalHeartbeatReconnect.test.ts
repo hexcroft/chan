@@ -21,7 +21,6 @@ import {
   WS_RECONNECT_BACKOFF_MIN_MS,
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
-import { acquireDocSession, resetDocSyncForTests } from "../state/docSync.svelte";
 import { newUuid } from "../state/ids";
 import { acquireSceneSession, resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { ui } from "../state/store.svelte";
@@ -399,7 +398,6 @@ describe("wake recycle", () => {
 
 describe("the shared reconnect backoff", () => {
   afterEach(() => {
-    resetDocSyncForTests();
     resetSceneSyncForTests();
     setSocketFactory(null);
     localStorage.clear();
@@ -454,22 +452,8 @@ describe("the shared reconnect backoff", () => {
     expect(lastSocket().binaryType).toBe("arraybuffer");
   });
 
-  test("a live document session redials from the shared minimum, doubling to the shared maximum", async () => {
+  test("a live scene session redials from the shared minimum, doubling to the shared maximum", async () => {
     expect([WS_RECONNECT_BACKOFF_MIN_MS, WS_RECONNECT_BACKOFF_MAX_MS]).toEqual([500, 8000]);
-    localStorage.setItem("chan.docsync", "1");
-    setSocketFactory((url) => new TerminalSocket(url) as unknown as WebSocket);
-    acquireDocSession(fileTab("notes/a.md", "source", "hello"));
-    const first = lastSocket();
-    first.open();
-    await first.onmessage?.({
-      data: JSON.stringify({ type: "snapshot", path: "notes/a.md", version: 0, doc: "hello", dirty: false, mtime_ns: null, cursors: [] }),
-    });
-    first.close();
-
-    expect(await redialDelays(EXPECTED.length)).toEqual(EXPECTED);
-  });
-
-  test("a live scene session redials on the same schedule", async () => {
     localStorage.setItem("chan.scenesync", "1");
     setSocketFactory((url) => new TerminalSocket(url) as unknown as WebSocket);
     acquireSceneSession(fileTab("boards/b.excalidraw", "canvas", '{"type":"excalidraw","elements":[]}'));

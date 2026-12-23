@@ -28,8 +28,6 @@ const UNKNOWN = "the server's answer was lost, so the outcome is unknown";
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   setNotifyHandler(() => {});
   installDocSockets();
 });

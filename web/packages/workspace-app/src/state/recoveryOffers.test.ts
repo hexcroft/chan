@@ -866,9 +866,8 @@ describe("an entry no claim can settle", () => {
 });
 
 describe("Restore", () => {
-  /// A hub on the tab with one view that composes, so the hub reads busy.
+  /// A hub on the tab, its pump bound and not started, with one view that composes, so the hub reads busy. The page has the sync module loaded.
   function busyHub(p: Page, id = "t1"): EditorView {
-    localStorage.setItem("chan.replica", "1");
     p.tabDocs.configureTabDocs({
       liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
       setContent: p.tabs.setTabContent,
@@ -878,6 +877,7 @@ describe("Restore", () => {
       path: PATH, content: tab(p, id).content, mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
     } as FileResponse);
     if (end !== "created") throw new Error(`no hub: ${end}`);
+    if (p.tabDocs.pumpFor(id) === undefined) throw new Error("the hub has no pump");
     const hub = p.tabDocs.hubFor(id)!;
     const view = new EditorView({
       state: EditorState.create({ doc: hub.text(), extensions: [hub.extension()] }),
@@ -893,7 +893,7 @@ describe("Restore", () => {
     ["a deletion only", "line one\n"],
   ])("a busy hub refuses %s and keeps the offer", async (_name, text) => {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text });
-    const b = await load();
+    const b = await load("b", { sync: true });
     await seat(b);
     const view = busyHub(b);
     const before = shown(b);

@@ -1,11 +1,6 @@
 // @vitest-environment jsdom
 
-// sceneSync behavior pins: the capability probe, the push pump
-// (coalescing + ack-based saved), snapshot/update fan-in through the
-// canvas binding seam, presence, degrade-to-classic, the save funnel,
-// and the tabs.svelte.ts delegate-array coexistence with docSync. The
-// wire shapes match the serde pins in
-// crates/chan-server/src/routes/scene.rs.
+// sceneSync behavior pins: the capability probe, the push pump (coalescing + ack-based saved), snapshot/update fan-in through the canvas binding seam, presence, degrade-to-classic and the save funnel. The wire shapes match the serde pins in crates/chan-server/src/routes/scene.rs.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { flushSync } from "svelte";
@@ -33,9 +28,6 @@ import {
   type WireElement,
   type WireFiles,
 } from "./sceneSync.svelte";
-// Imported for the delegate-array coexistence pins: registers the doc
-// delegates alongside the scene ones.
-import { resetDocSyncForTests } from "./docSync.svelte";
 import {
   activeLayout,
   cancelPaneMode,
@@ -324,14 +316,12 @@ async function flushMicro(): Promise<void> {
 
 beforeEach(() => {
   localStorage.setItem("chan.scenesync", "1");
-  localStorage.setItem("chan.docsync", "1");
   sockets.length = 0;
   setSocketFactory((url) => new FakeSocket(url) as unknown as WebSocket);
 });
 
 afterEach(() => {
   resetSceneSyncForTests();
-  resetDocSyncForTests();
   setSocketFactory(null);
   // Hybrid Nav is module state: a test that enters and does not commit
   // would leave the next one reading a draft instead of the layout.
@@ -3327,10 +3317,7 @@ describe("the disk side a drawing's conflict holds", () => {
     expect(named(chosen)).toEqual({ version: 1, epoch: null, diskMtimeNs: null, diskSide: "9090909090909090" });
   });
 
-  // A read of the path is the scene session's freshest word of the side, as
-  // it is a document session's: an Overwrite refused over a side the
-  // conflict took in, and its question asked again answered no, names the
-  // read's side the next time it is chosen, with no read of its own.
+  // A read of the path is the scene session's freshest word of the side: an Overwrite refused over a side the conflict took in, and its question asked again answered no, names the read's side the next time it is chosen, with no read of its own.
   test("a read after a refusal gives the session the side it names, which a later Overwrite names", async () => {
     const f = conflictedBoard();
     f.sock.frame({ type: "conflict", active: true, disk_mtime_ns: "1600000000", disk_side: "aaaaaaaaaaaaaaaa" });
@@ -5095,8 +5082,7 @@ describe("the classic PUT during an outage", () => {
   });
 
   test("a save held by the outage says nothing on the save line and marks nothing, and a close asks, Keep editing leaving the tab open", async () => {
-    // A document session's hold writes its reason and marks the tab
-    // unsaved; a drawing's outage pause is the silent one it has been.
+    // A drawing's outage pause is silent: no reason on the save line and no unsaved mark.
     vi.useFakeTimers();
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2" });
     const [tab] = installTabs([sceneTab()]);

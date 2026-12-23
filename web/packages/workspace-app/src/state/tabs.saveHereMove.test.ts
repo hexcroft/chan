@@ -27,7 +27,7 @@ import { setSocketFactory } from "../api/transport";
 import { setNotifyHandler } from "./notify.svelte";
 import { copyOffers } from "./recoveryOffers.svelte";
 import { fileOps, reconcileWorkspaceRootAvailability } from "./store.svelte";
-import { hubFor, pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
+import { hubFor, pumpBindingOf, pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeMissingReplicaTab,
@@ -158,8 +158,6 @@ function held() {
 
 describe("a missing tab a pump holds, at the answer of a move that took it along", () => {
   beforeEach(() => {
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
     resetLayout([blank(TAB, A)]);
   });
 
@@ -284,7 +282,8 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
   /// The texts the copies under `path` keep, written under their id's lock.
   const kept = (path: string) => storedCopies(path).filter((c) => c.lock).map((c) => c.text);
 
-  test("after a move that displaced its Save here's read: Close closes the tab, and its text is offered when the path it went to opens again", async () => {
+  // The reopened tab loads the file at the path it was closed at, and that load's sweep takes the copy the close kept there: the text is the tab's again, unconfirmed, with nothing left to offer.
+  test("after a move that displaced its Save here's read: Close closes the tab, and its text comes back when the tab is reopened at the path it went to", async () => {
     await pumped(true);
     vi.spyOn(api, "create").mockResolvedValue(undefined);
     const { saving } = await saveHere();
@@ -299,12 +298,17 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
     // The tab opens again at the path it was closed at, and a new tab opens at the path it left.
     expect(reopenClosedTab()).toBe(true);
     await settle();
+    reads.filter((r) => r.path === B).at(-1)!.answer("hello\n");
+    await settle();
     void openInPane(PANE, A, { mode: "source" });
     await settle();
-    const offered = (path: string) => openFileTabs().filter((t) => t.path === path).map((t) => copyOffers(t.tabLifetimeId).map((o) => o.text));
+    reads.filter((r) => r.path === A).at(-1)!.fail(new ApiError(404, "not found"));
+    await settle();
+    const back = (path: string) => openFileTabs().filter((t) => t.path === path)
+      .map((t) => ({ content: t.content, pump: pumpBindingOf(t) !== null, offers: copyOffers(t.tabLifetimeId).map((o) => o.text) }));
 
     expect(closed).toEqual({ result: "closed", open: false, notes: [], a: [], b: [T] });
-    expect({ b: offered(B), a: offered(A) }).toEqual({ b: [[T]], a: [[]] });
+    expect({ b: back(B), a: back(A) }).toEqual({ b: [{ content: T, pump: true, offers: [] }], a: [{ content: "", pump: false, offers: [] }] });
   });
 
   test.each([

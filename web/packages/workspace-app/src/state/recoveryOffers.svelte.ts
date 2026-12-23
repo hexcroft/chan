@@ -260,8 +260,10 @@ function fullCopy(c: Scanned): ReplicaValue | null {
   return v;
 }
 
+/// Whether the tab holds a load's text, with no load reading: a pumped tab once a load bound its pump (`pumpBindingOf`), whose classic saved text says nothing of it, and any other once a load gave it saved text.
 function loaded(tab: FileTab): boolean {
-  return tab.saved !== undefined && !tab.loading;
+  if (tab.loading) return false;
+  return pumpBindingOf(tab) !== null || tab.saved !== undefined;
 }
 
 /// The key prefix of the tab's path now, or null while it has none.
@@ -1381,11 +1383,22 @@ export function installRecoveryOffers(): () => void {
       $effect(() => {
         trackLifetimeSet();
         for (const { tab } of lifetimeTabs()) {
-          void tab.saved;
+          // A pumped tab is loaded by its load's end alone (`loaded`), and its classic saved text decides nothing of its offers. Only a load binds a pump, and its end moves `loading`, which runs this again, as the tab's close and a move of it to another path do.
+          if (pumpBindingOf(tab) === null) void tab.saved;
           void tab.loading;
           void copyPathOf(tab.path);
         }
         untrack(scheduleRefresh);
+      });
+      // A pumped tab's loaded text is the server's text its replica last took (`loadedText`), which no field of the tab follows: the offers are decided again when it moves, by its identity, and not at every reading in between (a keystroke moves the reading and leaves it).
+      let synced = new Map<string, unknown>();
+      $effect(() => {
+        trackLifetimeSet();
+        const now = new Map<string, unknown>();
+        for (const { lifetime, tab } of lifetimeTabs()) now.set(lifetime, replicaOf(tab)?.hub.replica().synced);
+        const moved = [...now].some(([lifetime, text]) => synced.get(lifetime) !== text);
+        synced = now;
+        if (moved) untrack(scheduleRefresh);
       });
     }),
   );

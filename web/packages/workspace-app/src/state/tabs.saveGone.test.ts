@@ -143,7 +143,6 @@ describe("a save whose file is gone", () => {
 
     expect(write.mock.calls[0]?.[2], "the write names the time the tab read").toBe("100000000000");
     expect(conflictDialog.open).toBe(true);
-    expect(conflictDialog.kind).toBe("classic");
     expect(readTab(tab.id)!.content).toBe(TYPED);
   });
 
@@ -178,7 +177,6 @@ describe("a save that meets a file that is there", () => {
 
     expect(read, "a refusal naming the time on disk needs no read").not.toHaveBeenCalled();
     expect(conflictDialog.open).toBe(true);
-    expect(conflictDialog.kind).toBe("classic");
     expect(conflictDialog.currentMtimeNs).toBe("200000000000");
     expect(readTab(tab.id)!.fileMissing).toBeNull();
   });
@@ -192,7 +190,6 @@ describe("a save that meets a file that is there", () => {
     await saveTab(tab);
 
     expect(conflictDialog.open).toBe(true);
-    expect(conflictDialog.kind).toBe("classic");
     expect(readTab(tab.id)!.fileMissing).toBeNull();
   });
 });

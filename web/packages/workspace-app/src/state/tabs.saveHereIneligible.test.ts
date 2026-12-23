@@ -50,8 +50,6 @@ let stop: () => void = () => {};
 beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   workspace.info = { root: "/w", label: "w" } as never;
   installDocSockets();
   stop = installRecoveryCopies();
@@ -125,24 +123,23 @@ async function saveHere(): Promise<Awaited<ReturnType<typeof saveMissingReplicaH
   return end;
 }
 
-/// The path answers every read after the create with `file`, running `asRead` as the reload's read answers.
-function pathHolds(file: FileResponse, asRead: () => void = () => {}): void {
+/// The path answers every read after the create with `file`.
+function pathHolds(file: FileResponse): void {
   vi.spyOn(api, "read").mockResolvedValue(file);
-  vi.spyOn(api, "readStream").mockImplementation(async () => {
-    asRead();
-    return file;
-  });
+  vi.spyOn(api, "readStream").mockResolvedValue(file);
 }
 
 const T = "hello, a longer text!\n";
 const SMALL = 12;
 
-/// Why the reload cannot end in a pump over T: the file the path answers with, and what else happens as the reload reads it.
+/// Why the reload cannot end in a pump over T: the file the path answers with, and what the page has stored by the time the reload starts.
 const cannotLoad = [
   ["a file that is not editable", () => pathHolds(answer(PATH, "other\n", { authority_epoch: L2, max_editable_bytes: undefined }))],
   ["an editable file whose budget the tab's text is over", () => pathHolds(answer(PATH, "other\n", { authority_epoch: L2, max_editable_bytes: SMALL }))],
-  ["a file read while chan.replica was turned off", () => pathHolds(answer(PATH, "other\n", { authority_epoch: L2 }), () => localStorage.removeItem("chan.replica"))],
-  ["a file read while chan.replica.sync was turned off", () => pathHolds(answer(PATH, "other\n", { authority_epoch: L2 }), () => localStorage.removeItem("chan.replica.sync"))],
+  ["an editable file, read in a page that has opted out of live sync since", () => {
+    localStorage.setItem("chan.docsync", "0");
+    pathHolds(answer(PATH, "other\n", { authority_epoch: L2 }));
+  }],
 ] as const;
 
 describe.each([

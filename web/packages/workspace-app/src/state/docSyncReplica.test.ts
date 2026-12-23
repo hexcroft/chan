@@ -37,6 +37,7 @@ import {
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
+import { consumedReplacementGeneration, deliverTransportReplacement } from "../api/mobileRecovery";
 import { setSocketFactory } from "../api/transport";
 import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -45,7 +46,7 @@ import { WAKE_COALESCE_MS } from "../wakeGap";
 import type { Mirror } from "./replica/mirror";
 import { queueOf } from "./replica/replica";
 import { onWatchEvent } from "./store.svelte";
-import { pumpFor, reinstallTabDoc, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
+import { hubHoldsText, pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeTab,
@@ -63,6 +64,7 @@ import {
   scheduleAutosave,
   setTabContentByPerson,
   attemptInPlaceReopen,
+  classicAutosaveDue,
 } from "./tabs.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -77,8 +79,6 @@ let views: EditorView[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   notes = [];
   stores.calls.length = 0;
   setNotifyHandler((msg) => notes.push(msg));
@@ -143,13 +143,13 @@ function syncAnswers(frames: unknown[]) {
 
 describe("which loads bind a pump", () => {
   test.each([
-    ["replica and sync on, eligible text", { "chan.replica": "1", "chan.replica.sync": "1" }, "hello\n", true, true],
-    ["replica on, sync off", { "chan.replica": "1" }, "hello\n", true, false],
-    ["sync on, replica off", { "chan.replica.sync": "1" }, "hello\n", false, false],
-    ["both on, a CRLF text", { "chan.replica": "1", "chan.replica.sync": "1" }, "a\r\nb\r\n", false, false],
-  ] as const)("%s", async (_what, flags, text, hub, pump) => {
+    ["no key stored, eligible text", {}, "hello\n", true, true],
+    ["live sync stored as on, eligible text", { "chan.docsync": "1" }, "hello\n", true, true],
+    ["opted out of live sync, eligible text", { "chan.docsync": "0" }, "hello\n", false, false],
+    ["no key stored, a CRLF text", {}, "a\r\nb\r\n", false, false],
+  ] as const)("%s", async (_what, stored, text, hub, pump) => {
     localStorage.clear();
-    for (const [key, value] of Object.entries(flags)) localStorage.setItem(key, value);
+    for (const [key, value] of Object.entries(stored)) localStorage.setItem(key, value);
     resetLayout([blank(TAB)]);
     await load(TAB, text);
 
@@ -205,29 +205,29 @@ describe("which loads bind a pump", () => {
     expect({ loadingAtDial, tokenAtDial }).toEqual({ loadingAtDial: false, tokenAtDial: "77" });
   });
 
-  test("a flag change or a remount leaves the kind; the next load decides it again", async () => {
+  test("opting out or a remount leaves the kind; the next load decides it again", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
-    localStorage.removeItem("chan.replica.sync");
+    localStorage.setItem("chan.docsync", "0");
     openView(hub).destroy();
-    const afterFlagAndRemount = { reading: replicaReading(TAB) !== null, paused: isDocSavePaused(readTab(TAB)!) };
+    const afterOptOutAndRemount = { reading: replicaReading(TAB) !== null, pump: pumpFor(TAB) !== undefined };
 
     await load(TAB, "hello\n");
-    const classic = { reading: replicaReading(TAB) !== null, hub: tabDocFor(TAB) !== undefined && tabDocFor(TAB) !== "legacy" };
-    localStorage.setItem("chan.replica.sync", "1");
+    const classic = { reading: replicaReading(TAB) !== null, doc: tabDocFor(TAB) };
+    localStorage.removeItem("chan.docsync");
     const stillClassic = replicaReading(TAB) !== null;
     await load(TAB, "hello\n");
     goLive();
     await edit("hello!\n");
 
     expect({
-      afterFlagAndRemount,
+      afterOptOutAndRemount,
       classic,
       stillClassic,
       pumpedAgain: { reading: replicaReading(TAB) !== null, newHub: hubOf(TAB) !== hub, pushes: lastDocSocket().pushes().length },
     }).toEqual({
-      afterFlagAndRemount: { reading: true, paused: true },
-      classic: { reading: false, hub: true },
+      afterOptOutAndRemount: { reading: true, pump: true },
+      classic: { reading: false, doc: "legacy" },
       stillClassic: false,
       pumpedAgain: { reading: true, newHub: true, pushes: 1 },
     });
@@ -357,13 +357,14 @@ describe("a pumped tab takes no whole-text write", () => {
     resetLayout([blank(TAB)]);
     await pumped();
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
-    vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
     const write = vi.spyOn(api, "write");
     syncAnswers([hello(), resume(1, L1), flushFrame(false)]);
 
     await saveMissingTabHere(TAB);
 
-    expect({ writes: write.mock.calls.length, token: readTab(TAB)!.savedMtimeNs }).toEqual({ writes: 0, token: "2000" });
+    // The classic Save here does not start on a pumped tab: it reads nothing, so no answer of its read can reach the tab.
+    expect({ reads: read.mock.calls.length, writes: write.mock.calls.length, token: readTab(TAB)!.savedMtimeNs }).toEqual({ reads: 0, writes: 0, token: "2000" });
   });
 
   test("not by a close's save, which waits on the pump instead", async () => {
@@ -382,11 +383,10 @@ describe("a pumped tab takes no whole-text write", () => {
   });
 
   test("not by the accepted save of a classic tab of the same file, whose text it does not take", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(OTHER), blank(TAB)]);
     await load(OTHER, "hello\n");
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     const hub = await pumped("hello\n", TAB);
     const client = hub.replica().clientId;
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
@@ -403,11 +403,10 @@ describe("a pumped tab takes no whole-text write", () => {
   });
 
   test("not by a classic tab's save over a file it marks missing: the pump alone says what the file is", async () => {
-    localStorage.clear();
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(OTHER), blank(TAB)]);
     await load(OTHER, "hello\n");
-    localStorage.setItem("chan.replica", "1");
-    localStorage.setItem("chan.replica.sync", "1");
+    localStorage.removeItem("chan.docsync");
     await pumped("hello\n", TAB);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
@@ -419,21 +418,21 @@ describe("a pumped tab takes no whole-text write", () => {
       .toEqual({ missing: { path: PATH, fragment: null }, line: null });
   });
 
-  // No caller sends a pumped hub here today; the registry refuses it all the same, since a reseed would take its base from the tab's fields.
-  test("a file install that is not a load leaves a pumped hub, its pump and the tab's fields as they are", async () => {
+  // Only a load installs into a hub: its base is the server's word, never the tab's fields.
+  test("a file's text that is not a load's is told a hub holds the tab's text, which leaves the hub, its pump and the tab's fields as they are", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
     const pump = pumpFor(TAB);
     const client = hub.replica().clientId;
 
-    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+    const held = hubHoldsText(readTab(TAB)!);
 
-    expect({ end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
-      .toEqual({ end: "kept", text: "hello\n", content: "hello\n", client, pump: true });
+    expect({ held, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
+      .toEqual({ held: true, text: "hello\n", content: "hello\n", client, pump: true });
   });
 
   // A reseed the hub refused let its pump go and left it holding the tab: its base is still the server's word, never the tab's fields.
-  test("nor does such an install over a hub a pump held once and no longer holds", async () => {
+  test("and is told the same of a hub a pump held once and no longer holds", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
     const client = hub.replica().clientId;
@@ -441,15 +440,15 @@ describe("a pumped tab takes no whole-text write", () => {
     await load(TAB, "disk text\n");
     const unbound = { hub: tabDocFor(TAB) === hub, pump: pumpFor(TAB) === undefined };
 
-    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+    const held = hubHoldsText(readTab(TAB)!);
 
-    expect({ unbound, end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
-      .toEqual({ unbound: { hub: true, pump: true }, end: "kept", text: "hello\n", content: "hello\n", client });
+    expect({ unbound, held, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
+      .toEqual({ unbound: { hub: true, pump: true }, held: true, text: "hello\n", content: "hello\n", client });
   });
 
-  // A guard: with replica sync off the classic save path is as it was.
-  test("a classic hub tab still autosaves over the files route", async () => {
-    localStorage.removeItem("chan.replica.sync");
+  // A guard: in a page opted out of live sync the classic save path is as it was.
+  test("a classic tab still autosaves over the files route", async () => {
+    localStorage.setItem("chan.docsync", "0");
     resetLayout([blank(TAB)]);
     await load(TAB, "hello\n");
     const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
@@ -534,33 +533,44 @@ describe("the tab's unsaved state is the pump's reading", () => {
     });
   });
 
-  test("the live session hooks read the pump: unconfirmed edits, and a disk write the server failed", async () => {
+  /// What the tab reads of its text now: unsaved or not by its pump, and what the classic save path's own questions answer for it.
+  function read() {
+    const t = readTab(TAB)!;
+    return { unsaved: holdsUnsavedText(t), paused: isDocSavePaused(t), local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+  }
+
+  test("unconfirmed edits and a disk write the server failed read unsaved from the pump alone: the classic save path's questions answer nothing for the tab", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
     await edit("hello!\n");
-    const queued = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    const queued = read();
     land();
     await turns();
-    const landed = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    const landed = read();
     syncAnswers([hello(), resume(2, L1), flushFrame(true, "EIO")]);
     await saveTab(readTab(TAB)!);
 
-    expect({ queued, landed, failed: { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) } }).toEqual({
-      queued: { local: true, disk: true },
-      landed: { local: false, disk: false },
-      failed: { local: false, disk: true },
+    const classic = { paused: false, local: false, disk: false };
+    expect({ queued, landed, failed: read() }).toEqual({
+      queued: { unsaved: true, ...classic },
+      landed: { unsaved: false, ...classic },
+      failed: { unsaved: true, ...classic },
     });
   });
 
-  test("a reading that turns saved projects the tab's text onto its saved text", async () => {
+  test("a reading that turns saved leaves the tab's saved text as its load left it, and the tab reads saved all the same", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
     await edit("hello!\n");
-    const before = readTab(TAB)!.saved;
+    const before = { saved: readTab(TAB)!.saved, unsaved: holdsUnsavedText(readTab(TAB)!) };
     land();
     await turns();
+    const t = readTab(TAB)!;
 
-    expect({ before, after: readTab(TAB)!.saved }).toEqual({ before: "hello\n", after: "hello!\n" });
+    expect({ before, after: { saved: t.saved, content: t.content, unsaved: holdsUnsavedText(t), dirty: isDirty(t) } }).toEqual({
+      before: { saved: "hello\n", unsaved: true },
+      after: { saved: "hello\n", content: "hello!\n", unsaved: false, dirty: false },
+    });
   });
 });
 
@@ -577,9 +587,9 @@ describe("a pumped tab that leaves its path", () => {
       stop: replicaReading(TAB)?.stop,
       unsaved: holdsUnsavedText(readTab(TAB)!),
       closed: s.closed,
-      paused: isDocSavePaused(readTab(TAB)!),
+      autosaves: classicAutosaveDue(readTab(TAB)!),
       sockets: docSockets.length,
-    }).toEqual({ stop: "moved", unsaved: true, closed: true, paused: true, sockets: 1 });
+    }).toEqual({ stop: "moved", unsaved: true, closed: true, autosaves: false, sockets: 1 });
   });
 });
 
@@ -664,5 +674,19 @@ describe("a wake", () => {
     }
 
     expect({ online, shortSpell: docSockets.length }).toEqual({ online: { sockets: 2, firstClosed: true }, shortSpell: 2 });
+  });
+
+  test("a transport the host replaced under the page attaches every pump again at once, with no hidden spell before it", async () => {
+    resetLayout([blank(TAB), blank(OTHER, "notes/b.md")]);
+    await load(TAB, "hello\n");
+    await load(OTHER, "other\n");
+    expect([pumpFor(TAB) !== undefined, pumpFor(OTHER) !== undefined], "each load bound a pump").toEqual([true, true]);
+    for (const s of docSockets) goLive(s);
+    const before = [...docSockets];
+
+    const taken = deliverTransportReplacement(consumedReplacementGeneration() + 1);
+
+    expect({ taken, sockets: docSockets.length, closed: before.map((s) => s.closed), paths: docSockets.slice(2).map((s) => s.param("path")).sort() })
+      .toEqual({ taken: true, sockets: 4, closed: [true, true], paths: ["notes/a.md", "notes/b.md"] });
   });
 });

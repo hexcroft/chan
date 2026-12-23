@@ -48,6 +48,7 @@ import {
   isVersion,
   type AttachQuery,
   type FlushFrame,
+  type PeerCursor,
   type PushFailedFrame,
   type PushFrame,
   type PushOkFrame,
@@ -93,6 +94,13 @@ const STEPPED: ReadonlySet<string> = new Set(["applied", "ignored", "refreshed",
 
 export type ProbeResult = "present" | "absent" | "unknown";
 
+/// What the live socket says of the other attachments' carets, in its order: the carets a snapshot answer names, each caret that moves and each that goes after the answer, and the end of all of them when that socket's attempt ends. Presence alone: none of it reaches the engine, the reading or a Save, and none of it confirms an edit; a caret frame only proves its socket alive, as any valid frame does.
+export type Presence =
+  | { readonly kind: "seed"; readonly cursors: readonly PeerCursor[] }
+  | { readonly kind: "moved"; readonly cursor: PeerCursor }
+  | { readonly kind: "gone"; readonly id: number }
+  | { readonly kind: "clear" };
+
 /// The hub side of one pumped load.
 export interface PumpHost {
   /// The hub's current replica.
@@ -125,6 +133,10 @@ export interface PumpHost {
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
   /// The reading may have changed.
   changed(): void;
+  /// The live socket's presence. Called inside the pump's turn, so a host records it and acts on it later. A sync exchange's carets are not passed on: no word of a caret that moves or goes follows its reply.
+  presence?(p: Presence): void;
+  /// The file as the server last wrote or read it on disk, from a snapshot or a flush frame that names its time: the time, and the size where the frame names one. Never called while the pump holds a disk conflict, one a frame told it of or one it was made over, whose time and size are the session's last flush's, not the disk's.
+  diskStat?(mtimeNs: string | null, size: number | undefined): void;
   readonly maxEditableBytes: number;
 }
 
@@ -180,12 +192,20 @@ export interface PumpClock {
 /// Why a queued update cannot go: the text it leaves is over the budget and no repair applies yet, a repair or a retired run could not prove its record, a repair could not prove its store, or the last number needs a fresh allocator the host cannot give now. `unproved-spent` also stands with nothing queued, while a retired run's record under a name the page holds does not prove.
 export type SizeBlock = "over-budget" | "unproved-spent" | "unproved-store" | "no-allocator";
 
+/// The disk side a disk conflict holds, as the freshest word of it named it: the file's time, null where the conflict is over a file that is gone (a frame that names no time says so), and the side's name, which tells apart two sides at one time. An Overwrite of the disk names both back, so the server writes nothing over a side the person was not shown.
+export interface ConflictDiskSide {
+  readonly mtimeNs: string | null;
+  readonly side?: string;
+}
+
 export interface PumpReading {
   readonly status: "saved" | "unsaved" | "offline";
   /// The server's message from the last `push-failed`.
   readonly recordFailure: string | null;
   readonly flushError: string | null;
   readonly conflict: boolean;
+  /// The disk side of the conflict while `conflict` holds, null otherwise.
+  readonly conflictDisk: ConflictDiskSide | null;
   readonly stop: StopReason | null;
   readonly missing: boolean;
   /// The server refused an attach and nothing has settled the file since: neither an attach it took nor a file check that found the file there or proved it gone. The text may be the file's only copy, so the reading is not saved meanwhile.
@@ -233,6 +253,10 @@ export interface ReplicaPump {
   /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one.
   save(): Promise<SaveResult>;
   reading(): PumpReading;
+  /// A read of the path named the disk side its conflict holds now, which can be ahead of the frame that tells the pump of it: while the pump holds a conflict, that side is the one an Overwrite decides over. A read never starts a conflict the pump has not heard.
+  heardConflictDisk(disk: ConflictDiskSide): void;
+  /// Sends this page's caret, `anchor` and `head` as UTF-16 offsets in T, over a socket the server has answered, and only while the pump may send, its binding stands and the replica holds nothing back from publication. A caret is presence alone: nothing is numbered, marked sent, armed or confirmed, and no turn of the pump runs. True when the frame went out.
+  sendCursor(anchor: number, head: number): boolean;
   settledNow(): boolean;
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
@@ -242,8 +266,9 @@ export interface ReplicaPump {
   retire(): void;
 }
 
-export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock): ReplicaPump {
-  return new Pump(host, net, clock);
+/// `conflictDisk` is the disk side of a conflict the server's session is known to hold as the pump is made (the load's read said so), or null where none is known. The pump holds that conflict from its first reading, before any frame, as one a frame told it of: a `conflict` frame or a snapshot replaces or ends it, a read's fresher side updates it, and nothing else does, so a socket that says nothing, a `hello` or a resume leaves it standing.
+export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null = null): ReplicaPump {
+  return new Pump(host, net, clock, conflictDisk);
 }
 
 type Via = "ws" | "http";
@@ -361,6 +386,11 @@ function isCursorFrame(f: Record<string, unknown>): boolean {
   return isVersion(f.id) && typeof f.w === "string" && isVersion(f.anchor) && isVersion(f.head) && isVersion(f.version);
 }
 
+/// The caret fields of a frame `isCursorFrame` passed, or of a snapshot's entry, and nothing else it carries.
+function peerCursor(f: Record<string, unknown> | PeerCursor): PeerCursor {
+  return { id: f.id as number, w: f.w as string, anchor: f.anchor as number, head: f.head as number, version: f.version as number };
+}
+
 function isMovedFrame(f: Record<string, unknown>): boolean {
   return f.path === undefined || typeof f.path === "string";
 }
@@ -393,7 +423,8 @@ function syncBody(fields: SyncFields, query: AttachQuery, push: PushFrame | null
 
 function sameReading(a: PumpReading, b: PumpReading): boolean {
   return a.status === b.status && a.recordFailure === b.recordFailure && a.flushError === b.flushError &&
-    a.conflict === b.conflict && a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
+    a.conflict === b.conflict && a.conflictDisk?.mtimeNs === b.conflictDisk?.mtimeNs && a.conflictDisk?.side === b.conflictDisk?.side &&
+    a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
     a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld &&
     a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying;
 }
@@ -442,6 +473,8 @@ class Pump implements ReplicaPump {
   #recordFailure: RecordFailure | null = null;
   #flushError: string | null = null;
   #conflict = false;
+  /// Set exactly while `#conflict` holds.
+  #conflictDisk: ConflictDiskSide | null = null;
   /// A queued update's block, or with no entry the block of held input that waits for a fresh allocator.
   #sizeBlock: { readonly reason: SizeBlock; readonly entry: UpdateId | null } | null = null;
   /// The head of a batch held back because a retired run's spent record did not prove.
@@ -467,10 +500,13 @@ class Pump implements ReplicaPump {
   readonly #waiters = new Set<Waiter>();
   #last: PumpReading;
 
-  constructor(host: PumpHost, net: PumpNet, clock: PumpClock) {
+  constructor(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null) {
     this.#host = host;
     this.#net = net;
     this.#clock = clock;
+    // Set before the first reading is taken, so no reader ever sees the pump clean over a conflict the load already knew of.
+    this.#conflict = conflictDisk !== null;
+    this.#conflictDisk = conflictDisk;
     this.#last = this.#read();
   }
 
@@ -513,6 +549,26 @@ class Pump implements ReplicaPump {
 
   reading(): PumpReading {
     return this.#retired ? this.#last : this.#read();
+  }
+
+  heardConflictDisk(disk: ConflictDiskSide): void {
+    this.#continue(null, () => {
+      if (this.#conflict) this.#conflictDisk = disk;
+    });
+  }
+
+  sendCursor(anchor: number, head: number): boolean {
+    const ws = this.#ws;
+    if (ws?.conn.phase !== "live" || !this.#canSend() || !this.#host.alive()) return false;
+    // A caret in a text the server does not hold (a question, a reset to come) would point peers at nothing; the server closes a socket over a frame whose offsets are not whole numbers.
+    if (blocksPublication(this.#host.replica()) || !isVersion(anchor) || !isVersion(head)) return false;
+    try {
+      ws.socket.send(JSON.stringify({ type: "cursor", anchor, head }));
+    } catch {
+      // A socket that cannot send is closing, and its close handler owns what follows: a caret is not worth a redial.
+      return false;
+    }
+    return true;
   }
 
   settledNow(): boolean {
@@ -1108,7 +1164,12 @@ class Pump implements ReplicaPump {
     const ex = this.#http?.conn === conn ? this.#http : null;
     if (f.type === "updates" && ex !== null) ex.resumed = true;
     if (f.type === "snapshot") {
-      if (typeof f.conflicted === "boolean") this.#conflict = f.conflicted;
+      // The answer passed the snapshot's checks, so a conflict it reports names its disk side, a time or null and a name.
+      const snap = f as unknown as SnapshotFrame;
+      this.#conflict = snap.conflicted;
+      this.#conflictDisk = snap.conflicted ? { mtimeNs: snap.conflict_disk_mtime_ns ?? null, side: snap.conflict_disk_side } : null;
+      if (!snap.conflicted) this.#host.diskStat?.(snap.mtime_ns, snap.size);
+      this.#presence(conn, { kind: "seed", cursors: snap.cursors.map(peerCursor) });
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
       this.#markPushAnswered(conn, false);
@@ -1147,11 +1208,15 @@ class Pump implements ReplicaPump {
         if (!isFlushFrame(f)) return this.#invalid(conn);
         if (f.error !== undefined) this.#flushError = f.error;
         else if (!f.dirty) this.#flushError = null;
+        // A flush that failed wrote nothing, and one that names no time names no file.
+        if (f.error === undefined && f.mtime_ns !== undefined && !this.#conflict) this.#host.diskStat?.(f.mtime_ns, f.size);
         if (this.#http?.conn === conn) this.#flushIn(this.#http, f);
         return true;
       case "conflict":
         if (!isConflictFrame(f)) return this.#invalid(conn);
         this.#conflict = f.active;
+        // A side that names no time is a conflict over a file that is gone: an Overwrite names that as an explicit null.
+        this.#conflictDisk = f.active ? { mtimeNs: f.disk_mtime_ns ?? null, side: f.disk_side } : null;
         if (this.#http?.conn === conn) this.#http.conflictRead = true;
         return true;
       case "closed":
@@ -1159,9 +1224,13 @@ class Pump implements ReplicaPump {
         this.#drop(conn, "backoff");
         return false;
       case "cursor":
-        return isCursorFrame(f) ? true : this.#invalid(conn);
+        if (!isCursorFrame(f)) return this.#invalid(conn);
+        this.#presence(conn, { kind: "moved", cursor: peerCursor(f) });
+        return true;
       case "cursor-gone":
-        return isVersion(f.id) ? true : this.#invalid(conn);
+        if (!isVersion(f.id)) return this.#invalid(conn);
+        this.#presence(conn, { kind: "gone", id: f.id });
+        return true;
       case "snapshot":
         return this.#invalid(conn);
       default:
@@ -1238,6 +1307,11 @@ class Pump implements ReplicaPump {
     this.#pushRetryAt = this.#clock.now() + this.#pushDelay;
     this.#pushDelay = Math.min(this.#pushDelay * 2, PUSH_RETRY_MAX_MS);
     return true;
+  }
+
+  /// Presence comes from a socket alone.
+  #presence(conn: Conn, p: Presence): void {
+    if (conn.via === "ws") this.#host.presence?.(p);
   }
 
   #markPushAnswered(conn: Conn, failed: boolean): void {
@@ -1600,6 +1674,8 @@ class Pump implements ReplicaPump {
       } catch {
         // Already closed.
       }
+      // No word of the carets that socket relayed follows its end.
+      this.#host.presence?.({ kind: "clear" });
     }
     const ex = this.#http;
     if (ex !== null) {
@@ -1697,6 +1773,7 @@ class Pump implements ReplicaPump {
       recordFailure: this.#recordFailure?.message ?? null,
       flushError: this.#flushError,
       conflict: this.#conflict,
+      conflictDisk: this.#conflictDisk,
       stop: r.stopped,
       missing: this.#missing,
       unchecked: this.#unchecked,

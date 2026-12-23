@@ -35,8 +35,6 @@ const TAB = "pumped-tab";
 
 beforeEach(() => {
   vi.useFakeTimers();
-  localStorage.setItem("chan.replica", "1");
-  localStorage.setItem("chan.replica.sync", "1");
   stores.calls.length = 0;
   installDocSockets();
 });

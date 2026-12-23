@@ -1321,7 +1321,7 @@ registerLiveSessionKind({
 describe("save error wrappers", () => {
   afterEach(() => liveSaveAnswers.clear());
   const shapes = [
-    { shape: "complete", reason: "Save unconfirmed: checking whether the last sent edits reached the server.", sentence: "a.md: Save unconfirmed: checking whether the last sent edits reached the server." },
+    { shape: "complete", reason: "Save unconfirmed: waiting for the server to write the document to disk.", sentence: "a.md: Save unconfirmed: waiting for the server to write the document to disk." },
     { shape: "fragment", reason: "the previous live push has not been confirmed", sentence: "a.md was not saved because the previous live push has not been confirmed." },
   ];
 

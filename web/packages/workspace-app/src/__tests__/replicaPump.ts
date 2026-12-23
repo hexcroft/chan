@@ -175,6 +175,8 @@ export class FakeHost implements PumpHost {
   readonly records = new Map<string, number>();
   /// Each name the pump asked for, in order.
   readonly wanted: string[] = [];
+  /// Each disk state the pump reported, in order: the file's time and, where the frame named one, its size.
+  readonly stats: { mtimeNs: string | null; size: number | undefined }[] = [];
   /// Each file probe the pump started, with the signal it handed over.
   readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
   /// Runs on each drain, as a view handing over the input it held.
@@ -255,6 +257,10 @@ export class FakeHost implements PumpHost {
 
   changed(): void {
     this.changes += 1;
+  }
+
+  diskStat(mtimeNs: string | null, size: number | undefined): void {
+    this.stats.push({ mtimeNs, size });
   }
 }
 

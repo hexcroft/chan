@@ -1,14 +1,14 @@
-/// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, the classic write gate, close and reload hooks.
+/// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, close and reload hooks.
 ///
-/// A pump exists only for a load that installed with replica sync on (`replicaSyncOn` in the hub registry). Every member below answers for such a tab alone and defers on every other, so with the flag off nothing here runs: no pump, no socket, no listener and no timer.
+/// A pump exists only for a load that installed a hub (`installTabDoc` in the hub registry): one whose text was eligible, in a page that had not opted out of live sync as the load started. Every member below answers for such a tab alone and defers on every other, so in a page of classic tabs nothing here runs: no pump, no socket, no listener and no timer.
 ///
-/// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as projections for their older readers (the saved text, the save line), never back into the engine. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
+/// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as its save line, for that line's older readers, never back into the engine; the file's time and size a snapshot or a flush names go to the tree's entry. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
-// The document sessions register their live session kind first. Both defer on tabs the other holds, so the order says nothing of who answers.
-import "./docSync.svelte";
+import type { ChangeDesc, Extension, StateEffect } from "@codemirror/state";
+import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
-import { api, sessionWindowId } from "../api/client";
+import { api, sessionWindowId, type ConflictDisk } from "../api/client";
 import { clientHolder } from "../api/clientSession";
 import { saveBytesToDownloads } from "../api/desktop";
 import { downloadBytes } from "../api/download";
@@ -17,6 +17,15 @@ import { onMobileTransportReplaced } from "../api/mobileRecovery";
 import { hostRunsTransfer, hostSavesPageBytes } from "../api/nativeVocabulary";
 import { createSocket, withTokenQuery } from "../api/transport";
 import { installResumeWakeListeners } from "../wakeGap";
+import {
+  clearPeersEffect,
+  cursorFrameEffects,
+  mapPeerRange,
+  peersIn,
+  remoteCursorsField,
+  removePeerEffect,
+  rosterRestampEffects,
+} from "../editor/collab/remoteCursors";
 import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
 import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, wantName } from "./recoveryCopies.svelte";
@@ -29,27 +38,28 @@ import {
   type PumpNet,
   type PumpReading,
   type PumpSocket,
+  type Presence,
   type ReplicaPump,
   type SaveResult,
 } from "./replica/pump";
 import type { StopReason } from "./replica/replica";
-import type { AttachQuery } from "./replica/wire";
+import type { AttachQuery, PeerCursor } from "./replica/wire";
 import {
   boundPumps,
   configureReplicaSync,
   hubFor,
   pumpFor,
-  replicaReading,
   replicaReadingOf,
-  replicaSettled,
   type PumpBinding,
 } from "./tabDocs.svelte";
 import {
   formatSaveErrorLine,
   leavesByOwnMove,
   liveFileTabById,
+  noteSavedStat,
   registerLiveSessionKind,
   renamesFollowed,
+  tabSendsNothing,
   type FileTab,
 } from "./tabs.svelte";
 
@@ -143,6 +153,9 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
       return holds ? "absent" : "unknown";
     },
     changed: hooks.changed,
+    presence: (p) => presenceOf(hub, binding.tabId).hear(p),
+    // The file the server wrote or read is the one at the load's path, whatever tab shows it: the tree's entry takes its time and size.
+    diskStat: (mtimeNs, size) => noteSavedStat(binding.path, mtimeNs, size),
     get maxEditableBytes() {
       return hub.budget;
     },
@@ -207,6 +220,251 @@ function watchOnce(): void {
 /// The pump of `tabId` gives up its transports and attaches again. A resolution's answer arrives while its request holds the pumps at its path (`resolving`), so this only fences what they had issued, and the release of that hold dials once for the server's word since the answer.
 function reattach(tabId: string): void {
   pumpFor(tabId)?.wake({ gapMs: SILENCE_MS, suspended: true });
+}
+
+// ---- presence -------------------------------------------------------------
+
+/// The most often a pumped tab's own caret goes out: a trailing-edge throttle on its moves, which reads the caret when it fires. The fade of a peer's name flag (`remoteCursors.ts`) assumes about this rate.
+const CURSOR_THROTTLE_MS = 100;
+
+/// A caret the live socket relayed that moved, or one that went, since the views last took any. One that moved is in T's offsets, as `HubPresence` keeps every caret.
+type PresenceStep = { readonly moved: PeerCursor } | { readonly gone: number };
+
+/// A try again after a busy hub: a frame, then a zero timeout, so CodeMirror has read what its own frame reads.
+interface Retry {
+  frame: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/// One hub's presence: the other attachments' carets its pump's live socket relays, the editor views over the hub that show them, and this page's own caret going out. It lives as long as the hub, so a view that mounts again shows at once what is known.
+///
+/// A transaction into a view that composes, or holds input CodeMirror has not read, throws that input away (`cmInput.ts`), so carets reach the views only while the hub says none is busy. Until then they wait, and each view is rebuilt from what is known once the hub is idle.
+///
+/// Every caret kept here is in T's offsets: the hub tells of each change of T, with a view mounted or none, and each caret moves through it (`#textChanged`). So a view that takes a caret later shows it where the text moved it, and what the socket says next of a caret replaces what was kept.
+class HubPresence {
+  readonly extension: Extension;
+  readonly #views = new Set<EditorView>();
+  /// The view whose selection is the tab's caret: the latest to mount or to take the focus.
+  #owner: EditorView | null = null;
+  /// Every caret the live socket relays, by attach id: where it last said, moved through each change of T since.
+  readonly #peers = new Map<number, PeerCursor>();
+  /// Views to rebuild from `#peers`, with no name flag shown: one that mounted, every view after a seed or a clear, and every view a busy hub kept from taking what came.
+  readonly #stale = new Set<EditorView>();
+  /// What moved or went since the views last took anything, for the views not rebuilt.
+  #steps: PresenceStep[] = [];
+  /// Views whose name flags follow a roster change.
+  readonly #restamp = new Set<EditorView>();
+  #queued = false;
+  #retry: Retry | null = null;
+  #send: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    readonly tabId: string,
+    readonly hub: Mirror,
+  ) {
+    hub.onTextChange((change) => this.#textChanged(change));
+    // A plugin may not dispatch while its view is built or updated: what it asks for runs at the end of the turn.
+    this.extension = [
+      remoteCursorsField,
+      ViewPlugin.define((view) => {
+        this.#join(view);
+        return {
+          update: (u: ViewUpdate) => this.#viewUpdated(view, u),
+          destroy: () => this.#leave(view),
+        };
+      }),
+    ];
+  }
+
+  hear(p: Presence): void {
+    switch (p.kind) {
+      case "seed":
+      case "clear":
+        this.#peers.clear();
+        if (p.kind === "seed") for (const c of p.cursors) this.#peers.set(c.id, c);
+        for (const view of this.#views) this.#stale.add(view);
+        this.#steps = [];
+        break;
+      case "moved":
+        this.#peers.set(p.cursor.id, p.cursor);
+        this.#steps.push({ moved: p.cursor });
+        break;
+      case "gone":
+        this.#peers.delete(p.id);
+        this.#steps.push({ gone: p.id });
+        break;
+    }
+    this.#schedule();
+  }
+
+  /// T changed: every caret kept moves through the change, one still waiting for the views in `#steps` with the rest, since the views take both as T's offsets. Nothing is dispatched: a view that shows a caret moves it through the same change in its own field, and one that does not takes it from here later.
+  #textChanged(change: ChangeDesc): void {
+    for (const [id, c] of this.#peers) this.#peers.set(id, mapCaret(c, change));
+    this.#steps = this.#steps.map((step) => ("moved" in step ? { moved: mapCaret(step.moved, change) } : step));
+  }
+
+  restamp(): void {
+    for (const view of this.#views) this.#restamp.add(view);
+    this.#schedule();
+  }
+
+  #join(view: EditorView): void {
+    this.#views.add(view);
+    this.#owner = view;
+    shownPresences.add(this);
+    if (this.#peers.size === 0) return;
+    this.#stale.add(view);
+    this.#schedule();
+  }
+
+  #leave(view: EditorView): void {
+    this.#views.delete(view);
+    this.#stale.delete(view);
+    this.#restamp.delete(view);
+    if (this.#owner === view) this.#owner = [...this.#views].pop() ?? null;
+    if (this.#views.size > 0) return;
+    shownPresences.delete(this);
+    if (this.#send !== null) clearTimeout(this.#send);
+    this.#send = null;
+    this.#endRetry();
+  }
+
+  #viewUpdated(view: EditorView, u: ViewUpdate): void {
+    const focused = u.focusChanged && view.hasFocus;
+    if (focused) this.#owner = view;
+    if (this.#owner === view && (u.selectionSet || focused)) this.#moved();
+  }
+
+  /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub whose pump has let go sends nothing, so nothing is timed.
+  #moved(): void {
+    if (this.#send !== null || pumpFor(this.tabId) === undefined) return;
+    this.#send = setTimeout(() => {
+      this.#send = null;
+      this.#sendCaret();
+    }, CURSOR_THROTTLE_MS);
+  }
+
+  #sendCaret(): void {
+    untrack(() => {
+      const view = this.#owner;
+      const pump = pumpFor(this.tabId);
+      const tab = liveFileTabById(this.tabId);
+      if (view === null || pump === undefined || tab === null || hubFor(this.tabId) !== this.hub || tabSendsNothing(tab)) return;
+      // The owner's selection is in T's offsets only while no view lags or holds input: the throttle runs again until then.
+      if (this.hub.busy()) {
+        this.#moved();
+        return;
+      }
+      const sel = view.state.selection.main;
+      pump.sendCursor(sel.anchor, sel.head);
+    });
+  }
+
+  #schedule(): void {
+    if (this.#queued) return;
+    this.#queued = true;
+    queueMicrotask(() => {
+      this.#queued = false;
+      this.#flush();
+    });
+  }
+
+  #flush(): void {
+    this.#count();
+    if (this.hub.busy()) {
+      for (const view of this.#views) this.#stale.add(view);
+      this.#steps = [];
+      this.#restamp.clear();
+      this.#armRetry();
+      return;
+    }
+    const steps = this.#steps;
+    this.#steps = [];
+    for (const view of this.#views) {
+      const effects: StateEffect<unknown>[] = this.#stale.has(view)
+        ? this.#seeds(view)
+        : [...(this.#restamp.has(view) ? rosterRestampEffects(view.state) : []), ...steps.flatMap(stepEffects)];
+      if (effects.length > 0) view.dispatch({ effects });
+    }
+    this.#stale.clear();
+    this.#restamp.clear();
+  }
+
+  /// The view's carets replaced by every one known, as stale seeds that show no name flag.
+  #seeds(view: EditorView): StateEffect<unknown>[] {
+    if (this.#peers.size === 0 && peersIn(view.state).size === 0) return [];
+    return [clearPeersEffect.of(null), ...[...this.#peers.values()].flatMap((c) => cursorFrameEffects(c, { fresh: false }))];
+  }
+
+  /// Other windows with a caret here: a window's other attachments and this window's own are not peers.
+  #count(): void {
+    const self = sessionWindowId();
+    const windows = new Set<string>();
+    for (const c of this.#peers.values()) if (c.w !== self) windows.add(c.w);
+    if (windows.size === 0) peerCounts.delete(this.hub);
+    else if (peerCounts.get(this.hub) !== windows.size) peerCounts.set(this.hub, windows.size);
+  }
+
+  #armRetry(): void {
+    if (this.#retry !== null) return;
+    const retry: Retry = { frame: null, timer: null };
+    this.#retry = retry;
+    retry.frame = requestAnimationFrame(() => {
+      retry.frame = null;
+      retry.timer = setTimeout(() => {
+        this.#retry = null;
+        this.#flush();
+      }, 0);
+    });
+  }
+
+  #endRetry(): void {
+    const retry = this.#retry;
+    this.#retry = null;
+    if (retry === null) return;
+    if (retry.frame !== null) cancelAnimationFrame(retry.frame);
+    if (retry.timer !== null) clearTimeout(retry.timer);
+  }
+}
+
+/// `c` through a change of T, by the rule an editor's field moves a caret it shows (`mapPeerRange`). A frame may name offsets past T's end, which a view clamps as it paints them: they are clamped here first, since a change maps no offset past the text it was made over.
+function mapCaret(c: PeerCursor, change: ChangeDesc): PeerCursor {
+  return { ...c, ...mapPeerRange(Math.min(c.anchor, change.length), Math.min(c.head, change.length), change) };
+}
+
+function stepEffects(step: PresenceStep): StateEffect<unknown>[] {
+  return "moved" in step ? cursorFrameEffects(step.moved) : [removePeerEffect.of({ id: step.gone })];
+}
+
+const presences = new WeakMap<Mirror, HubPresence>();
+/// The presences some view shows, which a roster change reaches.
+const shownPresences = new Set<HubPresence>();
+/// Per hub, how many other windows have a caret in its live document, while any does.
+const peerCounts = new SvelteMap<Mirror, number>();
+
+function presenceOf(hub: Mirror, tabId: string): HubPresence {
+  let p = presences.get(hub);
+  if (p === undefined) {
+    p = new HubPresence(tabId, hub);
+    presences.set(hub, p);
+  }
+  return p;
+}
+
+/// The extension that shows the carets of a pumped tab's peers in an editor view over `hub`, and sends the tab's own: one value for the hub's life, as the hub's own is, so a host that keeps its extensions stable reconfigures nothing.
+export function replicaPresence(tabId: string, hub: Mirror): Extension {
+  return presenceOf(hub, tabId).extension;
+}
+
+/// How many other windows have a caret in the live document of `tab`'s hub, as its pump's socket relays them. Reactive.
+export function replicaPeers(tab: FileTab): number {
+  const hub = hubFor(tab.id);
+  return hub === undefined ? 0 : peerCounts.get(hub) ?? 0;
+}
+
+/// A `session_roster` snapshot applied: the carets every view over a pumped hub shows take their peers' names from it, with no name flag shown anew.
+export function replicaRosterChanged(): void {
+  for (const p of shownPresences) p.restamp();
 }
 
 // ---- the save line --------------------------------------------------------
@@ -316,7 +574,7 @@ function liveTabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-/// The tab's own fields follow its pump's reading, outside every view's update: a Save's outcome that no longer stands ends with its line, and a reading that turned saved projects the tab's text onto its saved text, for every reader that still compares the two. Nothing is written back into the engine.
+/// The tab's save line follows its pump's reading, outside every view's update: a Save's outcome that no longer stands ends with its line. Nothing else of the tab is written from the reading, its saved text included, and nothing is written back into the engine.
 function project(tabId: string): void {
   untrack(() => {
     forgetClosedOutcomes();
@@ -325,7 +583,6 @@ function project(tabId: string): void {
     const reading = replicaReadingOf(live);
     const o = outcomes.get(live.tabLifetimeId);
     if (o !== undefined && !outcomeStands(live, o, reading)) endOutcome(live);
-    if (reading?.status === "saved" && live.saved !== live.content) live.saved = live.content;
   });
 }
 
@@ -335,7 +592,8 @@ configureReplicaSync({
     const renames = untrack(() => renamesFollowed(binding.tabId));
     // A grant can land inside the turn that asked for the name, so the kick it brings runs after that turn.
     let made: ReplicaPump | null = null;
-    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock);
+    // The pump starts in the disk conflict its binding names, so its first reading already holds what the load's read said.
+    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock, binding.conflictDisk);
     made = pump;
     served.set(pump, { binding, renames, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.
@@ -357,10 +615,13 @@ registerLiveSessionKind({
   // Explicit Save drains input and asks the pump for its own exchange with a flush. Only a settled, error-free flush answers saved; every other result keeps the save with its reason on the save line, and nothing is written another way.
   //
   // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
-  async save(t: FileTab) {
+  //
+  // `beforeSave` runs in this turn, just before the pump takes the Save, so an edit it makes is in the exchange the Save sends.
+  async save(t: FileTab, beforeSave?: () => void) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
     endOutcome(liveTabOfLife(t) ?? t);
+    beforeSave?.();
     const result = await pump.save();
     const live = liveTabOfLife(t);
     if (live === null || !stillServes(pump)) return "held";
@@ -378,17 +639,20 @@ registerLiveSessionKind({
     else resolutionsOut.delete(path);
     followHolds();
   },
-  // True in every state of a pumped hub, whatever its transport: this one answer keeps the classic debounce, autosave, a close's save, the release rearm, sibling mirroring and Save here from writing the text whole.
-  savePaused(tabId: string) {
-    return replicaReading(tabId) !== null;
+  // The disk side the pump of the tab's life heard its conflict hold, while it holds one: what Overwrite disk names.
+  diskConflictAt(tabId: string) {
+    return untrack(() => {
+      const live = liveFileTabById(tabId);
+      return (live === null ? null : replicaReadingOf(live))?.conflictDisk ?? undefined;
+    });
   },
-  unflushed(tabId: string) {
-    const reading = replicaReading(tabId);
-    return reading !== null && (replicaSettled(tabId) !== true || reading.flushError !== null);
+  // A read of the path named the side the server's conflict holds now: every pump bound there takes it as its freshest word, while it holds a conflict.
+  readConflictDisk(path: string, disk: ConflictDisk) {
+    for (const { binding, pump } of boundPumps()) if (binding.path === path) pump.heardConflictDisk(disk);
   },
-  localUnflushed(tabId: string) {
-    return replicaSettled(tabId) === false;
-  },
+  // Nothing classic asks these of a pumped tab: each classic write, and each question of what a tab holds unsaved, reads the tab's pump first, by its binding and its reading, and stops there.
+  savePaused: () => false,
+  unflushed: () => false,
   fallbackSaved() {},
   // The resolution's answer is the server's: the pump attaches again and the engine takes what the server holds, never the answer's text over T.
   tookDisk(tabId: string) {
@@ -398,11 +662,6 @@ registerLiveSessionKind({
     if (pumpFor(tabId) === undefined) return false;
     reattach(tabId);
     return true;
-  },
-  bufferEnded() {},
-  heldSaveLine(tabId: string) {
-    const live = liveFileTabById(tabId);
-    return live === null ? null : outcomes.get(live.tabLifetimeId)?.held ?? null;
   },
 });
 

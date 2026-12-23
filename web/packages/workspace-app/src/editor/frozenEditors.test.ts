@@ -28,7 +28,7 @@ vi.mock("../api/client", async (importOriginal) => {
 });
 
 import Source from "./Source.svelte";
-import { externalValue, sessionChange } from "./base";
+import { externalValue } from "./base";
 import { isWidgetWritable } from "./widgets/writable";
 import RichPrompt from "../components/RichPrompt.svelte";
 import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
@@ -99,17 +99,16 @@ describe.each(editors)("a mounted %s editor", (_name, mountEditor) => {
     expect({ frozen, after: view.state.doc.toString() }).toEqual({ frozen: "hello", after: "hello?" });
   });
 
-  test("while frozen, still applies what a peer, the bound value, a session or a hub brings, and a caret move", async () => {
+  test("while frozen, still applies what a peer, the bound value or a hub brings, and a caret move", async () => {
     const freeze: Freeze = proxy({ on: true });
     const view = await mountEditor(freeze);
     flushSync();
     typeAtEnd(view, "1", { annotations: Transaction.remote.of(true) });
     typeAtEnd(view, "2", { annotations: externalValue.of(true) });
-    typeAtEnd(view, "3", { annotations: sessionChange.of(true) });
-    typeAtEnd(view, "4", { annotations: mirrored.of(true) });
+    typeAtEnd(view, "3", { annotations: mirrored.of(true) });
     view.dispatch({ selection: { anchor: 0 } });
 
-    expect({ text: view.state.doc.toString(), caret: view.state.selection.main.head }).toEqual({ text: "hello1234", caret: 0 });
+    expect({ text: view.state.doc.toString(), caret: view.state.selection.main.head }).toEqual({ text: "hello123", caret: 0 });
   });
 });
 

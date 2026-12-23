@@ -1,12 +1,12 @@
 // Doubles for the tests of pumped hubs through the real tab, registry and sync modules: a document socket installed through the transport's socket factory, a stubbed read for the tab's load, and helpers that make a pumped tab's socket live and land its pushes as the server does.
 
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import type { PushFrame } from "../state/replica/wire";
 import { reloadTabFromDisk, type FileTab } from "../state/tabs.svelte";
-import { echo, hello, L1, pushOk, resume } from "./replicaPump";
+import { echo, hello, L1, pushOk, resume, snapshot } from "./replicaPump";
 import { fileTab, readTab } from "./tabs";
 
 export { L1 };
@@ -64,9 +64,21 @@ export function installDocSockets(): void {
   });
 }
 
+/// As `installDocSockets`, for a page whose other sockets a backend of its own answers: only a document socket is a fake, and `rest` makes every other one.
+export function installDocSocketsOver(rest: (url: string) => WebSocket): void {
+  docSockets.length = 0;
+  setSocketFactory((url) => {
+    if (!new URL(url).pathname.endsWith("/api/doc/ws")) return rest(url);
+    const s = new DocSocket(url);
+    docSockets.push(s);
+    return s as unknown as WebSocket;
+  });
+}
+
 export function lastDocSocket(): DocSocket {
   const s = docSockets[docSockets.length - 1];
-  if (s === undefined) throw new Error("no document socket opened");
+  // An assertion, so a test whose page dialed no socket fails as a test, not as a crash of its helper.
+  if (s === undefined) expect.fail("no document socket opened");
   return s;
 }
 
@@ -92,6 +104,12 @@ export async function load(id: string, content: string, extra: Partial<FileRespo
 /// Answers the newest socket's attach at the load's base: the socket is live.
 export function goLive(s = lastDocSocket(), version = 1): DocSocket {
   s.deliver(hello(), resume(version, L1));
+  return s;
+}
+
+/// Answers the newest socket's first attach of a load whose read named no version, as a backend with no document sessions leaves it: the server's snapshot of `text`, the text that load read, at version 1 of L1. The socket is live.
+export function goLiveOver(text: string, s = lastDocSocket()): DocSocket {
+  s.deliver(hello(), snapshot(text, 1, "first", "unknown"));
   return s;
 }
 
