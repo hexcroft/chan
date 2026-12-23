@@ -37,8 +37,8 @@ import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { check, until } from "../lib/hybrid-nav-files.mjs";
 import {
-  assertNoPrompt, assertQuiet, countIn, diskText, insertAt, openFileInPage, openReplicaPage, proxiedUrl, readHubs, readPrompts,
-  waitSettled,
+  assertNoPrompt, assertQuiet, countIn, diskText, insertAt, openAttempts, openFileInPage, openReplicaPage, proxiedUrl, readHubs,
+  readPrompts, waitSettled,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -65,6 +65,7 @@ async function flow(ctx, proxy, doc, seed, marker, windowId, pages) {
     pushes: wire.sent(doc, "push").length,
     once: { editor: countIn(settled.doc, marker.trim()), disk: countIn(diskText(file), marker.trim()) },
     hubs: await readHubs(page),
+    openAttempts: openAttempts(page),
   };
 }
 

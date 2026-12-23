@@ -153,6 +153,7 @@ function fakeContext() {
         if (!bare) {
           for (const [name, fn] of bindings) {
             sandbox[name] = (...args) => {
+              if (page.failBinding) return Promise.reject(new Error("the binding is gone"));
               fn(...JSON.parse(JSON.stringify(args)));
               return Promise.resolve();
             };
@@ -300,4 +301,45 @@ test("a page that fails to load is closed and the error thrown", async () => {
   };
   await assert.rejects(openReplicaPage(failing, "http://127.0.0.1:1/"), /ERR_CONNECTION_REFUSED/);
   assert.equal(opened.isClosed(), true);
+});
+
+test("a current document that cannot be read fails the quiet assertions, even with an empty history", async () => {
+  const { page } = await openReplicaPage(fakeContext(), "http://127.0.0.1:1/?w=nine");
+  let reads = 0;
+  page.evaluate = async () => {
+    reads++;
+    throw new Error("Execution context was destroyed, most likely because of a navigation.");
+  };
+  const seen = await readPrompts(page);
+  assert.match(seen.live, /^failed: Execution context was destroyed/);
+  assert.deepEqual([seen.prompts.length, seen.banners.length], [0, 0]);
+  assert.ok(reads >= 2, `the read was tried ${reads} times`);
+  await assert.rejects(assertNoPrompt(page, "unread"), /unread: the page's current document could not be read \(failed: Execution context was destroyed/);
+  await assert.rejects(assertQuiet(page, "unread quiet"), /unread quiet: the page's current document could not be read/);
+});
+
+test("a closed page answers its history but fails the quiet assertions", async () => {
+  const { page } = await openReplicaPage(fakeContext(), "http://127.0.0.1:1/?w=ten");
+  await page.close();
+  assert.equal((await readPrompts(page)).live, "closed");
+  await assert.rejects(assertNoPrompt(page, "closed"), /closed: the page's current document could not be read \(closed\)/);
+  await assert.rejects(assertQuiet(page, "closed quiet"), /closed quiet: the page's current document could not be read \(closed\)/);
+});
+
+test("a report the binding failed to deliver is taken back by the read and fails the quiet assertions", async () => {
+  const { page } = await openReplicaPage(fakeContext(), "http://127.0.0.1:1/?w=eleven");
+  page.failBinding = true;
+  const lost = banner("Never delivered.", ["Restore"]);
+  page.doc.show(lost);
+  page.doc.mutate();
+  page.doc.hide(lost);
+  page.doc.mutate();
+  await new Promise((resolve) => setImmediate(resolve));
+  page.failBinding = false;
+  const seen = await readPrompts(page);
+  assert.deepEqual(seen.banners.map((b) => [b.text, b.source]), [["Never delivered.", "mutation"]]);
+  assert.equal(seen.undelivered.length, 1);
+  assert.match(seen.undelivered[0].error, /the binding is gone/);
+  await assert.rejects(assertNoPrompt(page, "undelivered"), /undelivered: the prompt history missed reports: .*the binding is gone/);
+  await assert.rejects(assertQuiet(page, "undelivered quiet", { allowBanner: () => true }), /missed reports/);
 });

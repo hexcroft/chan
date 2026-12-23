@@ -39,8 +39,8 @@
 //       new id. Answers the reading, with the hub's `tabId`.
 //   readPrompts(page)  the page's prompt history, kept in Node across every
 //       document the page loads, merged with a scan of the current document
-//       at call time. Answers { prompts, banners, documents, overflow, live }
-//       or null for a page with no history. `prompts` holds every confirm
+//       at call time. Answers { prompts, banners, documents, overflow, live,
+//       undelivered, ingestErrors } or null for a page with no history. `prompts` holds every confirm
 //       question, conflict modal, replica question banner and probe
 //       question; `banners` every other replica banner. Each entry is
 //       { kind, text, buttons, at, load, url, source }: `kind` is confirm,
@@ -52,8 +52,12 @@
 //       after a reload is. Past 500 entries the rest are dropped and an
 //       overflow entry in `prompts` says so, so no quiet assertion passes.
 //       `live` is "read", "no-watcher", "closed" or the read's failure.
-//   assertNoPrompt(page, label)  throws when the history lists any prompt or
-//       the current document has no watcher.
+//       `undelivered` lists, per document read, reports its binding failed
+//       to deliver (the read at call time takes them back from the
+//       document); `ingestErrors` reports Node could not take.
+//   assertNoPrompt(page, label)  throws when the history lists any prompt,
+//       when the current document could not be read (no watcher, closed, or
+//       a failed read), or when a report was not delivered or not taken.
 //   assertQuiet(page, label, { allowBanner })  assertNoPrompt, and throws on
 //       any banner `allowBanner(entry)` does not accept (none by default).
 //       The history's rules are tested with a fake page in
@@ -152,7 +156,8 @@ export function proxiedUrl(serverUrl, proxyUrl, windowId) {
 /// entry is reported once per document: a banner that re-renders with the
 /// same kind, text and buttons is one entry, the same banner in the next
 /// document is another. `globalThis[scanKey]()` scans at once and answers
-/// what it reported, for a read at assertion time.
+/// every entry it reported and how many reports its binding failed to
+/// deliver, for a read at assertion time.
 function promptObserver(report, scanKey, limit) {
   if (window.top !== window || typeof window[report] !== "function" || window[scanKey]) return;
   const send = window[report];
@@ -160,10 +165,21 @@ function promptObserver(report, scanKey, limit) {
   const seen = new Set();
   let seq = 0;
   let full = false;
+  // Every entry this document reported, for the read at call time, and the
+  // binding's failures, which that read hands to Node.
+  const all = [];
+  let undelivered = 0;
+  let lastUndelivered = null;
+  const fail = (error) => {
+    undelivered++;
+    lastUndelivered = String(error?.message ?? error).slice(0, 200);
+  };
   const post = (entries) => {
     try {
-      Promise.resolve(send(JSON.stringify({ doc: docId, url: location.href, entries }))).catch(() => {});
-    } catch {}
+      Promise.resolve(send(JSON.stringify({ doc: docId, url: location.href, entries }))).catch(fail);
+    } catch (error) {
+      fail(error);
+    }
   };
   const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   const within = (root, sel) => [...(root.matches?.(sel) ? [root] : []), ...root.querySelectorAll(sel)];
@@ -209,10 +225,16 @@ function promptObserver(report, scanKey, limit) {
     }
     const at = Date.now();
     const out = fresh.map((entry) => ({ ...entry, at, doc: docId, seq: ++seq, source }));
-    if (out.length) post(out);
+    if (out.length) {
+      all.push(...out);
+      post(out);
+    }
     return out;
   };
-  window[scanKey] = () => ({ doc: docId, url: location.href, entries: scan("read", [document], true) });
+  window[scanKey] = () => {
+    scan("read", [document], true);
+    return { doc: docId, url: location.href, entries: all.slice(), undelivered, lastUndelivered };
+  };
   post([]);
   scan("start", [document], true);
   new MutationObserver((records) => {
@@ -231,7 +253,7 @@ function promptObserver(report, scanKey, limit) {
 /// The Node side of a page's prompt history: append-only, across every
 /// document the page loads. `documents` counts the documents that reported.
 function newHistory() {
-  return { prompts: [], banners: [], ids: new Set(), docs: new Map(), dropped: 0 };
+  return { prompts: [], banners: [], ids: new Set(), docs: new Map(), dropped: 0, undelivered: new Map(), ingestErrors: [] };
 }
 
 /// Take one report (`{ doc, url, entries }`) into `history`. An entry already
@@ -241,6 +263,9 @@ function ingestPrompts(history, report) {
   if (!report || typeof report.doc !== "string") return;
   if (!history.docs.has(report.doc)) history.docs.set(report.doc, { load: history.docs.size + 1, url: maskTokens(String(report.url ?? "")) });
   const { load, url } = history.docs.get(report.doc);
+  if (Number(report.undelivered) > 0) {
+    history.undelivered.set(report.doc, { load, count: Number(report.undelivered), error: String(report.lastUndelivered ?? "") });
+  }
   for (const raw of Array.isArray(report.entries) ? report.entries : []) {
     const id = `${report.doc}#${raw?.seq}`;
     if (history.ids.has(id)) continue;
@@ -268,6 +293,8 @@ function promptSnapshot(history, live) {
     documents: history.docs.size,
     overflow: history.dropped > 0,
     live,
+    undelivered: [...history.undelivered.values()].map((u) => ({ ...u })),
+    ingestErrors: [...history.ingestErrors],
   };
 }
 
@@ -280,15 +307,18 @@ export async function watchPrompts(page) {
   await page.exposeFunction(PROMPT_BINDING, (payload) => {
     try {
       ingestPrompts(history, JSON.parse(payload));
-    } catch {}
+    } catch (error) {
+      history.ingestErrors.push(String(error?.message ?? error).slice(0, 200));
+    }
   });
   await page.evaluateOnNewDocument(promptObserver, PROMPT_BINDING, PROMPT_SCAN, HISTORY_LIMIT);
 }
 
-/// Scan the page's current document now and take what it shows. Answers
-/// "read", "no-watcher" (the document has no observer), "closed", or the
-/// failure (a document departing as it was asked); the history is complete
-/// to the departing document's last mutation either way.
+/// Scan the page's current document now and take every entry it reported.
+/// Answers "read", "no-watcher" (the document has no observer), "closed", or
+/// the failure (a document still departing after a few tries); the history
+/// is complete to the departing document's last mutation either way, but
+/// only "read" proves the current document was looked at.
 async function livePromptRead(page, history) {
   for (let attempt = 1; ; attempt++) {
     if (page.isClosed()) return "closed";
@@ -299,7 +329,7 @@ async function livePromptRead(page, history) {
       return "read";
     } catch (error) {
       if (page.isClosed()) return "closed";
-      if (attempt >= 2) return `failed: ${String(error?.message ?? error).slice(0, 200)}`;
+      if (attempt >= 5) return `failed: ${String(error?.message ?? error).slice(0, 200)}`;
       await sleep(200);
     }
   }
@@ -319,6 +349,10 @@ export async function assertNoPrompt(page, label) {
   if (seen === null) throw new Error(`${label}: the page has no prompt watcher`);
   if (seen.live === "no-watcher") throw new Error(`${label}: the page's document has no prompt watcher`);
   if (seen.prompts.length) throw new Error(`${label}: the page asked: ${JSON.stringify(seen.prompts)}`);
+  if (seen.live !== "read") throw new Error(`${label}: the page's current document could not be read (${seen.live})`);
+  if (seen.undelivered.length || seen.ingestErrors.length) {
+    throw new Error(`${label}: the prompt history missed reports: ${JSON.stringify({ undelivered: seen.undelivered, ingestErrors: seen.ingestErrors })}`);
+  }
   return seen;
 }
 
