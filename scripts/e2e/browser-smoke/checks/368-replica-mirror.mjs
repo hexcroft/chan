@@ -501,6 +501,7 @@ async function runFlow(ctx, record, pages, dir, arm) {
         });
       }
       done = await settled(arm, notes, notesText(), `${stage}: the marker in the editor and the tab`);
+      check(done.reading.focused, `${stage}: the keyboard left the editor after typing: ${JSON.stringify(done.reading)}`);
       if (replica) {
         const queue = done.hub.queue;
         const seqs = queue.map((entry) => entry.seq);

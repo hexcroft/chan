@@ -29,8 +29,10 @@
 //   the peer replica then shows.
 //
 // In the clean and reload arms the Reload is a new load, and it must be a
-// replica: a document socket opens, the replica probe lists one hub for the
-// tab with a pump and no question, and nothing is pushed or PUT.
+// replica: a document socket opens and its attach is answered (`hello`, then
+// a `snapshot` or `updates`), the replica probe lists one hub for the tab
+// with a pump, no question, an empty queue and a saved reading, and nothing
+// is pushed (no socket `push`, no `POST /api/doc/sync` carrying one) or PUT.
 //
 // A page that promotes on remount or reconnect fails at the first document
 // socket; one that brings back the first-attach choice fails at its prompt.
@@ -59,10 +61,6 @@ const CLASSIC_REFUSAL = {
   body: ["The server refused this save because the file changed. Reload replaces this tab with the file text the server returns. Overwrite retries this tab's text and replaces other people's changes if the file has not changed again. Decide later closes this dialog without changing either text."],
   buttons: ["Decide later", "Overwrite file (revert others' edits)", "Reload file (discard this tab's edits)"],
 };
-// The retired first-attach choice's title and banner, which no page may show
-// again.
-const FIRST_ATTACH_TITLE = "Choose which text to keep";
-const FIRST_ATTACH_BANNER = "Your text differs from the server text. Automatic saving is paused.";
 // Copy from the changed-on-disk banner in components/FileEditorTab.svelte.
 const CHANGED_BANNER = "This file changed. Your text is still in this tab.";
 const DISMISS_CHANGED = "Dismiss changed-on-disk notice";
@@ -321,18 +319,34 @@ async function observeSocket(page) {
   });
   cdp.on("Network.requestWillBeSent", ({ request }) => {
     if (request.method === "PUT" && request.url.includes("/api/fs/")) writes.push("PUT");
-    if (request.method === "POST" && new URL(request.url).pathname.endsWith("/api/doc/sync")) syncs.push("POST");
+    if (request.method === "POST" && new URL(request.url).pathname.endsWith("/api/doc/sync")) {
+      // A body too large for the event arrives without `postData`: counted
+      // as carrying a push, so it cannot pass for an attach.
+      let push = true;
+      try {
+        push = JSON.parse(request.postData ?? "").push != null;
+      } catch { /* Unread: counted as a push. */ }
+      syncs.push({ push });
+    }
   });
   cdp.on("Network.webSocketCreated", ({ requestId, url }) => {
-    if (url.includes("/api/doc/ws")) sockets.set(requestId, { handshake: false, closed: false, frames: 0, at: Date.now() });
+    if (url.includes("/api/doc/ws")) sockets.set(requestId, { handshake: false, closed: false, frames: 0, types: [], at: Date.now() });
   });
   cdp.on("Network.webSocketHandshakeResponseReceived", ({ requestId }) => {
     const socket = sockets.get(requestId);
     if (socket) socket.handshake = true;
   });
-  cdp.on("Network.webSocketFrameReceived", ({ requestId }) => {
+  cdp.on("Network.webSocketFrameReceived", ({ requestId, response }) => {
     const socket = sockets.get(requestId);
-    if (socket) socket.frames++;
+    if (!socket) return;
+    socket.frames++;
+    if (socket.types.length < 20) {
+      try {
+        socket.types.push(JSON.parse(response.payloadData)?.type ?? null);
+      } catch {
+        socket.types.push(null);
+      }
+    }
   });
   cdp.on("Network.webSocketClosed", ({ requestId }) => {
     const socket = sockets.get(requestId);
@@ -489,10 +503,8 @@ async function assertClassic(ctx, state, step, shown, disk) {
   const failures = [];
   if (seen.sockets.length !== 0) failures.push(`the classic page dialed ${seen.sockets.length} document socket(s)`);
   if (seen.hubs !== null && seen.hubs.length !== 0) failures.push(`the replica probe lists ${seen.hubs.length} hub(s)`);
-  if (seen.conflict?.title === FIRST_ATTACH_TITLE) failures.push("the first-attach prompt is shown");
   if (seen.conflict !== null) failures.push(`a conflict prompt is open: ${JSON.stringify(seen.conflict)}`);
   if (seen.question !== null) failures.push(`a question is open: ${JSON.stringify(seen.question)}`);
-  if (seen.banners.some((b) => b.text.startsWith(FIRST_ATTACH_BANNER))) failures.push("the first-attach banner is shown");
   if (seen.banners.some((b) => b.text !== CHANGED_BANNER)) failures.push(`a banner other than changed-on-disk is shown: ${JSON.stringify(seen.banners)}`);
   if (!seen.editor?.includes(shown)) failures.push(`the editor does not hold ${shown}`);
   if (!seen.disk.includes(disk)) failures.push(`the file does not hold ${disk}`);
@@ -505,18 +517,33 @@ async function assertClassic(ctx, state, step, shown, disk) {
   return seen;
 }
 
-/// The tab after a Reload: a new load that is a replica, with the peer's
-/// text, no prompt, nothing pushed or PUT past `writesBefore`.
+/// Whether a document socket's frames hold an attach answer: its `hello`,
+/// then the server's text for it as a `snapshot` or `updates`.
+function attachAnswered(socket) {
+  const hello = socket.types.indexOf("hello");
+  return socket.handshake && hello >= 0 && socket.types.slice(hello + 1).some((type) => type === "snapshot" || type === "updates");
+}
+
+/// The tab after a Reload: a new load that is a replica whose attach was
+/// answered, its hub drained and saved, with the peer's text, no prompt,
+/// nothing pushed (by socket or sync request) or PUT past `writesBefore`.
 async function assertReplica(ctx, state, theirs, writesBefore) {
-  const hubs = await until("the reloaded tab's replica hub with a pump", async () => {
+  await until("the reloaded tab's replica hub with a pump", async () => {
     const list = await readHubs(state.page);
     return list?.length === 1 && list[0].pump !== null && list[0].text.includes(theirs) ? list : null;
   }, 30_000);
-  await until("the reloaded tab's document socket answered", () =>
-    socketList(state.socket).some((s) => s.handshake && s.frames > 0), 30_000);
+  // Each wait is asserted below with the rest, so one reading names every
+  // way the Reload fell short.
+  const answered = await until("the reloaded tab's attach answered", () =>
+    socketList(state.socket).find(attachAnswered) ?? null, 30_000).catch(() => null);
+  const hubs = await until("the reloaded tab's hub drained and saved", async () => {
+    const list = await readHubs(state.page);
+    return list?.length === 1 && list[0].queue === 0 && list[0].pump?.status === "saved" ? list : null;
+  }, 20_000).catch(async () => readHubs(state.page));
   await waitEditor(state.page, theirs);
   const seen = {
     hubs,
+    answered: answered && { id: answered.id, types: answered.types },
     sockets: socketList(state.socket),
     conflict: await readConflict(state.page),
     question: await readQuestion(state.page),
@@ -528,13 +555,19 @@ async function assertReplica(ctx, state, theirs, writesBefore) {
     writes: state.socket.writes.length,
   };
   const failures = [];
-  if (seen.hubs[0].question !== null) failures.push(`the hub holds a question: ${JSON.stringify(seen.hubs[0].question)}`);
+  if (!seen.answered) failures.push(`no document socket had its attach answered: ${JSON.stringify(seen.sockets)}`);
+  if (seen.hubs?.length !== 1 || seen.hubs[0].queue !== 0 || seen.hubs[0].pump?.status !== "saved") {
+    failures.push(`the hub is not drained and saved: ${JSON.stringify(seen.hubs)}`);
+  }
+  if (seen.hubs?.[0]?.question != null) failures.push(`the hub holds a question: ${JSON.stringify(seen.hubs[0].question)}`);
   if (seen.conflict !== null) failures.push(`a conflict prompt is open: ${JSON.stringify(seen.conflict)}`);
   if (seen.question !== null) failures.push(`a question is open: ${JSON.stringify(seen.question)}`);
   if (seen.banners.length !== 0) failures.push(`a banner is shown: ${JSON.stringify(seen.banners)}`);
   if (seen.editor.includes(state.mine)) failures.push("the tab kept its local text over the reload");
   if (!seen.disk.includes(theirs)) failures.push(`the file does not hold ${theirs}`);
   if (seen.pushes !== 0) failures.push(`the reload pushed ${seen.pushes} frame(s)`);
+  const pushingSyncs = state.socket.syncs.filter((sync) => sync.push).length;
+  if (pushingSyncs !== 0) failures.push(`the reload sent ${pushingSyncs} sync request(s) carrying a push`);
   if (seen.writes !== writesBefore) failures.push(`the reload sent ${seen.writes - writesBefore} PUT(s)`);
   if (failures.length) {
     const error = new Error(`the Reload did not start a clean replica: ${failures.join("; ")}`);

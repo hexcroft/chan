@@ -40,7 +40,7 @@
 // the missing redial, and one that reads the legacy client's unanswered-save
 // sentence fails at the wording.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import { waitFor } from "../lib/drafts.mjs";
@@ -177,7 +177,6 @@ export default {
   name: "doc-held-save",
   async run(ctx) {
     const target = new URL(ctx.serverUrl);
-    const proxy = await startHoldProxy({ targetPort: Number(target.port) });
     const dir = `smoke-held-${RUN}`;
     const doc = `${dir}/held-${RUN}.md`;
     const file = join(ctx.workspaceDir, doc);
@@ -189,9 +188,12 @@ export default {
     const withFirst = `${head}${first}\n\n${tail}\n`;
     const withBoth = `${head}${first}${second}\n\n${tail}\n`;
     const record = { doc };
-    const page = await ctx.browser.newPage();
+    let proxy = null;
+    let page = null;
     let holding = false;
     try {
+      proxy = await startHoldProxy({ targetPort: Number(target.port) });
+      page = await ctx.browser.newPage();
       await page.setViewport({ width: 1280, height: 800 });
       await page.bringToFront();
       const traffic = await recordTraffic(page);
@@ -330,15 +332,16 @@ export default {
       return JSON.parse(maskTokens(JSON.stringify(record)));
     } catch (error) {
       error.smokeDetails = JSON.parse(maskTokens(JSON.stringify(record)));
-      if (!page.isClosed()) {
+      if (page && !page.isClosed()) {
         error.smokeDetails.tab = await readTab(page).catch(() => null);
         await ctx.shot("69-failure", page).catch(() => {});
       }
       throw error;
     } finally {
       if (holding) proxy.release("http");
-      if (!page.isClosed()) await page.close().catch(() => {});
-      await proxy.close().catch(() => {});
+      if (page && !page.isClosed()) await page.close().catch(() => {});
+      await proxy?.close().catch(() => {});
+      rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
     }
   },
 };
