@@ -16999,6 +16999,96 @@ mod doc_divert_tests {
         );
     }
 
+    /// A turned mutation's owner re-enters with the tree exclusive over the
+    /// tenant's claim: its lease holds the prefix's key and the exact key
+    /// beside it, the root's here, one user each, and holds back a read of
+    /// an unrelated path until it is downgraded. Downgraded, the read is
+    /// answered, the document registry takes the lease as covering the
+    /// prefix's path and answers a share of it, and the lease holds the
+    /// root's key, for the operation it was re-entered for. Nothing is left
+    /// once everything drops.
+    #[tokio::test]
+    async fn a_turned_mutation_reenters_exclusive_and_downgrades_over_the_tenants_claim() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let fenced = crate::path_gate::top_level(state.admit_mutation(
+            &workspace,
+            crate::path_gate::Op::Create,
+            &["new.md".to_owned()],
+            &[crate::path_gate::ROOT_KEY.to_owned()],
+            None,
+        ))
+        .await
+        .expect("a free path admits")
+        .into_fenced();
+        let gate = &state.gate;
+        let sealed = fenced.sealed_keys().to_vec();
+        let lease = crate::path_gate::top_level(
+            fenced.reenter_exclusive(crate::path_gate::Op::Create, None),
+        )
+        .await
+        .expect("its owner re-enters exclusive");
+        let reentered = (
+            lease.op(),
+            lease.holds("new.md"),
+            lease.holds(crate::path_gate::ROOT_KEY),
+            gate.test_users("new.md"),
+            gate.test_users(crate::path_gate::ROOT_KEY),
+            gate.test_keys_in_use(),
+            gate.fences().covers(crate::path_gate::ROOT_KEY),
+            gate.fences().covers("new.md"),
+        );
+        let mut read = Box::pin(state.doc_sessions.http_read("other.md"));
+        let held_back = futures::poll!(read.as_mut()).is_pending();
+        let lease = lease.downgrade();
+        let answered = read.await.is_ok();
+        let share = state
+            .doc_sessions
+            .covering(&lease, "new.md")
+            .expect("the registry takes the lease as covering new.md");
+        let root_held = lease.holds(crate::path_gate::ROOT_KEY);
+        let downgraded_op = lease.op();
+        drop(lease);
+        let kept = gate.test_users("new.md");
+        drop(share);
+        drop(fenced);
+        assert_eq!(
+            (
+                sealed,
+                reentered,
+                held_back,
+                (answered, root_held, downgraded_op, kept),
+                (
+                    gate.test_keys_in_use(),
+                    gate.test_tree_free(),
+                    gate.fences().is_empty()
+                ),
+            ),
+            (
+                vec![crate::path_gate::ROOT_KEY.to_owned(), "new.md".to_owned()],
+                (
+                    crate::path_gate::Op::Create,
+                    true,
+                    true,
+                    1,
+                    1,
+                    2,
+                    false,
+                    true
+                ),
+                true,
+                (true, true, crate::path_gate::Op::Create, 1),
+                (0, true, true)
+            ),
+            "(the sealed keys, (the lease's operation, it holds new.md, it holds the root's key, \
+             new.md's users, the root key's users, the keys in use, the root's key fenced, \
+             new.md fenced) once re-entered exclusive, an unrelated read held back, (that read \
+             answered once downgraded, the lease holds the root's key, the downgraded lease's \
+             operation, new.md's users while the registry's share alone lives), (the keys in \
+             use, the tree free, no fence) once everything drops)"
+        );
+    }
+
     // ---- a create's folders ------------------------------------------------
 
     /// A create of `path`, whose content is its path, through the tenant's

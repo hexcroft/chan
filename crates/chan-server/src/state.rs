@@ -312,8 +312,11 @@ impl MutationPaths {
     /// the claim's fences stay raised and the sealed keys are kept, and the
     /// keys and the tree go once the lease's last share drops, so a caller
     /// turns once every job it gave a share to has returned. Its owner
-    /// re-enters ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)). A
-    /// workspace copy is the mutation that turns. Meanwhile only the claimed
+    /// re-enters, with the tree shared
+    /// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)) or, for a
+    /// checked change of names, exclusive
+    /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
+    /// A workspace copy is the mutation that turns. Meanwhile only the claimed
     /// prefixes are refused: an exact key beside them (a copy's destination
     /// folder, the root's key for a copy into the root) is free to any
     /// admission, so what it guards is looked at again under the re-entered

@@ -5,17 +5,20 @@
 //! A gate owns the tenant's tree lock, the exact per-path keys
 //! ([`PathLocks`]), the fences ([`Fences`], component-prefix claims) and its
 //! life. A caller names its operation ([`Op`]) and the gate, not the caller,
-//! picks how it is admitted: every operation on paths is admitted shared, and
-//! the one exclusive admission, the root fence ([`PathGate::fence`]), takes
-//! no key. A shared admission takes, in this order, the tree lock, a check
-//! of its life, each key in sorted unique order, a check that no fence covers
-//! a key, the caller's own fence step (a history pin or a prefix claim, taken
-//! without waiting) and a second check of its life. The whole order of a
-//! path operation is then: a snapshot of the workspace cell, taken without
-//! waiting and released; the tree; the sorted keys; fences and pins; a
-//! session's `io_lock`; a document's record slot or a drawing's record lock;
-//! lineage I/O; the registry map; the session state. An attached push takes
-//! the slot and the state only, never the tree.
+//! picks how it is admitted: every operation on paths is admitted shared at
+//! its start. The gate has two exclusive admissions: the root fence
+//! ([`PathGate::fence`]), which takes no key, and a fenced owner's exclusive
+//! re-entry ([`Fenced::reenter_exclusive`]), which an operation makes only
+//! after its shared admission turned into its fenced state, and which takes
+//! the sealed keys. A shared admission takes, in this order, the tree lock,
+//! a check of its life, each key in sorted unique order, a check that no
+//! fence covers a key, the caller's own fence step (a history pin or a prefix
+//! claim, taken without waiting) and a second check of its life. The whole
+//! order of a path operation is then: a snapshot of the workspace cell, taken
+//! without waiting and released; the tree; the sorted keys; fences and pins;
+//! a session's `io_lock`; a document's record slot or a drawing's record
+//! lock; lineage I/O; the registry map; the session state. An attached push
+//! takes the slot and the state only, never the tree.
 //!
 //! An admission has one deadline: [`ADMISSION_WAIT`] from its start, or the
 //! caller's earlier cutoff where a route owes its answer within a budget. The
@@ -65,22 +68,43 @@
 //! lease's last share drops. A fenced value holds no tree, no key and no
 //! lease: its fences keep its claimed prefixes refused, and nothing else. A
 //! sealed key no fence covers, a path held by its exact key alone, is held
-//! by nobody meanwhile: any admission may take it and let it go, the
-//! re-entry waits for it as any admission waits for a key, and what it
-//! guards is to be looked at again under the re-entered lease. A claim over
+//! by nobody meanwhile: any admission may take it and let it go, the shared
+//! re-entry waits for it as any admission waits for a key and the exclusive
+//! one tries it at each try and never waits for it, and what it guards is
+//! to be looked at again under the re-entered lease. A claim over
 //! no prefix raises no fence: its fenced value keeps nothing refused and
 //! does not hold back the root fence, and once a root fence begins a new
 //! generation beside it, its re-entry answers busy at once. Beside a raised
 //! fence no root fence is had, so there the re-entry's look at its
 //! generation is a guard. Dropping a fenced value drops the claim, which
-//! lowers its fences on whatever thread drops it. Its owner
-//! re-enters ([`Fenced::reenter`]) by one bounded admission at the value's
-//! own gate: the tree shared, then the sealed keys in sorted order, planned
-//! from the seal at every attempt and so never replanned, with no fence
-//! step, made in the value's generation alone. The owner's own fences pass
-//! it, and another owner's over a sealed key is contention, as any fence is
-//! to every other admission. The lease a re-entry answers does not own the
+//! lowers its fences on whatever thread drops it. Its owner re-enters shared
+//! ([`Fenced::reenter`]) by one bounded admission at the value's own gate:
+//! the tree shared, then the sealed keys in sorted order, planned from the
+//! seal at every attempt and so never replanned, with no fence step, made
+//! in the value's generation alone. The owner's own fences pass it, and
+//! another owner's over a sealed key is contention, as any fence is to
+//! every other admission. The lease a re-entry answers does not own the
 //! claim: dropping it leaves the fences raised, the fenced state again.
+//!
+//! For a checked change of names the owner re-enters with the tree
+//! exclusive instead ([`Fenced::reenter_exclusive`]), by one bounded
+//! admission at the value's own gate. It judges its deadline, the gate's
+//! life and its generation before it tries, then tries the tree on the root
+//! fence's pace and never queues a writer. A try that has the tree looks at
+//! the gate's life once, before it tries a key, and answers busy at once for
+//! anything but the value's generation, a gate closed to the operation
+//! included: one look is the whole judgment there, since no root fence
+//! changes the life while the tree is held exclusive and the try has no
+//! await. It then tries each sealed key in sorted order, never waiting for
+//! one, and looks at the fences as the shared re-entry does; a key not had
+//! or another owner's fence lets the keys and then the tree go for the next
+//! try. While its lease ([`ExclusiveLease`]) lives no other lease of the
+//! gate is had, and it covers no session or history work. It turns shared
+//! in one step ([`ExclusiveLease::downgrade`]), every key kept and the tree
+//! never free between, into a lease of the sealed keys; dropped without
+//! that, it lets the keys and then the tree go and leaves the fences raised,
+//! the fenced state again. Nothing turns a lease exclusive again: an
+//! operation that wants the tree exclusive lets its lease go and re-enters.
 //! Every other admission is refused by any fence over its keys, whoever
 //! raised it, the holder of a fenced value's included.
 //!
@@ -124,7 +148,9 @@
 //! while it holds a lease can wait for itself. One that never waits cannot,
 //! and counts its lease in beside the operation's others. A lease counts
 //! itself out when its last share drops, on whatever thread or task drops
-//! it.
+//! it. A downgrade ([`ExclusiveLease::downgrade`]) moves the exclusive
+//! lease's count into the shared lease it answers, counting nothing in or
+//! out, so the operation holds one lease throughout.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -144,8 +170,10 @@ pub(crate) const ADMISSION_WAIT: Duration = Duration::from_secs(1);
 /// How often a contended admission tries again.
 const RETRY_PACE: Duration = Duration::from_millis(10);
 
-/// What an admission is for. The gate admits each one shared; the root fence
-/// ([`PathGate::fence`]) is an admission of its own.
+/// What an admission is for. The gate admits each one shared, or with the
+/// tree exclusive where a fenced owner re-enters so
+/// ([`Fenced::reenter_exclusive`]); the root fence ([`PathGate::fence`]) is
+/// an admission of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     /// A document's or a drawing's attach: the session's build from the disk.
@@ -268,15 +296,16 @@ impl<C: OwnedFences> Mutation<C> {
 /// gate it was admitted at. It holds no tree, no key and no lease: its
 /// claim's fences alone keep every other admission from the claimed
 /// prefixes and every path under them, and keep the root fence from being
-/// had, and its owner, the claim's ([`OwnedFences`]), re-enters
-/// ([`Self::reenter`]).
+/// had, and its owner, the claim's ([`OwnedFences`]), re-enters, with the
+/// tree shared ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
 ///
 /// A workspace copy is the mutation that turns. A sealed key no fence covers, a
 /// path held by its exact key alone (a copy's destination folder, the root's
 /// key for a copy into the root), is held by nobody in the fenced state: any
-/// admission may take it and let it go, a re-entry waits for it as any
-/// admission waits for a key, and what it guards is to be looked at again under
-/// the re-entered lease. A claim over no prefix raises no fence: its fenced
+/// admission may take it and let it go, a shared re-entry waits for it as any
+/// admission waits for a key and an exclusive one tries it at each try and
+/// never waits for it, and what it guards is to be looked at again under the
+/// re-entered lease. A claim over no prefix raises no fence: its fenced
 /// value keeps nothing refused and does not hold back the root fence, and once
 /// a root fence begins a new generation beside it, its re-entry answers busy at
 /// once.
@@ -324,6 +353,118 @@ impl<C: OwnedFences> Fenced<C> {
             Err(Refused::Busy) => Err(Busy),
             Err(Refused::Failed(never)) => match never {},
         }
+    }
+
+    /// Re-enter `op` as the fences' owner with the tree exclusive, for a
+    /// checked change of names ([`ExclusiveLease`]): one admission at the
+    /// value's own gate, bounded as every admission is. Before it tries, a
+    /// deadline not in the future, a gate closed to `op` and a generation
+    /// but the value's each answer [`Busy`] with nothing tried. Then it tries
+    /// on the root fence's pace ([`PathGate::fence`]), never queueing a
+    /// writer, and a try that has the tree goes on with no await: anything
+    /// but the value's generation, a gate closed to `op` included, lets the
+    /// tree go and answers [`Busy`] at once; each sealed key in sorted order
+    /// is tried and never waited for, and one not had lets the keys taken
+    /// and then the tree go for the next try; a fence of another owner over
+    /// a sealed key does the same, and the owner's own pass. No inventory is
+    /// taken and no fence step runs.
+    ///
+    /// It is admitted only while no lease of the gate lives, the caller's own
+    /// among them: a share of the lease the caller turned, one a job took or
+    /// one that covers an io guard ([`Covered`]), keeps the tree shared, and
+    /// the re-entry then tries against it until its deadline and answers
+    /// [`Busy`]; in tests an operation that still holds a share fails at
+    /// once, as a nested admission. So a caller lets every share go before
+    /// it re-enters.
+    ///
+    /// The lease does not own the claim: dropping it lets the keys and then
+    /// the tree go and leaves the fences raised, the fenced state again.
+    /// [`Busy`] holds nothing and leaves the value as it was; each call is a
+    /// fresh admission with a deadline of its own, and a future dropped
+    /// while it waits for its next try holds nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "nothing outside the tests re-enters with the tree exclusive"
+        )
+    )]
+    pub(crate) async fn reenter_exclusive(
+        &self,
+        op: Op,
+        cutoff: Option<Instant>,
+    ) -> Result<ExclusiveLease, Busy> {
+        #[cfg(test)]
+        let depth = detector::entering(op);
+        let gate = &self.gate;
+        let start = Instant::now();
+        let deadline = PathGate::deadline(start, cutoff);
+        if deadline <= start {
+            return Err(Busy);
+        }
+        let Some(current) = gate.admitted(op) else {
+            return Err(Busy);
+        };
+        if current != self.generation {
+            return Err(Busy);
+        }
+        let owner = self.claim.owner();
+        let (tree, guards) = gate
+            .exclusive(start, deadline, |tree| {
+                // No root fence changes the life while the tree is held
+                // exclusive, and the try has no await from here to its
+                // answer, so this one look is the whole judgment.
+                if gate.admitted(op) != Some(self.generation) {
+                    drop(tree);
+                    return Err(Busy);
+                }
+                // A key is held or waited for only under the tree shared, so
+                // with it exclusive every key is free but one a test holds;
+                // a wait here would hold back every admission of the gate.
+                let mut guards = Vec::with_capacity(self.keys.len());
+                for key in &self.keys {
+                    let Some(guard) = gate.keys.try_lock(key) else {
+                        drop(guards);
+                        drop(tree);
+                        return Ok(None);
+                    };
+                    guards.push(guard);
+                }
+                // With the tree exclusive no admission is in its fence step,
+                // so this look at the fences is exact.
+                if self
+                    .keys
+                    .iter()
+                    .any(|key| gate.fences.covered_by_another(key, owner))
+                {
+                    drop(guards);
+                    drop(tree);
+                    return Ok(None);
+                }
+                Ok(Some((tree, guards)))
+            })
+            .await?;
+        Ok(ExclusiveLease {
+            _guards: guards,
+            _tree: tree,
+            keys: self.keys.clone(),
+            gate: Arc::clone(gate),
+            generation: self.generation,
+            #[cfg(test)]
+            op,
+            #[cfg(test)]
+            _held: detector::Held::acquire(depth, op),
+        })
+    }
+
+    /// The sealed keys, sorted: the keys a re-entry takes, shared
+    /// ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing outside the tests reads the sealed keys")
+    )]
+    pub(crate) fn sealed_keys(&self) -> &[String] {
+        &self.keys
     }
 }
 
@@ -376,9 +517,10 @@ pub(crate) trait OwnedFences {
 
 /// The tenant's raised fences: component-prefix claims, each covering its
 /// prefix and every path under it, present or absent, and each raised by
-/// one owner. No admission enters a covered path but its owner's re-entry
-/// ([`Fenced::reenter`]). A leaf lock, never held across an await; where
-/// the history index's state lock is held too, that one is taken first.
+/// one owner. No admission enters a covered path but its owner's re-entry,
+/// shared ([`Fenced::reenter`]) or exclusive ([`Fenced::reenter_exclusive`]).
+/// A leaf lock, never held across an await; where the history index's state
+/// lock is held too, that one is taken first.
 #[derive(Debug, Default)]
 pub(crate) struct Fences {
     raised: Mutex<Raised>,
@@ -636,6 +778,47 @@ impl PathGate {
         let depth = detector::entering(detector::Root);
         let start = Instant::now();
         let deadline = Self::deadline(start, cutoff);
+        let tree = self
+            .exclusive(start, deadline, |tree| {
+                // With the tree exclusive no admission is in its fence step,
+                // so this look at the fences is exact, and a fence lowered
+                // meanwhile lets a later try have the tree.
+                if self.fences.is_empty() {
+                    return Ok(Some(tree));
+                }
+                drop(tree);
+                Ok(None)
+            })
+            .await?;
+        Ok(RootFence {
+            _tree: tree,
+            gate: Arc::clone(self),
+            #[cfg(test)]
+            _held: detector::Held::acquire(depth, detector::Root),
+        })
+    }
+
+    /// The paced tries of the gate's two exclusive admissions, the root
+    /// fence ([`Self::fence`]) and a fenced owner's exclusive re-entry
+    /// ([`Fenced::reenter_exclusive`]). It never queues a writer, which would
+    /// hold back every shared admission that comes after it: each try takes
+    /// the tree by `try_write_owned` alone. The first is made at once,
+    /// whatever `deadline` is: a caller that answers busy for a deadline not
+    /// in the future looks before it calls, as the exclusive re-entry does,
+    /// and the root fence makes no such look and tries once. Each later try
+    /// is made on the [`RETRY_PACE`] cadence of the monotonic clock from
+    /// `start`, ticks it missed skipped, strictly before `deadline`, where it
+    /// answers [`Busy`]. A try that has the tree hands it to `tried`, which
+    /// answers what admits, None once it has let the tree go for the next
+    /// try, or [`Busy`] once it has let it go for an answer now. Between two
+    /// tries nothing is held, and the wait for the next one is the only
+    /// await.
+    async fn exclusive<T>(
+        &self,
+        start: Instant,
+        deadline: Instant,
+        mut tried: impl FnMut(OwnedRwLockWriteGuard<()>) -> Result<Option<T>, Busy>,
+    ) -> Result<T, Busy> {
         let mut pace = tokio::time::interval_at(start + RETRY_PACE, RETRY_PACE);
         pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -643,18 +826,9 @@ impl PathGate {
             self.attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(tree) = Arc::clone(&self.tree).try_write_owned() {
-                // With the tree exclusive no admission is in its fence step,
-                // so this look at the fences is exact, and a fence lowered
-                // meanwhile lets a later try have the tree.
-                if self.fences.is_empty() {
-                    return Ok(RootFence {
-                        _tree: tree,
-                        gate: Arc::clone(self),
-                        #[cfg(test)]
-                        _held: detector::Held::acquire(depth, detector::Root),
-                    });
+                if let Some(admitted) = tried(tree)? {
+                    return Ok(admitted);
                 }
-                drop(tree);
             }
             let next = tokio::select! {
                 biased;
@@ -812,7 +986,9 @@ impl PathGate {
         self.keys.lock(path).await
     }
 
-    /// The tree lock, held as no operation of this gate holds it.
+    /// The tree lock, taken as a writer that queues, as no operation of this
+    /// gate takes it: the root fence and an exclusive re-entry hold it
+    /// exclusive too, but only by tries that never queue.
     pub(crate) async fn test_hold_tree(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.tree).write_owned().await
     }
@@ -844,8 +1020,9 @@ impl PathGate {
     }
 }
 
-/// What an admission holds: the tree lock shared and its keys, until its last
-/// share drops ([`Lease::share`]). The keys go first, then the tree.
+/// What an admission holds, or an exclusive lease turned shared
+/// ([`ExclusiveLease::downgrade`]): the tree lock shared and its keys, until
+/// its last share drops ([`Lease::share`]). The keys go first, then the tree.
 #[must_use]
 pub(crate) struct Lease(Arc<Holding>);
 
@@ -908,6 +1085,107 @@ impl Lease {
     /// The generation the lease was admitted in.
     pub(crate) fn generation(&self) -> u64 {
         self.0.generation
+    }
+}
+
+/// What a fenced owner's exclusive re-entry holds
+/// ([`Fenced::reenter_exclusive`]): the tree lock exclusive and the sealed
+/// keys, until it drops or turns shared ([`Self::downgrade`]). The keys go
+/// first, then the tree. It is one value, with no share, and it does not own
+/// the claim: dropped on whatever thread, it leaves the fences raised, the
+/// fenced state again.
+///
+/// It covers no work on a session's path: that work asks for a [`Lease`]
+/// that covers the path ([`Lease::covering`]), so no io lock, record slot,
+/// flush, record step or retirement is taken under it. While it lives no
+/// other lease of its gate is had: an admission that waits does so for the
+/// tree, with no key taken, until its deadline; a try answers none; and the
+/// root fence and every other exclusive re-entry try on their pace. Of the
+/// work the gate admits, only a push of an attached page, which takes no
+/// lease, goes on. So its holder holds it for a checked change of names and
+/// nothing else, and waits for nothing while it does (no session lock, no
+/// workspace cell, no transfer lane, no client): every other operation on
+/// the tenant's paths waits for it.
+#[must_use]
+pub(crate) struct ExclusiveLease {
+    _guards: Vec<PathGuard>,
+    _tree: OwnedRwLockWriteGuard<()>,
+    /// The paths of the keys held, sorted.
+    keys: Vec<String>,
+    gate: Arc<PathGate>,
+    /// The generation the lease was admitted in.
+    generation: u64,
+    #[cfg(test)]
+    op: Op,
+    #[cfg(test)]
+    _held: detector::Held,
+}
+
+impl ExclusiveLease {
+    /// The lease turned shared, on whatever thread: the tree guard downgraded
+    /// in one step (`OwnedRwLockWriteGuard::downgrade`), which keeps one hold
+    /// of the lock and opens the rest to shared admissions, so the tree is
+    /// never free and no writer takes it between; and every key moved into
+    /// the lease as it is, none let go and none taken. An admission that
+    /// waited for the tree has it from here, since no operation queues a
+    /// writer ahead of it, and one that wants a sealed key waits for it as
+    /// for any held key. The answer is an ordinary lease of
+    /// the sealed keys, which does not own the claim. Nothing turns a lease
+    /// exclusive again: an operation that wants the tree exclusive lets its
+    /// lease go and re-enters.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "nothing outside the tests re-enters with the tree exclusive, so \
+                      nothing downgrades"
+        )
+    )]
+    pub(crate) fn downgrade(self) -> Lease {
+        Lease(Arc::new(Holding {
+            _guards: self._guards,
+            _tree: self._tree.downgrade(),
+            keys: self.keys,
+            gate: self.gate,
+            generation: self.generation,
+            #[cfg(test)]
+            op: self.op,
+            #[cfg(test)]
+            _held: self._held,
+        }))
+    }
+
+    /// Whether the lease holds `path`'s key.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "nothing outside the tests re-enters with the tree exclusive, so \
+                      nothing asks an exclusive lease what it holds"
+        )
+    )]
+    pub(crate) fn holds(&self, path: &str) -> bool {
+        self.keys
+            .binary_search_by(|key| key.as_str().cmp(path))
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+impl ExclusiveLease {
+    /// What the lease was admitted for.
+    pub(crate) fn op(&self) -> Op {
+        self.op
+    }
+
+    /// The keys the lease holds, in the order it took them.
+    pub(crate) fn keys(&self) -> Vec<&str> {
+        self._guards.iter().map(PathGuard::path).collect()
+    }
+
+    /// The generation the lease was admitted in.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -1997,6 +2275,21 @@ mod tests {
         send(fenced.reenter(Op::Move, None));
     };
 
+    /// An exclusive lease may be owned by a job of the blocking pool and
+    /// downgraded or dropped on its thread.
+    const _: fn() = || {
+        fn send_static<T: Send + 'static>() {}
+        send_static::<ExclusiveLease>();
+    };
+
+    /// The exclusive re-entry of a fenced value of the tenant's claims may
+    /// move between the runtime's threads while it waits for its next try.
+    /// Checked by the compiler, never run.
+    const _: fn(&Fenced<crate::doc_sessions::Claim>) = |fenced| {
+        fn send<T: Send>(_: T) {}
+        send(fenced.reenter_exclusive(Op::Move, None));
+    };
+
     /// A mutation of `notes` over the inventory `planned`, admitted at
     /// `gate` in an operation of its own and turned into its fenced state.
     async fn turned(gate: &Arc<PathGate>, planned: &[&str]) -> Fenced<Claimed> {
@@ -2786,6 +3079,849 @@ mod tests {
              the tree free) of the re-entry, the tree free once its lease drops, the time to a \
              root fence beside the value, (the answer, the time, the attempts) of a re-entry in \
              a new generation, a new mutation admitted)"
+        );
+    }
+
+    /// A mutation of no prefix and no key, admitted at `gate` in an
+    /// operation of its own and turned: its fenced value raises no fence.
+    async fn turned_of_nothing(gate: &Arc<PathGate>) -> Fenced<Unclaimed> {
+        let calls = AtomicUsize::new(0);
+        top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(NOTHING)], &calls),
+            |_: &[String]| Ok(gate.fences().try_raise(&[]).map(Unclaimed)),
+        ))
+        .await
+        .expect("fixture: the mutation is admitted")
+        .into_fenced()
+    }
+
+    /// The exclusive re-entry of `fenced`, on a task of its own in an
+    /// operation of its own; its lease is let go as soon as it answers.
+    fn spawn_exclusive(fenced: &Arc<Fenced<Claimed>>) -> tokio::task::JoinHandle<Result<(), Busy>> {
+        let fenced = Arc::clone(fenced);
+        tokio::spawn(top_level(async move {
+            fenced.reenter_exclusive(Op::Move, None).await.map(drop)
+        }))
+    }
+
+    /// An admission of `path`, on a task of its own in an operation of its
+    /// own: its answer, its lease let go at once, and the time it took.
+    fn spawn_admit(
+        gate: &Arc<PathGate>,
+        path: &'static str,
+    ) -> tokio::task::JoinHandle<(Result<(), Busy>, Duration)> {
+        let gate = Arc::clone(gate);
+        tokio::spawn(top_level(async move {
+            let asked = Instant::now();
+            let answer = gate.admit(Op::Read, keys(&[path]), None).await.map(drop);
+            (answer, asked.elapsed())
+        }))
+    }
+
+    /// A turned mutation's owner re-enters with the tree exclusive at once,
+    /// in one attempt: its lease holds the tree and exactly the sealed keys,
+    /// taken in order, one user each, and the fence stays raised. Dropped
+    /// with no downgrade it leaves the tree free, no key in use and the
+    /// fence raised, and the owner re-enters shared and then exclusive
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_holds_the_tree_and_its_sealed_keys_at_once() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, ADDED).await;
+        let sealed = fenced.sealed_keys().to_vec();
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("its own fences pass");
+        let reentered = (
+            start.elapsed(),
+            gate.test_attempts() - before,
+            (lease.op(), lease.generation()),
+            keys(&lease.keys()),
+            ADDED
+                .iter()
+                .map(|key| gate.test_users(key))
+                .collect::<Vec<_>>(),
+            gate.test_keys_in_use(),
+            gate.test_tree_free(),
+        );
+        let held = (
+            ADDED.iter().all(|key| lease.holds(key)),
+            lease.holds("other.md"),
+            gate.fences().covers("notes/c.md"),
+        );
+        drop(lease);
+        let dropped = (holds_no_lease(&gate), gate.fences().covers("notes/c.md"));
+        let shared = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+        let exclusive = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .map(drop);
+        drop(fenced);
+        assert_eq!(
+            (
+                sealed,
+                reentered,
+                held,
+                dropped,
+                shared,
+                exclusive,
+                holds_nothing(&gate)
+            ),
+            (
+                keys(ADDED),
+                (
+                    Duration::ZERO,
+                    1,
+                    (Op::Move, 0),
+                    keys(ADDED),
+                    vec![1; ADDED.len()],
+                    ADDED.len(),
+                    false
+                ),
+                (true, false, true),
+                (true, true),
+                Ok(()),
+                Ok(()),
+                true
+            ),
+            "(the sealed keys, (the time, the attempts, (the op, the generation), the keys in \
+             the order taken, each sealed key's users, the keys in use, the tree free) of the \
+             re-entry, (each sealed key held, other.md held, the prefix fenced), (no lease \
+             held, the prefix fenced) once it drops, a shared re-entry, an exclusive one again, \
+             nothing held once the value drops)"
+        );
+    }
+
+    /// While an exclusive lease lives no other lease of its gate is had: an
+    /// admission elsewhere answers busy at its deadline in one attempt,
+    /// taking no key; a try answers None; and another fenced value's
+    /// re-entry answers busy at its deadline, shared, and exclusive after a
+    /// paced number of attempts. Once it drops the admission is had at
+    /// once. With no fence raised, a root fence beside an exclusive lease
+    /// that holds no key answers busy at its deadline after a paced number
+    /// of attempts, and is had at once once the lease drops.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_lease_holds_back_every_other_lease() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let nothing = turned_of_nothing(&gate).await;
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted");
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let admitted = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let admit = (
+            admitted,
+            start.elapsed(),
+            gate.test_attempts() - before,
+            gate.test_keys_in_use(),
+            (gate.test_users("notes"), gate.test_users("notes/a.md")),
+        );
+        let tried = top_level(async { gate.try_admit(Op::Flush, "other.md") })
+            .await
+            .map(drop);
+        let start = Instant::now();
+        let shared = top_level(nothing.reenter(Op::Move, None)).await.map(drop);
+        let shared = (shared, start.elapsed());
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let exclusive = top_level(nothing.reenter_exclusive(Op::Move, None))
+            .await
+            .map(drop);
+        let made = gate.test_attempts() - before;
+        let exclusive = (exclusive, start.elapsed());
+        drop(lease);
+        let asked = Instant::now();
+        let again = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let again = (again, asked.elapsed());
+        assert_eq!(
+            (admit, tried, shared, exclusive, again),
+            (
+                (Err(Busy), ADMISSION_WAIT, 1, 2, (1, 1)),
+                None,
+                (Err(Busy), ADMISSION_WAIT),
+                (Err(Busy), ADMISSION_WAIT),
+                (Ok(()), Duration::ZERO)
+            ),
+            "((the answer, the time, the attempts, the keys in use, (notes' users, \
+             notes/a.md's users)) of an admission elsewhere, a try, (the answer, the time) of \
+             another value's shared re-entry, (the answer, the time) of its exclusive one, (the \
+             answer, the time) of the admission once the lease drops)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+        drop((fenced, nothing));
+
+        let gate = PathGate::enabled();
+        let nothing = turned_of_nothing(&gate).await;
+        let lease = top_level(nothing.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted");
+        let holding = (
+            gate.test_tree_free(),
+            gate.test_keys_in_use(),
+            gate.fences().is_empty(),
+        );
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let root = top_level(gate.fence(None)).await.map(drop);
+        let made = gate.test_attempts() - before;
+        let root = (root, start.elapsed());
+        drop(lease);
+        let start = Instant::now();
+        let had = top_level(gate.fence(None)).await.map(drop);
+        let had = (had, start.elapsed());
+        assert_eq!(
+            (holding, root, had),
+            (
+                (false, 0, true),
+                (Err(Busy), ADMISSION_WAIT),
+                (Ok(()), Duration::ZERO)
+            ),
+            "((the tree free, the keys in use, no fence) under the lease, (the answer, the time) \
+             of a root fence beside it, (the answer, the time) of one once it drops)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+    }
+
+    /// An exclusive re-entry beside a shared lease tries on the pace and
+    /// never queues a writer: a shared admission made while it tries is
+    /// admitted at once, and it answers busy at its deadline after a paced
+    /// number of attempts, holding nothing, the fence raised. A caller's
+    /// earlier cutoff ends it at the cutoff, and a cutoff not in the future
+    /// answers busy before any attempt, though nothing contends. Once the
+    /// shared lease drops while it tries, the same call is admitted at its
+    /// next try.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_beside_a_shared_lease_tries_on_the_pace_and_never_queues() {
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let shared = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .expect("admitted");
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        let trying = !reentering.is_finished();
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["third.md"]), None))
+            .await
+            .map(drop);
+        let beside = (beside, asked.elapsed());
+        let answer = reentering.await.unwrap();
+        let made = gate.test_attempts() - before - 1;
+        let paced = (
+            trying,
+            beside,
+            answer,
+            start.elapsed(),
+            gate.test_users("other.md"),
+            gate.test_keys_in_use(),
+            gate.fences().covers("notes/a.md"),
+        );
+
+        let start = Instant::now();
+        let cutoff = start + Duration::from_millis(250);
+        let answer = top_level(fenced.reenter_exclusive(Op::Move, Some(cutoff)))
+            .await
+            .map(drop);
+        let at_the_cutoff = (
+            answer,
+            start.elapsed(),
+            gate.test_users("other.md"),
+            gate.test_keys_in_use(),
+            gate.fences().covers("notes/a.md"),
+        );
+        drop(shared);
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let mut answers = Vec::new();
+        for cutoff in [start, start - RETRY_PACE] {
+            answers.push(
+                top_level(fenced.reenter_exclusive(Op::Move, Some(cutoff)))
+                    .await
+                    .map(drop),
+            );
+        }
+        let passed = (
+            answers,
+            gate.test_attempts() - before,
+            start.elapsed(),
+            holds_no_lease(&gate),
+        );
+
+        let shared = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .expect("admitted");
+        let start = Instant::now();
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        drop(shared);
+        let answer = reentering.await.unwrap();
+        let next_try = (answer, start.elapsed());
+
+        assert_eq!(
+            (paced, at_the_cutoff, passed, next_try),
+            (
+                (
+                    true,
+                    (Ok(()), Duration::ZERO),
+                    Err(Busy),
+                    ADMISSION_WAIT,
+                    1,
+                    1,
+                    true
+                ),
+                (Err(Busy), Duration::from_millis(250), 1, 1, true),
+                (vec![Err(Busy), Err(Busy)], 0, Duration::ZERO, true),
+                (Ok(()), RETRY_PACE * 4)
+            ),
+            "((still trying a few ticks in, (a shared admission then, its time), the answer, the \
+             time, other.md's users, the keys in use, the prefix fenced) beside a shared lease, \
+             (the answer, the time, other.md's users, the keys in use, the prefix fenced) at an \
+             earlier cutoff, (the answers, the attempts, the time, nothing held) at cutoffs not \
+             in the future, (the answer, the time) once the shared lease drops while it tries)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+    }
+
+    /// An exclusive re-entry tries each sealed key and never waits for one:
+    /// beside a sealed key held without it, each try that has the tree lets
+    /// the key it took before and then the tree go, so between its tries
+    /// the tree is free and an unrelated admission is had at once. It
+    /// answers busy at its deadline after a paced number of attempts,
+    /// holding nothing of its own, the fence raised, and once the key is let
+    /// go it is admitted at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_tries_a_held_sealed_key_and_never_waits_for_it() {
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let held = gate.test_hold_key("notes/a.md").await;
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        assert_eq!(
+            (
+                !reentering.is_finished(),
+                gate.test_tree_free(),
+                gate.test_users("notes"),
+                gate.test_users("notes/a.md"),
+            ),
+            (true, true, 0, 1),
+            "(still trying, the tree free, notes' users, notes/a.md's users) a few ticks in"
+        );
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let beside = (beside, asked.elapsed());
+        let answer = reentering.await.unwrap();
+        let made = gate.test_attempts() - before - 1;
+        let refused = (
+            answer,
+            start.elapsed(),
+            gate.test_tree_free(),
+            gate.test_users("notes"),
+            gate.test_users("notes/a.md"),
+            gate.fences().covers("notes/a.md"),
+        );
+        drop(held);
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let admitted = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .map(drop);
+        let admitted = (admitted, start.elapsed(), gate.test_attempts() - before);
+        assert_eq!(
+            (beside, refused, admitted),
+            (
+                (Ok(()), Duration::ZERO),
+                (Err(Busy), ADMISSION_WAIT, true, 0, 1, true),
+                (Ok(()), Duration::ZERO, 1)
+            ),
+            "((an unrelated admission while it tries, its time), (the answer, the time, the \
+             tree free, notes' users, notes/a.md's users, the prefix fenced) with the key held, \
+             (the answer, the time, the attempts) once it is let go)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+    }
+
+    /// A fence of another owner over one of a turned mutation's sealed keys,
+    /// here a path it holds by its exact key outside its prefix, refuses the
+    /// owner's exclusive re-entry at each try: the try lets the keys and
+    /// then the tree go, so between its tries the tree is free, no key is in
+    /// use and an unrelated admission is had at once. It answers busy at its
+    /// deadline after a paced number of attempts, holding nothing, its own
+    /// fence raised, and with that fence lowered it is admitted at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_meets_another_owners_fence_over_a_sealed_key_until_its_deadline()
+    {
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, WITH_EXACT).await);
+        let elsewhere = keys(&["elsewhere.md"]);
+        gate.fences()
+            .try_raise(&elsewhere)
+            .expect("fixture: another owner's fence");
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        assert_eq!(
+            (
+                !reentering.is_finished(),
+                gate.test_tree_free(),
+                gate.test_keys_in_use(),
+            ),
+            (true, true, 0),
+            "(still trying, the tree free, the keys in use) a few ticks in"
+        );
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let beside = (beside, asked.elapsed());
+        let answer = reentering.await.unwrap();
+        let made = gate.test_attempts() - before - 1;
+        let refused = (
+            answer,
+            start.elapsed(),
+            holds_no_lease(&gate),
+            gate.fences().covers("notes/a.md"),
+        );
+        gate.fences().lower(&elsewhere);
+        let start = Instant::now();
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted once the other fence is lowered");
+        let admitted = (start.elapsed(), keys(&lease.keys()));
+        drop(lease);
+        assert_eq!(
+            (beside, refused, admitted),
+            (
+                (Ok(()), Duration::ZERO),
+                (Err(Busy), ADMISSION_WAIT, true, true),
+                (Duration::ZERO, keys(WITH_EXACT))
+            ),
+            "((an unrelated admission while it tries, its time), (the answer, the time, nothing \
+             held, its own fence raised) beside the other fence, (the time, the keys held) once \
+             it is lowered)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+    }
+
+    /// An exclusive re-entry is made in its fenced value's generation alone.
+    /// Begun in a new one, or with the gate closed to its operation, it
+    /// answers busy at once, before any attempt and holding nothing, and the
+    /// fence stays raised until the value drops. One whose generation
+    /// changes while it tries answers busy at its next try that has the
+    /// tree, holding nothing, the fence raised. A mutation admitted once a
+    /// root fence closed and opened the gate into a new generation re-enters
+    /// exclusive at once, in that generation, and the lease it downgrades to
+    /// keeps that generation.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_is_made_in_its_values_generation_alone() {
+        let mut at_its_start = Vec::new();
+        for change in ["a new generation", "the gate closed"] {
+            let gate = PathGate::enabled();
+            let fenced = turned(&gate, PLANNED).await;
+            if change == "a new generation" {
+                gate.test_advance_generation();
+            } else {
+                gate.test_close();
+            }
+            let (start, before) = (Instant::now(), gate.test_attempts());
+            let answer = top_level(fenced.reenter_exclusive(Op::Move, None))
+                .await
+                .map(drop);
+            let refused = (
+                answer,
+                start.elapsed(),
+                gate.test_attempts() - before,
+                holds_no_lease(&gate),
+                gate.fences().covers("notes/a.md"),
+            );
+            drop(fenced);
+            at_its_start.push((change, refused, gate.fences().is_empty()));
+        }
+
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let shared = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .expect("admitted");
+        let start = Instant::now();
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        gate.test_advance_generation();
+        drop(shared);
+        let answer = reentering.await.unwrap();
+        let changed = (
+            answer,
+            start.elapsed(),
+            holds_no_lease(&gate),
+            gate.fences().covers("notes/a.md"),
+        );
+
+        let gate = PathGate::enabled();
+        let root = top_level(gate.fence(None)).await.expect("a free tree");
+        root.close();
+        root.open();
+        drop(root);
+        let fenced = turned(&gate, PLANNED).await;
+        let start = Instant::now();
+        let reentered = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .map(|lease| (lease.generation(), lease.downgrade().generation()));
+        let new_generation = (gate.test_generation(), reentered, start.elapsed());
+
+        let refused = (Err(Busy), Duration::ZERO, 0, true, true);
+        assert_eq!(
+            (at_its_start, changed, new_generation),
+            (
+                vec![
+                    ("a new generation", refused, true),
+                    ("the gate closed", refused, true)
+                ],
+                (Err(Busy), RETRY_PACE * 4, true, true),
+                (1, Ok((1, 1)), Duration::ZERO)
+            ),
+            "([(the change, (the answer, the time, the attempts, no lease held, the fence \
+             raised), no fence once the value drops)], (the answer, the time, no lease held, the \
+             fence raised) of one whose generation changed while it tried, (the gate's \
+             generation, (the lease's generation, the downgraded lease's), the time) of one \
+             turned in a new generation)"
+        );
+    }
+
+    /// A downgrade turns an exclusive lease shared with every key kept:
+    /// admissions that waited for the tree have it from there, so one of a
+    /// path the lease does not hold is admitted and one of a sealed key no
+    /// fence covers comes to wait for that key. The shared lease holds what
+    /// the exclusive one held, covers a sealed key at its gate and leaves
+    /// the tree to a try elsewhere; once it and its share drop the waiting
+    /// admission is admitted, and nothing is held but the fence.
+    #[tokio::test(start_paused = true)]
+    async fn a_downgrade_keeps_the_keys_and_opens_the_tree_to_shared_admissions() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, WITH_EXACT).await;
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted");
+        let exclusive = (keys(&lease.keys()), lease.op(), lease.generation());
+        let other = spawn_admit(&gate, "other.md");
+        let elsewhere = spawn_admit(&gate, "elsewhere.md");
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        let waiting = (
+            other.is_finished(),
+            elsewhere.is_finished(),
+            gate.test_keys_in_use(),
+            WITH_EXACT
+                .iter()
+                .map(|key| gate.test_users(key))
+                .collect::<Vec<_>>(),
+        );
+
+        let lease = lease.downgrade();
+        let other = other.await.unwrap();
+        until_users(&gate, "elsewhere.md", 2).await;
+        let still = elsewhere.is_finished();
+        let downgraded = (keys(&lease.keys()), lease.op(), lease.generation());
+        let share = lease
+            .covering(&gate, "notes/a.md")
+            .expect("the lease covers a sealed key at its gate");
+        let tried = top_level(async { gate.try_admit(Op::Flush, "free.md") })
+            .await
+            .map(drop);
+        let shared = (lease.holds("notes/a.md"), tried);
+        drop((lease, share));
+        let (elsewhere, _) = elsewhere.await.unwrap();
+        assert_eq!(
+            (
+                waiting,
+                other,
+                still,
+                downgraded,
+                shared,
+                elsewhere,
+                holds_no_lease(&gate),
+                gate.fences().covers("notes/a.md"),
+            ),
+            (
+                (false, false, WITH_EXACT.len(), vec![1; WITH_EXACT.len()]),
+                (Ok(()), RETRY_PACE * 3 + RETRY_PACE / 2),
+                false,
+                exclusive,
+                (true, Some(())),
+                Ok(()),
+                true,
+                true
+            ),
+            "((other.md answered, elsewhere.md answered, the keys in use, each sealed key's \
+             users) a few ticks in, (other.md's answer, its time) once downgraded, elsewhere.md \
+             answered while it waits for its key, (the keys, the op, the generation) of the \
+             shared lease, (it holds a sealed key, a try elsewhere), elsewhere.md's answer once \
+             the lease drops, no lease held, the prefix fenced)"
+        );
+    }
+
+    /// A downgrade turns the tree shared in one step: a writer that queued
+    /// for the tree while the lease held it exclusive has not had it once
+    /// the lease is downgraded, nor while the shared lease lives, and has it
+    /// once that lease drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_downgrade_never_lets_the_tree_go() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted");
+        let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = tokio::spawn({
+            let (gate, queued) = (Arc::clone(&gate), Arc::clone(&queued));
+            async move {
+                // No await between the flag and the writer's first poll, in
+                // which it queues behind the exclusive lease.
+                queued.store(true, Ordering::SeqCst);
+                drop(gate.test_hold_tree().await);
+            }
+        });
+        for _ in 0..10_000 {
+            if queued.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(queued.load(Ordering::SeqCst), "fixture: the writer queued");
+        let lease = lease.downgrade();
+        let downgraded = writer.is_finished();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let while_it_lives = writer.is_finished();
+        drop(lease);
+        let had = tokio::time::timeout(ADMISSION_WAIT, writer)
+            .await
+            .map(|joined| joined.is_ok());
+        assert_eq!(
+            (downgraded, while_it_lives, had),
+            (false, false, Ok(true)),
+            "(the writer had the tree at the downgrade, while the shared lease lives, once it \
+             drops)"
+        );
+    }
+
+    /// An exclusive lease downgrades and drops on any thread: downgraded on
+    /// a thread of its own it answers a shared lease of the sealed keys, one
+    /// user each, beside which an unrelated admission is had at once, and
+    /// that lease dropped on a thread of its own leaves nothing held but the
+    /// fence, as does an exclusive lease dropped on a thread of its own with
+    /// no downgrade.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_lease_downgrades_and_drops_on_any_thread() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted");
+        let lease = std::thread::spawn(move || lease.downgrade())
+            .join()
+            .expect("the thread downgrades the lease");
+        let downgraded = (
+            keys(&lease.keys()),
+            PLANNED
+                .iter()
+                .map(|key| gate.test_users(key))
+                .collect::<Vec<_>>(),
+            gate.test_keys_in_use(),
+        );
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let beside = (beside, asked.elapsed());
+        std::thread::spawn(move || drop(lease))
+            .join()
+            .expect("the thread drops the shared lease");
+        let shared_dropped = (holds_no_lease(&gate), gate.fences().covers("notes/a.md"));
+        let lease = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .expect("admitted again");
+        std::thread::spawn(move || drop(lease))
+            .join()
+            .expect("the thread drops the exclusive lease");
+        let exclusive_dropped = (holds_no_lease(&gate), gate.fences().covers("notes/a.md"));
+        assert_eq!(
+            (downgraded, beside, shared_dropped, exclusive_dropped),
+            (
+                (keys(PLANNED), vec![1; PLANNED.len()], PLANNED.len()),
+                (Ok(()), Duration::ZERO),
+                (true, true),
+                (true, true)
+            ),
+            "((the keys, each sealed key's users, the keys in use) of the lease downgraded on a \
+             thread, (an unrelated admission beside it, its time), (no lease held, the prefix \
+             fenced) once it drops on a thread, the same once an exclusive lease drops on a \
+             thread)"
+        );
+    }
+
+    /// An exclusive re-entry counts in its operation as every admission that
+    /// waits, through its downgrade: while the operation holds the exclusive
+    /// lease, or the shared lease it was downgraded to, a carried admission
+    /// fails as a nested one; once that lease drops on a thread of its own a
+    /// carried admission is admitted, and so is the operation's next
+    /// re-entry, exclusive and, once that lease drops on a thread of its
+    /// own, shared. A carried exclusive re-entry beside the operation's
+    /// shared lease fails at once, its cutoff already passed or not, and one
+    /// with no operation scope fails as an admission with none. Nothing is
+    /// held then but the fence, which stands until the value drops.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_counts_in_its_operation_through_its_downgrade() {
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let carried = || {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(carry(async move {
+                gate.admit(Op::Read, keys(&["other.md"]), None)
+                    .await
+                    .map(drop)
+            }))
+        };
+        let nested = "admission in an operation that holds a lease";
+        top_level(async {
+            let lease = fenced
+                .reenter_exclusive(Op::Move, None)
+                .await
+                .expect("admitted");
+            let failed = carried()
+                .await
+                .expect_err("a carried admission beside the exclusive lease fails");
+            assert!(
+                panic_text(failed).contains(nested),
+                "fails as a nested admission beside the exclusive lease"
+            );
+
+            let lease = lease.downgrade();
+            let failed = carried()
+                .await
+                .expect_err("a carried admission beside the downgraded lease fails");
+            assert!(
+                panic_text(failed).contains(nested),
+                "fails as a nested admission beside the downgraded lease"
+            );
+
+            std::thread::spawn(move || drop(lease))
+                .join()
+                .expect("the thread drops the lease");
+            let admitted = carried()
+                .await
+                .expect("a carried admission once the downgraded lease dropped");
+            assert_eq!(
+                admitted,
+                Ok(()),
+                "admitted once the downgraded lease dropped"
+            );
+
+            let again = fenced
+                .reenter_exclusive(Op::Move, None)
+                .await
+                .expect("re-enters exclusive once the downgraded lease dropped");
+            std::thread::spawn(move || drop(again))
+                .join()
+                .expect("the thread drops the exclusive lease");
+            let shared = fenced
+                .reenter(Op::Move, None)
+                .await
+                .expect("re-enters shared once the exclusive lease dropped");
+
+            let start = Instant::now();
+            let reentering = tokio::spawn(carry({
+                let fenced = Arc::clone(&fenced);
+                async move { fenced.reenter_exclusive(Op::Move, None).await.map(drop) }
+            }));
+            let failed = reentering
+                .await
+                .expect_err("a carried exclusive re-entry beside the shared lease fails");
+            assert_eq!(
+                (panic_text(failed).contains(nested), start.elapsed()),
+                (true, Duration::ZERO),
+                "(fails as a nested admission, the time)"
+            );
+
+            // The count is checked before the re-entry looks at its
+            // deadline: a cutoff already passed still fails as nested.
+            let passed = tokio::spawn(carry({
+                let fenced = Arc::clone(&fenced);
+                async move {
+                    fenced
+                        .reenter_exclusive(Op::Move, Some(Instant::now()))
+                        .await
+                        .map(drop)
+                }
+            }));
+            let failed = passed.await.expect_err(
+                "a carried exclusive re-entry past its cutoff beside the shared lease fails",
+            );
+            assert!(
+                panic_text(failed).contains(nested),
+                "fails as a nested admission before it looks at its deadline"
+            );
+            drop(shared);
+        })
+        .await;
+
+        let unscoped = tokio::spawn({
+            let fenced = Arc::clone(&fenced);
+            async move { fenced.reenter_exclusive(Op::Move, None).await.map(drop) }
+        });
+        let failed = unscoped
+            .await
+            .expect_err("an exclusive re-entry with no operation scope fails");
+        assert!(
+            panic_text(failed).contains("ran with no operation scope"),
+            "fails as an admission with none does"
+        );
+
+        let left = (holds_no_lease(&gate), gate.fences().covers("notes/a.md"));
+        drop(fenced);
+        assert_eq!(
+            (left, gate.fences().is_empty()),
+            ((true, true), true),
+            "((no lease held, the prefix fenced) at the end, no fence once the value drops)"
+        );
+    }
+
+    /// An exclusive re-entry dropped while it waits for its next try holds
+    /// nothing: aborted a few ticks in beside another operation's shared
+    /// lease, it leaves nothing held but the fence once that lease drops,
+    /// and the same value re-enters exclusive at once, in one attempt.
+    #[tokio::test(start_paused = true)]
+    async fn an_exclusive_reentry_dropped_while_it_waits_for_its_next_try_holds_nothing() {
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let shared = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .expect("admitted");
+        let reentering = spawn_exclusive(&fenced);
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        let trying = !reentering.is_finished();
+        reentering.abort();
+        let aborted = reentering.await.is_err_and(|error| error.is_cancelled());
+        drop(shared);
+        let dropped = (holds_no_lease(&gate), gate.fences().covers("notes/a.md"));
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let again = top_level(fenced.reenter_exclusive(Op::Move, None))
+            .await
+            .map(drop);
+        let again = (again, start.elapsed(), gate.test_attempts() - before);
+        assert_eq!(
+            (trying, aborted, dropped, again),
+            (true, true, (true, true), (Ok(()), Duration::ZERO, 1)),
+            "(still trying a few ticks in, aborted, (no lease held, the prefix fenced) once the \
+             shared lease drops, (the answer, the time, the attempts) of the next re-entry)"
         );
     }
 }
