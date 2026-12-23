@@ -57,13 +57,21 @@
 // proxy cuts A's socket on that push before forwarding it, and holds the
 // redial's `hello`. A stores its replica copy: X alone, queued as (c1, 1)
 // under its allocator c1, under the protected key and lock `chan:copy:c1`.
-// A then makes two more edits, P and Q, in one task, the redial is let
-// through at once, and A's push carries (c1, 1..3) to the server, which
-// lands them; its echo and `push-ok` are dropped, so A still counts them
-// unconfirmed, and Chrome's renderer is crashed (`Page.crash`) the moment
-// the `push-ok` reaches the proxy, inside the copy's debounce. Before any
-// page reads the copy again the check proves: peer B and the disk hold X, P
-// and Q; the one current copy of the file (read from a page of the proxy's
+// A then makes two more edits, P and Q, in one task, and the redial is let
+// through at once. The proxy holds the push it carries, (c1, 1..3), and the
+// moment it does A's renderer is paused through the debugger
+// (`Debugger.pause`, which fires no page event), still inside the copy's
+// debounce: from then on no timer and no socket handler runs in A, so its
+// copy stays as it was however long the server takes to land the push. The
+// push is released, the server lands it, and Chrome's renderer is crashed
+// (`Page.crash`) while still paused, so A never hears the push confirmed.
+// The pause is the one step that must beat the debounce, and it waits on
+// nothing but the check's own process and the browser; if the copy was
+// still written again with P and Q first, the setup is made again over a
+// fresh file and fresh pages, at most three times in all, each attempt's
+// latencies and outcome in the result, and the leg fails when none leaves
+// the stale copy. Before any page reads the copy again the check proves:
+// peer B and the disk hold X, P and Q; the one current copy of the file (read from a page of the proxy's
 // origin that runs no app script) is A's replica copy with the queue (c1, 1)
 // and X only, and nothing holds or waits for `chan:copy:c1`. A new window of
 // the same origin then opens the file, resumes the copy (T is the seed with
@@ -520,19 +528,25 @@ async function useTheirs({ leg, doc, file, aTab, theirs, mineE, answeredAt }) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
 
-/// Keep my edits asked with an unknown outcome over a stale copy whose edit
-/// the server already holds (see the header).
-async function staleCopyLeg(ctx, legs, dir) {
-  const name = "keep-stale-doubling-history";
-  const proxy = await startDocHoldProxy({ targetUrl: new URL(ctx.serverUrl).origin + "/" });
-  const record = {};
-  const leg = { name, proxy, record, more: [] };
-  legs.push(leg);
-  const doc = `${dir}/${name}-${RUN}.md`;
+/// Attempts at making the stale copy, each over a file and pages of its own;
+/// another is made only when the copy was written again before A's renderer
+/// was paused.
+const STALE_ATTEMPTS = 3;
+
+/// One attempt at the stale copy (see the header): A types X (cut), P and Q
+/// (held with the push that carries them), is paused, the push lands, and A
+/// is crashed. Answers `{ stale: true, ... }` with the file, its texts, peer
+/// B and the copy's id once the precondition holds; `{ stale: false }` only
+/// when the one current copy is A's, written again with P and Q. Anything
+/// else throws.
+async function makeStaleCopy(ctx, leg, dir, attempt) {
+  const { proxy, name } = leg;
+  const facts = { attempt };
+  const doc = `${dir}/${name}-${RUN}-${attempt}.md`;
   const file = join(ctx.workspaceDir, doc);
-  const seed = `stale head ${RUN}\n\nstale tail ${RUN}\n`;
+  const seed = `stale head ${RUN} ${attempt}\n\nstale tail ${RUN} ${attempt}\n`;
   writeFileSync(file, seed);
-  proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
+  proxy.forbid({ id: `no-put-${attempt}`, method: "PUT", route: "fs", path: doc });
   const markX = ` X${RUN}x`;
   const markP = ` P${RUN}p`;
   const markQ = ` Q${RUN}q`;
@@ -545,34 +559,27 @@ async function staleCopyLeg(ctx, legs, dir) {
   lines[2] += markP;
   lines[1] += markQ;
   const theirs = lines.join("\n");
-  record.texts = { mine: { length: mine.length, sha256: sha(mine) }, theirs: { length: theirs.length, sha256: sha(theirs) } };
+  facts.texts = { mine: { length: mine.length, sha256: sha(mine) }, theirs: { length: theirs.length, sha256: sha(theirs) } };
 
   const direct = new URL(ctx.serverUrl);
-  direct.searchParams.set("w", `replica-374-${name}-peer-${RUN}`);
+  direct.searchParams.set("w", `replica-374-${name}-peer-${RUN}-${attempt}`);
   const { page: bPage } = await openReplicaPage(ctx.browser, direct.href);
+  leg.more.push(bPage);
   leg.bPage = bPage;
   const bTab = await openTab(bPage, doc, seed);
-  const { page: aPage, wire: aWire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-${RUN}`));
+  const { page: aPage, wire: aWire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-${RUN}-${attempt}`));
   leg.more.push(aPage);
   Object.assign(leg, { page: aPage, wire: aWire });
   const aTab = await openTab(aPage, doc, seed);
-  record.replica = { a: aTab !== null, b: bTab !== null };
-  check(aTab !== null && bTab !== null, `a page holds the file without a replica hub: ${JSON.stringify(record.replica)}`);
+  facts.replica = { a: aTab !== null, b: bTab !== null };
+  check(aTab !== null && bTab !== null, `a page holds the file without a replica hub: ${JSON.stringify(facts.replica)}`);
   await settled(aPage, doc, aTab, seed, "A saved after its load");
 
-  // X's push is cut before the server sees it; the redial's hello waits.
-  // On that redial, the echo of A's landed push and its push-ok are dropped.
-  const cut = proxy.armFrame({ id: "cut-x-push", path: doc, direction: C2S, type: "push", connection: 1, action: "disconnect", deadlineMs: ARM_DEADLINE });
-  const redial = proxy.armFrame({ id: "hold-redial", path: doc, direction: S2C, type: "hello", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
-  let landed = null;
-  const pushOk = new Promise((resolve) => { landed = resolve; });
-  proxy.armFrame({
-    id: "lose-landed-replies", path: doc, direction: S2C, connection: 2, action: "drop", count: Infinity, deadlineMs: ARM_DEADLINE,
-    match: (frame) => {
-      if (frame?.type === "push-ok") { landed(frame); return true; }
-      return frame?.type === "updates" && Array.isArray(frame.updates) && frame.updates.length > 0;
-    },
-  });
+  // X's push is cut before the server sees it; the redial's hello waits, and
+  // so does the push that redial carries.
+  const cut = proxy.armFrame({ id: `cut-x-push-${attempt}`, path: doc, direction: C2S, type: "push", connection: 1, action: "disconnect", deadlineMs: ARM_DEADLINE });
+  const redial = proxy.armFrame({ id: `hold-redial-${attempt}`, path: doc, direction: S2C, type: "hello", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
+  const landing = proxy.armFrame({ id: `hold-landing-push-${attempt}`, path: doc, direction: C2S, type: "push", connection: 2, action: "hold", deadlineMs: ARM_DEADLINE });
   await insertAt(aPage, doc, 1, markX);
   await cut.waitForHit(1, 10_000).catch(() => { throw new Error("A sent no push for X"); });
   const copy = await until("A's replica copy holding X alone as its allocator's first number", 15_000, async () => {
@@ -583,12 +590,20 @@ async function staleCopyLeg(ctx, legs, dir) {
     return q.length === 1 && q[0].client === c.id && q[0].seq === 1 && countIn(JSON.stringify(c.copy), markX.trim()) === 1 ? c : null;
   }, async () => (await readCopies(aPage, doc)).map((c) => copySummary(c, marks)));
   const copyId = copy.id;
-  record.copyBefore = copySummary(copy, marks);
+  facts.copyBefore = copySummary(copy, marks);
   await redial.waitForHeld(1, 15_000).catch(() => { throw new Error("A dialed no socket after X's push was cut"); });
   check(diskText(file) === seed && (await readEditor(bPage, doc)) === seed, "X reached the server before A's redial");
 
-  // P and Q in one task, then the redial goes through at once, all inside
-  // the copy's debounce: A pushes (c1, 1..3) and the server lands them.
+  // The debugger session that pauses A, made before the edits so the pause
+  // is one command once the push is held.
+  const debug = await aPage.createCDPSession();
+  const paused = [];
+  debug.on("Debugger.paused", ({ reason }) => paused.push({ reason, at: Date.now() }));
+  await debug.send("Debugger.enable");
+
+  // P and Q in one task, then the redial goes through at once. The push it
+  // carries is held, and A's renderer is paused the moment it is, inside the
+  // copy's debounce: from then on no timer and no socket handler runs in A.
   const typed = await aPage.evaluate((wanted, p, q) => {
     const tab = [...document.querySelectorAll(".pane .tab")].find((el) => el.getAttribute("title") === wanted);
     const view = tab?.closest(".pane")?.querySelector(".editor-wrap .editor-tab .cm-content")?.cmTile?.root?.view;
@@ -599,31 +614,29 @@ async function staleCopyLeg(ctx, legs, dir) {
   }, doc, markP, markQ);
   check(typed?.doc === theirs, `A's editor does not hold X, P and Q: ${JSON.stringify(typed && counts(typed.doc))}`);
   redial.release();
-  let timer;
-  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("the server never answered A's push of X, P and Q")), 15_000); });
-  let ok;
-  try {
-    ok = await Promise.race([pushOk, late]);
-  } finally {
-    clearTimeout(timer);
-  }
-  const typedToLanded = Date.now() - typed.at;
-  await crash(aPage);
-  const crashedAt = Date.now();
+  await landing.waitForHeld(1, 15_000).catch(() => { throw new Error("A pushed nothing on its redial"); });
+  const heldAt = Date.now();
+  await debug.send("Debugger.pause");
+  const pausedAt = Date.now();
   const landedPush = aWire.sent(doc, "push").at(-1);
   const landedEntries = entriesOf(landedPush?.frame);
-  record.crash = {
-    typedToLandedMs: typedToLanded, typedToCrashMs: crashedAt - typed.at, pushOkVersion: ok?.version ?? null,
+  facts.crash = {
+    typedToHeldMs: heldAt - typed.at, typedToPauseMs: pausedAt - typed.at,
     landedPush: landedEntries.map((e) => ({ client: e.client === copyId ? "c1" : "other", seq: e.seq })),
   };
   check(landedEntries.length >= 2 && landedEntries.every((e) => e.client === copyId) && landedEntries[0].seq === 1,
-    `A's last push before the crash was not its allocator's run from 1: ${JSON.stringify(record.crash.landedPush)}`);
+    `A's push on its redial was not its allocator's run from 1: ${JSON.stringify(facts.crash.landedPush)}`);
 
-  // The server holds X, P and Q before any page reads the copy again.
+  // The push lands while A is paused: the server holds X, P and Q before A
+  // is crashed and before any page reads the copy again.
+  landing.release();
   await settled(bPage, doc, bTab, theirs, "B holding X, P and Q from A's landed push");
   await until("the disk holding X, P and Q", 30_000, () => diskText(file) === theirs, () => ({ disk: counts(diskText(file)) }));
-  record.serverBefore = { disk: counts(diskText(file)), b: counts(await readEditor(bPage, doc)), diskIsTheirs: diskText(file) === theirs };
-  check(record.serverBefore.disk[markX.trim()] === 1, `the server does not hold X before the copy is read: ${JSON.stringify(record.serverBefore)}`);
+  facts.serverBefore = { disk: counts(diskText(file)), b: counts(await readEditor(bPage, doc)), diskIsTheirs: diskText(file) === theirs };
+  check(facts.serverBefore.disk[markX.trim()] === 1, `the server does not hold X before the copy is read: ${JSON.stringify(facts.serverBefore)}`);
+  facts.crash.typedToCrashMs = Date.now() - typed.at;
+  await crash(aPage);
+  facts.crash.pausedEvents = paused.map((p) => ({ reason: p.reason, afterPauseMs: p.at - pausedAt }));
 
   // The copy the crash left, read from a page of the proxy's origin that
   // runs no app script: X alone at (c1, 1), and its lock free.
@@ -642,15 +655,45 @@ async function staleCopyLeg(ctx, legs, dir) {
     return s.held === 0 && s.pending === 0 ? s : null;
   });
   const left = await readCopies(peek, doc);
-  record.copyAfterCrash = { copies: left.map((c) => copySummary(c, marks)), lock };
+  facts.copyAfterCrash = { copies: left.map((c) => copySummary(c, marks)), lock };
   await peek.close().catch(() => {});
-  const stale = left.length === 1 ? left[0] : null;
-  const staleQueue = stale?.copy?.queue ?? [];
-  check(stale && stale.kind === "replica" && stale.id === copyId && stale.lock === true && staleQueue.length === 1 && staleQueue[0].client === copyId && staleQueue[0].seq === 1,
-    `the crash did not leave the copy from before P and Q (the copy was written again inside ${typedToLanded} ms?): ${JSON.stringify(record.copyAfterCrash)}`);
-  const staleMarks = counts(JSON.stringify(stale.copy));
+  const one = left.length === 1 && left[0].kind === "replica" && left[0].id === copyId && left[0].lock === true ? left[0] : null;
+  const oneQueue = one?.copy?.queue ?? [];
+  const ownRun = oneQueue.length > 0 && oneQueue.every((u, i) => u.client === copyId && u.seq === i + 1);
+  // Written again with P and Q before the pause took: another attempt.
+  if (one && ownRun && oneQueue.length > 1) {
+    facts.outcome = "rewritten";
+    await bPage.close().catch(() => {});
+    return { stale: false, facts };
+  }
+  check(one && ownRun && oneQueue.length === 1,
+    `the crash did not leave A's copy from before P and Q: ${JSON.stringify(facts.copyAfterCrash)}`);
+  const staleMarks = counts(JSON.stringify(one.copy));
   check(staleMarks[markX.trim()] === 1 && staleMarks[markP.trim()] === 0 && staleMarks[markQ.trim()] === 0, `the stale copy holds ${JSON.stringify(staleMarks)}`);
-  check(stale.copy.held?.[copyId]?.minted === 1, `the stale copy's allocator minted ${stale.copy.held?.[copyId]?.minted}, not 1`);
+  check(one.copy.held?.[copyId]?.minted === 1, `the stale copy's allocator minted ${one.copy.held?.[copyId]?.minted}, not 1`);
+  facts.outcome = "stale";
+  return { stale: true, facts, doc, file, mine, theirs, marks, counts, bPage, bTab, copyId };
+}
+
+/// Keep my edits asked with an unknown outcome over a stale copy whose edit
+/// the server already holds (see the header).
+async function staleCopyLeg(ctx, legs, dir) {
+  const name = "keep-stale-doubling-history";
+  const proxy = await startDocHoldProxy({ targetUrl: new URL(ctx.serverUrl).origin + "/" });
+  const record = { attempts: [] };
+  const leg = { name, proxy, record, more: [] };
+  legs.push(leg);
+  let made = null;
+  for (let attempt = 1; attempt <= STALE_ATTEMPTS && made === null; attempt++) {
+    const tried = await makeStaleCopy(ctx, leg, dir, attempt);
+    record.attempts.push(tried.facts);
+    if (tried.stale) made = tried;
+  }
+  check(made !== null, `no attempt of ${STALE_ATTEMPTS} left the copy from before P and Q; each was written again before A's renderer was paused: ${JSON.stringify(record.attempts.map((a) => ({ attempt: a.attempt, crash: a.crash, copies: a.copyAfterCrash?.copies })))}`);
+  const { doc, file, mine, theirs, marks, counts, bPage, bTab, copyId } = made;
+  const [markX, markP, markQ] = marks;
+  const { texts, copyBefore, crash: crashed, serverBefore, copyAfterCrash } = made.facts;
+  Object.assign(record, { staleAttempt: made.facts.attempt, texts, copyBefore, crash: crashed, serverBefore, copyAfterCrash });
 
   // A new window of the origin opens the file and resumes the copy.
   const { page, wire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-after-${RUN}`));
