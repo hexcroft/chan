@@ -729,7 +729,7 @@
   /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the fields its load left on the tab say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
-  /// Whether a move this page asked for is taking the tab's path away. The server's session there says the file is gone before it answers the move, which is no word of a file that went: the file is where the move puts it, and the answer takes the tab there. Until then Save here would create a second file at the path the first one is leaving, so it is not offered; a move that ends with the tab still at the path offers it again.
+  /// Whether a move this page asked for is taking the tab's path away. The server's session there says the file is gone before it answers the move, which is no word of a file that went: the file is where the move puts it, and the answer takes the tab there. Until then Save here would create a second file at the path the first one is leaving, and Find would look for a file whose place the move already names, so neither is offered, by the live banner or by the missing-file state a tab the page marked missing shows; a move that ends with the tab still at the path offers both again.
   const leavingByOwnMove = $derived(pathLeavesByOwnMove(tab.path));
 
   const STILL_IN_TAB = "Your text is still in this tab.";
@@ -2456,7 +2456,7 @@
             <span>Re-open</span>
           </button>
         {/if}
-        <button type="button" onclick={pumped ? findMissingReplica : doFindMissing}>
+        <button type="button" disabled={leavingByOwnMove} onclick={pumped ? findMissingReplica : doFindMissing}>
           <SearchIcon size={15} strokeWidth={1.75} aria-hidden="true" />
           <span>Find</span>
         </button>

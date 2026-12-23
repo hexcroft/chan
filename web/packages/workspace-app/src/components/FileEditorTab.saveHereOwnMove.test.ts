@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A tab a pump holds, while a move this page asked for takes its path away. chan-server renames the file and has the session at the path it left say the file is gone before it answers the move, so the tab's pump stops and keeps its text as for any file that went. The file is where the move put it: until the page has followed the answer, the tab offers no Save here, which would create a second file at the path the first one left, and a Save here asked for anyway creates nothing. A move the page follows takes the tab along, and the missing-file words and actions never show at the path it left. A move that ends with the tab still at its path (it failed, or it did not take that entry) shows them then, and Save here writes there. The missing-file state the page itself gave a tab keeps its other actions through the move and offers Save here again at its end. Mounted, through the real editor, store and tab modules in a page with Web Locks, with the move made by the file operations and answered by hand.
+// A tab a pump holds, while a move this page asked for takes its path away. chan-server renames the file and has the session at the path it left say the file is gone before it answers the move, so the tab's pump stops and keeps its text as for any file that went. The file is where the move put it: until the page has followed the answer, the tab offers no Save here, which would create a second file at the path the first one left, and a Save here asked for anyway creates nothing. A move the page follows takes the tab along, and the missing-file words and actions never show at the path it left. A move that ends with the tab still at its path (it failed, or it did not take that entry) shows them then, and Save here writes there. The missing-file state the page itself gave a tab offers neither Save here nor Find through the move, keeps its other actions, and offers both again at its end. Mounted, through the real editor, store and tab modules in a page with Web Locks, with the move made by the file operations and answered by hand.
 
 import { vi } from "vitest";
 
@@ -342,7 +342,7 @@ describe("a tab the page itself holds missing its file, while this page's own mo
     }],
   ] as const;
 
-  test.each(KINDS)("%s: its missing-file state offers no Save here while the move is out, and offers it again once the move has failed", async (_kind, open) => {
+  test.each(KINDS)("%s: its missing-file state offers neither Save here nor Find while the move is out, and offers both again once the move has failed", async (_kind, open) => {
     await open();
     await settle();
     const before = buttons(".missing-actions");
@@ -356,7 +356,7 @@ describe("a tab the page itself holds missing its file, while this page's own mo
     await move.moving;
     await settle();
 
-    expect({ before: before.includes("Save here"), during, creates, after: buttons(".missing-actions") })
-      .toEqual({ before: true, during: before.filter((label) => label !== "Save here"), creates: [], after: before });
+    expect({ before: before.includes("Save here") && before.includes("Find"), during, creates, after: buttons(".missing-actions") })
+      .toEqual({ before: true, during: before.filter((label) => label !== "Save here" && label !== "Find"), creates: [], after: before });
   });
 });
