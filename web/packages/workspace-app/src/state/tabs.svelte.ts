@@ -10539,9 +10539,13 @@ function missingFragment(content: string): string | null {
   return normalized.length > 80 ? normalized.slice(0, 80) : normalized;
 }
 
+/// How often each file tab was told its file is gone (`markFileMissing`), by tab id. A tab told so again, over the state it had or after its file came back, holds another missing state than the one something asked over before (`saveHereAsked`).
+const missingMarks = new Map<string, number>();
+
 function markFileMissing(t: FileTab): void {
   t.error = null;
   t.loading = false;
+  missingMarks.set(t.id, (missingMarks.get(t.id) ?? 0) + 1);
   t.fileMissing = {
     path: t.path,
     // A pumped tab's text is its hub's alone: its saved text is its load's, which the file may have left long since.
@@ -13573,6 +13577,20 @@ export async function attemptInPlaceReopen(
   return after !== null && (after.tab.fileMissing === null || ended === "failed");
 }
 
+/// What a classic tab's Save here was asked over, to be asked again once its read of the path has answered: the tab the read was made for, or null where the answer is no longer that tab's to take, the file's text and its absence alike. The read takes a round trip or more, and the tab of the same life at the same path (`stillChosenFor`) can be another writer's by then, or missing another file: a load that began since may have installed other text or bound a pump, which is then the tab's one writer; a rename followed since, back to the path included, leaves the tab at the file that rename moved there; and a tab told again that its file is gone was told so of the file as it was then, not as the read found it.
+function saveHereAsked(chosen: FileTab, path: string): () => FileTab | null {
+  const loads = tabLoadVersions.get(chosen.id);
+  const renames = renamesFollowed(chosen.id);
+  const marks = missingMarks.get(chosen.id);
+  return () => {
+    const now = stillChosenFor(chosen, path);
+    if (now === null || pumpedLoad(now)) return null;
+    if (tabLoadVersions.get(now.id) !== loads) return null;
+    if (renamesFollowed(now.id) !== renames) return null;
+    return missingMarks.get(now.id) === marks ? now : null;
+  };
+}
+
 /// Write a missing-file tab's buffer back to its own path: the missing state's
 /// Save here. It reads the path first.
 ///
@@ -13602,6 +13620,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
   notePersonWrite(found.tab.tabLifetimeId);
   const path = found.tab.path;
   let back: FileResponse | null;
+  const asked = saveHereAsked(found.tab, path);
   try {
     back = await api.read(path);
   } catch (e) {
@@ -13611,7 +13630,7 @@ export async function saveMissingTabHere(tabId: string): Promise<void> {
     }
     back = null;
   }
-  const live = stillChosenFor(found.tab, path);
+  const live = asked();
   if (!live || !live.fileMissing || closeRefusesWrite(live)) return;
   if (back !== null) {
     live.fileMissing = null;
