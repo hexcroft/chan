@@ -116,6 +116,7 @@
     activeTerminalTab,
     allPaneTabs,
     cancelPaneMode,
+    classicAutosaveDue,
     classicWriteSuspended,
     closeFind,
     closePane,
@@ -132,8 +133,6 @@
     flushEditsBeforeLeave,
     focusColorForWindow,
     hasAnyTab,
-    isDirty,
-    isDocSavePaused,
     isWindowFullyReadOnly,
     layout,
     openBrowserInActivePane,
@@ -322,16 +321,8 @@
         void t.slidePreview?.open;
         void t.slidePreview?.index;
         void t.slidePreview?.mode;
-        // A tab whose live session holds its save is skipped: the
-        // session saves it. Reading t.doc here re-arms autosave the
-        // moment a session stops holding it (the mirror's write re-runs
-        // this effect for a dirty tab). Unsaved is `isDirty`, not the
-        // buffer against the saved text alone: a session that ended
-        // before the server confirmed its text was written leaves the
-        // tab marked unsaved with the two equal, and this save takes it.
-        // A close that holds the tab's classic writes arms nothing for it;
-        // the read is reactive, so its end re-arms a pending change here.
-        if (bootstrapped && isDirty(t) && !isDocSavePaused(t) && !classicWriteSuspended(t.tabLifetimeId)) {
+        // A tab whose pump or live session holds its save is skipped: that writer saves it (`classicAutosaveDue`). Reading t.doc here re-arms autosave the moment a session stops holding it (the mirror's write re-runs this effect for a dirty tab). Unsaved is `isDirty`, not the buffer against the saved text alone: a session that ended before the server confirmed its text was written leaves the tab marked unsaved with the two equal, and this save takes it. A close that holds the tab's classic writes arms nothing for it; the read is reactive, so its end re-arms a pending change here.
+        if (bootstrapped && classicAutosaveDue(t) && !classicWriteSuspended(t.tabLifetimeId)) {
           scheduleAutosave(node.id, t.id);
         }
       }

@@ -211,7 +211,7 @@
     openTabMenu,
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
-  import { registerFocusProbe, replicaReadingOf, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { registerFocusProbe, replicaReadingOf, replicaSynced, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { notify } from "../state/notify.svelte";
   import { downloadReplicaText, replicaPresence, replicaSaveOutcome } from "../state/docSyncReplica.svelte";
   import type { PumpReading } from "../state/replica/pump";
@@ -600,14 +600,14 @@
   const copyWarning = $derived(copy.needed && copy.failure !== null ? COPY_FAILURE_SENTENCES[copy.failure] : null);
   const recoveryUnavailable = $derived(tab.doc?.firstAttachChoice === true && !copy.proved);
 
+  /// The text the tab knows its file to hold, which an earlier release's entry is compared with. A pumped tab's is the server's text its replica last took, read again as its pump's reading moves: it changes when the server confirms or brings text, never at a keystroke, and is null while the replica holds none. Any other tab's is its saved text.
+  const fileText = $derived.by(() => (replicaReadingOf(tab) === null ? tab.saved : (replicaSynced(tab.id) ?? null)));
   /// An earlier release's entry for this path, decided by its rules.
   let legacyOffer: RecoveryOffer | null = $state(null);
   $effect(() => {
-    // Decided at each disk load and when the stored entry changes or its
-    // writer goes; never at a keystroke, so the person's own edits are
-    // never read as another load's.
-    const saved = tab.saved;
-    if (saved === undefined || tab.loading) return;
+    // Decided at each disk load, when the file's text moves, and when the stored entry changes or its writer goes; never at a keystroke, so the person's own edits are never read as another load's.
+    const saved = fileText;
+    if (saved == null || tab.loading) return;
     return watchRecoveryOffer(tab.path, tab.path, saved, (offer) => {
       legacyOffer = offer;
     });

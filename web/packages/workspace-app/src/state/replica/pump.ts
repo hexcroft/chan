@@ -135,6 +135,8 @@ export interface PumpHost {
   changed(): void;
   /// The live socket's presence. Called inside the pump's turn, so a host records it and acts on it later. A sync exchange's carets are not passed on: no word of a caret that moves or goes follows its reply.
   presence?(p: Presence): void;
+  /// The file as the server last wrote or read it on disk, from a snapshot or a flush frame that names its time: the time, and the size where the frame names one. Never called while the server holds a disk conflict, whose time and size are its last flush's, not the disk's.
+  diskStat?(mtimeNs: string | null, size: number | undefined): void;
   readonly maxEditableBytes: number;
 }
 
@@ -1162,6 +1164,7 @@ class Pump implements ReplicaPump {
       const snap = f as unknown as SnapshotFrame;
       this.#conflict = snap.conflicted;
       this.#conflictDisk = snap.conflicted ? { mtimeNs: snap.conflict_disk_mtime_ns ?? null, side: snap.conflict_disk_side } : null;
+      if (!snap.conflicted) this.#host.diskStat?.(snap.mtime_ns, snap.size);
       this.#presence(conn, { kind: "seed", cursors: snap.cursors.map(peerCursor) });
       // A reset skips the push a sync request carried.
       if (this.#slot?.gen === conn.gen) this.#slot = null;
@@ -1201,6 +1204,8 @@ class Pump implements ReplicaPump {
         if (!isFlushFrame(f)) return this.#invalid(conn);
         if (f.error !== undefined) this.#flushError = f.error;
         else if (!f.dirty) this.#flushError = null;
+        // A flush that failed wrote nothing, and one that names no time names no file.
+        if (f.error === undefined && f.mtime_ns !== undefined && !this.#conflict) this.#host.diskStat?.(f.mtime_ns, f.size);
         if (this.#http?.conn === conn) this.#flushIn(this.#http, f);
         return true;
       case "conflict":

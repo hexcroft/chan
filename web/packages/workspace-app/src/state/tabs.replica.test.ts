@@ -1,12 +1,6 @@
 // @vitest-environment jsdom
 //
-// The tab module's routes for a tab a hub holds: the person's whole-text
-// writes and the person's strip go through the hub, a load that meets input
-// in progress leaves it, a hub tab never becomes a board, a save as a new
-// draft lets it go, and it takes no live session. A legacy tab beside it
-// takes a save's strip, a conflict's answer and a sibling's save as it
-// always has. Each hub's pump dials a fake document socket behind the
-// transport's factory.
+// The tab module's routes for a tab a hub holds: the person's whole-text writes and the person's strip go through the hub, a load that meets input in progress leaves it, a hub tab never becomes a board, a save as a new draft lets it go, and it takes no live session. A legacy tab beside it takes a save's strip, a conflict's answer and a sibling's save as it always has. Each hub's pump dials a fake document socket behind the transport's factory.
 
 import { ChangeSet, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -231,8 +225,7 @@ describe("the person's edit of a hub tab with no view, counted for the tab's lif
 });
 
 describe("the strip a save writes back", () => {
-  // A legacy tab sends the stripped text and takes it once the write lands,
-  // and keeps its text when the write fails.
+  // A legacy tab sends the stripped text and takes it once the write lands, and keeps its text when the write fails.
   test.each([
     ["fails", false],
     ["lands", true],
@@ -388,11 +381,7 @@ describe("a re-open of a missing hub tab as another file", () => {
 });
 
 describe("a Reload over a hub whose view starts composing once the read is out", () => {
-  // The Reload begins over an idle hub whose edit the server has confirmed,
-  // so it reads with the tab read-only; a composition that starts before the
-  // answer still keeps the hub as one live when the Reload began does. Each
-  // text here may not have a hub, so taking it would retire the hub under
-  // the composition.
+  // The Reload begins over an idle hub whose edit the server has confirmed, so it reads with the tab read-only; a composition that starts before the answer still keeps the hub as one live when the Reload began does. Each text here may not have a hub, so taking it would retire the hub under the composition.
   const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
     ["over the hub's budget", "disk text", { max_editable_bytes: 4 }, () => {}],
     ["with a carriage return", "disk\r\ntext", {}, () => {}],

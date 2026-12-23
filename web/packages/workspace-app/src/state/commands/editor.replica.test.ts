@@ -1,10 +1,6 @@
 // @vitest-environment jsdom
 //
-// The editor's Remove trailing whitespace command on a tab a hub holds: it
-// deletes exactly the runs the strip removes, built over the hub's text, so a
-// live preedit beside them stays and nothing is written back over it. On a
-// legacy tab it writes the stripped text as it always has. The hub's pump
-// dials a document socket that is never answered, so nothing leaves its queue.
+// The editor's Remove trailing whitespace command on a tab a hub holds: it deletes exactly the runs the strip removes, built over the hub's text, so a live preedit beside them stays and nothing is written back over it. On a legacy tab it writes the stripped text as it always has. The hub's pump dials a document socket that is never answered, so nothing leaves its queue.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";

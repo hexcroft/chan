@@ -1850,6 +1850,22 @@ describe("Restore of an earlier release's entry in a pumped tab", () => {
     }).toEqual({ offered: 1, text: "restored\n", built: [true], edits: 1, banners: [] });
   });
 
+  // The entry is compared with the text the server holds for the tab, which moves with the pump and not with the tab's saved text: here the tab still holds an edit the server has not confirmed, so nothing has touched its saved text.
+  test("is offered no more once another writer's change makes the server's text the entry's", async () => {
+    plantLegacy("peer hello\n");
+    const target = await pumpedTab({ live: false });
+    expect(pumpFor(TAB), "the load bound a pump").toBeDefined();
+    goLive();
+    await settle();
+    const offered = shown(target).length;
+    await edit("hello\nmine\n");
+
+    await deliver(peer(6, { from: 0, insert: "peer " }, 1));
+
+    expect({ offered, text: hub().text(), saved: readTab(TAB)!.saved, status: replicaReading(TAB)?.status, banners: shown(target) })
+      .toEqual({ offered: 1, text: "peer hello\nmine\n", saved: "hello\n", status: "unsaved", banners: [] });
+  });
+
   test("that the tab cannot number now says why and keeps the offer", async () => {
     plantLegacy("restored\n");
     const target = await pumpedTab();
@@ -1881,6 +1897,22 @@ describe("Restore of another load's copy in a pumped tab", () => {
       lock: false, lineage: [], unverifiedLost: [], text,
     }));
   }
+
+  // The copy is compared with the text the server holds for the tab, and the offers are decided again when that text moves, though the tab still holds an edit the server has not confirmed and no field of the tab has changed.
+  test("is offered no more once another writer's change makes the server's text the copy's", async () => {
+    plantLoose("loose1", "peer hello\n");
+    const target = await pumpedTab({ live: false });
+    expect(pumpFor(TAB), "the load bound a pump").toBeDefined();
+    goLive();
+    await settle();
+    const offered = shown(target).length;
+    await edit("hello\nmine\n");
+
+    await deliver(peer(6, { from: 0, insert: "peer " }, 1));
+
+    expect({ offered, text: hub().text(), saved: readTab(TAB)!.saved, status: replicaReading(TAB)?.status, banners: shown(target) })
+      .toEqual({ offered: 1, text: "peer hello\nmine\n", saved: "hello\n", status: "unsaved", banners: [] });
+  });
 
   test("puts its text in the tab as one built update, counted as one edit of the person's", async () => {
     plantLoose("loose1", "restored\n");

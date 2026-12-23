@@ -1387,6 +1387,16 @@ export function installRecoveryOffers(): () => void {
         }
         untrack(scheduleRefresh);
       });
+      // A pumped tab's loaded text is the server's text its replica last took (`loadedText`), which no field of the tab follows: the offers are decided again when it moves, by its identity, and not at every reading in between (a keystroke moves the reading and leaves it).
+      let synced = new Map<string, unknown>();
+      $effect(() => {
+        trackLifetimeSet();
+        const now = new Map<string, unknown>();
+        for (const { lifetime, tab } of lifetimeTabs()) now.set(lifetime, replicaOf(tab)?.hub.replica().synced);
+        const moved = [...now].some(([lifetime, text]) => synced.get(lifetime) !== text);
+        synced = now;
+        if (moved) untrack(scheduleRefresh);
+      });
     }),
   );
   scheduleRefresh();

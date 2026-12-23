@@ -30,7 +30,7 @@ import { setNotifyHandler } from "./notify.svelte";
 import { RECOVERY_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, isOwnCopyId, pageLockManager } from "./recoveryCopies.svelte";
 import { copyOffers } from "./recoveryOffers.svelte";
-import { replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
+import { pumpBindingOf, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeMissingReplicaTab,
@@ -157,7 +157,8 @@ describe("Close of a pumped tab whose file is gone", () => {
     });
   });
 
-  test("leaves its text to recover when the path opens again in the same window", async () => {
+  // The reopened tab loads the file, and that load's sweep takes the copy the close kept: the text is the tab's again, unconfirmed under its new pump, with nothing left to offer.
+  test("leaves its text to recover when the tab is reopened in the same window", async () => {
     await missing();
     expect(await close()).toBe("closed");
 
@@ -165,9 +166,14 @@ describe("Close of a pumped tab whose file is gone", () => {
     await settle();
     const leaf = layout.nodes["pane-test"] as LeafNode;
     const reopened = leaf.tabs.find((t) => t.kind === "file" && t.path === PATH);
-    const offers = reopened?.kind === "file" ? copyOffers(reopened.tabLifetimeId).map((o) => o.text) : null;
+    const back = reopened?.kind !== "file" ? null : {
+      content: reopened.content,
+      unsaved: replicaReadingOf(reopened)?.status !== "saved",
+      pump: pumpBindingOf(reopened) !== null,
+      offers: copyOffers(reopened.tabLifetimeId).map((o) => o.text),
+    };
 
-    expect(offers).toEqual(["hello!\n"]);
+    expect(back).toEqual({ content: "hello!\n", unsaved: true, pump: true, offers: [] });
   });
 
   test.each([

@@ -1,8 +1,8 @@
-/// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, the classic write gate, close and reload hooks.
+/// The pumps of pumped hubs: what each one runs on (the hub, the document socket and sync route, the close barrier and the resolutions out, recovery copies and spent records, a real clock) and what the tab module asks of them as a live session kind: saves, close and reload hooks.
 ///
 /// A pump exists only for a load that installed a hub (`installTabDoc` in the hub registry): one whose text was eligible, in a page that had not opted out of live sync as the load started. Every member below answers for such a tab alone and defers on every other, so in a page of classic tabs nothing here runs: no pump, no socket, no listener and no timer.
 ///
-/// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as projections for their older readers (the saved text, the save line), never back into the engine. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
+/// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as its save line, for that line's older readers, never back into the engine; the file's time and size a snapshot or a flush names go to the tree's entry. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
 // The document sessions register their live session kind first. Both defer on tabs the other holds, so the order says nothing of who answers.
 import "./docSync.svelte";
@@ -50,15 +50,14 @@ import {
   configureReplicaSync,
   hubFor,
   pumpFor,
-  replicaReading,
   replicaReadingOf,
-  replicaSettled,
   type PumpBinding,
 } from "./tabDocs.svelte";
 import {
   formatSaveErrorLine,
   leavesByOwnMove,
   liveFileTabById,
+  noteSavedStat,
   registerLiveSessionKind,
   renamesFollowed,
   tabSendsNothing,
@@ -156,6 +155,8 @@ function hostFor(binding: PumpBinding, hub: Mirror, renames: number, hooks: { al
     },
     changed: hooks.changed,
     presence: (p) => presenceOf(hub, binding.tabId).hear(p),
+    // The file the server wrote or read is the one at the load's path, whatever tab shows it: the tree's entry takes its time and size.
+    diskStat: (mtimeNs, size) => noteSavedStat(binding.path, mtimeNs, size),
     get maxEditableBytes() {
       return hub.budget;
     },
@@ -560,7 +561,7 @@ function liveTabOfLife(t: FileTab): FileTab | null {
   return now !== null && now.tabLifetimeId === t.tabLifetimeId ? now : null;
 }
 
-/// The tab's own fields follow its pump's reading, outside every view's update: a Save's outcome that no longer stands ends with its line, and a reading that turned saved projects the tab's text onto its saved text, for every reader that still compares the two. Nothing is written back into the engine.
+/// The tab's save line follows its pump's reading, outside every view's update: a Save's outcome that no longer stands ends with its line. Nothing else of the tab is written from the reading, its saved text included, and nothing is written back into the engine.
 function project(tabId: string): void {
   untrack(() => {
     forgetClosedOutcomes();
@@ -569,7 +570,6 @@ function project(tabId: string): void {
     const reading = replicaReadingOf(live);
     const o = outcomes.get(live.tabLifetimeId);
     if (o !== undefined && !outcomeStands(live, o, reading)) endOutcome(live);
-    if (reading?.status === "saved" && live.saved !== live.content) live.saved = live.content;
   });
 }
 
@@ -633,17 +633,9 @@ registerLiveSessionKind({
   readConflictDisk(path: string, disk: ConflictDisk) {
     for (const { binding, pump } of boundPumps()) if (binding.path === path) pump.heardConflictDisk(disk);
   },
-  // True in every state of a pumped hub, whatever its transport: this one answer keeps the classic debounce, autosave, a close's save, the release rearm, sibling mirroring and Save here from writing the text whole.
-  savePaused(tabId: string) {
-    return replicaReading(tabId) !== null;
-  },
-  unflushed(tabId: string) {
-    const reading = replicaReading(tabId);
-    return reading !== null && (replicaSettled(tabId) !== true || reading.flushError !== null);
-  },
-  localUnflushed(tabId: string) {
-    return replicaSettled(tabId) === false;
-  },
+  // Nothing classic asks these of a pumped tab: each classic write, and each question of what a tab holds unsaved, reads the tab's pump first, by its binding and its reading, and stops there.
+  savePaused: () => false,
+  unflushed: () => false,
   fallbackSaved() {},
   // The resolution's answer is the server's: the pump attaches again and the engine takes what the server holds, never the answer's text over T.
   tookDisk(tabId: string) {
@@ -653,11 +645,6 @@ registerLiveSessionKind({
     if (pumpFor(tabId) === undefined) return false;
     reattach(tabId);
     return true;
-  },
-  bufferEnded() {},
-  heldSaveLine(tabId: string) {
-    const live = liveFileTabById(tabId);
-    return live === null ? null : outcomes.get(live.tabLifetimeId)?.held ?? null;
   },
 });
 

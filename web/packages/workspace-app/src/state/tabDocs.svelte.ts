@@ -341,9 +341,9 @@ export function replicaOf(tab: FileTab): { hub: Mirror; load: number } | null {
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : { hub: b.hub, load: b.binding.version };
 }
 
-/// What a file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) finds at `tab`. "kept": a hub holds the tab's text, whose base is the server's word alone, never the tab's fields, so nothing is installed and the caller leaves the tab's text as it is. null: the tab holds no hub and the caller writes the text itself. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`.
-export function reinstallTabDoc(tab: FileTab): "kept" | null {
-  return hubFor(tab.id) === undefined ? null : "kept";
+/// Whether a hub holds `tab`'s text. A file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) asks before it writes the tab's text: a hub's base is the server's word alone, never the tab's fields, so nothing is installed into one and the tab keeps its text. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`.
+export function hubHoldsText(tab: FileTab): boolean {
+  return hubFor(tab.id) !== undefined;
 }
 
 /// The tab is leaving the paths a hub may hold (a save as a new draft): its

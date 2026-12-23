@@ -120,7 +120,7 @@ export type RiskReason =
 /// on a durable socket is the only proof that narrows them; the tab's
 /// unsaved mark is never narrowed. A drawing has no such proof.
 ///
-/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks are projections the pump writes for older readers, and a fresh load's base is no risk.
+/// A tab a pump holds is read from its pump and its only-copy terms alone (`pumpedTabRisks`): its saved text and marks say nothing of it, and a fresh load's base is no risk.
 function reasonsBesideInput(tab: FileTab): RiskReason[] {
   const pumped = pumpedTabRisks(tab);
   if (pumped !== null) return pumped;

@@ -1,16 +1,6 @@
 // @vitest-environment jsdom
 //
-// FileEditorTab on Android Chrome, mounted in the real pane layout over the
-// demo workspace. There the IME writes a composition's commit into the DOM
-// and CodeMirror reads it at its next animation frame. A mode switch, a pane
-// move or a Reload that comes before that frame tears the editor down or
-// makes it read-only, and each must leave the commit in the tab, the hub and
-// the editor that shows the tab next, in a tab with a hub and in one with none.
-// CodeMirror reads the user agent once, when it loads, so the agent is set
-// before anything imports it. The demo speaks no document protocol, so each
-// hub's pump dials a socket of the test's own, answered where a test needs
-// the server to confirm the tab's edits. Every test fails on a logged or
-// thrown error and on a tab body that failed to draw.
+// FileEditorTab on Android Chrome, mounted in the real pane layout over the demo workspace. There the IME writes a composition's commit into the DOM and CodeMirror reads it at its next animation frame. A mode switch, a pane move or a Reload that comes before that frame tears the editor down or makes it read-only, and each must leave the commit in the tab, the hub and the editor that shows the tab next, in a tab with a hub and in one with none. CodeMirror reads the user agent once, when it loads, so the agent is set before anything imports it. The demo speaks no document protocol, so each hub's pump dials a socket of the test's own, answered where a test needs the server to confirm the tab's edits. Every test fails on a logged or thrown error and on a tab body that failed to draw.
 
 import { vi } from "vitest";
 
@@ -406,9 +396,7 @@ describe("a commit the IME wrote before CodeMirror's frame", () => {
     });
   });
 
-  // The Reload's read answers the file's own text, which the cancelled
-  // composition left the tab holding, so nothing of the preedit is left
-  // anywhere, whether the load installs or leaves the tab's own text.
+  // The Reload's read answers the file's own text, which the cancelled composition left the tab holding, so nothing of the preedit is left anywhere, whether the load installs or leaves the tab's own text.
   test("cancelled before a Reload's read returns, leaves the file's text", async () => {
     expect(await endThen("source", "cancel", "a Reload whose read is out")).toEqual({
       hub: "abc", tab: "abc", view: "abc", loadingAfterStep: true, loading: false,

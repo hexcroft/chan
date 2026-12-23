@@ -45,7 +45,7 @@ import { WAKE_COALESCE_MS } from "../wakeGap";
 import type { Mirror } from "./replica/mirror";
 import { queueOf } from "./replica/replica";
 import { onWatchEvent } from "./store.svelte";
-import { pumpFor, reinstallTabDoc, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
+import { hubHoldsText, pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
   closeTab,
@@ -63,6 +63,7 @@ import {
   scheduleAutosave,
   setTabContentByPerson,
   attemptInPlaceReopen,
+  classicAutosaveDue,
 } from "./tabs.svelte";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
@@ -208,7 +209,7 @@ describe("which loads bind a pump", () => {
     const hub = await pumped();
     localStorage.setItem("chan.docsync", "0");
     openView(hub).destroy();
-    const afterOptOutAndRemount = { reading: replicaReading(TAB) !== null, paused: isDocSavePaused(readTab(TAB)!) };
+    const afterOptOutAndRemount = { reading: replicaReading(TAB) !== null, pump: pumpFor(TAB) !== undefined };
 
     await load(TAB, "hello\n");
     const classic = { reading: replicaReading(TAB) !== null, doc: tabDocFor(TAB) };
@@ -224,7 +225,7 @@ describe("which loads bind a pump", () => {
       stillClassic,
       pumpedAgain: { reading: replicaReading(TAB) !== null, newHub: hubOf(TAB) !== hub, pushes: lastDocSocket().pushes().length },
     }).toEqual({
-      afterOptOutAndRemount: { reading: true, paused: true },
+      afterOptOutAndRemount: { reading: true, pump: true },
       classic: { reading: false, doc: "legacy" },
       stillClassic: false,
       pumpedAgain: { reading: true, newHub: true, pushes: 1 },
@@ -416,16 +417,16 @@ describe("a pumped tab takes no whole-text write", () => {
   });
 
   // Only a load installs into a hub: its base is the server's word, never the tab's fields.
-  test("a file's text that is not a load's is told a hub keeps the tab's text, and leaves the hub, its pump and the tab's fields as they are", async () => {
+  test("a file's text that is not a load's is told a hub holds the tab's text, which leaves the hub, its pump and the tab's fields as they are", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
     const pump = pumpFor(TAB);
     const client = hub.replica().clientId;
 
-    const end = reinstallTabDoc(readTab(TAB)!);
+    const held = hubHoldsText(readTab(TAB)!);
 
-    expect({ end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
-      .toEqual({ end: "kept", text: "hello\n", content: "hello\n", client, pump: true });
+    expect({ held, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
+      .toEqual({ held: true, text: "hello\n", content: "hello\n", client, pump: true });
   });
 
   // A reseed the hub refused let its pump go and left it holding the tab: its base is still the server's word, never the tab's fields.
@@ -437,10 +438,10 @@ describe("a pumped tab takes no whole-text write", () => {
     await load(TAB, "disk text\n");
     const unbound = { hub: tabDocFor(TAB) === hub, pump: pumpFor(TAB) === undefined };
 
-    const end = reinstallTabDoc(readTab(TAB)!);
+    const held = hubHoldsText(readTab(TAB)!);
 
-    expect({ unbound, end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
-      .toEqual({ unbound: { hub: true, pump: true }, end: "kept", text: "hello\n", content: "hello\n", client });
+    expect({ unbound, held, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
+      .toEqual({ unbound: { hub: true, pump: true }, held: true, text: "hello\n", content: "hello\n", client });
   });
 
   // A guard: in a page opted out of live sync the classic save path is as it was.
@@ -530,33 +531,44 @@ describe("the tab's unsaved state is the pump's reading", () => {
     });
   });
 
-  test("the live session hooks read the pump: unconfirmed edits, and a disk write the server failed", async () => {
+  /// What the tab reads of its text now: unsaved or not by its pump, and what the classic save path's own questions answer for it.
+  function read() {
+    const t = readTab(TAB)!;
+    return { unsaved: holdsUnsavedText(t), paused: isDocSavePaused(t), local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+  }
+
+  test("unconfirmed edits and a disk write the server failed read unsaved from the pump alone: the classic save path's questions answer nothing for the tab", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
     await edit("hello!\n");
-    const queued = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    const queued = read();
     land();
     await turns();
-    const landed = { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) };
+    const landed = read();
     syncAnswers([hello(), resume(2, L1), flushFrame(true, "EIO")]);
     await saveTab(readTab(TAB)!);
 
-    expect({ queued, landed, failed: { local: isLocalUnflushed(TAB), disk: isDocUnflushed(TAB) } }).toEqual({
-      queued: { local: true, disk: true },
-      landed: { local: false, disk: false },
-      failed: { local: false, disk: true },
+    const classic = { paused: false, local: false, disk: false };
+    expect({ queued, landed, failed: read() }).toEqual({
+      queued: { unsaved: true, ...classic },
+      landed: { unsaved: false, ...classic },
+      failed: { unsaved: true, ...classic },
     });
   });
 
-  test("a reading that turns saved projects the tab's text onto its saved text", async () => {
+  test("a reading that turns saved leaves the tab's saved text as its load left it, and the tab reads saved all the same", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
     await edit("hello!\n");
-    const before = readTab(TAB)!.saved;
+    const before = { saved: readTab(TAB)!.saved, unsaved: holdsUnsavedText(readTab(TAB)!) };
     land();
     await turns();
+    const t = readTab(TAB)!;
 
-    expect({ before, after: readTab(TAB)!.saved }).toEqual({ before: "hello\n", after: "hello!\n" });
+    expect({ before, after: { saved: t.saved, content: t.content, unsaved: holdsUnsavedText(t), dirty: isDirty(t) } }).toEqual({
+      before: { saved: "hello\n", unsaved: true },
+      after: { saved: "hello\n", content: "hello!\n", unsaved: false, dirty: false },
+    });
   });
 });
 
@@ -573,9 +585,9 @@ describe("a pumped tab that leaves its path", () => {
       stop: replicaReading(TAB)?.stop,
       unsaved: holdsUnsavedText(readTab(TAB)!),
       closed: s.closed,
-      paused: isDocSavePaused(readTab(TAB)!),
+      autosaves: classicAutosaveDue(readTab(TAB)!),
       sockets: docSockets.length,
-    }).toEqual({ stop: "moved", unsaved: true, closed: true, paused: true, sockets: 1 });
+    }).toEqual({ stop: "moved", unsaved: true, closed: true, autosaves: false, sockets: 1 });
   });
 });
 

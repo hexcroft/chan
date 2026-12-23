@@ -1,17 +1,6 @@
 // @vitest-environment jsdom
 //
-// FileEditorTab over a tab whose text a hub holds, mounted in the real pane
-// layout over the demo workspace: the first load mounts one editor once the
-// read has installed, a reload of the same hub keeps its view, a change
-// between a hub and none remounts the editor once and keeps the caret and
-// the focus where they were, moves and modes keep the hub's text, caret and
-// queue, and the table, Restore and a rename to a drawing write through the
-// hub. The demo speaks no document protocol, so each hub's pump dials a
-// socket of the test's own, and a test that needs the server's word (an
-// edit confirmed, a Save answered) gives it. Every test fails on a logged or
-// thrown error and on a tab body that failed to draw, so a write from a
-// derived or a template expression, which the Svelte development build
-// throws, turns it red.
+// FileEditorTab over a tab whose text a hub holds, mounted in the real pane layout over the demo workspace: the first load mounts one editor once the read has installed, a reload of the same hub keeps its view, a change between a hub and none remounts the editor once and keeps the caret and the focus where they were, moves and modes keep the hub's text, caret and queue, and the table, Restore and a rename to a drawing write through the hub. The demo speaks no document protocol, so each hub's pump dials a socket of the test's own, and a test that needs the server's word (an edit confirmed, a Save answered) gives it. Every test fails on a logged or thrown error and on a tab body that failed to draw, so a write from a derived or a template expression, which the Svelte development build throws, turns it red.
 
 import { undo } from "@codemirror/commands";
 import { ChangeSet, EditorState, Text } from "@codemirror/state";
@@ -521,14 +510,6 @@ describe("the first load", () => {
 describe("a later load of a tab with no entry", () => {
   /// Each case: how a tab comes to show text with no entry, answering its id.
   const ways = [
-    ["a reopened tab, whose closed buffer is replayed with no read", async (): Promise<string> => {
-      const id = await open(PATH, { mode: "source" });
-      await closeTab(PANE, id);
-      await settle();
-      expect(reopenClosedTab()).toBe(true);
-      await settle();
-      return id;
-    }],
     ["a tab whose first read failed and kept the text it held", async (): Promise<string> => {
       // The tab holds text as its first load starts, as a restored one does.
       resetLayout([fileTab({ id: "held-tab", path: PATH, mode: "source", content: TEXT, saved: TEXT, loading: true })]);
@@ -717,7 +698,9 @@ describe("a caret asked for before the first load ends", () => {
     });
   });
 
-  test("a closed tab reopened while its reload reads, sent a caret command and then a mode toggle: the editor opens at the caret the toggle mapped", async () => {
+  // A classic tab's reopen replays the text its close kept, which the toggle maps the caret over while the new load reads. A pumped tab's reopen holds no text until its load installs, as a first open does.
+  test("a closed classic tab reopened while its reload reads, sent a caret command and then a mode toggle: the editor opens at the caret the toggle mapped", async () => {
+    localStorage.setItem("chan.docsync", "0");
     disk.write(PATH, IMAGE);
     const target = await mountLayout();
     const id = await open(PATH, { mode: "wysiwyg" });
@@ -739,7 +722,8 @@ describe("a caret asked for before the first load ends", () => {
     await settle();
     await frames();
 
-    expect({ reopened, gated, head: hubView(id).state.selection.main.head, caret: live(id).caret, command: live(id).caretCommand ?? null }).toEqual({
+    expect({ doc: tabDocFor(id), reopened, gated, head: onlyView(target).state.selection.main.head, caret: live(id).caret, command: live(id).caretCommand ?? null }).toEqual({
+      doc: "legacy",
       reopened: { content: IMAGE, loading: true },
       gated: { mode: "source", caret: { from: 5, to: 5 }, editors: 0 },
       head: 5, caret: { from: 5, to: 5 }, command: null,

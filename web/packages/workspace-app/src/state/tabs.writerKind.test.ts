@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
-import { answer, blank, goLive, installDocSockets, land, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -27,7 +27,6 @@ import {
   forgetFileChecksForTests,
   holdsOnlyCopyText,
   holdsUnsavedText,
-  isDocSavePaused,
   rekeyTabsForRename,
   reloadTabFromDisk,
   reopenClosedTab,
@@ -605,13 +604,41 @@ describe("the watcher's word on a pumped tab's file", () => {
 });
 
 describe("Reopen closed tab of a pumped tab", () => {
-  test("closed with an edit the server had not confirmed holds every classic write of its text", async () => {
+  /// The reopened tab as the reopen leaves it, before its load's read answers.
+  function atReopen() {
+    const t = readTab(TAB)!;
+    return { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, loading: t.loading, pump: pumpFor(TAB) !== undefined };
+  }
+
+  /// Every whole-text write and every exchange on the sync route from here on.
+  function writers() {
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" } as FileWriteResponse);
+    const sync = vi.spyOn(api, "docSync").mockResolvedValue({ status: 503, body: null });
+    return { writes: () => write.mock.calls.length, flushes: () => sync.mock.calls.map((call) => (call[0] as { flush?: boolean }).flush) };
+  }
+
+  test.each([
+    ["an edit the server had not confirmed", false],
+    ["its edits confirmed", true],
+  ])("closed with %s comes back as a tab opened to load, with none of the closed tab's text or tokens, and its load binds a pump: its saves go out by that pump, never as a whole-text write", async (_what, confirmed) => {
     await pumpedTab();
     await edit("hello!\n");
+    if (confirmed) {
+      land();
+      await settle();
+    }
     await closeTab("pane-test", TAB, { force: true });
+    const before = docSockets.length;
+    vi.spyOn(api, "readStream").mockResolvedValue(answer(PATH, confirmed ? "hello!\n" : "hello\n"));
+
     expect(reopenClosedTab()).toBe(true);
+    const reopened = atReopen();
     await settle();
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" } as FileWriteResponse);
+    const loaded = { content: readTab(TAB)!.content, pump: pumpFor(TAB) !== undefined, dialed: docSockets.length - before };
+    goLive(lastDocSocket(), 1);
+    const out = writers();
+    await edit(confirmed ? "hello!!\n" : "hello?\n");
+    const pushes = lastDocSocket().pushes().length;
     await saveTab(readTab(TAB)!);
     scheduleAutosave("pane-test", TAB);
     await vi.advanceTimersByTimeAsync(2_000);
@@ -619,21 +646,48 @@ describe("Reopen closed tab of a pumped tab", () => {
     const saved = await saveTabEdits(readTab(TAB)!);
     await settle();
 
-    expect({ content: readTab(TAB)!.content, paused: isDocSavePaused(readTab(TAB)!), unsaved: holdsUnsavedText(readTab(TAB)!), saved, writes: write.mock.calls.length })
-      .toEqual({ content: "hello!\n", paused: true, unsaved: true, saved: false, writes: 0 });
+    expect({ reopened, loaded, pushes, saved, writes: out.writes(), flushes: out.flushes() }).toEqual({
+      reopened: { content: "", saved: "", token: null, loading: true, pump: false },
+      loaded: { content: confirmed ? "hello!\n" : "hello\n", pump: true, dialed: 1 },
+      pushes: 1,
+      saved: false,
+      writes: 0,
+      // The explicit Save and the save of the tab's edits each ask the pump; the autosave timer asks nothing.
+      flushes: [true, true],
+    });
   });
 
-  test("closed with an edit and its undo the server had not confirmed comes back unsaved over its own saved text", async () => {
+  test("comes back with nothing a load or a writer left on the closed tab, and with what it showed", async () => {
     await pumpedTab();
-    await edit("hello!\n");
-    await edit("hello\n");
+    Object.assign(readTab(TAB)!, {
+      savedMtime: 5, authorityVersion: 7, authorityEpoch: "e7", diskConflicted: true, diskConflictMtimeNs: "9", diskConflictSide: "side@9",
+      loadProgress: { loadedBytes: 3, totalBytes: 6 }, error: "an error", saveError: "a save line", unresolvedLivePush: true, unresolvedLiveSave: true,
+      refusedUnwritten: true, createOnly: true, fileMissing: { path: PATH, fragment: null }, lastLivePushText: "pushed", pushesLeftBehind: [{ path: "notes/old.md", text: "left" }],
+      mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true,
+    });
     await closeTab("pane-test", TAB, { force: true });
-    expect(reopenClosedTab()).toBe(true);
-    await settle();
-    const t = readTab(TAB)!;
+    // The reopen's read never answers here: the tab is read as the reopen leaves it.
+    vi.spyOn(api, "readStream").mockReturnValue(new Promise(() => {}));
 
-    expect({ content: t.content, saved: t.saved, unsaved: holdsUnsavedText(t), paused: isDocSavePaused(t) })
-      .toEqual({ content: "hello\n", saved: "hello\n", unsaved: true, paused: true });
+    expect(reopenClosedTab()).toBe(true);
+
+    const t = readTab(TAB)!;
+    expect({
+      content: t.content, saved: t.saved, savedMtime: t.savedMtime, savedMtimeNs: t.savedMtimeNs ?? null, authorityVersion: t.authorityVersion ?? null,
+      authorityEpoch: t.authorityEpoch ?? null, diskConflicted: t.diskConflicted ?? false, diskConflictMtimeNs: t.diskConflictMtimeNs, diskConflictSide: t.diskConflictSide,
+      loading: t.loading, loadProgress: t.loadProgress, error: t.error, saveError: t.saveError ?? null, unresolvedLivePush: t.unresolvedLivePush ?? false,
+      unresolvedLiveSave: t.unresolvedLiveSave ?? false, refusedUnwritten: t.refusedUnwritten ?? false, createOnly: t.createOnly ?? false, fileMissing: t.fileMissing,
+      lastLivePushText: t.lastLivePushText, pushesLeftBehind: t.pushesLeftBehind,
+      shown: { path: t.path, mode: t.mode, caret: t.caret, readMode: t.readMode },
+    }).toEqual({
+      content: "", saved: "", savedMtime: null, savedMtimeNs: null, authorityVersion: null,
+      authorityEpoch: null, diskConflicted: false, diskConflictMtimeNs: undefined, diskConflictSide: undefined,
+      // The load the reopen started is reading.
+      loading: true, loadProgress: { loadedBytes: 0, totalBytes: null }, error: null, saveError: null, unresolvedLivePush: false,
+      unresolvedLiveSave: false, refusedUnwritten: false, createOnly: false, fileMissing: null,
+      lastLivePushText: undefined, pushesLeftBehind: undefined,
+      shown: { path: PATH, mode: "wysiwyg", caret: { from: 2, to: 4 }, readMode: true },
+    });
   });
 
   test("whose last Save's answer was lost comes back without that Save's line", async () => {
@@ -663,15 +717,4 @@ describe("Reopen closed tab of a pumped tab", () => {
     expect(readTab(TAB)!.saveError).toBe("the save request failed (disk on fire)");
   });
 
-  test("closed with its edits confirmed comes back with its classic writes open (control)", async () => {
-    await pumpedTab();
-    await edit("hello!\n");
-    land();
-    await settle();
-    await closeTab("pane-test", TAB, { force: true });
-    expect(reopenClosedTab()).toBe(true);
-    await settle();
-
-    expect({ paused: isDocSavePaused(readTab(TAB)!), content: readTab(TAB)!.content }).toEqual({ paused: false, content: "hello!\n" });
-  });
 });

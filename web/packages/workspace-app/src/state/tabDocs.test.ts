@@ -1,11 +1,6 @@
 // @vitest-environment jsdom
 //
-// The registry of the hubs that hold tabs' text: which loads give a tab a
-// hub, what an install does with the entry it finds, what a load that
-// installs nothing leaves, where a hub's publications land, when an entry
-// goes and what its readers then see, and what the browser checks' probes
-// read. Loads run through the tab module with the read stubbed, and each
-// hub's pump dials a fake document socket behind the transport's factory.
+// The registry of the hubs that hold tabs' text: which loads give a tab a hub, what an install does with the entry it finds, what a load that installs nothing leaves, where a hub's publications land, when an entry goes and what its readers then see, and what the browser checks' probes read. Loads run through the tab module with the read stubbed, and each hub's pump dials a fake document socket behind the transport's factory.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
