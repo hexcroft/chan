@@ -40,7 +40,7 @@ import {
   isDirty,
   openTerminalInActivePane,
   saveDraftTabToWorkspace,
-  saveTab,
+  saveTabByPerson,
   saveTabEdits,
   setTabHighlightTrailingWhitespace,
   setTabInspectorOpen,
@@ -554,10 +554,17 @@ registerCommands([
     keywords: ["write", "disk", "store"],
     available: (ctx) => onSurface(ctx, "file") && activeWritableFile() !== null,
     unavailableReason: () => "Needs a writable file",
-    // The tab is read again at the run: one closed or turned read-only since the launcher listed the command is not written.
+    // The tab is read again at the run: one closed or turned read-only since the launcher listed the command is not written. Its mounted editor commits the input it buffers first (a board's stroke waits out a debounce), so the Save writes what the person sees; a commit that throws saves nothing, as the text would lack that input, and says so. A failed write is said on the tab's save line (`saveTabByPerson`).
     run: () => {
       const tab = activeWritableFile();
-      if (tab !== null) void saveTab(tab);
+      if (tab === null) return;
+      try {
+        flushTabEdits([tab]);
+      } catch (err) {
+        notify(`${tabLabel(tab)} was not saved because its editor could not commit its input (${(err as Error).message}).`);
+        return;
+      }
+      void saveTabByPerson(tab);
     },
   },
   {

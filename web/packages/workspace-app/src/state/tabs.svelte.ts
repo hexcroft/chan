@@ -13072,6 +13072,21 @@ export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
 }
 
+/// The person's Save of `t` from a gesture nothing awaits (`app.file.save`): a classic write that fails says why on the tab's save line (`sayClassicSaveFailure`), as an autosave's does, and nothing is thrown, since no caller is left to hear it. The write takes a round trip or more, so its failure is said only to the tab it was asked of: the same life at the same path, holding the buffer of the same load and of no resolution's answer since. A tab closed, reopened, moved, reloaded or given the disk's text meanwhile holds other text than the write carried, and its save line is left as it is.
+export async function saveTabByPerson(t: FileTab): Promise<void> {
+  const path = t.path;
+  const installed = tabInstalledLoads.get(t.id);
+  const replaced = tabBufferReplacements.get(t.id);
+  try {
+    await saveTab(t);
+  } catch (e) {
+    const live = tabOfLife(t);
+    if (live === null || live.path !== path) return;
+    if (tabInstalledLoads.get(live.id) !== installed || tabBufferReplacements.get(live.id) !== replaced) return;
+    sayClassicSaveFailure(live, e);
+  }
+}
+
 /// The strip of trailing whitespace a person's Save of a pumped tab makes where their setting asks for it, run by the pump's delegate in the turn the pump takes the Save (`DocSaveDelegate`): one edit of the person's that the Save's own exchange carries and flushes. Made any earlier, the pump's own push would send it ahead of the Save, which could then only learn whether it landed.
 ///
 /// It strips only while the tab of `t`'s life takes the person's edits as its pump's: loaded, not read only, not shown missing its file, with no close holding its writes, and a pump that has not stopped, found the file gone or left it unchecked, and asks no question. Anywhere else the strip would be an edit the pump may never send, one that answers the question unasked, or one a reload that is reading or a close that holds the tab would meet as the person's unconfirmed edit; the Save goes on without it, as it does where the strip is refused over a live preedit.
