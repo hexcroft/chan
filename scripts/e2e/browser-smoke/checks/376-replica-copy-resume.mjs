@@ -75,8 +75,12 @@ const SPENT_PREFIX = "chan:recovery-spent:";
 const RESTORE = "Restore copy (may overwrite others' edits)";
 const KEEP_MINE = "Keep my edits";
 // From FileEditorTab.svelte: the wait behind another window's hold, and the
-// seven-day copy of the text a question's answer did not choose.
+// seven-day copy of the text a question's answer did not choose. A thawed
+// holder that finds its copy taken first says it waits on the owner of the
+// name it attaches under, then on the copy's hold: either is its wait.
 const SUSPENDED = "Another window of this browser still holds some of this tab's earlier edits";
+const AWAITING = "Sending this tab's edits waits until another window of this browser lets go of them";
+const isWait = (x) => x.kind === "banner" && (x.text.startsWith(SUSPENDED) || x.text.startsWith(AWAITING));
 const NOT_CHOSEN = "This is the text you did not choose";
 const ARM_MS = 180_000;
 /// The pump redials a socket that stays silent this long after a push.
@@ -753,7 +757,7 @@ async function stealLeg(ctx, record, mode, out) {
         await waitSettled(a, doc, withMark, "the holder settled with no question");
         const seen = await readPrompts(a.page);
         out.prompts = seen;
-        check(seen.every((x) => x.kind === "banner" && x.text.startsWith(SUSPENDED)),
+        check(seen.every(isWait),
           `the holder showed more than its wait though the server held its text: ${JSON.stringify(seen)}`);
       } else {
         const asking = await until("the holder's unknown-outcome question", 30_000, async () => {
@@ -773,7 +777,7 @@ async function stealLeg(ctx, record, mode, out) {
         await waitSettled(a, doc, withMark, "the holder settled after its answer");
         const seen = await readPrompts(a.page);
         out.prompts = seen;
-        check(seen.every((x) => x.kind === "question" || x.text.startsWith(SUSPENDED) || x.text.startsWith(NOT_CHOSEN)),
+        check(seen.every((x) => x.kind === "question" || isWait(x) || x.text.startsWith(NOT_CHOSEN)),
           `the holder showed more than its wait, its question and the copy of the text not chosen: ${JSON.stringify(seen)}`);
         check(seen.filter((x) => x.buttons?.includes(RESTORE)).every((x) => x.text.startsWith(NOT_CHOSEN)), "the holder offered a recovery copy of its own edits");
       }
