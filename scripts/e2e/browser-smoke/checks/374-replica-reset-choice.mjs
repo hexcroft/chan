@@ -29,7 +29,10 @@
 // second marker typed while asking must land in the tab text, the queue
 // must stay empty, and no push may leave A while it asks: no socket `push`
 // frame and no `POST /api/doc/sync` carrying one (the page's own record of
-// each sync body, checked against the proxy's count of sync requests).
+// each sync body, checked against the proxy's count of sync requests). That
+// window opens when the proxy drops A's marker push, before the silence
+// redial whose reset opens the question, so a push sent as the question
+// opens, before the check first sees it, still counts.
 //
 // Keep my edits (same line): the tab's text T, both markers and nothing of
 // B's, is published once: B and the disk end with exactly T, and the text
@@ -267,6 +270,32 @@ async function assertNoSyncPush(proxy, syncs, doc, mark, label) {
   return out;
 }
 
+/// Where a quiet window starts: the last entry of the proxy's trace, its
+/// sync records of `doc` and the page's own sync rows, as they stand now.
+export function quietMark(proxy, syncs, doc) {
+  return { seq: proxy.trace().at(-1)?.seq ?? 0, ...syncMark(proxy, syncs, doc) };
+}
+
+/// Nothing of `doc` was pushed since `mark`: no socket `push` frame in the
+/// proxy's trace and no sync request carrying one (`assertNoSyncPush`).
+export async function assertNothingSent(proxy, syncs, doc, mark, label) {
+  const pushes = proxy.trace().filter((e) => e.seq > mark.seq && e.event === "frame" && e.direction === C2S && e.type === "push" && e.path === doc).length;
+  check(pushes === 0, `${label}: ${pushes} socket push(es)`);
+  return { pushes, syncs: await assertNoSyncPush(proxy, syncs, doc, mark, label) };
+}
+
+/// A reset question's window: once `dropped` answers (the proxy dropped the
+/// tab's own push, the last thing it may send), the window is marked, and
+/// only then is the question awaited (`ask`). The silence redial whose reset
+/// opens the question comes after the mark, so whatever the tab sends as the
+/// question opens, before the first poll sees it, falls inside the window.
+export async function awaitQuestion({ proxy, syncs, doc, dropped, ask }) {
+  await dropped();
+  const mark = quietMark(proxy, syncs, doc);
+  const asked = await ask();
+  return { asked, mark };
+}
+
 /// The current recovery copies of `path` in the page's storage (format 2):
 /// those no stored copy names in `preds` at their generation and no later
 /// generation of their history replaced.
@@ -393,20 +422,23 @@ async function askLeg(ctx, legs, dir, name, setupName, answer) {
 
   // A hears nothing more on its socket, and its next push never arrives.
   proxy.armFrame({ id: "mute-a", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity, deadlineMs: ARM_DEADLINE });
-  proxy.armFrame({ id: "drop-a-push", path: doc, direction: C2S, type: "push", connection: 1, action: "drop", deadlineMs: ARM_DEADLINE });
+  const dropPush = proxy.armFrame({ id: "drop-a-push", path: doc, direction: C2S, type: "push", connection: 1, action: "drop", deadlineMs: ARM_DEADLINE });
   const { theirs, gone } = await setup.change({ bPage, doc, file, bTab, seed });
   const markA = ` A${RUN}a`;
   const mine = withFirstLine(seed, markA);
   await insertAt(page, doc, 1, markA);
 
   // The quiet socket goes after 4 s; the reattach is answered by a snapshot.
-  const asked = await until("A asks which text to keep", 30_000, async () => {
-    const hub = aTab ? hubOf(await readHubs(page), aTab) : null;
-    const banner = await readBanner(page, doc);
-    return hub?.question && banner ? { question: hub.question, banner } : null;
-  }, async () => ({ hub: aTab ? hubOf(await readHubs(page), aTab)?.question ?? null : "no hub", banner: await readBanner(page, doc), received: wire.received(doc).map((f) => f.type) }));
-  const askedSeq = proxy.trace().at(-1).seq;
-  const askedSyncs = syncMark(proxy, leg.syncs, doc);
+  // The asking window starts at the drop of A's push, before that reset.
+  const { asked, mark: quiet } = await awaitQuestion({
+    proxy, syncs: leg.syncs, doc,
+    dropped: () => dropPush.waitForHit(1, 10_000).catch(() => { throw new Error("A sent no push for its marker"); }),
+    ask: () => until("A asks which text to keep", 30_000, async () => {
+      const hub = aTab ? hubOf(await readHubs(page), aTab) : null;
+      const banner = await readBanner(page, doc);
+      return hub?.question && banner ? { question: hub.question, banner } : null;
+    }, async () => ({ hub: aTab ? hubOf(await readHubs(page), aTab)?.question ?? null : "no hub", banner: await readBanner(page, doc), received: wire.received(doc).map((f) => f.type) })),
+  });
   const snapshot = wire.received(doc, "snapshot").at(-1)?.frame ?? null;
   record.question = {
     ...asked.question, buttons: asked.banner.buttons, otherIsTheirs: asked.banner.other === theirs,
@@ -426,10 +458,9 @@ async function askLeg(ctx, legs, dir, name, setupName, answer) {
     const hub = hubOf(await readHubs(page), aTab);
     return hub?.question && hub.text === mineE && hub.queue.length === 0 && (await readEditor(page, doc)) === mineE;
   }, async () => ({ hub: hubOf(await readHubs(page), aTab), editorIsMine: (await readEditor(page, doc)) === mineE }));
-  const whileAsking = proxy.trace().filter((e) => e.seq > askedSeq && e.event === "frame" && e.direction === C2S && e.type === "push").length;
-  record.pushesWhileAsking = whileAsking;
-  check(whileAsking === 0, `A sent ${whileAsking} push(es) while asking`);
-  record.syncsWhileAsking = await assertNoSyncPush(proxy, leg.syncs, doc, askedSyncs, "while asking");
+  const whileAsking = await assertNothingSent(proxy, leg.syncs, doc, quiet, "while asking");
+  record.pushesWhileAsking = whileAsking.pushes;
+  record.syncsWhileAsking = whileAsking.syncs;
 
   const answeredAt = Date.now();
   if (answer === "mine") await keepMine({ leg, doc, file, aTab, bTab, theirs, gone, mineE, markA, markE, answeredAt });
@@ -699,8 +730,7 @@ async function staleCopyLeg(ctx, legs, dir) {
   const { page, wire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-374-${name}-after-${RUN}`));
   Object.assign(leg, { page, wire });
   leg.syncs = await watchSyncs(page);
-  const openedSeq = proxy.trace().at(-1).seq;
-  const openedSyncs = syncMark(proxy, leg.syncs, doc);
+  const opened = quietMark(proxy, leg.syncs, doc);
   const sTab = await openTab(page, doc, mine);
   check(sTab !== null, "the new window holds the copy's text without a hub");
   const asked = await until("the new window asking which text to keep", 30_000, async () => {
@@ -733,10 +763,9 @@ async function staleCopyLeg(ctx, legs, dir) {
 
   // Nothing goes out while it asks.
   await sleep(1_000);
-  const asking = proxy.trace().filter((e) => e.seq > openedSeq && e.event === "frame" && e.direction === C2S && e.type === "push").length;
-  record.pushesWhileAsking = asking;
-  check(asking === 0, `the new window sent ${asking} push(es) before the answer`);
-  record.syncsWhileAsking = await assertNoSyncPush(proxy, leg.syncs, doc, openedSyncs, "before the answer");
+  const asking = await assertNothingSent(proxy, leg.syncs, doc, opened, "the new window before the answer");
+  record.pushesWhileAsking = asking.pushes;
+  record.syncsWhileAsking = asking.syncs;
 
   // Keep my edits: exactly T, under a fresh id.
   const answeredAt = Date.now();
