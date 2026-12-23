@@ -1,5 +1,6 @@
 import { clientHolder, onClientDetached } from "../api/clientSession";
 import { api } from "../api/client";
+import { reloadWindow } from "../api/desktop";
 import { request } from "../api/transport";
 import { notify } from "./notify.svelte";
 
@@ -60,11 +61,16 @@ export async function answerClientIdentification(accept: boolean): Promise<void>
   }
 }
 
+/// Resume this page's client session and reload into it. The reload goes
+/// through `reloadWindow()`, so the page's edits are kept for its next load
+/// and a desktop or phone app is asked first; a page the app kept can ask
+/// again.
 export async function reconnectClient(): Promise<void> {
   clientSession.busy = true;
   try {
     await request("POST", "/api/session/resume", { holder: clientHolder() });
-    window.location.reload();
+    await reloadWindow();
+    clientSession.busy = false;
   } catch (error) {
     notify(`session reconnect: ${(error as Error).message}`);
     clientSession.busy = false;

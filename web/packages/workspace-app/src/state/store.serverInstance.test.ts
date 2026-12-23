@@ -9,22 +9,52 @@
 // routes settle), and each (re)connect also re-resolves the extension catalog
 // so mounted extension frames converge on fresh per-process capabilities even
 // when the instance check cannot decide.
+//
+// The reload goes through `reloadWindow()`, whose departure hooks keep each
+// tab's recovery copy where no unload event is delivered and which asks a
+// desktop or phone app first. While an open tab holds edits the server has
+// not confirmed it waits, up to a fixed deadline from the first health read
+// that saw the new process, since the tab's live session delivers them to
+// the new process on its own and a reload hands them to a copy another window
+// can claim. A page the app keeps checks again at its next reconnect.
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { __testHealthInstanceWithRetry } from "./store.svelte";
+import type { FileTab } from "./tabs.svelte";
+
+/// The test runner's process, which hears a failed promise nobody handled;
+/// jsdom's window does not.
+const runner = globalThis as unknown as {
+  process: {
+    on: (event: "unhandledRejection", fn: (reason: unknown) => void) => void;
+    off: (event: "unhandledRejection", fn: (reason: unknown) => void) => void;
+  };
+};
 
 const socket = vi.hoisted(() => ({ ready: null as (() => void) | null }));
 const native = vi.hoisted(() => ({
   isDesktop: vi.fn<() => boolean>(),
   returnToComputers: vi.fn<() => Promise<boolean>>(),
+  /// What `reloadWindow()` answers in place of the real one: a refusal, or
+  /// an app that keeps the page; null runs the real one.
+  reload: vi.fn<() => Promise<void> | null>(),
+  /// The hooks module the real `reloadWindow()` runs. `vi.resetModules`
+  /// keeps a mocked module, so every case reaches the one this factory saw.
+  hooks: null as typeof import("../api/reloadHooks") | null,
 }));
 
 vi.mock("../api/desktop", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/desktop")>();
-  return { ...actual, isTauriDesktop: native.isDesktop, returnMobileToComputersIfSupported: native.returnToComputers };
+  native.hooks = await import("../api/reloadHooks");
+  return {
+    ...actual,
+    isTauriDesktop: native.isDesktop,
+    returnMobileToComputersIfSupported: native.returnToComputers,
+    reloadWindow: () => native.reload() ?? actual.reloadWindow(),
+  };
 });
 
 vi.mock("../api/client", async (importOriginal) => {
@@ -68,6 +98,7 @@ describe("a watch-socket (re)connect", () => {
     vi.resetModules();
     native.isDesktop.mockReset().mockReturnValue(false);
     native.returnToComputers.mockReset().mockResolvedValue(false);
+    native.reload.mockReset().mockReturnValue(null);
     client = await import("../api/client");
     lifecycle = await import("./windowLifecycle.svelte");
     vi.spyOn(client.api, "terminalRoster").mockResolvedValue({ sessions: [] } as never);
@@ -85,6 +116,7 @@ describe("a watch-socket (re)connect", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     Object.defineProperty(window, "location", {
       value: originalLocation,
       configurable: true,
@@ -189,6 +221,211 @@ describe("a watch-socket (re)connect", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  test("to a restarted server process reloads through the departure hooks, with no unload event", async () => {
+    const health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
+    await connect();
+    const order: string[] = [];
+    const unhook = native.hooks!.registerBeforeReloadHook(() => order.push("departure hooks"));
+    reload.mockImplementation(() => order.push("reload"));
+    const unload = (event: Event) => order.push(event.type);
+    window.addEventListener("beforeunload", unload);
+    window.addEventListener("pagehide", unload);
+    try {
+      health.mockResolvedValue({ instance: "b" } as never);
+      await reconnect();
+
+      expect(order).toEqual(["departure hooks", "reload"]);
+    } finally {
+      unhook();
+      window.removeEventListener("beforeunload", unload);
+      window.removeEventListener("pagehide", unload);
+    }
+  });
+
+  describe("while an open tab holds edits the server has not confirmed", () => {
+    let health: MockInstance<typeof api.health>;
+    let tab: FileTab;
+
+    /// Connect to process "a", open a tab whose text the file does not hold,
+    /// and start the clock at zero.
+    beforeEach(async () => {
+      health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
+      await connect();
+      const tabs = await import("../__tests__/tabs");
+      const pane = tabs.resetLayout([tabs.fileTab({ content: "edited", saved: "saved" })]);
+      tab = pane.tabs[0] as FileTab;
+      vi.useFakeTimers();
+    });
+
+    /// Run what a check needs no timer for: the health read, the decision and
+    /// the effects it schedules.
+    async function drain(): Promise<void> {
+      for (let i = 0; i < 50; i += 1) await Promise.resolve();
+    }
+
+    /// A (re)connect whose health read answers `instance`.
+    async function reconnectTo(instance: string): Promise<void> {
+      health.mockResolvedValue({ instance } as never);
+      socket.ready?.();
+      await drain();
+    }
+
+    async function showWindow(): Promise<void> {
+      const store = await import("./store.svelte");
+      store.onWatchEvent({ type: "window_command", window_id: client.sessionWindowId(), command: "window_shown" });
+      await drain();
+    }
+
+    async function settleTab(): Promise<void> {
+      tab.saved = tab.content;
+      await drain();
+    }
+
+    test("waits, and reloads as soon as the tab settles", async () => {
+      await reconnectTo("b");
+      expect(reload).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(reload).not.toHaveBeenCalled();
+
+      await settleTab();
+
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    test("reloads at the deadline, 10 s after the first health read that saw the new process", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(reload).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    test("a reconnect or a show while it waits neither moves the deadline nor reloads twice", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(6_000);
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(2_000);
+      await showWindow();
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(reload).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      await settleTab();
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    test("ends with no reload when the old process answers again", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(3_000);
+      await reconnectTo("a");
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      await settleTab();
+
+      expect(reload).not.toHaveBeenCalled();
+    });
+
+    test("ends with no reload when the leader discards the window", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(2_000);
+      lifecycle.markWindowDiscarded();
+      await drain();
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      await settleTab();
+
+      expect(reload).not.toHaveBeenCalled();
+    });
+
+    test("a window hidden while it waits waits again from its show", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(2_000);
+      lifecycle.markWindowHidden();
+      await drain();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await showWindow();
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(reload).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    test("a window hidden in the same turn as the deadline does not reload", async () => {
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(9_999);
+      lifecycle.markWindowHidden();
+      // Synchronously, so the deadline comes before the effects hear of the hide.
+      vi.advanceTimersByTime(1);
+      await drain();
+
+      expect(reload).not.toHaveBeenCalled();
+    });
+  });
+
+  describe.each([
+    ["refuses the reload", () => Promise.reject(new Error("the app kept the page"))],
+    ["keeps the page", () => Promise.resolve()],
+  ] as const)("a page whose app %s", (_case, answer) => {
+    let health: MockInstance<typeof api.health>;
+    let unhandled: unknown[];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+    /// Connect to process "a", then reconnect to process "b", whose reload
+    /// the app answers with `answer`.
+    beforeEach(async () => {
+      health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
+      await connect();
+      unhandled = [];
+      runner.process.on("unhandledRejection", onUnhandled);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      native.reload.mockImplementationOnce(answer);
+      health.mockResolvedValue({ instance: "b" } as never);
+      await reconnect();
+      // Node reports an unhandled rejection once the microtasks have run.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    afterEach(() => {
+      runner.process.off("unhandledRejection", onUnhandled);
+    });
+
+    test("stays, and the next reconnect to the new process asks again", async () => {
+      expect(native.reload).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
+      expect(unhandled).toEqual([]);
+
+      await reconnect();
+
+      expect(native.reload).toHaveBeenCalledTimes(2);
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    test("still stands on the process it booted on", async () => {
+      health.mockResolvedValue({ instance: "a" } as never);
+      await reconnect();
+
+      expect(native.reload).toHaveBeenCalledTimes(1);
+      expect(reload).not.toHaveBeenCalled();
+    });
+  });
+
+  test("a reconnect while the app is asked about the reload does not ask again", async () => {
+    const health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
+    await connect();
+    native.reload.mockImplementation(() => new Promise<void>(() => {}));
+    health.mockResolvedValue({ instance: "b" } as never);
+    await reconnect();
+    await reconnect();
+
+    expect(native.reload).toHaveBeenCalledTimes(1);
   });
 
   test("re-resolves the extension catalog every time", async () => {

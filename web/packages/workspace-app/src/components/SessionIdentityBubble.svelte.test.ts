@@ -5,7 +5,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ reply: vi.fn() }));
 vi.mock("../api/client", () => ({ api: { windowReply: mocks.reply } }));
-vi.mock("../api/transport", () => ({ request: vi.fn() }));
+// Partial: the session module imports the desktop bridge, which registers its readers with the transport as it loads.
+vi.mock("../api/transport", async (importOriginal) => ({ ...(await importOriginal<typeof import("../api/transport")>()), request: vi.fn() }));
 
 import SessionIdentityBubble from "./SessionIdentityBubble.svelte";
 import { clientSession, endClientIdentification, identifyClient, syncClientIdentifications } from "../state/clientSession.svelte";

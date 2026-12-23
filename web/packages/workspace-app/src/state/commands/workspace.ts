@@ -8,6 +8,8 @@ import { registerCommands, workspaceOnly } from "../commands";
 import { setTransientStatus } from "../store.svelte";
 import { uiConfirm } from "../confirm.svelte";
 import { api } from "../../api/client";
+import { reloadWindow } from "../../api/desktop";
+import { errorText } from "../../api/errors";
 
 async function exportMetadataArchive(): Promise<void> {
   try {
@@ -30,7 +32,10 @@ async function exportMetadataArchive(): Promise<void> {
 /// destructive replace, then import and reload so the refreshed index,
 /// graph, report, and session metadata take effect. The launcher path
 /// keeps rescan on and omits the force-scm option (the settings panel
-/// still owns the full flow).
+/// still owns the full flow). The reload goes through `reloadWindow()`,
+/// so open tabs keep their edits for the next load and a desktop or phone
+/// app is asked first; a refused reload leaves the import done and the
+/// status line saying the window did not reload.
 async function importMetadataArchive(): Promise<void> {
   const file = await pickFile(".tar.zst,application/zstd");
   if (!file) return;
@@ -44,7 +49,11 @@ async function importMetadataArchive(): Promise<void> {
   try {
     await api.metadataImport(file, { rescan: true });
     setTransientStatus("Imported; reloading...");
-    window.setTimeout(() => window.location.reload(), 700);
+    window.setTimeout(() => {
+      reloadWindow().catch((err: unknown) => {
+        setTransientStatus(`Imported; the window did not reload: ${errorText(err)}`);
+      });
+    }, 700);
   } catch {
     setTransientStatus("Metadata import failed");
   }
