@@ -3600,7 +3600,7 @@ const DISK_WRITE_ADMISSIONS: usize = 3;
 ///   size, and nothing is written once a close of the tenant's editors is
 ///   under way ([`DiskWrite::Frozen`]).
 /// - A write whose file does not hold its body when it ends has its staged
-///   body removed on the blocking pool, then takes back the folders it made
+///   body removed ([`remove_staged`]), then takes back the folders it made
 ///   ([`take_back_written_folders`]), and only then ends.
 ///
 /// Answers how the write ended, which the request answers once this task
@@ -3656,7 +3656,9 @@ struct TextStage {
 }
 
 /// A disk-path write's body, staged and synced for its publication: dropped
-/// before its commit takes it, its temporary is removed on the blocking pool.
+/// before its commit takes it, its temporary is removed on the blocking
+/// pool, or, where a stopping runtime refuses that, by the thread that
+/// dropped it, once the refused spawn has returned.
 type StagedText = super::DropOnPool<Box<StagedBody>>;
 
 /// How a disk-path write's stage job tells its route that the stage is
@@ -3902,10 +3904,14 @@ fn open_text_stage(
 /// request is looked at once more after the admission, just before the
 /// commit is handed to the blocking pool: a request gone by then ends the
 /// write ([`DiskWrite::Abandoned`]), its admission let go and no further one
-/// asked for. Under the admission the commit, which owns it and the staged
-/// body, judges the write whole and publishes it, whatever its request does
-/// from then on. A write that is not committed has its staged body removed
-/// on the blocking pool before it ends ([`remove_staged`]).
+/// asked for. Under the admission the commit, which owns it and is handed
+/// the staged body bare ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+/// judges the write whole and publishes it, whatever its request does from
+/// then on. A commit the pool does not run, on a runtime that has begun its
+/// shutdown, lets the admission go and gives the body back, and the write
+/// lets the body go before it ends. A write that is not committed has its
+/// staged body removed before it ends ([`remove_staged`]): on the blocking
+/// pool, or by the write's own thread where a stopping runtime refuses that.
 async fn publish_text(
     state: &Arc<AppState>,
     stage: TextStage,
@@ -3969,14 +3975,14 @@ async fn publish_text(
         return Ok(DiskWrite::Abandoned);
     }
     let state = Arc::clone(state);
-    tokio::task::spawn_blocking(move || {
+    let committed = staged.into_pool_job("commit a write", move |staged| {
         let StagedBody {
             staged,
             body_digest,
             measured,
             #[cfg(test)]
             dropped,
-        } = *staged.into_inner();
+        } = *staged;
         #[cfg(test)]
         dropped.disarm();
         #[cfg(test)]
@@ -4046,9 +4052,18 @@ async fn publish_text(
                 Err(error)
             }
         }
-    })
-    .await
-    .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
+    });
+    match committed.await {
+        Ok(written) => written,
+        // A commit the pool did not run gave the body back, its admission
+        // let go with the job: the body is let go here, before the write
+        // ends, so a folder the write made is taken back only once the
+        // temporary is gone. A commit that panicked let it go in its unwind.
+        Err(super::PoolJobFailed { failed, held }) => {
+            drop(held);
+            Err(chan_workspace::ChanError::Io(failed.error.to_string()))
+        }
+    }
 }
 
 /// The key of the folder `path` names: the root's
@@ -4060,12 +4075,18 @@ fn folder_key(path: &str) -> &str {
 
 /// Remove a staged body that is not published, on the blocking pool, and
 /// return once it is gone: a folder the write made is taken back only after
-/// that, since the temporary would keep the folder that holds it.
+/// that, since the temporary would keep the folder that holds it. A removal
+/// the pool does not run gives the body back, and it is let go here.
 async fn remove_staged(staged: StagedText) {
-    let _ = run_blocking("remove a write's staged body", move || {
-        drop(staged.into_inner());
-    })
-    .await;
+    let removed = staged
+        .into_pool_job("remove a write's staged body", drop)
+        .await;
+    if let Err(failed) = removed {
+        // A removal the pool did not run gave the body back, which goes
+        // here, before this returns; one that panicked took the body with
+        // its unwind and gave back nothing.
+        drop(failed.held);
+    }
 }
 
 /// Take back the folders a disk-path write that published nothing made
@@ -6639,11 +6660,16 @@ struct DiskUploadCommit {
 
 impl DiskUploadCommit {
     /// Commit the claimed upload on the blocking pool
-    /// ([`commit_disk_upload`]) and answer it: 200 with its path and the
-    /// file's size, or the upload's refusal ([`workspace_upload_refusal`]).
-    /// The path's lock is let go once the commit has returned, and then
-    /// the claimed job, with a body the commit refused put back in it. A
-    /// commit that did not return answers 503.
+    /// ([`commit_disk_upload`]), which is handed the staged body out of
+    /// its holder ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+    /// and answer it: 200 with its path and the file's size, or the
+    /// upload's refusal ([`workspace_upload_refusal`]). The path's lock is
+    /// let go once the commit has returned, and then the claimed job, with
+    /// a body the commit refused put back in it. A commit that did not
+    /// return answers 503: one that panicked let the body go in its unwind,
+    /// and one the pool did not run, on a runtime that has begun its
+    /// shutdown, lets the path's lock go with the job and gives the body
+    /// back, which is put back in the claimed job.
     async fn run(self) -> Response {
         // Bound in the reverse of the order they are let go.
         let Self {
@@ -6657,10 +6683,11 @@ impl DiskUploadCommit {
             return upload_incomplete();
         };
         let rel = staged.rel.clone();
-        let committed = run_blocking("commit an upload", move || {
-            commit_disk_upload(&commit, &documents, staged.into_inner(), path_lock)
-        })
-        .await;
+        let committed = staged
+            .into_pool_job("commit an upload", move |staged| {
+                commit_disk_upload(&commit, &documents, staged, path_lock)
+            })
+            .await;
         let response = match committed {
             Ok((committed, refused)) => {
                 if let Some(refused) = refused {
@@ -6671,7 +6698,10 @@ impl DiskUploadCommit {
                     Err(error) => workspace_upload_refusal(&rel, &error),
                 }
             }
-            Err(failed) => {
+            Err(super::PoolJobFailed { failed, held }) => {
+                if let Some(held) = held {
+                    claimed.put_back(held);
+                }
                 tracing::error!(error = %failed.error, "an upload's commit did not return");
                 upload_incomplete()
             }
@@ -12756,14 +12786,20 @@ fn copy_cancelled() -> Response {
 ///    the claim with no await between them, and a task of its own
 ///    ([`CopyPublication`]) publishes the stages in request order on the
 ///    blocking pool under the re-entered lease ([`publish_staged_copies`]).
-/// 7. The end. A publication, whatever it answers, lets go in this order:
-///    the lease; the stages left unpublished, the folder's descriptor
-///    closing with the last of them; the claim; then it answers, and a
-///    lane worker releases the slot. A staging refused or cancelled holds
-///    no lease: its stages and then its claim go on the lane worker, before
+/// 7. The end. A publication the blocking pool runs, whatever it answers,
+///    lets go in this order: the lease; the stages left unpublished, the
+///    folder's descriptor closing with the last of them; the claim; then it
+///    answers, and a lane worker releases the slot. One the pool does not
+///    run, on a runtime that has begun its shutdown, lets the lease go with
+///    its job. While the lane has a worker it then answers, and the worker
+///    removes the stages, lets the claim go and releases the slot, the
+///    answer not waiting for it. Once the lane has none, the slot's record
+///    goes, the stages are removed and the claim let go on the task's own
+///    thread, and then it answers. A staging refused or cancelled holds no
+///    lease: its stages and then its claim go on the lane worker, before
 ///    its answer. A third busy re-entry and a job ended while parked answer
-///    first, and a lane worker, or the blocking pool once the lane has none,
-///    then removes the stages and lets the claim go.
+///    first, and a lane worker, or the blocking pool once the lane has
+///    none, then removes the stages and lets the claim go.
 ///
 /// A copy has no client cancel. Before the claim a dropped request or a
 /// lane that shuts down ends the job and publishes nothing; from the claim
@@ -13092,12 +13128,20 @@ struct CopyPublication {
 impl CopyPublication {
     /// Publish the claimed copy on the blocking pool
     /// ([`publish_staged_copies`]) and answer it. The parked value is taken
-    /// out of the claimed job and out of its holder and, with no await
-    /// between, handed bare to one job with the lease ([`HeldCopies`]): a
-    /// job the pool refuses lets them go in that order where it is refused.
-    /// Then the claimed job is let go, holding nothing staged, and a lane
-    /// worker releases its slot; then the tracking. A job that did not
-    /// return answers as a task that did not return.
+    /// out of the claimed job and reaches one job through its holder
+    /// ([`DropOnPool::into_pool_job`](super::DropOnPool::into_pool_job)),
+    /// which owns the lease beside it ([`HeldCopies`]). Once a job that ran
+    /// has ended, the claimed job is let go, holding nothing staged, and a
+    /// lane worker releases its slot; then the tracking. A job that did not
+    /// return answers as a task that did not return. One the pool does not
+    /// run, on a runtime that has begun its shutdown, lets the lease go with
+    /// the job, on this thread, and gives the parked value back, which is
+    /// put back in the claimed job, and then the claimed job is let go.
+    /// While the lane has a worker, the copy then answers, and the worker
+    /// removes the stages, lets the claim go and releases the slot, the
+    /// answer not waiting for it. Once the lane has none, the slot's record
+    /// goes, the stages are removed and the claim let go on this thread, and
+    /// then the copy answers.
     async fn run(self) -> Response {
         // Bound in the reverse of the order they are let go.
         let Self {
@@ -13111,21 +13155,29 @@ impl CopyPublication {
         let Some(parked) = claimed.take_staged() else {
             return copy_cancelled();
         };
-        let held = HeldCopies {
-            lease,
-            copies: parked.into_inner(),
+        let published = parked
+            .into_pool_job("publish copy", move |copies| {
+                let held = HeldCopies { lease, copies };
+                publish_staged_copies(&state, &workspace, source_w.as_deref(), held)
+            })
+            .await;
+        let response = match published {
+            Ok(response) => response,
+            Err(super::PoolJobFailed { failed, held }) => {
+                if let Some(held) = held {
+                    claimed.put_back(held);
+                }
+                failed.into_response()
+            }
         };
-        let published = run_blocking("publish copy", move || {
-            publish_staged_copies(&state, &workspace, source_w.as_deref(), held)
-        })
-        .await;
         drop(claimed);
-        published.unwrap_or_else(IntoResponse::into_response)
+        response
     }
 }
 
-/// What a claimed copy's publication job owns, bare: the re-entered lease
-/// and the parked value, declared in the order they are let go.
+/// What a claimed copy's publication job owns, built inside the job: the
+/// re-entered lease and the parked value taken out of its holder, declared
+/// in the order they are let go.
 struct HeldCopies {
     lease: crate::path_gate::Lease,
     copies: ParkedCopies,
@@ -27626,6 +27678,272 @@ mod text_safety_tests {
         );
     }
 
+    /// What a disk-path write of a new `a.md` left once the blocking pool of
+    /// its stopping runtime refused the job it handed its staged body to.
+    struct RefusedWrite {
+        /// Whether the write reached its commit's handover.
+        at_handover: bool,
+        /// The thread that drove the write.
+        driving: std::thread::ThreadId,
+        /// The thread that dropped the staged body; none where its drop never
+        /// began.
+        dropped_on: Option<std::thread::ThreadId>,
+        /// Whether a blocking spawn returned while that drop was held.
+        free: bool,
+        /// How the write answered ([`written_as`]); none where it never did.
+        answer: Option<String>,
+        /// The staged temporaries left at the root, whether `a.md` exists,
+        /// and the users of the path's key and of the root's.
+        left: (usize, bool, usize, usize),
+    }
+
+    /// How a disk-path write answered, in a form a test's thread compares.
+    fn written_as(
+        written: &Result<chan_workspace::Result<super::DiskWrite>, axum::response::Response>,
+    ) -> String {
+        match written {
+            Ok(Ok(super::DiskWrite::Abandoned)) => "abandoned".into(),
+            Ok(Ok(_)) => "ended without an error".into(),
+            Ok(Err(chan_workspace::ChanError::Io(text))) => format!("io: {text}"),
+            Ok(Err(error)) => format!("error: {error}"),
+            Err(response) => format!("a look that failed: {}", response.status()),
+        }
+    }
+
+    /// Drive a disk-path write of a new `a.md` whole, on a thread of its own
+    /// and in a gate scope, on a runtime of one worker that is shut down in
+    /// the background while the write's handover step holds it, as a worker
+    /// in the middle of a poll is when the process exits. Where
+    /// `request_goes`, the request's sender is dropped before the step lets
+    /// the write go on, so its last look finds the request gone; otherwise
+    /// the test keeps it. The staged body's drop is held, and while it is a
+    /// blocking spawn on the stopped runtime is asked for from another
+    /// thread.
+    fn write_refused_at_its_handover(request_goes: bool) -> RefusedWrite {
+        use crate::routes::tests::{a_blocking_spawn_returns, driven_on_a_thread, HOLD_BOUND};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_cfg, _root, state) = runtime.block_on(async { divert_app() });
+        let workspace = state.try_workspace().unwrap();
+        let staged_temporaries = |root: &std::path::Path| {
+            std::fs::read_dir(root)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".chan-write")
+                })
+                .count()
+        };
+        let (dropping_tx, dropping) = std::sync::mpsc::channel();
+        let (release_drop, release_drop_rx) = std::sync::mpsc::channel::<()>();
+        super::staged_drop_hold::set(
+            workspace.root(),
+            "a.md",
+            Box::new(move || {
+                let _ = dropping_tx.send(std::thread::current().id());
+                let _ = release_drop_rx.recv_timeout(HOLD_BOUND);
+            }),
+        );
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (word, heard) = std::sync::mpsc::channel::<()>();
+        super::commit_handover_hold::set(
+            workspace.root(),
+            "a.md",
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = heard.recv_timeout(HOLD_BOUND);
+            }),
+        );
+        let (request, request_gone) = super::RequestGone::new();
+        let (driving, answered) = driven_on_a_thread(runtime.handle(), {
+            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+            crate::path_gate::top_level(async move {
+                let written = super::write_streamed_text(
+                    &state,
+                    workspace,
+                    "a.md".into(),
+                    crate::self_writes::WritePreconditions::default(),
+                    Body::from("text"),
+                    request_gone,
+                )
+                .await;
+                written_as(&written)
+            })
+        });
+        let at_handover = reached.recv_timeout(HOLD_BOUND).is_ok();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        // The test keeps the request's sender unless the request goes.
+        let request = (!request_goes).then_some(request);
+        let _ = word.send(());
+        let dropped_on = dropping.recv_timeout(HOLD_BOUND).ok();
+        let free = dropped_on.is_some() && a_blocking_spawn_returns(&handle);
+        let _ = release_drop.send(());
+        let answer = if dropped_on.is_some() {
+            answered.recv_timeout(HOLD_BOUND).ok()
+        } else {
+            answered.try_recv().ok()
+        };
+        let driving_id = driving.thread().id();
+        if answer.is_some() {
+            driving.join().unwrap();
+        }
+        let left = (
+            staged_temporaries(workspace.root()),
+            workspace.root().join("a.md").exists(),
+            state.gate.test_users("a.md"),
+            state.gate.test_users(crate::path_gate::ROOT_KEY),
+        );
+        drop(request);
+        RefusedWrite {
+            at_handover,
+            driving: driving_id,
+            dropped_on,
+            free,
+            answer,
+            left,
+        }
+    }
+
+    /// A disk-path write whose commit the blocking pool of its stopping
+    /// runtime refuses gets its staged body back: the write's own thread
+    /// drops it, where its removal waits on the workspace's filesystem,
+    /// while another blocking spawn returns, and the write answers the
+    /// cancelled task with no temporary, no file and no key left.
+    #[test]
+    fn a_write_whose_commit_a_stopping_runtime_refuses_drops_its_body_off_the_pools_lock() {
+        use crate::routes::tests::{is_cancelled_task, BLOCKING_SPAWN_BOUND};
+        let write = write_refused_at_its_handover(false);
+        assert!(
+            write.at_handover,
+            "fixture: the write never reached its commit's handover"
+        );
+        assert!(write.dropped_on.is_some(), "the body's drop never began");
+        assert_eq!(
+            write.dropped_on,
+            Some(write.driving),
+            "the body was not dropped by the write's thread"
+        );
+        assert!(
+            write.free,
+            "a blocking spawn waited {BLOCKING_SPAWN_BOUND:?} behind the drop of a body its \
+             stopping runtime refused to commit"
+        );
+        assert!(
+            write
+                .answer
+                .as_deref()
+                .and_then(|answer| answer.strip_prefix("io: "))
+                .is_some_and(is_cancelled_task),
+            "the write answered {:?}",
+            write.answer
+        );
+        assert_eq!(
+            write.left,
+            (0, false, 0, 0),
+            "(the staged temporaries left, a.md exists, the users of its key, the users of the \
+             root's)"
+        );
+    }
+
+    /// A disk-path write whose request is gone at its last look hands its
+    /// staged body to its removal, and where the blocking pool of its
+    /// stopping runtime refuses that removal the body comes back: the
+    /// write's own thread drops it while another blocking spawn returns,
+    /// and the write ends abandoned with no temporary, no file and no key
+    /// left.
+    #[test]
+    fn a_write_whose_removal_a_stopping_runtime_refuses_drops_its_body_off_the_pools_lock() {
+        use crate::routes::tests::BLOCKING_SPAWN_BOUND;
+        let write = write_refused_at_its_handover(true);
+        assert!(
+            write.at_handover,
+            "fixture: the write never reached its commit's handover"
+        );
+        assert!(write.dropped_on.is_some(), "the body's drop never began");
+        assert_eq!(
+            write.dropped_on,
+            Some(write.driving),
+            "the body was not dropped by the write's thread"
+        );
+        assert!(
+            write.free,
+            "a blocking spawn waited {BLOCKING_SPAWN_BOUND:?} behind the drop of a body its \
+             stopping runtime refused to remove"
+        );
+        assert_eq!(
+            write.answer.as_deref(),
+            Some("abandoned"),
+            "how the write answered"
+        );
+        assert_eq!(
+            write.left,
+            (0, false, 0, 0),
+            "(the staged temporaries left, a.md exists, the users of its key, the users of the \
+             root's)"
+        );
+    }
+
+    /// A disk-path write whose commit panics once it has the staged body is
+    /// answered as a write whose commit did not return, 500 with the task's
+    /// panic in its error, and leaves nothing: no staged temporary, no file,
+    /// and no user of the path's key or of its folder's.
+    #[tokio::test]
+    async fn a_write_whose_commit_panics_answers_its_task_and_leaves_nothing() {
+        const UNWINDS: &str = "the write's commit unwinds";
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        super::after_preflight_hold::set(
+            workspace.root(),
+            "a.md",
+            Box::new(|| panic!("{UNWINDS}")),
+        );
+        let (status, body) = http(&state, "PUT", "/api/fs/a.md", "text").await;
+        let staged_temporaries = std::fs::read_dir(workspace.root())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".chan-write")
+            })
+            .count();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .and_then(|error| error.strip_prefix("io error: task "))
+                .and_then(|rest| rest.split_once(" panicked with message "))
+                .is_some_and(|(id, message)| {
+                    !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_digit())
+                        && message == format!("{UNWINDS:?}")
+                }),
+            "{body}"
+        );
+        assert_eq!(
+            (
+                staged_temporaries,
+                workspace.root().join("a.md").exists(),
+                state.gate.test_users("a.md"),
+                state.gate.test_users(crate::path_gate::ROOT_KEY),
+            ),
+            (0, false, 0, 0),
+            "(the staged temporaries left, a.md exists, the users of its key, the users of the \
+             root's)"
+        );
+    }
+
     /// Classic writes of a path whose first attach holds the path's lock and
     /// has not read the disk yet wait for that lock without a thread of the
     /// blocking pool, so the attach's read finds one: on a pool of one
@@ -33950,6 +34268,197 @@ mod workspace_upload_ordering_tests {
         );
     }
 
+    /// An upload's commit on the disk that the blocking pool of its stopping
+    /// runtime refuses answers 503 within its bound, and nothing of the
+    /// upload is left: the upload's folder comes to hold what it held before
+    /// the staging, the file is not made, the lane holds no job, and the
+    /// keys of the path and of its folder have no user. The commit is built
+    /// by the calls the route makes on its disk arm, on a runtime that is
+    /// then shut down in the background, and driven on a thread of its own,
+    /// as a worker in the middle of a poll is when the process exits.
+    #[test]
+    fn an_upload_whose_commit_a_stopping_runtime_refuses_answers_and_leaves_nothing() {
+        use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+        use crate::doc_sessions::UploadWriter;
+        use crate::routes::tests::{driven_on_a_thread, holds_within, HOLD_BOUND};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fx = runtime.block_on(async { Fixture::new() });
+        let state = Arc::clone(&fx.state);
+        let workspace = state.try_workspace().unwrap();
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(workspace.root())
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let names = super::workspace_upload_names(&super::UploadDestination {
+            dir: String::new(),
+            replace_path: None,
+            filename: "new.bin".into(),
+        })
+        .unwrap();
+        let (key, folder) = (names.lock_key.clone(), names.folder.clone());
+        let opened = super::open_upload_stage(&workspace, &names).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        tx.try_send(super::RequestBodyMessage::Chunk(Bytes::from_static(
+            b"mine\n",
+        )))
+        .unwrap();
+        tx.try_send(super::RequestBodyMessage::Complete).unwrap();
+        drop(tx);
+        let job = fx
+            .tenant
+            .submit_parking({
+                let workspace = Arc::clone(&workspace);
+                move |cancel| match super::stage_upload_body(
+                    &workspace, names, opened, &mut rx, cancel,
+                ) {
+                    Ok(staged) => Staging::Park(super::ParkedUpload::new(staged)),
+                    Err(error) => Staging::Done(error),
+                }
+            })
+            .expect("fixture: the lane admits the upload");
+        let commit = super::WorkspaceUploadCommit {
+            workspace: Arc::clone(&workspace),
+            self_writes: Arc::clone(&state.self_writes),
+            export_job: None,
+            source_w: None,
+            tenant: None,
+        };
+        let task = runtime.block_on(crate::path_gate::top_level({
+            let documents = Arc::clone(&state.doc_sessions);
+            async move {
+                let BulkOutcome::Done(Staged::Parked(parked)) = job.outcome().await else {
+                    panic!("fixture: the upload's body was not staged");
+                };
+                let admission = documents
+                    .upload_writer(&commit.workspace, &key, &folder, commit.serving())
+                    .await;
+                let Ok(UploadWriter::Disk(path_lock)) = admission else {
+                    panic!("fixture: the upload was not admitted to the disk");
+                };
+                let Ok(claimed) = parked.claim::<std::convert::Infallible>() else {
+                    panic!("fixture: the upload's job was not claimed");
+                };
+                super::DiskUploadCommit {
+                    path_lock,
+                    claimed,
+                    documents,
+                    commit,
+                    _tracking: (None, None),
+                }
+            }
+        }));
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let (driving, answered) = driven_on_a_thread(&handle, async move {
+            let (status, body) = json(task.run().await).await;
+            (status, body["error"].as_str().map(str::to_owned))
+        });
+        let answer = answered.recv_timeout(HOLD_BOUND).ok();
+        if answer.is_some() {
+            driving.join().unwrap();
+        }
+        let clean = || {
+            (
+                entries(),
+                fx.path("new.bin").exists(),
+                test_support::active_jobs(&fx.tenant),
+                fx.users("new.bin"),
+                fx.users(crate::path_gate::ROOT_KEY),
+            )
+        };
+        let expected = (before, false, 0, 0, 0);
+        assert_eq!(
+            answer,
+            Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("upload did not complete".to_owned())
+            )),
+            "the commit never answered, or answered otherwise"
+        );
+        holds_within(HOLD_BOUND, || clean() == expected);
+        assert_eq!(
+            clean(),
+            expected,
+            "(the upload's folder, the file made, the lane's active jobs, the users of the path's \
+             key, the users of its folder's)"
+        );
+    }
+
+    /// An upload whose commit on the disk panics once it has the staged body
+    /// answers 503 `upload did not complete`, and nothing of the upload is
+    /// left: the folder holds what it held before, the file is not made, the
+    /// lane holds no job, and the keys of the path and of its folder have no
+    /// user.
+    #[tokio::test]
+    async fn an_upload_whose_commit_panics_answers_503_and_leaves_nothing() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(workspace.root())
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        super::upload_commit_hold::set(
+            workspace.root(),
+            "new.bin",
+            Box::new(|| panic!("the upload's commit unwinds")),
+        );
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "new.bin",
+            },
+            HeaderMap::new(),
+        );
+        upload.finish(b"mine\n");
+        let (status, body) = upload.answer().await;
+        let clean = || {
+            (
+                entries(),
+                fx.path("new.bin").exists(),
+                test_support::active_jobs(&fx.tenant),
+                fx.users("new.bin"),
+                fx.users(crate::path_gate::ROOT_KEY),
+            )
+        };
+        let expected = (before, false, 0, 0, 0);
+        let _ = tokio::time::timeout(HANG_GUARD, async {
+            while clean() != expected {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("upload did not complete")
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            clean(),
+            expected,
+            "(the upload's folder, the file made, the lane's active jobs, the users of the path's \
+             key, the users of its folder's)"
+        );
+    }
+
     /// An upload holds one lease at a time, and no admission it makes waits
     /// while it holds one, which the gate's check of nested admissions
     /// would refuse by failing the upload's task: held at its stage's
@@ -37172,6 +37681,197 @@ mod workspace_copy_tests {
             seen, expected,
             "(the end, (the stages in the folder, the keys in use, the destination name fenced) \
              at the probe, (the status, an answer as a job that did not return))"
+        );
+    }
+
+    /// A copy's publication that the blocking pool of its stopping runtime
+    /// refuses lets its lease go and answers as a task that did not return,
+    /// and its parked batch goes back to its claimed job, whose lane worker
+    /// lets it go in the copy's order while another blocking spawn returns:
+    /// at the batch's drop no stage is left, no key is in use and the
+    /// destination is still fenced, and the publication has answered by
+    /// then. Then the folder holds what it held before the staging, the lane
+    /// holds no job, and the keys of the source, of the destination and of
+    /// its folder have no user. The publication is built by the calls the
+    /// route makes, in its order, on a runtime that is then shut down in the
+    /// background, and driven on a thread of its own, as a worker in the
+    /// middle of a poll is when the process exits.
+    #[test]
+    fn a_copy_whose_publication_a_stopping_runtime_refuses_leaves_its_stages_to_a_lane_worker() {
+        use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+        use crate::routes::tests::{
+            a_blocking_spawn_returns, driven_on_a_thread, holds_within, is_cancelled_task,
+            BLOCKING_SPAWN_BOUND, HOLD_BOUND,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fx = runtime.block_on(async { Fixture::new() });
+        let state = Arc::clone(&fx.state);
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let folder = fx.path("to");
+        let entries = || {
+            let mut names: Vec<String> = std::fs::read_dir(&folder)
+                .unwrap()
+                .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let (step, held) = holding({
+            let (gate, folder) = (Arc::clone(&state.gate), folder.clone());
+            move || {
+                (
+                    std::thread::current().id(),
+                    std::thread::current().name().map(str::to_owned),
+                    (
+                        stages(&folder),
+                        gate.test_keys_in_use(),
+                        gate.fences().covers("to/a.md"),
+                    ),
+                )
+            }
+        });
+        super::copy_drop_hold::set(workspace.root(), "to/a.md", step);
+        let body: Arc<super::TransferBody> = Arc::new(
+            serde_json::from_value(json!({"op": "copy", "sources": ["a.md"], "dest_dir": "to"}))
+                .unwrap(),
+        );
+        let publication = runtime.block_on(crate::path_gate::top_level({
+            let (state, workspace) = (Arc::clone(&state), Arc::clone(&workspace));
+            async move {
+                let job = state
+                    .bulk_transfer
+                    .submit_parking({
+                        let (workspace, body) = (Arc::clone(&workspace), Arc::clone(&body));
+                        move |_| match super::TransferPlan::resolve(&workspace, &body) {
+                            Ok(plan) => Staging::Park(plan),
+                            Err(error) => Staging::Done(error),
+                        }
+                    })
+                    .expect("fixture: the lane admits the copy");
+                let BulkOutcome::Done(Staged::Parked(parked)) = job.outcome().await else {
+                    panic!("fixture: the copy was not planned");
+                };
+                let checked =
+                    super::TransferPlan::checked(&state, &workspace, &body, parked.staged()).await;
+                let Ok((plan, paths)) = checked else {
+                    panic!("fixture: the copy was not admitted");
+                };
+                let prepared = crate::routes::run_to_end(
+                    "prepare copy",
+                    super::prepare_copy(
+                        Arc::clone(&state),
+                        Arc::clone(&workspace),
+                        Arc::clone(&body),
+                        plan,
+                        paths,
+                    ),
+                )
+                .await;
+                let Ok(Ok(prepared)) = prepared else {
+                    panic!("fixture: the copy was not prepared");
+                };
+                let resumed = parked.resume_parking({
+                    let workspace = Arc::clone(&workspace);
+                    move |_, cancel| super::stage_copies(&workspace, prepared, cancel)
+                });
+                let Ok(parked) = super::parked_or(resumed.outcome().await, |refused| refused)
+                else {
+                    panic!("fixture: the copy was not staged");
+                };
+                let lease = parked
+                    .staged()
+                    .batch
+                    .fenced
+                    .reenter(crate::path_gate::Op::Transfer, None)
+                    .await
+                    .expect("fixture: the copy re-enters its keys");
+                let Ok(claimed) = parked.claim::<std::convert::Infallible>() else {
+                    panic!("fixture: the copy was not claimed");
+                };
+                super::CopyPublication {
+                    lease,
+                    claimed,
+                    state,
+                    workspace,
+                    source_w: None,
+                    _tracking: None,
+                }
+            }
+        }));
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let (driving, answered) = driven_on_a_thread(&handle, async move {
+            let (status, body) = status_and_body(publication.run().await).await;
+            (status, body["error"].as_str().map(str::to_owned))
+        });
+        let at_drop = held.reached.recv_timeout(HOLD_BOUND).ok();
+        let free = at_drop.is_some() && a_blocking_spawn_returns(&handle);
+        let while_held = if at_drop.is_some() {
+            answered.recv_timeout(BLOCKING_SPAWN_BOUND).ok()
+        } else {
+            None
+        };
+        held.release();
+        let ended = while_held.is_some()
+            || (at_drop.is_some() && answered.recv_timeout(HOLD_BOUND).is_ok());
+        let driving_id = driving.thread().id();
+        if ended {
+            driving.join().unwrap();
+        }
+        let Some((dropped_on, dropped_by, at_the_drop)) = at_drop else {
+            panic!("the batch's drop never began");
+        };
+        assert!(
+            free,
+            "a blocking spawn waited {BLOCKING_SPAWN_BOUND:?} behind the drop of a batch its \
+             stopping runtime refused to publish"
+        );
+        assert!(
+            dropped_on != driving_id
+                && dropped_by
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("chan-bulk-transfer-")),
+            "the batch was dropped by {dropped_by:?}, not by a lane worker"
+        );
+        assert_eq!(
+            at_the_drop,
+            (Vec::<String>::new(), 0, true),
+            "(the stages left, the keys in use, the destination fenced) at the batch's drop"
+        );
+        assert!(
+            while_held.as_ref().is_some_and(|(status, error)| {
+                *status == StatusCode::INTERNAL_SERVER_ERROR
+                    && error
+                        .as_deref()
+                        .and_then(|error| error.strip_prefix("publish copy task panicked: "))
+                        .is_some_and(is_cancelled_task)
+            }),
+            "the publication answered {while_held:?} while its batch's drop was held"
+        );
+        let clean = || {
+            (
+                entries(),
+                test_support::active_jobs(&fx.tenant),
+                fx.users("a.md"),
+                fx.users("to/a.md"),
+                fx.users("to"),
+            )
+        };
+        let expected = (before, 0, 0, 0, 0);
+        holds_within(HOLD_BOUND, || clean() == expected);
+        assert_eq!(
+            clean(),
+            expected,
+            "(the destination folder, the lane's active jobs, the users of the source's key, of \
+             the destination's, of its folder's)"
         );
     }
 
