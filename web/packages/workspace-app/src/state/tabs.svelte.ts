@@ -8490,6 +8490,8 @@ export function stripTabTrailingWhitespace(tab: FileTab, byOp?: string): "applie
   if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] }, byOp)) return "refused";
   const hub = hubFor(tab.id);
   if (hub !== undefined) {
+    // An editor view can still hold input CodeMirror has not read (a commit waiting for its next frame). Read now, it is in T before the strip is built over T; read after, by a Save's own drain, its trailing whitespace would be flushed unstripped. A live preedit stays a preedit, which the strip may not delete.
+    hub.drainInput();
     const change = trailingWhitespaceChange(hub.text());
     const result = hub.personChange(change);
     if (result === "applied" && !change.empty) {
