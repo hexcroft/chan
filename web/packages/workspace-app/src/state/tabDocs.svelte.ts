@@ -1,6 +1,6 @@
 /// Which tabs' text a hub holds. A tab whose successful load found its text eligible, in a page that had not opted out of live sync as that load started (`liveSyncOptedOut`), holds a Mirror from then on: its editor views mirror the hub's replica and every write of its text goes through the hub. Any other tab is "legacy", or has no entry before its first load installs, and its editors keep their own value sync.
 ///
-/// The load that installs a hub binds a pump to it where the sync module is loaded: the pump is the tab's one writer, and nothing writes the tab's text whole. With no sync module (a test that never loads it) the hub saves classically with no live session. Whether a tab holds a hub, and which of the two the hub is, the load decides at its install and nothing else changes: a stored key, a remount, a rename or a lost transport leaves it as it is until the tab's next successful load or its end.
+/// The load that installs a hub binds a pump to it: the pump is the tab's one writer, and nothing writes the tab's text whole. With no sync module (a test that never loads it) there is no pump to bind, so no load installs a hub and every tab is "legacy". Whether a tab holds a hub the load decides at its install and nothing else changes: a stored key, a remount, a rename or a lost transport leaves it as it is until the tab's next successful load or its end.
 ///
 /// The entry sits beside the tab, keyed by its id, never on the tab object:
 /// a move or a step of Hybrid Nav puts a copy of the tab in its place, and
@@ -8,7 +8,7 @@
 /// id, so the copy the layout holds now takes the write, and a hub that is no
 /// longer its id's entry writes nothing.
 ///
-/// This module imports nothing at runtime from the tab or session modules or the network: the tab module hands it the resolver and the two writers once, at load, and the sync module hands it the pump factory at its own. A pumped hub numbers its edits under its lifetime's allocator, which the recovery registry owns: the hub asks it whether numbering is allowed and for a fresh allocator.
+/// This module imports nothing at runtime from the tab or session modules or the network: the tab module hands it the resolver and the two writers once, at load, and the sync module hands it the pump factory at its own. A hub numbers its edits under its lifetime's allocator, which the recovery registry owns: the hub asks it whether numbering is allowed and for a fresh allocator.
 
 import { untrack } from "svelte";
 import { createSubscriber } from "svelte/reactivity";
@@ -35,7 +35,7 @@ export interface TabDocsDeps {
 
 export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy" | "ineligible";
 
-/// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds). `optedOut` is what the load found as it started (`liveSyncOptedOut`): the install never asks again, so the load that took no turn at its path and leased no allocator installs no pump. `clientId` is the allocator the load leased for a pumped install (`leaseAllocator`): the new replica numbers under it from 1. A classic install, or a pumped one with none, numbers under an id of its own. `verify` is the text the file must hold before a pumped load may stand on it (a load after Save here): its pump checks the first attach answer against it.
+/// The load an install comes from: the tab's load counter for it, whether it replaces the tab's only copy by the person's choice, and whether the tab holds text its classic writer has not written (`holdsUnsavedText` of a tab no pump holds). `optedOut` is what the load found as it started (`liveSyncOptedOut`): the install never asks again, so the load that took no turn at its path and leased no allocator installs no pump. `clientId` is the allocator the load leased for its hub (`leaseAllocator`): the new replica numbers under it from 1, or under an id of its own where the load leased none. `verify` is the text the file must hold before a pumped load may stand on it (a load after Save here): its pump checks the first attach answer against it.
 export interface InstallLoad {
   readonly version: number;
   readonly discard: boolean;
@@ -151,10 +151,8 @@ interface Bound {
 let deps: TabDocsDeps | null = null;
 let sync: ReplicaSync | null = null;
 const entries = new Map<string, Entry>();
-/// The pump of each pumped hub, by tab id. An entry here never outlives its hub's entry above.
+/// The pump of each hub, by tab id. An entry here never outlives its hub's entry above.
 const bound = new Map<string, Bound>();
-/// Every hub a pump was ever bound to. Its base is the server's word alone, whatever binding it holds now, so nothing reinstalls it from the tab's fields and a whole-text write into it is numbered as one built update.
-const pumpedHubs = new WeakSet<Mirror>();
 /// Hubs whose pump has a kick queued for the end of the current turn.
 const kicksQueued = new Set<Mirror>();
 /// Per tab id, whether its mounted editor holds the focus, as the tab's host
@@ -168,7 +166,7 @@ export function configureTabDocs(d: TabDocsDeps): void {
   deps = d;
 }
 
-/// The sync module hands over its pump factory here (null: none, as in a test that never loads it). Without one no load is pumped.
+/// The sync module hands over its pump factory here (null: none, as in a test that never loads it). Without one no load installs a hub.
 export function configureReplicaSync(s: ReplicaSync | null): void {
   sync = s;
 }
@@ -216,15 +214,15 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
 
 /// Decides the tab's entry at a load's install, before the load writes the tab's text. A created or reseeded hub writes that text through its sink, so the load leaves `content` alone; after "retired" or "legacy" the load writes it as it always has. "busy" installs nothing: a view still composes or holds input CodeMirror has not read, or the tab's pump still holds work the server has not settled and the load is not the person's choice to replace it (`load.discard`). The load ends as one whose tab was edited while it read.
 ///
-/// A load of a page that had opted out of live sync as it started (`load.optedOut`) installs no hub, as one whose text may not have a hub does: the tab is "legacy" from there and saves classically.
+/// A load of a page that had opted out of live sync as it started (`load.optedOut`) installs no hub, as one whose text may not have a hub does, and so does every load while no sync module is loaded, which has no pump to bind: the tab is "legacy" from there and saves classically.
 ///
-/// The load picks the hub's kind: pumped where the sync module is loaded, classic otherwise. A reseed keeps the hub where the kind stays; a change of kind gives the tab a new hub, whose options and sinks are the new kind's. The pump of the load before retires before the new replica goes in, so nothing of it reads or sends over that replica, and the new one is bound here and started by the load once it has written the tab's tokens (`startReplicaSync`).
+/// Every hub is pumped. A reseed keeps the tab's hub: the pump of the load before retires before the new replica goes in, so nothing of it reads or sends over that replica, and the new one is bound here and started by the load once it has written the tab's tokens (`startReplicaSync`).
 ///
 /// A load that would make a pump the writer of a tab whose classic writer holds unsaved text is "busy" too, unless the person chose to replace that text: a pumped load starts from the file's text alone and never takes a classic buffer into its queue, so its install would drop the text. The text is stored first, as a pumped predecessor's is.
 ///
-/// A pumped replica numbers from 1 under the allocator the load leased (`load.clientId`), never under its predecessor's id, whose numbers the server may already hold. Its hub asks the tab's lifetime whether numbering is allowed and for a fresh allocator at the last number.
+/// The replica numbers from 1 under the allocator the load leased (`load.clientId`), never under its predecessor's id, whose numbers the server may already hold. Its hub asks the tab's lifetime whether numbering is allowed and for a fresh allocator at the last number.
 ///
-/// A load reserved to verify a text (`load.verify`) installs a pumped hub or nothing: only a pump checks the first attach answer against that text. Where the text may not have a hub (the file read is not editable, or the text is over its budget), or the load would not be pumped (the page had opted out, or the sync module is not loaded), it ends "ineligible" with the tab's text stored and its hub, pump and entry as they were. No other load ends so.
+/// A load reserved to verify a text (`load.verify`) installs a hub or nothing: only a pump checks the first attach answer against that text. Where the text may not have a hub (the file read is not editable, or the text is over its budget, the page had opted out, or the sync module is not loaded), it ends "ineligible" with the tab's text stored and its hub, pump and entry as they were. No other load ends so.
 export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad = { version: 0, discard: false }): InstallEnd {
   const before = entries.get(tab.id)?.peek();
   const hub = before === "legacy" ? undefined : before;
@@ -235,13 +233,12 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
     sync?.storeNow(tab.id);
     return "busy";
   }
-  const eligible = load.optedOut === true ? null : hubLoad(tab, r.content, replicaBudget(r.max_editable_bytes), {
+  const eligible = load.optedOut === true || sync === null ? null : hubLoad(tab, r.content, replicaBudget(r.max_editable_bytes), {
     authorityEpoch: r.authority_epoch ?? null,
     authorityVersion: r.authority_version ?? null,
     mtimeNs: r.mtime_ns ?? null,
   });
-  const pumped = sync !== null;
-  if (load.verify !== undefined && (eligible === null || !pumped)) {
+  if (load.verify !== undefined && eligible === null) {
     // Retiring the hub here would leave the text the load was to verify with no pump to check it and no writer that holds it as unsaved. It is stored, and the hub that holds it stays.
     sync?.storeNow(tab.id);
     return "ineligible";
@@ -251,28 +248,26 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
       entryOf(tab.id).write("legacy");
       return "legacy";
     }
-    retireHub(tab.id, hub, "legacy");
+    retireHub(tab.id, hub);
     return "retired";
   }
-  if (pumped && prior === undefined && load.unsaved === true && !load.discard) {
+  if (prior === undefined && load.unsaved === true && !load.discard) {
     sync?.storeNow(tab.id);
     return "busy";
   }
-  const replica = loadReplica(eligible, pumped ? load.clientId ?? newUuid() : newUuid());
-  if (hub !== undefined && pumped === (prior !== undefined)) {
+  const replica = loadReplica(eligible, load.clientId ?? newUuid());
+  if (hub !== undefined) {
     unbind(tab.id);
     if (hub.install(replica, eligible.maxEditableBytes) !== "applied") return "busy";
-    if (pumped) bindPump(tab, hub, load.version, load.verify);
+    bindPump(tab, hub, load.version, load.verify);
     return "reseeded";
   }
-  if (hub !== undefined) retireHub(tab.id, hub, null);
-  else noteFocus(tab.id);
-  const created = createMirror(replica, eligible.maxEditableBytes, sinksFor(tab.id, () => created, pumped),
-    pumped ? allocatorOptions(tab.tabLifetimeId) : {});
+  noteFocus(tab.id);
+  const created = createMirror(replica, eligible.maxEditableBytes, sinksFor(tab.id, () => created), allocatorOptions(tab.tabLifetimeId));
   entryOf(tab.id).write(created);
   installProbe();
   publishText(tab.id, created, created.text());
-  if (pumped) bindPump(tab, created, load.version, load.verify);
+  bindPump(tab, created, load.version, load.verify);
   return "created";
 }
 
@@ -284,7 +279,7 @@ export function startReplicaSync(tabId: string): void {
   b.pump.start();
 }
 
-/// Whether a load that found `optedOut` as it started installs a pump where its text may have a hub: the page had not opted out and the sync module is loaded. A load leases an allocator only then.
+/// Whether a load that found `optedOut` as it started installs a hub, with its pump, where its text may have one: the page had not opted out and the sync module is loaded. A load leases an allocator only then.
 export function loadsPumped(optedOut: boolean): boolean {
   return sync !== null && !optedOut;
 }
@@ -292,11 +287,6 @@ export function loadsPumped(optedOut: boolean): boolean {
 /// Whether a load of `path` that found `optedOut` as it started may install a pumped hub, by what is known before its read: it would be pumped (`loadsPumped`), in a workspace window, and the path is a file's editable text, not a draft or a drawing. The read may still find the text ineligible (its size, a carriage return, a board).
 export function loadMayBePumped(path: string, optedOut: boolean): boolean {
   return loadsPumped(optedOut) && windowCaps.workspace && !isDraftPath(path) && isEditableText(path) && !isExcalidraw(path);
-}
-
-/// Whether a pump was ever bound to `hub`: its queue numbers under its lifetime's allocator, so a write of a whole text into it is one built update (`personBuiltWrite`).
-export function hubWasPumped(hub: Mirror): boolean {
-  return pumpedHubs.has(hub);
 }
 
 /// Puts `replica`, rebuilt from a recovery copy, into the hub of `tab`'s pumped load `version` in place of what that load installed (a resume). The load's pump retires before the replica goes in, so nothing of it reads or sends over the new one, and a new pump is bound to the same load, started at once where the one it replaces had started; a load still sweeping starts it when the sweep ends (`startReplicaSync`). "busy" changes nothing and keeps the old binding: no pump of `tab`'s lifetime and of that load holds the tab's hub, the tab left the binding's path, or a view still composes or holds input CodeMirror has not read.
@@ -351,26 +341,16 @@ export function replicaOf(tab: FileTab): { hub: Mirror; load: number } | null {
   return b === undefined || b.binding.tabLifetimeId !== tab.tabLifetimeId ? null : { hub: b.hub, load: b.binding.version };
 }
 
-/// A file install that is not a load (a conflict's answer, a sibling's save) over the hub `tab` holds. The caller has already found the hub not busy and written the tab's saved text and tokens, from which the new replica takes its base. "reseeded": the hub took `text` and its sink wrote `content`. "retired": the text may not have a hub, the tab is legacy from here, and the caller writes `content` itself. "kept": a pump holds the hub, or held it once, whose base is the server's word alone, never the tab's fields, so nothing is installed and the caller leaves the tab's text and tokens as they are. null: the tab holds no hub and the caller keeps its own path, since only a load creates one. A replica rebuilt from a recovery copy goes in through `resumeTabDoc`, never here.
-export function reinstallTabDoc(tab: FileTab, text: string, budget: number): "reseeded" | "retired" | "kept" | null {
-  const hub = hubFor(tab.id);
-  if (hub === undefined) return null;
-  if (boundTo(tab.id, hub) !== undefined || pumpedHubs.has(hub)) return "kept";
-  const load = hubLoad(tab, text, budget, {
-    authorityEpoch: tab.authorityEpoch ?? null,
-    authorityVersion: tab.authorityVersion ?? null,
-    mtimeNs: tab.savedMtimeNs ?? null,
-  });
-  if (load !== null && hub.install(loadReplica(load, newUuid()), budget) === "applied") return "reseeded";
-  retireHub(tab.id, hub, "legacy");
-  return "retired";
+/// What a file's text that is not a load's (a conflict's answer, a sibling's save, the strip a save wrote) finds at `tab`. "kept": a hub holds the tab's text, whose base is the server's word alone, never the tab's fields, so nothing is installed and the caller leaves the tab's text as it is. null: the tab holds no hub and the caller writes the text itself. Only a load installs into a hub; a replica rebuilt from a recovery copy goes in through `resumeTabDoc`.
+export function reinstallTabDoc(tab: FileTab): "kept" | null {
+  return hubFor(tab.id) === undefined ? null : "kept";
 }
 
 /// The tab is leaving the paths a hub may hold (a save as a new draft): its
 /// hub retires and the tab is legacy until a load says otherwise.
 export function retireTabDoc(id: string): void {
   const hub = hubFor(id);
-  if (hub !== undefined) retireHub(id, hub, "legacy");
+  if (hub !== undefined) retireHub(id, hub);
 }
 
 /// Keeps an entry exactly while its id is a file tab of the layout. Called
@@ -390,12 +370,12 @@ export function reapTabDocs(liveIds: ReadonlySet<string>): void {
   }
 }
 
-/// The pump of the hub `tabId` holds, or undefined for a classic hub or a tab with none. Read untracked: a caller that must follow the tab's pump reads `replicaReading`.
+/// The pump of the hub `tabId` holds, or undefined for a tab with none. Read untracked: a caller that must follow the tab's pump reads `replicaReading`.
 export function pumpFor(tabId: string): ReplicaPump | undefined {
   return untrack(() => boundOf(tabId)?.pump);
 }
 
-/// The reading of the pump of the hub `tabId` holds, or null for a classic hub or a tab with none. Read inside a derived or an effect, it follows that tab's pump alone: one bound or let go, and each move of its reading.
+/// The reading of the pump of the hub `tabId` holds, or null for a tab with none. Read inside a derived or an effect, it follows that tab's pump alone: one bound or let go, and each move of its reading.
 export function replicaReading(tabId: string): PumpReading | null {
   entryOf(tabId).followReading();
   const b = boundOf(tabId);
@@ -505,12 +485,12 @@ function noteFocus(id: string): void {
   else focusHandoffs.set(id, focused);
 }
 
-/// Retires the hub of `id` with its pump, noting first whether its editor holds the focus, and leaves `next` as the entry: "legacy", or none.
-function retireHub(id: string, hub: Mirror, next: "legacy" | null): void {
+/// Retires the hub of `id` with its pump, noting first whether its editor holds the focus, and leaves the tab "legacy".
+function retireHub(id: string, hub: Mirror): void {
   noteFocus(id);
   unbind(id);
   hub.retire();
-  entryOf(id).write(next ?? undefined);
+  entryOf(id).write("legacy");
 }
 
 /// The binding of the hub `id` holds now, untracked.
@@ -538,7 +518,6 @@ function bindPump(tab: FileTab, hub: Mirror, version: number, verify?: string): 
     lost: false,
     started: false,
   };
-  pumpedHubs.add(hub);
   bound.set(tab.id, b);
   entryOf(tab.id).readingMoved();
 }
@@ -586,7 +565,7 @@ function readingMoved(id: string): void {
   sync?.readingMoved(id);
 }
 
-/// A pumped hub's revision moved inside a view's update, which takes no dispatch until it ends, while a step the pump installs may dispatch into every view: the kick waits for the end of the turn. Its readers hear at once, since the text they read moved already.
+/// A hub's revision moved inside a view's update, which takes no dispatch until it ends, while a step the pump installs may dispatch into every view: the kick waits for the end of the turn. Its readers hear at once, since the text they read moved already.
 function revisionMoved(id: string, hub: Mirror): void {
   entries.get(id)?.readingMoved();
   if (kicksQueued.has(hub)) return;
@@ -600,7 +579,7 @@ function revisionMoved(id: string, hub: Mirror): void {
   });
 }
 
-/// A pumped hub's numbering follows its lifetime's allocator: edits are held unnumbered while that allocator's lock is pending or in doubt, and the fresh allocator at the last number is one the registry leases and locks, never an id no page holds. Read untracked: a local transaction can run inside a component's effect.
+/// A hub's numbering follows its lifetime's allocator: edits are held unnumbered while that allocator's lock is pending or in doubt, and the fresh allocator at the last number is one the registry leases and locks, never an id no page holds. Read untracked: a local transaction can run inside a component's effect.
 function allocatorOptions(lifetime: string) {
   return {
     numbering: () => untrack(() => numberingAllowed(lifetime)),
@@ -608,7 +587,7 @@ function allocatorOptions(lifetime: string) {
   };
 }
 
-function sinksFor(id: string, self: () => Mirror, pumped: boolean) {
+function sinksFor(id: string, self: () => Mirror) {
   return {
     text: (text: string) => publishText(id, self(), text),
     caret: (from: number, to: number) =>
@@ -616,7 +595,7 @@ function sinksFor(id: string, self: () => Mirror, pumped: boolean) {
         const tab = tabHeldBy(id, self());
         if (tab !== undefined) deps?.setCaret(tab, from, to);
       }),
-    ...(pumped ? { changed: () => revisionMoved(id, self()) } : {}),
+    changed: () => revisionMoved(id, self()),
   };
 }
 
@@ -644,7 +623,7 @@ interface ProbeHub {
   content: string | null;
   queue: Array<{ client: string; seq: number }>;
   views: number;
-  /// The hub's pump, with the load counter it is bound to; absent for a classic hub, whose entry reads as it always has.
+  /// The hub's pump, with the load counter it is bound to.
   pump?: { load: number; reading: PumpReading };
   /// The question the tab's editor asks of its pumped text, read where its banner reads it (`shownReplicaQuestion`): the question of the replica whose pump is bound to the life of the tab the layout holds for the id now, null where none is open. A stop, a missing file or an unchecked one outranks the question in that banner, and `pump.reading` says which. Absent with `pump`.
   readonly question?: { why: AskWhy; unknownOutcome: boolean } | null;

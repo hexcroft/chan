@@ -739,7 +739,7 @@
       ? `loading ${formatSize(tab.loadProgress.loadedBytes)} / ${formatSize(tab.loadProgress.totalBytes)}`
       : "loading...",
   );
-  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, a hub with replica sync off, a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the load's legacy fields and the legacy session's banners say nothing of what its pump holds.
+  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the load's legacy fields and the legacy session's banners say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
 

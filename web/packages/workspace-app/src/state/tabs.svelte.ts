@@ -83,7 +83,6 @@ import { reportUncertainOutcome } from "./mutationReport";
 import {
   configureTabDocs,
   hubFor,
-  hubWasPumped,
   installTabDoc,
   liveSyncOptedOut,
   loadMayBePumped,
@@ -93,7 +92,6 @@ import {
   reapTabDocs,
   reinstallTabDoc,
   replicaBase,
-  replicaBudget,
   replicaOf,
   replicaReadingOf,
   replicaRisks,
@@ -8579,10 +8577,10 @@ export function setTabContentByPerson(tab: FileTab, content: string): "applied" 
   return "applied";
 }
 
-/// The person's choice of a whole text for the tab, kept over what it holds: a recovery copy's Restore. A hub a pump holds, or held, takes it as one built update under its allocator (`personBuiltWrite`), which says only which whole lines differ and so never merges into a peer's edit of those lines unasked, with its line ends made "\n". "refused" means no number could be given now (numbering is held while the allocator's lock is pending or in doubt, or the last number has a run queued or no fresh allocator), or a view composes: nothing changed, and the caller tries again later. Any other tab takes it as `setTabContentByPerson` does.
+/// The person's choice of a whole text for the tab, kept over what it holds: a recovery copy's Restore. A hub takes it as one built update under its allocator (`personBuiltWrite`), which says only which whole lines differ and so never merges into a peer's edit of those lines unasked, with its line ends made "\n". "refused" means no number could be given now (numbering is held while the allocator's lock is pending or in doubt, or the last number has a run queued or no fresh allocator), or a view composes: nothing changed, and the caller tries again later. Any other tab takes it as `setTabContentByPerson` does.
 export function keepTabText(tab: FileTab, text: string): "applied" | "refused" {
   const hub = hubFor(tab.id);
-  if (hub === undefined || !hubWasPumped(hub)) return setTabContentByPerson(tab, text);
+  if (hub === undefined) return setTabContentByPerson(tab, text);
   const next = text.replace(/\r\n?/g, "\n");
   const changes = next !== hub.text();
   const result = hub.personBuiltWrite(next);
@@ -9161,31 +9159,18 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
   // A write sent over the buffer that goes is not this buffer's
   // (`holdsWhatWasSentOver`).
   const installs = took === "disk" || (!sessionTook && (live.content === live.saved || live.content === response.content));
-  // A hub whose view still composes, or holds input CodeMirror has not read,
-  // takes no answer: the tab keeps its text, base and tokens, as a tab edited
-  // while a Reload read does, and the banner says the file holds other text.
-  // The conflict has ended all the same, so its fields above stand.
-  const hub = hubFor(live.id);
-  const busy = !sessionTook && installs && hub?.busy() === true;
-  if (installs && !busy) tabBufferReplacements.set(live.id, (tabBufferReplacements.get(live.id) ?? 0) + 1);
+  if (installs) tabBufferReplacements.set(live.id, (tabBufferReplacements.get(live.id) ?? 0) + 1);
   if (sessionTook) {
     if (took === "disk") live.openedEmpty = response.content === "";
-  } else if (busy) {
-    if (response.content !== live.saved) live.externalChange = true;
-    notify(`${took === "disk" ? "Reload" : "Overwrite"} of ${live.path} was not applied: the tab was being edited. The tab keeps its text.`);
   } else if (installs) {
-    if (hub === undefined) live.content = response.content;
+    // A hub's text is written through the hub alone, and only a load installs into it: a tab that holds one keeps its text.
+    if (reinstallTabDoc(live) === null) live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content === "";
     live.savedMtime = response.mtime ?? null;
     live.savedMtimeNs = response.mtime_ns ?? null;
     live.authorityVersion = response.authority_version ?? null;
     live.authorityEpoch = response.authority_epoch ?? null;
-    // The hub takes the text over the tokens just written, or lets the tab
-    // go where the text may not have one.
-    if (hub !== undefined && reinstallTabDoc(live, response.content, replicaBudget(response.max_editable_bytes) ?? hub.budget) === "retired") {
-      live.content = response.content;
-    }
     live.refusedUnwritten = false;
     live.unresolvedLivePush = false;
     endUnsavedMark(live, "chosen");
@@ -10352,13 +10337,9 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   const path = live.path;
   const sourceContent = live.content;
   const stripOnSave = editorToolsPrefs.stripTrailingWhitespaceOnSave;
-  // The write sends the stripped text. A hub's tab keeps the strip staged
-  // until the write lands (`stripOver`): a write that fails changes nothing
-  // in the hub or the tab. A legacy tab takes the stripped text once the
-  // write lands.
-  const stripHub = stripOnSave ? hubFor(live.id) : undefined;
-  const stripOver = stripHub?.text();
-  const content = stripOnSave ? stripTrailingWhitespaceText(stripOver ?? sourceContent) : sourceContent;
+  // The write sends the stripped text, which the tab takes once the write
+  // lands: a write that fails changes nothing in the tab.
+  const content = stripOnSave ? stripTrailingWhitespaceText(sourceContent) : sourceContent;
   const expectedMtimeNs = live.savedMtimeNs ?? null;
   const expectedMtime = live.savedMtime;
   const authorityVersion = live.authorityVersion ?? null;
@@ -10518,23 +10499,11 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
       );
       return null;
     }
-    // A tab that took a hub while the write was out is written only through
-    // it, so it keeps its text and reads unsaved.
-    if (stripOnSave && stripHub === undefined && content !== sourceContent && done.content === sourceContent && hubFor(done.id) === undefined) {
+    // A hub's text is written through the hub alone: a tab that holds one keeps its text, and reads unsaved against the stripped text the file holds.
+    if (stripOnSave && content !== sourceContent && done.content === sourceContent && reinstallTabDoc(done) === null) {
       done.content = content;
     }
     done.saved = content;
-    // The staged strip, the person's change of exactly the runs it deletes,
-    // lands while the hub still holds the text it was built over: through the
-    // view that owns the caret, in its history, or, while a view is busy,
-    // held for that view like any change from elsewhere, out of its history.
-    // A hub whose text moved on, or that refuses the strip (it would delete a
-    // character of a live preedit, or the hub has retired), keeps its text,
-    // which then differs from the stripped text the file holds: the tab reads
-    // dirty, and its next save strips again.
-    if (stripHub !== undefined && stripOver !== undefined && stripHub.text() === stripOver) {
-      stripHub.personChange(trailingWhitespaceChange(stripOver));
-    }
     done.savedMtime = r.mtime ?? null;
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;
@@ -10835,9 +10804,6 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.loading) continue;
       // Honor an unsaved buffer in the sibling; don't clobber.
       if (holdsUnsavedText(sib)) continue;
-      // Nor text a hub's view is still composing or has not read yet.
-      const hub = hubFor(sib.id);
-      if (hub?.busy()) continue;
       // A sibling whose file was gone holds text that may be its only copy.
       // Where this save wrote other text, the file is back under that text:
       // the sibling keeps it, no longer missing the file and marked unsaved
@@ -10859,8 +10825,8 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // the rule above alone.
       if (!isExcalidraw(sib.path) && isDocSavePaused(sib)) continue;
       sib.saved = content;
-      // A save's answer names no cap, so the hub's own stands.
-      if (hub === undefined || reinstallTabDoc(sib, content, hub.budget) === "retired") sib.content = content;
+      // A hub's text is written through the hub alone: a sibling that holds one keeps its text.
+      if (reinstallTabDoc(sib) === null) sib.content = content;
       sib.error = null;
       sib.fileMissing = null;
     }
@@ -11972,7 +11938,7 @@ function restoreExtensionTabFromSer(sertab: SerTab): ExtensionTab | null {
 /// the file moved, so a draft leaves nothing here for a reopen to open
 /// beside the window that holds it.
 ///
-/// The buffer of a tab a hub holds is flushed by holding its editors' input into the hub's text, with nothing sent; input an editor could not read, or that a view still composes, keeps the tab here.
+/// A tab a pump holds has no file write to flush by: it closes by `closePumpedTabAfterMove`.
 ///
 /// A save that fails leaves the tab open HERE, accepting a tab visible in both
 /// windows over destroying a buffer that never reached disk. So does a load
@@ -11997,16 +11963,7 @@ export async function closeFileTabAfterMove(
   if (tab.kind === "file") {
     notePersonWrite(tab.tabLifetimeId);
     if (closeRefusesWrite(tab)) return;
-    if (hubFor(tab.id) !== undefined) {
-      // A hub's views take their input into its text with nothing sent: no live session holds such a tab. Input none of them could read is the person's and never reached the text the target window reads.
-      noteInputHold(tab.id, holdTabEdits(tab.id));
-      if (inputUncaptured(tab.tabLifetimeId) || tabInputAtRisk(tab.id)) {
-        notify(`${tabLabel(tab)} was not saved and stays in this window.`);
-        return;
-      }
-    } else {
-      sendTabEdits(tab.id);
-    }
+    sendTabEdits(tab.id);
   }
   if (tab.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);

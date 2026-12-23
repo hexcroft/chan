@@ -3,22 +3,25 @@
 // The editor's Remove trailing whitespace command on a tab a hub holds: it
 // deletes exactly the runs the strip removes, built over the hub's text, so a
 // live preedit beside them stays and nothing is written back over it. On a
-// legacy tab it writes the stripped text as it always has.
+// legacy tab it writes the stripped text as it always has. The hub's pump
+// dials a document socket that is never answered, so nothing leaves its queue.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../caretIndex");
 
-import { useClassicHubs } from "../../__tests__/classicHubs";
+import "../docSyncReplica.svelte";
+import { installDocSockets } from "../../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../../__tests__/tabs";
 import { api } from "../../api/client";
+import { setSocketFactory } from "../../api/transport";
 import type { FileResponse } from "../../api/types";
 import { commandById } from "../commands";
 import type { Mirror } from "../replica/mirror";
 import { queueOf } from "../replica/replica";
-import { resetTabDocsForTests, tabDocFor } from "../tabDocs.svelte";
+import { pumpFor, resetTabDocsForTests, tabDocFor } from "../tabDocs.svelte";
 import { clearRecentlyClosedTabsForTest, refreshTabFromDisk } from "../tabs.svelte";
 
 import "./editor";
@@ -36,14 +39,14 @@ const COMMIT = "\u65e5";
 
 let views: EditorView[] = [];
 
-// The hubs here hold no pump: the strip goes through the hub's own queue, whichever kind the hub is.
-beforeAll(useClassicHubs);
+beforeEach(() => installDocSockets());
 
 afterEach(async () => {
   for (const view of views.splice(0)) view.destroy();
   document.body.innerHTML = "";
   vi.restoreAllMocks();
   resetTabDocsForTests();
+  setSocketFactory(null);
   localStorage.clear();
   clearRecentlyClosedTabsForTest();
   await closeTabsAndForgetKeptDrafts();
@@ -84,6 +87,7 @@ describe("Remove trailing whitespace", () => {
   test("on a hub tab whose view composes, deletes both runs and keeps the live preedit, which the composition's commit then replaces", async () => {
     await load(`a ${LS}b `);
     const hub = hubOf();
+    expect(pumpFor(TAB), "the hub's load bound a pump").toBeDefined();
     const { view, ime } = openView(hub);
     ime.composing = true;
     view.dispatch({ changes: { from: 1, insert: "nih" }, selection: { anchor: 4 }, userEvent: "input.type.compose" });

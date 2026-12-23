@@ -6,12 +6,15 @@
 // between a hub and none remounts the editor once and keeps the caret and
 // the focus where they were, moves and modes keep the hub's text, caret and
 // queue, and the table, Restore and a rename to a drawing write through the
-// hub. Every test fails on a logged or thrown error and on a tab body that
-// failed to draw, so a write from a derived or a template expression, which
-// the Svelte development build throws, turns it red.
+// hub. The demo speaks no document protocol, so each hub's pump dials a
+// socket of the test's own, and a test that needs the server's word (an
+// edit confirmed, a Save answered) gives it. Every test fails on a logged or
+// thrown error and on a tab body that failed to draw, so a write from a
+// derived or a template expression, which the Svelte development build
+// throws, turns it red.
 
 import { undo } from "@codemirror/commands";
-import { ChangeSet, EditorState } from "@codemirror/state";
+import { ChangeSet, EditorState, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
@@ -30,8 +33,6 @@ const h = vi.hoisted(() => ({
   carets: [] as Array<{ id: string; from: number; to: number }>,
   /// Every document session asked for, and whether one was given.
   sessions: [] as Array<{ id: string; took: boolean }>,
-  /// The URL of every socket the page dialed.
-  sockets: [] as string[],
   /// Focus probes registered and not yet removed, by tab id.
   probes: new Map<string, number>(),
   /// Whether a tab that asks for a document session is given none, so a tab with no hub saves classically.
@@ -87,7 +88,7 @@ vi.mock("../state/tabDocs.svelte", async (importOriginal) => {
 import Workspace from "./Workspace.svelte";
 import { api } from "../api/client";
 import { isDraftClientPath } from "../api/fileIdentity";
-import { setFetchImpl, setSocketFactory } from "../api/transport";
+import { setFetchImpl } from "../api/transport";
 import { DemoGraph } from "../demo/graph";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { MockReports } from "../demo/report";
@@ -97,9 +98,12 @@ import { DEMO_MAX_EDITABLE_BYTES, type MockWorkspaceStore } from "../demo/store"
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { stripTrailingWhitespaceText } from "../editor/tools";
 import { draftPath } from "../__tests__/drafts";
+import { diskState, flushFrame, hello, resume } from "../__tests__/replicaPump";
+import { docSockets, goLiveOver, installDocSocketsOver, L1, land } from "../__tests__/replicaSync";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { commandById } from "../state/commands";
 import "../state/commands/install";
+import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import type { Mirror } from "../state/replica/mirror";
@@ -107,7 +111,7 @@ import { loadReplica, queueOf } from "../state/replica/replica";
 import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { resetSceneSyncForTests, sceneSessionFor } from "../state/sceneSync.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
-import { configureReplicaSync, configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+import { configureTabDocs, pumpFor, replicaBase, replicaSynced, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
 import { workspace } from "../state/workspace.svelte";
 import {
   cancelPaneMode,
@@ -117,6 +121,7 @@ import {
   commitPaneMode,
   enterPaneMode,
   focusPane,
+  forceReloadFromDisk,
   isDirty,
   issueCaretCommand,
   layout,
@@ -145,9 +150,6 @@ import {
 // hands over at its load. The same writers again, with the caret's counted,
 // so a hub's caret writes are seen as an editor's are.
 configureTabDocs({ liveTab: (id) => liveFileTabById(id) ?? undefined, setContent: setTabContent, setCaret: setTabCaret });
-
-// These tests are of a hub that saves classically, which a page has only where no sync module is registered. The store's module graph registers one, so it is taken away here: the demo speaks no document protocol for a pump to save through.
-configureReplicaSync(null);
 
 // jsdom lays nothing out; CodeMirror measures text at each frame.
 globalThis.ResizeObserver = class {
@@ -194,7 +196,6 @@ beforeEach(async () => {
   localStorage.clear();
   h.carets.length = 0;
   h.sessions.length = 0;
-  h.sockets.length = 0;
   h.probes.clear();
   h.noSessions = false;
   timers = trackTimers();
@@ -210,10 +211,8 @@ beforeEach(async () => {
       { path: "data/w.tsv", kind: "text", size: 20, mtime: 100, content: "name\tqty\t\napple\t1\t\n" },
     ],
   }, { editableCap: DEMO_MAX_EDITABLE_BYTES });
-  setSocketFactory((url) => {
-    h.sockets.push(url);
-    return demoSocketFactory(url);
-  });
+  // The demo speaks no document protocol: a hub's pump dials a socket of the test's own, which a test answers where it needs the server's word.
+  installDocSocketsOver(demoSocketFactory);
   await refreshWorkspace();
   resetLayout([]);
   uncaught = [];
@@ -321,7 +320,39 @@ function live(id: string): FileTab {
 function hubOf(id: string): Mirror {
   const doc = tabDocFor(id);
   if (doc === undefined || doc === "legacy") throw new Error(`tab ${id} holds no hub: ${String(doc)}`);
+  if (pumpFor(id) === undefined) throw new Error(`the hub of tab ${id} has no pump`);
   return doc;
+}
+
+/// Answers the tab's newest document socket as the server answers the first attach of a load that named no version, which the demo's reads never do: the text the load read, at version 1. The tab's pump is live from here and sends each edit as it is made.
+async function goLive(id: string): Promise<void> {
+  goLiveOver(replicaSynced(id) ?? "");
+  await settle();
+}
+
+/// The server confirms the last push the newest document socket carried: nothing of it stays queued.
+async function confirmPush(): Promise<void> {
+  land();
+  await settle();
+}
+
+/// The sync route answers each Save as a server that holds every edit the tab's socket had confirmed: nothing new at the tab's version, and a clean flush. Returns whether each exchange asked for a flush.
+function answerSaves(id: string): () => Array<boolean | undefined> {
+  const sync = vi.spyOn(api, "docSync").mockImplementation(async () => (
+    { status: 200, body: { frames: [hello(), resume(replicaBase(id)!.version, L1), ...diskState(), flushFrame(false)] } }
+  ));
+  return () => sync.mock.calls.map((call) => (call[0] as { flush?: boolean }).flush);
+}
+
+/// The text every push the page's document sockets carried makes of `over`, applied in the order sent.
+function pushedOver(over: string): string {
+  let text = Text.of(over.split("\n"));
+  for (const socket of docSockets) {
+    for (const push of socket.pushes()) {
+      for (const u of push.updates) text = ChangeSet.fromJSON(u.changes).apply(text);
+    }
+  }
+  return text.toString();
 }
 
 function isHub(id: string): boolean {
@@ -376,7 +407,6 @@ function place(view: EditorView, pos: number): void {
   view.dispatch({ selection: { anchor: pos } });
 }
 
-const docSockets = (): string[] => h.sockets.filter((url) => url.includes("/api/doc/ws"));
 const sessionsTaken = (): string[] => h.sessions.filter((s) => s.took).map((s) => s.id);
 const zeroCarets = (id: string) => h.carets.filter((c) => c.id === id && c.from === 0 && c.to === 0);
 
@@ -432,7 +462,7 @@ function puts(write: MockInstance<typeof api.write>): Array<[string, string]> {
 }
 
 describe("the first load", () => {
-  test("mounts no editor while the read runs, then one hub view of the file's text, whose typing queues seq 1, 2 and 3 under one client with no document session", async () => {
+  test("mounts no editor while the read runs, then one hub view of the file's text, whose typing queues seq 1, 2 and 3 under one client with no document session and one socket, its pump's", async () => {
     const hold = holdFileStreams();
     const target = await mountLayout();
     const opening = openInActivePane(PATH);
@@ -452,13 +482,13 @@ describe("the first load", () => {
     type(hubView(id), "xyz");
     await settle();
 
-    expect({ reading, loaded, queued: queued(hub), content: live(id).content, sessions: sessionsTaken(), docSockets: docSockets() }).toEqual({
+    expect({ reading, loaded, queued: queued(hub), content: live(id).content, sessions: sessionsTaken(), docSockets: docSockets.length }).toEqual({
       reading: { loading: true, editors: 0, toolbar: true, doc: undefined },
       loaded: { views: 1, editors: 1, text: TEXT },
       queued: { seqs: [1, 2, 3], clients: 1 },
       content: `xyz${TEXT}`,
       sessions: [],
-      docSockets: [],
+      docSockets: 1,
     });
   });
 
@@ -839,22 +869,24 @@ describe("a reload of the same hub", () => {
     const id = await open(PATH);
     const hub = hubOf(id);
     const view = hubView(id);
-    // The person deletes "bar " and saves; another writer then puts it back.
+    await goLive(id);
+    // The person deletes "bar ", which the server confirms; another writer then puts it back.
     view.dispatch({ changes: { from: 6, to: 10 }, userEvent: "delete" });
     place(view, 30);
-    await saveTab(live(id));
     await settle();
+    await confirmPush();
     disk.write(PATH, TEXT);
     await reload(id);
     const first = {
       same: hubView(id) === view && views(target).length === 1, text: view.state.doc.toString(), head: view.state.selection.main.head,
       focus: view.hasFocus, queue: queue(hub), undo: undo(view), afterUndo: view.state.doc.toString(),
     };
-    // Again with text typed and saved, and a reload of the same length.
+    // Again with text typed and confirmed, and a reload of the same length.
+    await goLive(id);
     type(view, "!");
     const typed = view.state.doc.toString();
-    await saveTab(live(id));
     await settle();
+    await confirmPush();
     const equal = typed.replace("omega", "OMEGA");
     disk.write(PATH, equal);
     await reload(id);
@@ -884,7 +916,7 @@ describe("a change between a hub and none", () => {
   ] as const;
 
   beforeEach(() => {
-    // The legacy editor here saves classically, as the hub's does.
+    // The legacy editor here saves classically.
     h.noSessions = true;
   });
 
@@ -896,6 +928,7 @@ describe("a change between a hub and none", () => {
     place(before.view, 5);
     await settle();
     const write = vi.spyOn(api, "write");
+    const flushes = answerSaves(id);
     const mounts = countMounts(target);
     change();
     await reload(id);
@@ -906,21 +939,28 @@ describe("a change between a hub and none", () => {
       focus: view.hasFocus, content: t.content, saved: t.saved, token: t.savedMtimeNs === disk.read(PATH)!.mtime_ns,
       queue: isHub(id) ? queue(hubOf(id)) : null,
     };
+    // A hub's edit goes to the server as it is typed and is saved once the server confirms it; a legacy tab's goes with its save.
+    if (isHub(id)) await goLive(id);
     type(view, "!");
     await settle();
     const typed = { content: live(id).content, dirty: isDirty(live(id)), queued: isHub(id) ? queued(hubOf(id)) : null };
+    if (isHub(id)) await confirmPush();
     await saveTab(live(id));
     await settle();
     const lf = installed.replaceAll("\r\n", "\n");
+    const edited = `${lf.slice(0, 5)}!${lf.slice(5)}`;
 
-    expect({ before: before.hub, after, typed, puts: puts(write), dirty: isDirty(live(id)) }).toEqual({
+    expect({ before: before.hub, after, typed, puts: puts(write), pushed: pushedOver(lf), flushes: flushes(), dirty: isDirty(live(id)) }).toEqual({
       before: hubBefore,
       after: {
         hub: !hubBefore, mounts: 1, fresh: true, head: 5, caret: { from: 5, to: 5 }, focus: true,
         content: installed, saved: installed, token: true, queue: hubBefore ? null : [],
       },
-      typed: { content: `${lf.slice(0, 5)}!${lf.slice(5)}`, dirty: true, queued: hubBefore ? null : { seqs: [1], clients: 1 } },
-      puts: [[PATH, `${lf.slice(0, 5)}!${lf.slice(5)}`]],
+      typed: { content: edited, dirty: true, queued: hubBefore ? null : { seqs: [1], clients: 1 } },
+      // The legacy tab writes its text whole; the hub's pump sends the edit alone, and its Save asks the server to flush.
+      puts: hubBefore ? [[PATH, edited]] : [],
+      pushed: hubBefore ? lf : edited,
+      flushes: hubBefore ? [] : [true],
       dirty: false,
     });
   });
@@ -1148,7 +1188,7 @@ describe("what keeps the hub's text, caret and queue", () => {
     }],
   ] as const;
 
-  test.each(ops)("%s keeps them exactly and takes no document session", async (_name, op) => {
+  test.each(ops)("%s keeps them exactly, takes no document session and dials no socket but its pump's", async (_name, op) => {
     await mountLayout();
     const id = await open(PATH);
     const view = hubView(id);
@@ -1161,12 +1201,12 @@ describe("what keeps the hub's text, caret and queue", () => {
     await op(id, () => between.push(held()));
     await settle();
 
-    expect({ before, between, after: held(), sessions: sessionsTaken(), docSockets: docSockets() }).toEqual({
+    expect({ before, between, after: held(), sessions: sessionsTaken(), docSockets: docSockets.length }).toEqual({
       before: { text: `ab${TEXT}`, content: `ab${TEXT}`, caret: { from: 7, to: 7 }, queue: before.queue, views: 1 },
       between: between.map(() => before),
       after: before,
       sessions: [],
-      docSockets: [],
+      docSockets: 1,
     });
     expect(before.queue.map((u) => u.seq)).toEqual([1, 2]);
   });
@@ -1176,6 +1216,8 @@ describe("a table of a hub tab", () => {
   test.each([["data/t.csv", ","], ["data/t.tsv", "\t"]] as const)("%s: a cell commit, a Source edit, the table again and a save send exactly the hub's text, one queued edit each", async (path, d) => {
     const target = await mountLayout();
     const id = await open(path);
+    const loaded = hubOf(id).text();
+    await goLive(id);
     const mode = live(id).mode;
     target.querySelector<HTMLButtonElement>('button[data-cell="1:1"]')!.click();
     await settle();
@@ -1192,19 +1234,24 @@ describe("a table of a hub tab", () => {
     view.dispatch({ changes: { from: view.state.doc.length, insert: `fig${d}3\n` }, userEvent: "input.paste" });
     toggleActiveFileTabMode();
     await settle();
+    const both = queued(hubOf(id));
+    // The server confirms the cell's edit, then the Source edit the pump sends after it.
+    await confirmPush();
+    await confirmPush();
     const write = vi.spyOn(api, "write");
+    const flushes = answerSaves(id);
     await saveTab(live(id));
     await settle();
     const after = `name${d}qty\napple${d}5\npear${d}2\nfig${d}3\n`;
 
     expect({
       mode, committed, seeded, table: live(id).mode, fig: target.querySelector('button[data-cell="3:0"]')?.textContent, puts: puts(write),
-      queued: queued(hubOf(id)), dirty: isDirty(live(id)),
+      pushed: pushedOver(loaded), flushes: flushes(), queued: both, dirty: isDirty(live(id)),
     }).toEqual({
       mode: "table",
       committed: { text: `name${d}qty\napple${d}5\npear${d}2\n`, queued: { seqs: [1], clients: 1 } },
       seeded: `name${d}qty\napple${d}5\npear${d}2\n`,
-      table: "table", fig: "fig", puts: [[path, after]], queued: { seqs: [1, 2], clients: 1 }, dirty: false,
+      table: "table", fig: "fig", puts: [], pushed: after, flushes: [true], queued: { seqs: [1, 2], clients: 1 }, dirty: false,
     });
   });
 
@@ -1296,7 +1343,7 @@ describe("a rename between text and a drawing", () => {
     return !(isHub(id) && sceneSessionFor(id) !== undefined);
   }
 
-  test("a hub JSON tab renamed to a drawing stays text through the toggle, saves its edit, and leaves its hub at the next reload, after which the toggle reaches the board", async () => {
+  test("a hub JSON tab renamed to a drawing stays text through the toggle, and leaves its hub at the reload the person then asks for, after which the toggle reaches the board", async () => {
     await mountLayout();
     const id = await open("data/d.json", { mode: "source" });
     const hub = hubOf(id);
@@ -1308,29 +1355,29 @@ describe("a rename between text and a drawing", () => {
     // The toggle app.editor.toggleMode dispatches, as the app runs it.
     toggleActiveFileTabMode();
     await settle();
-    const toggled = { mode: live(id).mode, hub: tabDocFor(id) === hub };
+    const toggled = { mode: live(id).mode, hub: tabDocFor(id) === hub, views: hub.views().length };
     steps.push(oneOwner(id));
-    const view = hubView(id);
-    const at = SCENE.indexOf('"chan"') + 5;
-    view.dispatch({ changes: { from: at, insert: "X" }, userEvent: "input.type" });
-    const edited = SCENE.slice(0, at) + "X" + SCENE.slice(at);
+    // The hub's pump was bound to the path the file left, so it has stopped, and only a Reload the person asks for and agrees to replaces what the tab holds.
     const write = vi.spyOn(api, "write");
-    await saveTab(live(id));
+    const reloading = forceReloadFromDisk(id);
     await settle();
-    steps.push(oneOwner(id));
-    await reload(id);
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await settle();
     const reloaded = { doc: tabDocFor(id), retired: hub.retired, content: live(id).content };
     steps.push(oneOwner(id));
     toggleActiveFileTabMode();
     await settle();
     steps.push(oneOwner(id));
 
-    expect({ toggled, puts: puts(write), reloaded, board: live(id).mode, steps }).toEqual({
-      toggled: { mode: "source", hub: true },
-      puts: [["data/d.excalidraw", edited]],
-      reloaded: { doc: "legacy", retired: true, content: edited },
+    expect({ toggled, asked, puts: puts(write), reloaded, board: live(id).mode, steps }).toEqual({
+      toggled: { mode: "source", hub: true, views: 1 },
+      asked: true,
+      puts: [],
+      reloaded: { doc: "legacy", retired: true, content: SCENE },
       board: "canvas",
-      steps: [true, true, true, true, true, true],
+      steps: [true, true, true, true, true],
     });
   });
 
@@ -1353,18 +1400,22 @@ describe("a rename between text and a drawing", () => {
     await reload(id);
     steps.push(oneOwner(id));
     const view = hubView(id);
+    await goLive(id);
     view.dispatch({ changes: { from: 0, insert: " " }, userEvent: "input.type" });
+    await settle();
+    await confirmPush();
     const write = vi.spyOn(api, "write");
+    const flushes = answerSaves(id);
     await saveTab(live(id));
     await settle();
     steps.push(oneOwner(id));
 
-    expect({ opened, onBoard, left, hub: isHub(id), puts: puts(write), steps }).toEqual({
+    expect({ opened, onBoard, left, hub: isHub(id), puts: puts(write), pushed: pushedOver(SCENE), flushes: flushes(), dirty: isDirty(live(id)), steps }).toEqual({
       opened: { mode: "canvas", doc: "legacy" },
       onBoard: { mode: "canvas", doc: "legacy" },
       left: { mode: "source", doc: "legacy" },
       hub: true,
-      puts: [["boards/b.json", ` ${SCENE}`]],
+      puts: [], pushed: ` ${SCENE}`, flushes: [true], dirty: false,
       steps: [true, true, true, true, true, true],
     });
   });

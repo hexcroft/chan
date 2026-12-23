@@ -326,7 +326,7 @@ class HubPresence {
     if (this.#owner === view && (u.selectionSet || focused)) this.#moved();
   }
 
-  /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub with no pump sends nothing, so nothing is timed.
+  /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub whose pump has let go sends nothing, so nothing is timed.
   #moved(): void {
     if (this.#send !== null || pumpFor(this.tabId) === undefined) return;
     this.#send = setTimeout(() => {

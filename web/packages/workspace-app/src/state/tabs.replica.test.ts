@@ -1,19 +1,21 @@
 // @vitest-environment jsdom
 //
 // The tab module's routes for a tab a hub holds: the person's whole-text
-// writes, the person's strip and the strip a save writes back go through
-// the hub, a conflict's answer and a sibling's save reseed it or let it go,
-// a hub tab never becomes a board, a save as a new draft lets it go, and it
-// takes no live session.
+// writes and the person's strip go through the hub, a load that meets input
+// in progress leaves it, a hub tab never becomes a board, a save as a new
+// draft lets it go, and it takes no live session. A legacy tab beside it
+// takes a save's strip, a conflict's answer and a sibling's save as it
+// always has. Each hub's pump dials a fake document socket behind the
+// transport's factory.
 
-import { history, undo } from "@codemirror/commands";
-import { ChangeSet, EditorState, Text, type Extension } from "@codemirror/state";
+import { ChangeSet, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./caretIndex");
 
-import { useClassicHubs } from "../__tests__/classicHubs";
+import "./docSyncReplica.svelte";
+import { answer, goLive, installDocSockets, land, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { draftPath } from "../__tests__/drafts";
 import { api } from "../api/client";
@@ -27,7 +29,7 @@ import { setNotifyHandler } from "./notify.svelte";
 import type { Mirror } from "./replica/mirror";
 import { loadReplica, queueOf } from "./replica/replica";
 import { localEditRevision } from "./recoveryCopies.svelte";
-import { resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
+import { pumpFor, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   beginMissingFileReopen,
   cancelPaneMode,
@@ -36,9 +38,7 @@ import {
   dismissConflict,
   endMissingFileReopen,
   isDirty,
-  keepTabText,
   openInPane,
-  overwriteConflictedTab,
   refreshTabFromDisk,
   reloadConflictedTab,
   saveGoneDraftAsNewDraft,
@@ -77,12 +77,10 @@ class QuietSocket {
   }
 }
 
-// The hubs here save classically: these are the tab module's routes for a hub with no pump.
-beforeAll(useClassicHubs);
-
 beforeEach(() => {
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
+  installDocSockets();
 });
 
 afterEach(async () => {
@@ -102,10 +100,6 @@ afterEach(async () => {
   resetDraftsForTests();
 });
 
-function answer(path: string, content: string, extra: Partial<FileResponse> = {}): FileResponse {
-  return { path, content, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: CAP, ...extra };
-}
-
 function blank(id: string, path = PATH, over: Partial<FileTab> = {}): FileTab {
   return fileTab({ id, path, content: "", saved: "", mode: "source", ...over });
 }
@@ -121,8 +115,10 @@ function hubOf(id: string): Mirror {
   return doc;
 }
 
+/// A hub over `text`, whose load bound a pump that has dialed and waits for the server's answer.
 async function install(id: string, text: string, extra: Partial<FileResponse> = {}): Promise<Mirror> {
   expect(await load(id, text, extra)).toBe("installed");
+  expect(pumpFor(id), "the load bound a pump").toBeDefined();
   return hubOf(id);
 }
 
@@ -140,12 +136,6 @@ function openView(hub: Mirror, extensions: Extension[] = []): { view: EditorView
   Object.defineProperty(view, "composing", { configurable: true, get: () => ime.composing });
   views.push(view);
   return { view, ime };
-}
-
-/// What the tab holds of its file.
-function base(t: FileTab) {
-  return { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null,
-    epoch: t.authorityEpoch ?? null };
 }
 
 describe("the person's whole-text write", () => {
@@ -181,18 +171,6 @@ describe("the person's whole-text write", () => {
 
   // A guard: a tab with no hub takes the text as it always has, line ends
   // and all.
-  // A text kept over the tab's (a recovery copy's Restore) is one built update only in a hub a pump holds or held: a hub with none takes it as any whole-text write of the person's.
-  test("a text kept over the tab's is taken as the person's typed write too", async () => {
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "hello\n");
-
-    const answered = keepTabText(readTab(TAB)!, "restored\r\n");
-
-    const r = hub.replica();
-    expect({ answered, queue: queueOf(r).map((u) => [u.client === r.clientId, u.seq, u.built]), content: readTab(TAB)!.content })
-      .toEqual({ answered: "applied", queue: [[true, 1, false]], content: "restored\n" });
-  });
-
   test("on a legacy tab writes the text as given and answers applied", async () => {
     resetLayout([blank(TAB)]);
     await load(TAB, "a\r\nc");
@@ -253,199 +231,8 @@ describe("the person's edit of a hub tab with no view, counted for the tab's lif
 });
 
 describe("the strip a save writes back", () => {
-  test("goes through the hub as one queued deletion, and the hub, the tab and the write hold exactly the stripped text", async () => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "a\nb");
-    expect(setTabContentByPerson(readTab(TAB)!, "a  \n\tb\t")).toBe("applied");
-    const before = queueOf(hub.replica());
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
-
-    await saveTab(readTab(TAB)!);
-
-    const after = queueOf(hub.replica());
-    const t = readTab(TAB)!;
-    expect(write.mock.calls[0]![1]).toBe("a\n\tb");
-    expect({ text: hub.text(), content: t.content, saved: t.saved, token: t.savedMtimeNs, queued: after.length - before.length })
-      .toEqual({ text: "a\n\tb", content: "a\n\tb", saved: "a\n\tb", token: "3000", queued: 1 });
-    expect(after.slice(0, before.length)).toEqual(before);
-    // The queued strip is the deletions of the line ends' whitespace alone.
-    const strip = after[before.length]!.changes;
-    expect(strip.toJSON()).toEqual([1, [2], 3, [1]]);
-    expect(strip.apply(Text.of(["a  ", "\tb\t"])).toString()).toBe("a\n\tb");
-  });
-
-  // A line separator or a paragraph separator ends a line for the strip but
-  // not for the editor, so the two runs it deletes sit on one editor line.
-  test.each([
-    ["a line feed", "\n"],
-    ["a line separator", "\u2028"],
-    ["a paragraph separator", "\u2029"],
-  ])("while a view composes, deletes the runs before %s and at the end as one held deletion: the write, saved, the tab and the hub hold the same text", async (_what, sep) => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "a\nb");
-    expect(setTabContentByPerson(readTab(TAB)!, `a ${sep}nihb `)).toBe("applied");
-    openView(hub).ime.composing = true;
-    const before = queueOf(hub.replica());
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
-
-    await saveTab(readTab(TAB)!);
-
-    const stripped = `a${sep}nihb`;
-    const t = readTab(TAB)!;
-    const after = queueOf(hub.replica());
-    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), dirty: isDirty(t),
-      kept: after.slice(0, before.length), strip: after.slice(before.length).map((u) => u.changes.toJSON()) }).toEqual({
-      put: [stripped], saved: stripped, content: stripped, text: stripped, dirty: false,
-      kept: before, strip: [[1, [1], 5, [1]]],
-    });
-  });
-
-  // The preedit is the composition's until it ends, and its trailing space
-  // is no whitespace of the file's yet: the strip, which would delete it, is
-  // refused whole once the write lands, so the tab keeps its text and reads
-  // dirty against the stripped text the file holds.
-  test("while a view composes a preedit that ends in a space, writes the stripped text, and the tab, the hub and the view keep their text and read dirty", async () => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "a\nb");
-    expect(setTabContentByPerson(readTab(TAB)!, "a \nb")).toBe("applied");
-    const { view, ime } = openView(hub);
-    ime.composing = true;
-    view.dispatch({ changes: { from: view.state.doc.length, insert: "ni " }, userEvent: "input.type.compose" });
-    const before = queueOf(hub.replica());
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
-
-    await saveTab(readTab(TAB)!);
-
-    const held = "a \nbni ";
-    const stripped = "a\nbni";
-    const t = readTab(TAB)!;
-    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
-      dirty: isDirty(t), queue: queueOf(hub.replica()) }).toEqual({
-      put: [stripped], saved: stripped, content: held, text: held, view: held, dirty: true, queue: before,
-    });
-  });
-
-  // The strip waits for the write's answer and lands only over the text it
-  // was built from, so a commit made while the write is out keeps its text
-  // and the whitespace.
-  test("is not applied over a commit that lands while the save is out: saved is the text sent, the hub, the tab and the view keep the commit and the whitespace, and the tab is dirty", async () => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "a\nb");
-    expect(setTabContentByPerson(readTab(TAB)!, "a  \n\tb\t")).toBe("applied");
-    const { view, ime } = openView(hub);
-    view.dispatch({ selection: { anchor: view.state.doc.length } });
-    ime.composing = true;
-    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
-    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    // Every text the tab holds from the save on.
-    const texts: string[] = [];
-    const saving = saveTab(readTab(TAB)!);
-    texts.push(readTab(TAB)!.content);
-
-    // The composition commits while the write is out.
-    view.dispatch({ changes: { from: view.state.doc.length, insert: "x" }, userEvent: "input.type.compose" });
-    ime.composing = false;
-    texts.push(readTab(TAB)!.content);
-    answer({ mtime: 3, mtime_ns: "3000" });
-    await saving;
-    texts.push(readTab(TAB)!.content);
-    // A frame, then a zero timeout: a change the view held would land now.
-    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
-
-    const committed = "a  \n\tb\tx";
-    const t = readTab(TAB)!;
-    expect(write.mock.calls.map((call) => call[1])).toEqual(["a\n\tb"]);
-    expect({ saved: t.saved, token: t.savedMtimeNs, text: hub.text(), content: t.content, view: view.state.doc.toString(), dirty: isDirty(t), texts,
-      queued: queue(hub).length }).toEqual({
-      saved: "a\n\tb", token: "3000", text: committed, content: committed, view: committed, dirty: true,
-      texts: ["a  \n\tb\t", committed, committed], queued: 2,
-    });
-  });
-
-  // With no view busy the strip lands through the view that owns the caret,
-  // as an edit of the person's, in its history: an undo brings the
-  // whitespace back, unsaved.
-  test("waits for the write's answer, and then lands as an edit the view can undo", async () => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "ab");
-    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
-    const { view } = openView(hub, [history()]);
-    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
-    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
-
-    const saving = saveTab(readTab(TAB)!);
-    const during = { content: readTab(TAB)!.content, text: hub.text(), view: view.state.doc.toString() };
-    answer({ mtime: 3, mtime_ns: "3000" });
-    await saving;
-    const t = readTab(TAB)!;
-    const landed = { saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(), dirty: isDirty(t) };
-    const undid = undo(view);
-
-    expect({ put: write.mock.calls.map((call) => call[1]), during, landed, undid,
-      undone: { content: t.content, text: hub.text(), view: view.state.doc.toString(), dirty: isDirty(t) } }).toEqual({
-      put: ["ab"],
-      during: { content: "ab ", text: "ab ", view: "ab " },
-      landed: { saved: "ab", content: "ab", text: "ab", view: "ab", dirty: false },
-      undid: true,
-      undone: { content: "ab ", text: "ab ", view: "ab ", dirty: true },
-    });
-  });
-
-  // A failed write leaves the strip unapplied: nothing in the hub or the tab
-  // changes, and the tab stays unsaved.
-  test.each([
-    ["no view composes", false],
-    ["a view composes", true],
-  ])("a write that fails while %s leaves the hub, the tab and the view holding the whitespace, and the tab dirty", async (_what, composing) => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "ab");
-    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
-    const { view, ime } = openView(hub);
-    ime.composing = composing;
-    const before = queue(hub);
-    const write = vi.spyOn(api, "write").mockRejectedValue(new Error("offline"));
-
-    await expect(saveTab(readTab(TAB)!)).rejects.toThrow("offline");
-
-    const t = readTab(TAB)!;
-    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
-      dirty: isDirty(t), queue: queue(hub) }).toEqual({
-      put: ["ab"], saved: "ab", content: "ab ", text: "ab ", view: "ab ", dirty: true, queue: before,
-    });
-  });
-
-  // The strip lands only over the text it was built from: text typed while
-  // the write is out keeps its whitespace, and the tab reads dirty against
-  // the stripped text the file holds, which its next save strips again.
-  test("is not applied over text typed while the write is out: the tab keeps what was typed and the whitespace, and reads dirty", async () => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "ab");
-    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
-    const { view } = openView(hub);
-    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
-    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
-
-    const saving = saveTab(readTab(TAB)!);
-    view.dispatch({ changes: { from: view.state.doc.length, insert: "x" }, userEvent: "input.type" });
-    answer({ mtime: 3, mtime_ns: "3000" });
-    await saving;
-
-    const t = readTab(TAB)!;
-    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
-      dirty: isDirty(t) }).toEqual({
-      put: ["ab"], saved: "ab", content: "ab x", text: "ab x", view: "ab x", dirty: true,
-    });
-  });
-
-  // A guard: a legacy tab sends the stripped text and takes it once the
-  // write lands, and keeps its text when the write fails.
+  // A legacy tab sends the stripped text and takes it once the write lands,
+  // and keeps its text when the write fails.
   test.each([
     ["fails", false],
     ["lands", true],
@@ -522,95 +309,11 @@ describe("a strip while another writer's whitespace lies inside a live preedit",
       ended: { text: "a\nb", content: "a\nb", view: "a\nb" },
     });
   });
-
-  test.each(ARRIVALS)("the strip a save writes back, when %s, lands: the write, saved, the tab and the hub hold the stripped text", async (_what, arrive) => {
-    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
-    const { hub, view, ime } = await split(arrive);
-    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
-
-    await saveTab(readTab(TAB)!);
-    const t = readTab(TAB)!;
-    const saved = { put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), dirty: isDirty(t) };
-    await cancel(view, ime);
-
-    expect({ saved, ended: { text: hub.text(), content: readTab(TAB)!.content, view: view.state.doc.toString() } }).toEqual({
-      saved: { put: ["an\nihb"], saved: "an\nihb", content: "an\nihb", text: "an\nihb", dirty: false },
-      ended: { text: "a\nb", content: "a\nb", view: "a\nb" },
-    });
-  });
 });
 
-describe("a conflict's answer over a hub tab", () => {
-  /// A hub tab the server's session holds in disk conflict, its dialog open.
-  async function conflicted(): Promise<Mirror> {
-    resetLayout([blank(TAB)]);
-    const hub = await install(TAB, "mine", {
-      mtime_ns: "100", authority_version: 3, authority_epoch: "object-1", disk_conflicted: true,
-      conflict_disk_mtime_ns: "200", conflict_disk_side: "side@200",
-    });
-    Object.assign(conflictDialog, {
-      open: true, kind: "classic", tabId: TAB, path: PATH, currentMtime: 1, currentMtimeNs: "100",
-      currentAuthorityVersion: 3, currentAuthorityEpoch: "object-1", diskConflicted: true,
-    });
-    return hub;
-  }
-
+describe("a conflict's answer over a tab with no hub", () => {
   const server = (content: string, extra: Partial<FileResponse> = {}) =>
     answer(PATH, content, { mtime_ns: "2000000000", authority_version: 4, authority_epoch: "object-2", disk_conflicted: false, ...extra });
-
-  test.each([
-    ["Reload", () => reloadConflictedTab()],
-    ["Overwrite", () => overwriteConflictedTab()],
-  ])("%s while a view composes ends the conflict and its banner, and the tab keeps its text, base and hub", async (choice, press) => {
-    const hub = await conflicted();
-    openView(hub).ime.composing = true;
-    const kept = base(readTab(TAB)!);
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));
-
-    await press();
-
-    const t = readTab(TAB)!;
-    expect({ conflicted: t.diskConflicted, dialog: conflictDialog.open, base: base(t), changed: t.externalChange, doc: tabDocFor(TAB),
-      text: hub.text(), queue: queue(hub) }).toEqual({
-      conflicted: false, dialog: false, base: kept, changed: true, doc: hub, text: "mine", queue: [],
-    });
-    expect(notes).toContain(`${choice} of ${PATH} was not applied: the tab was being edited. The tab keeps its text.`);
-  });
-
-  test("Reload with no view composing reseeds the same hub with the answer's text and tokens", async () => {
-    const hub = await conflicted();
-    expect(setTabContentByPerson(readTab(TAB)!, "mine typed")).toBe("applied");
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));
-
-    await reloadConflictedTab();
-
-    expect({ doc: tabDocFor(TAB), text: hub.text(), queue: queue(hub), base: base(readTab(TAB)!), conflicted: readTab(TAB)!.diskConflicted })
-      .toEqual({ doc: hub, text: "theirs", queue: [], conflicted: false,
-        base: { content: "theirs", saved: "theirs", token: "2000000000", version: 4, epoch: "object-2" } });
-    expect(hub.replica().base).toEqual({ epoch: "object-2", version: 4 });
-  });
-
-  test.each([
-    ["holds a carriage return", "the\r\ndisk", {}],
-    ["is over the answer's cap", "x".repeat(17), { max_editable_bytes: 16 }],
-  ])("an answer whose text %s retires the hub, and the tab takes that text as it is", async (_why, text, extra) => {
-    const hub = await conflicted();
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server(text, extra));
-
-    await reloadConflictedTab();
-
-    expect({ doc: tabDocFor(TAB), retired: hub.retired, content: readTab(TAB)!.content, saved: readTab(TAB)!.saved })
-      .toEqual({ doc: "legacy", retired: true, content: text, saved: text });
-  });
-
-  test("an answer that names no cap is judged by the hub's own", async () => {
-    const hub = await conflicted();
-    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs", { max_editable_bytes: undefined }));
-
-    await reloadConflictedTab();
-
-    expect({ doc: tabDocFor(TAB), text: hub.text(), budget: hub.budget }).toEqual({ doc: hub, text: "theirs", budget: CAP });
-  });
 
   test.each([
     ["no entry", async () => {}],
@@ -685,10 +388,11 @@ describe("a re-open of a missing hub tab as another file", () => {
 });
 
 describe("a Reload over a hub whose view starts composing once the read is out", () => {
-  // The Reload begins over an idle hub, so it reads with the tab read-only;
-  // a composition that starts before the answer still keeps the hub as one
-  // live when the Reload began does. Each text here may not have a hub, so
-  // taking it would retire the hub under the composition.
+  // The Reload begins over an idle hub whose edit the server has confirmed,
+  // so it reads with the tab read-only; a composition that starts before the
+  // answer still keeps the hub as one live when the Reload began does. Each
+  // text here may not have a hub, so taking it would retire the hub under
+  // the composition.
   const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
     ["over the hub's budget", "disk text", { max_editable_bytes: 4 }, () => {}],
     ["with a carriage return", "disk\r\ntext", {}, () => {}],
@@ -698,11 +402,15 @@ describe("a Reload over a hub whose view starts composing once the read is out",
   test.each(unheld)("of text %s ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, before) => {
     resetLayout([blank(TAB)]);
     const hub = await install(TAB, "one");
+    goLive();
     expect(setTabContentByPerson(readTab(TAB)!, "one two")).toBe("applied");
-    readTab(TAB)!.saved = readTab(TAB)!.content;
+    await turns();
+    const queued = queue(hub);
+    land();
+    await turns();
     const { ime } = openView(hub);
-    const kept = { text: hub.text(), queue: queue(hub) };
-    expect(kept.queue).toHaveLength(1);
+    const kept = { text: hub.text(), queue: queue(hub), replica: hub.replica() };
+    expect({ queued: queued.length, settled: pumpFor(TAB)!.settledNow() }).toEqual({ queued: 1, settled: true });
     vi.spyOn(api, "readStream").mockImplementation(async () => {
       ime.composing = true;
       return answer(PATH, text, extra);
@@ -711,60 +419,18 @@ describe("a Reload over a hub whose view starts composing once the read is out",
 
     expect(await refreshTabFromDisk(TAB)).toBe("edited");
 
-    expect({ doc: tabDocFor(TAB), retired: hub.retired, text: hub.text(), queue: queue(hub), content: readTab(TAB)!.content })
+    expect({ doc: tabDocFor(TAB), retired: hub.retired, text: hub.text(), queue: queue(hub), replica: hub.replica(), content: readTab(TAB)!.content })
       .toEqual({ doc: hub, retired: false, ...kept, content: "one two" });
+    expect(notes).toEqual([`Reload of ${PATH} was not applied: the tab's editor held input in progress. The tab keeps its text.`]);
   });
 });
 
 describe("a save mirrored to another tab of the same path", () => {
-  /// A legacy tab with `text` unsaved, and a clean sibling: a hub tab where
-  /// `hub` is set.
-  async function pair(text: string, hub: boolean, extra: Partial<FileResponse> = {}): Promise<Mirror | undefined> {
-    resetLayout([blank(TAB, PATH, { content: text, saved: "old", savedMtimeNs: "1" }), blank(SIB)]);
-    if (hub) return install(SIB, "old", extra);
-    return undefined;
-  }
-
-  function saveOrigin() {
-    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
-    return saveTab(readTab(TAB)!);
-  }
-
-  test("reseeds a hub sibling with the saved text", async () => {
-    const hub = (await pair("new", true))!;
-
-    await saveOrigin();
-
-    expect({ doc: tabDocFor(SIB), text: hub.text(), content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
-      .toEqual({ doc: hub, text: "new", content: "new", saved: "new" });
-  });
-
-  test.each([
-    ["is over the sibling hub's budget", "x".repeat(17), { max_editable_bytes: 16 }],
-    ["holds a carriage return", "a\r\nb", {}],
-  ])("a saved text that %s retires the sibling's hub, and the sibling takes the text as it is", async (_why, text, extra) => {
-    const hub = (await pair(text, true, extra))!;
-
-    await saveOrigin();
-
-    expect({ doc: tabDocFor(SIB), retired: hub.retired, content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
-      .toEqual({ doc: "legacy", retired: true, content: text, saved: text });
-  });
-
-  test("skips a sibling whose view composes, as it skips one with unsaved text", async () => {
-    const hub = (await pair("new", true))!;
-    openView(hub).ime.composing = true;
-
-    await saveOrigin();
-
-    expect({ doc: tabDocFor(SIB), text: hub.text(), content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
-      .toEqual({ doc: hub, text: "old", content: "old", saved: "old" });
-  });
-
   test("gives a legacy sibling the text and no hub", async () => {
-    await pair("new", false);
+    resetLayout([blank(TAB, PATH, { content: "new", saved: "old", savedMtimeNs: "1" }), blank(SIB)]);
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
 
-    await saveOrigin();
+    await saveTab(readTab(TAB)!);
 
     expect({ origin: tabDocFor(TAB), sibling: tabDocFor(SIB), content: readTab(SIB)!.content }).toEqual({ origin: undefined, sibling: undefined, content: "new" });
   });

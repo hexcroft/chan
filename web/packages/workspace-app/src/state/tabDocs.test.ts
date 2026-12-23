@@ -4,14 +4,15 @@
 // hub, what an install does with the entry it finds, what a load that
 // installs nothing leaves, where a hub's publications land, when an entry
 // goes and what its readers then see, and what the browser checks' probes
-// read. Loads run through the tab module with the read stubbed.
+// read. Loads run through the tab module with the read stubbed, and each
+// hub's pump dials a fake document socket behind the transport's factory.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { flushSync } from "svelte";
 // @ts-expect-error Svelte publishes no type for the effect and derived its rune transform compiles to.
 import { derived, effect_root, get, user_effect } from "svelte/internal/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const created = vi.hoisted(() => [] as Array<{ hub: unknown; sinks: { text(t: string): void; caret(f: number, t: number): void } }>);
 
@@ -28,18 +29,24 @@ vi.mock("./replica/mirror", async (importOriginal) => {
 });
 vi.mock("./caretIndex");
 
-import { useClassicHubs } from "../__tests__/classicHubs";
+import "./docSyncReplica.svelte";
+import { diskState, flushFrame, hello, resume } from "../__tests__/replicaPump";
+import { answer, goLive, installDocSockets, L1, land, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { draftPath } from "../__tests__/drafts";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
+import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import { setNotifyHandler } from "./notify.svelte";
 import type { Mirror } from "./replica/mirror";
 import { queueOf } from "./replica/replica";
 import {
+  pumpBindingOf,
+  pumpFor,
   registerFocusProbe,
   replicaBudget,
+  replicaReading,
   resetTabDocsForTests,
   tabDocFor,
 } from "./tabDocs.svelte";
@@ -79,12 +86,10 @@ const OTHER = "other-tab";
 let views: EditorView[] = [];
 let notes: string[] = [];
 
-// The hubs here hold no pump: what a load installs and what an entry's readers see is the registry's own, whichever kind the hub is.
-beforeAll(useClassicHubs);
-
 beforeEach(() => {
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
+  installDocSockets();
 });
 
 afterEach(async () => {
@@ -93,16 +98,13 @@ afterEach(async () => {
   cancelPaneMode();
   vi.restoreAllMocks();
   resetTabDocsForTests();
+  setSocketFactory(null);
   created.length = 0;
   localStorage.clear();
   setNotifyHandler(() => {});
   clearRecentlyClosedTabsForTest();
   await closeTabsAndForgetKeptDrafts();
 });
-
-function answer(path: string, content: string, extra: Partial<FileResponse> = {}): FileResponse {
-  return { path, content, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: CAP, ...extra };
-}
 
 /// Reads `content` into tab `id` as a Reload does, with `extra` on the
 /// answer.
@@ -122,8 +124,10 @@ function hubOf(id: string): Mirror {
   return doc;
 }
 
+/// A hub over `text`, whose load bound a pump that has dialed and waits for the server's answer.
 async function install(id: string, text: string, extra: Partial<FileResponse> = {}): Promise<Mirror> {
   expect(await load(id, text, extra)).toBe("installed");
+  expect(pumpFor(id), "the load bound a pump").toBeDefined();
   return hubOf(id);
 }
 
@@ -131,18 +135,29 @@ function queue(hub: Mirror) {
   return queueOf(hub.replica()).map(({ client, seq }) => ({ client, seq }));
 }
 
-/// What a hub holds, to compare before and after a step that must leave it.
+/// What a hub holds, to compare before and after a step that must leave it: an install would put another replica in.
 function held(hub: Mirror) {
-  return { retired: hub.retired, text: hub.text(), queue: queue(hub) };
+  return { retired: hub.retired, text: hub.text(), queue: queue(hub), replica: hub.replica() };
 }
 
-/// A hub tab with one edit queued, saved classically so a Reload runs.
+/// A hub tab with one edit queued, which its pump has not sent: its socket is not answered.
 async function hubWithEdit(id: string, text: string, edited: string): Promise<Mirror> {
   const hub = await install(id, text);
   expect(setTabContentByPerson(readTab(id)!, edited)).toBe("applied");
-  const t = readTab(id)!;
-  t.saved = t.content;
+  await turns();
   expect(queue(hub)).toHaveLength(1);
+  return hub;
+}
+
+/// A hub tab whose one edit the server has confirmed: its socket is live and nothing is queued.
+async function hubWithLandedEdit(id: string, text: string, edited: string): Promise<Mirror> {
+  const hub = await install(id, text);
+  goLive();
+  expect(setTabContentByPerson(readTab(id)!, edited)).toBe("applied");
+  await turns();
+  land();
+  await turns();
+  expect({ queue: queue(hub), settled: pumpFor(id)!.settledNow() }).toEqual({ queue: [], settled: true });
   return hub;
 }
 
@@ -276,7 +291,7 @@ describe("a load's install, by the entry it finds", () => {
 
   test("a hub and an eligible text: the same hub takes the file in place, with a new replica", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const client = hub.replica().clientId;
 
     expect(await load(TAB, "three", { max_editable_bytes: 64 })).toBe("installed");
@@ -329,10 +344,11 @@ describe("a load's install, by the entry it finds", () => {
   });
 });
 
+// Each load here runs over a hub the server has settled: a Reload of a tab that holds unconfirmed edits is not started.
 describe("a load that installs nothing leaves the hub, its text and its queue as they were", () => {
   test("a load ended by a newer one, which then fails", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const before = held(hub);
     const first = deferred<FileResponse>();
     const second = deferred<FileResponse>();
@@ -351,7 +367,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
   test("a load during which the person edited the text", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     vi.spyOn(api, "readStream").mockImplementation(async () => {
       setTabContentByPerson(readTab(TAB)!, "one two three");
       return answer("notes/a.md", "disk");
@@ -361,13 +377,14 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
     expect(await refreshTabFromDisk(TAB)).toBe("edited");
 
     expect(tabDocFor(TAB)).toBe(hub);
-    expect(held(hub)).toEqual({ retired: false, text: "one two three", queue: [...typed.queue, { client: typed.queue[0]!.client, seq: 2 }] });
+    expect({ retired: hub.retired, text: hub.text(), queue: queue(hub) })
+      .toEqual({ retired: false, text: "one two three", queue: [...typed.queue, { client: hub.replica().clientId, seq: 2 }] });
     expect(readTab(TAB)!.content).toBe("one two three");
   });
 
   test("a load that finds the file back under a missing tab's text and keeps the tab's", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     readTab(TAB)!.fileMissing = { path: "notes/a.md", fragment: null };
     const before = held(hub);
 
@@ -378,7 +395,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
   test("a load that finds the file missing", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const before = held(hub);
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
 
@@ -390,7 +407,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
   test("a load that fails", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const before = held(hub);
     vi.spyOn(api, "readStream").mockRejectedValue(new Error("the server went away"));
 
@@ -401,7 +418,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
   test("a load over a hub whose view is composing ends as edited and installs nothing", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     openView(hub).ime.composing = true;
     const before = held(hub);
     const t = readTab(TAB)!;
@@ -424,7 +441,7 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
   test.each(unheld)("a load over a hub whose view is composing, of text %s, ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, before) => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const hub = await hubWithEdit(TAB, "one", "one two");
+    const hub = await hubWithLandedEdit(TAB, "one", "one two");
     openView(hub).ime.composing = true;
     const kept = held(hub);
     before();
@@ -544,23 +561,25 @@ describe("an entry lives exactly while its id is a file tab of the layout", () =
     expect({ a: a.retired, b: b.retired, keep: held(keep) }).toEqual({ a: true, b: false, keep: kept });
   });
 
+  // The tab's edit is confirmed, so only its Save, still out on the sync route, keeps it.
   test("a reconcile that parks a saving tab whose pane went keeps its hub, instance and queue", async () => {
     splitLayout([blank("saving", "notes/s.md", { content: "x", saved: "x" })], [blank(OTHER, "notes/o.md", { content: "x", saved: "x" })]);
-    const hub = await install("saving", "s");
-    expect(setTabContentByPerson(readTab("saving")!, "s typed")).toBe("applied");
-    const before = held(hub);
-    const write = deferred<{ mtime: number; mtime_ns: string }>();
-    vi.spyOn(api, "write").mockReturnValue(write.promise);
+    const hub = await hubWithLandedEdit("saving", "s", "s typed");
+    const sync = deferred<Awaited<ReturnType<typeof api.docSync>>>();
+    const exchange = vi.spyOn(api, "docSync").mockReturnValue(sync.promise);
     const saving = saveTab(readTab("saving")!);
+    await turns();
+    expect(exchange.mock.calls.map((call) => (call[0] as { flush?: boolean }).flush)).toEqual([true]);
+    const before = held(hub);
 
     expect(reconcileLayout({ k: "l", t: [{ p: "notes/o.md" }] })).toBe("diverged");
 
     const root = layout.nodes[layout.rootId] as LeafNode;
     expect(root.tabs.map((t) => t.id)).toEqual([OTHER, "saving"]);
     expect({ doc: tabDocFor("saving"), held: held(hub) }).toEqual({ doc: hub, held: before });
-    write.resolve({ mtime: 3, mtime_ns: "3000" });
+    sync.resolve({ status: 200, body: { frames: [hello(), resume(2, L1), ...diskState(), flushFrame(false)] } });
     await saving;
-    expect(tabDocFor("saving")).toBe(hub);
+    expect({ doc: tabDocFor("saving"), saved: replicaReading("saving")?.status }).toEqual({ doc: hub, saved: "saved" });
   });
 
   test("a reconcile that moves a dirty tab to the other pane keeps its hub, instance and queue", async () => {
@@ -596,18 +615,17 @@ describe("an entry lives exactly while its id is a file tab of the layout", () =
     expect(a.retired).toBe(true);
   });
 
-  test("a move to another window whose save is refused keeps the tab, its hub and its queue", async () => {
+  test("a move to another window of a tab whose edit the server has not confirmed keeps the tab, its hub and its queue", async () => {
     let paneId = "";
     const { keep } = await three((tabs) => (paneId = resetLayout(tabs).id));
-    // Its edit is not saved yet, so the move saves it first.
-    readTab("keep")!.saved = "keep";
     const kept = held(keep);
-    vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
+    expect(kept.queue).toHaveLength(1);
+    const write = vi.spyOn(api, "write");
 
     await closeFileTabAfterMove(paneId, "keep");
 
     expect(readTab("keep")).toBeDefined();
-    expect({ doc: tabDocFor("keep"), held: held(keep) }).toEqual({ doc: keep, held: kept });
+    expect({ doc: tabDocFor("keep"), held: held(keep), writes: write.mock.calls.length }).toEqual({ doc: keep, held: kept, writes: 0 });
   });
 
   test("a move to another window whose editor holds input it could not read keeps the tab, its hub and its queue, and sends nothing", async () => {
@@ -724,14 +742,20 @@ describe("the probe", () => {
     __chanTabTextProbe?: { tabs(): unknown[] };
   };
 
-  test("is absent until a hub exists, then lists each hub's tab, key, text, tab text, queue and views", async () => {
+  /// What the probe lists of a hub's pump: the load it is bound to, its reading, and no question open.
+  function probedPump(id: string) {
+    return { pump: { load: pumpBindingOf(readTab(id)!)!.version, reading: replicaReading(id) }, question: null };
+  }
+
+  test("is absent until a hub exists, then lists each hub's tab, key, text, tab text, queue, views and pump", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
     expect(host.__chanReplicaProbe).toBeUndefined();
 
     const hub = await hubWithEdit(TAB, "one", "one two");
     openView(hub);
 
-    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "one two", content: "one two", queue: queue(hub), views: 1 }]);
+    expect(queue(hub)).toHaveLength(1);
+    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "one two", content: "one two", queue: queue(hub), views: 1, ...probedPump(TAB) }]);
     resetTabDocsForTests();
     expect(host.__chanReplicaProbe).toBeUndefined();
   });
@@ -744,7 +768,7 @@ describe("the probe", () => {
     moveTab("pane-a", TAB, "pane-b");
     readTab(TAB)!.content = "drifted";
 
-    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "hello", content: "drifted", queue: [], views: 0 }]);
+    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "hello", content: "drifted", queue: [], views: 0, ...probedPump(TAB) }]);
     expect(before.content).toBe("hello");
   });
 

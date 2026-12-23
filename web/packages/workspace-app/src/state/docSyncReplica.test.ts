@@ -415,21 +415,21 @@ describe("a pumped tab takes no whole-text write", () => {
       .toEqual({ missing: { path: PATH, fragment: null }, line: null });
   });
 
-  // No caller sends a pumped hub here today; the registry refuses it all the same, since a reseed would take its base from the tab's fields.
-  test("a file install that is not a load leaves a pumped hub, its pump and the tab's fields as they are", async () => {
+  // Only a load installs into a hub: its base is the server's word, never the tab's fields.
+  test("a file's text that is not a load's is told a hub keeps the tab's text, and leaves the hub, its pump and the tab's fields as they are", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
     const pump = pumpFor(TAB);
     const client = hub.replica().clientId;
 
-    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+    const end = reinstallTabDoc(readTab(TAB)!);
 
     expect({ end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId, pump: pumpFor(TAB) === pump })
       .toEqual({ end: "kept", text: "hello\n", content: "hello\n", client, pump: true });
   });
 
   // A reseed the hub refused let its pump go and left it holding the tab: its base is still the server's word, never the tab's fields.
-  test("nor does such an install over a hub a pump held once and no longer holds", async () => {
+  test("and is told the same of a hub a pump held once and no longer holds", async () => {
     resetLayout([blank(TAB)]);
     const hub = await pumped();
     const client = hub.replica().clientId;
@@ -437,7 +437,7 @@ describe("a pumped tab takes no whole-text write", () => {
     await load(TAB, "disk text\n");
     const unbound = { hub: tabDocFor(TAB) === hub, pump: pumpFor(TAB) === undefined };
 
-    const end = reinstallTabDoc(readTab(TAB)!, "server text\n", 2097152);
+    const end = reinstallTabDoc(readTab(TAB)!);
 
     expect({ unbound, end, text: hub.text(), content: readTab(TAB)!.content, client: hub.replica().clientId })
       .toEqual({ unbound: { hub: true, pump: true }, end: "kept", text: "hello\n", content: "hello\n", client });
