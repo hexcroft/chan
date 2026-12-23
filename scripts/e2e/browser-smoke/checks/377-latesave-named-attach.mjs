@@ -30,10 +30,11 @@
 //   answered or any push leaves it, the Save: `POST /api/doc/sync` with
 //   `flush: true`, `client` F and no push, answered 200;
 // - send `Y` as its first push, `{clientID: F, seq: 1}`, on a socket whose
-//   attach was answered after the Save;
+//   attach was answered after the Save (its `hello`, then the server's text
+//   as a `snapshot` or `updates`) before the push left;
 // - after the cut, attach again as F and hear its own entry in the resume
 //   (an `updates` frame holding `{clientID: F, seq: 1}`), then a `flush`
-//   with `dirty: false`;
+//   with `dirty: false` on that same socket;
 // - end with `helloY` once in A's editor, B's editor and the file; B's
 //   socket sees exactly one update carrying `Y`; neither page shows a
 //   question, a conflict or a banner, and A's hub reads saved with an empty
@@ -420,7 +421,8 @@ export default {
       if (saveSync === null || saveSync.body?.flush !== true) {
         throw new Error(`page A's first sync request is not the Save's flush: ${JSON.stringify(record.first.syncs)}`);
       }
-      await waitFor("the Save's answer", 20_000, () => saveSync.status !== null || saveSync.failed !== undefined || null);
+      await waitFor("the Save's answer and its frames", 20_000, () =>
+        saveSync.failed !== undefined || (saveSync.status !== null && saveSync.answer !== undefined) || null);
       record.name.saveSync = {
         at: saveSync.at - helloDroppedAt, status: saveSync.status, failed: saveSync.failed ?? null, client: saveSync.body.client,
         attachOnly: !saveSync.body.push, answer: (saveSync.answer?.frames ?? []).map((f) => f?.type ?? null),
@@ -431,26 +433,36 @@ export default {
       if (saveSync.body.push) throw new Error("the Save's sync request carried a push");
       if (saveSync.status !== 200) throw new Error(`the Save's sync request was answered ${saveSync.status} (${saveSync.failed ?? "no failure"})`);
 
-      // After the cut, A attaches again as F and hears its own entry, then a clean flush.
+      // After the cut, A attaches again as F and hears its own entry, then a
+      // clean flush on that same socket.
       const resume = await waitFor("page A's resume carrying its own entry", 30_000, () => {
-        const later = trafficA.received.filter((f) => f.socket > firstY.socket);
-        const own = entriesOf(later.filter((f) => f.type === "updates")).find((u) => u.clientID === name && u.seq === 1);
-        if (!own) return null;
-        const flush = later.find((f) => f.type === "flush" && f.at >= own.at && f.body?.dirty === false && !f.body?.error);
-        return flush ? { own, flush, socket: trafficA.sockets.find((s) => s.n === own.socket) ?? null } : null;
+        const echoAt = trafficA.received.findIndex((f) => f.socket > firstY.socket && f.type === "updates" &&
+          entriesOf([f]).some((u) => u.clientID === name && u.seq === 1));
+        if (echoAt < 0) return null;
+        const echo = trafficA.received[echoAt];
+        const own = entriesOf([echo]).find((u) => u.clientID === name && u.seq === 1);
+        const flush = trafficA.received.slice(echoAt + 1)
+          .find((f) => f.socket === echo.socket && f.type === "flush" && f.body?.dirty === false && !f.body?.error);
+        return flush ? { own, flush, socket: trafficA.sockets.find((s) => s.n === echo.socket) ?? null } : null;
       }).catch((error) => {
         throw new Error(`${error.message}; frames after the cut ${JSON.stringify(trafficA.received.filter((f) => f.socket > firstY.socket).map((f) => [f.socket, f.type]))}`);
       });
-      record.resume = { socket: resume.socket?.query ?? null, flush: resume.flush.body };
+      record.resume = { socket: resume.socket?.query ?? null, echoSocket: resume.own.socket, flushSocket: resume.flush.socket, flush: resume.flush.body };
       if (resume.socket?.query?.client !== name || resume.socket?.query?.epoch === undefined || resume.socket?.query?.version === undefined) {
         throw new Error(`the reattach is not named: ${JSON.stringify(masked(resume.socket?.query ?? null))}`);
       }
 
-      // The order: Save, then the first answered attach, the Y push, the cut,
-      // the named echo and the clean flush; nothing answered or pushed before
-      // the Save, by devtools and by the relay.
+      // The order: Save, then the answered attach of the socket that carries
+      // Y (its hello, then the server's text as a snapshot or updates), the Y
+      // push, the cut, the named echo and the clean flush; nothing answered
+      // or pushed before the Save, by devtools and by the relay.
       const answered = trafficA.received.filter((f) => f.type === "hello");
-      const firstAnswered = answered[0] ?? null;
+      const helloAt = trafficA.received.findIndex((f) => f.socket === firstY.socket && f.type === "hello");
+      const answerAt = helloAt < 0 ? -1 : trafficA.received.findIndex((f, i) =>
+        i > helloAt && f.socket === firstY.socket && (f.type === "snapshot" || f.type === "updates"));
+      const carrierHello = helloAt < 0 ? null : trafficA.received[helloAt];
+      const firstAnswered = answerAt < 0 ? null : trafficA.received[answerAt];
+      record.carrierFrames = trafficA.received.filter((f) => f.socket === firstY.socket).map((f) => f.type);
       const early = {
         hellos: answered.filter((f) => f.at < saveSync.at).length,
         pushes: trafficA.sent.filter((f) => f.type === "push" && f.at < saveSync.at).length,
@@ -467,7 +479,8 @@ export default {
       record.timeline = {
         devtools: [
           ["save request", at(saveSync.at)],
-          ["first answered attach", at(firstAnswered?.at)],
+          ["carrier hello", at(carrierHello?.at)],
+          ["carrier attach answer", at(firstAnswered?.at)],
           ["Y push", at(firstY.at)],
           ["cut", at(carrier?.closedAt)],
           ["named reattach socket", at(resume.socket?.at)],
@@ -481,12 +494,12 @@ export default {
       };
       const order = [];
       if (early.hellos || early.pushes) order.push(`before the Save page A heard ${early.hellos} hellos and sent ${early.pushes} pushes`);
-      if (firstAnswered === null || firstAnswered.at < saveSync.at) order.push("no attach of page A's was answered after the Save");
-      if (firstAnswered !== null && firstAnswered.socket > firstY.socket) order.push("Y left on a socket before its attach was answered");
-      if (firstAnswered !== null && firstY.at < firstAnswered.at) order.push("Y left before page A's first answered attach");
+      if (firstAnswered === null) order.push(`the socket that carried Y heard no attach answer (a snapshot or updates after its hello): ${JSON.stringify(record.carrierFrames)}`);
+      else if (carrierHello.at < saveSync.at) order.push("the socket that carried Y was answered before the Save");
+      else if (firstY.at < firstAnswered.at) order.push("Y left before its socket's attach was answered");
       if (carrier?.closedAt === null || carrier?.closedAt === undefined || carrier.closedAt < firstY.at) order.push("the socket that carried Y was not cut after it");
       if (resume.socket === null || resume.socket.n <= firstY.socket || (carrier?.closedAt != null && resume.socket.at < carrier.closedAt - 50)) order.push("the named reattach did not follow the cut");
-      if (resume.flush.at < resume.own.at) order.push("the clean flush came before the echo");
+      if (resume.flush.at < resume.own.at || resume.flush.socket !== resume.own.socket) order.push("the clean flush did not follow the echo on its socket");
       if (relay.save < 0 || relay.hello < 0 || relay.push < 0 || relay.cut < 0) order.push(`the relay missed a step: ${JSON.stringify(relay)}`);
       else if (!(relay.save < relay.hello && relay.hello < relay.push && relay.push < relay.cut)) order.push(`the relay saw ${JSON.stringify(relay)}, not save < hello < push < cut`);
       if (order.length) throw new Error(`out of order: ${order.join("; ")}; timeline ${JSON.stringify(record.timeline)}`);
