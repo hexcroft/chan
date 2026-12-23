@@ -243,8 +243,14 @@ class HubPresence {
   readonly #views = new Set<EditorView>();
   /// The view whose selection is the tab's caret: the latest to mount or to take the focus.
   #owner: EditorView | null = null;
-  /// Every caret the live socket relays, by attach id, as it last said it.
+  /// Every caret the live socket relays, by attach id: where it last said, or where the person's edits since moved that (`#adopt`).
   readonly #peers = new Map<number, PeerCursor>();
+  /// Counts what the socket said of the carets: each seed, clear, move and departure.
+  #heard = 0;
+  /// Per caret in `#peers`, `#heard` when the socket last said where it is.
+  readonly #saidAt = new Map<number, number>();
+  /// Per view, `#heard` when it last took everything known.
+  readonly #took = new Map<EditorView, number>();
   /// Views to rebuild from `#peers`, with no name flag shown: one that mounted, every view after a seed or a clear, and every view a busy hub kept from taking what came.
   readonly #stale = new Set<EditorView>();
   /// What moved or went since the views last took anything, for the views not rebuilt.
@@ -273,20 +279,29 @@ class HubPresence {
   }
 
   hear(p: Presence): void {
+    this.#heard += 1;
     switch (p.kind) {
       case "seed":
       case "clear":
         this.#peers.clear();
-        if (p.kind === "seed") for (const c of p.cursors) this.#peers.set(c.id, c);
+        this.#saidAt.clear();
+        if (p.kind === "seed") {
+          for (const c of p.cursors) {
+            this.#peers.set(c.id, c);
+            this.#saidAt.set(c.id, this.#heard);
+          }
+        }
         for (const view of this.#views) this.#stale.add(view);
         this.#steps = [];
         break;
       case "moved":
         this.#peers.set(p.cursor.id, p.cursor);
+        this.#saidAt.set(p.cursor.id, this.#heard);
         this.#steps.push({ moved: p.cursor });
         break;
       case "gone":
         this.#peers.delete(p.id);
+        this.#saidAt.delete(p.id);
         this.#steps.push({ gone: p.id });
         break;
     }
@@ -309,6 +324,7 @@ class HubPresence {
 
   #leave(view: EditorView): void {
     this.#views.delete(view);
+    this.#took.delete(view);
     this.#stale.delete(view);
     this.#restamp.delete(view);
     if (this.#owner === view) this.#owner = [...this.#views].pop() ?? null;
@@ -320,9 +336,23 @@ class HubPresence {
   }
 
   #viewUpdated(view: EditorView, u: ViewUpdate): void {
+    if (u.docChanged) this.#adopt(view);
     const focused = u.focusChanged && view.hasFocus;
     if (focused) this.#owner = view;
     if (this.#owner === view && (u.selectionSet || focused)) this.#moved();
+  }
+
+  /// Takes into `#peers` where `view` shows each caret it took from the socket and has heard nothing newer of: its field maps a caret through every change of its text, the person's edits among them, so a view built from `#peers` later (one that mounts again or beside it, or one rebuilt after a busy hub) shows the caret where it moved, never back where the socket last said. Each change of the text reaches every view, so the views keep `#peers` current between them, the input a leaving view drains before it goes included.
+  #adopt(view: EditorView): void {
+    const took = this.#took.get(view);
+    if (took === undefined) return;
+    const shown = peersIn(view.state);
+    for (const [id, c] of this.#peers) {
+      const said = this.#saidAt.get(id);
+      const p = shown.get(id);
+      if (said === undefined || said > took || p === undefined) continue;
+      if (p.anchor !== c.anchor || p.head !== c.head) this.#peers.set(id, { ...c, anchor: p.anchor, head: p.head });
+    }
   }
 
   /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub whose pump has let go sends nothing, so nothing is timed.
@@ -376,6 +406,7 @@ class HubPresence {
         : [...(this.#restamp.has(view) ? rosterRestampEffects(view.state) : []), ...steps.flatMap(stepEffects)];
       if (effects.length > 0) view.dispatch({ effects });
     }
+    for (const view of this.#views) this.#took.set(view, this.#heard);
     this.#stale.clear();
     this.#restamp.clear();
   }
