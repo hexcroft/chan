@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { installResumeWakeListeners, WAKE_GAP_MS, WAKE_PROBE_MS } from "./wake-gap";
+import { installResumeWakeListeners, WAKE_COALESCE_MS, WAKE_GAP_MS, WAKE_PROBE_MS, type WakeReason } from "./wake-gap";
 
 let visibility: DocumentVisibilityState = "visible";
 
@@ -196,6 +196,86 @@ describe("installResumeWakeListeners coalescing and gap reset", () => {
       d1();
       d2();
       errSpy.mockRestore();
+    }
+  });
+});
+
+describe("a wake's reason and a thaw from a freeze", () => {
+  test.each<[WakeReason, (clock: { t: number }) => void]>([
+    ["gap", (clock) => {
+      clock.t += WAKE_GAP_MS + 1;
+      vi.advanceTimersByTime(WAKE_PROBE_MS);
+    }],
+    ["visible", () => {
+      setVisibility("hidden");
+      setVisibility("visible");
+    }],
+    ["pageshow", () => dispatchPersistedPageshow()],
+    ["online", () => window.dispatchEvent(new Event("online"))],
+    ["resume", () => document.dispatchEvent(new Event("resume"))],
+  ])("a %s signal wakes once with that reason", (reason, signal) => {
+    const clock = { t: 1_000 };
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock.t });
+
+    signal(clock);
+
+    expect(onWake.mock.calls).toEqual([[reason]]);
+    dispose();
+  });
+
+  test("a resume at the document resets the sample, so the first tick after a frozen spell past WAKE_GAP_MS does not wake again", () => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+
+    // A frozen page runs no timers: the wall clock moves past the gap with no tick, and the thaw fires `resume` at the document.
+    clock += WAKE_GAP_MS + 2_000;
+    document.dispatchEvent(new Event("resume"));
+    const atThaw = onWake.mock.calls.map((c) => c[0]);
+    clock += WAKE_PROBE_MS;
+    vi.advanceTimersByTime(WAKE_PROBE_MS);
+
+    expect({ atThaw, afterTick: onWake.mock.calls.map((c) => c[0]) }).toEqual({ atThaw: ["resume"], afterTick: ["resume"] });
+    dispose();
+  });
+
+  test.each([
+    ["resume", "visible"],
+    ["visible", "resume"],
+  ] as const)("a %s then a %s within WAKE_COALESCE_MS are one wake, with the first one's reason", (first, second) => {
+    let clock = 1_000;
+    const onWake = vi.fn();
+    const dispose = installResumeWakeListeners(onWake, { now: () => clock });
+    const fire = (signal: "resume" | "visible"): void => {
+      if (signal === "resume") document.dispatchEvent(new Event("resume"));
+      else setVisibility("visible");
+    };
+
+    setVisibility("hidden");
+    clock += WAKE_GAP_MS + 2_000;
+    fire(first);
+    clock += WAKE_COALESCE_MS - 1;
+    fire(second);
+
+    expect(onWake.mock.calls).toEqual([[first]]);
+    dispose();
+  });
+
+  test("default-option subscribers each hear every wake's reason through the shared detector", () => {
+    const a = vi.fn();
+    const b = vi.fn();
+    const da = installResumeWakeListeners(a);
+    const db = installResumeWakeListeners(b);
+    try {
+      document.dispatchEvent(new Event("resume"));
+      vi.setSystemTime(Date.now() + WAKE_COALESCE_MS + 1);
+      window.dispatchEvent(new Event("online"));
+
+      expect({ a: a.mock.calls, b: b.mock.calls }).toEqual({ a: [["resume"], ["online"]], b: [["resume"], ["online"]] });
+    } finally {
+      da();
+      db();
     }
   });
 });
