@@ -7,13 +7,19 @@
 //   proxiedUrl(serverUrl, proxyUrl, windowId)  the server's tokenized URL on
 //       the proxy's origin with `w` set.
 //   openReplicaPage(browserContext, url, { viewport })  a new page with the
-//       wire recorder and the prompt watcher in place before any page script,
-//       loaded and showing a pane. Answers { page, wire }.
+//       wire recorder and the prompt history in place before any page
+//       script, loaded and showing a pane. Answers { page, wire }; a page
+//       that fails to load is closed before the error is thrown.
+//   watchPrompts(page)  install the prompt history on a page the check
+//       opened itself, before its first navigation (openReplicaPage does).
 //   recordDocWire(page)  every document socket the page creates (its attach
 //       query, token left out) and every frame it sends and receives, parsed.
 //       Answers { sockets, frames, socketsFor(path), framesOf(socketId),
 //       sent(path, type), received(path, type), detach() }.
 //   openFromFiles(page, path)  open `path` from the Files tab, retried.
+//       Answers the attempt that opened it.
+//   openAttempts(page)  every openFromFiles on the page (openFileInPage
+//       uses it): { path, attempts, ms, errors }, for a check's details.
 //   openFileInPage(page, path, want)  open `path` from the Files tab and wait
 //       until its editor holds `want` and the hub probe lists a new hub
 //       holding it. Answers the hub's tab id.
@@ -31,10 +37,27 @@
 //       saved and the strip shows no unsaved dot. With `tabId` null the
 //       page's one hub is read, for a tab the page may load again under a
 //       new id. Answers the reading, with the hub's `tabId`.
-//   readPrompts(page)  every prompt the watcher saw since load: a confirm
-//       question, the conflict modal, a replica question banner or a probe
-//       question. `banners` lists every other replica banner text seen.
-//   assertNoPrompt(page, label)  throws when `readPrompts` lists any prompt.
+//   readPrompts(page)  the page's prompt history, kept in Node across every
+//       document the page loads, merged with a scan of the current document
+//       at call time. Answers { prompts, banners, documents, overflow, live }
+//       or null for a page with no history. `prompts` holds every confirm
+//       question, conflict modal, replica question banner and probe
+//       question; `banners` every other replica banner. Each entry is
+//       { kind, text, buttons, at, load, url, source }: `kind` is confirm,
+//       conflict, question-banner, probe-question, probe-error or overflow
+//       (in prompts) or banner; `text` a banner's message (without its
+//       buttons); `buttons` the button labels shown; `at` ms since epoch;
+//       `load` the document's number in the page (1 for the first). An entry
+//       is one per document: a re-render is not another, the same banner
+//       after a reload is. Past 500 entries the rest are dropped and an
+//       overflow entry in `prompts` says so, so no quiet assertion passes.
+//       `live` is "read", "no-watcher", "closed" or the read's failure.
+//   assertNoPrompt(page, label)  throws when the history lists any prompt or
+//       the current document has no watcher.
+//   assertQuiet(page, label, { allowBanner })  assertNoPrompt, and throws on
+//       any banner `allowBanner(entry)` does not accept (none by default).
+//       The history's rules are tested with a fake page in
+//       prompt-history.test.mjs.
 //   countIn(text, needle), diskText(file)
 //   attachQuery(url), entriesOf(frame), consecutive(seqs), queueIdentity(hubs)
 //       pure readers (tested in replica-e2e.test.mjs).
@@ -51,8 +74,12 @@ import { openFileTab, showFiles } from "./files.mjs";
 import { sleep, until } from "./hybrid-nav-files.mjs";
 import { maskTokens } from "./token-mask.mjs";
 
-const PROMPTS = "__smokeReplicaPrompts";
+const PROMPT_BINDING = "__smokeReplicaPromptReport";
+const PROMPT_SCAN = "__smokeReplicaPromptScan";
+const HISTORY_LIMIT = 500;
 const FRAME_LIMIT = 20_000;
+const promptHistories = new WeakMap();
+const openTries = new WeakMap();
 
 /// The legs a check runs, in the check's order: every leg when `envName` is
 /// unset, else the comma-separated names it gives. A selection that names no
@@ -116,42 +143,193 @@ export function proxiedUrl(serverUrl, proxyUrl, windowId) {
   return url.href;
 }
 
-/// Runs in the page before its scripts: samples, every 50 ms, the prompts a
-/// person would have to answer and every replica banner shown.
-function promptWatcher(key) {
-  const seen = { prompts: [], banners: [] };
-  window[key] = seen;
-  const note = (list, entry) => {
-    if (list.length < 200 && !list.some((e) => e.kind === entry.kind && e.text === entry.text)) list.push({ ...entry, at: Date.now() });
+/// Runs in each document the page loads, before its scripts (top frame
+/// only). It reports to Node, through the page binding `report`, every prompt
+/// a person would have to answer and every replica banner the document shows:
+/// once at document start, at DOMContentLoaded, load and pagehide, on every
+/// DOM mutation (elements added and removed again before the observer ran
+/// are looked at too), and every 50 ms for the hub probe's questions. An
+/// entry is reported once per document: a banner that re-renders with the
+/// same kind, text and buttons is one entry, the same banner in the next
+/// document is another. `globalThis[scanKey]()` scans at once and answers
+/// what it reported, for a read at assertion time.
+function promptObserver(report, scanKey, limit) {
+  if (window.top !== window || typeof window[report] !== "function" || window[scanKey]) return;
+  const send = window[report];
+  const docId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const seen = new Set();
+  let seq = 0;
+  let full = false;
+  const post = (entries) => {
+    try {
+      Promise.resolve(send(JSON.stringify({ doc: docId, url: location.href, entries }))).catch(() => {});
+    } catch {}
   };
-  const text = (el) => (el?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
-  setInterval(() => {
-    const confirm = document.querySelector("#confirm-title");
-    if (confirm) note(seen.prompts, { kind: "confirm", text: text(confirm.closest(".modal") ?? confirm) });
-    const conflict = document.querySelector('[aria-labelledby="conflict-title"]');
-    if (conflict) note(seen.prompts, { kind: "conflict", text: text(conflict) });
-    for (const banner of document.querySelectorAll(".recovery-banner")) {
-      if (banner.classList.contains("recovery-banner-question")) note(seen.prompts, { kind: "question-banner", text: text(banner) });
-      else note(seen.banners, { kind: "banner", text: text(banner) });
+  const clean = (s) => (s ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const within = (root, sel) => [...(root.matches?.(sel) ? [root] : []), ...root.querySelectorAll(sel)];
+  const labels = (el) => [...el.querySelectorAll("button")].map((b) => clean(b.textContent)).filter(Boolean);
+  const look = (root, out) => {
+    for (const title of within(root, "#confirm-title")) {
+      const modal = title.closest(".modal") ?? title;
+      out.push({ kind: "confirm", text: clean(modal.textContent), buttons: labels(modal) });
     }
+    for (const el of within(root, '[aria-labelledby="conflict-title"]')) out.push({ kind: "conflict", text: clean(el.textContent), buttons: labels(el) });
+    for (const el of within(root, ".recovery-banner")) {
+      out.push({
+        kind: el.classList.contains("recovery-banner-question") ? "question-banner" : "banner",
+        text: clean((el.querySelector(".recovery-banner-text") ?? el).textContent),
+        buttons: labels(el),
+      });
+    }
+  };
+  const probe = (out) => {
     try {
       for (const hub of globalThis.__chanReplicaProbe?.hubs() ?? []) {
-        if (hub.question) note(seen.prompts, { kind: "probe-question", text: `${hub.tabId} ${JSON.stringify(hub.question)}` });
+        if (hub.question) out.push({ kind: "probe-question", text: `${hub.tabId} ${JSON.stringify(hub.question)}`, buttons: [] });
       }
     } catch (error) {
-      note(seen.prompts, { kind: "probe-error", text: String(error) });
+      out.push({ kind: "probe-error", text: String(error), buttons: [] });
     }
-  }, 50);
+  };
+  const scan = (source, roots, withProbe) => {
+    const found = [];
+    for (const root of roots) look(root, found);
+    if (withProbe) probe(found);
+    const fresh = [];
+    for (const entry of found) {
+      const key = JSON.stringify([entry.kind, entry.text, entry.buttons]);
+      if (seen.has(key)) continue;
+      if (seen.size >= limit) {
+        if (!full) fresh.push({ kind: "overflow", text: `the document showed more than ${limit} prompts and banners; later ones were not recorded`, buttons: [] });
+        full = true;
+        continue;
+      }
+      seen.add(key);
+      fresh.push(entry);
+    }
+    const at = Date.now();
+    const out = fresh.map((entry) => ({ ...entry, at, doc: docId, seq: ++seq, source }));
+    if (out.length) post(out);
+    return out;
+  };
+  window[scanKey] = () => ({ doc: docId, url: location.href, entries: scan("read", [document], true) });
+  post([]);
+  scan("start", [document], true);
+  new MutationObserver((records) => {
+    const roots = [document];
+    for (const record of records) {
+      for (const node of record.addedNodes ?? []) if (node.nodeType === 1 && !node.isConnected) roots.push(node);
+    }
+    scan("mutation", roots, false);
+  }).observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"] });
+  document.addEventListener("DOMContentLoaded", () => scan("ready", [document], true));
+  window.addEventListener("load", () => scan("load", [document], true));
+  window.addEventListener("pagehide", () => scan("pagehide", [document], true), true);
+  setInterval(() => scan("interval", [document], true), 50);
 }
 
+/// The Node side of a page's prompt history: append-only, across every
+/// document the page loads. `documents` counts the documents that reported.
+function newHistory() {
+  return { prompts: [], banners: [], ids: new Set(), docs: new Map(), dropped: 0 };
+}
+
+/// Take one report (`{ doc, url, entries }`) into `history`. An entry already
+/// taken (the same document and number, as a live read and the binding both
+/// answer it) is skipped; past `HISTORY_LIMIT` entries are counted as dropped.
+function ingestPrompts(history, report) {
+  if (!report || typeof report.doc !== "string") return;
+  if (!history.docs.has(report.doc)) history.docs.set(report.doc, { load: history.docs.size + 1, url: maskTokens(String(report.url ?? "")) });
+  const { load, url } = history.docs.get(report.doc);
+  for (const raw of Array.isArray(report.entries) ? report.entries : []) {
+    const id = `${report.doc}#${raw?.seq}`;
+    if (history.ids.has(id)) continue;
+    history.ids.add(id);
+    if (history.prompts.length + history.banners.length >= HISTORY_LIMIT) {
+      history.dropped++;
+      continue;
+    }
+    const entry = {
+      kind: String(raw.kind), text: String(raw.text ?? ""), buttons: Array.isArray(raw.buttons) ? raw.buttons.map(String) : [],
+      at: Number(raw.at) || Date.now(), load, url, source: raw.source ?? null,
+    };
+    (entry.kind === "banner" ? history.banners : history.prompts).push(entry);
+  }
+}
+
+function promptSnapshot(history, live) {
+  const prompts = history.prompts.map((e) => ({ ...e, buttons: [...e.buttons] }));
+  if (history.dropped > 0) {
+    prompts.push({ kind: "overflow", text: `the prompt history keeps ${HISTORY_LIMIT} entries; ${history.dropped} more were dropped`, buttons: [], at: Date.now(), load: null, url: null, source: "history" });
+  }
+  return {
+    prompts,
+    banners: history.banners.map((e) => ({ ...e, buttons: [...e.buttons] })),
+    documents: history.docs.size,
+    overflow: history.dropped > 0,
+    live,
+  };
+}
+
+/// Install the prompt history on `page`, before its first navigation. Once
+/// per page; a second call is a no-op.
+export async function watchPrompts(page) {
+  if (promptHistories.has(page)) return;
+  const history = newHistory();
+  promptHistories.set(page, history);
+  await page.exposeFunction(PROMPT_BINDING, (payload) => {
+    try {
+      ingestPrompts(history, JSON.parse(payload));
+    } catch {}
+  });
+  await page.evaluateOnNewDocument(promptObserver, PROMPT_BINDING, PROMPT_SCAN, HISTORY_LIMIT);
+}
+
+/// Scan the page's current document now and take what it shows. Answers
+/// "read", "no-watcher" (the document has no observer), "closed", or the
+/// failure (a document departing as it was asked); the history is complete
+/// to the departing document's last mutation either way.
+async function livePromptRead(page, history) {
+  for (let attempt = 1; ; attempt++) {
+    if (page.isClosed()) return "closed";
+    try {
+      const report = await page.evaluate((key) => (typeof globalThis[key] === "function" ? globalThis[key]() : null), PROMPT_SCAN);
+      if (report === null) return "no-watcher";
+      ingestPrompts(history, report);
+      return "read";
+    } catch (error) {
+      if (page.isClosed()) return "closed";
+      if (attempt >= 2) return `failed: ${String(error?.message ?? error).slice(0, 200)}`;
+      await sleep(200);
+    }
+  }
+}
+
+/// Every prompt and banner the page showed since `watchPrompts`, across its
+/// reloads, with what its current document shows now. Null for a page with
+/// no history.
 export async function readPrompts(page) {
-  return page.evaluate((key) => window[key] ?? null, PROMPTS);
+  const history = promptHistories.get(page);
+  if (!history) return null;
+  return promptSnapshot(history, await livePromptRead(page, history));
 }
 
 export async function assertNoPrompt(page, label) {
   const seen = await readPrompts(page);
   if (seen === null) throw new Error(`${label}: the page has no prompt watcher`);
+  if (seen.live === "no-watcher") throw new Error(`${label}: the page's document has no prompt watcher`);
   if (seen.prompts.length) throw new Error(`${label}: the page asked: ${JSON.stringify(seen.prompts)}`);
+  return seen;
+}
+
+/// `assertNoPrompt`, and no banner either unless `allowBanner(entry)` says
+/// the leg causes it.
+export async function assertQuiet(page, label, { allowBanner = () => false } = {}) {
+  const seen = await assertNoPrompt(page, label);
+  const unexpected = seen.banners.filter((b) => !allowBanner(b));
+  if (unexpected.length) {
+    throw new Error(`${label}: the page showed a banner: ${JSON.stringify(unexpected.map(({ text, buttons, load }) => ({ text, buttons, load })))}`);
+  }
   return seen;
 }
 
@@ -195,12 +373,18 @@ export async function recordDocWire(page) {
 
 export async function openReplicaPage(browserContext, url, { viewport = { width: 1400, height: 900 } } = {}) {
   const page = await browserContext.newPage();
-  await page.setViewport(viewport);
-  await page.evaluateOnNewDocument(promptWatcher, PROMPTS);
-  const wire = await recordDocWire(page);
-  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  await page.waitForSelector(".pane", { timeout: 30_000 });
-  return { page, wire };
+  try {
+    await page.setViewport(viewport);
+    await watchPrompts(page);
+    const wire = await recordDocWire(page);
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await page.waitForSelector(".pane", { timeout: 30_000 });
+    return { page, wire };
+  } catch (error) {
+    // The caller never holds a page that failed to open, so it is closed here.
+    await page.close().catch(() => {});
+    throw error;
+  }
 }
 
 export function readHubs(page) {
@@ -231,20 +415,34 @@ export async function readEditor(page, path) {
 
 /// Open `path` from the Files tab. The listing can re-render under the path
 /// entry as well as under a row, so the whole open is tried up to three times.
+/// Answers the attempt that opened it; `openAttempts(page)` keeps every open's
+/// count, time and failed tries, so a retry shows in a check's details.
 export async function openFromFiles(page, path) {
-  let last = null;
+  const tries = openTries.get(page) ?? [];
+  openTries.set(page, tries);
+  const row = { path, attempts: 0, ms: 0, errors: [] };
+  tries.push(row);
+  const started = Date.now();
   for (let attempt = 1; attempt <= 3; attempt++) {
+    row.attempts = attempt;
     try {
       await showFiles(page);
       await openFileTab(page, path);
+      row.ms = Date.now() - started;
       return attempt;
     } catch (error) {
-      last = error;
+      row.errors.push(String(error?.message ?? error).slice(0, 300));
       await page.keyboard.press("Escape").catch(() => {});
       await sleep(300);
     }
   }
-  throw new Error(`${path} did not open from the Files tab in 3 tries: ${last?.message}`);
+  row.ms = Date.now() - started;
+  throw new Error(`${path} did not open from the Files tab in 3 tries: ${row.errors.at(-1)}`);
+}
+
+/// Every `openFromFiles` on `page`, in order: `{ path, attempts, ms, errors }`.
+export function openAttempts(page) {
+  return (openTries.get(page) ?? []).map((row) => ({ ...row, errors: [...row.errors] }));
 }
 
 export async function openFileInPage(page, path, want) {
@@ -339,7 +537,10 @@ export function launchServerAt(chanBin, { workspaceDir, chanHome, log }) {
   async function stop() {
     if (child.exitCode !== null || child.signalCode !== null) return;
     child.kill("SIGTERM");
-    const killed = await Promise.race([exited.then(() => true), sleep(5_000).then(() => false)]);
+    let timer = null;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(false), 5_000); });
+    const killed = await Promise.race([exited.then(() => true), late]);
+    clearTimeout(timer);
     if (!killed) {
       child.kill("SIGKILL");
       await exited;

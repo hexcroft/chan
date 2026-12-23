@@ -11,9 +11,11 @@
 // its sockets (attach query, token left out) and frames comes from CDP. Each
 // leg ends with the marker once in every editor and once on disk, every hub
 // drained and saved, no PUT of the file (a forbid rule), no prompt of any
-// kind and no recovery banner in any window, and the proxy's `verifyArms()`
-// and `assertClean()` clean. The legs run in turn and each is judged on its
-// own; the check fails if any fails.
+// kind and no recovery banner in any window at any time (each page's prompt
+// history, kept across its reloads, from its first document on), and the
+// proxy's `verifyArms()` and `assertClean()` clean. The legs run in turn and
+// each is judged on its own; the check fails if any fails. How many tries
+// each open from the Files tab took is in each leg's details.
 //
 // - lost-answer: the proxy forwards the first push and then cuts the socket,
 //   so the server takes the edit and the page never hears so. The next attach
@@ -45,8 +47,15 @@
 //   make it load again once they name the new server instance, are held in
 //   the browser until A's old page has tried and been denied; the leg
 //   requires that it tried from the old page (the order was forced). B types
-//   its marker as soon as its own page has loaded again. Once both pages and the disk settle alike, A's offline marker and
-//   B's marker must each be there once, with no prompt.
+//   its marker as soon as its own page has loaded again, which it must do
+//   within 30 s. The order is then required in full
+//   (`reloadOrderProblems`): B's page loaded again before B typed and before
+//   A's page loaded again, A's page loaded again only after its health reads
+//   were let through, which was after A's old page was denied, and A's
+//   offline marker was not on disk when they were let through, so only A's
+//   reloaded page can have landed it. Once both pages and the disk settle
+//   alike, A's offline marker and B's marker must each be there once, with
+//   no prompt and no banner in either page's history across the reloads.
 // Proxy errors for requests that met the stopped server are expected and
 // only those are excused, by trace position; the two deny rules are excused
 // only as disabled and unused. A proxy without `retarget` fails the restart
@@ -64,7 +73,7 @@ import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { check, until } from "../lib/hybrid-nav-files.mjs";
 import {
-  assertNoPrompt, consecutive, countIn, diskText, entriesOf, focusAt, insertAt, launchServerAt, openFileInPage,
+  assertQuiet, consecutive, countIn, diskText, entriesOf, focusAt, insertAt, launchServerAt, openAttempts, openFileInPage,
   openFromFiles, openReplicaPage, proxiedUrl, readEditor, readPrompts, readHubs, hubOf, waitSettled, selectLegs,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
@@ -120,19 +129,13 @@ async function openOn(scope, browserContext, serverUrl, proxy, windowId, doc, te
   return { page, wire, tabId, windowId };
 }
 
-/// No prompt, and no recovery banner either, seen on the page since it last
-/// loaded: an edit parked behind a Restore or Discard banner is not landed.
-async function assertQuiet(page, label) {
-  const seen = await assertNoPrompt(page, label);
-  check(seen.banners.length === 0, `${label}: the page showed a banner: ${JSON.stringify(seen.banners.map((b) => b.text))}`);
-  return seen;
-}
-
 function markersOnce(text, markers) {
   return markers.map((m) => countIn(text, m.trim()));
 }
 
-/// Every window settled on `want`, the disk too, each marker once, no prompt.
+/// Every window settled on `want`, the disk too, each marker once, and no
+/// prompt and no recovery banner in any page's history (`assertQuiet`): an
+/// edit parked behind a Restore or Discard banner is not landed.
 async function converged(windows, doc, file, want, markers, out) {
   out.windows = {};
   for (const w of windows) {
@@ -441,6 +444,33 @@ async function restartSettled(ctx, scope, _dir, out) {
   return "pass";
 }
 
+/// What is wrong with the order a restart-typing-across-reload run took, as
+/// readable problems, none when it is right. Times are ms after the retarget:
+/// `loads.a`/`loads.b` each page's DOMContentLoaded events, `typedAt` when B
+/// began typing its marker, `releasedAt` when A's health reads were let
+/// through. B's page must have loaded again within its bound, before B typed
+/// and before A's page loaded again; A's old page must have been denied and
+/// still be the old one when its health reads were let through, and A's page
+/// must have loaded again only after that; and A's offline marker must have
+/// been on disk nowhere then, so only A's reloaded page can have landed it.
+export function reloadOrderProblems(o) {
+  const problems = [];
+  const b0 = o.loads?.b?.[0];
+  const a0 = o.loads?.a?.[0];
+  if (o.reloadB !== true) problems.push(`B's page did not load again within its bound: ${o.reloadBError ?? "no reading"}`);
+  if (!(b0 >= 0)) problems.push("B's page loaded no document after the retarget");
+  if (o.reloadA !== true) problems.push(`A's page did not load again within its bound: ${o.reloadAError ?? "no reading"}`);
+  if (!(a0 >= 0)) problems.push("A's page loaded no document after the retarget");
+  if (b0 >= 0 && !(b0 < o.typedAt)) problems.push(`B typed its marker at ${o.typedAt} ms, before its page loaded again at ${b0} ms`);
+  if (!(o.deniedBeforeRelease > 0)) problems.push("A's old page was never denied before its health reads were let through");
+  if (o.oldPageAtRelease !== true) problems.push("A's page had loaded again before its health reads were let through");
+  if (!(o.typedAt <= o.releasedAt)) problems.push(`A's health reads were let through at ${o.releasedAt} ms, before B typed at ${o.typedAt} ms`);
+  if (a0 >= 0 && !(a0 >= o.releasedAt)) problems.push(`A's page loaded again at ${a0} ms, before its health reads were let through at ${o.releasedAt} ms`);
+  if (a0 >= 0 && b0 >= 0 && !(b0 < a0)) problems.push(`A's page loaded again at ${a0} ms, not after B's at ${b0} ms`);
+  if (o.offlineOnDiskAtRelease !== 0) problems.push(`A's offline marker was on disk ${o.offlineOnDiskAtRelease} times before A's page loaded again`);
+  return problems;
+}
+
 /// The bad order, every time: once the proxy points at the new server, A's
 /// old client may deliver nothing (a push on a socket cuts the socket before
 /// it passes, a sync exchange is answered 503) until A's page has loaded
@@ -486,11 +516,16 @@ async function restartTypingAcrossReload(ctx, scope, _dir, out) {
   const retargetAt = Date.now();
   proxy.retarget(originOf(secondUrl));
   const downTo = proxy.trace().at(-1)?.seq ?? 0;
-  out.reloadB = await until("B's page loading again with the file", 30_000,
-    async () => (await reloaded.b()) && countIn(await readEditor(b.page, doc), markers[0].trim()) === 1).then(() => true, () => false);
+  const order = {};
+  order.reloadB = await until("B's page loading again with the file", 30_000,
+    async () => (await reloaded.b()) && countIn(await readEditor(b.page, doc), markers[0].trim()) === 1)
+    .then(() => true, (error) => { order.reloadBError = error.message.slice(0, 300); return false; });
+  out.reloadB = order.reloadB;
   out.reloadBAt = Date.now() - retargetAt;
+  check(order.reloadB === true, `B's page did not load again with the file within 30 s, so its marker would go into the old page: ${order.reloadBError}`);
   const shown = await readEditor(b.page, doc);
   check(typeof shown === "string", "B shows no editor of the file to type into");
+  order.typedAt = Date.now() - retargetAt;
   await insertAt(b.page, doc, 5, markers[2]);
   await until("the marker typed after the restart in B's editor", 10_000,
     async () => countIn(await readEditor(b.page, doc), markers[2].trim()) === 1, async () => ({ editor: await readEditor(b.page, doc) }));
@@ -499,9 +534,15 @@ async function restartTypingAcrossReload(ctx, scope, _dir, out) {
   out.deniedBeforeHealth = ws.hits + sync.hits;
   out.oldPageAtRelease = !(await reloaded.a());
   out.healthHeld = heldHealth.length;
+  out.offlineOnDiskAtRelease = countIn(diskText(file), markers[1].trim());
+  Object.assign(order, { deniedBeforeRelease: out.deniedBeforeHealth, oldPageAtRelease: out.oldPageAtRelease, offlineOnDiskAtRelease: out.offlineOnDiskAtRelease });
+  order.releasedAt = Date.now() - retargetAt;
   scope.releaseHealth();
-  out.reloadA = await until("A's page loading again", 30_000, () => reloaded.a()).then(() => true, () => false);
+  order.reloadA = await until("A's page loading again", 30_000, () => reloaded.a())
+    .then(() => true, (error) => { order.reloadAError = error.message.slice(0, 300); return false; });
+  out.reloadA = order.reloadA;
   out.reloadAAt = Date.now() - retargetAt;
+  check(order.reloadA === true, `A's page did not load again within 30 s of its health reads being let through: ${order.reloadAError}`);
   aReloaded = true;
   ws.disable();
   sync.disable();
@@ -528,8 +569,9 @@ async function restartTypingAcrossReload(ctx, scope, _dir, out) {
   out.syncs = proxy.httpRecords().filter((r) => r.route === "sync").map((r) => ({ status: r.status, outcome: r.outcome, rule: r.rule }));
   for (const w of [a, b]) out[`prompts-${w.windowId}`] = await readPrompts(w.page);
   for (const w of [a, b]) await assertQuiet(w.page, w.windowId);
-  check(out.reloadA && out.oldPageAtRelease && out.deniedBeforeHealth > 0,
-    `the order was not forced: ${JSON.stringify({ reloaded: out.reloadA, oldPage: out.oldPageAtRelease, denied: out.deniedBeforeHealth })}`);
+  order.loads = out.loads;
+  out.order = { typedAt: order.typedAt, releasedAt: order.releasedAt, problems: reloadOrderProblems(order) };
+  check(out.order.problems.length === 0, `the order was not the one the leg needs: ${out.order.problems.join("; ")}`);
   const where = JSON.stringify(out.end);
   check(out.end.a[1] === 1 && out.end.b[1] === 1 && out.end.disk[1] === 1,
     `the marker A typed while the server was down is not once everywhere after the page loaded again (counts [R1,R2,R3]): ${where}`);
@@ -584,6 +626,7 @@ export default {
             out[`trace${i}`] = JSON.parse(trace).slice(-120);
           }
         } finally {
+          out.openAttempts = scope.pages.map((page) => openAttempts(page));
           scope.releaseHealth?.();
           await closeScope(scope);
           await scope.cleanup?.().catch(() => {});

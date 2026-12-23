@@ -10,7 +10,8 @@
 // With no rule armed the tab must settle saved with an empty queue, the
 // marker once in the editor and once on disk, at least one document socket
 // through the proxy, no PUT of the file (a forbid rule makes any PUT a
-// violation), and `verifyArms()` and `assertClean()` both clean.
+// violation), no prompt and no banner in the page's whole history, and
+// `verifyArms()` and `assertClean()` both clean.
 //
 // Negative control: the same flow over a second proxy and file, with a hold
 // on the file's pushes armed and then disabled before anything is typed. The
@@ -19,13 +20,25 @@
 // unused, as must `assertClean()`. The check fails if either returns: a proxy
 // that cannot report an armed rule that did nothing would let every other
 // replica check pass without its fault ever happening.
+//
+// Departing banner: the prompt history (`readPrompts` in
+// `lib/replica-e2e.mjs`) must keep what a document showed however briefly,
+// and across the document's own departure, or a banner shown just before a
+// reload would never fail a check. On a page of the server's origin the
+// check adds a recovery-banner-shaped element for about 5 ms and removes it,
+// then adds a plain banner and a question banner, removes them about 5 ms
+// later and reloads the page in the same task. Each was on screen well under
+// the 50 ms a sampling watcher waits between looks. After the reload the
+// history must hold all three, from the first document, with their buttons,
+// and `assertNoPrompt` must throw on the question.
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { check, until } from "../lib/hybrid-nav-files.mjs";
 import {
-  assertNoPrompt, countIn, diskText, insertAt, openFileInPage, openReplicaPage, proxiedUrl, readHubs, waitSettled,
+  assertNoPrompt, assertQuiet, countIn, diskText, insertAt, openFileInPage, openReplicaPage, proxiedUrl, readHubs, readPrompts,
+  waitSettled,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -45,7 +58,7 @@ async function flow(ctx, proxy, doc, seed, marker, windowId, pages) {
   const settled = await waitSettled(page, { tabId, path: doc, want, label: `${doc} settled with the marker` });
   const file = join(ctx.workspaceDir, doc);
   await until(`the marker in ${doc} on disk`, 20_000, () => diskText(file) === want, () => ({ disk: diskText(file), want }));
-  const prompts = await assertNoPrompt(page, doc);
+  const prompts = await assertQuiet(page, doc);
   return {
     tabId, settled, prompts,
     sockets: wire.socketsFor(doc).length,
@@ -122,6 +135,70 @@ export default {
         }
         leg.assertClean = clean;
         check(clean?.code === "PROXY_NOT_CLEAN" && clean.rules.includes(rule), `negative control: assertClean() did not fail on the disabled rule: ${JSON.stringify(clean)}`);
+      }
+
+      // Departing banner: the history keeps what a departing document showed.
+      {
+        const { page } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, ctx.serverUrl, `replica-370-departing-${RUN}`));
+        pages.push(page);
+        const brief = { text: `Brief banner ${RUN}.`, buttons: ["Restore"] };
+        const plain = { text: `Departing banner ${RUN}.`, buttons: ["Restore", "Discard"] };
+        const question = { text: `Departing question ${RUN}?`, buttons: ["Keep my edits", "Use the current text"] };
+        const leg = { documentsBefore: (await readPrompts(page)).documents };
+        record.legs.departing = leg;
+        check((await readPrompts(page)).banners.length === 0, "departing banner: the page showed a banner before the control");
+        leg.briefMs = await page.evaluate(async (b) => {
+          const el = document.createElement("div");
+          el.className = "recovery-banner";
+          el.append(Object.assign(document.createElement("span"), { className: "recovery-banner-text", textContent: b.text }));
+          for (const label of b.buttons) el.append(Object.assign(document.createElement("button"), { textContent: label }));
+          document.body.append(el);
+          const from = performance.now();
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          el.remove();
+          return performance.now() - from;
+        }, brief);
+        const loaded = page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 30_000 });
+        await page.evaluate((shown, key) => {
+          const make = (b, question) => {
+            const el = document.createElement("div");
+            el.className = question ? "recovery-banner recovery-banner-question" : "recovery-banner";
+            el.append(Object.assign(document.createElement("span"), { className: "recovery-banner-text", textContent: b.text }));
+            for (const label of b.buttons) el.append(Object.assign(document.createElement("button"), { textContent: label }));
+            return el;
+          };
+          const els = [make(shown[0], false), make(shown[1], true)];
+          document.body.append(...els);
+          const from = performance.now();
+          setTimeout(() => {
+            for (const el of els) el.remove();
+            sessionStorage.setItem(key, String(performance.now() - from));
+            location.reload();
+          }, 5);
+        }, [plain, question], `smoke370-${RUN}`);
+        await loaded;
+        await page.waitForSelector(".pane", { timeout: 30_000 });
+        leg.departingMs = Number(await page.evaluate((key) => sessionStorage.getItem(key), `smoke370-${RUN}`));
+        const seen = await readPrompts(page);
+        leg.seen = seen;
+        const held = (list, kind, b) => list.find((e) => e.kind === kind && e.text === b.text && JSON.stringify(e.buttons) === JSON.stringify(b.buttons));
+        const heldBrief = held(seen.banners, "banner", brief);
+        const heldPlain = held(seen.banners, "banner", plain);
+        const heldQuestion = held(seen.prompts, "question-banner", question);
+        check(leg.briefMs < 50 && leg.departingMs > 0 && leg.departingMs < 50,
+          `departing banner: the elements were shown too long to prove anything: ${JSON.stringify({ brief: leg.briefMs, departing: leg.departingMs })}`);
+        check(seen.documents === leg.documentsBefore + 1, `departing banner: the page did not load exactly once more: ${seen.documents} documents after ${leg.documentsBefore}`);
+        check(heldBrief?.load === leg.documentsBefore, `departing banner: the history lost the brief banner: ${JSON.stringify(seen.banners)}`);
+        check(heldPlain?.load === leg.documentsBefore, `departing banner: the history lost the banner shown before the reload: ${JSON.stringify(seen.banners)}`);
+        check(heldQuestion?.load === leg.documentsBefore, `departing banner: the history lost the question shown before the reload: ${JSON.stringify(seen.prompts)}`);
+        let refused = null;
+        try {
+          await assertNoPrompt(page, "departing banner");
+        } catch (error) {
+          refused = error.message;
+        }
+        leg.assertNoPrompt = refused;
+        check(refused?.includes(question.text), `departing banner: assertNoPrompt passed over the departed question: ${refused}`);
       }
       return JSON.parse(maskTokens(JSON.stringify(record)));
     } catch (error) {

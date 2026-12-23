@@ -31,8 +31,10 @@
 // it stood when the first marker was typed. Every editor, hub and the disk
 // end on the same text with the first marker and each of B's lines once and
 // the undone marker absent, both hubs drained and saved. There is no PUT of
-// the file (a forbid rule), no prompt on either page at any time, and the
-// proxy's `verifyArms()` and `assertClean()` are clean.
+// the file (a forbid rule), no prompt and no recovery banner on either page
+// at any time (the pages' whole prompt history, read after each transition
+// and at the end), and the proxy's `verifyArms()` and `assertClean()` are
+// clean. How many tries B's open from the Files tab took is in the details.
 //
 // The pre-replica client has no hub probe on a default page and fails at its
 // first reading.
@@ -45,8 +47,8 @@ import {
   waitLayoutSaved,
 } from "../lib/hybrid-nav-files.mjs";
 import {
-  assertNoPrompt, countIn, diskText, entriesOf, hubOf, insertAt, openFileInPage, openReplicaPage, peerInsert, proxiedUrl,
-  queueIdentity, readHubs, readPrompts, waitSettled,
+  assertQuiet, countIn, diskText, entriesOf, hubOf, insertAt, openAttempts, openFileInPage, openReplicaPage, peerInsert,
+  proxiedUrl, queueIdentity, readHubs, readPrompts, waitSettled,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -210,6 +212,7 @@ export default {
       pages.push(b);
       record.watch(b, "b");
       const tabB = await openFileInPage(b, notes, seed);
+      out.openAttempts = openAttempts(b);
       await waitSettled(b, { tabId: tabB, path: notes, want: seed, label: "B settled after the load" });
       const connections = () => proxy.trace().filter((e) => e.event === "connection" && e.path === notes).length;
       check(connections() === 1, `A crossed the proxy on ${connections()} sockets before the hold`);
@@ -258,7 +261,7 @@ export default {
         if (mustRemount) check(done.reading.remounted === true, `${stage}: no new editor view was mounted: ${JSON.stringify(done.reading)}`);
         check(hold.heldCount === 1, `${stage}: the held push is no longer held (${hold.heldCount})`);
         check(connections() === 1, `${stage}: A's socket was retired while its push was held (${connections()} sockets)`);
-        await assertNoPrompt(a, `${stage}, A`);
+        await assertQuiet(a, `${stage}, A`);
         out.steps.push({ stage, surface: done.reading.surface, paneId: done.reading.paneId, identity: JSON.parse(after) });
         return done;
       };
@@ -336,7 +339,7 @@ export default {
       }, async () => ({ editor: (await readDoc(a, notes)).doc, want }));
       out.qBeforeRelease = undone.queue;
       check(hold.heldCount === 1 && connections() === 1, `the push is not held on A's one socket before the release: ${JSON.stringify({ held: hold.heldCount, sockets: connections() })}`);
-      await assertNoPrompt(a, "after the undo, A");
+      await assertQuiet(a, "after the undo, A");
 
       stopCaret();
       const releasedAt = Date.now();
@@ -344,7 +347,7 @@ export default {
       for (const [label, page, tabId] of [["A", a, tabA], ["B", b, tabB]]) {
         const settled = await waitSettled(page, { tabId, path: notes, want, label: `${label} converged`, timeoutMs: 60_000 });
         out[`end${label}`] = { m1: countIn(settled.doc, m1.trim()), m2: countIn(settled.doc, m2.trim()), p1: countIn(settled.doc, p1.trim()), p2: countIn(settled.doc, p2.trim()) };
-        out[`prompts${label}`] = await assertNoPrompt(page, label);
+        out[`prompts${label}`] = await assertQuiet(page, label);
       }
       await until("the converged text on disk", 30_000, () => diskText(file) === want, () => ({ disk: diskText(file), want }));
       const pushed = wire.sent(notes, "push").filter((f) => f.at >= releasedAt).flatMap((f) => entriesOf(f.frame));

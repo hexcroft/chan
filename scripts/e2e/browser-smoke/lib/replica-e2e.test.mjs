@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { attachQuery, consecutive, entriesOf, proxiedUrl, queueIdentity } from "./replica-e2e.mjs";
+import { reloadOrderProblems } from "../checks/372-replica-reattach.mjs";
 
 test("an attach query keeps the named fields and never the token", () => {
   const url = "ws://127.0.0.1:4000/api/doc/ws?path=a%2Fb.md&w=win&client=F1&epoch=e9&version=3&base_sha256=ab&t=SECRET";
@@ -49,4 +50,39 @@ test("a proxied URL keeps the token and path, takes the proxy's port and sets th
   assert.equal(url.port, "5000");
   assert.equal(url.searchParams.get("t"), "tok");
   assert.equal(url.searchParams.get("w"), "win-1");
+});
+
+// A restart-typing-across-reload run in the order the leg needs, as check 372
+// records it (ms after the retarget).
+const GOOD_ORDER = {
+  reloadB: true, reloadA: true, loads: { a: [10_962], b: [357] }, typedAt: 540, releasedAt: 10_900,
+  deniedBeforeRelease: 1, oldPageAtRelease: true, offlineOnDiskAtRelease: 0,
+};
+
+test("the order the restart leg needs has no problem", () => {
+  assert.deepEqual(reloadOrderProblems(GOOD_ORDER), []);
+});
+
+test("a B reload whose 30 s wait timed out fails the order", () => {
+  const timedOut = { ...GOOD_ORDER, reloadB: false, reloadBError: "B's page loading again with the file: timed out after 30000 ms", loads: { a: [10_962], b: [] } };
+  const problems = reloadOrderProblems(timedOut);
+  assert.match(problems.join("; "), /B's page did not load again within its bound: B's page loading again with the file: timed out/);
+  assert.match(problems.join("; "), /B's page loaded no document after the retarget/);
+  assert.notDeepEqual(reloadOrderProblems({ ...GOOD_ORDER, reloadB: false }), []);
+});
+
+test("B typing before its page loaded again fails the order", () => {
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, typedAt: 300 }).join(), /B typed its marker at 300 ms, before its page loaded again at 357 ms/);
+});
+
+test("A loading again first, or before its health reads were let through, fails the order", () => {
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, loads: { a: [200], b: [357] } }).join("; "), /before its health reads were let through.*not after B's at 357 ms/);
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, oldPageAtRelease: false }).join(), /had loaded again before its health reads/);
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, reloadA: false, loads: { a: [], b: [357] } }).join(), /A's page did not load again/);
+});
+
+test("an order that was not forced, or whose offline marker landed early, fails", () => {
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, deniedBeforeRelease: 0 }).join(), /never denied/);
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, offlineOnDiskAtRelease: 1 }).join(), /offline marker was on disk 1 times before A's page loaded again/);
+  assert.match(reloadOrderProblems({ ...GOOD_ORDER, releasedAt: 400 }).join(), /let through at 400 ms, before B typed at 540 ms/);
 });
