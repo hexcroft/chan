@@ -5,16 +5,22 @@
 import {
   registerBeforeReloadHook,
   registerPreRecoveryFlushHook,
+  registerReloadEditProof,
   registerReloadKeptPageHook,
 } from "../api/reloadHooks";
 import { setWindowDiscardedReader } from "../api/windowDiscard";
-import { releaseReloadReservations, reserveCopiesForReload } from "./recoveryCopies.svelte";
+import {
+  COPY_FAILURE_SENTENCES,
+  releaseReloadReservations,
+  reserveCopiesForReload,
+  storeAllCopiesNow,
+} from "./recoveryCopies.svelte";
 import {
   flushSessionSaveOnExit,
   isWindowDiscardedByLibrary,
   persistLayoutToHash,
 } from "./store.svelte";
-import { flushEditsBeforeLeave } from "./tabs.svelte";
+import { flushEditsBeforeLeave, openFileTabs, tabInputAtRisk } from "./tabs.svelte";
 
 function discardedByLibrary(): boolean {
   return typeof isWindowDiscardedByLibrary === "function" && isWindowDiscardedByLibrary();
@@ -52,11 +58,23 @@ registerBeforeReloadHook(() => {
   flushSessionSaveOnExit();
 });
 
-// The host refused the reload and the page stays: it holds its copy ids
+// The page stays after its departure hooks ran: it holds its copy ids
 // still, and a reservation left standing would delay the copies' offer to
 // another window if the person closed this one right after.
 registerReloadKeptPageHook(() => {
   releaseReloadReservations();
+});
+
+// The proof a reload nobody chose needs before the page goes: after the
+// departure flush, every tab that may hold text no other place keeps has a
+// recovery copy that matches it, read back from storage, and no editor
+// holds input its tab's text lacks, as a close that keeps the tab's text on
+// the device requires. The reservations are no part of it: a copy that is
+// stored and not reserved is still recovered.
+registerReloadEditProof(() => {
+  const failure =
+    storeAllCopiesNow().failures[0]?.failure ?? (openFileTabs().some((t) => tabInputAtRisk(t.id)) ? "input" : undefined);
+  return failure === undefined ? null : `unsaved edits would be lost. ${COPY_FAILURE_SENTENCES[failure]}`;
 });
 
 /// The departure steps of a reload the host asked this page about: the

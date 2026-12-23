@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 //
 // The Import metadata archive command reloads the window once the import is
-// done, through `reloadWindow()`, whose departure hooks keep open tabs'
-// edits for the next load and which asks a desktop or phone app first. A
-// refused reload leaves the import done and the status line saying the
-// window did not reload.
+// done, through `reloadWindowKeepingEdits()`, whose departure hooks keep
+// open tabs' edits for the next load and which asks a desktop or phone app
+// first. A page that stays (a refused reload, an app that kept the page, an
+// edit no recovery copy can keep) leaves the import done and the status
+// line saying the window did not reload.
 
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { openUnkeepableEdit, UNKEPT_EDITS } from "../../__tests__/unkeptEdits";
 import { api } from "../../api/client";
+import type { ReloadOutcome } from "../../api/desktop";
 import type { MetadataImportReport } from "../../api/types";
 import { registerBeforeReloadHook } from "../../api/reloadHooks";
 import { commandById } from "../commands";
@@ -16,14 +19,14 @@ import { ui } from "../store.svelte";
 import "./workspace";
 
 const desktop = vi.hoisted(() => ({
-  /// What `reloadWindow()` answers in place of the real one; null runs the
-  /// real one.
-  reload: vi.fn<() => Promise<void> | null>(),
+  /// What `reloadWindowKeepingEdits()` answers in place of the real one;
+  /// null runs the real one.
+  reload: vi.fn<() => Promise<ReloadOutcome> | null>(),
 }));
 
 vi.mock("../../api/desktop", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/desktop")>();
-  return { ...actual, reloadWindow: () => desktop.reload() ?? actual.reloadWindow() };
+  return { ...actual, reloadWindowKeepingEdits: () => desktop.reload() ?? actual.reloadWindowKeepingEdits() };
 });
 
 const archive = new File(["archive"], "metadata.tar.zst");
@@ -85,4 +88,29 @@ test("a refused reload leaves the import done and says the window did not reload
 
   expect(order).toEqual([]);
   expect(ui.status).toBe("Imported; the window did not reload: the app kept the page");
+});
+
+test("an app that kept the page leaves the import done and says the window did not reload", async () => {
+  desktop.reload.mockImplementationOnce(() => Promise.resolve("stayed"));
+  await importArchive();
+
+  await vi.advanceTimersByTimeAsync(700);
+
+  expect({ order, status: ui.status }).toEqual({ order: [], status: "Imported; the window did not reload" });
+});
+
+test("a reload that would lose an edit no copy can keep stays and says why", async () => {
+  const close = openUnkeepableEdit();
+  try {
+    await importArchive();
+
+    await vi.advanceTimersByTimeAsync(700);
+
+    expect({ order, status: ui.status }).toEqual({
+      order: ["departure hooks"],
+      status: `Imported; the window did not reload: ${UNKEPT_EDITS}`,
+    });
+  } finally {
+    close();
+  }
 });

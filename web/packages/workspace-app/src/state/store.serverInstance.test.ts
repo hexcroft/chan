@@ -10,16 +10,19 @@
 // so mounted extension frames converge on fresh per-process capabilities even
 // when the instance check cannot decide.
 //
-// The reload goes through `reloadWindow()`, whose departure hooks keep each
-// tab's recovery copy where no unload event is delivered and which asks a
-// desktop or phone app first. While an open tab holds edits the server has
-// not confirmed it waits, up to a fixed deadline from the first health read
-// that saw the new process, since the tab's live session delivers them to
-// the new process on its own and a reload hands them to a copy another window
-// can claim. A page the app keeps checks again at its next reconnect.
+// The reload goes through `reloadWindowKeepingEdits()`, whose departure hooks
+// keep each tab's recovery copy where no unload event is delivered and which
+// asks a desktop or phone app first. While an open tab holds edits the server
+// has not confirmed it waits, up to a fixed deadline from the first health
+// read that saw the new process, since the tab's live session delivers them
+// to the new process on its own and a reload hands them to a copy another
+// window can claim. An edit made in the turn the tabs settled holds the
+// reload back again, under the same deadline. A page the app keeps checks
+// again at its next reconnect.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { api } from "../api/client";
+import type { ReloadOutcome } from "../api/desktop";
 import { ApiError } from "../api/errors";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { __testHealthInstanceWithRetry } from "./store.svelte";
@@ -38,11 +41,11 @@ const socket = vi.hoisted(() => ({ ready: null as (() => void) | null }));
 const native = vi.hoisted(() => ({
   isDesktop: vi.fn<() => boolean>(),
   returnToComputers: vi.fn<() => Promise<boolean>>(),
-  /// What `reloadWindow()` answers in place of the real one: a refusal, or
-  /// an app that keeps the page; null runs the real one.
-  reload: vi.fn<() => Promise<void> | null>(),
-  /// The hooks module the real `reloadWindow()` runs. `vi.resetModules`
-  /// keeps a mocked module, so every case reaches the one this factory saw.
+  /// What `reloadWindowKeepingEdits()` answers in place of the real one: a
+  /// refusal, or an app that keeps the page; null runs the real one.
+  reload: vi.fn<() => Promise<ReloadOutcome> | null>(),
+  /// The hooks module the real reload runs. `vi.resetModules` keeps a
+  /// mocked module, so every case reaches the one this factory saw.
   hooks: null as typeof import("../api/reloadHooks") | null,
 }));
 
@@ -53,7 +56,7 @@ vi.mock("../api/desktop", async (importOriginal) => {
     ...actual,
     isTauriDesktop: native.isDesktop,
     returnMobileToComputersIfSupported: native.returnToComputers,
-    reloadWindow: () => native.reload() ?? actual.reloadWindow(),
+    reloadWindowKeepingEdits: () => native.reload() ?? actual.reloadWindowKeepingEdits(),
   };
 });
 
@@ -358,6 +361,44 @@ describe("a watch-socket (re)connect", () => {
       expect(reload).toHaveBeenCalledTimes(1);
     });
 
+    test("an edit made in the turn the tab settled holds the reload back until that edit settles", async () => {
+      const { flushSync } = await import("svelte");
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(4_000);
+      // The watch hears of the settle at once, and the edit lands before what it queued runs.
+      flushSync(() => {
+        tab.saved = tab.content;
+      });
+      tab.content += " and edited again";
+      await drain();
+      const held = reload.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5_000);
+      const waiting = reload.mock.calls.length;
+
+      await settleTab();
+
+      expect({ held, waiting, settled: reload.mock.calls.length }).toEqual({ held: 0, waiting: 0, settled: 1 });
+    });
+
+    test("an edit made in the turn the tab settled leaves the first deadline standing", async () => {
+      const { flushSync } = await import("svelte");
+      await reconnectTo("b");
+      await vi.advanceTimersByTimeAsync(4_000);
+      flushSync(() => {
+        tab.saved = tab.content;
+      });
+      tab.content += " and edited again";
+      await drain();
+      await vi.advanceTimersByTimeAsync(5_999);
+      const before = reload.mock.calls.length;
+
+      await vi.advanceTimersByTimeAsync(1);
+      const at = reload.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect({ before, at, after: reload.mock.calls.length }).toEqual({ before: 0, at: 1, after: 1 });
+    });
+
     test("a window hidden in the same turn as the deadline does not reload", async () => {
       await reconnectTo("b");
       await vi.advanceTimersByTimeAsync(9_999);
@@ -372,7 +413,7 @@ describe("a watch-socket (re)connect", () => {
 
   describe.each([
     ["refuses the reload", () => Promise.reject(new Error("the app kept the page"))],
-    ["keeps the page", () => Promise.resolve()],
+    ["keeps the page", () => Promise.resolve("stayed" as const)],
   ] as const)("a page whose app %s", (_case, answer) => {
     let health: MockInstance<typeof api.health>;
     let unhandled: unknown[];
@@ -420,7 +461,7 @@ describe("a watch-socket (re)connect", () => {
   test("a reconnect while the app is asked about the reload does not ask again", async () => {
     const health = vi.spyOn(client.api, "health").mockResolvedValue({ instance: "a" } as never);
     await connect();
-    native.reload.mockImplementation(() => new Promise<void>(() => {}));
+    native.reload.mockImplementation(() => new Promise<ReloadOutcome>(() => {}));
     health.mockResolvedValue({ instance: "b" } as never);
     await reconnect();
     await reconnect();

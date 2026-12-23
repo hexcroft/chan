@@ -6,12 +6,16 @@
 /// the actual reload boundary once recovery has succeeded and the page is
 /// leaving (never when recovery refuses), because native WebView reloads on
 /// mobile do not reliably fire `beforeunload` or `pagehide`. Kept-page hooks
-/// run when the host refuses the reload after the departure hooks ran, so
-/// what a departure hook wrote only for the next page load can be taken back.
+/// run when the page stays after the departure hooks ran (the host refused
+/// the reload or kept the page, or the page's edits were not proved kept),
+/// so what a departure hook wrote only for the next page load can be taken
+/// back. Edit proofs run after the departure hooks of a reload that may not
+/// cost a tab its text, and say why the page must stay.
 
 const preRecoveryFlushHooks = new Set<() => void>();
 const beforeReloadHooks = new Set<() => void>();
 const reloadKeptPageHooks = new Set<() => void>();
+const reloadEditProofs = new Set<() => string | null>();
 
 export function registerPreRecoveryFlushHook(hook: () => void): () => void {
   preRecoveryFlushHooks.add(hook);
@@ -62,4 +66,29 @@ export function runReloadKeptPageHooks(): void {
       console.error("[chan] reload kept-page hook failed", err);
     }
   }
+}
+
+/// Register what proves, once the departure hooks ran, that a reload loses
+/// no edit: null when every open tab's edits are kept for the next page
+/// load, or the reason one is not.
+export function registerReloadEditProof(proof: () => string | null): () => void {
+  reloadEditProofs.add(proof);
+  return () => {
+    reloadEditProofs.delete(proof);
+  };
+}
+
+/// Why a reload would lose edits, or null when every registered proof holds.
+/// A proof that throws has proved nothing, so its failure is a reason too.
+export function unprovedReloadEdits(): string | null {
+  for (const proof of reloadEditProofs) {
+    try {
+      const reason = proof();
+      if (reason !== null) return reason;
+    } catch (err) {
+      console.error("[chan] reload edit proof failed", err);
+      return "unsaved edits could not be checked";
+    }
+  }
+  return null;
 }

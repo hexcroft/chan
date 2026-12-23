@@ -161,10 +161,11 @@ import {
   isManagedNativeCloseSurface,
   supportsNativeWindowClose,
   openReverseTunnel,
-  reloadWindow,
+  reloadWindowKeepingEdits,
   requestCloseWindow,
   runDesktopDownload,
   runDesktopUpload,
+  UnkeptEditsError,
   writeClipboardText,
 } from "../api/desktop";
 import { retainedTerminalLayout } from "./nativeTerminalLayout";
@@ -3058,7 +3059,7 @@ const RESTART_RELOAD_WAIT_MS = 10_000;
 /// A reload a server restart asked for.
 interface RestartReload {
   /// Ends the wait: its deadline and its watch of the tabs and the window.
-  /// Null once `reloadWindow()` runs for it, until the page goes or stays.
+  /// Null once the reload runs for it, until the page goes or stays.
   stop: (() => void) | null;
 }
 
@@ -3106,8 +3107,14 @@ function reloadForRestart(): void {
       // the effect runs, so the outcome runs once it returns.
       queueMicrotask(() => {
         if (restartReload !== pending) return;
-        if (ended) endRestartReload();
-        else void runRestartReload(pending);
+        if (ended) {
+          endRestartReload();
+          return;
+        }
+        // An edit made since the effect read the tabs holds the reload back
+        // again: the watch and its deadline stand as they were.
+        if (tabsHoldUnconfirmedText()) return;
+        void runRestartReload(pending);
       });
     });
   });
@@ -3117,11 +3124,12 @@ function reloadForRestart(): void {
   };
 }
 
-/// Runs a restart's reload through `reloadWindow()`, so the departure hooks
-/// keep each tab's copy and a desktop or phone app is asked first. A page that
-/// stays (the app refused, its standing is unknown, or it kept the page)
-/// keeps the instance it booted on and lets the reload go, so the next
-/// reconnect or show checks again.
+/// Runs a restart's reload through `reloadWindowKeepingEdits()`, so the
+/// departure hooks keep each tab's copy, a desktop or phone app is asked
+/// first, and the end of the wait alone never costs a tab its text. A page
+/// that stays (the app refused, its standing is unknown, it kept the page,
+/// or a tab's edits could not be kept) keeps the instance it booted on and
+/// lets the reload go, so the next reconnect or show checks again.
 async function runRestartReload(pending: RestartReload): Promise<void> {
   if (restartReload !== pending || pending.stop === null) return;
   pending.stop();
@@ -3133,9 +3141,16 @@ async function runRestartReload(pending: RestartReload): Promise<void> {
     return;
   }
   try {
-    await reloadWindow();
+    await reloadWindowKeepingEdits();
   } catch (err) {
     console.warn("[chan] reload for a restarted server did not happen:", err);
+    // The window stays on the old process's view, its terminals stuck, and
+    // nothing else on the page says what holds it there.
+    if (err instanceof UnkeptEditsError) {
+      ui.status = `the server restarted, but this window was not reloaded: ${err.message}`;
+      ui.statusKind = "persistent";
+      ui.statusAction = null;
+    }
   } finally {
     if (restartReload === pending) restartReload = null;
   }

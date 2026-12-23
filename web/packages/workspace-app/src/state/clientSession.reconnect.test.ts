@@ -1,26 +1,29 @@
 // @vitest-environment jsdom
 //
 // The session-ended cover's Reconnect resumes this page's client session and
-// reloads into it through `reloadWindow()`, whose departure hooks keep the
-// page's edits for its next load and which asks a desktop or phone app
-// first. A refused reload keeps the page, says why and lets the person try
-// again.
+// reloads into it through `reloadWindowKeepingEdits()`, whose departure
+// hooks keep the page's edits for its next load and which asks a desktop or
+// phone app first. A page that stays lets the person try again: a refused
+// reload says why, as does one that would lose an edit no recovery copy can
+// keep, and an app that kept the page has nothing more to say.
 
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
+import { openUnkeepableEdit, UNKEPT_EDITS } from "../__tests__/unkeptEdits";
+import type { ReloadOutcome } from "../api/desktop";
 import { registerBeforeReloadHook } from "../api/reloadHooks";
 import { clientSession, reconnectClient } from "./clientSession.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 
 const desktop = vi.hoisted(() => ({
-  /// What `reloadWindow()` answers in place of the real one; null runs the
-  /// real one.
-  reload: vi.fn<() => Promise<void> | null>(),
+  /// What `reloadWindowKeepingEdits()` answers in place of the real one;
+  /// null runs the real one.
+  reload: vi.fn<() => Promise<ReloadOutcome> | null>(),
 }));
 
 vi.mock("../api/desktop", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/desktop")>();
-  return { ...actual, reloadWindow: () => desktop.reload() ?? actual.reloadWindow() };
+  return { ...actual, reloadWindowKeepingEdits: () => desktop.reload() ?? actual.reloadWindowKeepingEdits() };
 });
 
 let order: string[] = [];
@@ -70,4 +73,30 @@ test("a refused reload keeps the page, says why and lets the person try again", 
   expect(order).toEqual(["POST /api/session/resume"]);
   expect(notices).toEqual(["session reconnect: the app kept the page"]);
   expect(clientSession.busy).toBe(false);
+});
+
+test("an app that kept the page lets the person try again, with nothing to say", async () => {
+  desktop.reload.mockImplementationOnce(() => Promise.resolve("stayed"));
+
+  await reconnectClient();
+
+  expect({ order, notices, busy: clientSession.busy }).toEqual({ order: ["POST /api/session/resume"], notices: [], busy: false });
+});
+
+test("a reload that would lose an edit no copy can keep stays, says why and lets the person try again", async () => {
+  const close = openUnkeepableEdit();
+  try {
+    await reconnectClient();
+
+    // The departure also saves the session, which is not this test's to count.
+    expect({ resumed: order[0], departed: order.includes("departure hooks"), reloaded: order.includes("reload"), notices, busy: clientSession.busy }).toEqual({
+      resumed: "POST /api/session/resume",
+      departed: true,
+      reloaded: false,
+      notices: [`session reconnect: ${UNKEPT_EDITS}`],
+      busy: false,
+    });
+  } finally {
+    close();
+  }
 });

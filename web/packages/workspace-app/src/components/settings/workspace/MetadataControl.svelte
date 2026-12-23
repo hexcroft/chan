@@ -1,14 +1,16 @@
 <script lang="ts">
   // Per-workspace metadata archive export/import for the "This workspace"
   // settings tab. Import replaces the per-workspace metadata (index, graph,
-  // report, sessions) and reloads the window through `reloadWindow()`, so
-  // open tabs keep their edits for the next load and a desktop or phone app
-  // is asked first; a refused reload leaves the import done and says so.
+  // report, sessions) and reloads the window through
+  // `reloadWindowKeepingEdits()`, so open tabs keep their edits for the next
+  // load and a desktop or phone app is asked first; a page that stays (the
+  // reload was refused, the app kept it, or an edit could not be kept)
+  // leaves the import done and says so.
 
   import Download from "@lucide/svelte/icons/download";
   import Upload from "@lucide/svelte/icons/upload";
   import { api } from "../../../api/client";
-  import { reloadWindow } from "../../../api/desktop";
+  import { reloadWindowKeepingEdits } from "../../../api/desktop";
   import { downloadBlob } from "../../../api/download";
   import { errorText } from "../../../api/errors";
   import { formatSize } from "../../../state/format";
@@ -87,9 +89,14 @@
       metadataStatus = `${imported}; reloading...`;
       clearMetadataImport();
       window.setTimeout(() => {
-        reloadWindow().catch((err: unknown) => {
-          metadataStatus = `${imported}; the window did not reload: ${errorText(err)}`;
-        });
+        reloadWindowKeepingEdits().then(
+          (outcome) => {
+            if (outcome === "stayed") metadataStatus = `${imported}; the window did not reload`;
+          },
+          (err: unknown) => {
+            metadataStatus = `${imported}; the window did not reload: ${errorText(err)}`;
+          },
+        );
       }, 700);
     } catch (e) {
       metadataError = errorText(e);

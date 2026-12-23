@@ -1,27 +1,31 @@
 // @vitest-environment jsdom
 //
 // Settings > This workspace > metadata archive: an import reloads the window
-// once it is done, through `reloadWindow()`, whose departure hooks keep open
-// tabs' edits for the next load and which asks a desktop or phone app first.
-// A refused reload leaves the import done and the control's status line
-// saying the window did not reload.
+// once it is done, through `reloadWindowKeepingEdits()`, whose departure
+// hooks keep open tabs' edits for the next load and which asks a desktop or
+// phone app first. A page that stays (a refused reload, an app that kept the
+// page, an edit no recovery copy can keep) leaves the import done and the
+// control's status line saying the window did not reload.
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import MetadataControl from "./MetadataControl.svelte";
+import { openUnkeepableEdit, UNKEPT_EDITS } from "../../../__tests__/unkeptEdits";
 import { api } from "../../../api/client";
+import { setClosePreflightStanding, type ReloadOutcome } from "../../../api/desktop";
+import { resetHostVocabularyForTests } from "../../../api/nativeVocabulary";
 import type { MetadataImportReport } from "../../../api/types";
 import { registerBeforeReloadHook } from "../../../api/reloadHooks";
 
 const desktop = vi.hoisted(() => ({
-  /// What `reloadWindow()` answers in place of the real one; null runs the
-  /// real one.
-  reload: vi.fn<() => Promise<void> | null>(),
+  /// What `reloadWindowKeepingEdits()` answers in place of the real one;
+  /// null runs the real one.
+  reload: vi.fn<() => Promise<ReloadOutcome> | null>(),
 }));
 
 vi.mock("../../../api/desktop", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../api/desktop")>();
-  return { ...actual, reloadWindow: () => desktop.reload() ?? actual.reloadWindow() };
+  return { ...actual, reloadWindowKeepingEdits: () => desktop.reload() ?? actual.reloadWindowKeepingEdits() };
 });
 
 let app: Record<string, unknown> | null = null;
@@ -93,4 +97,61 @@ test("a refused reload leaves the import done and says the window did not reload
   expect(order).toEqual([]);
   expect(status()).toBe(`${imported}; the window did not reload: the app kept the page`);
   expect(imported).toMatch(/^Imported 2 files/);
+});
+
+test.each([
+  ["the page is registered with, which runs the page's departure itself", "registered", []],
+  ["the page is not registered with", "undeclared", ["departure hooks"]],
+] as const)("a desktop app %s keeps the page: the import is done and the status says the window did not reload", async (_case, standing, departure) => {
+  const commands: string[] = [];
+  Object.defineProperty(window, "__TAURI_INTERNALS__", {
+    value: {
+      invoke: async (cmd: string): Promise<unknown> => {
+        commands.push(cmd);
+        if (cmd === "native_vocabulary") {
+          return { version: "0.140.0", build: "t", commands: ["native_vocabulary", "reload_window", "close_preflight_register"] };
+        }
+        if (cmd === "reload_window") return { outcome: "stayed_on_page", reason: "shutting_down" };
+        return undefined;
+      },
+      metadata: { currentWindow: { label: "lib-0a1b::w-1" }, currentWebview: { label: "lib-0a1b::w-1" } },
+    },
+    configurable: true,
+  });
+  setClosePreflightStanding(standing);
+  try {
+    await importArchive();
+    const imported = status()!.replace(/; reloading\.\.\.$/, "");
+
+    await vi.advanceTimersByTimeAsync(700);
+    flushSync();
+
+    expect({ asked: commands.filter((c) => c === "reload_window").length, order, status: status() }).toEqual({
+      asked: 1,
+      order: departure,
+      status: `${imported}; the window did not reload`,
+    });
+  } finally {
+    setClosePreflightStanding("undeclared");
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    resetHostVocabularyForTests();
+  }
+});
+
+test("a reload that would lose an edit no copy can keep stays and says why", async () => {
+  const close = openUnkeepableEdit();
+  try {
+    await importArchive();
+    const imported = status()!.replace(/; reloading\.\.\.$/, "");
+
+    await vi.advanceTimersByTimeAsync(700);
+    flushSync();
+
+    expect({ order, status: status() }).toEqual({
+      order: ["departure hooks"],
+      status: `${imported}; the window did not reload: ${UNKEPT_EDITS}`,
+    });
+  } finally {
+    close();
+  }
 });
