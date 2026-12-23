@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// A reload that keeps the page. A reload nobody chose (here the session-ended cover's Reconnect, which reloads for the app's own reasons) may not cost a tab its text: where the page runs its own departure, in a browser or on a desktop it is not registered with, every tab that needs a recovery copy has one proved after the departure flush and no editor holds input its tab lacks, or the page stays, takes back what it reserved for its next load and says why. The reservations are no part of that proof. A registered page leaves the proof to its host, and a reload the person asks for is not held back. A desktop that answers that it kept the page is a stay too: what was reserved is taken back, while an answer that the page went leaves it standing.
+// A reload that keeps the page. A reload nobody chose (here the session-ended cover's Reconnect, which reloads for the app's own reasons) may not cost a tab its text: where the page runs its own departure, in a browser or on a desktop it is not registered with, every tab that needs a recovery copy has one proved after the departure flush and no editor holds input its tab lacks, or the page stays, takes back what it reserved for its next load and says why. The reservations are no part of that proof. A desktop older than the host's question is asked across an await, and when its reload fails the browser reload that takes its place needs the proof again, for an edit made meanwhile. A registered page leaves the proof to its host, and a reload the person asks for is not held back. A desktop that answers that it kept the page is a stay too: what was reserved is taken back, while an answer that the page went leaves it standing.
 //
 // Each page is loaded through the recovery harness with its own reload boundary and a `sessionStorage` of its own, and its own client session and transport, whose requests the test answers.
 
@@ -291,6 +291,61 @@ describe("a reload nobody chose, of a page whose every copy is kept", () => {
   });
 });
 
+describe("a reload nobody chose, on a desktop older than the host's question, whose reload fails after an edit made while the app was asked", () => {
+  /// The writer's page as that desktop's webview, its reload under way and the app asked, with the app's answer still to come. `fail` rejects the answer; `leaving` resolves with how often the browser reloaded the page.
+  async function asked(a: Reloader): Promise<{ fail: () => void; leaving: Promise<number> }> {
+    let fail: () => void = () => {};
+    const invoked = desktop(["reload_window"], () => new Promise<never>((_resolve, reject) => (fail = () => reject("reload failed"))));
+    const leaving = unaskedReload(a);
+    for (let i = 0; i < 10 && !invoked.includes("reload_window"); i += 1) await settle(a.page);
+    if (!invoked.includes("reload_window")) throw new Error("the app was never asked to reload");
+    return { fail: () => fail(), leaving };
+  }
+
+  test("stays when no copy keeps that edit, takes back what it reserved and says why: the copy it still holds is the other window's the moment the page is closed", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await writer("a", "A");
+    const b = await typedSibling("b");
+    const { fail, leaving } = await asked(a);
+    const whenAsked = reservationKeys();
+    const storage = fullStorage();
+    await typeText(a.page, `AA${DISK}`);
+    fail();
+    const reloads = await leaving;
+    delete (window as W).__TAURI_INTERNALS__;
+    const kept = { reserved: reservationKeys(), holder: manager.holder(name(a.id)), busy: a.session.clientSession.busy };
+    unload(manager, a.page);
+    await settle(b);
+
+    expect({ whenAsked, reloads, attempted: storage.reserved, kept, notices: a.notices, offers: offered(b) }).toEqual({
+      whenAsked: [reservationKey(a.id)],
+      reloads: 0,
+      attempted: [reservationKey(a.id)],
+      kept: { reserved: [], holder: "a", busy: false },
+      notices: [`session reconnect: ${UNKEPT}`],
+      offers: [`claim:A${DISK}`],
+    });
+  });
+
+  test("reloads once when a copy keeps that edit, and the window's next page resumes it", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await writer("a", "A");
+    const { fail, leaving } = await asked(a);
+    await typeText(a.page, `AA${DISK}`);
+    fail();
+    const reloads = await leaving;
+    delete (window as W).__TAURI_INTERNALS__;
+    const a2 = await pumpedPage(manager, "a2", DISK, { session: a.page.session });
+
+    expect({ reloads, notices: a.notices, reserved: reservationKeys(), text: hubOf(a2).text() }).toEqual({
+      reloads: 1,
+      notices: [],
+      reserved: [],
+      text: `AA${DISK}`,
+    });
+  });
+});
+
 describe("a reload the person asks for", () => {
   test("is not held back by an edit no copy can keep", async () => {
     const a = await writer("a", "A", false);
@@ -299,6 +354,22 @@ describe("a reload the person asks for", () => {
       () => null,
       (err: unknown) => String(err),
     );
+
+    expect({ refusal, copies: recoveryKeys().length, holder: manager.holder(name(a.id)) }).toEqual({ refusal: null, copies: 0, holder: null });
+  });
+
+  test("is not held back either where a desktop older than the host's question fails to reload and the browser reloads in its place", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = await writer("a", "A", false);
+    fullStorage();
+    desktop(["reload_window"], () => {
+      throw "reload failed";
+    });
+    const refusal = await appReload(manager, a.page).then(
+      () => null,
+      (err: unknown) => String(err),
+    );
+    delete (window as W).__TAURI_INTERNALS__;
 
     expect({ refusal, copies: recoveryKeys().length, holder: manager.holder(name(a.id)) }).toEqual({ refusal: null, copies: 0, holder: null });
   });

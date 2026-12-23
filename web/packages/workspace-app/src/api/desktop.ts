@@ -522,7 +522,9 @@ export async function reloadWindow(): Promise<void> {
 /// page is not registered with), every open tab that needs a recovery copy
 /// has one proved after those hooks, or the page stays: the kept-page hooks
 /// run and the reload rejects with an `UnkeptEditsError` naming the reason.
-/// A registered page's host asks for that proof itself before it reloads.
+/// An older app whose reload fails is asked across an await, so the browser
+/// reload that follows runs the hooks and the proof once more. A registered
+/// page's host asks for that proof itself before it reloads.
 export function reloadWindowKeepingEdits(): Promise<ReloadOutcome> {
   return leaveByReload(true);
 }
@@ -589,6 +591,10 @@ async function leaveByReload(requireKeptEdits: boolean): Promise<ReloadOutcome> 
         "reloadWindow: reload_window IPC failed, falling back",
         err,
       );
+      // The proof ran before the app was asked, and an edit made while it
+      // answered is in no copy yet: the reload that takes the app's place
+      // goes through the departure and its proof again.
+      if (requireKeptEdits) departForReload(true);
       window.location.reload();
       return "reloaded";
     }
