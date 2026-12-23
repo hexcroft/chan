@@ -35,6 +35,17 @@
 // may ask first, as the drain is bounded; Keep editing then lets the tab
 // settle and close.
 //
+// Save carrying a push after a reconnect: on a live socket M2's push goes
+// out on it before a Save runs, so the Save has nothing left to carry. Once
+// the tab has reattached and settled, a first Save runs and the relay holds
+// its answer; while that exchange is open the tab pushes nothing, so M2 is
+// typed and stays queued, and a second Save waits for the first. The held
+// answer is then released. The second Save must be the one sync request
+// after it, `flush: true`, named by the tab's `client`, with a push holding
+// M2's queued `{client, seq}`; both Saves complete with HTTP 200 at the page
+// and the relay, the second ends in its own clean final flush (`dirty:
+// false`, no error), and a socket dialed after it hears a `hello`.
+//
 // Save here: the file is deleted under a settled tab, under one that
 // reattached after a cut, and under one whose push is uncertain. For the
 // uncertain one the relay drops only the server's echo of M1 and its push
@@ -112,6 +123,8 @@ const C2S = "client->server";
 // then the reply.
 const CONFIRMING = new Set(["updates", "push-ok", "push-stale", "push-failed"]);
 const PUSH_REPLIES = new Set(["push-ok", "push-stale", "push-failed"]);
+// The tab gives up on a sync exchange unanswered this long (`SYNC_TIMEOUT_MS` in the pump).
+const SYNC_TIMEOUT_MS = 8_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const count = (text, needle) => (text ?? "").split(needle).length - 1;
@@ -640,6 +653,96 @@ async function savePathLeg(env, phase, path) {
   return out;
 }
 
+/// A Save after a reconnect that carries M2's push: a first Save's answer is
+/// held while M2 is typed and a second Save waits, then released.
+async function pushingSaveLeg(env) {
+  const { proxy, page, traffic, doc, file } = env;
+  await enterPhase(env, "after-reconnect");
+  const want = SEED.replace("first line", "first line M1").replace("last line", "last line M2");
+  const client = traffic.sockets[0]?.query?.client ?? null;
+  if (!client) throw new Error(`${env.leg.name}: the first document socket names no client`);
+  const out = { typed: ["M1", "M2"] };
+  // The first Save: its answer is held, so its exchange stays open.
+  const held = proxy.armHttp({ id: "first-save-held", route: "sync", path: doc, action: "holdResponse", count: 1 });
+  const firstOffset = traffic.requests.length;
+  const firstRelay = proxy.httpRecords().length;
+  const firstSave = await launcherSave(page);
+  if (!firstSave.listed) throw new Error(`${env.leg.name}: the launcher does not list Save file: ${firstSave.error}`);
+  const first = await waitFor(`${env.leg.name}: the first Save's flush request`, 15_000, () =>
+    traffic.requests.slice(firstOffset).find((r) => r.route === "sync" && r.body?.flush === true) ?? null);
+  await held.waitForHeld(1, 7_000);
+  // M2 while that exchange is open: queued, not pushed.
+  const pushes = pushesOf(traffic).length;
+  await insertAtLineEnd(page, " M2", 3);
+  await waitFor(`${env.leg.name}: M2 in the editor`, 5_000, async () => (await readTab(page)).doc === want || null);
+  const queued = await waitFor(`${env.leg.name}: M2 queued`, 5_000, async () => {
+    const hub = await hubNow(page);
+    return hub?.queue?.length === 1 ? hub.queue[0] : null;
+  }).catch(async (error) => { throw new Error(`${error.message}; hub ${JSON.stringify(await hubNow(page))}`); });
+  // The second Save waits for the first exchange to end.
+  const offset = traffic.requests.length;
+  const relayOffset = proxy.httpRecords().length;
+  const secondSave = await launcherSave(page);
+  if (!secondSave.listed) throw new Error(`${env.leg.name}: the launcher does not list Save file: ${secondSave.error}`);
+  await sleep(300);
+  out.whileHeld = {
+    firstPush: !!first.body?.push, m2: queued, pushesSent: pushesOf(traffic).length - pushes,
+    syncsAfterSecondSave: traffic.requests.slice(offset).filter((r) => r.route === "sync").length,
+    firstAnswered: first.status !== null, heldMs: Date.now() - first.at,
+  };
+  if (out.whileHeld.firstPush || queued.client !== client || out.whileHeld.pushesSent || out.whileHeld.syncsAfterSecondSave || out.whileHeld.firstAnswered ||
+      out.whileHeld.heldMs >= SYNC_TIMEOUT_MS - 1_000) {
+    throw new Error(`${env.leg.name}: the first Save's exchange did not hold M2 back: ${JSON.stringify(out.whileHeld)}`);
+  }
+  held.release();
+  const sync = await waitFor(`${env.leg.name}: the second Save's flush request`, 15_000, () =>
+    traffic.requests.slice(offset).find((r) => r.route === "sync" && r.body?.flush === true) ?? null);
+  const before = traffic.requests.slice(offset).find((r) => r.route === "sync");
+  if (before !== sync) throw new Error(`${env.leg.name}: a sync request without flush went before the second Save's`);
+  await waitFor(`${env.leg.name}: both Saves' answers`, 15_000, () =>
+    ((sync.failed || (sync.status !== null && sync.answer !== undefined)) && (first.failed || (first.status !== null && first.answer !== undefined))) || null);
+  const firstRec = await relayRecord(proxy, firstRelay, `${env.leg.name}: the first Save`, (r) => r.route === "sync" && r.path === doc);
+  const rec = await relayRecord(proxy, relayOffset, `${env.leg.name}: the second Save`, (r) => r.route === "sync" && r.path === doc);
+  const frames = Array.isArray(sync.answer?.frames) ? sync.answer.frames : null;
+  const final = frames?.at(-1) ?? null;
+  const pushed = sync.body.push ? entriesOf([{ socket: null, type: "push", at: sync.at, body: sync.body.push }], " M2") : null;
+  out.first = { status: first.status, failed: first.failed ?? null, relay: { seq: firstRec.seq, status: firstRec.status, outcome: firstRec.outcome } };
+  out.saveSync = {
+    client: sync.body.client === client ? "the tab's" : masked(sync.body.client ?? null), push: !!sync.body.push, pushed,
+    status: sync.status, failed: sync.failed ?? null, frames: frames?.map((f) => f.type) ?? null,
+    final: final && { type: final.type, dirty: final.dirty, error: final.error ?? null },
+    relay: { seq: rec.seq, status: rec.status, outcome: rec.outcome },
+  };
+  const failures = [];
+  if (sync.body.client !== client) failures.push("the Save names another client than the tab's socket");
+  if (!sync.body.push) failures.push("the Save carried no push");
+  else if (!pushed.some((e) => e.clientID === queued.client && e.seq === queued.seq && e.carries) || !pushed.every((e) => e.clientID === client)) {
+    failures.push(`the Save's push does not carry M2's queued ${JSON.stringify(queued)}`);
+  }
+  if (sync.failed || sync.status !== 200) failures.push(`the Save's exchange ended ${sync.failed ?? sync.status}`);
+  if (final?.type !== "flush" || final.dirty !== false || final.error !== undefined) failures.push(`the Save's answer ends ${JSON.stringify(final)}`);
+  if (rec.status !== 200 || rec.outcome !== "forwarded") failures.push(`the relay's record reads ${rec.status} ${rec.outcome}`);
+  if (first.failed || first.status !== 200 || firstRec.status !== 200 || firstRec.outcome !== "released") failures.push(`the first Save ended ${JSON.stringify(out.first)}`);
+  if (failures.length) throw new Error(`${env.leg.name}: ${failures.join("; ")}; ${JSON.stringify(out.saveSync)}`);
+  const hello = await waitFor(`${env.leg.name}: a socket after the Save hearing hello`, 15_000, () =>
+    traffic.received.find((f) => f.type === "hello" && traffic.sockets[f.socket - 1]?.at > sync.at) ?? null);
+  out.saveSync.backOnSocket = hello.socket;
+  await waitSettled(page, want, `${env.leg.name}: settled`, 40_000);
+  await waitFor(`${env.leg.name}: the file holding every marker`, 20_000, () => readFileSync(file, "utf8") === want || null)
+    .catch((error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(readFileSync(file, "utf8"))}`); });
+  await sleep(1_500);
+  const disk = readFileSync(file, "utf8");
+  out.once = out.typed.map((m) => count(disk, m));
+  if (disk !== want || out.once.some((n) => n !== 1)) throw new Error(`${env.leg.name}: the file reads ${JSON.stringify(disk)}`);
+  out.saveSync.flushRequests = traffic.requests.slice(offset).filter((r) => r.route === "sync" && r.body?.flush === true).length;
+  if (out.saveSync.flushRequests !== 1) throw new Error(`${env.leg.name}: the second Save sent ${out.saveSync.flushRequests} flush requests`);
+  const creates = traffic.requests.filter(isCreate);
+  if (creates.length || proxy.createCount(doc)) throw new Error(`${env.leg.name}: the page created files`);
+  out.prompts = (await readPrompts(page))?.prompts ?? [];
+  if (out.prompts.length) throw new Error(`${env.leg.name}: the page asked ${JSON.stringify(out.prompts)}`);
+  return out;
+}
+
 /// Delete the file under the tab and press Save here.
 async function saveHereLeg(env, phase) {
   const { proxy, page, traffic, doc, file } = env;
@@ -1039,6 +1142,7 @@ export default {
         plan.push([`${path}-${phase}`, (env) => savePathLeg(env, phase, path)]);
       }
     }
+    plan.push(["save-after-reconnect-with-push", (env) => pushingSaveLeg(env)]);
     plan.push(["save-here-settled", (env) => saveHereLeg(env, "settled")]);
     plan.push(["save-here-uncertain-push", (env) => saveHereLeg(env, "uncertain-push")]);
     plan.push(["save-here-after-reconnect", (env) => saveHereLeg(env, "after-reconnect")]);
@@ -1067,7 +1171,6 @@ export default {
     const gaps = [
       "Save here before attach: not driven",
       "Overwrite disk during an uncertain push: not driven",
-      "Save after a reconnect carrying a push: not forced; each run records whether the Save carried one (saveSync.push)",
     ];
     const summary = legs.map((l) => `${l.name}:${l.status}`);
     const failed = legs.filter((l) => l.status !== "pass");
