@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import net from "node:net";
@@ -1108,4 +1109,414 @@ test("a request target that does not parse is refused without taking the proxy p
     fragment: "HTTP/1.1 404 Not Found", after: 200, seen: ["/api/doc/ws?path=a.md"],
     errors: ["BAD_TARGET", "BAD_TARGET", "BAD_TARGET"],
   });
+});
+
+/**
+ * A stand-in server that names itself in every answer: HTTP answers JSON
+ * `{ server, path }` (201 for a file creation, 400 for a body that is not
+ * JSON), and every socket greets with `{ server, path }` and answers each
+ * message with `{ server, echo }`. It keeps every request it received, body
+ * included.
+ */
+async function namedUpstream(name) {
+  const seen = [];
+  const sockets = new Set();
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString("utf8");
+    const url = new URL(req.url, "http://127.0.0.1");
+    seen.push({ method: req.method, path: url.pathname, body });
+    let parsed = null;
+    try { parsed = JSON.parse(body); } catch { /* Answered 400 below. */ }
+    const status = req.method === "POST" && body && parsed === null ? 400
+      : req.method === "POST" && url.pathname.endsWith("/api/fs") ? 201 : 200;
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ server: name, path: parsed?.path ?? null }));
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  const wss = new WebSocketServer({ server, perMessageDeflate: false });
+  wss.on("connection", (socket, req) => {
+    socket.on("error", () => {});
+    socket.send(JSON.stringify({ server: name, path: new URL(req.url, "http://127.0.0.1").searchParams.get("path") }));
+    socket.on("message", (data) => socket.send(JSON.stringify({ server: name, echo: data.toString() })));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}`, port: server.address().port, seen,
+    async close() {
+      for (const client of wss.clients) client.terminate();
+      for (const socket of sockets) socket.destroy();
+      await Promise.all([new Promise((r) => wss.close(r)), new Promise((r) => server.close(r))]);
+    },
+  };
+}
+
+/** Two named servers, `a` and `b`, and a proxy in front of `a`. */
+async function twoServerRig(t, options = {}) {
+  const a = await namedUpstream("a");
+  const b = await namedUpstream("b");
+  const proxy = await startDocHoldProxy({ targetUrl: a.url, deadlineMs: 3000, ...options });
+  const clients = new Set();
+  t.after(async () => {
+    for (const client of clients) client.terminate();
+    await proxy.close();
+    await a.close();
+    await b.close();
+  });
+
+  /**
+   * A socket through the proxy; resolves with its greeting and a `next()` for
+   * the following message, which is `{ closed: code }` once the socket closed
+   * with nothing left to read.
+   */
+  async function dial(pathname) {
+    const socket = new WebSocket(`${proxy.url.replace("http:", "ws:")}${pathname}`);
+    clients.add(socket);
+    socket.on("error", () => {});
+    const messages = [];
+    let wake = null;
+    let closed = null;
+    socket.on("message", (data) => { messages.push(JSON.parse(data.toString())); wake?.(); });
+    socket.on("close", (code) => { closed = code; wake?.(); });
+    const next = (timeoutMs = 2000) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no message on ${pathname}`)), timeoutMs);
+      const check = () => {
+        if (!messages.length && closed === null) return;
+        clearTimeout(timer);
+        wake = null;
+        resolve(messages.length ? messages.shift() : { closed });
+      };
+      wake = check;
+      check();
+    });
+    await once(socket, "open");
+    return { socket, greeting: await next(), next };
+  }
+
+  /** One request through the proxy; resolves `{ status, json }` or `{ error }` and never rejects. */
+  function send(method, path, body = undefined) {
+    return new Promise((resolve) => {
+      const req = http.request(new URL(path, proxy.url), {
+        method, agent: false, headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json" },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", (e) => resolve({ error: e.code }));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* Kept null. */ }
+          resolve({ status: res.statusCode, json });
+        });
+      });
+      req.on("error", (e) => resolve({ error: e.code }));
+      req.end(body);
+    });
+  }
+  const create = (body, prefix = "") => send("POST", `${prefix}/api/fs?t=${SECRET}`, typeof body === "string" ? body : JSON.stringify(body));
+  const resolveConflict = (body) => send("POST", `/api/session-conflicts/resolve?t=${SECRET}`, JSON.stringify(body));
+  return { a, b, proxy, dial, send, create, resolveConflict };
+}
+
+const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const CONTENT = "body that must stay out of every record: h\u00e9llo \u2713";
+
+test("routes: a file creation and a conflict resolution, with the file route's boundary first", () => {
+  const u = (s) => new URL(s, "http://127.0.0.1");
+  assert.deepEqual(httpRouteOf("POST", u("/api/fs")), { route: "create", path: null });
+  assert.deepEqual(httpRouteOf("POST", u("/t/x/api/fs?t=x")), { route: "create", path: null });
+  assert.equal(httpRouteOf("GET", u("/api/fs")), null, "listing files is not a creation");
+  assert.equal(httpRouteOf("POST", u("/api/fsx")), null);
+  assert.deepEqual(httpRouteOf("POST", u("/api/fs/dir/api/fs")), { route: "fs", path: "dir/api/fs" },
+    "a file named like the creation route stays a file");
+  assert.deepEqual(httpRouteOf("POST", u("/t/x/api/session-conflicts/resolve")), { route: "resolve", path: null });
+  assert.equal(httpRouteOf("GET", u("/api/session-conflicts/resolve")), null);
+  assert.equal(httpRouteOf("POST", u("/api/session-conflicts/resolve/x")), null);
+  assert.deepEqual(httpRouteOf("POST", u("/api/fs/a/api/session-conflicts/resolve")),
+    { route: "fs", path: "a/api/session-conflicts/resolve" });
+  assert.deepEqual(httpRouteOf("POST", u("/api/doc/sync")), { route: "sync", path: null });
+});
+
+test("retarget sends new sockets and requests to the new server; an open pair and a held request stay", async (t) => {
+  const { a, b, proxy, dial, send } = await twoServerRig(t);
+  const old = await dial("/t/x/api/doc/ws?path=old.md");
+  assert.deepEqual(old.greeting, { server: "a", path: "old.md" });
+  const hold = proxy.armHttp({ id: "held-sync", route: "sync", path: "held.md", action: "holdRequest" });
+  const held = send("POST", "/api/doc/sync", JSON.stringify({ path: "held.md" }));
+  await hold.waitForHeld(1);
+
+  proxy.retarget(b.url);
+  old.socket.send("after");
+  assert.deepEqual(await old.next(), { server: "a", echo: "after" }, "the open pair still talks to the old server");
+  assert.deepEqual((await dial("/api/doc/ws?path=new.md")).greeting, { server: "b", path: "new.md" });
+  assert.deepEqual((await dial("/ws")).greeting, { server: "b", path: null }, "a passed-through socket goes to the new server");
+  assert.deepEqual(await send("GET", "/index.html"), { status: 200, json: { server: "b", path: null } });
+  assert.deepEqual(await send("POST", "/api/doc/sync", JSON.stringify({ path: "s.md" })), { status: 200, json: { server: "b", path: "s.md" } });
+  assert.deepEqual(await send("PUT", "/api/fs/f.md", "x"), { status: 200, json: { server: "b", path: null } });
+  hold.release();
+  assert.deepEqual(await held, { status: 200, json: { server: "a", path: "held.md" } }, "a request in flight keeps its server");
+  assert.deepEqual(a.seen.map((r) => r.path), ["/api/doc/sync"]);
+  assert.deepEqual(b.seen.map((r) => r.path), ["/index.html", "/api/doc/sync", "/api/fs/f.md"]);
+
+  const events = proxy.trace().filter((e) => e.event === "retarget");
+  assert.equal(events.length, 1);
+  assert.deepEqual(Object.keys(events[0]), ["seq", "t", "event", "port"]);
+  assert.equal(events[0].port, b.port);
+  proxy.assertClean();
+});
+
+test("retarget refuses what the proxy's own target refuses, keeps the old server, and refuses after close", async (t) => {
+  const { b, proxy, send } = await twoServerRig(t);
+  for (const bad of ["http://example.com:80", "http://localhost:1", "https://127.0.0.1:1", `http://127.0.0.1:1/?t=${SECRET}`,
+    "http://127.0.0.1:1/x", "http://u:p@127.0.0.1:1", "http://127.0.0.1:1/#f"]) {
+    assert.throws(() => proxy.retarget(bad), { code: "LOOPBACK_ORIGIN_REQUIRED" }, bad);
+  }
+  assert.deepEqual(await send("GET", "/index.html"), { status: 200, json: { server: "a", path: null } });
+  assert.equal(proxy.trace().filter((e) => e.event === "retarget").length, 0);
+  assert.ok(!JSON.stringify([proxy.trace(), proxy.errors()]).includes(SECRET));
+  await proxy.close();
+  assert.throws(() => proxy.retarget(b.url), { code: "PROXY_CLOSED" });
+});
+
+test("a file creation is recorded by its body's path, kind, size, hash and answer, never its content", async (t) => {
+  const { a, proxy, create } = await twoServerRig(t);
+  const file = { path: "notes/new.md", is_dir: false, content: CONTENT };
+  assert.deepEqual(await create(file, "/t/x"), { status: 201, json: { server: "a", path: "notes/new.md" } });
+  assert.deepEqual(await create({ path: "notes/dir", is_dir: true }), { status: 201, json: { server: "a", path: "notes/dir" } });
+  assert.deepEqual(a.seen[0], { method: "POST", path: "/t/x/api/fs", body: JSON.stringify(file) }, "the body is forwarded unchanged");
+  const records = proxy.httpRecords();
+  assert.deepEqual(records.map(({ method, route, path, url, status, outcome, rule, isDir, contentBytes, contentSha256, cause }) =>
+    ({ method, route, path, url, status, outcome, rule, isDir, contentBytes, contentSha256, cause })), [
+    { method: "POST", route: "create", path: "notes/new.md", url: "/t/x/api/fs?t=<token>", status: 201, outcome: "forwarded",
+      rule: null, isDir: false, contentBytes: Buffer.byteLength(CONTENT, "utf8"), contentSha256: sha256(CONTENT), cause: null },
+    { method: "POST", route: "create", path: "notes/dir", url: "/api/fs?t=<token>", status: 201, outcome: "forwarded",
+      rule: null, isDir: true, contentBytes: null, contentSha256: null, cause: null },
+  ]);
+  assert.equal(proxy.createCount("notes/new.md"), 1);
+  assert.equal(proxy.createCount("notes/dir"), 1);
+  assert.equal(proxy.createCount("other.md"), 0);
+  assert.equal(proxy.putCount("notes/new.md"), 0);
+  const everything = JSON.stringify([proxy.trace(), proxy.dumpTrace(), records, proxy.errors()]);
+  assert.ok(!everything.includes("must stay out"), "the content leaked into a record");
+  assert.ok(!everything.includes(SECRET), "a token leaked into a record");
+  proxy.assertClean();
+});
+
+test("a file creation is held, answered and dropped by the path in its body", async (t) => {
+  const { a, proxy, create } = await twoServerRig(t);
+  const hold = proxy.armHttp({ id: "hold-create", route: "create", path: "held.md", action: "holdRequest" });
+  proxy.armHttp({ id: "fake-create", route: "create", path: "fake.md", action: "respond", status: 409, json: { error: "exists" } });
+  const late = proxy.armHttp({ id: "late-create", route: "create", path: "late.md", action: "holdResponse" });
+  proxy.armHttp({ id: "drop-create", route: "create", path: "lost.md", action: "dropResponse" });
+  const held = create({ path: "held.md", is_dir: false, content: "x" });
+  await hold.waitForHeld(1);
+  assert.deepEqual(await create({ path: "other.md", is_dir: false, content: "y" }), { status: 201, json: { server: "a", path: "other.md" } },
+    "another path is not held");
+  assert.deepEqual(a.seen.map((r) => JSON.parse(r.body).path), ["other.md"], "the held creation has not reached the server");
+  assert.deepEqual(await create({ path: "fake.md", is_dir: false, content: "z" }), { status: 409, json: { error: "exists" } });
+  const answer = create({ path: "late.md", is_dir: false, content: "w" });
+  await late.waitForHeld(1);
+  assert.equal(await settled(answer), "pending");
+  const lost = await create({ path: "lost.md", is_dir: false, content: "v" });
+  assert.match(lost.error ?? "", /ECONNRESET|EPIPE/);
+  hold.release();
+  late.release();
+  assert.deepEqual(await held, { status: 201, json: { server: "a", path: "held.md" } });
+  assert.deepEqual(await answer, { status: 201, json: { server: "a", path: "late.md" } });
+  assert.deepEqual(a.seen.map((r) => JSON.parse(r.body).path).sort(), ["held.md", "late.md", "lost.md", "other.md"]);
+  assert.deepEqual(proxy.httpRecords().map((r) => [r.path, r.status, r.outcome, r.rule]), [
+    ["held.md", 201, "forwarded", "hold-create"],
+    ["other.md", 201, "forwarded", null],
+    ["fake.md", 409, "synthetic", "fake-create"],
+    ["late.md", 201, "released", "late-create"],
+    ["lost.md", 201, "dropped-response", "drop-create"],
+  ]);
+  proxy.assertClean();
+});
+
+test("a forbidden file creation fails assertClean, and only for its path", async (t) => {
+  const { proxy, create } = await twoServerRig(t);
+  proxy.forbid({ id: "no-create", route: "create", path: "x.md" });
+  assert.equal((await create({ path: "y.md", is_dir: false, content: "" })).status, 201);
+  assert.deepEqual(verdicts(proxy), [[], []]);
+  assert.equal((await create({ path: "x.md", is_dir: false, content: "" })).status, 201);
+  assert.deepEqual(verdicts(proxy), [[], ["FORBIDDEN_REQUEST"]]);
+  const error = (() => { try { proxy.assertClean(); } catch (e) { return e; } })();
+  assert.deepEqual(error.problems.map(({ code, rule, method, route, path }) => ({ code, rule, method, route, path })),
+    [{ code: "FORBIDDEN_REQUEST", rule: "no-create", method: "POST", route: "create", path: "x.md" }]);
+});
+
+test("a creation body that is not JSON or names no path is forwarded unchanged and recorded without a path", async (t) => {
+  const { a, proxy, create } = await twoServerRig(t);
+  const arm = proxy.armHttp({ id: "never", route: "create", path: "x.md", action: "respond", status: 500 });
+  assert.deepEqual(await create("not json {"), { status: 400, json: { server: "a", path: null } });
+  assert.deepEqual(await create({ path: 7, content: "q" }), { status: 201, json: { server: "a", path: 7 } });
+  assert.deepEqual(a.seen.map((r) => r.body), ["not json {", JSON.stringify({ path: 7, content: "q" })]);
+  assert.deepEqual(proxy.httpRecords().map(({ route, path, status, outcome, cause }) => ({ route, path, status, outcome, cause })), [
+    { route: "create", path: null, status: 400, outcome: "forwarded", cause: "parse" },
+    { route: "create", path: null, status: 201, outcome: "forwarded", cause: "parse" },
+  ]);
+  assert.equal(arm.hits, 0);
+  assert.deepEqual(proxy.errors(), []);
+  assert.deepEqual(await create({ path: "x.md", is_dir: false, content: "" }), { status: 500, json: null }, "the proxy still works");
+  proxy.assertClean();
+});
+
+test("a conflict resolution is recorded by its fields with every text reduced to its length", async (t) => {
+  const { a, proxy, resolveConflict } = await twoServerRig(t);
+  const text = "the person's own words \u00e9";
+  const body = { path: "a.md", action: "overwrite", authority_version: 3, authority_epoch: "e1", text, content: CONTENT,
+    disk_side: { mtime_ns: 5, name: "a.md" } };
+  assert.deepEqual(await resolveConflict(body), { status: 200, json: { server: "a", path: "a.md" } });
+  assert.deepEqual(await resolveConflict({ path: "b.md", action: "reload", text: null }), { status: 200, json: { server: "a", path: "b.md" } });
+  assert.equal(a.seen[0].body, JSON.stringify(body), "the body is forwarded unchanged");
+  const records = proxy.resolveRecords();
+  assert.deepEqual(records.map(({ method, route, path, status, outcome, fields, cause }) => ({ method, route, path, status, outcome, fields, cause })), [
+    { method: "POST", route: "resolve", path: "a.md", status: 200, outcome: "forwarded", cause: null, fields: {
+      path: "a.md", action: "overwrite", authority_version: 3, authority_epoch: "e1",
+      text: { hasText: true, textBytes: Buffer.byteLength(text, "utf8") },
+      content: { hasText: true, textBytes: Buffer.byteLength(CONTENT, "utf8") },
+      disk_side: { mtime_ns: 5, name: "a.md" } } },
+    { method: "POST", route: "resolve", path: "b.md", status: 200, outcome: "forwarded", cause: null,
+      fields: { path: "b.md", action: "reload", text: null } },
+  ]);
+  records[0].fields.disk_side.name = "changed";
+  assert.equal(proxy.resolveRecords()[0].fields.disk_side.name, "a.md", "records are copies");
+  assert.equal(proxy.httpRecords().length, 2);
+  const everything = JSON.stringify([proxy.trace(), proxy.dumpTrace(), proxy.httpRecords(), records, proxy.errors()]);
+  assert.ok(!everything.includes("own words") && !everything.includes("must stay out"), "a text leaked into a record");
+  proxy.assertClean();
+});
+
+test("a conflict resolution is answered by the path in its body and checked against forbid", async (t) => {
+  const { a, proxy, resolveConflict } = await twoServerRig(t);
+  assert.throws(() => proxy.armHttp({ route: "nope", path: "a.md", action: "holdRequest" }), { code: "INVALID_HTTP_ARM" });
+  assert.throws(() => proxy.forbid({ route: "nope" }), { code: "INVALID_FORBID" });
+  proxy.armHttp({ id: "stale", route: "resolve", path: "a.md", action: "respond", status: 409, json: { error: "stale_resolution" } });
+  proxy.forbid({ id: "no-resolve-b", route: "resolve", path: "b.md" });
+  assert.deepEqual(await resolveConflict({ path: "a.md", action: "overwrite", text: "t" }), { status: 409, json: { error: "stale_resolution" } });
+  assert.deepEqual(await resolveConflict({ path: "c.md", action: "reload" }), { status: 200, json: { server: "a", path: "c.md" } });
+  assert.deepEqual(a.seen.map((r) => JSON.parse(r.body).path), ["c.md"], "the answered resolution never reached the server");
+  assert.deepEqual(proxy.resolveRecords().map((r) => [r.path, r.status, r.outcome, r.rule]),
+    [["a.md", 409, "synthetic", "stale"], ["c.md", 200, "forwarded", null]]);
+  assert.deepEqual(verdicts(proxy), [[], []]);
+  await resolveConflict({ path: "b.md", action: "reload" });
+  assert.deepEqual(verdicts(proxy), [[], ["FORBIDDEN_REQUEST"]]);
+});
+
+test("a creation or resolution body over the bound is refused and reported, never forwarded", async (t) => {
+  const { a, proxy, create, resolveConflict } = await twoServerRig(t, { maxBodyBytes: 256 });
+  const big = "x".repeat(4096);
+  assert.match((await create({ path: "big.md", is_dir: false, content: big })).error ?? "", /ECONNRESET|EPIPE/);
+  assert.match((await resolveConflict({ path: "big.md", action: "overwrite", text: big })).error ?? "", /ECONNRESET|EPIPE/);
+  assert.deepEqual(a.seen, []);
+  assert.deepEqual(proxy.errors().map(({ code, method, route }) => ({ code, method, route })),
+    [{ code: "BODY_LIMIT", method: "POST", route: "create" }, { code: "BODY_LIMIT", method: "POST", route: "resolve" }]);
+  assert.equal(proxy.createCount("big.md"), 0);
+  assert.deepEqual(proxy.resolveRecords(), []);
+  assert.equal((await create({ path: "small.md", is_dir: false, content: "s" })).status, 201, "a body within the bound passes");
+  assert.throws(() => proxy.assertClean(), { code: "PROXY_NOT_CLEAN" });
+});
+
+/**
+ * A proxy in front of a server that answers before reading a body: `/silent`
+ * paths are dropped unanswered, `/echo` answers the received body's length
+ * and hash, and every other request gets 413 at once, after which the server
+ * drops the connection while the body is still arriving.
+ */
+async function earlyAnswerRig(t, options = {}) {
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname.includes("silent")) { req.socket.destroy(); return; }
+    if (url.pathname === "/echo") {
+      const hash = createHash("sha256");
+      let bytes = 0;
+      req.on("data", (chunk) => { bytes += chunk.length; hash.update(chunk); });
+      req.on("end", () => res.end(JSON.stringify({ bytes, sha256: hash.digest("hex") })));
+      return;
+    }
+    res.writeHead(413, { "content-type": "text/plain", "content-length": 9, connection: "close" });
+    res.end("too large", () => req.socket.destroy());
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket)); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const proxy = await startDocHoldProxy({ targetUrl: `http://127.0.0.1:${server.address().port}`, deadlineMs: 3000, ...options });
+  t.after(async () => {
+    await proxy.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((r) => server.close(r));
+  });
+
+  /** Stream `body` through the proxy in 256 KiB writes; resolves `{ status, body }` or `{ error }`. */
+  function upload(method, path, body) {
+    return new Promise((resolve) => {
+      const req = http.request(new URL(path, proxy.url), { method, agent: false }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("error", (e) => resolve({ error: e.code }));
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", (e) => resolve({ error: e.code }));
+      let at = 0;
+      const pump = () => {
+        while (at < body.length) {
+          const slice = body.subarray(at, at + 256 * 1024);
+          at += slice.length;
+          if (!req.write(slice)) { req.once("drain", pump); return; }
+        }
+        req.end();
+      };
+      pump();
+    });
+  }
+  return { proxy, upload };
+}
+
+test("a server that answers early and closes while a large body is still sent: the page gets its answer, not a 502", async (t) => {
+  const { proxy, upload } = await earlyAnswerRig(t);
+  const big = "x".repeat(8 * 1024 * 1024);
+  const json = (fields) => Buffer.from(JSON.stringify({ path: "big.md", ...fields }));
+  const answers = [
+    await upload("POST", "/upload", Buffer.from(big)),
+    await upload("POST", "/api/fs", json({ is_dir: false, content: big })),
+    await upload("PUT", "/api/fs/big.md", Buffer.from(big)),
+    await upload("POST", "/api/doc/sync", json({ text: big })),
+    await upload("POST", "/api/session-conflicts/resolve", json({ action: "overwrite", text: big })),
+  ];
+  assert.deepEqual(answers, Array(5).fill({ status: 413, body: "too large" }), "pass-through, create, fs, sync and resolve all relay the 413");
+  assert.deepEqual(proxy.httpRecords().map((r) => [r.method, r.route, r.path, r.status, r.outcome]), [
+    ["POST", "create", "big.md", 413, "forwarded"],
+    ["PUT", "fs", "big.md", 413, "forwarded"],
+    ["POST", "sync", "big.md", 413, "forwarded"],
+    ["POST", "resolve", "big.md", 413, "forwarded"],
+  ]);
+  await proxy.waitFor((e) => e.event === "body-write-failed" && e.route === "resolve", 1000).catch(() => {});
+  assert.ok(proxy.httpRecords().every((r) => /^E[A-Z]+$/.test(r.bodyWriteCause ?? "")), "each route keeps the refused write's cause");
+  assert.deepEqual(proxy.trace().filter((e) => e.event === "body-write-failed" && e.request === undefined)
+    .map((e) => [e.method, e.url]), [["POST", "/upload"]], "pass-through traces its refused write");
+  assert.deepEqual(proxy.errors(), [], "an answered request is no upstream error");
+  proxy.assertClean();
+
+  // Without an answer, the same socket failure is still the request's failure.
+  assert.deepEqual(await upload("PUT", "/api/fs/silent.md", Buffer.from("x")), { status: 502, body: "" });
+  assert.deepEqual(await upload("POST", "/silent", Buffer.from("x")), { status: 502, body: "" });
+  assert.deepEqual(proxy.errors().map((e) => e.code), ["UPSTREAM_ERROR", "UPSTREAM_ERROR"]);
+  assert.deepEqual(proxy.httpRecords().at(-1).status, 502);
+  assert.equal(proxy.httpRecords().at(-1).outcome, "upstream-error");
+});
+
+test("a pass-through body is forwarded whole, also past the body bound, where it streams on", async (t) => {
+  const { proxy, upload } = await earlyAnswerRig(t, { maxBodyBytes: 64 * 1024 });
+  for (const size of [0, 1000, 64 * 1024, 3 * 1024 * 1024 + 7]) {
+    const body = Buffer.alloc(size, size % 251);
+    const answer = await upload("POST", "/echo", body);
+    assert.equal(answer.status, 200, `a ${size}-byte body`);
+    assert.deepEqual(JSON.parse(answer.body), { bytes: size, sha256: createHash("sha256").update(body).digest("hex") });
+  }
+  assert.deepEqual(proxy.errors(), []);
+  proxy.assertClean();
 });

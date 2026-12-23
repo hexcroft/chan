@@ -97,7 +97,7 @@ The rebuilt tab carries a freshly minted id, so a move can never collide with a 
 
 ### TD-04 - a moved file is flushed; a moved draft is released
 
-**Expectation.** Moving a file tab with unsaved edits flushes the buffer to disk first, because the target window reads the file from disk; an unflushed move would silently roll the edits back. If that save fails, the tab stays in the source window rather than disappearing: a tab visible in two windows is recoverable, a buffer that reached neither disk nor a window is not.
+**Expectation.** Moving a file tab with unsaved edits must not roll them back in the target window, which opens the file afresh. A replica tab, the default, holds its editors' input, reads it into the replica and waits on its pump until the server has confirmed every edit or the move's drain deadline passes; it writes nothing itself and does not wait for the disk, and closes in the source only once nothing of it is at risk. A classic tab (a page opted out with `chan.docsync` set to `0`, a draft, a drawing, an over-cap or CRLF file) flushes its buffer to disk first, because the target reads the file from disk. If the edits are not confirmed or the save fails, the tab stays in the source window, with a notice, rather than disappearing: a tab visible in two windows is recoverable, a buffer that reached neither the server nor a window is not.
 
 Moving a DRAFT releases it. The draft's promote / discard / cancel flow must not run: the discard would delete the file the target just opened, the promote would move it out from under the target's path, and the cancel would leave the same draft open in both windows. An empty or pristine-seed draft is the sharpest case, because the ordinary close path discards it with no prompt at all.
 

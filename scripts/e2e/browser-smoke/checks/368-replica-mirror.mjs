@@ -1,27 +1,28 @@
-// With the page's `chan.replica` flag on, an eligible file tab keeps its
-// text in a per-tab hub that every editor view of the tab mirrors: the tab
-// opens no document socket and saves by the file route. The page then shows
-// `globalThis.__chanReplicaProbe`, whose `hubs()` lists each hub's tab id,
-// key, text, unsent `{client, seq}` queue and view count, and the text of
-// the tab the layout holds for that id. A page whose storage has the
-// check-only key `chan.tabTextProbe` on when a file tab's body mounts shows
-// `globalThis.__chanTabTextProbe`, flag on or off, whose `tabs()` lists each
-// mounted file tab's id, path and text as the layout holds the tab while the
-// key is on, and nothing once it is off; no other page has it. This check
-// drives one flow twice, with the flag on and with it off, and at its end
-// takes the key out of storage and the probe off the page.
+// An eligible file tab of a default page is a replica: its text lives in a
+// per-tab hub that every editor view of the tab mirrors, and its edits travel
+// as numbered pushes on its document socket, never as a PUT of the file. The
+// page shows `globalThis.__chanReplicaProbe`, whose `hubs()` lists each
+// hub's tab id, key, text, unsent `{client, seq}` queue and view count, and
+// the text of the tab the layout holds for that id. A page whose storage has
+// the check-only key `chan.tabTextProbe` on when a file tab's body mounts
+// shows `globalThis.__chanTabTextProbe`, whose `tabs()` lists each mounted
+// file tab's id, path and text as the layout holds the tab while the key is
+// on, and nothing once it is off; no other page has it. This check drives
+// one flow twice: on a default page, and on a page that opted out of live
+// sync (`chan.docsync` stored as "0" before its tabs load), whose tabs are
+// classic, hold no hub and save by PUT. At its end it takes both keys out of
+// storage and the tab text probe off the page.
 //
 // Engine: headless Chrome through puppeteer-core. It says nothing about
 // WebKit.
 //
-// Flag on runs first, on a second page of the check's browser context with a
-// window id of its own and the flag put in storage before any page script
-// runs, so a build with no hub probe fails on the flow's first probe
-// reading. The two pages share that storage: the flag-on arm then takes the
-// flag out of storage and closes its page. Flag off, today's path and the
-// baseline, runs last on the check's own page, which has held no file tab
-// until then: it puts the tab text key, and never the flag, in storage
-// before anything opens, and reads each tab's text from that probe.
+// The replica arm runs first, on a second page of the check's browser
+// context with a window id of its own, loaded through a relay
+// (`lib/doc-hold-proxy.mjs`) that forbids every PUT of a file and can hold
+// what the server sends. The classic arm, the control, runs last on the
+// check's own page, which has held no file tab until then: it puts the
+// opt-out and the tab text key, and never anything else, in storage before
+// anything opens, and reads each tab's text from that probe.
 //
 // The flow, over each arm's own files: a CSV opens in the window's only
 // pane. A long Markdown file then opens at a remembered line: the line is put
@@ -46,22 +47,28 @@
 // After each transition, before anything is typed, and after every marker,
 // the tab's text as the layout holds it equals what its editor or table
 // shows, and the pages show no console error, page error or failure card.
-// With the flag on, the tab's hub holds that text too, every hub's key and
-// queue read the same before, in the mode, and after each mode switch, move
-// and Hybrid Nav step, each marker grows the hub's queue, and the page never
-// creates a document socket. With the flag off the page shows no hub probe
-// at any step and the Markdown file attaches a document socket.
+// On the replica arm the tab's hub holds that text too, and every hub's key
+// and queue read the same before, in the mode, and after each mode switch,
+// move and Hybrid Nav step. Each marker is typed with the server's answers
+// on the notes' socket held by the relay, so the echo cannot settle it
+// first: the hub's queue must then name the marker's edits under one client,
+// numbered on from the last marker's. The page sends no PUT of any file,
+// and the notes and the first CSV each attach a document socket. On the
+// classic arm the page shows no hub probe at any step and opens no document
+// socket.
 //
-// Saves are the editor's autosave (a browser owns Ctrl+S). On both arms a
-// record wrapped round the page's fetch keeps each PUT of a file with the
-// probes' readings at the call, and every such PUT must carry exactly the
-// text the layout held for its tab then: with the flag on, its hub's text
-// and its tab's, from the hub probe; with it off, its one mounted tab's,
-// from the tab text probe, while the page shows no hub probe. A later PUT
-// that writes the right text does not excuse an earlier one. The PUTs
-// Chrome sent must carry the same bodies, and each file ends holding its
-// final text. With the flag on, the notes and the first CSV must each have
-// been saved by PUT, the last PUT carrying the final text.
+// Saves are the editor's own (a browser owns Ctrl+S). On both arms a record
+// wrapped round the page's fetch keeps each PUT of a file with the probes'
+// readings at the call. On the classic arm every such PUT must carry exactly
+// the text its one mounted tab held then, from the tab text probe, while the
+// page shows no hub probe; a later PUT that writes the right text does not
+// excuse an earlier one. The PUTs Chrome sent must carry the same bodies,
+// and the notes and the first CSV must each have been saved by PUT, the last
+// PUT carrying the final text. On both arms each file ends holding its final
+// text.
+//
+// A page whose default tab is no replica (one from before replicas were the
+// default) fails the replica arm at its first hub reading.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -69,9 +76,13 @@ import {
   check, consoleRecord, dispatchCommand, endMode, enterMode, paneList, readPanes, recordTraffic, shellFor, sleep,
   svelteDevBundle, swapInto, typeAtLineEnd, until, waitFile, waitLayoutSaved,
 } from "../lib/hybrid-nav-files.mjs";
+import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
+import { maskTokens } from "../lib/token-mask.mjs";
 
 const RUN = Date.now().toString(36);
-const FLAG = "chan.replica";
+/// The opt-out the classic arm stores before its tabs load.
+const OPT_OUT = "chan.docsync";
+const S2C = "server->client";
 const TAB_TEXT_KEY = "chan.tabTextProbe";
 const SEARCH = '[role="dialog"][aria-label="Search"]';
 const PUT_RECORD = "__smoke368Puts";
@@ -170,11 +181,11 @@ function identity(hubs) {
     .sort((a, b) => (a.tabId < b.tabId ? -1 : a.tabId > b.tabId ? 1 : 0)));
 }
 
-/// The text of the file tab at `path` as the layout holds the tab now. With
-/// the flag on it is read from the hub probe, in the same snapshot as the
-/// tab's hub; with it off, from the tab text probe, by path.
+/// The text of the file tab at `path` as the layout holds the tab now. On
+/// the replica arm it is read from the hub probe, in the same snapshot as
+/// the tab's hub; on the classic arm, from the tab text probe, by path.
 async function readLive(arm, path) {
-  if (arm.flagOn) {
+  if (arm.replica) {
     const hubs = await readHubs(arm.page);
     const hub = hubOf(hubs, arm.tabIds[path]);
     return { hubs, hub, content: hub?.content ?? null };
@@ -184,13 +195,13 @@ async function readLive(arm, path) {
   return { tabs: held, content: held.length === 1 ? held[0].content : null };
 }
 
-/// The tab holds `want`, and with the flag on so does its hub.
+/// The tab holds `want`, and on the replica arm so does its hub.
 function agrees(arm, live, want) {
-  return live.content === want && (!arm.flagOn || live.hub?.text === want);
+  return live.content === want && (!arm.replica || live.hub?.text === want);
 }
 
-/// Wait until the editor of `path` holds `want` and the tab, and with the
-/// flag on its hub, hold the same text. Answers the reading and the tab's.
+/// Wait until the editor of `path` holds `want` and the tab, and on the
+/// replica arm its hub, hold the same text. Answers the reading and the tab's.
 async function settled(arm, path, want, label, accept = () => true) {
   return until(label, 20_000, async () => {
     const reading = await readDoc(arm.page, path);
@@ -200,8 +211,8 @@ async function settled(arm, path, want, label, accept = () => true) {
   }, async () => ({ editor: await readDoc(arm.page, path), live: await readLive(arm, path), want }));
 }
 
-/// Wait until the table of `path` draws `want` and the tab, and with the
-/// flag on its hub, hold `want`.
+/// Wait until the table of `path` draws `want` and the tab, and on the
+/// replica arm its hub, hold `want`.
 async function tableSettled(arm, path, want, label) {
   return until(label, 20_000, async () => {
     const table = await readTable(arm.page, path);
@@ -370,17 +381,17 @@ function recordWire(page) {
   return { puts, stop: () => page.off("request", listen) };
 }
 
-/// A page on a window of its own with the replica flag and the PUT record in
-/// place before any page script runs.
-async function openReplicaWindow(ctx, record, windowId) {
+/// A default page on a window of its own, loaded through the relay at
+/// `relayPort`, with the PUT record in place before any page script runs.
+async function openReplicaWindow(ctx, record, windowId, relayPort) {
   const page = await ctx.browser.newPage();
-  record.watch(page, "on");
+  record.watch(page, "replica");
   await page.setViewport({ width: 1400, height: 900 });
-  await page.evaluateOnNewDocument((key) => localStorage.setItem(key, "1"), FLAG);
   await page.evaluateOnNewDocument(recordPutCalls, PUT_RECORD);
   const wire = recordWire(page).puts;
   const traffic = await recordTraffic(page);
   const url = new URL(ctx.serverUrl);
+  url.port = String(relayPort);
   url.searchParams.set("w", windowId);
   await page.goto(url.href, { waitUntil: "domcontentloaded", timeout: 60_000 });
   await page.waitForSelector(".pane", { timeout: 30_000 });
@@ -389,11 +400,9 @@ async function openReplicaWindow(ctx, record, windowId) {
 }
 
 /// Every PUT the page made: the bodies Chrome sent equal the bodies the page
-/// handed fetch, path by path and in order, and each body equals the text the
-/// layout held for that file's tab at the call. With the flag on that is the
-/// text of the tab's hub and of the tab beside it in the hub probe; with it
-/// off, the text the tab text probe lists for the one mounted tab at the
-/// path, and the page shows no hub probe.
+/// handed fetch, path by path and in order. A replica page makes none. On a
+/// classic page each body equals the text the tab text probe lists for the
+/// one mounted tab at the path at the call, and the page shows no hub probe.
 function putFailures(wire, calls, arm) {
   const failures = [];
   for (const call of calls) if (call.error) failures.push(`the PUT record failed: ${call.error}`);
@@ -406,33 +415,27 @@ function putFailures(wire, calls, arm) {
       failures.push(`the PUTs of ${path} on the wire differ from the ones the page made: ${JSON.stringify({ sent, handed })}`);
     }
   }
+  if (arm.replica) {
+    if (wire.length > 0 || made.length > 0) {
+      failures.push(`the replica page sent ${wire.length} PUT(s) of files (${made.length} through fetch): ${JSON.stringify(wire.map((put) => put.path))}`);
+    }
+    return failures;
+  }
   for (const put of made) {
-    if (!arm.flagOn) {
-      if (put.hubs !== null) failures.push(`the page showed a hub probe when the PUT of ${put.path} was made: ${JSON.stringify(put.hubs)}`);
-      const held = (put.tabs ?? []).filter((tab) => tab.path === put.path);
-      if (held.length !== 1) failures.push(`the tab text probe listed ${held.length} tab(s) for ${put.path} when its PUT was made: ${JSON.stringify(put.tabs)}`);
-      else if (held[0].content !== put.body) failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while its tab held ${JSON.stringify(held[0].content)}`);
-      continue;
-    }
-    const tabId = arm.tabIds[put.path];
-    if (!tabId) {
-      failures.push(`a PUT of ${put.path}, which the check did not open`);
-      continue;
-    }
-    const hub = hubOf(put.hubs, tabId);
-    if (!hub) failures.push(`the probe listed no hub for ${put.path} when its PUT was made: ${JSON.stringify(put.hubs)}`);
-    else if (hub.text !== put.body || hub.content !== put.body) {
-      failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while its hub held ${JSON.stringify(hub.text)} and its tab ${JSON.stringify(hub.content)}`);
-    }
+    if (put.hubs !== null) failures.push(`the page showed a hub probe when the PUT of ${put.path} was made: ${JSON.stringify(put.hubs)}`);
+    const held = (put.tabs ?? []).filter((tab) => tab.path === put.path);
+    if (held.length !== 1) failures.push(`the tab text probe listed ${held.length} tab(s) for ${put.path} when its PUT was made: ${JSON.stringify(put.tabs)}`);
+    else if (held[0].content !== put.body) failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while its tab held ${JSON.stringify(held[0].content)}`);
   }
   return failures;
 }
 
 /// The flow both arms run, over files of the arm's own under `dir`. `arm`
-/// names the page, its window and traffic record, whether the page has the
-/// flag on, and `out`, where the arm's readings go.
+/// names the page, its window and traffic record, whether its tabs are
+/// replicas, the relay a replica page loads through, and `out`, where the
+/// arm's readings go.
 async function runFlow(ctx, record, pages, dir, arm) {
-  const { name, flagOn, page, traffic, windowId, out } = arm;
+  const { name, replica, page, traffic, windowId, out, proxy } = arm;
   const tableA = `${dir}/${name}-table-a.csv`;
   const tableB = `${dir}/${name}-table-b.csv`;
   const notes = `${dir}/${name}-notes.md`;
@@ -455,94 +458,124 @@ async function runFlow(ctx, record, pages, dir, arm) {
   await page.bringToFront();
   const shell = shellFor(ctx, windowId);
   const afterStep = async (stage) => {
-    if (flagOn) {
-      check(traffic.traffic.sockets.length === 0,
-        `flag on, ${stage}: the page created document sockets: ${JSON.stringify(traffic.traffic.sockets)}`);
+    if (replica) {
+      check(arm.wire.length === 0, `replica, ${stage}: the page sent a PUT of a file: ${JSON.stringify(arm.wire.map((put) => put.path))}`);
     } else {
       const probe = await page.evaluate(() => typeof globalThis.__chanReplicaProbe);
-      check(probe === "undefined", `flag off, ${stage}: the page shows a hub probe (${probe})`);
+      check(probe === "undefined", `classic, ${stage}: the page shows a hub probe (${probe})`);
+      check(traffic.traffic.sockets.length === 0,
+        `classic, ${stage}: the page created document sockets: ${JSON.stringify(traffic.traffic.sockets)}`);
     }
-    await assertNoErrors(record, pages, `flag ${name}, ${stage}`);
+    await assertNoErrors(record, pages, `${name}, ${stage}`);
   };
   const notesText = () => lines.join("\n");
   /// What a step keeps of the tab's own reading.
-  const kept = (live) => (flagOn ? { content: live.content, queue: live.hub?.queue, views: live.hub?.views } : { content: live.content, tabs: live.tabs });
+  const kept = (live) => (replica ? { content: live.content, queue: live.hub?.queue, views: live.hub?.views } : { content: live.content, tabs: live.tabs });
   let typed = 0;
+  // The highest number the notes' hub queued so far, and its client.
+  let lastSeq = 0;
+  let notesClient = null;
 
   /// Type a marker at the end of the remembered line and wait until the
-  /// editor, the tab (and with the flag on its hub) and the file hold it; the
-  /// keyboard must still be in the editor and, with the flag on, the hub's
-  /// queue must have grown.
+  /// editor, the tab (and on the replica arm its hub) and the file hold it;
+  /// the keyboard must still be in the editor. On the replica arm the
+  /// server's first answer on the notes' socket is held while the marker is
+  /// typed, so the hub's queue must name the marker's edits under one client,
+  /// numbered consecutively on from the last marker's, before the hold ends.
   const resumeTyping = async (stage, { focusFirst = true } = {}) => {
     typed += 1;
-    const marker = ` ${flagOn ? "R" : "B"}${typed}x${RUN}`;
+    const marker = ` ${replica ? "R" : "B"}${typed}x${RUN}`;
     lines[line - 1] += marker;
-    const before = flagOn ? hubOf(await readHubs(page), arm.tabIds[notes]) : null;
-    if (focusFirst) await typeAtLineEnd(page, notes, line, marker);
-    else await page.keyboard.type(marker);
-    const done = await settled(arm, notes, notesText(), `${stage}: the marker in the editor and the tab`);
-    check(done.reading.focused, `${stage}: the keyboard left the editor after typing: ${JSON.stringify(done.reading)}`);
-    if (flagOn) {
-      check(done.hub.queue.length > (before?.queue.length ?? 0),
-        `${stage}: typing did not grow the hub's queue: ${JSON.stringify({ before: before?.queue, after: done.hub.queue })}`);
+    const before = replica ? hubOf(await readHubs(page), arm.tabIds[notes]) : null;
+    const answer = replica ? proxy.armFrame({
+      id: `notes-answer-${typed}`, path: notes, direction: S2C, count: 1,
+      match: (frame) => frame?.type === "updates" || frame?.type === "push-ok",
+    }) : null;
+    let done;
+    try {
+      if (focusFirst) await typeAtLineEnd(page, notes, line, marker);
+      else await page.keyboard.type(marker);
+      if (answer) {
+        await answer.waitForHeld(1, 5_000).catch((error) => {
+          throw new Error(`${stage}: the server did not answer the marker's push: ${error.message}`);
+        });
+      }
+      done = await settled(arm, notes, notesText(), `${stage}: the marker in the editor and the tab`);
+      check(done.reading.focused, `${stage}: the keyboard left the editor after typing: ${JSON.stringify(done.reading)}`);
+      if (replica) {
+        const queue = done.hub.queue;
+        const seqs = queue.map((entry) => entry.seq);
+        const clients = [...new Set(queue.map((entry) => entry.client))];
+        notesClient ??= clients[0] ?? null;
+        const consecutive = seqs.every((seq, i) => i === 0 || seq === seqs[i - 1] + 1);
+        check(queue.length > 0 && clients.length === 1 && clients[0] === notesClient && seqs[0] === lastSeq + 1 && consecutive,
+          `${stage}: with the echo held the hub's queue does not name the marker's edits after number ${lastSeq} under ${notesClient}: ${JSON.stringify({ before: before?.queue, after: queue })}`);
+        lastSeq = seqs.at(-1);
+      }
+    } finally {
+      answer?.release();
     }
     await waitFile(join(ctx.workspaceDir, notes), notesText(), `${stage}: the saved text in the file`);
     // The file holds the text before the page has read the save's answer;
     // the next step starts once the tab reads saved.
     await until(`${stage}: the tab reading saved`, 20_000, async () => (await readDoc(page, notes)).dirty === false, () => readDoc(page, notes));
-    out.steps.push({ stage, typed: marker, editor: done.reading, ...kept(done) });
+    out.steps.push({ stage, typed: marker, editor: done.reading, ...kept(done), ...(replica ? { lastSeq } : {}) });
     await afterStep(stage);
     return done;
   };
 
   /// Run `act`, which remounts or moves the tab, then require, before
-  /// anything is typed, the editor and the tab agreeing and, with the flag
-  /// on, the same hub identity as before it. `act` gets the identity read
+  /// anything is typed, the editor and the tab agreeing and, on the replica
+  /// arm, the same hub identity as before it. `act` gets the identity read
   /// before it, for readings it takes midway.
   const remount = async (stage, act, accept, { mustRemount }) => {
-    const before = flagOn ? identity(await readHubs(page)) : null;
+    const before = replica ? identity(await readHubs(page)) : null;
     await markView(page, notes);
     await act(before);
     const done = await settled(arm, notes, notesText(), `${stage}: the editor and the tab after, before typing`, accept);
-    if (flagOn) {
+    if (replica) {
       const after = identity(done.hubs);
       check(after === before, `${stage}: the hubs' keys or queues changed: ${JSON.stringify({ before: JSON.parse(before), after: JSON.parse(after) })}`);
     }
     if (mustRemount) check(done.reading.remounted === true, `${stage}: no new editor view was mounted: ${JSON.stringify(done.reading)}`);
-    out.steps.push({ stage, editor: done.reading, ...kept(done), ...(flagOn ? { identity: JSON.parse(identity(done.hubs)) } : {}) });
+    out.steps.push({ stage, editor: done.reading, ...kept(done), ...(replica ? { identity: JSON.parse(identity(done.hubs)) } : {}) });
     await afterStep(stage);
     return done;
   };
 
-  /// In Hybrid Nav, the draft's editor and the tab agree in `paneId` and,
-  /// with the flag on, the hubs read as they did before the mode.
+  /// In Hybrid Nav, the draft's editor and the tab agree in `paneId` and, on
+  /// the replica arm, the hubs read as they did before the mode.
   const inDraft = async (stage, paneId, before) => {
     const inMode = await settled(arm, notes, notesText(), `${stage}: the notes in the draft`,
       (reading) => reading.mode && reading.paneId === paneId);
-    if (flagOn) {
+    if (replica) {
       const during = identity(inMode.hubs);
       check(during === before, `${stage}: the hubs' keys or queues changed in the mode: ${JSON.stringify({ before: JSON.parse(before), during: JSON.parse(during) })}`);
     }
     out.steps.push({ stage: `${stage}, in the mode`, editor: inMode.reading, ...kept(inMode) });
-    await assertNoErrors(record, pages, `flag ${name}, ${stage}, in the mode`);
+    await assertNoErrors(record, pages, `${name}, ${stage}, in the mode`);
   };
 
   step("first csv");
   const first = (await paneList(shell, windowId)).panes[0]?.id;
-  check(first, `flag ${name}: the window lists no pane`);
+  check(first, `${name}: the window lists no pane`);
   out.panes = { first };
   await shell(["open", tableA, "--window", windowId, "--pane", first, "--focus"]);
   await until("the first CSV's table", 30_000, async () => {
     const table = await readTable(page, tableA);
     return table.paneId === first && JSON.stringify(table.rows) === JSON.stringify(cellsOf(tableASeed)) ? table : null;
   }, () => readTable(page, tableA));
-  if (flagOn) {
-    // The first probe reading: a page with no hub probe fails here.
+  if (replica) {
+    // The first probe reading: a page whose default tab is no replica shows
+    // no hub probe, and fails here.
     const tableAHub = await until("the probe listing a hub for the first CSV", 5_000, async () => {
       const hubs = await readHubs(page);
       const fresh = (hubs ?? []).filter((hub) => hub.text === tableASeed);
       return fresh.length === 1 ? fresh[0] : null;
-    }, async () => ({ probe: await page.evaluate(() => typeof globalThis.__chanReplicaProbe), hubs: await readHubs(page) }));
+    }, async () => ({ probe: await page.evaluate(() => typeof globalThis.__chanReplicaProbe), hubs: await readHubs(page) })).catch(() => null);
+    check(tableAHub !== null,
+      `replica: the first CSV's tab holds no replica hub on a default page: ${JSON.stringify({ probe: await page.evaluate(() => typeof globalThis.__chanReplicaProbe), hubs: await readHubs(page) })}`);
+    check(tableAHub.pump !== undefined, `replica: the first CSV's hub has no pump: ${JSON.stringify(tableAHub)}`);
     arm.tabIds[tableA] = tableAHub.tabId;
   } else {
     // The first tab text reading: a page that put up no tab text probe
@@ -557,21 +590,22 @@ async function runFlow(ctx, record, pages, dir, arm) {
 
   step("open at line");
   out.caretKey = await rememberCaret(page, notes, offset);
-  const beforeNotes = flagOn ? await readHubs(page) : null;
-  const opening = Date.now();
+  const beforeNotes = replica ? await readHubs(page) : null;
   out.searchRows = await openFromSearch(page, notes);
-  if (flagOn) {
-    arm.tabIds[notes] = (await newHub(page, beforeNotes, notesSeed, "the probe listing a hub for the notes")).tabId;
-  } else {
-    // A live session's attach can replace the editor's state and move the
-    // caret, so the reading waits for its snapshot, as check 217 waits
-    // before it types.
-    await until("the notes' document session snapshot", 20_000, () => traffic.snapshotFor(notes, opening), () => traffic.summary(notes));
-    await sleep(300);
+  if (replica) {
+    const notesHub = await newHub(page, beforeNotes, notesSeed, "the probe listing a hub for the notes");
+    arm.tabIds[notes] = notesHub.tabId;
+    // The first attach answer lands in the hub, not the editor's state, so
+    // the caret reading need not wait for it; the hub's pump reads saved
+    // once the socket answered.
+    await until("the notes' hub attached and saved", 20_000, async () => {
+      const hub = hubOf(await readHubs(page), notesHub.tabId);
+      return hub?.pump?.reading?.status === "saved" && traffic.socketsFor(notes) > 0;
+    }, async () => ({ hub: hubOf(await readHubs(page), notesHub.tabId), sockets: traffic.summary(notes) }));
   }
   const landed = await settled(arm, notes, notesSeed, "the notes at the remembered line, in view and focused, before typing",
     (reading) => reading.paneId === first && reading.line === line && reading.focused && reading.caretInView);
-  if (!flagOn) arm.tabIds[notes] = landed.tabs[0]?.tabId ?? null;
+  if (!replica) arm.tabIds[notes] = landed.tabs[0]?.tabId ?? null;
   out.steps.push({ stage: "open at line", editor: landed.reading, ...kept(landed) });
   await ctx.shot(`368-${name}-open-at-line`, page);
   await afterStep("open at line");
@@ -591,13 +625,13 @@ async function runFlow(ctx, record, pages, dir, arm) {
   const second = String(stdout).trim();
   check(second && second !== first, `the split answered no new pane: ${JSON.stringify(String(stdout))}`);
   out.panes.second = second;
-  const beforeTableB = flagOn ? await readHubs(page) : null;
+  const beforeTableB = replica ? await readHubs(page) : null;
   await shell(["open", tableB, "--window", windowId, "--pane", second, "--focus"]);
   await until("the second CSV's table", 30_000, async () => {
     const table = await readTable(page, tableB);
     return table.paneId === second && JSON.stringify(table.rows) === JSON.stringify(cellsOf(tableBSeed)) ? table : null;
   }, () => readTable(page, tableB));
-  if (flagOn) arm.tabIds[tableB] = (await newHub(page, beforeTableB, tableBSeed, "the probe listing a hub for the second CSV")).tabId;
+  if (replica) arm.tabIds[tableB] = (await newHub(page, beforeTableB, tableBSeed, "the probe listing a hub for the second CSV")).tabId;
   const tableBOpened = await tableSettled(arm, tableB, tableBSeed, "the second CSV in its table and its tab");
   out.steps.push({ stage: "second csv", table: tableBOpened.table, ...kept(tableBOpened) });
   await afterStep("the second CSV opened");
@@ -661,74 +695,94 @@ async function runFlow(ctx, record, pages, dir, arm) {
   const final = await settled(arm, notes, notesText(), "the notes at the end");
   await tableSettled(arm, tableB, tableBSeed, "the second CSV at the end");
   await tableSettled(arm, tableA, tableAWant, "the first CSV at the end");
-  out.final = { editor: final.reading, ...kept(final), ...(flagOn ? { hubs: final.hubs } : {}) };
+  out.final = { editor: final.reading, ...kept(final), ...(replica ? { hubs: final.hubs } : {}) };
   const failures = [];
   const disk = (path) => readFileSync(join(ctx.workspaceDir, path), "utf8");
   if (disk(notes) !== notesText()) failures.push(`the notes file reads ${JSON.stringify(disk(notes))}`);
   if (disk(tableA) !== tableAWant) failures.push(`the first CSV file reads ${JSON.stringify(disk(tableA))}`);
   if (disk(tableB) !== tableBSeed) failures.push(`the second CSV file reads ${JSON.stringify(disk(tableB))}`);
-  // Each PUT, on either arm, carried the text its tab held when it was made.
+  // A replica page made no PUT; each PUT of a classic page carried the text
+  // its tab held when it was made.
   out.calls = await page.evaluate((key) => window[key] ?? null, PUT_RECORD);
   check(Array.isArray(out.calls), "the page's PUT record is missing");
   failures.push(...putFailures(arm.wire, out.calls, arm));
   const putsOf = (path) => out.calls.filter((put) => put.path === path);
   out.putCounts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, putsOf(path).length]));
-  if (flagOn) {
+  out.sockets = Object.fromEntries([notes, tableA, tableB].map((path) => [path, traffic.socketsFor(path)]));
+  if (replica) {
+    if (out.sockets[notes] < 1) failures.push(`no document socket opened for ${notes}: ${JSON.stringify(traffic.summary(notes))}`);
+    if (out.sockets[tableA] < 1) failures.push(`no document socket opened for ${tableA}: ${JSON.stringify(traffic.summary(tableA))}`);
+  } else {
     if (putsOf(notes).length === 0) failures.push("the notes were never saved by PUT");
     if (putsOf(tableA).length === 0) failures.push("the first CSV was never saved by PUT");
     if (putsOf(notes).at(-1)?.body !== notesText()) failures.push(`the last PUT of the notes carried ${JSON.stringify(putsOf(notes).at(-1)?.body)}`);
     if (putsOf(tableA).at(-1)?.body !== tableAWant) failures.push(`the last PUT of the first CSV carried ${JSON.stringify(putsOf(tableA).at(-1)?.body)}`);
-  } else {
-    out.sockets = traffic.socketsFor(notes);
-    if (out.sockets < 1) failures.push(`no document socket opened for ${notes}: ${JSON.stringify(traffic.summary(notes))}`);
   }
-  check(failures.length === 0, `flag ${name}, the saves: ${failures.join("; ")}`);
+  check(failures.length === 0, `${name}, the saves: ${failures.join("; ")}`);
   await ctx.shot(`368-${name}-saved`, page);
   await afterStep("the saves");
   out.svelteDevBundle = await svelteDevBundle(page);
 }
 
-/// The flag-on arm, on a page of its own, which it leaves closed with the
-/// flag out of the storage the check's own page shares.
-async function flagOnArm(ctx, record, pages, dir, result) {
-  const windowId = `replica-368-on-${RUN}`;
+/// The replica arm, on a default page of its own loaded through a relay,
+/// which it leaves closed.
+async function replicaArm(ctx, record, pages, dir, result) {
+  const windowId = `replica-368-${RUN}`;
   const out = {};
-  result.on = out;
-  const { page, traffic, wire } = await openReplicaWindow(ctx, record, windowId);
-  pages.push(["on", page]);
-  out.traffic = traffic.traffic;
-  out.wire = wire;
+  result.replica = out;
+  const proxy = await startDocHoldProxy({ targetUrl: `${new URL(ctx.serverUrl).origin}/`, deadlineMs: 60_000 });
+  let failed = true;
   try {
-    await runFlow(ctx, record, pages, dir, { name: "on", flagOn: true, page, traffic, wire, windowId, out, tabIds: {} });
+    proxy.forbid({ id: "no-put", method: "PUT", route: "fs" });
+    const { page, traffic, wire } = await openReplicaWindow(ctx, record, windowId, new URL(proxy.url).port);
+    pages.push(["replica", page]);
+    out.traffic = traffic.traffic;
+    out.wire = wire;
+    try {
+      await runFlow(ctx, record, pages, dir, { name: "replica", replica: true, page, traffic, wire, windowId, out, tabIds: {}, proxy });
+    } finally {
+      await traffic.detach();
+    }
+    out.puts = proxy.httpRecords().filter((entry) => entry.method === "PUT").length;
+    out.arms = proxy.verifyArms();
+    proxy.assertClean();
+    await page.close();
+    failed = false;
   } finally {
-    await traffic.detach();
+    if (failed) {
+      const trace = maskTokens(proxy.dumpTrace());
+      out.traceTail = JSON.parse(trace).slice(-80);
+      try {
+        out.traceFile = `368-replica-trace-${RUN}.json`;
+        writeFileSync(join(ctx.outDir, out.traceFile), trace);
+      } catch { /* The details hold its tail. */ }
+    }
+    await proxy.close().catch(() => {});
   }
-  await page.evaluate((key) => localStorage.removeItem(key), FLAG);
-  await page.close();
-  const left = await ctx.page.evaluate((key) => localStorage.getItem(key), FLAG);
-  check(left === null, `the flag is still in storage for the flag-off page: ${JSON.stringify(left)}`);
 }
 
-/// The flag-off baseline on the check's own page.
-async function flagOffArm(ctx, record, pages, dir, result) {
+/// The classic control on the check's own page: its tabs load after the
+/// page opted out of live sync.
+async function classicArm(ctx, record, pages, dir, result) {
   const page = ctx.page;
   const windowId = new URL(page.url()).searchParams.get("w");
   check(windowId, "the check's page has no window id");
   const out = {};
-  result.off = out;
-  // The page reads the tab text key when a file tab's body registers, and it
-  // holds none yet, so the key is in storage before any body can read it.
-  out.before = await page.evaluate((key, flag) => {
+  result.classic = out;
+  // Each tab's load reads the opt-out as it starts, and the page reads the
+  // tab text key when a file tab's body registers; it holds no tab yet, so
+  // both keys are in storage before any load or body can read them.
+  out.before = await page.evaluate((key, optOut) => {
     localStorage.setItem(key, "1");
+    localStorage.setItem(optOut, "0");
     return {
-      flag: localStorage.getItem(flag),
       hubProbe: typeof globalThis.__chanReplicaProbe,
       tabProbe: typeof globalThis.__chanTabTextProbe,
       bodies: document.querySelectorAll(".editor-wrap .editor-tab").length,
     };
-  }, TAB_TEXT_KEY, FLAG);
-  check(out.before.flag === null && out.before.hubProbe === "undefined" && out.before.tabProbe === "undefined" && out.before.bodies === 0,
-    `flag off: the page is not an ordinary one with no file tab before the arm: ${JSON.stringify(out.before)}`);
+  }, TAB_TEXT_KEY, OPT_OUT);
+  check(out.before.hubProbe === "undefined" && out.before.tabProbe === "undefined" && out.before.bodies === 0,
+    `classic: the page is not an ordinary one with no file tab before the arm: ${JSON.stringify(out.before)}`);
   // The page has loaded, so the PUT record goes in now, before the flow
   // opens anything to save.
   await page.evaluate(recordPutCalls, PUT_RECORD);
@@ -736,7 +790,7 @@ async function flagOffArm(ctx, record, pages, dir, result) {
   out.wire = wire.puts;
   const traffic = await recordTraffic(page);
   try {
-    await runFlow(ctx, record, pages, dir, { name: "off", flagOn: false, page, traffic, wire: wire.puts, windowId, out, tabIds: {} });
+    await runFlow(ctx, record, pages, dir, { name: "classic", replica: false, page, traffic, wire: wire.puts, windowId, out, tabIds: {} });
   } finally {
     wire.stop();
     await traffic.detach();
@@ -750,21 +804,21 @@ export default {
     const dir = `replica-368-${RUN}`;
     mkdirSync(join(ctx.workspaceDir, dir));
     const record = consoleRecord();
-    // The check's own page is watched from the start: it is open, idle,
-    // while the flag-on arm puts the flag in the storage it shares.
-    record.watch(ctx.page, "off");
-    const pages = [["off", ctx.page]];
+    // The check's own page is watched from the start: it is open and idle
+    // while the replica arm runs.
+    record.watch(ctx.page, "classic");
+    const pages = [["classic", ctx.page]];
     const result = {};
     try {
-      await flagOnArm(ctx, record, pages, dir, result);
-      await flagOffArm(ctx, record, pages, dir, result);
+      await replicaArm(ctx, record, pages, dir, result);
+      await classicArm(ctx, record, pages, dir, result);
       result.warnings = record.entries.filter((entry) => entry.type === "warn" || entry.type === "warning");
       return result;
     } catch (error) {
       for (const [label, page] of pages) {
         if (!page.isClosed()) await ctx.shot(`368-failure-${label}`, page).catch(() => {});
       }
-      const on = pages.find(([label]) => label === "on")?.[1];
+      const on = pages.find(([label]) => label === "replica")?.[1];
       const open = pages.filter(([, page]) => !page.isClosed());
       error.smokeDetails = {
         ...result,
@@ -780,16 +834,18 @@ export default {
       throw error;
     } finally {
       for (const [label, page] of pages) {
-        if (label === "off" || page.isClosed()) continue;
-        await page.evaluate((key) => localStorage.removeItem(key), FLAG).catch(() => {});
+        if (label === "classic" || page.isClosed()) continue;
         await page.close().catch(() => {});
       }
       // With its key out of storage the tab text probe lists nothing, and
       // with the global gone the page holds no probe a later reader can call.
-      await ctx.page.evaluate((key) => {
+      // The opt-out leaves storage too, so later loads of this origin are
+      // default again.
+      await ctx.page.evaluate((key, optOut) => {
         localStorage.removeItem(key);
+        localStorage.removeItem(optOut);
         delete globalThis.__chanTabTextProbe;
-      }, TAB_TEXT_KEY).catch(() => {});
+      }, TAB_TEXT_KEY, OPT_OUT).catch(() => {});
       rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
     }
   },

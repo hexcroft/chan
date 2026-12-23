@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import { EventEmitter } from "node:events";
@@ -10,7 +11,7 @@ const S2C = "server->client";
 const DIRECTIONS = new Set([C2S, S2C]);
 const FRAME_ACTIONS = new Set(["hold", "drop", "disconnect"]);
 const HTTP_ACTIONS = new Set(["holdRequest", "holdResponse", "dropResponse", "respond"]);
-const HTTP_ROUTES = new Set(["sync", "fs"]);
+const HTTP_ROUTES = new Set(["sync", "fs", "create", "resolve"]);
 const SIDES = new Set(["client", "upstream", "both"]);
 // The end each direction's frames come from, and the direction each end sends.
 const SOURCE = { [C2S]: "client", [S2C]: "upstream" };
@@ -40,9 +41,11 @@ export function docSocketPath(url) {
 }
 
 /**
- * `{ route, path }` for a document sync or a file request, else null. The
- * file route's boundary is resolved first, so a file whose name ends in
- * `/api/doc/sync` stays a file.
+ * `{ route, path }` for a document sync, a file request, a file creation
+ * (`POST /api/fs`) or a session conflict resolution, else null. The last
+ * three name their path in the JSON body, so `path` is null here. The file
+ * route's boundary is resolved first, so a file whose name ends in
+ * `/api/doc/sync` or `/api/fs` stays a file.
  */
 export function httpRouteOf(method, url) {
   const at = url.pathname.indexOf("/api/fs/");
@@ -55,8 +58,63 @@ export function httpRouteOf(method, url) {
       return { route: "fs", path: raw };
     }
   }
-  if (method === "POST" && url.pathname.endsWith("/api/doc/sync")) return { route: "sync", path: null };
+  if (method !== "POST") return null;
+  if (url.pathname.endsWith("/api/doc/sync")) return { route: "sync", path: null };
+  if (url.pathname.endsWith("/api/fs")) return { route: "create", path: null };
+  if (url.pathname.endsWith("/api/session-conflicts/resolve")) return { route: "resolve", path: null };
   return null;
+}
+
+/** The upstream origin a proxy may forward to: plain HTTP on 127.0.0.1, nothing after the origin. */
+function loopbackTarget(targetUrl) {
+  const target = new URL(targetUrl);
+  if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" ||
+      target.username || target.password || target.search || target.hash || target.pathname !== "/") {
+    throw fault("LOOPBACK_ORIGIN_REQUIRED");
+  }
+  return target;
+}
+
+/** A JSON value with every string passed through `maskTokens`; own keys only, `__proto__` kept as data. */
+function maskDeep(value) {
+  if (typeof value === "string") return maskTokens(value);
+  if (Array.isArray(value)) return value.map(maskDeep);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskDeep(item)]));
+  }
+  return value;
+}
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const utf8Bytes = (text) => Buffer.byteLength(text, "utf8");
+
+/**
+ * What a file creation's record holds of its body: never the content, only
+ * its UTF-8 length and SHA-256. `cause` is "parse" when the body is not JSON
+ * or names no string path.
+ */
+function createSummary(parsed, named) {
+  const content = isObject(parsed) && typeof parsed.content === "string" ? parsed.content : null;
+  return {
+    isDir: isObject(parsed) && typeof parsed.is_dir === "boolean" ? parsed.is_dir : null,
+    contentBytes: content === null ? null : utf8Bytes(content),
+    contentSha256: content === null ? null : createHash("sha256").update(content, "utf8").digest("hex"),
+    cause: named ? null : "parse",
+  };
+}
+
+/**
+ * What a conflict resolution's record holds of its body: its top-level
+ * fields, except that a string `text` or `content` is reduced to its UTF-8
+ * length.
+ */
+function resolveSummary(parsed, named) {
+  const fields = isObject(parsed)
+    ? Object.fromEntries(Object.entries(parsed).map(([key, value]) => [key,
+      (key === "text" || key === "content") && typeof value === "string"
+        ? { hasText: true, textBytes: utf8Bytes(value) }
+        : maskDeep(value)]))
+    : null;
+  return { fields, cause: named ? null : "parse" };
 }
 
 /**
@@ -83,8 +141,11 @@ export function reportUrl(raw) {
 /**
  * Loopback HTTP and WebSocket relay in front of one chan server, with fault
  * rules armed per document: frames on `/api/doc/ws` (matched by the decoded
- * `path` query parameter and the direction), and `POST /api/doc/sync` and
- * `/api/fs/<path>` requests. Every other request and socket passes through.
+ * `path` query parameter and the direction), and `POST /api/doc/sync`,
+ * `/api/fs/<path>`, `POST /api/fs` and `POST /api/session-conflicts/resolve`
+ * requests (the last two matched by their JSON body's `path`). Every other
+ * request and socket passes through. `retarget` moves later connections and
+ * requests to another loopback server, such as a restarted one.
  *
  * A rule's action counts only once it has taken effect: a frame is forwarded
  * when its write completed, a disconnect after forwarding fires only then, and
@@ -102,11 +163,9 @@ export async function startDocHoldProxy({
   maxQueueBytes = 64 * 1024 * 1024, maxQueueMessages = 4096,
   maxBodyBytes = 72 * 1024 * 1024, maxTraceEvents = 100000,
 } = {}) {
-  const target = new URL(targetUrl);
-  if (target.protocol !== "http:" || target.hostname !== "127.0.0.1" ||
-      target.username || target.password || target.search || target.hash || target.pathname !== "/") {
-    throw fault("LOOPBACK_ORIGIN_REQUIRED");
-  }
+  // Read once per request or socket, when it arrives: whatever is open or
+  // in flight keeps the upstream it started on.
+  let target = loopbackTarget(targetUrl);
   if (![deadlineMs, maxQueueBytes, maxQueueMessages, maxBodyBytes, maxTraceEvents].every(positive)) {
     throw fault("INVALID_LIMIT");
   }
@@ -510,7 +569,7 @@ export async function startDocHoldProxy({
       if (name.startsWith("sec-websocket-") || name === "connection" || name === "upgrade") delete headers[name];
     }
     const protocols = req.headers["sec-websocket-protocol"]?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
-    const up = new WebSocket(`ws://${target.host}${originForm(url)}`, protocols, {
+    const up = new WebSocket(`ws://${url.host}${originForm(url)}`, protocols, {
       headers, perMessageDeflate: false, handshakeTimeout: deadlineMs,
     });
     const pair = {
@@ -584,12 +643,41 @@ export async function startDocHoldProxy({
     });
   }
 
+  /**
+   * An upstream socket error after its answer arrived, such as a body write
+   * refused by a server that answered early and closed: the answer stands
+   * (its own end decides whether it was whole), and the cause is kept.
+   */
+  function bodyWriteFailed(meta, error, entry = null) {
+    if (closed) return;
+    const cause = causeOf(error);
+    if (entry) {
+      if (entry.bodyWriteCause) return;
+      entry.bodyWriteCause = cause;
+    }
+    record({ event: "body-write-failed", ...meta, cause });
+  }
+
+  /**
+   * Send one buffered request upstream and resolve with its answer. A socket
+   * error is the request's failure only when no answer arrived before the
+   * request closed.
+   */
   function upstreamRequest(req, url, body, entry) {
     return new Promise((resolve, reject) => {
-      const up = http.request(target, { method: req.method, path: originForm(url), headers: req.headers, agent }, resolve);
+      let answered = false;
+      let failure = null;
+      const up = http.request(new URL(url.origin), { method: req.method, path: originForm(url), headers: req.headers, agent }, (response) => {
+        answered = true;
+        resolve(response);
+      });
       entry.upstream = up;
       up.on("socket", watch);
-      up.on("error", reject);
+      up.on("error", (error) => {
+        if (answered) bodyWriteFailed(requestMeta(entry), error, entry);
+        else failure ??= error;
+      });
+      up.on("close", () => { if (!answered) reject(failure ?? fault("UPSTREAM_CLOSED")); });
       up.end(body);
     });
   }
@@ -667,9 +755,9 @@ export async function startDocHoldProxy({
   }
 
   /** Open a document request's public record and check it against every `forbid` rule. */
-  function openEntry(req, route, path) {
+  function openEntry(req, route, path, summary = {}) {
     const entry = { seq: httpLog.length + 1, method: req.method, route: route.route, path, url: reportUrl(req.url),
-      status: null, outcome: "pending", rule: null };
+      status: null, outcome: "pending", rule: null, ...summary };
     // Bookkeeping kept off the public record.
     Object.defineProperties(entry, Object.fromEntries(
       ["done", "upstream", "pendingArm", "heldItem", "label"].map((key) => [key, { writable: true, enumerable: false, value: null }])));
@@ -703,13 +791,16 @@ export async function startDocHoldProxy({
     }
     let path = route.path;
     let parsed = null;
-    if (route.route === "sync") {
+    if (route.route !== "fs") {
       try {
         parsed = JSON.parse(body.toString("utf8"));
         if (typeof parsed?.path === "string") path = parsed.path;
       } catch { /* The server answers a body that is not JSON. */ }
     }
-    entry ??= openEntry(req, route, path);
+    const named = typeof path === "string";
+    const summary = route.route === "create" ? createSummary(parsed, named)
+      : route.route === "resolve" ? resolveSummary(parsed, named) : {};
+    entry ??= openEntry(req, route, path, summary);
     res.on("close", () => {
       if (entry.done || res.writableFinished) return;
       entry.upstream?.destroy();
@@ -772,8 +863,34 @@ export async function startDocHoldProxy({
     }, { status });
   }
 
+  /**
+   * Forward a request body whole once it has arrived, so the upstream gets it
+   * in one write. Streamed chunk by chunk, a write can meet a server that
+   * answered early and closed, and the failed write takes the unread answer
+   * down with the socket. A body over `maxBodyBytes` streams on from there.
+   */
+  function sendBody(req, up) {
+    let chunks = [];
+    let size = 0;
+    const onEnd = () => up.end(chunks.length ? Buffer.concat(chunks) : undefined);
+    const onData = (chunk) => {
+      size += chunk.length;
+      chunks.push(chunk);
+      if (size <= maxBodyBytes) return;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      for (const part of chunks) up.write(part);
+      chunks = null;
+      req.pipe(up);
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+  }
+
   function passThrough(req, url, res) {
     let over = false;
+    let answered = false;
+    let failure = null;
     const fail = (code, meta) => {
       if (over) return;
       over = true;
@@ -782,7 +899,8 @@ export async function startDocHoldProxy({
       if (res.headersSent) res.destroy();
       else { res.writeHead(502); res.end(); }
     };
-    const up = http.request(target, { method: req.method, path: originForm(url), headers: req.headers, agent }, (response) => {
+    const up = http.request(new URL(url.origin), { method: req.method, path: originForm(url), headers: req.headers, agent }, (response) => {
+      answered = true;
       res.writeHead(response.statusCode, response.headers);
       response.on("error", () => {});
       response.on("end", () => { over = true; });
@@ -790,13 +908,17 @@ export async function startDocHoldProxy({
       response.pipe(res);
     });
     up.on("socket", watch);
-    up.on("error", (error) => fail("UPSTREAM_ERROR", { cause: causeOf(error) }));
+    up.on("error", (error) => {
+      if (answered) bodyWriteFailed({ method: req.method, url: reportUrl(req.url) }, error);
+      else failure ??= error;
+    });
+    up.on("close", () => { if (!answered && failure) fail("UPSTREAM_ERROR", { cause: causeOf(failure) }); });
     res.on("close", () => {
       if (res.writableFinished || over) return;
       over = true;
       up.destroy();
     });
-    req.pipe(up);
+    sendBody(req, up);
   }
 
   /**
@@ -837,7 +959,7 @@ export async function startDocHoldProxy({
     const path = docSocketPath(url);
     if (path !== null) { connectDocument(req, socket, head, url, path); return; }
     record({ event: "upgrade-passthrough", url: reportUrl(req.url) });
-    const up = watch(net.connect({ host: target.hostname, port: target.port || 80 }));
+    const up = watch(net.connect({ host: url.hostname, port: url.port || 80 }));
     up.on("connect", () => {
       up.write(`${req.method} ${originForm(url)} HTTP/${req.httpVersion}\r\n` +
         req.rawHeaders.reduce((s, value, i) => s + value + (i % 2 ? "\r\n" : ": "), "") + "\r\n");
@@ -880,7 +1002,12 @@ export async function startDocHoldProxy({
       return handle(makeArm("frame", spec, { path, direction, type, connection, action, side, when }));
     },
 
-    /** Arm a rule on `POST /api/doc/sync` (route "sync") or `/api/fs/<path>` (route "fs"). */
+    /**
+     * Arm a rule on `POST /api/doc/sync` (route "sync"), `/api/fs/<path>`
+     * (route "fs"), `POST /api/fs` (route "create") or `POST
+     * /api/session-conflicts/resolve` (route "resolve"); `path` is the body's
+     * for every route but "fs".
+     */
     armHttp(spec = {}) {
       const { path, method, route, action, status, json, body, headers = {} } = spec;
       if (closed) throw fault("PROXY_CLOSED");
@@ -906,7 +1033,21 @@ export async function startDocHoldProxy({
 
     putCount(path) { return httpLog.filter((r) => r.route === "fs" && r.method === "PUT" && r.path === path).length; },
     syncCount(path) { return httpLog.filter((r) => r.route === "sync" && r.path === path).length; },
-    httpRecords() { return httpLog.map((entry) => ({ ...entry })); },
+    createCount(path) { return httpLog.filter((r) => r.route === "create" && r.path === path).length; },
+    httpRecords() { return httpLog.map((entry) => structuredClone({ ...entry })); },
+    /** Copies of the conflict resolution records, each with its body's `fields` (texts reduced to lengths). */
+    resolveRecords() { return httpLog.filter((r) => r.route === "resolve").map((entry) => structuredClone({ ...entry })); },
+
+    /**
+     * Send every later socket and request to another loopback server, held
+     * to the same rule as `targetUrl`. Open sockets and requests in flight,
+     * held ones included, stay on the upstream they started on.
+     */
+    retarget(targetUrl) {
+      if (closed) throw fault("PROXY_CLOSED");
+      target = loopbackTarget(targetUrl);
+      record({ event: "retarget", port: Number(target.port || 80) });
+    },
     trace() { return trace.map((entry) => ({ ...entry })); },
     dumpTrace() { return maskTokens(JSON.stringify(trace)); },
     errors() { return errors.map((entry) => ({ ...entry })); },
