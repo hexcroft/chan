@@ -577,7 +577,8 @@ configureReplicaSync({
     const renames = untrack(() => renamesFollowed(binding.tabId));
     // A grant can land inside the turn that asked for the name, so the kick it brings runs after that turn.
     let made: ReplicaPump | null = null;
-    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock);
+    // The pump starts in the disk conflict its binding names, so its first reading already holds what the load's read said.
+    const pump = createPump(hostFor(binding, hub, renames, hooks, () => queueMicrotask(() => made?.kick())), netFor(binding), clock, binding.conflictDisk);
     made = pump;
     served.set(pump, { binding, renames, bound: hooks.alive });
     // The registry binds the pump once this returns. One made while a hold is on is frozen as soon as it is bound; until then its host's `frozen` holds it.

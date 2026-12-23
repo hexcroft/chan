@@ -135,7 +135,7 @@ export interface PumpHost {
   changed(): void;
   /// The live socket's presence. Called inside the pump's turn, so a host records it and acts on it later. A sync exchange's carets are not passed on: no word of a caret that moves or goes follows its reply.
   presence?(p: Presence): void;
-  /// The file as the server last wrote or read it on disk, from a snapshot or a flush frame that names its time: the time, and the size where the frame names one. Never called while the server holds a disk conflict, whose time and size are its last flush's, not the disk's.
+  /// The file as the server last wrote or read it on disk, from a snapshot or a flush frame that names its time: the time, and the size where the frame names one. Never called while the pump holds a disk conflict, one a frame told it of or one it was made over, whose time and size are the session's last flush's, not the disk's.
   diskStat?(mtimeNs: string | null, size: number | undefined): void;
   readonly maxEditableBytes: number;
 }
@@ -266,8 +266,9 @@ export interface ReplicaPump {
   retire(): void;
 }
 
-export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock): ReplicaPump {
-  return new Pump(host, net, clock);
+/// `conflictDisk` is the disk side of a conflict the server's session is known to hold as the pump is made (the load's read said so), or null where none is known. The pump holds that conflict from its first reading, before any frame, as one a frame told it of: a `conflict` frame or a snapshot replaces or ends it, a read's fresher side updates it, and nothing else does, so a socket that says nothing, a `hello` or a resume leaves it standing.
+export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null = null): ReplicaPump {
+  return new Pump(host, net, clock, conflictDisk);
 }
 
 type Via = "ws" | "http";
@@ -499,10 +500,13 @@ class Pump implements ReplicaPump {
   readonly #waiters = new Set<Waiter>();
   #last: PumpReading;
 
-  constructor(host: PumpHost, net: PumpNet, clock: PumpClock) {
+  constructor(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null) {
     this.#host = host;
     this.#net = net;
     this.#clock = clock;
+    // Set before the first reading is taken, so no reader ever sees the pump clean over a conflict the load already knew of.
+    this.#conflict = conflictDisk !== null;
+    this.#conflictDisk = conflictDisk;
     this.#last = this.#read();
   }
 

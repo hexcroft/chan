@@ -1054,8 +1054,10 @@ describe("Close of a tab whose file is gone", () => {
 });
 
 describe("the save line of a pumped tab", () => {
-  test("reads the reading alone: a load's disk conflict shows neither the legacy banner nor its line", async () => {
+  test("reads the reading alone: the conflict flag a load left on the tab shows no banner and no line once the socket has said the conflict is over", async () => {
     const target = await pumpedTab({ extra: { disk_conflicted: true } });
+    lastDocSocket().deliver({ type: "conflict", active: false });
+    await settle();
     const before = { flag: readTab(TAB)!.diskConflicted, banners: shown(target), line: saveLine(target) };
     // The resume's own disk state, the flush error the server restates, then the final flush the Save asked for.
     vi.spyOn(api, "docSync").mockResolvedValue({

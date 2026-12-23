@@ -17,7 +17,7 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { newUuid } from "./ids";
 import { freshAllocator, numberingAllowed } from "./recoveryCopies.svelte";
 import { createMirror, type Mirror } from "./replica/mirror";
-import type { PumpReading, ReplicaPump } from "./replica/pump";
+import type { ConflictDiskSide, PumpReading, ReplicaPump } from "./replica/pump";
 import { isReplicaEligible, loadReplica, queueOf, unprovedRetirements, type AskWhy, type Replica, type ReplicaLoad } from "./replica/replica";
 import { readStorageFlag } from "./storage";
 import type { FileTab } from "./tabs.svelte";
@@ -45,13 +45,14 @@ export interface InstallLoad {
   readonly optedOut?: boolean;
 }
 
-/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read. `verify` is the text the file must hold before the load may stand on it, where the load was reserved to verify one.
+/// The load a pump serves: a tab, the lifetime and load counter of the tab then, and the path its load read. `verify` is the text the file must hold before the load may stand on it, where the load was reserved to verify one. `conflictDisk` is the disk side of the conflict the server's session holds as the pump is made, or null where none is known: the side the load's read named (`loadConflictDisk`), or the one the pump before held where a resume replaces a load's pump. The pump starts in that conflict, so the tab reads conflicted before its socket says anything.
 export interface PumpBinding {
   readonly tabId: string;
   readonly tabLifetimeId: string;
   readonly version: number;
   readonly path: string;
   readonly verify?: string;
+  readonly conflictDisk: ConflictDiskSide | null;
 }
 
 /// What the sync module hands the registry, once, at its load.
@@ -212,11 +213,16 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
   return isReplicaEligible(load) ? load : null;
 }
 
+/// The disk side the load's read says the server's session holds a conflict over, or null where it says none. A read that names no time for it is read as a frame that names none is: a conflict over a file that is gone, which an Overwrite names as an explicit null.
+function loadConflictDisk(r: FileResponse): ConflictDiskSide | null {
+  return r.disk_conflicted === true ? { mtimeNs: r.conflict_disk_mtime_ns ?? null, side: r.conflict_disk_side } : null;
+}
+
 /// Decides the tab's entry at a load's install, before the load writes the tab's text. A created or reseeded hub writes that text through its sink, so the load leaves `content` alone; after "retired" or "legacy" the load writes it as it always has. "busy" installs nothing: a view still composes or holds input CodeMirror has not read, or the tab's pump still holds work the server has not settled and the load is not the person's choice to replace it (`load.discard`). The load ends as one whose tab was edited while it read.
 ///
 /// A load of a page that had opted out of live sync as it started (`load.optedOut`) installs no hub, as one whose text may not have a hub does, and so does every load while no sync module is loaded, which has no pump to bind: the tab is "legacy" from there and saves classically.
 ///
-/// Every hub is pumped. A reseed keeps the tab's hub: the pump of the load before retires before the new replica goes in, so nothing of it reads or sends over that replica, and the new one is bound here and started by the load once it has written the tab's tokens (`startReplicaSync`).
+/// Every hub is pumped. A reseed keeps the tab's hub: the pump of the load before retires before the new replica goes in, so nothing of it reads or sends over that replica, and the new one is bound here and started by the load once it has written the tab's tokens (`startReplicaSync`). The pump bound here holds the disk conflict the load's read named (`loadConflictDisk`) from its first reading, so a Reload from disk asks before the socket has said anything; the read's word of no conflict starts it clean.
 ///
 /// A load that would make a pump the writer of a tab whose classic writer holds unsaved text is "busy" too, unless the person chose to replace that text: a pumped load starts from the file's text alone and never takes a classic buffer into its queue, so its install would drop the text. The text is stored first, as a pumped predecessor's is.
 ///
@@ -259,7 +265,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   if (hub !== undefined) {
     unbind(tab.id);
     if (hub.install(replica, eligible.maxEditableBytes) !== "applied") return "busy";
-    bindPump(tab, hub, load.version, load.verify);
+    bindPump(tab, hub, load.version, loadConflictDisk(r), load.verify);
     return "reseeded";
   }
   noteFocus(tab.id);
@@ -267,7 +273,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse, load: InstallLoad =
   entryOf(tab.id).write(created);
   installProbe();
   publishText(tab.id, created, created.text());
-  bindPump(tab, created, load.version, load.verify);
+  bindPump(tab, created, load.version, loadConflictDisk(r), load.verify);
   return "created";
 }
 
@@ -296,10 +302,12 @@ export function resumeTabDoc(tab: FileTab, replica: Replica, version: number): "
   if (b.binding.tabLifetimeId !== tab.tabLifetimeId || b.binding.path !== tab.path || b.binding.version !== version) return "busy";
   const hub = b.hub;
   if (hub.retired || hub.busy()) return "busy";
+  // The conflict the pump being replaced holds, from its load's read or a frame since, is the freshest word of the server's: the new pump starts in it, never clean.
+  const conflictDisk = b.pump.reading().conflictDisk;
   unbind(tab.id);
   // The checks above leave install nothing to refuse it for.
   if (hub.install(replica, hub.budget) !== "applied") return "busy";
-  bindPump(tab, hub, version);
+  bindPump(tab, hub, version, conflictDisk);
   if (b.started) startReplicaSync(tab.id);
   return "resumed";
 }
@@ -504,10 +512,10 @@ function boundTo(id: string, hub: Mirror): Bound | undefined {
   return b?.hub === hub ? b : undefined;
 }
 
-/// Binds a new pump to the load that just installed `hub` for `tab`, checking its first attach answer against `verify` where the load was reserved to verify a text.
-function bindPump(tab: FileTab, hub: Mirror, version: number, verify?: string): void {
+/// Binds a new pump to the load that just installed `hub` for `tab`, starting it in the disk conflict `conflictDisk` names where it names one, and checking its first attach answer against `verify` where the load was reserved to verify a text.
+function bindPump(tab: FileTab, hub: Mirror, version: number, conflictDisk: ConflictDiskSide | null, verify?: string): void {
   if (sync === null) return;
-  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, path: tab.path, ...(verify === undefined ? {} : { verify }) };
+  const binding: PumpBinding = { tabId: tab.id, tabLifetimeId: tab.tabLifetimeId, version, path: tab.path, conflictDisk, ...(verify === undefined ? {} : { verify }) };
   const b: Bound = {
     binding,
     hub,

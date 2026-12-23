@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Every path that saves a tab's text, run on a pumped tab, with no live-sync key stored, at three points of its life: before its first attach is answered, while a push of its edit is out with no answer, and after a socket that lost such an answer was dialed again and resumed. None writes the text whole. A Save, by any of its routes, is one exchange on the sync route that asks for a flush, attaching only where nothing proves where the server stands and carrying the next edits otherwise, and the socket is dialed again at once after it. Autosave is the pump's own push, and a close or the release of a close's hold saves nothing of its own. Save here is the one exclusive create, carrying all of the tab's text; Overwrite disk and Use disk text name the replica's base and, for Overwrite only, the disk side the pump heard, with no text. Through the real tab, registry and sync modules in a page with Web Locks, with the document socket a fake behind the transport's factory, the sync route a fake server behind `api.docSync`, and the resolve route the real client over a stubbed fetch.
+// Every path that saves a tab's text, run on a pumped tab, with no live-sync key stored, at three points of its life: before its first attach is answered, while a push of its edit is out with no answer, and after a socket that lost such an answer was dialed again and resumed. None writes the text whole. A Save, by any of its routes, is one exchange on the sync route that asks for a flush, attaching only where nothing proves where the server stands and carrying the next edits otherwise, and the socket is dialed again at once after it. Autosave is the pump's own push, and a close or the release of a close's hold saves nothing of its own. Save here is the one exclusive create, carrying all of the tab's text; Overwrite disk and Use disk text name the replica's base and, for Overwrite only, the disk side the pump holds, with no text. Through the real tab, registry and sync modules in a page with Web Locks, with the document socket a fake behind the transport's factory, the sync route a fake server behind `api.docSync`, and the resolve route the real client over a stubbed fetch.
 
 import { vi } from "vitest";
 
@@ -411,7 +411,7 @@ describe("Save here of a pumped tab whose file is gone", () => {
   });
 });
 
-/// Brings the tab to `phase` with a disk conflict its pump heard where a socket answered: on the live socket before the edit, with no time named, or on the resume of the reconnect, naming the disk side's time. Before the first attach no word of the server has come, so the pump has heard none.
+/// Brings the tab to `phase` with a disk conflict its pump heard where a socket answered: on the live socket before the edit, with no time named, or on the resume of the reconnect, naming the disk side's time. Before the first attach no word of the server has come, so the pump holds the conflict and the side its load's read named.
 async function bringConflicted(phase: Phase, server: SyncServer): Promise<Stand> {
   await load(TAB, DISK, { disk_conflicted: true, conflict_disk_mtime_ns: "100", conflict_disk_side: "from-load" });
   await settle();
@@ -453,9 +453,10 @@ describe("Overwrite disk of a pumped tab", () => {
   const ASKED = "Choose the live document or the disk file";
 
   test.each([
+    ["before attach", { path: PATH, action: "overwrite", authority_version: 1, authority_epoch: L1, disk_mtime_ns: "100", disk_side: "from-load" }],
     ["push in doubt", { path: PATH, action: "overwrite", authority_version: 1, authority_epoch: L1, disk_mtime_ns: null, disk_side: "s1" }],
     ["after reconnect", { path: PATH, action: "overwrite", authority_version: 2, authority_epoch: L1, disk_mtime_ns: "200", disk_side: "s2" }],
-  ] as const)("%s: names the replica's base and the disk side the pump heard, its time null where the frame named none, and no text; nothing written whole", async (phase, body) => {
+  ] as const)("%s: names the replica's base and the disk side the pump holds, its load's before any frame and a frame's after, its time null where the frame named none, and no text; nothing written whole", async (phase, body) => {
     const server = new SyncServer();
     const out = spies(server);
     const stand = await bringConflicted(phase, server);
@@ -464,18 +465,6 @@ describe("Overwrite disk of a pumped tab", () => {
 
     expect({ stand, asked, resolves: out.resolves(), writes: out.writes(), creates: out.creates() }).toEqual({
       stand: stood(phase), asked: [ASKED], resolves: [body], writes: [], creates: [],
-    });
-  });
-
-  test("before attach: the pump has heard no conflict, so nothing is asked or sent, whatever the load's read said; nothing written whole", async () => {
-    const server = new SyncServer();
-    const out = spies(server);
-    const stand = await bringConflicted("before attach", server);
-
-    const asked = await yesTo(() => overwriteDiskConflict(TAB));
-
-    expect({ stand, asked, resolves: out.resolves(), writes: out.writes(), creates: out.creates() }).toEqual({
-      stand: stood("before attach"), asked: [], resolves: [], writes: [], creates: [],
     });
   });
 });
