@@ -28,21 +28,30 @@
 //   in a second browser context (another machine's storage) hold one file.
 //   The first `push-ok` any of them gets is dropped. Each types its own
 //   marker on its own line; every editor and the disk converge.
-// - restart: the check runs a server of its own, types, stops it, types
-//   again while it is down, starts a new one over the same CHAN_HOME and
-//   workspace (so the same token and store) and points the proxy at it
-//   (`proxy.retarget`). Proxy errors for requests that met the stopped
-//   server are expected and only those are excused, by trace position. Each
-//   window's session reconnects to the new server too and the page loads its
-//   file tab again under a new tab id, so each page's one hub is followed.
-//   Both pages must reach the marker typed while the server was down, then a
-//   marker typed after the restart, with no prompt. Without `retarget` the
-//   leg is reported as a gap.
+// - restart-settled: the check runs a server of its own, types in A, stops
+//   it, types again in A while it is down, starts a new one over the same
+//   CHAN_HOME and workspace (so the same token and store) and points the
+//   proxy at it (`proxy.retarget`). Each window's session reconnects to the
+//   new server too and the page may load again with its file tab under a new
+//   tab id, so each page's one hub is followed. Both pages must reach the
+//   offline marker, then a marker B types after that, with no prompt.
+// - restart-typing-across-reload: the same restart in the order that loses
+//   text unless the reloaded page takes the old one's edits back. Until A's
+//   page has loaded again the proxy lets A's old client deliver nothing: a
+//   push from it on any socket cuts that socket before the push passes, and a
+//   sync exchange from it is answered 503 (cuts and synthetic answers, so
+//   nothing is held and abandoned), and A's page's `/api/health` reads, which
+//   make it load again once they name the new server instance, are held in
+//   the browser until A's old page has tried and been denied; the leg
+//   requires that it tried from the old page (the order was forced). B types
+//   its marker as soon as its own page has loaded again. Once both pages and the disk settle alike, A's offline marker and
+//   B's marker must each be there once, with no prompt.
+// Proxy errors for requests that met the stopped server are expected and
+// only those are excused, by trace position; the two deny rules are excused
+// only as disabled and unused. Without `retarget` the restart legs are
+// reported as gaps.
 //
 // `SMOKE_372_LEGS=<name,...>` runs only the named legs.
-// `SMOKE_372_TYPE_DURING_RELOAD=1` makes the restart leg type its last
-// marker as soon as the proxy points at the new server, without waiting for
-// the pages to settle: a person typing while the tab loads again.
 //
 // The pre-replica client sends no named attach and has no numbered resume:
 // on it lost-answer and typing-offline fail at the attach query.
@@ -286,7 +295,13 @@ async function twoWindows(ctx, scope, dir, out) {
 
 // ---- restart ----
 
-async function restart(ctx, scope, _dir, out) {
+/// A server of the check's own over a workspace and CHAN_HOME it keeps, the
+/// proxy in front of it, two windows on the file with a first marker
+/// converged, then the server stopped and a second marker typed in A while it
+/// is down, and a new server started over the same home (the same token and
+/// store). Answers what the restart legs go on from; the proxy still points at
+/// the stopped server.
+async function restartSetup(ctx, scope, out) {
   const workspaceDir = mkdtempSync(join(tmpdir(), "chan-372-ws-"));
   const chanHome = mkdtempSync(join(tmpdir(), "chan-372-home-"));
   const servers = [];
@@ -304,57 +319,72 @@ async function restart(ctx, scope, _dir, out) {
   const firstUrl = await first.url;
   const proxy = await startDocHoldProxy({ targetUrl: originOf(firstUrl) });
   scope.proxies.push(proxy);
-  if (typeof proxy.retarget !== "function") {
-    out.gap = "the proxy has no retarget(), so a page cannot follow the server to its new port";
-    return "gap";
-  }
+  if (typeof proxy.retarget !== "function") return null;
   proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
   const a = await openOn(scope, ctx.browser, firstUrl, proxy, `replica-372-restart-a-${RUN}`, doc, seed);
   const b = await openOn(scope, ctx.browser, firstUrl, proxy, `replica-372-restart-b-${RUN}`, doc, seed);
-  const r1 = ` R1${RUN}r`;
-  let want = withMarker(seed, 1, r1);
-  await insertAt(a.page, doc, 1, r1);
-  await converged([a, b], doc, file, want, [r1], out.before = {});
+  const markers = [` R1${RUN}r`, ` R2${RUN}r`, ` R3${RUN}r`];
+  let want = withMarker(seed, 1, markers[0]);
+  await insertAt(a.page, doc, 1, markers[0]);
+  await converged([a, b], doc, file, want, [markers[0]], out.before = {});
+  // A's client, which holds the offline marker below.
+  const client = a.wire.socketsFor(doc)[0]?.query.client ?? null;
+  check(client, "A's first attach named no client");
 
   const downFrom = proxy.trace().at(-1)?.seq ?? 0;
   await first.stop();
   out.stoppedCode = first.child.exitCode ?? first.child.signalCode;
-  const r2 = ` R2${RUN}r`;
-  want = withMarker(want, 3, r2);
-  await insertAt(a.page, doc, 3, r2);
-  await until("the offline marker in the editor", 10_000, async () => hubOf(await readHubs(a.page), a.tabId)?.text === want);
+  want = withMarker(want, 3, markers[1]);
+  await insertAt(a.page, doc, 3, markers[1]);
+  await until("the offline marker queued in A's hub", 10_000, async () => {
+    const hub = hubOf(await readHubs(a.page), a.tabId);
+    return hub?.text === want && hub.queue.length > 0;
+  }, async () => hubOf(await readHubs(a.page), a.tabId));
   const second = launchServerAt(ctx.chanBin, { workspaceDir, chanHome });
   servers.push(second);
   const secondUrl = await second.url;
   check(new URL(secondUrl).searchParams.get("t") === new URL(firstUrl).searchParams.get("t"), "the new server serves another token over the same home");
   out.newPort = new URL(secondUrl).port !== new URL(firstUrl).port;
-  proxy.retarget(originOf(secondUrl));
-  const downTo = proxy.trace().at(-1)?.seq ?? 0;
-  // Each window's own session reconnects to the new server too, and the page
-  // then loads its file tab again under a new tab id: from here each page's
-  // one hub is followed, not the id it had. Both must reach the offline
-  // marker before anything else is typed.
-  out.tabIds = { before: [a.tabId, b.tabId] };
-  a.tabId = null;
-  b.tabId = null;
-  out.afterRestart = {};
-  if (!process.env.SMOKE_372_TYPE_DURING_RELOAD) {
-    for (const w of [a, b]) {
-      out.afterRestart[w.windowId] = (await waitSettled(w.page, { tabId: null, path: doc, want, label: `${w.windowId}: settled after the restart`, timeoutMs: 60_000 })).tabId;
+  return { proxy, a, b, doc, file, want, markers, client, downFrom, secondUrl };
+}
+
+/// Mark the page's current document, so a later reading tells whether the
+/// page has loaded a new one (a reload) since. A same-document navigation
+/// keeps the mark.
+async function markDocument(page) {
+  await page.evaluate(() => { window.__smoke372Life = true; });
+  return async () => {
+    try {
+      return await page.evaluate(() => window.__smoke372Life !== true);
+    } catch {
+      return false;
     }
-  }
-  const r3 = ` R3${RUN}r`;
-  want = withMarker(want, 5, r3);
-  await insertAt(b.page, doc, 5, r3);
-  out.typedAfterRestart = await until("the marker typed after the restart in its editor", 10_000, async () => (await readEditor(b.page, doc)) === want,
-    async () => ({ editor: await readEditor(b.page, doc), hubs: await readHubs(b.page) })).then(() => true, (error) => error.message);
-  await converged([a, b], doc, file, want, [r1, r2, r3], out);
-  out.putCount = proxy.putCount(doc);
-  out.arms = proxy.verifyArms();
-  check(out.putCount === 0, `${out.putCount} PUT of the replica file`);
-  // Requests that met the stopped server fail at the proxy; those, and only
-  // those, are excused: every proxy error must be an upstream failure
-  // recorded between the stop and the retarget.
+  };
+}
+
+/// Each page's one hub drained and saved, its editor holding the hub's text,
+/// and both pages and the disk holding the same text. Answers that text.
+async function settledAlike(pages, doc, file, label) {
+  return until(label, 60_000, async () => {
+    const texts = [];
+    for (const w of pages) {
+      const hubs = (await readHubs(w.page)) ?? [];
+      const hub = hubs.length === 1 ? hubs[0] : null;
+      const editor = await readEditor(w.page, doc);
+      if (!hub || hub.queue.length || hub.pump?.reading?.status !== "saved" || editor !== hub.text) return null;
+      texts.push(hub.text);
+    }
+    return texts.every((t) => t === diskText(file)) ? texts[0] : null;
+  }, async () => ({
+    pages: await Promise.all(pages.map(async (w) => ({ editor: await readEditor(w.page, doc), hubs: await readHubs(w.page) }))),
+    disk: diskText(file),
+  }));
+}
+
+/// The proxy clean but for what the outage explains: upstream failures
+/// recorded between the stop and the retarget, and the named arms when
+/// disabled unused.
+function cleanBeyondOutage(proxy, downFrom, downTo, excusedArms, out) {
   const errors = proxy.trace().filter((e) => e.event === "error");
   const outage = (e) => (e.code === "UPSTREAM_ERROR" || e.code === "UPSTREAM_TRUNCATED") && e.seq > downFrom && e.seq <= downTo;
   out.excused = errors.filter(outage).length;
@@ -366,9 +396,145 @@ async function restart(ctx, scope, _dir, out) {
   } catch (error) {
     problems = error.problems ?? [{ code: error.code }];
   }
-  // assertClean lists every proxy error again; anything else is a failure.
-  const left = problems.filter((p) => !(p.code === "UPSTREAM_ERROR" || p.code === "UPSTREAM_TRUNCATED"));
+  // assertClean lists every proxy error again; those were judged above.
+  const left = problems.filter((p) => !(p.code === "UPSTREAM_ERROR" || p.code === "UPSTREAM_TRUNCATED") &&
+    !(p.code === "ARM_UNUSED" && p.disabled && excusedArms.includes(p.rule)));
   check(left.length === 0, `the proxy is not clean: ${JSON.stringify(left)}`);
+}
+
+async function restartSettled(ctx, scope, _dir, out) {
+  const setup = await restartSetup(ctx, scope, out);
+  if (!setup) {
+    out.gap = "the proxy has no retarget(), so a page cannot follow the server to its new port";
+    return "gap";
+  }
+  const { proxy, a, b, doc, file, markers, downFrom, secondUrl } = setup;
+  let { want } = setup;
+  proxy.retarget(originOf(secondUrl));
+  const downTo = proxy.trace().at(-1)?.seq ?? 0;
+  // Each window's own session reconnects to the new server too, and the page
+  // may load again with its file tab under a new tab id: from here each
+  // page's one hub is followed, not the id it had. Both must reach the
+  // offline marker before anything else is typed.
+  out.tabIds = { before: [a.tabId, b.tabId] };
+  a.tabId = null;
+  b.tabId = null;
+  out.afterRestart = {};
+  for (const w of [a, b]) {
+    out.afterRestart[w.windowId] = (await waitSettled(w.page, { tabId: null, path: doc, want, label: `${w.windowId}: settled after the restart`, timeoutMs: 60_000 })).tabId;
+  }
+  want = withMarker(want, 5, markers[2]);
+  await insertAt(b.page, doc, 5, markers[2]);
+  await until("the marker typed after the restart in B's editor", 10_000, async () => (await readEditor(b.page, doc)) === want,
+    async () => ({ editor: await readEditor(b.page, doc), hubs: await readHubs(b.page) }));
+  await converged([a, b], doc, file, want, markers, out);
+  out.putCount = proxy.putCount(doc);
+  check(out.putCount === 0, `${out.putCount} PUT of the replica file`);
+  out.arms = proxy.verifyArms();
+  cleanBeyondOutage(proxy, downFrom, downTo, [], out);
+  return "pass";
+}
+
+/// The bad order, every time: once the proxy points at the new server, A's
+/// old client may deliver nothing (a push on a socket cuts the socket before
+/// it passes, a sync exchange is answered 503) until A's page has loaded
+/// again, so its offline marker exists only in what the old page left behind.
+/// B types its marker as soon as its own page has loaded again, without
+/// waiting for anything to settle.
+async function restartTypingAcrossReload(ctx, scope, _dir, out) {
+  const setup = await restartSetup(ctx, scope, out);
+  if (!setup) {
+    out.gap = "the proxy has no retarget(), so a page cannot follow the server to its new port";
+    return "gap";
+  }
+  const { proxy, a, b, doc, file, markers, client, downFrom, secondUrl } = setup;
+  let aReloaded = false;
+  const ws = proxy.armFrame({
+    id: "deny-old-client-push", path: doc, direction: C2S, type: "push", action: "disconnect", when: "before",
+    count: Infinity, deadlineMs: 600_000,
+    match: (frame) => !aReloaded && Array.isArray(frame?.updates) && frame.updates.some((u) => u?.clientID === client),
+  });
+  const sync = proxy.armHttp({
+    id: "deny-old-client-sync", path: doc, route: "sync", action: "respond", status: 503, json: { error: "unavailable" },
+    count: Infinity, deadlineMs: 600_000,
+    match: (body) => !aReloaded && body?.client === client,
+  });
+  const reloaded = { a: await markDocument(a.page), b: await markDocument(b.page) };
+  // A's page loads again when `/api/health` names a new server instance.
+  // Its health reads are kept from the server until A's old page has tried
+  // to deliver its offline marker (and been denied), so that page always
+  // tries first.
+  const heldHealth = [];
+  let healthGate = true;
+  await a.page.setRequestInterception(true);
+  a.page.on("request", (request) => {
+    if (request.isInterceptResolutionHandled()) return;
+    let path = "";
+    try { path = new URL(request.url()).pathname; } catch {}
+    if (healthGate && path.endsWith("/api/health")) { heldHealth.push(request); return; }
+    request.continue().catch(() => {});
+  });
+  scope.releaseHealth = () => {
+    healthGate = false;
+    for (const request of heldHealth.splice(0)) request.continue().catch(() => {});
+  };
+  const loads = { a: [], b: [] };
+  a.page.on("domcontentloaded", () => loads.a.push(Date.now()));
+  b.page.on("domcontentloaded", () => loads.b.push(Date.now()));
+  const retargetAt = Date.now();
+  proxy.retarget(originOf(secondUrl));
+  const downTo = proxy.trace().at(-1)?.seq ?? 0;
+  out.reloadB = await until("B's page loading again with the file", 30_000,
+    async () => (await reloaded.b()) && countIn(await readEditor(b.page, doc), markers[0].trim()) === 1).then(() => true, () => false);
+  out.reloadBAt = Date.now() - retargetAt;
+  const shown = await readEditor(b.page, doc);
+  check(typeof shown === "string", "B shows no editor of the file to type into");
+  await insertAt(b.page, doc, 5, markers[2]);
+  await until("the marker typed after the restart in B's editor", 10_000,
+    async () => countIn(await readEditor(b.page, doc), markers[2].trim()) === 1, async () => ({ editor: await readEditor(b.page, doc) }));
+  await until("A's old page trying to deliver its offline marker", 30_000, () => ws.hits + sync.hits > 0,
+    () => ({ ws: ws.hits, sync: sync.hits, healthHeld: heldHealth.length }));
+  out.deniedBeforeHealth = ws.hits + sync.hits;
+  out.oldPageAtRelease = !(await reloaded.a());
+  out.healthHeld = heldHealth.length;
+  scope.releaseHealth();
+  out.reloadA = await until("A's page loading again", 30_000, () => reloaded.a()).then(() => true, () => false);
+  out.reloadAAt = Date.now() - retargetAt;
+  aReloaded = true;
+  ws.disable();
+  sync.disable();
+  out.denied = { ws: ws.hits, sync: sync.hits };
+  // What A's page sent after the retarget, socket by socket.
+  const wireOf = (w) => w.wire.sockets.map((x) => ({
+    at: x.at - retargetAt, closed: x.closedAt === null ? null : x.closedAt - retargetAt, client: x.query.client, version: x.query.version ?? null,
+    heard: w.wire.framesOf(x.id).filter((f) => f.direction === "received" && f.type !== "cursor").map((f) => f.type),
+    pushed: w.wire.framesOf(x.id).filter((f) => f.type === "push").map((f) => entriesOf(f.frame)),
+  }));
+  // The pages' tabs may carry new ids: each page's one hub is followed.
+  a.tabId = null;
+  b.tabId = null;
+  const text = await settledAlike([a, b], doc, file, "both pages and the disk settled alike after the restart");
+  out.end = {
+    a: markersOnce(await readEditor(a.page, doc), markers),
+    b: markersOnce(await readEditor(b.page, doc), markers),
+    disk: markersOnce(diskText(file), markers),
+  };
+  out.endText = text;
+  out.loads = { a: loads.a.map((t) => t - retargetAt), b: loads.b.map((t) => t - retargetAt) };
+  out.wireA = wireOf(a);
+  out.wireB = wireOf(b);
+  out.syncs = proxy.httpRecords().filter((r) => r.route === "sync").map((r) => ({ status: r.status, outcome: r.outcome, rule: r.rule }));
+  for (const w of [a, b]) out[`prompts-${w.windowId}`] = await assertNoPrompt(w.page, w.windowId);
+  check(out.reloadA && out.oldPageAtRelease && out.deniedBeforeHealth > 0,
+    `the order was not forced: ${JSON.stringify({ reloaded: out.reloadA, oldPage: out.oldPageAtRelease, denied: out.deniedBeforeHealth })}`);
+  const where = JSON.stringify(out.end);
+  check(out.end.a[1] === 1 && out.end.b[1] === 1 && out.end.disk[1] === 1,
+    `the marker A typed while the server was down is not once everywhere after the page loaded again (counts [R1,R2,R3]): ${where}`);
+  check([out.end.a, out.end.b, out.end.disk].every((c) => c.every((n) => n === 1)),
+    `the markers are not each once everywhere (counts [R1,R2,R3]): ${where}`);
+  out.putCount = proxy.putCount(doc);
+  check(out.putCount === 0, `${out.putCount} PUT of the replica file`);
+  cleanBeyondOutage(proxy, downFrom, downTo, ["deny-old-client-push", "deny-old-client-sync"], out);
   return "pass";
 }
 
@@ -376,7 +542,8 @@ const LEGS = [
   ["lost-answer", lostAnswer],
   ["typing-offline", typingOffline],
   ["two-windows-two-browsers", twoWindows],
-  ["restart", restart],
+  ["restart-settled", restartSettled],
+  ["restart-typing-across-reload", restartTypingAcrossReload],
 ];
 
 export default {
@@ -414,6 +581,7 @@ export default {
             out[`trace${i}`] = JSON.parse(trace).slice(-120);
           }
         } finally {
+          scope.releaseHealth?.();
           await closeScope(scope);
           await scope.cleanup?.().catch(() => {});
         }
