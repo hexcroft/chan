@@ -16263,6 +16263,72 @@ mod doc_divert_tests {
         );
     }
 
+    /// A mutation turned into its fenced state holds no key and not the
+    /// tree, its prefix still fenced. Its owner re-enters, as the operation
+    /// it asks for, the key of its prefix and the exact key beside it, the
+    /// root's here, one user each, and the exact key is not fenced. Nothing
+    /// is left once both drop.
+    #[tokio::test]
+    async fn a_turned_mutation_reenters_its_prefix_and_its_exact_key() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let fenced = crate::path_gate::top_level(state.admit_mutation(
+            &workspace,
+            crate::path_gate::Op::Create,
+            &["new.md".to_owned()],
+            &[crate::path_gate::ROOT_KEY.to_owned()],
+            None,
+        ))
+        .await
+        .expect("a free path admits")
+        .into_fenced();
+        let gate = &state.gate;
+        let turned = (
+            gate.test_keys_in_use(),
+            gate.test_tree_free(),
+            gate.fences().covers("new.md"),
+        );
+        let lease = crate::path_gate::top_level(fenced.reenter(crate::path_gate::Op::Create, None))
+            .await
+            .expect("its owner re-enters");
+        assert_eq!(
+            (
+                turned,
+                lease.op(),
+                lease.holds("new.md"),
+                gate.test_users("new.md"),
+                lease.holds(crate::path_gate::ROOT_KEY),
+                gate.test_users(crate::path_gate::ROOT_KEY),
+                gate.test_keys_in_use(),
+                gate.fences().covers(crate::path_gate::ROOT_KEY),
+            ),
+            (
+                (0, true, true),
+                crate::path_gate::Op::Create,
+                true,
+                1,
+                true,
+                1,
+                2,
+                false
+            ),
+            "((the keys in use, the tree free, the prefix fenced) once turned, the lease's \
+             operation, the lease holds the prefix's key, its users, the lease holds the root's \
+             key, its users, the keys in use, the root's key fenced) once re-entered"
+        );
+        drop(lease);
+        drop(fenced);
+        assert_eq!(
+            (
+                gate.test_keys_in_use(),
+                gate.test_tree_free(),
+                gate.fences().is_empty()
+            ),
+            (0, true, true),
+            "(the keys in use, the tree free, no fence) once both drop"
+        );
+    }
+
     // ---- a create's folders ------------------------------------------------
 
     /// A create of `path`, whose content is its path, through the tenant's
@@ -32634,7 +32700,7 @@ mod workspace_upload_ordering_tests {
             };
             let fence = ["notes".to_owned()];
             if arm == "a fence over its folder" {
-                assert!(gate.fences().try_raise(&fence));
+                assert!(gate.fences().try_raise(&fence).is_some());
             }
             if arm == "the gate closed" {
                 crate::path_gate::top_level(gate.fence(None))

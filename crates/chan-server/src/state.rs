@@ -300,6 +300,35 @@ pub(crate) struct MutationPaths {
     pub(crate) lease: crate::path_gate::Lease,
 }
 
+/// A mutation's paths in their fenced state ([`MutationPaths::into_fenced`]):
+/// the claim and the sealed keys, with no lease.
+pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Claim>;
+
+impl MutationPaths {
+    /// The mutation turned into its fenced state
+    /// ([`Mutation::into_fenced`](crate::path_gate::Mutation::into_fenced)):
+    /// the claim's fences stay raised and the sealed keys are kept, and the
+    /// keys and the tree go once the lease's last share drops, so a caller
+    /// turns once every job it gave a share to has returned. Its owner
+    /// re-enters ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)).
+    /// Meanwhile only the claimed prefixes are refused: an exact key beside
+    /// them (a create's folder, the root's key) is free to any admission, so
+    /// what it guards is looked at again under the re-entered lease, and a
+    /// mutation of no prefix keeps nothing refused.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing outside the tests turns an admission")
+    )]
+    pub(crate) fn into_fenced(self) -> FencedPaths {
+        crate::path_gate::Mutation {
+            claim: self._claim,
+            keys: self.keys,
+            lease: self.lease,
+        }
+        .into_fenced()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateAccessError {
     #[error("workspace cell busy")]

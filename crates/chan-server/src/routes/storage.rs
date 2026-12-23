@@ -609,6 +609,23 @@ mod tests {
         check_busy_sessions_then_success(true).await;
     }
 
+    /// A reset whose first root fence meets a fence raised in the tenant's
+    /// gate, work that holds its fences alone, answers busy before anything
+    /// changed: the cell holds the workspace it held, the gate is open in the
+    /// generation it was in, and no session was closed. Once the fence is
+    /// lowered the reset completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_beside_a_raised_fence_answers_busy_before_anything_changed() {
+        check_a_raised_fence_refuses_the_first_root_fence(false).await;
+    }
+
+    /// An import beside a raised fence answers busy before anything changed,
+    /// as a reset does, and completes once the fence is lowered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_beside_a_raised_fence_answers_busy_before_anything_changed() {
+        check_a_raised_fence_refuses_the_first_root_fence(true).await;
+    }
+
     async fn session_operation(state: Arc<AppState>, archive: Option<&[u8]>) -> Response {
         use axum::body::Body;
         use axum::http::Request;
@@ -1116,6 +1133,125 @@ mod tests {
                     SessionEvent::Closed(crate::terminal_sessions::CloseReason::Workspace)
                 )
             })
+        );
+    }
+
+    async fn check_a_raised_fence_refuses_the_first_root_fence(import: bool) {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("live.md", "original").unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = import.then(|| {
+            let path = archive_dir.path().join("metadata.tar.zst");
+            state
+                .library
+                .export_metadata_archive(
+                    &state.workspace_root,
+                    &path,
+                    chan_workspace::MetadataExportOptions {
+                        chan_version: "test".into(),
+                    },
+                )
+                .unwrap();
+            std::fs::read(path).unwrap()
+        });
+        let mut doc = state
+            .doc_sessions
+            .attach(&workspace, "live.md", "window", None)
+            .await
+            .unwrap();
+        let mut frames = doc.take_frames();
+        let fence = ["notes".to_owned()];
+        state
+            .gate
+            .fences()
+            .try_raise(&fence)
+            .expect("fixture: a fence raised by hand");
+        let generation = state.gate.test_generation();
+        // The test keeps no reference to the workspace: a route its first
+        // root fence does not refuse goes on to its drain and its close.
+        let started_with = Arc::downgrade(&workspace);
+        drop(workspace);
+
+        let busy = tokio::time::timeout(
+            Duration::from_secs(15),
+            session_operation(state.clone(), archive.as_deref()),
+        )
+        .await
+        .unwrap();
+        let status = busy.status();
+        let retry_after = busy
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = axum::body::to_bytes(busy.into_body(), usize::MAX)
+            .await
+            .expect("the answer's body");
+        let named_busy = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|body| body.get("error")?.as_str().map(str::to_owned))
+            .is_some_and(|error| error.starts_with("workspace busy:"));
+        let mut closed = false;
+        while let Ok(frame) = frames.try_recv() {
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            closed |= frame["type"] == "closed";
+        }
+        let same_workspace = state
+            .try_workspace()
+            .is_ok_and(|current| std::sync::Weak::ptr_eq(&started_with, &Arc::downgrade(&current)));
+        assert_eq!(
+            (
+                status,
+                named_busy,
+                import || retry_after.as_deref() == Some("1"),
+                same_workspace,
+                state.gate.test_open(),
+                state.gate.test_generation() == generation,
+                state
+                    .doc_sessions
+                    .get("live.md")
+                    .is_some_and(|live| Arc::ptr_eq(&live, doc.session())),
+                closed,
+            ),
+            (
+                StatusCode::CONFLICT,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false
+            ),
+            "import {import}: (the status, busy named, a reset's Retry-After, the same workspace \
+             in the cell, the gate open, the same generation, the session open, a session \
+             closed)"
+        );
+
+        state.gate.fences().lower(&fence);
+        let mut success = session_operation(state.clone(), archive.as_deref()).await;
+        for _ in 0..10 {
+            if success.status() == StatusCode::OK {
+                break;
+            }
+            assert_eq!(success.status(), StatusCode::CONFLICT, "import {import}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            success = session_operation(state.clone(), archive.as_deref()).await;
+        }
+        assert_eq!(success.status(), StatusCode::OK, "import {import}");
+        assert!(
+            state.doc_sessions.get("live.md").is_none(),
+            "import {import}: the session is closed"
+        );
+        assert!(
+            std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                frame["type"] == "closed"
+                    && frame["reason"] == if import { "import" } else { "reset" }
+            }),
+            "import {import}: its page is told of the close"
         );
     }
 

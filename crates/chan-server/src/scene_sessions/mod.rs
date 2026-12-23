@@ -5960,7 +5960,10 @@ mod tests {
             let mut while_fenced = Vec::new();
             for prefix in [path, "d"] {
                 let fence = vec![prefix.to_owned()];
-                assert!(gate.fences().try_raise(&fence), "fixture: the fence");
+                assert!(
+                    gate.fences().try_raise(&fence).is_some(),
+                    "fixture: the fence"
+                );
                 let refused = refused_attach(&fx, path, &session).await;
                 gate.fences().lower(&fence);
                 while_fenced.push((refused, attaches(&fx, path).await));
@@ -6266,7 +6269,10 @@ mod tests {
         let reaped_while_held = session.closed.load(Ordering::SeqCst);
         drop(key);
         let fence = vec!["d".to_owned()];
-        assert!(gate.fences().try_raise(&fence), "fixture: the fence");
+        assert!(
+            gate.fences().try_raise(&fence).is_some(),
+            "fixture: the fence"
+        );
         fx.registry.reap_pass();
         let reaped_while_fenced = session.closed.load(Ordering::SeqCst);
         gate.fences().lower(&fence);

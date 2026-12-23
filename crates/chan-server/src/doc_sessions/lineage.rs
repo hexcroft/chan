@@ -1275,7 +1275,7 @@ pub(super) mod index {
 
     use super::super::recovery::{self, GoneFiles};
     use super::{invalid, Key, Metadata};
-    use crate::path_gate::{under, Fences};
+    use crate::path_gate::{under, FenceOwner, Fences, OwnedFences};
 
     const KEY_LIMIT: usize = 10_000;
     const BYTE_LIMIT: u128 = 128 * 1024 * 1024;
@@ -1400,18 +1400,25 @@ pub(super) mod index {
         }
     }
 
-    /// Component-prefix fences raised in the tenant's [`Fences`], lowered
-    /// when the claim drops.
+    /// Component-prefix fences raised in the tenant's [`Fences`] under one
+    /// owner, lowered when the claim drops.
     #[derive(Debug)]
     #[must_use]
     pub(crate) struct Claim {
         fences: Arc<Fences>,
         prefixes: Vec<String>,
+        owner: FenceOwner,
     }
 
     impl Drop for Claim {
         fn drop(&mut self) {
             self.fences.lower(&self.prefixes);
+        }
+    }
+
+    impl OwnedFences for Claim {
+        fn owner(&self) -> FenceOwner {
+            self.owner
         }
     }
 
@@ -1741,13 +1748,16 @@ pub(super) mod index {
                         .get(p)
                         .is_some_and(|row| row.claimed || row.pending.is_some())
                 })
-                || !self.fences.try_raise(prefixes)
             {
                 return Ok(None);
             }
+            let Some(owner) = self.fences.try_raise(prefixes) else {
+                return Ok(None);
+            };
             Ok(Some(Claim {
                 fences: Arc::clone(&self.fences),
                 prefixes: prefixes.to_vec(),
+                owner,
             }))
         }
 
@@ -2415,7 +2425,7 @@ pub(super) mod index {
             let fences = Arc::new(Fences::default());
             let index = Index::fenced_by(Arc::clone(&fences));
             let notes = ["notes".to_owned()];
-            assert!(fences.try_raise(&notes));
+            assert!(fences.try_raise(&notes).is_some());
             assert!(index.try_pin("notes/a.md").is_none(), "a fenced path");
             assert!(index.try_pin("notespill/a.md").is_some(), "a sibling");
             assert!(index.inventory(&ws).is_err(), "no inventory under a fence");
@@ -2429,9 +2439,38 @@ pub(super) mod index {
                 .unwrap()
                 .expect("a free prefix is claimed");
             assert!(fences.covers("to/b.md"), "the claim is a fence of the gate");
-            assert!(!fences.try_raise(&["to/b".to_owned()]));
+            assert!(fences.try_raise(&["to/b".to_owned()]).is_none());
             drop(claim);
             assert!(!fences.covers("to/b.md"), "and goes with the claim");
+        }
+
+        /// A claim's fences are its owner's: another claim's owner meets
+        /// them as another's, and the claim's own owner does not.
+        #[test]
+        fn a_claims_fences_are_its_owners() {
+            let (_config, _root, ws, _) = fixture();
+            let fences = Arc::new(Fences::default());
+            let index = Index::fenced_by(Arc::clone(&fences));
+            index.inventory(&ws).unwrap();
+            let claim = |prefix: &str| {
+                let prefixes = [prefix.to_owned()];
+                index
+                    .try_claim(&prefixes, &index.paths(&prefixes).unwrap())
+                    .unwrap()
+                    .expect("a free prefix is claimed")
+            };
+            let (notes, to) = (claim("notes"), claim("to"));
+            assert_eq!(
+                (
+                    fences.covered_by_another("notes/a.md", notes.owner()),
+                    fences.covered_by_another("notes/a.md", to.owner()),
+                    fences.covered_by_another("to/b.md", to.owner()),
+                    fences.covered_by_another("to/b.md", notes.owner()),
+                ),
+                (false, true, false, true),
+                "(notes/a.md another's to its claim's owner, to the other claim's; to/b.md \
+                 another's to its claim's owner, to the other claim's)"
+            );
         }
 
         #[test]

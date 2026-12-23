@@ -53,6 +53,37 @@
 //! inventory and the claim from its registries
 //! ([`crate::state::AppState::admit_mutation`]); the gate knows neither.
 //!
+//! Each raise of fences mints an owner ([`FenceOwner`]), never given twice
+//! in one gate's life, and the overlap rule gives each raised prefix one
+//! owner. The gate reads a claim's owner ([`OwnedFences`]) and nothing else
+//! of it. A mutation's admission turns into its fenced state
+//! ([`Mutation::into_fenced`]): a [`Fenced`] value keeps the claim, the
+//! sealed keys (the admission's sorted inventory), the generation it was
+//! admitted in and its gate, and its share of the lease is let go. The
+//! fences stay raised throughout, so a claim over a prefix leaves no moment
+//! with neither a lease nor a fence, and the keys and the tree go once the
+//! lease's last share drops. A fenced value holds no tree, no key and no
+//! lease: its fences keep its claimed prefixes refused, and nothing else. A
+//! sealed key no fence covers, a path held by its exact key alone, is held
+//! by nobody meanwhile: any admission may take it and let it go, the
+//! re-entry waits for it as any admission waits for a key, and what it
+//! guards is to be looked at again under the re-entered lease. A claim over
+//! no prefix raises no fence: its fenced value keeps nothing refused and
+//! does not hold back the root fence, and once a root fence begins a new
+//! generation beside it, its re-entry answers busy at once. Beside a raised
+//! fence no root fence is had, so there the re-entry's look at its
+//! generation is a guard. Dropping a fenced value drops the claim, which
+//! lowers its fences on whatever thread drops it. Its owner
+//! re-enters ([`Fenced::reenter`]) by one bounded admission at the value's
+//! own gate: the tree shared, then the sealed keys in sorted order, planned
+//! from the seal at every attempt and so never replanned, with no fence
+//! step, made in the value's generation alone. The owner's own fences pass
+//! it, and another owner's over a sealed key is contention, as any fence is
+//! to every other admission. The lease a re-entry answers does not own the
+//! claim: dropping it leaves the fences raised, the fenced state again.
+//! Every other admission is refused by any fence over its keys, whoever
+//! raised it, the holder of a fenced value's included.
+//!
 //! Work on a session's path holds a lease that covers the path from before
 //! the session's `io_lock` to the end of its I/O, and comes by it one of two
 //! ways: admitted for the work, or under a lease its caller holds, which is
@@ -72,7 +103,16 @@
 //! it takes a key or runs its fence step, and is judged again once it holds
 //! everything. A storage reset or a metadata import fences a generation with
 //! two brief root fences: the first closes the gate and begins a new
-//! generation, the second, once the cell is filled again, opens it.
+//! generation, the second, once the cell is filled again, opens it. A root
+//! fence is not had beside a raised fence: with the tree exclusive no
+//! admission is in its fence step, so a raised fence is work that holds its
+//! fences alone, which a new generation begun under it would leave behind.
+//! The root fence lets the tree go and tries again on its pace. A mutation,
+//! whose claim raises the fences, is ordinary work and the gate admits it as
+//! nothing else ([`PathGate::admit_mutation`]): asked for as lifecycle work
+//! it is refused at once, and as ordinary work it is refused in a closed
+//! gate at its start and again once it holds the tree, so no mutation
+//! raises a fence in a closed gate.
 //!
 //! In tests every admission checks the operation it runs for. A top-level
 //! operation ([`top_level`]) counts the leases it holds, and a task it spawns
@@ -86,7 +126,7 @@
 //! itself out when its last share drops, on whatever thread or task drops
 //! it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -190,13 +230,116 @@ pub(crate) enum Refused<E> {
 
 /// What a mutation's admission hands back ([`PathGate::admit_mutation`]): its
 /// claim, the inventory whose keys it holds, and its lease. The claim goes
-/// first when it drops, then the keys and the tree.
+/// first when it drops, then the keys and the tree; or it turns into its
+/// fenced state ([`Self::into_fenced`]).
 #[must_use]
 pub(crate) struct Mutation<C> {
     pub(crate) claim: C,
     /// The inventory, sorted: the keys the lease holds.
     pub(crate) keys: Vec<String>,
     pub(crate) lease: Lease,
+}
+
+impl<C: OwnedFences> Mutation<C> {
+    /// The admission turned into its fenced state: the claim and the sealed
+    /// keys kept, with the generation and the gate the lease was admitted
+    /// at, and this share of the lease let go. The fences stay raised
+    /// throughout. The keys and the tree go when the lease's last share
+    /// drops ([`Lease::share`]), so the turn is whole only then: a caller
+    /// turns once every job it gave a share to has returned, and hands the
+    /// fenced value on only after the turn. From then on only the claimed
+    /// prefixes are refused: a sealed key no fence covers is free to any
+    /// admission until a re-entry takes it again ([`Fenced`]).
+    pub(crate) fn into_fenced(self) -> Fenced<C> {
+        let Self { claim, keys, lease } = self;
+        let fenced = Fenced {
+            claim,
+            keys,
+            generation: lease.0.generation,
+            gate: Arc::clone(&lease.0.gate),
+        };
+        drop(lease);
+        fenced
+    }
+}
+
+/// A mutation's admission in its fenced state ([`Mutation::into_fenced`]):
+/// its claim, its sealed keys, the generation it was admitted in and the
+/// gate it was admitted at. It holds no tree, no key and no lease: its
+/// claim's fences alone keep every other admission from the claimed
+/// prefixes and every path under them, and keep the root fence from being
+/// had, and its owner, the claim's ([`OwnedFences`]), re-enters
+/// ([`Self::reenter`]).
+///
+/// A sealed key no fence covers, a path held by its exact key alone (a
+/// folder created in, the root's key), is held by nobody in the fenced
+/// state: any admission may take it and let it go, a re-entry waits for it
+/// as any admission waits for a key, and what it guards is to be looked at
+/// again under the re-entered lease. A claim over no prefix raises no fence:
+/// its fenced value keeps nothing refused and does not hold back the root
+/// fence, and once a root fence begins a new generation beside it, its
+/// re-entry answers busy at once.
+///
+/// Dropping it drops the claim, which lowers the fences on whatever thread
+/// drops it and takes no lock but the fences' own; it does nothing else. One
+/// that is never dropped keeps its claimed prefixes refused and, where it
+/// raised a fence, the root fence busy, so whatever owns one must be a value
+/// whose drop is certain.
+#[must_use]
+pub(crate) struct Fenced<C> {
+    claim: C,
+    /// The admission's inventory, sorted: the keys a re-entry takes.
+    keys: Vec<String>,
+    generation: u64,
+    gate: Arc<PathGate>,
+}
+
+impl<C: OwnedFences> Fenced<C> {
+    /// Re-enter `op` as the fences' owner: one admission at the value's own
+    /// gate, bounded as every admission is, in `enter`'s loop
+    /// ([`Reentry`]). It takes the tree shared, then each sealed key in
+    /// sorted order, then looks at the fences: one of another owner over a
+    /// sealed key lets the keys and then the tree go and tries again on the
+    /// pace, and the owner's own pass. No inventory is taken and no fence
+    /// step runs. Anything but the value's generation, a gate closed to `op`
+    /// included, answers [`Busy`] at once.
+    ///
+    /// The lease does not own the claim: dropping it lets the keys and then
+    /// the tree go and leaves the fences raised, the fenced state again.
+    /// [`Busy`] holds nothing and leaves the value as it was; each call is a
+    /// fresh admission with a deadline of its own.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "nothing outside the tests turns an admission, so nothing re-enters one"
+        )
+    )]
+    pub(crate) async fn reenter(&self, op: Op, cutoff: Option<Instant>) -> Result<Lease, Busy> {
+        let reentry = Reentry {
+            owner: self.claim.owner(),
+            generation: self.generation,
+        };
+        let plan = || Ok::<_, Infallible>(self.keys.clone());
+        match self
+            .gate
+            .enter(op, cutoff, Some(reentry), plan, |_| Ok(Some(())))
+            .await
+        {
+            Ok((lease, ())) => Ok(lease),
+            Err(Refused::Busy) => Err(Busy),
+            Err(Refused::Failed(never)) => match never {},
+        }
+    }
+}
+
+/// What a re-entry ([`Fenced::reenter`]) differs in from every other
+/// admission: the owner whose fences pass it, and the generation it must be
+/// made in.
+#[derive(Clone, Copy)]
+struct Reentry {
+    owner: FenceOwner,
+    generation: u64,
 }
 
 /// `keys` in sorted unique order, the order an admission takes them in.
@@ -224,50 +367,91 @@ pub(crate) fn under(path: &str, prefix: &str) -> bool {
 /// registries' lookups at or under a path put no path under it.
 pub(crate) const ROOT_KEY: &str = "";
 
+/// The owner of the fences one raise raised: minted by [`Fences`] at each
+/// raise that succeeds, and never given twice in one gate's life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FenceOwner(u64);
+
+/// A claim whose fences the gate is given, as the gate sees it: the owner
+/// of those fences, and nothing else.
+pub(crate) trait OwnedFences {
+    /// The owner of the claim's fences.
+    fn owner(&self) -> FenceOwner;
+}
+
 /// The tenant's raised fences: component-prefix claims, each covering its
-/// prefix and every path under it, present or absent. No admission enters a
-/// covered path. A leaf lock, never held across an await; where the history
-/// index's state lock is held too, that one is taken first.
+/// prefix and every path under it, present or absent, and each raised by
+/// one owner. No admission enters a covered path but its owner's re-entry
+/// ([`Fenced::reenter`]). A leaf lock, never held across an await; where
+/// the history index's state lock is held too, that one is taken first.
 #[derive(Debug, Default)]
 pub(crate) struct Fences {
-    prefixes: Mutex<BTreeSet<String>>,
+    raised: Mutex<Raised>,
+}
+
+/// The raised fences, and how many owners were minted.
+#[derive(Debug, Default)]
+struct Raised {
+    /// Each raised prefix and its owner.
+    prefixes: BTreeMap<String, FenceOwner>,
+    /// The owners minted so far: the next one's id.
+    minted: u64,
 }
 
 impl Fences {
-    fn raised(&self) -> MutexGuard<'_, BTreeSet<String>> {
-        self.prefixes.lock().unwrap_or_else(PoisonError::into_inner)
+    fn raised(&self) -> MutexGuard<'_, Raised> {
+        self.raised.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a raised fence covers `path`.
+    /// Whether a raised fence covers `path`, whoever raised it.
     pub(crate) fn covers(&self, path: &str) -> bool {
-        self.raised().iter().any(|prefix| under(path, prefix))
+        self.raised()
+            .prefixes
+            .keys()
+            .any(|prefix| under(path, prefix))
+    }
+
+    /// Whether a raised fence of any owner but `owner` covers `path`.
+    pub(crate) fn covered_by_another(&self, path: &str, owner: FenceOwner) -> bool {
+        self.raised()
+            .prefixes
+            .iter()
+            .any(|(prefix, raised)| *raised != owner && under(path, prefix))
     }
 
     /// Whether no fence is raised.
     pub(crate) fn is_empty(&self) -> bool {
-        self.raised().is_empty()
+        self.raised().prefixes.is_empty()
     }
 
-    /// Raise a fence at each of `prefixes`, unless a raised fence covers one
-    /// of them or lies under one: then raise none.
-    pub(crate) fn try_raise(&self, prefixes: &[String]) -> bool {
+    /// Raise a fence at each of `prefixes` under one new owner, unless a
+    /// raised fence covers one of them or lies under one: then raise none
+    /// and answer None. An empty `prefixes` raises nothing and answers an
+    /// owner.
+    pub(crate) fn try_raise(&self, prefixes: &[String]) -> Option<FenceOwner> {
         let mut raised = self.raised();
         if prefixes.iter().any(|prefix| {
             raised
-                .iter()
+                .prefixes
+                .keys()
                 .any(|fence| under(prefix, fence) || under(fence, prefix))
         }) {
-            return false;
+            return None;
         }
-        raised.extend(prefixes.iter().cloned());
-        true
+        let owner = FenceOwner(raised.minted);
+        raised.minted += 1;
+        raised
+            .prefixes
+            .extend(prefixes.iter().map(|prefix| (prefix.clone(), owner)));
+        Some(owner)
     }
 
-    /// Lower the fences at `prefixes`.
+    /// Lower the fences at `prefixes`: the overlap rule gives each raised
+    /// prefix one owner, so this lowers that owner's fence.
     pub(crate) fn lower(&self, prefixes: &[String]) {
         let mut raised = self.raised();
         for prefix in prefixes {
-            raised.remove(prefix);
+            raised.prefixes.remove(prefix);
         }
     }
 }
@@ -340,7 +524,7 @@ impl PathGate {
         cutoff: Option<Instant>,
     ) -> Result<Lease, Busy> {
         let plan = || Ok::<_, Infallible>(keys.clone());
-        match self.enter(op, cutoff, plan, |_| Ok(Some(()))).await {
+        match self.enter(op, cutoff, None, plan, |_| Ok(Some(()))).await {
             Ok((lease, ())) => Ok(lease),
             Err(Refused::Busy) => Err(Busy),
             Err(Refused::Failed(never)) => match never {},
@@ -359,7 +543,7 @@ impl PathGate {
         plan: impl FnMut() -> Result<Vec<String>, E>,
         fence: impl FnMut(&[String]) -> Result<Option<T>, E>,
     ) -> Result<(Lease, T), Refused<E>> {
-        self.enter(op, cutoff, plan, fence).await
+        self.enter(op, cutoff, None, plan, fence).await
     }
 
     /// Admit `op` to a mutation of a set of prefixes, in the order the module
@@ -372,6 +556,12 @@ impl PathGate {
     /// plan. Otherwise it lets the claim go, then the keys and the tree, and
     /// the next attempt plans again ([`Self::enter`]). An inventory or a
     /// claim that fails is [`Refused::Failed`], with nothing held.
+    ///
+    /// A mutation is ordinary work. Asked for as lifecycle work
+    /// ([`Op::lifecycle`]) it is [`Refused::Busy`] at once, open gate or
+    /// closed, before any attempt and with neither the inventory nor the
+    /// claim asked: a fence raised in a closed gate would keep the root
+    /// fence that opens it from ever being had.
     pub(crate) async fn admit_mutation<C, E>(
         self: &Arc<Self>,
         op: Op,
@@ -379,6 +569,9 @@ impl PathGate {
         inventory: impl Fn() -> Result<Vec<String>, E>,
         mut claim: impl FnMut(&[String]) -> Result<Option<C>, E>,
     ) -> Result<Mutation<C>, Refused<E>> {
+        if op.lifecycle() {
+            return Err(Refused::Busy);
+        }
         let unchanged = |keys: &[String]| inventory().map(|again| sorted(again) == keys);
         let fence = |keys: &[String]| -> Result<Option<(C, Vec<String>)>, E> {
             // Under the keys, before the claim: a path added or gone since
@@ -397,7 +590,7 @@ impl PathGate {
             }
             Ok(Some((claimed, keys.to_vec())))
         };
-        let (lease, (claim, keys)) = self.enter(op, cutoff, &inventory, fence).await?;
+        let (lease, (claim, keys)) = self.enter(op, cutoff, None, &inventory, fence).await?;
         Ok(Mutation { claim, keys, lease })
     }
 
@@ -411,7 +604,6 @@ impl PathGate {
         #[cfg(test)]
         let depth = detector::scoped(op);
         let tree = Arc::clone(&self.tree).try_read_owned().ok()?;
-        #[cfg_attr(not(test), allow(unused_variables))]
         let generation = self.admitted(op)?;
         let key = self.keys.try_lock(path)?;
         if self.fences.covers(path) {
@@ -422,23 +614,25 @@ impl PathGate {
             _tree: tree,
             keys: vec![path.to_owned()],
             gate: Arc::clone(self),
+            generation,
             #[cfg(test)]
             op,
-            #[cfg(test)]
-            generation,
             #[cfg(test)]
             _held: detector::Held::count_in(depth),
         })))
     }
 
     /// The root fence, for a reset's or an import's swap of the workspace:
-    /// the tree exclusive, with no key. It never queues a writer, which would
-    /// hold back every shared admission behind it: it tries at once, then
-    /// again on the [`RETRY_PACE`] cadence of the monotonic clock, ticks it
-    /// missed skipped, strictly before its deadline ([`ADMISSION_WAIT`], or
-    /// the caller's earlier `cutoff`), and answers [`Busy`] at it. Meanwhile
-    /// shared admissions come and go. It admits whether the gate is open or
-    /// closed.
+    /// the tree exclusive, with no key and no fence raised. It never queues a
+    /// writer, which would hold back every shared admission behind it: it
+    /// tries at once, then again on the [`RETRY_PACE`] cadence of the
+    /// monotonic clock, ticks it missed skipped, strictly before its deadline
+    /// ([`ADMISSION_WAIT`], or the caller's earlier `cutoff`), and answers
+    /// [`Busy`] at it. A try that has the tree while a fence is raised lets
+    /// it go: a raised fence is work that holds its fences alone
+    /// ([`Fenced`]), which a new generation begun under it would leave
+    /// behind. Meanwhile shared admissions come and go. It admits whether the
+    /// gate is open or closed.
     pub(crate) async fn fence(
         self: &Arc<Self>,
         cutoff: Option<Instant>,
@@ -454,12 +648,18 @@ impl PathGate {
             self.attempts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(tree) = Arc::clone(&self.tree).try_write_owned() {
-                return Ok(RootFence {
-                    _tree: tree,
-                    gate: Arc::clone(self),
-                    #[cfg(test)]
-                    _held: detector::Held::acquire(depth, detector::Root),
-                });
+                // With the tree exclusive no admission is in its fence step,
+                // so this look at the fences is exact, and a fence lowered
+                // meanwhile lets a later try have the tree.
+                if self.fences.is_empty() {
+                    return Ok(RootFence {
+                        _tree: tree,
+                        gate: Arc::clone(self),
+                        #[cfg(test)]
+                        _held: detector::Held::acquire(depth, detector::Root),
+                    });
+                }
+                drop(tree);
             }
             let next = tokio::select! {
                 biased;
@@ -472,10 +672,15 @@ impl PathGate {
         }
     }
 
+    /// The one loop of every shared admission. `reentry` is a fenced value's
+    /// re-entry ([`Fenced::reenter`]): its owner's fences pass, and it is
+    /// made in its value's generation or not at all. Every other admission
+    /// passes None.
     async fn enter<T, E>(
         self: &Arc<Self>,
         op: Op,
         cutoff: Option<Instant>,
+        reentry: Option<Reentry>,
         mut plan: impl FnMut() -> Result<Vec<String>, E>,
         mut fence: impl FnMut(&[String]) -> Result<Option<T>, E>,
     ) -> Result<(Lease, T), Refused<E>> {
@@ -489,9 +694,16 @@ impl PathGate {
         if deadline <= start {
             return Err(Refused::Busy);
         }
-        let Some(generation) = self.admitted(op) else {
+        let Some(current) = self.admitted(op) else {
             return Err(Refused::Busy);
         };
+        // A re-entry is admitted in its value's generation, every other
+        // admission in the one it begins in; each is judged again below
+        // against that one.
+        let generation = reentry.map_or(current, |reentry| reentry.generation);
+        if generation != current {
+            return Err(Refused::Busy);
+        }
         let mut pace = tokio::time::interval_at(start + RETRY_PACE, RETRY_PACE);
         pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // The keys the attempt before planned, and whether the plan changed
@@ -528,7 +740,15 @@ impl PathGate {
                     .map_err(|_| Refused::Busy)?;
                 held.push(guard);
             }
-            if !keys.iter().any(|key| self.fences.covers(key)) {
+            // A fence over a key is contention, any owner's for an ordinary
+            // admission and another owner's for a re-entry.
+            let fenced = match reentry {
+                None => keys.iter().any(|key| self.fences.covers(key)),
+                Some(reentry) => keys
+                    .iter()
+                    .any(|key| self.fences.covered_by_another(key, reentry.owner)),
+            };
+            if !fenced {
                 if let Some(taken) = fence(&keys).map_err(Refused::Failed)? {
                     // Judged again with everything held, for a change of the
                     // life made without the tree.
@@ -543,10 +763,9 @@ impl PathGate {
                         _tree: tree,
                         keys,
                         gate: Arc::clone(self),
+                        generation,
                         #[cfg(test)]
                         op,
-                        #[cfg(test)]
-                        generation,
                         #[cfg(test)]
                         _held: detector::Held::acquire(depth, op),
                     }));
@@ -622,6 +841,12 @@ impl PathGate {
     pub(crate) fn test_advance_generation(&self) {
         self.life().generation += 1;
     }
+
+    /// Close the gate to ordinary admissions as a root fence does, without
+    /// its tree and in the generation it is in.
+    pub(crate) fn test_close(&self) {
+        self.life().open = false;
+    }
 }
 
 /// What an admission holds: the tree lock shared and its keys, until its last
@@ -636,10 +861,10 @@ struct Holding {
     /// The paths of the keys held, sorted.
     keys: Vec<String>,
     gate: Arc<PathGate>,
+    /// The generation the lease was admitted in.
+    generation: u64,
     #[cfg(test)]
     op: Op,
-    #[cfg(test)]
-    generation: u64,
     #[cfg(test)]
     _held: detector::Held,
 }
@@ -1020,7 +1245,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_fence_over_a_key_refuses_on_a_paced_retry_until_the_deadline() {
         let gate = PathGate::enabled();
-        assert!(gate.fences().try_raise(&keys(&["notes"])));
+        assert!(gate.fences().try_raise(&keys(&["notes"])).is_some());
         let attempts = AtomicUsize::new(0);
         let plan = || {
             let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1584,12 +1809,19 @@ mod tests {
         }
     }
 
-    /// A fake claim: the fence at `notes`, lowered when it drops.
-    struct Claimed(Arc<Fences>);
+    /// A fake claim: the fence at `notes` and its owner, lowered when it
+    /// drops.
+    struct Claimed(Arc<Fences>, FenceOwner);
 
     impl Drop for Claimed {
         fn drop(&mut self) {
             self.0.lower(&keys(&["notes"]));
+        }
+    }
+
+    impl OwnedFences for Claimed {
+        fn owner(&self) -> FenceOwner {
+            self.1
         }
     }
 
@@ -1604,7 +1836,7 @@ mod tests {
             Ok(gate
                 .fences()
                 .try_raise(&keys(&["notes"]))
-                .then(|| Claimed(Arc::clone(gate.fences()))))
+                .map(|owner| Claimed(Arc::clone(gate.fences()), owner)))
         }
     }
 
@@ -1749,5 +1981,816 @@ mod tests {
         .await;
         assert!(matches!(answer, Err(Refused::Failed("no claim"))));
         assert!(holds_nothing(&gate), "a claim that fails");
+    }
+
+    /// The inventory of a mutation of `notes` that holds a path outside the
+    /// prefix by its exact key alone.
+    const WITH_EXACT: &[&str] = &["elsewhere.md", "notes", "notes/a.md"];
+
+    /// A fenced value of the tenant's claims may drop on any thread and be
+    /// shared with the work that re-enters it.
+    const _: fn() = || {
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<Fenced<crate::doc_sessions::Claim>>();
+    };
+
+    /// The re-entry of a fenced value of the tenant's claims may move between
+    /// the runtime's threads while it waits. Checked by the compiler, never
+    /// run.
+    const _: fn(&Fenced<crate::doc_sessions::Claim>) = |fenced| {
+        fn send<T: Send>(_: T) {}
+        send(fenced.reenter(Op::Move, None));
+    };
+
+    /// A mutation of `notes` over the inventory `planned`, admitted at
+    /// `gate` in an operation of its own and turned into its fenced state.
+    async fn turned(gate: &Arc<PathGate>, planned: &[&str]) -> Fenced<Claimed> {
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(planned)], &calls),
+            claim(gate, &claims),
+        ))
+        .await
+        .expect("fixture: the mutation is admitted")
+        .into_fenced()
+    }
+
+    /// Whether `gate` holds neither the tree nor a key: all a fenced value
+    /// lets go of.
+    fn holds_no_lease(gate: &PathGate) -> bool {
+        gate.test_keys_in_use() == 0 && gate.test_tree_free()
+    }
+
+    /// Each raise that succeeds answers an owner of its own. A fence covers
+    /// its paths for anyone, and is another owner's to every owner but its
+    /// own. A refused raise answers None and raises nothing, an empty one
+    /// raises nothing and answers an owner, and a lowered fence covers
+    /// nothing. No owner is given twice.
+    #[test]
+    fn each_raise_answers_an_owner_of_its_own_and_its_fences_are_told_apart() {
+        let fences = Fences::default();
+        let notes = fences.try_raise(&keys(&["notes"])).expect("a free prefix");
+        let drafts = fences
+            .try_raise(&keys(&["drafts"]))
+            .expect("a disjoint prefix");
+        let empty = fences.try_raise(&[]).expect("an empty raise");
+        assert_eq!(
+            (notes != drafts, empty != notes && empty != drafts),
+            (true, true),
+            "(the two raises' owners differ, the empty raise's differs from both)"
+        );
+        assert_eq!(
+            (
+                fences.covers("notes/a.md"),
+                fences.covers("drafts/b.md"),
+                fences.covered_by_another("notes/a.md", notes),
+                fences.covered_by_another("notes/a.md", drafts),
+                fences.covered_by_another("drafts/b.md", drafts),
+                fences.covered_by_another("drafts/b.md", notes),
+                fences.covered_by_another("other.md", empty),
+            ),
+            (true, true, false, true, false, true, false),
+            "(notes/a.md covered, drafts/b.md covered, notes/a.md another's to its owner, to \
+             drafts' owner, drafts/b.md another's to its owner, to notes' owner, a path under \
+             no fence another's)"
+        );
+        let refused = fences.try_raise(&keys(&["free", "notes/a"]));
+        assert_eq!(
+            (refused, fences.covers("free")),
+            (None, false),
+            "(a raise beside one under a raised fence, its free prefix raised)"
+        );
+        fences.lower(&keys(&["notes"]));
+        assert_eq!(
+            (
+                fences.covers("notes/a.md"),
+                fences.covered_by_another("notes/a.md", drafts),
+                fences.covers("drafts/b.md"),
+            ),
+            (false, false, true),
+            "(the lowered fence's path covered, another's to drafts' owner, the other fence's \
+             path covered)"
+        );
+        let again = fences
+            .try_raise(&keys(&["notes"]))
+            .expect("a lowered prefix is free");
+        assert!(
+            ![notes, drafts, empty].contains(&again),
+            "an owner is never given twice"
+        );
+    }
+
+    /// A mutation turned into its fenced state lets its share of the lease
+    /// go and keeps its claim: the tree is free, no key is in use and its
+    /// prefix is still fenced, until the value drops and no fence is left.
+    /// A share of the lease kept past the turn keeps the keys and the tree
+    /// until it drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_mutation_holds_its_fences_alone_until_it_drops() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        assert_eq!(
+            (
+                gate.test_tree_free(),
+                gate.test_keys_in_use(),
+                gate.fences().covers("notes"),
+                gate.fences().covers("notes/new.md"),
+            ),
+            (true, 0, true, true),
+            "(the tree free, the keys in use, the prefix fenced, a path under it fenced) once \
+             turned"
+        );
+        drop(fenced);
+        assert!(holds_nothing(&gate), "the value lets its fence go");
+
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let admitted = top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(PLANNED)], &calls),
+            claim(&gate, &claims),
+        ))
+        .await
+        .expect("admitted");
+        let share = admitted.lease.share();
+        let fenced = admitted.into_fenced();
+        let kept = (
+            gate.test_tree_free(),
+            gate.test_users("notes"),
+            gate.test_users("notes/a.md"),
+            gate.fences().covers("notes/a.md"),
+        );
+        drop(share);
+        let let_go = (
+            gate.test_tree_free(),
+            gate.test_keys_in_use(),
+            gate.fences().covers("notes/a.md"),
+        );
+        drop(fenced);
+        assert_eq!(
+            (kept, let_go, holds_nothing(&gate)),
+            ((false, 1, 1, true), (true, 0, true), true),
+            "((the tree free, each key's users, the prefix fenced) while a share is kept, (the \
+             tree free, the keys in use, the prefix fenced) once it drops, nothing held once the \
+             value drops)"
+        );
+    }
+
+    /// A turned mutation's owner re-enters at once, in one attempt: its
+    /// lease holds exactly the sealed keys, taken in order, one user each,
+    /// and the tree shared, which no writer takes while it lives and an
+    /// unrelated key's admission shares at once. Dropped, the lease leaves
+    /// the tree free, no key in use and the fence raised, and the owner
+    /// re-enters again.
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_mutation_reenters_its_sealed_keys_at_once() {
+        let gate = PathGate::enabled();
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let fenced = top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(ADDED)], &calls),
+            claim(&gate, &claims),
+        ))
+        .await
+        .expect("admitted")
+        .into_fenced();
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let lease = top_level(fenced.reenter(Op::Move, None))
+            .await
+            .expect("its own fences pass");
+        let reentered = (
+            start.elapsed(),
+            gate.test_attempts() - before,
+            (lease.op(), lease.generation()),
+            ADDED
+                .iter()
+                .map(|key| gate.test_users(key))
+                .collect::<Vec<_>>(),
+            gate.test_keys_in_use(),
+            gate.test_tree_free(),
+        );
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        assert_eq!(
+            (reentered, lease.keys(), (beside, asked.elapsed())),
+            (
+                (
+                    Duration::ZERO,
+                    1,
+                    (Op::Move, 0),
+                    vec![1; ADDED.len()],
+                    ADDED.len(),
+                    false
+                ),
+                ADDED.to_vec(),
+                (Ok(()), Duration::ZERO)
+            ),
+            "((the time, the attempts, (the op, the generation), each sealed key's users, the \
+             keys in use, the tree free) of the re-entry, the keys in the order taken, (an \
+             unrelated key beside it, the time))"
+        );
+        drop(lease);
+        let dropped = (holds_no_lease(&gate), gate.fences().covers("notes/c.md"));
+        let again = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+        drop(fenced);
+        assert_eq!(
+            (dropped, again, holds_nothing(&gate)),
+            ((true, true), Ok(()), true),
+            "((no lease held, the prefix fenced) once the lease drops, a second re-entry, \
+             nothing held once the value drops)"
+        );
+    }
+
+    /// While a mutation is turned its fences refuse every other entrant: an
+    /// admission under its prefix answers busy at the admission's deadline
+    /// after a paced number of attempts, a try answers None, and a second
+    /// mutation of keys under the prefix answers busy, refused at its look at
+    /// the fences over its keys and so never asking its claim, none of them
+    /// holding anything after it, and the fence stays raised.
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_mutations_fences_refuse_every_other_entrant() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let admitted = top_level(gate.admit(Op::Write, keys(&["notes/a.md"]), None))
+            .await
+            .map(drop);
+        let made = gate.test_attempts() - before;
+        let admit = (admitted, start.elapsed(), holds_no_lease(&gate));
+
+        let tried = top_level(async { gate.try_admit(Op::Flush, "notes/a.md") })
+            .await
+            .map(drop);
+        let tried = (tried, holds_no_lease(&gate));
+
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let start = Instant::now();
+        let second = top_level(gate.admit_mutation(
+            Op::Delete,
+            None,
+            inventory(&[Ok(CHANGED)], &calls),
+            claim(&gate, &claims),
+        ))
+        .await;
+        let second = (
+            matches!(second, Err(Refused::Busy)),
+            start.elapsed(),
+            claims.load(Ordering::SeqCst),
+            holds_no_lease(&gate),
+        );
+
+        assert_eq!(
+            (admit, tried, second, gate.fences().covers("notes/a.md")),
+            (
+                (Err(Busy), ADMISSION_WAIT, true),
+                (None, true),
+                (true, ADMISSION_WAIT, 0, true),
+                true
+            ),
+            "((the answer, the time, nothing held) of an admission under the prefix, (the \
+             answer, nothing held) of a try, (busy, the time, its claims asked, nothing held) \
+             of a second mutation, the prefix still fenced)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+        drop(fenced);
+        assert!(holds_nothing(&gate));
+    }
+
+    /// A fence of another owner over one of a turned mutation's sealed keys,
+    /// here a path it holds by its exact key outside its prefix, refuses the
+    /// owner's re-entry at each attempt, paced until its deadline: busy,
+    /// holding nothing, its own fence still raised. With that fence lowered
+    /// the owner re-enters at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_reentry_meets_another_owners_fence_over_a_sealed_key_until_its_deadline() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, WITH_EXACT).await;
+        let elsewhere = keys(&["elsewhere.md"]);
+        gate.fences()
+            .try_raise(&elsewhere)
+            .expect("fixture: another owner's fence");
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let answer = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+        let made = gate.test_attempts() - before;
+        assert_eq!(
+            (
+                answer,
+                start.elapsed(),
+                holds_no_lease(&gate),
+                gate.fences().covers("notes/a.md"),
+            ),
+            (Err(Busy), ADMISSION_WAIT, true, true),
+            "(the answer, the time, nothing held, its own fence raised)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+
+        gate.fences().lower(&elsewhere);
+        let start = Instant::now();
+        let lease = top_level(fenced.reenter(Op::Move, None))
+            .await
+            .expect("admitted once the other fence is lowered");
+        assert_eq!(
+            (start.elapsed(), lease.keys()),
+            (Duration::ZERO, WITH_EXACT.to_vec()),
+            "(the time, the keys held)"
+        );
+    }
+
+    /// A re-entry is one admission with one deadline: a sealed key held past
+    /// it answers busy at the admission's wait, nothing held; an earlier
+    /// cutoff ends it at the cutoff; a cutoff not in the future answers busy
+    /// before any attempt; and a tree held by another answers busy at the
+    /// deadline with no key taken. The fence stays raised throughout.
+    #[tokio::test(start_paused = true)]
+    async fn a_reentry_is_bounded_by_its_deadline_or_its_callers_cutoff() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+
+        let held = gate.test_hold_key("notes/a.md").await;
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let answer = tokio::time::timeout(
+            ADMISSION_WAIT * 5,
+            top_level(fenced.reenter(Op::Move, None)),
+        )
+        .await
+        .expect("the re-entry ends at its own deadline")
+        .map(drop);
+        let past_the_deadline = (
+            answer,
+            start.elapsed(),
+            gate.test_attempts() - before,
+            gate.test_users("notes"),
+            gate.test_tree_free(),
+        );
+        let start = Instant::now();
+        let cutoff = start + Duration::from_millis(250);
+        let answer = top_level(fenced.reenter(Op::Move, Some(cutoff)))
+            .await
+            .map(drop);
+        let at_the_cutoff = (answer, start.elapsed());
+        drop(held);
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let mut answers = Vec::new();
+        for cutoff in [start, start - RETRY_PACE] {
+            answers.push(
+                top_level(fenced.reenter(Op::Move, Some(cutoff)))
+                    .await
+                    .map(drop),
+            );
+        }
+        let passed = (
+            answers,
+            gate.test_attempts() - before,
+            start.elapsed(),
+            holds_no_lease(&gate),
+        );
+
+        let tree = gate.test_hold_tree().await;
+        let start = Instant::now();
+        let answer = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+        let tree_held = (answer, start.elapsed(), gate.test_keys_in_use());
+        drop(tree);
+
+        assert_eq!(
+            (
+                past_the_deadline,
+                at_the_cutoff,
+                passed,
+                tree_held,
+                holds_no_lease(&gate),
+                gate.fences().covers("notes/a.md"),
+            ),
+            (
+                (Err(Busy), ADMISSION_WAIT, 1, 0, true),
+                (Err(Busy), Duration::from_millis(250)),
+                (vec![Err(Busy), Err(Busy)], 0, Duration::ZERO, true),
+                (Err(Busy), ADMISSION_WAIT, 0),
+                true,
+                true,
+            ),
+            "((the answer, the time, the attempts, the users of the key taken first, the tree \
+             free) with a sealed key held, (the answer, the time) at an earlier cutoff, (the \
+             answers, the attempts, the time, nothing held) at cutoffs not in the future, (the \
+             answer, the time, the keys in use) with the tree held, nothing held after, the \
+             fence raised)"
+        );
+    }
+
+    /// A re-entry is made in its fenced value's generation alone. Begun in a
+    /// new one, or with the gate closed to its operation, it answers busy at
+    /// once, before any attempt and holding nothing, and the fence stays
+    /// raised until the value drops. One whose generation changes while it
+    /// waits for the tree is refused as soon as it holds the tree, before it
+    /// waits for a sealed key another holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_reentry_outside_its_values_generation_is_busy_at_once() {
+        let mut at_its_start = Vec::new();
+        for change in ["a new generation", "the gate closed"] {
+            let gate = PathGate::enabled();
+            let fenced = turned(&gate, PLANNED).await;
+            if change == "a new generation" {
+                gate.test_advance_generation();
+            } else {
+                gate.test_close();
+            }
+            let (start, before) = (Instant::now(), gate.test_attempts());
+            let answer = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+            let refused = (
+                answer,
+                start.elapsed(),
+                gate.test_attempts() - before,
+                holds_no_lease(&gate),
+                gate.fences().covers("notes/a.md"),
+            );
+            drop(fenced);
+            at_its_start.push((change, refused, gate.fences().is_empty()));
+        }
+
+        let gate = PathGate::enabled();
+        let fenced = Arc::new(turned(&gate, PLANNED).await);
+        let tree = gate.test_hold_tree().await;
+        let key = gate.test_hold_key("notes/a.md").await;
+        let before = gate.test_attempts();
+        let reentering = tokio::spawn(top_level({
+            let fenced = Arc::clone(&fenced);
+            async move { fenced.reenter(Op::Move, None).await.map(drop) }
+        }));
+        for _ in 0..10_000 {
+            if gate.test_attempts() > before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            gate.test_attempts() > before,
+            "fixture: the re-entry waits for the tree"
+        );
+        gate.test_advance_generation();
+        let start = Instant::now();
+        drop(tree);
+        let answer = reentering.await.unwrap();
+        let waited = (
+            answer,
+            start.elapsed(),
+            gate.test_users("notes"),
+            gate.test_tree_free(),
+        );
+        drop(key);
+
+        let refused = (Err(Busy), Duration::ZERO, 0, true, true);
+        assert_eq!(
+            (at_its_start, waited),
+            (
+                vec![
+                    ("a new generation", refused, true),
+                    ("the gate closed", refused, true)
+                ],
+                (Err(Busy), Duration::ZERO, 0, true)
+            ),
+            "([(the change, (the answer, the time, the attempts, no lease held, the fence \
+             raised), no fence once the value drops)], (the answer, the time from the tree's \
+             release, the users of the key before the held one, the tree free) of one whose \
+             generation changed while it waited for the tree)"
+        );
+    }
+
+    /// The root fence is not had beside a raised fence: beside a turned
+    /// mutation, which holds no tree, it lets the tree go at each try and
+    /// answers busy at its deadline after a paced number of attempts, the
+    /// tree free after it, while a shared admission is admitted at once
+    /// meanwhile. Once the value drops the root fence is had at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_root_fence_is_not_had_beside_a_raised_fence() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let fencing = tokio::spawn(top_level({
+            let gate = Arc::clone(&gate);
+            async move { gate.fence(None).await.map(drop) }
+        }));
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        let asked = Instant::now();
+        let beside = top_level(gate.admit(Op::Read, keys(&["other.md"]), None))
+            .await
+            .map(drop);
+        let beside = (beside, asked.elapsed());
+        let answer = fencing.await.unwrap();
+        let made = gate.test_attempts() - before - 1;
+        assert_eq!(
+            (
+                answer,
+                start.elapsed(),
+                beside,
+                gate.test_tree_free(),
+                gate.fences().covers("notes/a.md"),
+            ),
+            (
+                Err(Busy),
+                ADMISSION_WAIT,
+                (Ok(()), Duration::ZERO),
+                true,
+                true
+            ),
+            "(the root fence's answer, its time, (a shared admission meanwhile, its time), the \
+             tree free, the prefix fenced)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+
+        drop(fenced);
+        let start = Instant::now();
+        let root = top_level(gate.fence(None)).await.map(drop);
+        assert_eq!(
+            (root, start.elapsed()),
+            (Ok(()), Duration::ZERO),
+            "(the root fence, its time) once the value drops"
+        );
+    }
+
+    /// A re-entry counts in its operation as every admission that waits. An
+    /// operation that holds only its fenced value is admitted to an
+    /// unrelated key and re-enters; a second re-entry while the first one's
+    /// lease is held fails as a nested admission; once that lease drops on
+    /// a thread of its own the operation re-enters again. A re-entry with
+    /// no operation scope fails as an admission with none.
+    #[tokio::test(start_paused = true)]
+    async fn a_reentry_counts_in_its_operation_as_every_admission_that_waits() {
+        let gate = PathGate::enabled();
+        let fenced = top_level(async {
+            let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let fenced = Arc::new(
+                gate.admit_mutation(
+                    Op::Move,
+                    None,
+                    inventory(&[Ok(PLANNED)], &calls),
+                    claim(&gate, &claims),
+                )
+                .await
+                .expect("admitted")
+                .into_fenced(),
+            );
+            let other = gate.admit(Op::Read, keys(&["other.md"]), None).await;
+            assert!(
+                other.is_ok(),
+                "an operation that holds only its fenced value is admitted elsewhere"
+            );
+            drop(other);
+            let first = fenced
+                .reenter(Op::Move, None)
+                .await
+                .expect("an operation that holds only its fenced value re-enters");
+            let second = tokio::spawn(carry({
+                let fenced = Arc::clone(&fenced);
+                async move { fenced.reenter(Op::Move, None).await.map(drop) }
+            }));
+            let failed = second
+                .await
+                .expect_err("a second re-entry beside the first one's lease fails");
+            assert!(
+                panic_text(failed).contains("admission in an operation that holds a lease"),
+                "fails as a nested admission"
+            );
+            std::thread::spawn(move || drop(first)).join().unwrap();
+            let again = fenced.reenter(Op::Move, None).await;
+            assert!(
+                again.is_ok(),
+                "re-enters once the first one's lease has dropped"
+            );
+            drop(again);
+            fenced
+        })
+        .await;
+
+        let unscoped = tokio::spawn({
+            let fenced = Arc::clone(&fenced);
+            async move { fenced.reenter(Op::Move, None).await.map(drop) }
+        });
+        let failed = unscoped
+            .await
+            .expect_err("a re-entry with no operation scope fails");
+        assert!(
+            panic_text(failed).contains("ran with no operation scope"),
+            "fails as an admission with none does"
+        );
+    }
+
+    /// A fenced value dropped on a thread of its own lowers its fences
+    /// there: nothing is left held, and its prefix is admitted again.
+    #[tokio::test(start_paused = true)]
+    async fn a_fenced_value_dropped_on_another_thread_lowers_its_fences() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        std::thread::spawn(move || drop(fenced)).join().unwrap();
+        assert!(holds_nothing(&gate), "its fence goes with it");
+        assert!(
+            top_level(gate.admit(Op::Write, keys(&["notes/a.md"]), None))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A mutation asked for as lifecycle work is refused at once, in a gate
+    /// never opened and in an open one: busy before any attempt, its
+    /// inventory and its claim never asked, no fence raised and nothing
+    /// held.
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_asked_for_as_lifecycle_work_is_refused_at_once() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for open in [false, true] {
+            for op in [Op::Close, Op::Recover] {
+                let gate = if open {
+                    PathGate::enabled()
+                } else {
+                    PathGate::new()
+                };
+                let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let (start, before) = (Instant::now(), gate.test_attempts());
+                let answer = top_level(gate.admit_mutation(
+                    op,
+                    None,
+                    inventory(&[Ok(PLANNED)], &calls),
+                    claim(&gate, &claims),
+                ))
+                .await;
+                seen.push((
+                    open,
+                    op,
+                    matches!(answer, Err(Refused::Busy)),
+                    start.elapsed(),
+                    gate.test_attempts() - before,
+                    calls.load(Ordering::SeqCst),
+                    claims.load(Ordering::SeqCst),
+                    holds_nothing(&gate),
+                ));
+                expected.push((open, op, true, Duration::ZERO, 0, 0, 0, true));
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "(the gate open, the operation, busy, the time, the attempts, the inventories \
+             taken, the claims asked, nothing held)"
+        );
+    }
+
+    /// A turn keeps the generation its lease was admitted in: a mutation
+    /// admitted once a root fence closed and opened the gate into a new
+    /// generation re-enters at once, in that generation.
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_mutation_reenters_in_the_generation_it_was_admitted_in() {
+        let gate = PathGate::enabled();
+        let root = top_level(gate.fence(None)).await.expect("a free tree");
+        root.close();
+        root.open();
+        drop(root);
+        let fenced = turned(&gate, PLANNED).await;
+        let start = Instant::now();
+        let reentered = top_level(fenced.reenter(Op::Move, None))
+            .await
+            .map(|lease| lease.generation());
+        assert_eq!(
+            (gate.test_generation(), reentered, start.elapsed()),
+            (1, Ok(1), Duration::ZERO),
+            "(the gate's generation, the re-entered lease's generation, the time)"
+        );
+    }
+
+    /// An admission of several keys is refused by a fence over any one of
+    /// them: beside a free key, a fenced one answers busy at the admission's
+    /// deadline after a paced number of attempts, holding nothing after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_over_one_of_several_keys_refuses_the_admission() {
+        let gate = PathGate::enabled();
+        let notes = keys(&["notes"]);
+        gate.fences()
+            .try_raise(&notes)
+            .expect("fixture: a raised fence");
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let answer = top_level(gate.admit(Op::Move, keys(&["free.md", "notes/a.md"]), None))
+            .await
+            .map(drop);
+        let made = gate.test_attempts() - before;
+        assert_eq!(
+            (answer, start.elapsed(), holds_no_lease(&gate)),
+            (Err(Busy), ADMISSION_WAIT, true),
+            "(the answer, the time, nothing held)"
+        );
+        assert!((2..=101).contains(&made), "{made} attempts in a second");
+        gate.fences().lower(&notes);
+        assert!(
+            top_level(gate.admit(Op::Move, keys(&["free.md", "notes/a.md"]), None))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A root fence that waits beside a raised fence is had by the same call
+    /// at its next try once the fence is lowered, not at its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_fence_is_had_at_its_next_try_once_the_fence_beside_it_is_lowered() {
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let start = Instant::now();
+        let fencing = tokio::spawn(top_level({
+            let gate = Arc::clone(&gate);
+            async move { gate.fence(None).await.map(drop) }
+        }));
+        tokio::time::sleep(RETRY_PACE * 3 + RETRY_PACE / 2).await;
+        drop(fenced);
+        let answer = fencing.await.unwrap();
+        assert_eq!(
+            (answer, start.elapsed()),
+            (Ok(()), RETRY_PACE * 4),
+            "(the root fence's answer, its time)"
+        );
+    }
+
+    /// A fake claim over no prefix: an owner, and no fence.
+    struct Unclaimed(FenceOwner);
+
+    impl OwnedFences for Unclaimed {
+        fn owner(&self) -> FenceOwner {
+            self.0
+        }
+    }
+
+    /// The inventory of a mutation of no prefix and no key.
+    const NOTHING: &[&str] = &[];
+
+    /// A mutation of no prefix and no key, turned, raises no fence. Its
+    /// re-entry holds the tree and no key until its lease drops, a root
+    /// fence is had beside it at once, and once that root fence closed and
+    /// opened the gate into a new generation, the value's re-entry answers
+    /// busy at once, before any attempt, while a new mutation is admitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_turned_mutation_of_no_prefix_holds_back_nothing() {
+        let gate = PathGate::enabled();
+        let calls = AtomicUsize::new(0);
+        let fenced = top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(NOTHING)], &calls),
+            |_: &[String]| Ok(gate.fences().try_raise(&[]).map(Unclaimed)),
+        ))
+        .await
+        .expect("admitted")
+        .into_fenced();
+        let turned = (
+            gate.test_tree_free(),
+            gate.test_keys_in_use(),
+            gate.fences().is_empty(),
+        );
+
+        let start = Instant::now();
+        let lease = top_level(fenced.reenter(Op::Move, None))
+            .await
+            .expect("re-entered");
+        let reentered = (start.elapsed(), lease.keys().len(), gate.test_tree_free());
+        drop(lease);
+        let let_go = gate.test_tree_free();
+
+        let start = Instant::now();
+        let root = top_level(gate.fence(None))
+            .await
+            .expect("a root fence beside the value");
+        let had = start.elapsed();
+        root.close();
+        root.open();
+        drop(root);
+
+        let (start, before) = (Instant::now(), gate.test_attempts());
+        let answer = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+        let left_behind = (answer, start.elapsed(), gate.test_attempts() - before);
+        let claims = AtomicUsize::new(0);
+        let admitted = top_level(gate.admit_mutation(
+            Op::Move,
+            None,
+            inventory(&[Ok(PLANNED)], &calls),
+            claim(&gate, &claims),
+        ))
+        .await
+        .is_ok();
+
+        assert_eq!(
+            (turned, reentered, let_go, had, left_behind, admitted),
+            (
+                (true, 0, true),
+                (Duration::ZERO, 0, false),
+                true,
+                Duration::ZERO,
+                (Err(Busy), Duration::ZERO, 0),
+                true
+            ),
+            "((the tree free, the keys in use, no fence) once turned, (the time, the keys held, \
+             the tree free) of the re-entry, the tree free once its lease drops, the time to a \
+             root fence beside the value, (the answer, the time, the attempts) of a re-entry in \
+             a new generation, a new mutation admitted)"
+        );
     }
 }
