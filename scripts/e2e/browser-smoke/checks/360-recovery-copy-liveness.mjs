@@ -39,6 +39,33 @@
 // cannot be launched a second time leaves the leg unread, and the check skips
 // after the secure legs pass.
 //
+// The legs above are the classic control: `chan.docsync=0` opts each load out
+// of live sync, so its tabs keep a whole-text copy and save by PUT. The
+// replica leg runs the same story on default pages, where each eligible tab
+// is a replica that sends its edits as numbered pushes on its document
+// socket. Both pages load through a relay (`lib/doc-hold-proxy.mjs`), one
+// origin for both. The relay holds the `push` the writer sends and drops
+// every `updates` or `snapshot` the server sends the writer, so the writer's
+// edit stays unsent and an outside write never rebases its text. The held
+// push is dropped once the copy has been read: the writer redials its quiet
+// socket after four seconds, the server ends the old socket when the same
+// client attaches again, and a frame still held there could be neither
+// released nor dropped. The writer's resume answers on the later sockets are
+// dropped for the same reason, so it never goes live again and never sends
+// the edit. The writer's copy must be a protected full replica copy (`kind:
+// "replica"`, its key its id alone, `copy.clientId` that id, the queue over
+// `synced` giving the writer's text). The reader is a replica too: an outside
+// write reaches it live, with no changed-on-disk banner and no Reload. Its
+// open, that write, and its tab's close and reopen must offer nothing and
+// leave the writer's copy as it was: key, id, history, generation, lock, text
+// and queue. A load that could not take a copy's lock may still resume it if
+// the lock frees within ten seconds of that load (the late grant); the writer
+// is closed after that window, measured from the reader's reopened socket, so
+// the reader offers the copy instead. Restore must land as one built edit
+// sent by push: with the reader's answers held, its stored copy queues a
+// built entry, the push is on the wire, and the file ends holding the
+// writer's text. No PUT of the file is ever sent.
+//
 // A reader's own save is not a leg: a tab writes and removes only the copies
 // of its own copy id, so the reader's edits and saves never reach the
 // writer's key. The unit suites cover that.
@@ -48,13 +75,17 @@
 // writer is open" assertion fails; with a reader's clean transition removing
 // every copy of its path, the kept assertion fails after the reader's Reload:
 // the writer's key is gone, or the writer has written it again at another
-// generation.
+// generation. A page whose default tab is not a replica (one from before
+// replicas were the default) fails the replica leg where the writer's copy
+// is not a full replica copy.
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import puppeteer from "puppeteer-core";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import { waitFor } from "../lib/drafts.mjs";
+import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
+import { maskTokens } from "../lib/token-mask.mjs";
 
 const RUN = Date.now().toString(36);
 const EDITOR = ".editor-tab.active";
@@ -344,6 +375,374 @@ async function lookedFirstLeg(ctx, result) {
   }
 }
 
+const C2S = "client->server";
+const S2C = "server->client";
+/// How long after a load that could not take a copy's lock a grant of that
+/// lock still resumes the copy there (`LATE_GRANT_MS` in
+/// `state/recoveryOffers.svelte.ts`). The replica leg closes the writer past
+/// it, with a margin, so the reader offers the copy.
+const LATE_GRANT_MS = 10_000;
+const LATE_GRANT_MARGIN_MS = 1_500;
+
+/// `text` with one CodeMirror change set (`ChangeSet.toJSON`) applied: a
+/// number keeps that many units, `[n, ...lines]` replaces `n` units with the
+/// lines joined by newlines. Throws on a set that does not cover `text`.
+export function applyChangeJson(text, json) {
+  if (!Array.isArray(json)) throw new Error(`a change set that is not an array: ${JSON.stringify(json)}`);
+  let pos = 0;
+  let out = "";
+  for (const part of json) {
+    if (Number.isSafeInteger(part) && part >= 0) {
+      out += text.slice(pos, pos + part);
+      pos += part;
+    } else if (Array.isArray(part) && Number.isSafeInteger(part[0]) && part.slice(1).every((line) => typeof line === "string")) {
+      out += part.slice(1).join("\n");
+      pos += part[0];
+    } else {
+      throw new Error(`a change set section the check cannot read: ${JSON.stringify(part)}`);
+    }
+  }
+  if (pos !== text.length) throw new Error(`a change set over ${pos} units applied to a text of ${text.length}`);
+  return out;
+}
+
+/// The text a stored copy holds: a text copy's `text`; a replica copy's
+/// queue applied in order over its synced text, or its own `text` where it
+/// stores no synced text.
+export function copyText(copy) {
+  if (copy?.kind === "text") return copy.text;
+  const r = copy?.copy;
+  if (copy?.kind !== "replica" || !r) throw new Error(`not a text or replica copy: ${JSON.stringify(copy)}`);
+  if (typeof r.synced !== "string") {
+    if (typeof r.text !== "string") throw new Error("a replica copy with neither synced text nor text");
+    return r.text;
+  }
+  let text = r.synced;
+  for (const entry of r.queue ?? []) text = applyChangeJson(text, entry.changes);
+  return text;
+}
+
+/// Why `copy` is not a whole format-2 replica copy, or null. A replica copy
+/// is stored by the page that holds its allocator: `copy.clientId` is the
+/// key's id, and its queue numbers its unconfirmed edits over the synced
+/// text it was based on.
+function replicaCopyProblem(copy) {
+  if (!copy) return "no copy";
+  if (copy.format !== 2 || copy.kind !== "replica") return `not a format-2 replica copy (format ${copy.format}, kind ${copy.kind})`;
+  for (const field of ["key", "id", "history", "root", "part"]) {
+    if (typeof copy[field] !== "string") return `its ${field} is not a string`;
+  }
+  if (!Number.isSafeInteger(copy.gen) || typeof copy.lock !== "boolean") return "its gen or lock is missing";
+  const r = copy.copy;
+  if (r?.format !== 2) return `its replica is not format 2: ${JSON.stringify(r?.format)}`;
+  if (r.clientId !== copy.id) return `its replica's client ${JSON.stringify(r.clientId)} is not the key's id ${JSON.stringify(copy.id)}`;
+  if (!Array.isArray(r.queue)) return "its replica has no queue";
+  try {
+    copyText(copy);
+  } catch (error) {
+    return error.message;
+  }
+  return null;
+}
+
+/// Throws unless `copy` is a protected full replica copy: `lock: true`, kept
+/// under its id alone, its queue naming at least one edit.
+export function assertReplicaForm(copy, label) {
+  let problem = replicaCopyProblem(copy);
+  if (!problem && copy.lock !== true) problem = `lock is ${copy.lock}`;
+  if (!problem && copy.key !== copyKeyOf(copy)) problem = `stored under ${copy.key}, not ${copyKeyOf(copy)}`;
+  if (!problem && copy.copy.queue.length === 0) problem = "its queue is empty";
+  if (problem) throw new Error(`${label} is not a protected replica copy: ${problem}: ${JSON.stringify(copy)}`);
+}
+
+/// What a kept replica copy must still hold, each compared with the
+/// writer's copy: its envelope fields, its text, and its queue by
+/// `{client, seq}`.
+function replicaKeptView(copy) {
+  return {
+    ...Object.fromEntries(KEPT_FIELDS.filter((f) => f !== "text").map((f) => [f, copy[f]])),
+    text: copyText(copy),
+    queue: copy.copy.queue.map(({ client, seq }) => ({ client, seq })),
+  };
+}
+
+/// Throws unless `copy`, read after a reader's step, is the writer's
+/// replica copy as it was written.
+export function assertReplicaKept(copy, writerCopy, label) {
+  const problem = replicaCopyProblem(copy);
+  if (problem) throw new Error(`${label}: the writer's replica copy did not survive (${problem}): ${JSON.stringify(copy)}`);
+  const now = replicaKeptView(copy);
+  const then = replicaKeptView(writerCopy);
+  const moved = Object.keys(then).filter((f) => JSON.stringify(now[f]) !== JSON.stringify(then[f]));
+  if (moved.length) {
+    throw new Error(`${label}: the writer's replica copy changed (${moved.join(", ")}): ${JSON.stringify({ now, then })}`);
+  }
+}
+
+/// Every recovery copy of `doc` in the page's origin, current or not, as
+/// stored values with their keys.
+async function readAllCopies(page, doc) {
+  const stored = await page.evaluate((prefix) => {
+    const pairs = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix)) pairs.push([key, localStorage.getItem(key)]);
+    }
+    return pairs;
+  }, RECOVERY_PREFIX);
+  const copies = [];
+  for (const [key, raw] of stored) {
+    try {
+      const value = JSON.parse(raw ?? "null");
+      if (value?.format === 2 && value.draft === false && value.part === doc) copies.push({ ...value, key });
+    } catch { /* Not a copy. */ }
+  }
+  return copies;
+}
+
+/// The hub probe's snapshot, or null when the page shows none.
+function readHubs(page) {
+  return page.evaluate(() => globalThis.__chanReplicaProbe?.hubs() ?? null);
+}
+
+/// The text of every banner the active editor shows.
+function readBanners(page) {
+  return page.evaluate((selector) => [...document.querySelectorAll(`${selector} .recovery-banner`)]
+    .map((b) => b.textContent?.replace(/\s+/g, " ").trim() ?? ""), EDITOR);
+}
+
+/// Insert `text` at the end of the editor's first line as one edit, so it
+/// travels as one push.
+async function insertAtEndOfFirstLine(page, text) {
+  await page.bringToFront();
+  await page.evaluate((selector) => {
+    const view = document.querySelector(`${selector} .cm-content`)?.cmTile?.root?.view;
+    if (!view) throw new Error("editor view unavailable");
+    view.dispatch({ selection: { anchor: view.state.doc.line(1).to } });
+    view.focus();
+  }, EDITOR);
+  await sleep(150);
+  const cdp = await page.createCDPSession();
+  try {
+    await cdp.send("Input.insertText", { text });
+  } finally {
+    await cdp.detach();
+  }
+}
+
+/// The window a relay trace's request URL names (`w`), or null.
+function windowOfUrl(url) {
+  try {
+    return new URL(url, "http://relay.invalid").searchParams.get("w");
+  } catch {
+    return null;
+  }
+}
+
+/// A default page (no opt-out) on its own window id, loaded through the
+/// relay at `url`, with `doc` open.
+async function openReplicaPage(newPage, url, windowId, doc) {
+  const page = await newPage();
+  await page.setViewport({ width: 1280, height: 800 });
+  const at = new URL(url);
+  at.searchParams.set("w", windowId);
+  await page.goto(at.href, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.waitForSelector(".pane .editor-wrap", { timeout: 30_000 });
+  await showFiles(page);
+  await openFileTab(page, doc);
+  return page;
+}
+
+async function replicaLeg(ctx, result) {
+  const doc = `recovery-replica-${RUN}.md`;
+  const file = join(ctx.workspaceDir, doc);
+  const seed = `recovery replica ${RUN}\n\nsecond line\n`;
+  const marker = `R${RUN}`;
+  const writerText = `recovery replica ${RUN} ${marker}\n\nsecond line\n`;
+  const peerText = `recovery replica peer ${RUN}\n\nsecond line\n`;
+  writeFileSync(file, seed);
+  const writerId = `recovery-replica-writer-${RUN}`;
+  const readerId = `recovery-replica-reader-${RUN}`;
+  const out = (result.replica = { doc });
+  const proxy = await startDocHoldProxy({ targetUrl: `${new URL(ctx.serverUrl).origin}/`, deadlineMs: 120_000 });
+  const relayUrl = new URL(ctx.serverUrl);
+  relayUrl.port = new URL(proxy.url).port;
+  // A socket's window, from the URL the relay recorded when it connected.
+  const windows = new Map();
+  const windowOf = (connection) => {
+    if (!windows.has(connection)) {
+      const entry = proxy.trace().find((e) => e.event === "connection" && e.connection === connection);
+      if (!entry) return null;
+      windows.set(connection, windowOfUrl(entry.url));
+    }
+    return windows.get(connection);
+  };
+  const socketsOf = (w) => proxy.trace().filter((e) => e.event === "connection" && e.path === doc && windowOfUrl(e.url) === w);
+  const framesOf = (w, direction, types, after = 0) => proxy.trace().filter((e) => e.event === "frame" && e.seq > after &&
+    e.path === doc && e.direction === direction && types.includes(e.type) && windowOf(e.connection) === w);
+  const lastSeq = () => proxy.trace().at(-1)?.seq ?? 0;
+  proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
+  const newPage = () => ctx.browser.newPage();
+  let writer = null;
+  let reader = null;
+  let writerPush = null;
+  let failed = true;
+  try {
+    writer = await openReplicaPage(newPage, relayUrl.href, writerId, doc);
+    await waitFor("the replica writer's document", 30_000, async () => (await readEditor(writer)) === seed || null);
+    await waitFor("the replica writer's attach answered", 15_000, () => framesOf(writerId, S2C, ["snapshot", "updates"]).length || null);
+    out.writerHubs = await readHubs(writer);
+
+    // From here the writer's edits stay on the page: its push is held, and
+    // every text the server sends it is dropped.
+    writerPush = proxy.armFrame({
+      id: "writer-push-held", path: doc, direction: C2S, type: "push", count: Infinity,
+      match: (_, meta) => windowOf(meta.connection) === writerId,
+    });
+    const writerDeaf = proxy.armFrame({
+      id: "writer-text-dropped", path: doc, direction: S2C, action: "drop", count: Infinity,
+      match: (frame, meta) => windowOf(meta.connection) === writerId && (frame?.type === "updates" || frame?.type === "snapshot"),
+    });
+    await insertAtEndOfFirstLine(writer, ` ${marker}`);
+    await waitFor("the writer's marker in its editor", 10_000, async () => (await readEditor(writer)) === writerText || null);
+    await writerPush.waitForHeld(1, 15_000).catch((error) => {
+      throw new Error(`the writer's push was not held: ${error.message}`);
+    });
+    let last = null;
+    const writerCopy = await waitFor("the writer's protected copy of its text", 15_000, async () => {
+      last = (await readAllCopies(writer, doc)).filter((c) => c.lock === true);
+      return last.find((c) => {
+        try {
+          return copyText(c) === writerText;
+        } catch {
+          return false;
+        }
+      }) ?? null;
+    }).catch((error) => {
+      throw new Error(`${error.message}; last read ${JSON.stringify(last)}`);
+    });
+    // The contract's copy form for a replica: on a page whose tab is no
+    // replica this is a whole-text copy, and the leg fails here.
+    assertReplicaForm(writerCopy, "the writer's copy");
+    out.writerCopy = {
+      kind: writerCopy.kind, gen: writerCopy.gen, lock: writerCopy.lock, base: writerCopy.copy.base,
+      queue: writerCopy.copy.queue.map(({ client, seq, built }) => ({ client, seq, built: built ?? false })),
+    };
+    // The copy was taken with the push held. It is dropped now, before the
+    // writer's first redial can end the socket that holds it.
+    out.writerPushesDropped = writerPush.dropHeld();
+    if (out.writerPushesDropped !== 1) throw new Error(`the relay held ${out.writerPushesDropped} of the writer's pushes, not one`);
+
+    reader = await openReplicaPage(newPage, relayUrl.href, readerId, doc);
+    await waitFor("the replica reader's document", 30_000, async () => (await readEditor(reader)) === seed || null);
+    await assertNoOffer(reader, "replica open");
+    assertReplicaKept(await readCopy(reader, doc), writerCopy, "replica open");
+
+    // An outside write reaches the reader live: no changed-on-disk banner.
+    const beforeWrite = lastSeq();
+    writeFileSync(file, peerText);
+    const banners = [];
+    await waitFor("the outside write live in the reader", 15_000, async () => {
+      const shown = await readBanners(reader);
+      if (shown.length) banners.push(...shown);
+      return (await readEditor(reader)) === peerText || null;
+    });
+    await sleep(1_500);
+    banners.push(...(await readBanners(reader)));
+    if (banners.length) throw new Error(`the replica reader showed a banner for the outside write: ${JSON.stringify(banners)}`);
+    const readerUpdates = framesOf(readerId, S2C, ["updates"], beforeWrite).length;
+    if (readerUpdates < 1) throw new Error("the outside write did not reach the reader as an update on its socket");
+    const writerNow = await readEditor(writer);
+    if (writerNow !== writerText) throw new Error(`the writer's text moved under the outside write: ${JSON.stringify(writerNow)}`);
+    if (writerDeaf.hits < 1) throw new Error("the server sent the writer no text to drop after the outside write");
+    out.outsideWrite = { readerUpdates, writerDropped: writerDeaf.hits };
+    await assertNoOffer(reader, "replica outside write");
+    assertReplicaKept(await readCopy(reader, doc), writerCopy, "replica outside write");
+
+    await reader.evaluate(() => window.dispatchEvent(new CustomEvent("chan:command", { detail: { name: "app.tab.close" } })));
+    await waitFor("the replica reader's tab closed", 15_000, async () => (await readEditor(reader)) === null || null);
+    assertReplicaKept(await readCopy(reader, doc), writerCopy, "replica tab close");
+    const socketsBefore = socketsOf(readerId).length;
+    await openFileTab(reader, doc);
+    await waitFor("the replica reader's reopened document", 30_000, async () => (await readEditor(reader)) === peerText || null);
+    await waitFor("the reopened reader's socket", 15_000, () => socketsOf(readerId).length > socketsBefore || null);
+    const reopenedAt = Date.now();
+    await assertNoOffer(reader, "replica reopen");
+    assertReplicaKept(await readCopy(reader, doc), writerCopy, "replica reopen");
+    await ctx.shot("360-replica-reader-while-writer-open", reader);
+
+    // The late-grant window is timed from the reopened load's sweep, which
+    // ends before its socket dials.
+    const due = reopenedAt + LATE_GRANT_MS + LATE_GRANT_MARGIN_MS;
+    if (Date.now() < due) await sleep(due - Date.now());
+    out.writerClosedAfterReopenMs = Date.now() - reopenedAt;
+    out.writerSockets = socketsOf(writerId).length;
+    out.writerPushes = framesOf(writerId, C2S, ["push"]).length;
+    out.syncRequests = proxy.syncCount(doc);
+    // The writer never went live again, so it never sent its edit again.
+    if (out.writerPushes !== 1) throw new Error(`the writer sent ${out.writerPushes} pushes, not one`);
+    assertReplicaKept(await readCopy(reader, doc), writerCopy, "replica before the writer closed");
+    await writer.close({ runBeforeUnload: false });
+
+    const offer = await waitFor("the replica reader's offer once the writer closed", 15_000, () => readOffer(reader));
+    await ctx.shot("360-replica-reader-after-writer-closed", reader);
+    if (!offer.includes(EARLIER_LOAD)) throw new Error(`the replica offer does not name an earlier page load: ${JSON.stringify(offer)}`);
+    out.offer = offer;
+
+    // The reader's answers are held from here, so the restored edit stays
+    // queued while its copy is read.
+    const readerAnswer = proxy.armFrame({
+      id: "reader-answer-held", path: doc, direction: S2C, count: 1,
+      match: (frame, meta) => windowOf(meta.connection) === readerId && (frame?.type === "updates" || frame?.type === "push-ok"),
+    });
+    const beforeRestore = lastSeq();
+    await clickBannerButton(reader, RESTORE);
+    await waitFor("the restored text in the reader", 15_000, async () => (await readEditor(reader)) === writerText || null);
+    await waitFor("the reader's push of the restored text", 10_000, () => framesOf(readerId, C2S, ["push"], beforeRestore).length || null);
+    await readerAnswer.waitForHeld(1, 3_000).catch((error) => {
+      throw new Error(`the server did not answer the reader's push: ${error.message}`);
+    });
+    let readerCopies = null;
+    const built = await waitFor("the reader's copy queueing the restore as a built edit", 2_500, async () => {
+      readerCopies = await readAllCopies(reader, doc);
+      return readerCopies.find((c) => c.kind === "replica" && c.history !== writerCopy.history &&
+        c.copy?.queue?.some((entry) => entry.built === true)) ?? null;
+    }).catch((error) => {
+      throw new Error(`${error.message}; the reader's copies ${JSON.stringify(readerCopies)}`);
+    }).finally(() => readerAnswer.release());
+    out.restore = {
+      pushes: framesOf(readerId, C2S, ["push"], beforeRestore).length,
+      builtQueue: built.copy.queue.map(({ client, seq, built: b }) => ({ client, seq, built: b ?? false })),
+    };
+    await waitFor("the restored text in the file", 20_000, () => readFileSync(file, "utf8") === writerText || null)
+      .catch((error) => { throw new Error(`${error.message}; the file reads ${JSON.stringify(readFileSync(file, "utf8"))}`); });
+    const settled = await waitFor("the reader's hub saved", 20_000, async () => {
+      const hubs = await readHubs(reader);
+      const hub = hubs?.find((h) => h.text === writerText);
+      return hub && hub.queue.length === 0 && hub.pump?.reading?.status === "saved" ? hub : null;
+    });
+    out.readerHub = { queue: settled.queue, status: settled.pump.reading.status };
+    out.puts = proxy.putCount(doc);
+    if (out.puts !== 0) throw new Error(`the replica pages sent ${out.puts} PUT of the file`);
+    out.arms = proxy.verifyArms();
+    proxy.assertClean();
+    failed = false;
+  } finally {
+    if (failed) {
+      const trace = maskTokens(proxy.dumpTrace());
+      out.traceTail = JSON.parse(trace).slice(-80);
+      try {
+        out.traceFile = `360-replica-trace-${RUN}.json`;
+        writeFileSync(join(ctx.outDir, out.traceFile), trace);
+      } catch { /* The details hold its tail. */ }
+    }
+    writerPush?.dropHeld();
+    await writer?.close({ runBeforeUnload: false }).catch(() => {});
+    await reader?.close({ runBeforeUnload: false }).catch(() => {});
+    await proxy.close().catch(() => {});
+  }
+}
+
 async function insecureLeg(ctx, result) {
   const executablePath = ctx.browser.browser().process()?.spawnfile ?? process.env.CHROME_BIN;
   if (!executablePath) return "no Chrome executable to launch a second browser";
@@ -409,6 +808,7 @@ export default {
     try {
       await secureLegs(ctx, result);
       await lookedFirstLeg(ctx, result);
+      await replicaLeg(ctx, result);
       const unavailable = await insecureLeg(ctx, result);
       if (unavailable) {
         result.insecureLeg = { unavailable };
