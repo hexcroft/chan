@@ -3368,18 +3368,37 @@ impl RootedFs {
         to_rel: &std::path::Path,
         to: &str,
     ) -> Result<()> {
-        use crate::no_replace::{publish, taken_child, was_lost_after_create, PrivateStage};
+        use crate::no_replace::{publish, PrivateStage};
 
         #[cfg(test)]
         copy_window::open();
-        match publish(&self.dir(), PrivateStage::claimed(staged), to_rel) {
+        let published = publish(&self.dir(), PrivateStage::claimed(staged), to_rel);
+        self.copy_publication_answer(published, std::path::Path::new(""), to)
+    }
+
+    /// What a copy answers for its publication `published`
+    /// ([`publish_copy`](Self::publish_copy)), the destination `to` given
+    /// relative to the folder `base` names (`""` for the root): a taken name
+    /// is `PathAlreadyExists` for `to`, or for the child of `to` a directory
+    /// install found taken, and a file the publication created and lost
+    /// before it was proved is the write conflict naming the modification
+    /// time of what has the name `to` now, if anything does.
+    fn copy_publication_answer(
+        &self,
+        published: std::io::Result<()>,
+        base: &std::path::Path,
+        to: &str,
+    ) -> Result<()> {
+        use crate::no_replace::{taken_child, was_lost_after_create};
+
+        match published {
             Ok(()) => Ok(()),
             Err(error) if was_lost_after_create(&error) => Err(ChanError::WriteConflict {
                 current_mtime_ns: self.stat(to).ok().and_then(|stat| stat.mtime_ns),
             }),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(ChanError::PathAlreadyExists(match taken_child(&error) {
-                    Some(child) => fs_ops::rel_path_text(child),
+                    Some(child) => fs_ops::rel_path_text(&base.join(child)),
                     None => to.to_string(),
                 }))
             }
@@ -3558,17 +3577,7 @@ impl RootedFs {
     pub(crate) fn copy_file_stream(&self, from: &str, to: &str) -> Result<()> {
         let mut reader = self.read_bytes_bounded(from)?;
         self.write_atomic_stream(to, AtomicWriteKind::Bytes, |sink| {
-            if reader.stat().size > sink.limit() {
-                return Err(ChanError::WriteTooLarge {
-                    kind: "bytes",
-                    size: reader.stat().size,
-                    limit: sink.limit(),
-                });
-            }
-            for chunk in reader.by_ref() {
-                sink.write_chunk(&chunk?)?;
-            }
-            Ok(())
+            feed_copied_bytes(&mut reader, sink, &mut |_| Ok(()))
         })?;
         Ok(())
     }
@@ -3607,31 +3616,13 @@ impl RootedFs {
         let read = self.dir().read_dir(src_rel).map_err(ChanError::from)?;
         for entry in read {
             let entry = entry.map_err(ChanError::from)?;
-            let name = entry.file_name();
-            if fs_ops::is_atomic_write_temp_name(&name.to_string_lossy()) {
+            let Some((name, is_dir)) = self.copied_entry(src_rel, &entry)? else {
                 continue;
-            }
-            let name_str = name.to_str().ok_or_else(|| {
-                ChanError::Io(format!(
-                    "source tree under {} contains a non-UTF-8 name",
-                    src_rel.display()
-                ))
-            })?;
-            // Skip VCS / app control dirs: never duplicate them.
-            if matches!(name_str, ".chan" | ".git" | ".hg") {
-                continue;
-            }
-            let ft = entry.file_type().map_err(ChanError::from)?;
+            };
             let child_src = src_rel.join(&name);
             let child_dst = dst_rel.join(&name);
-            let child_dst_canon = format!("{dst_canon}/{name_str}");
-            if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
-                return Err(ChanError::SpecialFile {
-                    kind: describe_cap_file_kind(&ft).to_string(),
-                    path: self.root_path.join(&child_src),
-                });
-            }
-            if ft.is_dir() {
+            let child_dst_canon = format!("{dst_canon}/{name}");
+            if is_dir {
                 self.dir()
                     .create_dir_all(&child_dst)
                     .map_err(ChanError::from)?;
@@ -3642,6 +3633,540 @@ impl RootedFs {
             }
         }
         Ok(())
+    }
+
+    /// The entry `entry` of the source folder `src_rel` as a copy takes it:
+    /// `None` where the copy leaves it out ([`skipped_by_copy`]), else its
+    /// name and whether it is a folder. A name that is not UTF-8, and an
+    /// entry that is neither a regular file nor a folder, are refused.
+    fn copied_entry(
+        &self,
+        src_rel: &std::path::Path,
+        entry: &cap_std::fs::DirEntry,
+    ) -> Result<Option<(String, bool)>> {
+        let name = entry.file_name();
+        if skipped_by_copy(&name) {
+            return Ok(None);
+        }
+        let name_str = name.to_str().ok_or_else(|| {
+            ChanError::Io(format!(
+                "source tree under {} contains a non-UTF-8 name",
+                src_rel.display()
+            ))
+        })?;
+        let ft = entry.file_type().map_err(ChanError::from)?;
+        if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
+            return Err(ChanError::SpecialFile {
+                kind: describe_cap_file_kind(&ft).to_string(),
+                path: self.root_path.join(src_rel.join(&name)),
+            });
+        }
+        Ok(Some((name_str.to_owned(), ft.is_dir())))
+    }
+
+    /// What a staged copy of `from` will read ([`CopySource`]), by a look
+    /// that reads no byte and follows no final link: a regular file with its
+    /// identity and the marks a write moves, or a folder by its identity. A
+    /// symlink or a special file is refused as [`copy`](Self::copy) refuses
+    /// it, and a missing source is `NotFound`.
+    pub(crate) fn copy_source(&self, from: &str) -> Result<CopySource> {
+        use crate::file_identity::{dir_at, file_at};
+
+        let from_rel = self.rel(from)?;
+        let dir = self.dir();
+        let meta = dir.symlink_metadata(&from_rel).map_err(ChanError::from)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || !(file_type.is_dir() || file_type.is_file()) {
+            return Err(ChanError::SpecialFile {
+                kind: describe_cap_file_kind(&file_type).to_string(),
+                path: self.root_path.join(&from_rel),
+            });
+        }
+        let (parent, leaf) = parent_of(&dir, &from_rel)?;
+        let entry = if file_type.is_file() {
+            file_at(&parent, leaf).map(|file| file.map(SourceEntry::File))
+        } else {
+            dir_at(&parent, leaf).map(|node| node.map(SourceEntry::Folder))
+        }
+        .map_err(|error| map_cap_err(error, &from_rel))?;
+        // Another kind of entry took the name between the two looks.
+        let entry = entry.ok_or_else(copy_changed)?;
+        Ok(CopySource {
+            path: fs_ops::rel_path_text(&from_rel),
+            entry,
+        })
+    }
+
+    /// The folder `dir` names, `""` for the root, opened once to stage
+    /// copies into ([`CopyFolder`]): the root is checked, and the folder is
+    /// resolved as [`existing_folder`] resolves a destination's folder, a
+    /// symlink inside the root to a directory followed. A folder missing on
+    /// the way, the folder itself included, is `NotFound` naming it
+    /// (`not found: <folder>`), with nothing made; anything else on the way
+    /// that is not a folder answers what [`missing_folders_of`] answers for
+    /// it.
+    pub(crate) fn copy_folder(&self, dir: &str) -> Result<CopyFolder> {
+        self.ensure_root_available()?;
+        let root = self.dir();
+        let (handle, rel) = match self.rel(dir) {
+            Ok(folder) => (
+                open_folder_on_the_way(&root, &folder, &folder)?,
+                fs_ops::rel_path_text(&folder),
+            ),
+            Err(ChanError::PathEmpty) => (
+                root.try_clone()
+                    .map_err(|error| map_cap_err(error, std::path::Path::new("")))?,
+                String::new(),
+            ),
+            Err(error) => return Err(error),
+        };
+        Ok(CopyFolder {
+            dir: Arc::new(handle),
+            rel,
+        })
+    }
+
+    /// Copy what `source` recorded to `to` in a stage of its own, made in
+    /// `folder`, which must be the folder that holds `to`'s name, and seal
+    /// it, publishing nothing ([`StagedCopy`]). A `to` whose name another
+    /// folder holds is [`ChanError::PathEscape`] before anything is read or
+    /// made. The checks then come in [`copy`](Self::copy)'s order: a
+    /// destination inside the source is refused; the source must still be
+    /// what `source` recorded (a file the same and unwritten, by the handle
+    /// its bytes are read through; a folder the same, by the handle its
+    /// walk lists), else the copy changed ([`copy_changed`]); `to` must be
+    /// free; a folder's tree is preflighted
+    /// ([`preflight_tree`](Self::preflight_tree)). The root is checked, and
+    /// the stage is made through `folder`'s handle, which no stage copy opens
+    /// again, by one exclusive `mkdir` under the hidden name
+    /// [`temp_sibling_name`](Self::temp_sibling_name) gives; the staged copy
+    /// keeps a clone of that handle. Nothing else is made outside the stage.
+    ///
+    /// Each file goes through the bounded reader into an atomic temporary
+    /// in its stage folder under the budget and UTF-8 policy of `copy`, the
+    /// final path naming it in a refusal. `cancelled` is asked before each
+    /// file and with each chunk; a yes ends the copy as
+    /// [`ChanError::Cancelled`]. Each source file's identity and marks are
+    /// read from its open handle before its first byte and again once its
+    /// read ends, however it ends, and a difference is the copy changed (a
+    /// write that shortened the file included). Each staged file is read
+    /// back whole through a handle of its own and compared with the SHA-256
+    /// taken as it streamed: another is an `Io` error naming the file.
+    /// Every folder of the stage is synced once what it holds is made, an
+    /// empty one too. The seal is two manifests: the stage as
+    /// [`crate::no_replace::scan`] reads it, and the source as it was read.
+    /// A failure removes the stage before it answers, a removal that fails
+    /// folded into the error.
+    pub(crate) fn stage_copy(
+        &self,
+        source: &CopySource,
+        folder: &CopyFolder,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedCopy> {
+        let from_rel = self.rel(&source.path)?;
+        let to_rel = self.rel(to)?;
+        if !folder.holds(&to_rel) {
+            return Err(ChanError::PathEscape);
+        }
+        self.ensure_destination_outside_source(&source.path, to)?;
+        let opened = self.open_recorded_source(source, &from_rel)?;
+        self.ensure_copy_destination_absent(to, &to_rel)?;
+        if matches!(opened, OpenedSource::Folder { .. }) {
+            self.preflight_tree(&source.path, true)?;
+        }
+        self.ensure_root_available()?;
+        let to_canon = canonical_posix(to);
+        let to_leaf = to_rel
+            .file_name()
+            .ok_or(ChanError::PathEmpty)?
+            .to_os_string();
+        let stage_name = self.temp_sibling_name(&to_canon)?;
+        let stage_leaf = std::path::Path::new(&stage_name)
+            .file_name()
+            .ok_or(ChanError::PathEmpty)?
+            .to_os_string();
+        folder
+            .dir
+            .create_dir(&stage_leaf)
+            .map_err(|error| map_cap_err(error, std::path::Path::new(&stage_name)))?;
+        let stage = HeldStage {
+            folder: Arc::clone(&folder.dir),
+            leaf: stage_leaf,
+            name: stage_name,
+            armed: true,
+        };
+        let file = matches!(opened, OpenedSource::File(_));
+        let filled = self
+            .fill_stage(&stage, opened, &from_rel, &to_canon, cancelled)
+            .and_then(|(read, created)| {
+                let sealed = crate::no_replace::scan(&stage.folder, &stage.leaf)
+                    .map_err(|error| map_cap_err(error, std::path::Path::new(&stage.name)))?;
+                Ok((read, created, sealed))
+            });
+        match filled {
+            Ok((read, created, sealed)) => Ok(StagedCopy {
+                stage,
+                to: to_canon,
+                to_leaf,
+                file,
+                sealed,
+                source_path: source.path.clone(),
+                source: read,
+                created,
+            }),
+            Err(error) => Err(stage.discard(error)),
+        }
+    }
+
+    /// Open the source `source` recorded as a staged copy reads it, only
+    /// while it is still what was recorded: a file, through the bounded
+    /// reader, whose handle is the recorded file, unwritten; a folder,
+    /// opened from its parent without following a link, whose handle is the
+    /// recorded folder. Anything else at the name, nothing included, is the
+    /// copy changed.
+    fn open_recorded_source(
+        &self,
+        source: &CopySource,
+        from_rel: &std::path::Path,
+    ) -> Result<OpenedSource> {
+        match source.entry {
+            SourceEntry::File(recorded) => {
+                let file = self.open_copied_file(&source.path)?;
+                if !recorded.same_file_unwritten(&file.before) {
+                    return Err(copy_changed());
+                }
+                Ok(OpenedSource::File(file))
+            }
+            SourceEntry::Folder(node) => {
+                let dir = self.dir();
+                let (parent, leaf) = parent_of(&dir, from_rel).map_err(changed_if_gone)?;
+                match crate::file_identity::open_dir_at(&parent, leaf, node)
+                    .map_err(|error| map_cap_err(error, from_rel))?
+                {
+                    Some(dir) => Ok(OpenedSource::Folder { dir, node }),
+                    None => Err(copy_changed()),
+                }
+            }
+        }
+    }
+
+    /// Open the source file `path` through the bounded reader, as a copy
+    /// reads it, and read the identity and marks of its handle before any
+    /// byte is: a file gone, or no longer a regular file, is the copy
+    /// changed.
+    fn open_copied_file(&self, path: &str) -> Result<CopiedFile> {
+        let reader = self.read_bytes_bounded(path).map_err(changed_if_gone)?;
+        let held = reader
+            .file
+            .as_ref()
+            .ok_or_else(|| ChanError::Io(format!("the bounded read of {path} holds no file")))?
+            .try_clone()
+            .map_err(ChanError::from)?
+            .into_std();
+        let before = crate::file_identity::file_of_handle(&held)
+            .map_err(ChanError::from)?
+            .ok_or_else(copy_changed)?;
+        Ok(CopiedFile {
+            path: path.to_owned(),
+            reader,
+            held,
+            before,
+        })
+    }
+
+    /// Copy the opened source into `stage`, sync every folder of the stage
+    /// once what it holds is made, and answer the source as it was read and
+    /// the final paths of the files the copy makes, sorted.
+    fn fill_stage(
+        &self,
+        stage: &HeldStage,
+        opened: OpenedSource,
+        from_rel: &std::path::Path,
+        to_canon: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(SourceManifest, Vec<String>)> {
+        let top = stage
+            .folder
+            .open_dir(&stage.leaf)
+            .map_err(|error| map_cap_err(error, std::path::Path::new(&stage.name)))?;
+        let mut read = SourceManifest::default();
+        let mut created = Vec::new();
+        match opened {
+            OpenedSource::File(file) => {
+                if cancelled() {
+                    return Err(ChanError::Cancelled);
+                }
+                let id = self.stage_file(file, &top, to_canon, cancelled)?;
+                read.0
+                    .insert(std::path::PathBuf::new(), SourceEntry::File(id));
+                created.push(to_canon.to_string());
+            }
+            OpenedSource::Folder { dir, node } => {
+                read.0
+                    .insert(std::path::PathBuf::new(), SourceEntry::Folder(node));
+                let mut walk = StageWalk {
+                    read: &mut read,
+                    created: &mut created,
+                    cancelled,
+                };
+                self.stage_tree(
+                    &dir,
+                    from_rel,
+                    std::path::Path::new(""),
+                    &top,
+                    to_canon,
+                    &mut walk,
+                )?;
+            }
+        }
+        fs_ops::sync_dir_observed(&top)?;
+        created.sort();
+        Ok((read, created))
+    }
+
+    /// Copy what the source folder `src` (the folder `below` names under the
+    /// source `from_rel`) holds into the stage folder `stage`, as
+    /// [`copy_subtree`](Self::copy_subtree) takes its entries
+    /// ([`copied_entry`](Self::copied_entry)): each folder by an exclusive
+    /// `mkdir` in `stage`, filled, then synced; each file by
+    /// [`stage_file`](Self::stage_file). Each folder is opened from its
+    /// parent's handle without following a link, as the folder the look at
+    /// its name found, else the copy changed.
+    fn stage_tree(
+        &self,
+        src: &cap_std::fs::Dir,
+        from_rel: &std::path::Path,
+        below: &std::path::Path,
+        stage: &cap_std::fs::Dir,
+        dst_canon: &str,
+        walk: &mut StageWalk<'_>,
+    ) -> Result<()> {
+        use crate::file_identity::{dir_at, open_dir_at};
+
+        let src_rel = from_rel.join(below);
+        let entries = src
+            .entries()
+            .map_err(|error| map_cap_err(error, &src_rel))?;
+        for entry in entries {
+            let entry = entry.map_err(ChanError::from)?;
+            let Some((name, is_dir)) = self.copied_entry(&src_rel, &entry)? else {
+                continue;
+            };
+            let leaf = std::ffi::OsStr::new(&name);
+            let child_below = below.join(&name);
+            let child_canon = format!("{dst_canon}/{name}");
+            let child_rel = src_rel.join(&name);
+            if is_dir {
+                let node = present(dir_at(src, leaf))
+                    .map_err(|error| map_cap_err(error, &child_rel))?
+                    .flatten()
+                    .ok_or_else(copy_changed)?;
+                let child_src = open_dir_at(src, leaf, node)
+                    .map_err(|error| map_cap_err(error, &child_rel))?
+                    .ok_or_else(copy_changed)?;
+                walk.read
+                    .0
+                    .insert(child_below.clone(), SourceEntry::Folder(node));
+                stage
+                    .create_dir(leaf)
+                    .map_err(|error| map_cap_err(error, &child_rel))?;
+                let child_stage = stage
+                    .open_dir(leaf)
+                    .map_err(|error| map_cap_err(error, &child_rel))?;
+                self.stage_tree(
+                    &child_src,
+                    from_rel,
+                    &child_below,
+                    &child_stage,
+                    &child_canon,
+                    walk,
+                )?;
+                fs_ops::sync_dir_observed(&child_stage)?;
+            } else {
+                if (walk.cancelled)() {
+                    return Err(ChanError::Cancelled);
+                }
+                let file = self.open_copied_file(&fs_ops::rel_path_text(&child_rel))?;
+                let id = self.stage_file(file, stage, &child_canon, walk.cancelled)?;
+                walk.read.0.insert(child_below, SourceEntry::File(id));
+                walk.created.push(child_canon);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy the opened source file `file` into the stage folder `folder`
+    /// under the last name of `dst_canon`, the file's final path, which the
+    /// budget, the UTF-8 policy and a refusal go by: through the bounded
+    /// reader into an atomic temporary made in `folder`, synced and named
+    /// there, which syncs `folder` ([`write_atomic_stream_into`]). The file's
+    /// handle must have the identity and marks once the read ends, however
+    /// it ends, that it had before the first byte, else the copy changed;
+    /// then the staged file is read back ([`read_back`]). Answers the
+    /// identity the source was read with.
+    ///
+    /// [`write_atomic_stream_into`]: Self::write_atomic_stream_into
+    fn stage_file(
+        &self,
+        file: CopiedFile,
+        folder: &cap_std::fs::Dir,
+        dst_canon: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::file_identity::FileId> {
+        use sha2::{Digest, Sha256};
+
+        let CopiedFile {
+            path,
+            mut reader,
+            held,
+            before,
+        } = file;
+        let leaf = std::path::Path::new(dst_canon)
+            .file_name()
+            .ok_or(ChanError::PathEmpty)?;
+        let mut digest = Sha256::new();
+        // The stage is this copy's alone, so nothing can take its folder's
+        // place: the folder's handle is the whole check.
+        self.write_atomic_stream_into(
+            folder,
+            || true,
+            dst_canon,
+            AtomicWriteKind::Bytes,
+            |sink| {
+                #[cfg(any(test, feature = "test-hooks"))]
+                staged_copy_hooks::run(
+                    staged_copy_hooks::Point::Reading,
+                    &self.root_path.join(&path),
+                );
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                let _ = &path;
+                let fed = feed_copied_bytes(&mut reader, sink, &mut |chunk| {
+                    if cancelled() {
+                        return Err(ChanError::Cancelled);
+                    }
+                    digest.update(chunk);
+                    Ok(())
+                });
+                // Compared whatever the feed answered: a write that shortened
+                // the file ends the read with the read's own error first.
+                let after = crate::file_identity::file_of_handle(&held).map_err(ChanError::from)?;
+                if after != Some(before) {
+                    return Err(copy_changed());
+                }
+                fed
+            },
+        )
+        .map_err(|failure| failure.error)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        staged_copy_hooks::run(
+            staged_copy_hooks::Point::Readback,
+            &self.root_path.join(dst_canon),
+        );
+        read_back(folder, leaf, dst_canon, &digest.finalize())?;
+        Ok(before)
+    }
+
+    /// Publish `staged` at its destination without replacing anything, in
+    /// this order: the root is checked; the folder `staged` was made in must
+    /// be the folder its destination's path names now
+    /// ([`fs_ops::named_folder`]), else the copy changed and nothing is
+    /// published or made; the stage, read again, must equal its sealed
+    /// manifest, and the source, read again, the manifest it was read with
+    /// (a file added, removed, replaced or written under a copied folder
+    /// counts), else the copy changed; then the stage takes the
+    /// destination's name through the folder's handle
+    /// ([`crate::no_replace::publish`]), answered as
+    /// [`publish_copy`](Self::publish_copy) answers; then the folder that
+    /// holds the name is synced, for a file and a tree alike, and the root
+    /// is checked again. A publication that fails drops `staged`, which
+    /// removes the stage before the answer; one that succeeds leaves nothing
+    /// of the stage.
+    pub(crate) fn publish_staged_copy(&self, staged: StagedCopy) -> Result<CopyOutcome> {
+        use crate::no_replace::{publish, PrivateStage};
+
+        self.ensure_root_available()?;
+        let to_rel = self.rel(&staged.to)?;
+        if fs_ops::named_folder(&self.dir(), &to_rel, &staged.stage.folder)?.is_none() {
+            return Err(copy_changed());
+        }
+        if !staged.stage_is_sealed()? {
+            return Err(copy_changed());
+        }
+        if self.read_copy_source(&staged.source_path)?.as_ref() != Some(&staged.source) {
+            return Err(copy_changed());
+        }
+        let StagedCopy {
+            mut stage,
+            to,
+            to_leaf,
+            file,
+            created,
+            ..
+        } = staged;
+        let entry = if file {
+            std::path::Path::new(&stage.leaf).join(&to_leaf)
+        } else {
+            std::path::PathBuf::from(&stage.leaf)
+        };
+        let published = publish(
+            &stage.folder,
+            PrivateStage::claimed(&entry),
+            std::path::Path::new(&to_leaf),
+        );
+        let base = to_rel.parent().unwrap_or(std::path::Path::new(""));
+        self.copy_publication_answer(published, base, &to)?;
+        stage.published(file);
+        #[cfg(any(test, feature = "test-hooks"))]
+        staged_copy_hooks::run(staged_copy_hooks::Point::Named, &self.root_path.join(&to));
+        fs_ops::sync_dir_observed(&stage.folder)?;
+        self.ensure_root_available()?;
+        Ok(CopyOutcome { created })
+    }
+
+    /// The source at `path` now, read as a staged copy reads it
+    /// ([`SourceManifest`]), with no byte read: `None` where it is not a
+    /// source a copy takes whole, gone, a symlink or a special file, or a
+    /// folder that holds one, or where an entry went between a listing and
+    /// its look. A name that is not UTF-8 is read like any other, so the
+    /// manifest holds it and differs from every sealed one, since a staging
+    /// refuses such a name.
+    fn read_copy_source(&self, path: &str) -> Result<Option<SourceManifest>> {
+        use crate::file_identity::{dir_at, file_at, open_dir_at};
+
+        let from_rel = self.rel(path)?;
+        let leaf = from_rel.file_name().ok_or(ChanError::PathEmpty)?;
+        let looked = |error| map_cap_err(error, &from_rel);
+        let dir = self.dir();
+        let parent = match from_rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => present(dir.open_dir(parent)),
+            None => dir.try_clone().map(Some),
+        }
+        .map_err(looked)?;
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let mut read = SourceManifest::default();
+        if let Some(file) = present(file_at(&parent, leaf)).map_err(looked)?.flatten() {
+            read.0
+                .insert(std::path::PathBuf::new(), SourceEntry::File(file));
+            return Ok(Some(read));
+        }
+        let Some(node) = present(dir_at(&parent, leaf)).map_err(looked)?.flatten() else {
+            return Ok(None);
+        };
+        let Some(folder) = present(open_dir_at(&parent, leaf, node))
+            .map_err(looked)?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        read.0
+            .insert(std::path::PathBuf::new(), SourceEntry::Folder(node));
+        Ok(
+            read_source_tree(&folder, &from_rel, std::path::Path::new(""), &mut read)?
+                .then_some(read),
+        )
     }
 
     /// Finder-style collision-free destination name for pasting `name`
@@ -3811,16 +4336,433 @@ impl CopyStage<'_> {
     /// its stage behind says so.
     pub(crate) fn discard(mut self, error: ChanError) -> ChanError {
         self.armed = false;
-        let stage = &self.name;
-        let Err(cleanup) = self.fs.remove_tree(stage) else {
-            return error;
-        };
-        let message = format!("{error}; failed to remove temporary copy {stage}: {cleanup}");
-        if matches!(error, ChanError::NotFound(_)) || matches!(cleanup, ChanError::NotFound(_)) {
-            ChanError::NotFound(message)
-        } else {
-            ChanError::Io(message)
+        match self.fs.remove_tree(&self.name) {
+            Ok(()) => error,
+            Err(cleanup) => fold_stage_cleanup(error, &self.name, cleanup),
         }
+    }
+}
+
+/// `error`, the failure of a copy, with `cleanup`, the failure to remove its
+/// stage `stage`, folded in, so a failed copy that leaves its stage behind
+/// says so: `NotFound` where either is one, `Io` otherwise.
+fn fold_stage_cleanup(error: ChanError, stage: &str, cleanup: ChanError) -> ChanError {
+    let message = format!("{error}; failed to remove temporary copy {stage}: {cleanup}");
+    if matches!(error, ChanError::NotFound(_)) || matches!(cleanup, ChanError::NotFound(_)) {
+        ChanError::NotFound(message)
+    } else {
+        ChanError::Io(message)
+    }
+}
+
+/// Whether a copy leaves the entry `name` of a source folder out: a
+/// reserved write temporary, or a VCS or app control folder, which a copy
+/// never duplicates.
+fn skipped_by_copy(name: &std::ffi::OsStr) -> bool {
+    fs_ops::is_atomic_write_temp_name(&name.to_string_lossy())
+        || matches!(name.to_str(), Some(".chan" | ".git" | ".hg"))
+}
+
+/// Feed `sink` every chunk `reader` streams, `each` seeing each chunk
+/// before the sink takes it: a source over the sink's budget is refused
+/// before any chunk is read.
+fn feed_copied_bytes(
+    reader: &mut BoundedFileReader,
+    sink: &mut dyn AtomicWriteSink,
+    each: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if reader.stat().size > sink.limit() {
+        return Err(ChanError::WriteTooLarge {
+            kind: "bytes",
+            size: reader.stat().size,
+            limit: sink.limit(),
+        });
+    }
+    for chunk in reader.by_ref() {
+        let chunk = chunk?;
+        each(&chunk)?;
+        sink.write_chunk(&chunk)?;
+    }
+    Ok(())
+}
+
+/// The answer of a staged copy whose source or stage is no longer what it
+/// read or sealed: the write conflict a copy that lost its destination
+/// gives, with no time, since no file at the destination is the cause.
+fn copy_changed() -> ChanError {
+    ChanError::WriteConflict {
+        current_mtime_ns: None,
+    }
+}
+
+/// `error`, from an open of a source a staged copy recorded, as the copy
+/// changed where the name holds nothing, or no longer a regular file or a
+/// folder.
+fn changed_if_gone(error: ChanError) -> ChanError {
+    match error {
+        ChanError::NotFound(_) | ChanError::SpecialFile { .. } => copy_changed(),
+        error => error,
+    }
+}
+
+/// `looked`, with a name that holds nothing, or a folder on its way that is
+/// not one, as `None`.
+fn present<T>(looked: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match looked {
+        Ok(found) => Ok(Some(found)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The folder that holds the last name of `rel_path` under the root handle
+/// `dir`, opened by its path as this root's opens resolve one, and that
+/// name.
+fn parent_of<'a>(
+    dir: &cap_std::fs::Dir,
+    rel_path: &'a std::path::Path,
+) -> Result<(cap_std::fs::Dir, &'a std::ffi::OsStr)> {
+    let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
+    let parent = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => dir.open_dir(parent),
+        None => dir.try_clone(),
+    }
+    .map_err(|error| map_cap_err(error, rel_path))?;
+    Ok((parent, leaf))
+}
+
+/// Read what the source folder `folder`, the folder `below` names under
+/// the source `from_rel`, holds into `read`, as a staged copy reads it:
+/// each entry a copy takes ([`skipped_by_copy`]) by its identity, looked
+/// at through `folder`'s handle without following a link, and each folder
+/// opened from that handle as the folder the look found. `false` where an
+/// entry is one no copy takes (a symlink, a special file) or went between
+/// the listing and its look.
+fn read_source_tree(
+    folder: &cap_std::fs::Dir,
+    from_rel: &std::path::Path,
+    below: &std::path::Path,
+    read: &mut SourceManifest,
+) -> Result<bool> {
+    use crate::file_identity::{dir_at, file_at, open_dir_at};
+
+    let rel = from_rel.join(below);
+    let looked = |error| map_cap_err(error, &rel);
+    for entry in folder.entries().map_err(looked)? {
+        let entry = entry.map_err(looked)?;
+        let name = entry.file_name();
+        if skipped_by_copy(&name) {
+            continue;
+        }
+        let child = below.join(&name);
+        let Some(kind) = present(entry.file_type()).map_err(looked)? else {
+            return Ok(false);
+        };
+        if kind.is_dir() {
+            let Some(node) = present(dir_at(folder, &name)).map_err(looked)?.flatten() else {
+                return Ok(false);
+            };
+            let Some(inner) = present(open_dir_at(folder, &name, node))
+                .map_err(looked)?
+                .flatten()
+            else {
+                return Ok(false);
+            };
+            read.0.insert(child.clone(), SourceEntry::Folder(node));
+            if !read_source_tree(&inner, from_rel, &child, read)? {
+                return Ok(false);
+            }
+        } else if kind.is_file() {
+            let Some(file) = present(file_at(folder, &name)).map_err(looked)?.flatten() else {
+                return Ok(false);
+            };
+            read.0.insert(child, SourceEntry::File(file));
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Read the staged file `leaf` of `folder` whole, through a handle of its
+/// own, and compare its SHA-256 with `digest`, taken of the bytes as they
+/// were copied: another is an `Io` error naming `rel`, the file's final
+/// path.
+fn read_back(
+    folder: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    rel: &str,
+    digest: &[u8],
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let mut file = folder
+        .open(leaf)
+        .map_err(|error| map_cap_err(error, std::path::Path::new(rel)))?;
+    let mut read = Sha256::new();
+    let mut chunk = vec![0u8; crate::workspace::BINARY_STREAM_CHUNK_SIZE];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => read.update(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(ChanError::from(error)),
+        }
+    }
+    if read.finalize().as_slice() == digest {
+        return Ok(());
+    }
+    Err(ChanError::Io(format!(
+        "the staged copy of {rel} does not read back as the bytes copied"
+    )))
+}
+
+/// The folder copies are staged into, as
+/// [`Workspace::copy_folder`](crate::Workspace::copy_folder) opened it: one
+/// handle of an existing folder, shared by every clone and by every
+/// [`StagedCopy`] staged into it, so a batch of copies into one folder
+/// holds one descriptor of it, closed when the last of them is gone; and
+/// the folder's path. On Windows the handle does not share delete, so the
+/// folder cannot be renamed or removed while any of them lives.
+#[derive(Clone)]
+pub struct CopyFolder {
+    dir: Arc<cap_std::fs::Dir>,
+    rel: String,
+}
+
+impl CopyFolder {
+    /// The folder's workspace-relative path, its components joined by `/`,
+    /// `""` for the root.
+    pub fn path(&self) -> &str {
+        &self.rel
+    }
+
+    /// Whether this is the folder that holds the last name of `to`.
+    fn holds(&self, to: &std::path::Path) -> bool {
+        let parent = to.parent().unwrap_or(std::path::Path::new(""));
+        fs_ops::rel_path_text(parent) == self.rel
+    }
+}
+
+impl std::fmt::Debug for CopyFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyFolder")
+            .field("path", &self.rel)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a staged copy will read, as
+/// [`Workspace::copy_source`](crate::Workspace::copy_source) looked at it
+/// before any byte was read: the source's path, and its kind with its
+/// identity, a regular file with the marks a write moves (length,
+/// modification time, change time) or a folder. It holds no handle.
+#[derive(Clone, Debug)]
+pub struct CopySource {
+    path: String,
+    entry: SourceEntry,
+}
+
+impl CopySource {
+    /// The source's workspace-relative path, its components joined by `/`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the source is a folder; it is a regular file otherwise.
+    pub fn is_folder(&self) -> bool {
+        matches!(self.entry, SourceEntry::Folder(_))
+    }
+}
+
+/// One entry of a copy's source, by its identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceEntry {
+    /// A regular file, with its length, modification time and change time.
+    File(crate::file_identity::FileId),
+    /// A folder.
+    Folder(crate::file_identity::NodeId),
+}
+
+/// A copy's source as a staged copy read it: every entry the copy took, by
+/// its path below the source (the empty path for the source itself), a
+/// file with the marks it was read at, a folder by its identity.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SourceManifest(std::collections::BTreeMap<std::path::PathBuf, SourceEntry>);
+
+/// The source of a staged copy, opened as its record says it is.
+enum OpenedSource {
+    File(CopiedFile),
+    Folder {
+        dir: cap_std::fs::Dir,
+        node: crate::file_identity::NodeId,
+    },
+}
+
+/// A source file opened for a staged copy: its bounded reader; a second
+/// handle of the same open file, which lives past the reader's own after
+/// the last byte; and the identity and marks that handle had before the
+/// first byte.
+struct CopiedFile {
+    path: String,
+    reader: BoundedFileReader,
+    held: std::fs::File,
+    before: crate::file_identity::FileId,
+}
+
+/// What a staged copy's walk carries down: the source as read, the final
+/// paths of the files made, and the cancel.
+struct StageWalk<'a> {
+    read: &'a mut SourceManifest,
+    created: &'a mut Vec<String>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+/// A staged copy's stage directory, made in the destination's folder
+/// through that folder's shared handle ([`CopyFolder`]), a clone of which it
+/// holds. Dropping it removes the stage tree through that handle, on the
+/// dropping thread, best effort and logged, unless it was published or
+/// discarded.
+struct HeldStage {
+    folder: Arc<cap_std::fs::Dir>,
+    leaf: std::ffi::OsString,
+    /// The stage's root-relative path when it was made.
+    name: String,
+    armed: bool,
+}
+
+impl HeldStage {
+    fn remove(&self) -> Result<()> {
+        self.folder
+            .remove_dir_all(&self.leaf)
+            .map_err(|error| map_cap_err(error, std::path::Path::new(&self.name)))
+    }
+
+    /// Remove the stage of a copy that failed with `error`, and answer that
+    /// error, a removal that fails folded in ([`fold_stage_cleanup`]).
+    fn discard(mut self, error: ChanError) -> ChanError {
+        self.armed = false;
+        match self.remove() {
+            Ok(()) => error,
+            Err(cleanup) => fold_stage_cleanup(error, &self.name, cleanup),
+        }
+    }
+
+    /// The stage was published: a tree's stage is the destination now, and
+    /// a file's stage, emptied, is removed, best effort and logged, since
+    /// the copy has landed.
+    fn published(&mut self, file: bool) {
+        self.armed = false;
+        if file {
+            if let Err(error) = self.folder.remove_dir(&self.leaf) {
+                tracing::warn!(stage = %self.name, %error, "removing an emptied copy stage failed");
+            }
+        }
+    }
+}
+
+impl Drop for HeldStage {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(error) = self.remove() {
+                tracing::warn!(stage = %self.name, %error, "removing an unpublished copy stage failed");
+            }
+        }
+    }
+}
+
+/// A copy staged by [`Workspace::stage_copy`](crate::Workspace::stage_copy)
+/// and not yet published: a clone of the shared handle of the folder that
+/// holds the destination's name ([`CopyFolder`]), the name of the stage
+/// made in it, the stage's manifest as sealed, the source's as read, and the
+/// paths the publication will create. It borrows nothing, so it can be kept
+/// across a gap and moved to another thread, and it holds no handle of its
+/// own: none of the stage, of the source, or of the folder beyond the
+/// shared one. Only
+/// [`Workspace::publish_staged_copy`](crate::Workspace::publish_staged_copy)
+/// publishes it.
+///
+/// Dropping it unpublished removes the stage tree through the folder's
+/// handle, on the dropping thread, by blocking filesystem calls, best
+/// effort, a failure logged as a warning; [`discard`](Self::discard)
+/// removes it and answers a failure.
+pub struct StagedCopy {
+    stage: HeldStage,
+    to: String,
+    to_leaf: std::ffi::OsString,
+    /// Whether the source is a file, staged under the destination's name
+    /// inside the stage; a folder's stage is the copied folder itself.
+    file: bool,
+    sealed: crate::no_replace::Manifest,
+    source_path: String,
+    source: SourceManifest,
+    created: Vec<String>,
+}
+
+impl StagedCopy {
+    /// The destination's workspace-relative path.
+    pub fn destination(&self) -> &str {
+        &self.to
+    }
+
+    /// The paths the publication will create, workspace-relative and
+    /// sorted, as [`CopyOutcome::created`] lists them: the destination for a
+    /// file, and each regular file of the copied tree for a folder.
+    pub fn created(&self) -> &[String] {
+        &self.created
+    }
+
+    /// Remove the stage through the destination folder's handle. A removal
+    /// that fails is the error, `NotFound` where the stage is gone and `Io`
+    /// otherwise, naming the stage, and what is left of it stays.
+    pub fn discard(self) -> Result<()> {
+        let StagedCopy { mut stage, .. } = self;
+        stage.armed = false;
+        stage.remove().map_err(|cleanup| {
+            let message = format!("failed to remove temporary copy {}: {cleanup}", stage.name);
+            if matches!(cleanup, ChanError::NotFound(_)) {
+                ChanError::NotFound(message)
+            } else {
+                ChanError::Io(message)
+            }
+        })
+    }
+
+    /// Whether the stage, read again through the folder's handle, is the
+    /// stage as sealed. A stage gone, or one that holds anything but files
+    /// and folders, is not.
+    fn stage_is_sealed(&self) -> Result<bool> {
+        match crate::no_replace::scan(&self.stage.folder, &self.stage.leaf) {
+            Ok(now) => Ok(now == self.sealed),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(map_cap_err(error, std::path::Path::new(&self.stage.name))),
+        }
+    }
+}
+
+impl std::fmt::Debug for StagedCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedCopy")
+            .field("to", &self.to)
+            .field("stage", &self.stage.name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -4807,6 +5749,91 @@ pub mod look_hooks {
     }
 }
 
+/// A test's step inside a staged copy
+/// ([`crate::Workspace::stage_copy`],
+/// [`crate::Workspace::publish_staged_copy`]), where it acts as another
+/// program or holds the copy: while a source file is read, after a staged
+/// file is written and before it is read back (so before the stage is
+/// sealed), and after the publication took the destination's name and
+/// before the folder that holds it is synced.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by a path under the root the copy
+/// goes through ([`crate::Workspace::root`]) and its point, runs once, in
+/// the next copy that meets both, on the thread that makes the copy, and
+/// the guard returned removes a hook no copy ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod staged_copy_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    /// Where a hook runs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum Point {
+        Reading,
+        Readback,
+        Named,
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    type Key = (PathBuf, Point);
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no copy ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    fn set(path: &Path, point: Point, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        let key = (path.to_path_buf(), point);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    /// Run `hook` in the next staged copy that reads the source file at
+    /// `path`: after the file is opened and the identity and marks of its
+    /// handle are read, before its first byte is.
+    pub fn while_reading(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        set(path, Point::Reading, hook)
+    }
+
+    /// Run `hook` in the next staged copy whose file at `path`, its final
+    /// path, is staged: after its bytes are written into the stage, synced
+    /// and named there, before they are read back.
+    pub fn before_readback(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        set(path, Point::Readback, hook)
+    }
+
+    /// Run `hook` in the next publication of a staged copy to `path`:
+    /// after the copy took that name, before the folder that holds the name
+    /// is synced.
+    pub fn after_named(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        set(path, Point::Named, hook)
+    }
+
+    pub(crate) fn run(point: Point, path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(path.to_path_buf(), point));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 pub(crate) fn file_stat_from_cap(meta: &cap_std::fs::Metadata) -> FileStat {
     FileStat {
         size: if meta.is_dir() { 0 } else { meta.len() },
@@ -4991,14 +6018,22 @@ fn missing_folders_in(
     dir: &cap_std::fs::Dir,
     rel_path: &std::path::Path,
 ) -> Result<MissingFolders> {
+    let folder = rel_path.parent().unwrap_or(std::path::Path::new(""));
+    missing_folders_of(dir, folder, rel_path)
+}
+
+/// [`missing_folders_in`] for the folders of `folder` itself, its last one
+/// included: each is judged on the way to `rel_path`, which an error
+/// names.
+fn missing_folders_of(
+    dir: &cap_std::fs::Dir,
+    folder: &std::path::Path,
+    rel_path: &std::path::Path,
+) -> Result<MissingFolders> {
     let mut existing = std::path::PathBuf::new();
     let mut missing = Vec::new();
     let mut at = std::path::PathBuf::new();
-    for component in rel_path
-        .parent()
-        .into_iter()
-        .flat_map(std::path::Path::components)
-    {
+    for component in folder.components() {
         at.push(component);
         if missing.is_empty() {
             match judge_on_the_way(dir, &at, rel_path)? {
@@ -5031,13 +6066,26 @@ fn existing_folder(dir: &cap_std::fs::Dir, rel_path: &std::path::Path) -> Result
             .try_clone()
             .map_err(|error| map_cap_err(error, rel_path));
     };
-    match dir.open_dir(parent) {
-        Ok(folder) => Ok(folder),
+    open_folder_on_the_way(dir, parent, rel_path)
+}
+
+/// The folder `folder` names under the root handle `dir`, on the way to
+/// `rel_path`, as [`existing_folder`] opens a path's folder: a folder
+/// missing on the way, `folder` included, is [`ChanError::NotFound`]
+/// naming `folder`, and anything else on the way that is not a folder
+/// answers what [`missing_folders_of`] answers for it.
+fn open_folder_on_the_way(
+    dir: &cap_std::fs::Dir,
+    folder: &std::path::Path,
+    rel_path: &std::path::Path,
+) -> Result<cap_std::fs::Dir> {
+    match dir.open_dir(folder) {
+        Ok(opened) => Ok(opened),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            missing_folders_in(dir, rel_path)?;
+            missing_folders_of(dir, folder, rel_path)?;
             Err(ChanError::NotFound(format!(
                 "not found: {}",
-                fs_ops::rel_path_text(parent)
+                fs_ops::rel_path_text(folder)
             )))
         }
         Err(error) => Err(map_cap_err(error, rel_path)),
@@ -6396,6 +7444,1079 @@ mod copy_window {
         if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
+    }
+}
+
+/// The copy staged in private and published in a second step
+/// (`copy_source`, `copy_folder`, `stage_copy`, `publish_staged_copy`).
+#[cfg(test)]
+mod staged_copy_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn open(root: &Path, transfer_max_bytes: u64) -> RootedFs {
+        RootedFs::open(root.to_path_buf(), transfer_max_bytes).unwrap()
+    }
+
+    /// A cancel that never answers yes.
+    fn kept() -> bool {
+        false
+    }
+
+    /// The folder that holds the last name of `to`, `""` for the root.
+    fn folder_of(to: &str) -> &str {
+        to.rsplit_once('/').map_or("", |(folder, _)| folder)
+    }
+
+    fn stage(rooted: &RootedFs, from: &str, to: &str) -> Result<StagedCopy> {
+        let source = rooted.copy_source(from)?;
+        let folder = rooted.copy_folder(folder_of(to))?;
+        rooted.stage_copy(&source, &folder, to, &kept)
+    }
+
+    fn stage_and_publish(rooted: &RootedFs, from: &str, to: &str) -> Result<CopyOutcome> {
+        rooted.publish_staged_copy(stage(rooted, from, to)?)
+    }
+
+    /// The names of the copy stages in `dir`.
+    fn stages(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("chan-copy"))
+            .collect()
+    }
+
+    /// The one copy stage in `dir`.
+    fn the_stage(dir: &Path) -> PathBuf {
+        let mut found = stages(dir);
+        assert_eq!(found.len(), 1, "one stage in {}: {found:?}", dir.display());
+        dir.join(found.remove(0))
+    }
+
+    /// Everything under `dir`, by its `/`-joined path below it: a file with
+    /// its bytes, a folder as `None`.
+    fn tree(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(dir: &Path, below: &str, into: &mut BTreeMap<String, Option<Vec<u8>>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if below.is_empty() {
+                    name
+                } else {
+                    format!("{below}/{name}")
+                };
+                if entry.file_type().unwrap().is_dir() {
+                    into.insert(rel.clone(), None);
+                    walk(&entry.path(), &rel, into);
+                } else {
+                    into.insert(rel, Some(fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut found = BTreeMap::new();
+        walk(dir, "", &mut found);
+        found
+    }
+
+    /// Whether `result` is the answer of a copy whose source or stage
+    /// changed.
+    fn changed<T>(result: &Result<T>) -> bool {
+        matches!(
+            result,
+            Err(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        )
+    }
+
+    /// Write `text` over the file at `path` in place, at the file's own
+    /// length, and set its modification time an hour back: a write only the
+    /// marks tell, whatever the clock's granularity.
+    fn rewritten_at_its_length(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let before = fs::metadata(path).unwrap();
+        assert_eq!(before.len(), text.len() as u64, "{}", path.display());
+        let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(before.modified().unwrap() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+
+    /// A file and a tree, staged and published, are what `copy` makes of
+    /// them: the same bytes, the same folders (an empty one included), the
+    /// same created list, and the same entries left out (control folders,
+    /// write temporaries).
+    #[test]
+    fn a_staged_copy_publishes_what_copy_makes_of_a_file_and_a_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1 << 20);
+        let src = root.path().join("src");
+        for folder in [
+            "sub/deeper",
+            "empty",
+            ".git",
+            ".chan",
+            ".hg",
+            ".chan-write-stage",
+        ] {
+            fs::create_dir_all(src.join(folder)).unwrap();
+        }
+        for (file, bytes) in [
+            ("a.md", &b"alpha"[..]),
+            ("sub/b.bin", &[0, 1, 2, 255][..]),
+            ("sub/deeper/c.txt", &b""[..]),
+            (".git/HEAD", &b"ref"[..]),
+            (".chan/state", &b"state"[..]),
+            (".hg/store", &b"store"[..]),
+            (".chan-write-left", &b"temporary"[..]),
+            (".chan-write-stage/inner", &b"temporary"[..]),
+        ] {
+            fs::write(src.join(file), bytes).unwrap();
+        }
+        fs::write(root.path().join("one.md"), "one").unwrap();
+        for folder in ["by-copy", "staged"] {
+            fs::create_dir(root.path().join(folder)).unwrap();
+        }
+
+        for (from, leaf) in [("src", "tree"), ("one.md", "one.md")] {
+            let copied = rooted.copy(from, &format!("by-copy/{leaf}")).unwrap();
+            let staged = stage_and_publish(&rooted, from, &format!("staged/{leaf}"))
+                .unwrap_or_else(|error| {
+                    panic!("{from}: the staged copy failed where copy made {copied:?}: {error:?}")
+                });
+            let expected: Vec<String> = copied
+                .created
+                .iter()
+                .map(|path| path.replacen("by-copy/", "staged/", 1))
+                .collect();
+            assert_eq!(staged.created, expected, "{from}");
+        }
+
+        let staged = tree(&root.path().join("staged"));
+        assert_eq!(staged, tree(&root.path().join("by-copy")));
+        assert_eq!(
+            staged.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "one.md",
+                "tree",
+                "tree/a.md",
+                "tree/empty",
+                "tree/sub",
+                "tree/sub/b.bin",
+                "tree/sub/deeper",
+                "tree/sub/deeper/c.txt",
+            ]
+        );
+    }
+
+    /// Between the stage and the publication nothing has the destination's
+    /// name, and the stage is one hidden directory beside it, under the
+    /// name `copy` stages under.
+    #[test]
+    fn nothing_has_the_destination_name_until_the_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.md"), "alpha").unwrap();
+        fs::create_dir_all(root.path().join("src/sub")).unwrap();
+        fs::write(root.path().join("src/sub/b.md"), "beta").unwrap();
+
+        for (from, to, created) in [
+            ("a.md", "a2.md", vec!["a2.md"]),
+            ("src", "dst", vec!["dst/sub/b.md"]),
+        ] {
+            let staged = stage(&rooted, from, to).unwrap();
+            assert!(
+                fs::symlink_metadata(root.path().join(to)).is_err(),
+                "{to} has its name before its publication"
+            );
+            let name = the_stage(root.path())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.starts_with(&format!(".{to}.chan-copy-")), "{name}");
+            assert_eq!(staged.destination(), to);
+            assert_eq!(staged.created(), created);
+            let published = rooted.publish_staged_copy(staged).unwrap();
+            assert_eq!(published.created, created);
+            assert!(stages(root.path()).is_empty(), "{from}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.path().join("a2.md")).unwrap(),
+            "alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("dst/sub/b.md")).unwrap(),
+            "beta"
+        );
+    }
+
+    /// A folder to copy into that does not exist is `NotFound` naming it,
+    /// with nothing made anywhere; the root opens as `""`.
+    #[test]
+    fn a_staged_copy_into_a_missing_folder_is_not_found_and_makes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.md"), "alpha").unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/b.md"), "beta").unwrap();
+        let before = tree(root.path());
+
+        for missing in ["missing", "missing/deeper", "src/missing"] {
+            let refused = rooted.copy_folder(missing);
+            assert!(
+                matches!(&refused, Err(ChanError::NotFound(message))
+                    if *message == format!("not found: {missing}")),
+                "{missing}: {refused:?}"
+            );
+            assert_eq!(tree(root.path()), before, "{missing}");
+        }
+        for (root_spelling, folder) in [("", ""), ("/", ""), ("src", "src")] {
+            assert_eq!(
+                rooted.copy_folder(root_spelling).unwrap().path(),
+                folder,
+                "{root_spelling:?}"
+            );
+        }
+    }
+
+    /// A staged copy is `Send`, `Sync` and `'static`, as its source record
+    /// and its folder are: one moved to another thread publishes there, one
+    /// dropped there takes its stage away, and `discard` removes the stage
+    /// and answers a removal that fails.
+    #[test]
+    fn a_staged_copy_moves_between_threads_and_its_drop_and_discard_remove_its_stage() {
+        fn owned<T: Send + Sync + 'static>() {}
+        owned::<StagedCopy>();
+        owned::<CopySource>();
+        owned::<CopyFolder>();
+
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.md"), "alpha").unwrap();
+
+        let staged = stage(&rooted, "a.md", "b.md").unwrap();
+        let shared = &rooted;
+        let published = std::thread::scope(|scope| {
+            scope
+                .spawn(move || shared.publish_staged_copy(staged))
+                .join()
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(published.created, ["b.md"]);
+        assert_eq!(
+            fs::read_to_string(root.path().join("b.md")).unwrap(),
+            "alpha"
+        );
+
+        let staged = stage(&rooted, "a.md", "c.md").unwrap();
+        the_stage(root.path());
+        std::thread::spawn(move || drop(staged)).join().unwrap();
+        assert!(
+            stages(root.path()).is_empty(),
+            "a dropped staged copy left its stage"
+        );
+        assert!(!root.path().join("c.md").exists());
+
+        let staged = stage(&rooted, "a.md", "d.md").unwrap();
+        staged.discard().unwrap();
+        assert!(stages(root.path()).is_empty(), "a discard left its stage");
+        assert!(!root.path().join("d.md").exists());
+
+        // A file put at the stage's name, which a removal of the stage tree
+        // does not take.
+        let staged = stage(&rooted, "a.md", "e.md").unwrap();
+        let stage = the_stage(root.path());
+        fs::rename(&stage, root.path().join("aside")).unwrap();
+        fs::write(&stage, "not a stage").unwrap();
+        let discarded = staged.discard();
+        assert!(
+            matches!(&discarded, Err(ChanError::Io(message))
+                if message.starts_with("failed to remove temporary copy")),
+            "{discarded:?}"
+        );
+        assert_eq!(fs::read_to_string(&stage).unwrap(), "not a stage");
+    }
+
+    /// The cancel is asked before each file and with each chunk; a yes at
+    /// any of those asks ends the copy as cancelled, with no stage and
+    /// nothing at the destination.
+    #[test]
+    fn a_cancelled_staged_copy_leaves_no_stage_and_nothing_at_the_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1 << 20);
+        let chunk = crate::workspace::BINARY_STREAM_CHUNK_SIZE;
+        fs::write(root.path().join("big.bin"), vec![7u8; chunk * 2 + 1]).unwrap();
+        fs::create_dir(root.path().join("two")).unwrap();
+        fs::write(root.path().join("two/a.txt"), "a").unwrap();
+        fs::write(root.path().join("two/b.txt"), "b").unwrap();
+        let folder = rooted.copy_folder("").unwrap();
+
+        // Two files of one chunk each are asked four times, and a file of
+        // three chunks four times: once before each file, once per chunk.
+        for (from, to, yes_at, asks, case) in [
+            ("two", "two-copy", Some(1), 1, "before the first file"),
+            ("two", "two-copy", Some(3), 3, "between two files"),
+            ("big.bin", "big-copy.bin", Some(3), 3, "inside a file"),
+            ("two", "two-copy", None, 4, "never"),
+            ("big.bin", "big-copy.bin", None, 4, "never"),
+        ] {
+            let asked = Cell::new(0);
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                yes_at.is_some_and(|at| asked.get() >= at)
+            };
+            let source = rooted.copy_source(from).unwrap();
+            let result = rooted.stage_copy(&source, &folder, to, &cancelled);
+            assert_eq!(asked.get(), asks, "{from}, {case}");
+            match yes_at {
+                Some(_) => assert!(
+                    matches!(result, Err(ChanError::Cancelled)),
+                    "{from}, {case}: {result:?}"
+                ),
+                None => result.unwrap().discard().unwrap(),
+            }
+            assert!(stages(root.path()).is_empty(), "{from}, {case}");
+            assert!(!root.path().join(to).exists(), "{from}, {case}");
+        }
+    }
+
+    /// A source file written while the copy reads it, after the marks of
+    /// its handle are read and before its first byte is, longer or shorter:
+    /// the copy changed, with no stage and nothing at the destination.
+    #[test]
+    fn a_source_file_written_while_it_is_read_is_a_changed_copy() {
+        // Longer, the read of the length frozen at the open ends cleanly and
+        // only the marks tell the write; shorter, the read ends early with
+        // its own error, and the marks still tell the write.
+        for (case, written) in [("longer", "alpha, written longer"), ("shorter", "a")] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            let source = root.path().join("a.txt");
+            fs::write(&source, "alpha").unwrap();
+            let wrote = Arc::new(AtomicBool::new(false));
+            let _hook = staged_copy_hooks::while_reading(&source, {
+                let (source, wrote) = (source.clone(), Arc::clone(&wrote));
+                move || {
+                    fs::write(source, written).unwrap();
+                    wrote.store(true, Ordering::SeqCst);
+                }
+            });
+
+            let refused = stage(&rooted, "a.txt", "b.txt");
+
+            assert!(
+                wrote.load(Ordering::SeqCst),
+                "{case}: the other writer never wrote"
+            );
+            assert!(changed(&refused), "{case}: {refused:?}");
+            assert!(!root.path().join("b.txt").exists(), "{case}");
+            assert!(stages(root.path()).is_empty(), "{case}");
+        }
+    }
+
+    /// After the seal: a file written (to another length, or at its length
+    /// with its time set apart), added or removed under a copied folder, or
+    /// a copied file written. The publication finds the source changed and
+    /// publishes nothing, and the stage is gone.
+    #[test]
+    fn a_source_changed_after_the_seal_publishes_nothing() {
+        for change in [
+            "a file written",
+            "a file written at its length",
+            "a file added",
+            "a file removed",
+            "the file written",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            let src = root.path().join("src");
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::write(src.join("a.txt"), "alpha").unwrap();
+            fs::write(src.join("sub/b.txt"), "beta").unwrap();
+            fs::write(root.path().join("one.txt"), "one").unwrap();
+            let (from, to) = match change {
+                "the file written" => ("one.txt", "one-copy.txt"),
+                _ => ("src", "dst"),
+            };
+            let staged = stage(&rooted, from, to).unwrap();
+
+            match change {
+                "a file written" => fs::write(src.join("a.txt"), "alpha, written").unwrap(),
+                "a file written at its length" => {
+                    rewritten_at_its_length(&src.join("a.txt"), "omega")
+                }
+                "a file added" => fs::write(src.join("sub/new.txt"), "new").unwrap(),
+                "a file removed" => fs::remove_file(src.join("sub/b.txt")).unwrap(),
+                _ => fs::write(root.path().join("one.txt"), "one, written").unwrap(),
+            }
+            let refused = rooted.publish_staged_copy(staged);
+
+            assert!(changed(&refused), "{change}: {refused:?}");
+            assert!(!root.path().join(to).exists(), "{change}");
+            assert!(stages(root.path()).is_empty(), "{change}");
+        }
+    }
+
+    /// The source not what its record says by the time of the stage: a file
+    /// replaced by another file of the same length, a folder by another
+    /// folder that holds the same file, the recorded file written in place
+    /// (to another length, or at its length with its time set apart), a
+    /// folder where a file was recorded and a file where a folder was. The
+    /// copy changed, with no stage and nothing at the destination.
+    #[test]
+    fn a_source_replaced_after_its_record_is_a_changed_copy() {
+        for change in [
+            "a file replaced",
+            "a folder replaced",
+            "the file written",
+            "the file written at its length",
+            "a folder where the file was",
+            "a file where the folder was",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            let file = root.path().join("a.txt");
+            let folder = root.path().join("src");
+            fs::write(&file, "alpha").unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("a.txt"), "alpha").unwrap();
+            let (from, to) = match change {
+                "a folder replaced" | "a file where the folder was" => ("src", "src-copy"),
+                _ => ("a.txt", "a-copy.txt"),
+            };
+            let source = rooted.copy_source(from).unwrap();
+            assert_eq!(source.path(), from);
+            assert_eq!(source.is_folder(), from == "src", "{change}");
+
+            match change {
+                "a file replaced" => {
+                    fs::write(root.path().join("other.txt"), "omega").unwrap();
+                    fs::rename(root.path().join("other.txt"), &file).unwrap();
+                }
+                "a folder replaced" => {
+                    fs::rename(&folder, root.path().join("src-old")).unwrap();
+                    fs::create_dir(&folder).unwrap();
+                    fs::write(folder.join("a.txt"), "alpha").unwrap();
+                }
+                "the file written" => fs::write(&file, "alpha, written").unwrap(),
+                "the file written at its length" => rewritten_at_its_length(&file, "omega"),
+                "a folder where the file was" => {
+                    fs::remove_file(&file).unwrap();
+                    fs::create_dir(&file).unwrap();
+                }
+                _ => {
+                    fs::remove_dir_all(&folder).unwrap();
+                    fs::write(&folder, "alpha").unwrap();
+                }
+            }
+            let into = rooted.copy_folder("").unwrap();
+            let refused = rooted.stage_copy(&source, &into, to, &kept);
+
+            assert!(changed(&refused), "{change}: {refused:?}");
+            assert!(!root.path().join(to).exists(), "{change}");
+            assert!(stages(root.path()).is_empty(), "{change}");
+        }
+    }
+
+    /// The stage changed after its seal: a file written in it (to another
+    /// length, or at its length with its time set apart), a file added, the
+    /// stage removed, or (Unix) a symlink put in it. The publication finds
+    /// it changed and publishes nothing, and no stage is left.
+    #[test]
+    fn a_stage_changed_after_its_seal_publishes_nothing() {
+        let mut changes = vec![
+            "a file written",
+            "a file written at its length",
+            "a file added",
+            "the stage removed",
+        ];
+        if cfg!(unix) {
+            changes.push("a symlink put in it");
+        }
+        for change in changes {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            fs::create_dir_all(root.path().join("src/sub")).unwrap();
+            fs::write(root.path().join("src/a.txt"), "alpha").unwrap();
+            fs::write(root.path().join("src/sub/b.txt"), "beta").unwrap();
+            let staged = stage(&rooted, "src", "dst").unwrap();
+            let stage = the_stage(root.path());
+
+            match change {
+                "a file written" => fs::write(stage.join("a.txt"), "alpha, in the stage").unwrap(),
+                "a file written at its length" => {
+                    rewritten_at_its_length(&stage.join("a.txt"), "omega")
+                }
+                "a file added" => fs::write(stage.join("sub/new.txt"), "new").unwrap(),
+                "the stage removed" => fs::remove_dir_all(&stage).unwrap(),
+                _ => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("a.txt", stage.join("link")).unwrap();
+                }
+            }
+            let refused = rooted.publish_staged_copy(staged);
+
+            assert!(changed(&refused), "{change}: {refused:?}");
+            assert!(!root.path().join("dst").exists(), "{change}");
+            assert!(stages(root.path()).is_empty(), "{change}");
+        }
+    }
+
+    /// A staged file whose bytes another writer changes between its write
+    /// and its read back is an `Io` error naming the file, with no stage
+    /// and nothing at the destination.
+    #[test]
+    fn a_staged_file_that_does_not_read_back_as_its_bytes_is_an_io_error() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.txt"), "alpha").unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = staged_copy_hooks::before_readback(&root.path().join("b.txt"), {
+            let (root, wrote) = (root.path().to_path_buf(), Arc::clone(&wrote));
+            move || {
+                fs::write(the_stage(&root).join("b.txt"), "omega").unwrap();
+                wrote.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let refused = stage(&rooted, "a.txt", "b.txt");
+
+        assert!(wrote.load(Ordering::SeqCst), "the other writer never wrote");
+        assert!(
+            matches!(&refused, Err(ChanError::Io(message))
+                if message == "the staged copy of b.txt does not read back as the bytes copied"),
+            "{refused:?}"
+        );
+        assert!(!root.path().join("b.txt").exists());
+        assert!(stages(root.path()).is_empty());
+    }
+
+    /// Through the durability seam: the temporary of each staged file is
+    /// synced, so is each folder of the stage, an empty one included, the
+    /// stage's top last, after every folder made in it (a top that holds
+    /// only folders, which no file's write syncs, included); and the
+    /// destination's folder is synced after the publication of a tree and of
+    /// a file, once the name is taken.
+    ///
+    /// Unix only: the durability seam, `durability_hooks`, is compiled for
+    /// Unix alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_copy_syncs_its_files_its_stage_folders_and_the_destination_folder() {
+        use crate::fs_ops::durability_hooks::{self, node, Op};
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::<Op>::new()));
+        let _observer = durability_hooks::observe({
+            let seen = Arc::clone(&seen);
+            move |op| {
+                seen.lock().unwrap().push(op.clone());
+                Ok(())
+            }
+        });
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::create_dir_all(root.path().join("src/sub")).unwrap();
+        fs::create_dir(root.path().join("src/empty")).unwrap();
+        fs::write(root.path().join("src/a.txt"), "alpha").unwrap();
+        fs::write(root.path().join("src/sub/b.txt"), "beta").unwrap();
+        fs::create_dir_all(root.path().join("folders/x")).unwrap();
+        fs::create_dir_all(root.path().join("folders/y")).unwrap();
+        fs::write(root.path().join("folders/x/f.txt"), "f").unwrap();
+        fs::write(root.path().join("folders/y/g.txt"), "g").unwrap();
+        fs::write(root.path().join("one.txt"), "one").unwrap();
+        let out = root.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let folder = node(&out).unwrap();
+
+        for (from, leaf, files, folders) in [
+            (
+                "src",
+                "tree",
+                vec!["a.txt", "sub/b.txt"],
+                vec!["sub", "empty"],
+            ),
+            (
+                "folders",
+                "folders",
+                vec!["x/f.txt", "y/g.txt"],
+                vec!["x", "y"],
+            ),
+            ("one.txt", "one.txt", vec!["one.txt"], vec![]),
+        ] {
+            take();
+            let to = format!("out/{leaf}");
+            let staged = stage(&rooted, from, &to).unwrap();
+            let stage = the_stage(&out);
+            let staging = take();
+            for file in files {
+                let synced = Op::SyncFile(node(&stage.join(file)).unwrap());
+                assert!(
+                    staging.contains(&synced),
+                    "{from}: the temporary of {file} was not synced"
+                );
+            }
+            let last_sync = |path: &Path| {
+                let synced = Op::SyncDir(node(path).unwrap());
+                staging.iter().rposition(|op| *op == synced)
+            };
+            let top = last_sync(&stage);
+            assert!(top.is_some(), "{from}: the stage's top was not synced");
+            for inner in folders {
+                let synced = last_sync(&stage.join(inner));
+                assert!(
+                    synced.is_some(),
+                    "{from}: the stage folder {inner:?} was not synced"
+                );
+                assert!(
+                    synced < top,
+                    "{from}: the stage's top was synced before the folder {inner:?} made in it"
+                );
+            }
+
+            let at_the_name = Arc::new(Mutex::new(None));
+            let _hook = staged_copy_hooks::after_named(&root.path().join(&to), {
+                let (seen, at_the_name) = (Arc::clone(&seen), Arc::clone(&at_the_name));
+                let destination = root.path().join(&to);
+                move || {
+                    let synced = seen.lock().unwrap().contains(&Op::SyncDir(folder));
+                    *at_the_name.lock().unwrap() = Some((destination.exists(), synced));
+                }
+            });
+            rooted.publish_staged_copy(staged).unwrap();
+            assert_eq!(
+                *at_the_name.lock().unwrap(),
+                Some((true, false)),
+                "{from}: at the name, the destination there and its folder not yet synced"
+            );
+            assert!(
+                take().contains(&Op::SyncDir(folder)),
+                "{from}: the destination's folder was not synced after the publication"
+            );
+        }
+    }
+
+    /// A destination name another writer takes after the stage, a file for
+    /// a file and an empty folder for a tree (which a replacing rename of a
+    /// folder would take): the publication keeps that writer's entry, as it
+    /// was, and is `PathAlreadyExists`, and the stage is gone.
+    #[test]
+    fn a_destination_name_taken_after_the_stage_is_kept() {
+        for (from, to, taker) in [
+            ("a.txt", "out/b.txt", Some(&b"theirs"[..])),
+            ("src", "out/dst", None),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            fs::write(root.path().join("a.txt"), "alpha").unwrap();
+            fs::create_dir(root.path().join("src")).unwrap();
+            fs::write(root.path().join("src/inner.txt"), "inner").unwrap();
+            fs::create_dir(root.path().join("out")).unwrap();
+            let staged = stage(&rooted, from, to).unwrap();
+
+            match taker {
+                Some(bytes) => fs::write(root.path().join(to), bytes).unwrap(),
+                None => fs::create_dir(root.path().join(to)).unwrap(),
+            }
+            let refused = rooted.publish_staged_copy(staged);
+
+            assert!(
+                matches!(&refused, Err(ChanError::PathAlreadyExists(path)) if path == to),
+                "{from}: {refused:?}"
+            );
+            let leaf = to.trim_start_matches("out/").to_string();
+            assert_eq!(
+                tree(&root.path().join("out")),
+                BTreeMap::from([(leaf, taker.map(<[u8]>::to_vec))]),
+                "{from}"
+            );
+        }
+    }
+
+    /// The destination's folder renamed aside after the stage, and another
+    /// folder put at its path: the publication is the write conflict and
+    /// publishes in neither folder, and the stage, which moved with its
+    /// folder, is removed through the folder's handle.
+    ///
+    /// Unix only: on Windows the staged copy's handle of the folder, which
+    /// does not share delete, refuses the rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_folder_moved_after_the_stage_publishes_in_neither_folder() {
+        for (from, leaf) in [("a.txt", "b.txt"), ("src", "dst")] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            fs::write(root.path().join("a.txt"), "alpha").unwrap();
+            fs::create_dir(root.path().join("src")).unwrap();
+            fs::write(root.path().join("src/inner.txt"), "inner").unwrap();
+            fs::create_dir(root.path().join("out")).unwrap();
+            let staged = stage(&rooted, from, &format!("out/{leaf}")).unwrap();
+
+            fs::rename(root.path().join("out"), root.path().join("aside")).unwrap();
+            fs::create_dir(root.path().join("out")).unwrap();
+            let refused = rooted.publish_staged_copy(staged);
+
+            assert!(changed(&refused), "{from}: {refused:?}");
+            assert!(tree(&root.path().join("out")).is_empty(), "{from}");
+            assert!(tree(&root.path().join("aside")).is_empty(), "{from}");
+        }
+    }
+
+    /// The budget and the UTF-8 refusals of `copy` are the staged copy's,
+    /// error for error, and leave no stage and no destination.
+    #[test]
+    fn a_staged_copy_refuses_over_the_budget_and_non_utf8_text_as_copy_does() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 16);
+        fs::write(root.path().join("big.bin"), [b'x'; 17]).unwrap();
+        fs::create_dir(root.path().join("tree")).unwrap();
+        fs::write(root.path().join("tree/big.bin"), [b'x'; 17]).unwrap();
+        fs::write(root.path().join("blob.bin"), b"\xff\xfe not text").unwrap();
+        fs::create_dir(root.path().join("text")).unwrap();
+        fs::write(root.path().join("text/inner.md"), b"\xff\xfe not text").unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+
+        for (from, leaf) in [
+            ("big.bin", "big.bin"),
+            ("tree", "tree"),
+            ("blob.bin", "note.md"),
+            ("text", "text"),
+        ] {
+            let to = format!("out/{leaf}");
+            let copied = rooted.copy(from, &to).unwrap_err();
+            let staged = match stage(&rooted, from, &to) {
+                Err(staged) => staged,
+                Ok(staged) => {
+                    panic!("{from}: staged where copy refused with {copied:?}: {staged:?}")
+                }
+            };
+            assert!(
+                matches!(
+                    (&copied, &staged),
+                    (
+                        ChanError::WriteTooLarge { .. },
+                        ChanError::WriteTooLarge { .. }
+                    ) | (
+                        ChanError::NonUtf8EditableText(_),
+                        ChanError::NonUtf8EditableText(_)
+                    )
+                ),
+                "{from}: copy={copied:?} staged={staged:?}"
+            );
+            assert_eq!(staged.to_string(), copied.to_string(), "{from}");
+            assert!(tree(&root.path().join("out")).is_empty(), "{from}");
+        }
+    }
+
+    /// Nine copies, files and a tree, staged through one `CopyFolder` hold
+    /// one descriptor of the folder between them, as many as one staged
+    /// copy holds, and none once the folder and the copies are gone. The
+    /// descriptors are counted as chan-server's descriptor tests count
+    /// them, by the links of `/proc/self/fd`, so this runs on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copies_staged_through_one_folder_hold_one_descriptor_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        for n in 0..8 {
+            fs::write(root.path().join(format!("f{n}.txt")), format!("{n}")).unwrap();
+        }
+        fs::create_dir_all(root.path().join("src/sub")).unwrap();
+        fs::write(root.path().join("src/a.txt"), "alpha").unwrap();
+        fs::write(root.path().join("src/sub/b.txt"), "beta").unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let out = root.path().join("out").canonicalize().unwrap();
+        let held = || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .filter_map(|fd| fs::read_link(fd.path()).ok())
+                .filter(|target| *target == out)
+                .count()
+        };
+        let staged_into = |folder: &CopyFolder, from: &str, to: &str| {
+            let source = rooted.copy_source(from).unwrap();
+            rooted.stage_copy(&source, folder, to, &kept).unwrap()
+        };
+        assert_eq!(held(), 0);
+
+        let folder = rooted.copy_folder("out").unwrap();
+        assert_eq!(folder.path(), "out");
+        assert_eq!(held(), 1, "the folder");
+        let mut staged = vec![staged_into(&folder, "f0.txt", "out/f0.txt")];
+        assert_eq!(held(), 1, "one staged copy");
+        for n in 1..8 {
+            staged.push(staged_into(
+                &folder,
+                &format!("f{n}.txt"),
+                &format!("out/f{n}.txt"),
+            ));
+        }
+        staged.push(staged_into(&folder, "src", "out/tree"));
+        assert_eq!(stages(&out).len(), 9);
+        assert_eq!(held(), 1, "nine staged copies");
+        drop(folder);
+        assert_eq!(held(), 1, "the staged copies keep the folder's handle");
+        drop(staged);
+        assert_eq!(held(), 0, "a descriptor of the folder outlived its copies");
+        assert!(stages(&out).is_empty());
+    }
+
+    /// A destination whose name another folder holds than the one the copy
+    /// is staged into, the root, another folder or one below it, is refused
+    /// before anything is read or made.
+    #[test]
+    fn a_destination_another_folder_holds_is_refused_before_anything_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        let source = root.path().join("a.txt");
+        fs::write(&source, "alpha").unwrap();
+        for folder in ["out/sub", "elsewhere"] {
+            fs::create_dir_all(root.path().join(folder)).unwrap();
+        }
+        let read = Arc::new(AtomicBool::new(false));
+        let _hook = staged_copy_hooks::while_reading(&source, {
+            let read = Arc::clone(&read);
+            move || read.store(true, Ordering::SeqCst)
+        });
+        let before = tree(root.path());
+        let folder = rooted.copy_folder("out").unwrap();
+        let record = rooted.copy_source("a.txt").unwrap();
+
+        for to in ["a-copy.txt", "elsewhere/a.txt", "out/sub/a.txt"] {
+            let asked = Cell::new(0);
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                false
+            };
+            let refused = rooted.stage_copy(&record, &folder, to, &cancelled);
+            assert!(
+                matches!(refused, Err(ChanError::PathEscape)),
+                "{to}: {refused:?}"
+            );
+            assert_eq!(asked.get(), 0, "{to}");
+            assert!(!read.load(Ordering::SeqCst), "{to}: the source was read");
+            assert_eq!(tree(root.path()), before, "{to}");
+        }
+    }
+
+    /// `copy_source` refuses a symlink and a special file as `copy` refuses
+    /// them, naming the kind and the path.
+    ///
+    /// Unix only, as the crate's other symlink tests: a symlink needs a
+    /// privilege on Windows, and a FIFO is made by `mkfifo`.
+    #[cfg(unix)]
+    #[test]
+    fn copy_source_refuses_a_symlink_and_a_special_file() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.txt"), "alpha").unwrap();
+        std::os::unix::fs::symlink("a.txt", root.path().join("link")).unwrap();
+        let fifo = std::ffi::CString::new(root.path().join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        for (from, kind) in [("link", "symlink"), ("pipe", "fifo")] {
+            let refused = rooted.copy_source(from);
+            assert!(
+                matches!(&refused, Err(ChanError::SpecialFile { kind: found, path })
+                    if found == kind && *path == root.path().join(from)),
+                "{from}: {refused:?}"
+            );
+        }
+    }
+
+    /// A staged copy onto a taken name is `PathAlreadyExists`, and one into
+    /// its own source `DestinationInsideSource`, that refusal coming before
+    /// the taken name's: nothing is read and nothing is made.
+    #[test]
+    fn a_staged_copy_onto_a_taken_name_or_into_its_source_is_refused_and_makes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.txt"), "alpha").unwrap();
+        fs::write(root.path().join("b.txt"), "beta").unwrap();
+        fs::create_dir_all(root.path().join("src/inner")).unwrap();
+        fs::write(root.path().join("src/a.txt"), "alpha").unwrap();
+        fs::write(root.path().join("src/inner/copy"), "taken").unwrap();
+        let before = tree(root.path());
+
+        // The taken destination inside the source comes before the free
+        // one: a copy into its source whose destination is free, staged,
+        // would read its own stage without end.
+        for (from, to, refusal) in [
+            ("a.txt", "b.txt", "a taken name"),
+            ("src", "src/inner/copy", "into its source, the name taken"),
+            ("src", "src/inner/fresh", "into its source"),
+        ] {
+            let asked = Cell::new(0);
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                false
+            };
+            let source = rooted.copy_source(from).unwrap();
+            let folder = rooted.copy_folder(folder_of(to)).unwrap();
+            let refused = rooted.stage_copy(&source, &folder, to, &cancelled);
+            match refusal {
+                "a taken name" => assert!(
+                    matches!(&refused, Err(ChanError::PathAlreadyExists(path)) if path == to),
+                    "{refusal}: {refused:?}"
+                ),
+                _ => assert!(
+                    matches!(&refused, Err(ChanError::DestinationInsideSource(path)) if path == to),
+                    "{refusal}: {refused:?}"
+                ),
+            }
+            assert_eq!(asked.get(), 0, "{refusal}");
+            assert_eq!(tree(root.path()), before, "{refusal}");
+        }
+    }
+
+    /// An entry that goes between its folder's listing and its look: a
+    /// folder of the source's top, removed while the copy reads a file of
+    /// another, and a file of the top, removed while the copy reads
+    /// another. Whichever is read first removes the rest, so the listing's
+    /// order does not matter. Each is the copy changed, with no stage.
+    ///
+    /// Linux only: there a listing this small is read whole by its first
+    /// `getdents`, so a name removed after the listing began is still
+    /// listed. Other platforms' listings are not known to do so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_entry_gone_between_its_listing_and_its_look_is_a_changed_copy() {
+        for (case, entries) in [
+            ("folders", ["x/f.txt", "y/f.txt", "z/f.txt"]),
+            ("files", ["x.txt", "y.txt", "z.txt"]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = open(root.path(), 1024);
+            let src = root.path().join("src");
+            let tops: Vec<PathBuf> = entries
+                .iter()
+                .map(|entry| src.join(entry.split('/').next().unwrap()))
+                .collect();
+            for entry in entries {
+                let path = src.join(entry);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, "bytes").unwrap();
+            }
+            let removed = Arc::new(AtomicBool::new(false));
+            let _hooks: Vec<_> = entries
+                .iter()
+                .zip(&tops)
+                .map(|(entry, mine)| {
+                    let others: Vec<PathBuf> =
+                        tops.iter().filter(|top| *top != mine).cloned().collect();
+                    let removed = Arc::clone(&removed);
+                    staged_copy_hooks::while_reading(&src.join(entry), move || {
+                        for other in others {
+                            if other.is_dir() {
+                                fs::remove_dir_all(other).unwrap();
+                            } else {
+                                fs::remove_file(other).unwrap();
+                            }
+                        }
+                        removed.store(true, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+
+            let refused = stage(&rooted, "src", "dst");
+
+            assert!(
+                removed.load(Ordering::SeqCst),
+                "{case}: nothing was removed"
+            );
+            assert!(changed(&refused), "{case}: {refused:?}");
+            assert!(!root.path().join("dst").exists(), "{case}");
+            assert!(stages(root.path()).is_empty(), "{case}");
+        }
+    }
+
+    /// The root renamed away before the publication: the root's error, and
+    /// nothing published in the moved root, nor a stage left there. The root
+    /// renamed away once the name is taken: the root's error, with the copy
+    /// at its name in the moved root.
+    ///
+    /// Unix only, as the crate's other tests that rename an open root:
+    /// Windows refuses that rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_lost_before_or_during_the_publication_is_the_root_error() {
+        for case in ["before the publication", "once the name is taken"] {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("root");
+            let moved = parent.path().join("moved");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.txt"), "alpha").unwrap();
+            let rooted = open(&root, 1024);
+            let staged = stage(&rooted, "a.txt", "b.txt").unwrap();
+
+            let _hook = match case {
+                "before the publication" => {
+                    fs::rename(&root, &moved).unwrap();
+                    None
+                }
+                _ => Some(staged_copy_hooks::after_named(&root.join("b.txt"), {
+                    let (root, moved) = (root.clone(), moved.clone());
+                    move || fs::rename(root, moved).unwrap()
+                })),
+            };
+            let refused = rooted.publish_staged_copy(staged);
+
+            assert!(
+                matches!(&refused, Err(ChanError::WorkspaceRootMissing(path)) if *path == root),
+                "{case}: {refused:?}"
+            );
+            match case {
+                "before the publication" => {
+                    assert!(!moved.join("b.txt").exists(), "{case}: published");
+                }
+                _ => assert_eq!(
+                    fs::read_to_string(moved.join("b.txt")).unwrap(),
+                    "alpha",
+                    "{case}"
+                ),
+            }
+            assert!(stages(&moved).is_empty(), "{case}");
+        }
+    }
+
+    /// The folder removed after `copy_folder` opened it: the stage's `mkdir`
+    /// through the held handle answers `NotFound`, and nothing is made.
+    ///
+    /// Linux only: that answer of a `mkdirat` into a removed directory is
+    /// Linux's, and is not known for other platforms here (Windows refuses
+    /// the removal while the handle is held).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_removed_after_it_was_opened_is_not_found_at_the_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = open(root.path(), 1024);
+        fs::write(root.path().join("a.txt"), "alpha").unwrap();
+        fs::create_dir(root.path().join("out")).unwrap();
+        let folder = rooted.copy_folder("out").unwrap();
+        fs::remove_dir(root.path().join("out")).unwrap();
+        let before = tree(root.path());
+
+        let source = rooted.copy_source("a.txt").unwrap();
+        let refused = rooted.stage_copy(&source, &folder, "out/b.txt", &kept);
+
+        assert!(
+            matches!(&refused, Err(ChanError::NotFound(_))),
+            "{refused:?}"
+        );
+        assert_eq!(tree(root.path()), before);
     }
 }
 

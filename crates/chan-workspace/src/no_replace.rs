@@ -110,7 +110,7 @@ macro_rules! hook {
 mod fallback;
 mod install;
 
-pub(crate) use install::Placed;
+pub(crate) use install::{scan, Manifest, Placed};
 
 /// An entry this process made under a reserved name no other writer knows: a
 /// temporary file from an exclusive create, or a stage directory from an

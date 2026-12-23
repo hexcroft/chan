@@ -27,8 +27,9 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, FolderRemoval, JudgedLook, Look, MadeFolder,
-    MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RootedFs, StagedWrite,
+    canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, FolderRemoval, JudgedLook,
+    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RootedFs,
+    StagedCopy, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -3924,6 +3925,112 @@ impl Workspace {
     /// graph can react. Sorted for stable diffs.
     pub fn copy(&self, from: &str, to: &str) -> Result<CopyOutcome> {
         self.fs.copy(from, to)
+    }
+
+    /// What a staged copy of `from` will read ([`CopySource`]), by a look
+    /// that reads no byte and follows no final link: a regular file with its
+    /// identity and the marks a write moves (length, modification time,
+    /// change time), or a folder by its identity. The answer holds no
+    /// handle. A symlink or a special file is `SpecialFile`, as
+    /// [`copy`](Self::copy) refuses it, and a missing source `NotFound`.
+    pub fn copy_source(&self, from: &str) -> Result<CopySource> {
+        self.fs.copy_source(from)
+    }
+
+    /// Open the folder `dir` names (`""` for the root) once, to stage copies
+    /// into ([`CopyFolder`]): every copy [`stage_copy`](Self::stage_copy)
+    /// stages through it shares its one handle, so a batch of copies into
+    /// one folder holds one descriptor of it, closed when the `CopyFolder`
+    /// and every staged copy made through it are gone. The root is checked
+    /// first. The folder is resolved as [`copy`](Self::copy) resolves a
+    /// destination's folder, a symlink inside the root to a directory
+    /// followed; it must exist: a folder missing on the way, the folder
+    /// itself included, is `NotFound` naming it (`not found: <folder>`),
+    /// with nothing made, and anything else on the way that is not a folder
+    /// is the error [`missing_folders`](Self::missing_folders) answers for
+    /// it. On Windows the handle does not share delete, so the folder cannot
+    /// be renamed or removed while it is held.
+    pub fn copy_folder(&self, dir: &str) -> Result<CopyFolder> {
+        self.fs.copy_folder(dir)
+    }
+
+    /// Copy what `source` recorded to `to`, a workspace-rooted path that
+    /// must be free, in a private stage made in `folder`, and seal the
+    /// stage, publishing nothing:
+    /// [`publish_staged_copy`](Self::publish_staged_copy) does that later,
+    /// on any thread.
+    ///
+    /// `folder` must be the folder that holds `to`'s name, else the copy is
+    /// `PathEscape` before anything is read or made. The checks then come
+    /// in [`copy`](Self::copy)'s order: a destination
+    /// inside the source is `DestinationInsideSource`, and a source gone by
+    /// then `NotFound`, as `copy` answers both; the source must still be
+    /// what `source` recorded (a file the same and unwritten, read from the
+    /// handle its bytes come through; a folder the same), else the copy
+    /// changed; an entry at `to` is `PathAlreadyExists(to)`; a folder's
+    /// tree is preflighted as `copy` preflights it (a symlink or special
+    /// file in it is `SpecialFile`, a name that is not UTF-8 an `Io`
+    /// error). The root is checked, and the stage is a hidden directory made
+    /// through `folder`'s shared handle by one exclusive `mkdir`
+    /// (`.<leaf>.chan-copy-<suffix>`, the name `copy` stages under); no
+    /// folder is opened again, and nothing else is made outside the stage.
+    /// A folder removed since [`copy_folder`](Self::copy_folder) opened it
+    /// is what that `mkdir` answers: on Linux `NotFound`; on Windows the
+    /// held handle refuses the removal.
+    ///
+    /// Bytes go as `copy` sends them, through the bounded reader into an
+    /// atomic temporary inside the stage, under the transfer budget
+    /// (`WriteTooLarge`) and the UTF-8 rule of an editable-text name
+    /// (`NonUtf8EditableText` naming the final path). `cancelled` is asked
+    /// before each file and with each chunk; a yes ends the copy as
+    /// [`ChanError::Cancelled`]. Each source file's identity and marks are
+    /// read from its open handle before its first byte and compared once
+    /// its read ends, however it ends (a write that shortens the file ends
+    /// the read early and is a change too); each staged file is read back
+    /// whole and compared with the SHA-256 taken as it streamed, another
+    /// being an `Io` error naming the file; every folder made in the stage
+    /// is synced, an empty one too.
+    /// The seal is the stage's manifest (every folder and file in it with
+    /// its identity) and the source's as read (every file with the marks it
+    /// was read at, every folder by its identity).
+    ///
+    /// A copy whose source changed is [`ChanError::WriteConflict`] with no
+    /// time. Every failure removes the stage before it answers, a removal
+    /// that fails folded into the error.
+    pub fn stage_copy(
+        &self,
+        source: &CopySource,
+        folder: &CopyFolder,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedCopy> {
+        self.fs.stage_copy(source, folder, to, cancelled)
+    }
+
+    /// Publish a copy [`stage_copy`](Self::stage_copy) staged, without
+    /// replacing anything, and answer the paths it created, as
+    /// [`copy`](Self::copy) does. In this order: the root is checked; the
+    /// folder the stage was made in must still be the folder the
+    /// destination's path names, else the copy is
+    /// [`ChanError::WriteConflict`] and nothing is published or made; the
+    /// stage, read again, must equal its sealed manifest, and the source,
+    /// read again, the manifest it was read with (a file added, removed,
+    /// replaced or written under a copied folder counts), else the same
+    /// write conflict; then the stage takes the destination's name by a
+    /// rename that refuses an existing entry, a name taken meanwhile being
+    /// kept and the copy `PathAlreadyExists`, and a file the fallback copy
+    /// arm created and lost before it was proved the write conflict naming
+    /// the time of what has the name now; then the folder that holds the
+    /// name is synced, for a file and a tree alike, and the root checked
+    /// again. No check reads a byte: each reads the stage's and the
+    /// source's entries by their identity.
+    ///
+    /// Everything goes through the folder's shared handle the staged copy
+    /// holds. A publication that fails has removed the stage, through that
+    /// handle, before it answers; one that succeeds leaves nothing of the
+    /// stage.
+    pub fn publish_staged_copy(&self, staged: StagedCopy) -> Result<CopyOutcome> {
+        self.fs.publish_staged_copy(staged)
     }
 
     /// Resolve a non-colliding destination path for pasting `name` into

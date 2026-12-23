@@ -295,6 +295,25 @@ pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> 
     }
 }
 
+/// The regular file the open handle `file` is, with its marks, read from the
+/// handle itself (`fstat` on Unix): the file the handle reads whatever holds
+/// its name now. `Ok(None)` is a handle of anything else.
+pub(crate) fn file_of_handle(file: &std::fs::File) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        Ok(FileId::from_std_metadata(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_of(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(unsupported())
+    }
+}
+
 /// Which entry the open handle `file` is, read from the handle itself.
 pub(crate) fn node_of(file: &cap_std::fs::File) -> io::Result<NodeId> {
     #[cfg(unix)]
