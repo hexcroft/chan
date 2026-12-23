@@ -8,7 +8,9 @@
 // all of a leg's pages share one origin, its storage and its Web Locks, and
 // the relay holds, drops or passes each document frame and sync request. No
 // leg may write the file over the files route: a `PUT /api/fs/<path>` of a
-// leg's file fails it.
+// leg's file fails it. What each page showed is read from the shared prompt
+// history (`readPrompts`), which keeps every question and banner a page
+// showed, however briefly, across its reloads.
 //
 // Crash and reopen, twice. One window shows one file in two panes, a live
 // tab in each. With every push of the file dropped by the relay (never
@@ -23,9 +25,13 @@
 // alone. Each tab's next edit goes out under a fresh id from seq 1. No
 // question, prompt or recovery offer is shown, every tab settles, and the
 // file holds each marker once. The second run types into the panes in the
-// other order, so the newer copy belongs to the other pane: the restore
-// pairs the newest copy with the first load, so the two runs pair the
-// histories with the two panes both ways.
+// other order, so the newer copy belongs to the other pane. The loads pair
+// the copies newest first in the order they began, the first pane's first,
+// so the first pane resumes the second pane's copy in the first run and its
+// own in the second: each run pins that pairing. A resumed tab's copies,
+// written under the id its later edit goes out under, carry the run it took
+// over in their lineage and name the claimed copy's key as superseded; the
+// page's storage writes are recorded (ids and keys, no text) to read them.
 //
 // Two windows race for one copy. A writer types a marker whose push is
 // dropped, its copy X is stored, and its renderer is crashed. Two windows
@@ -33,29 +39,40 @@
 // windows' sockets and sync requests names `client=X`, X's run is sent only
 // by that window, and the other window's first push is its own edit under
 // its own attach id at seq 1. Each marker lands once and neither window
-// shows a prompt or offer.
+// shows a prompt, question or banner.
 //
 // A frozen holder's lock is stolen. A window types a marker under its
 // allocator F and is frozen (`Page.setWebLifecycleState`), a stand-in for a
 // page parked in the back/forward cache. Another window of the origin steals
 // `chan:copy:F` and keeps it. Thawed, the holder must ask for F's name back,
-// show the wait behind another window's hold, and neither attach nor push
-// under F while the other window holds it. Once that window lets go, the
-// holder attaches with `snapshot=1`, under F only then (the attach names the
-// head run's id, which is F while F's distrusted run leads the queue), proves
-// F spent (`chan:recovery-spent:F` through the queued seq), sends no push
-// under F, and its next edit goes out under a fresh id numbered from 1.
-// Where the server holds the marker already (the push went through and only
-// the answers on that socket were dropped) the tab settles with no question;
-// where it never arrived (the push was dropped) the tab asks with an unknown
-// outcome, and Keep my edits lands the marker once, leaving the seven-day
-// copy of the text it did not choose. The WebKitGTK back/forward cache leg
-// is a named skip in the result.
+// show the wait behind another window's hold (in either of its two
+// wordings: it may first say it waits on the name it attaches under, then on
+// the copy's hold), and make no attach under F and no push while the other
+// window holds it; every attach made then is checked. Once that window lets
+// go, the holder's first attach is under F with `snapshot=1` (the attach
+// names the head run's id, which is F while F's distrusted run leads the
+// queue), and it proves F spent (`chan:recovery-spent:F` through the queued
+// seq). Every push after the thaw goes out under one fresh id F2, named by
+// nothing before the thaw and numbered from 1, and every other attach after
+// the thaw names F2. Where the server holds the marker already (the push
+// went through and only the answers on that socket were dropped) the tab
+// settles with no question, keeps no copy of a text not chosen and never
+// sends the marker again; where it never arrived (the push was dropped) the
+// tab asks the unknown-outcome question and nothing else, and Keep my edits
+// lands the marker once as F2's first push, leaving exactly one seven-day
+// copy, of the server's text it did not choose. What the holder showed is
+// read once it settles and again at the leg's end: its wait, and in the
+// second case that question and the copy's banner, each with its own
+// buttons, and nothing more. The WebKitGTK back/forward cache leg is a named
+// skip in the result.
 //
 // A page that resumed one copy into both tabs, or into neither, fails on the
-// attaches by id or on the marker counts; one that let both racing windows
-// attach under X fails on the X attach count; one that kept numbering under
-// F after losing its lock fails on the pushes after the thaw. A page that
+// attaches by id or on the marker counts, and one that paired the copies
+// with the panes the other way on the pairing; one that let both racing
+// windows attach under X fails on the X attach count; one that kept
+// numbering under F after losing its lock, or attached first under another
+// id once it held F again, fails on the attaches and pushes after the thaw.
+// A page that
 // keeps only text copies (no replica copy with its unsent run) fails at the
 // first wait for a replica copy in every leg.
 //
@@ -66,7 +83,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { consoleRecord, paneList, shellFor } from "../lib/hybrid-nav-files.mjs";
-import { selectLegs } from "../lib/replica-e2e.mjs";
+import { readPrompts, selectLegs, watchPrompts } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
 const RUN = Date.now().toString(36);
@@ -84,6 +101,14 @@ const SUSPENDED = "Another window of this browser still holds some of this tab's
 const AWAITING = "Sending this tab's edits waits until another window of this browser lets go of them";
 const isWait = (x) => x.kind === "banner" && (x.text.startsWith(SUSPENDED) || x.text.startsWith(AWAITING));
 const NOT_CHOSEN = "This is the text you did not choose";
+const WAIT_BUTTONS = ["Keep my text as a copy", "Download"];
+const NOT_CHOSEN_BUTTONS = [RESTORE, "Discard recovery copy"];
+// The question an unknown outcome asks, as the probe reads it and as its
+// banner words it.
+const UNKNOWN_ASKED = { why: "unknown-outcome", unknownOutcome: true };
+const UNKNOWN_QUESTION = "The server could not confirm which of this tab's edits it received, and the file now holds other text. Some of your edits may already be on the server. Keep your edits, or use the current text shown below.";
+const QUESTION_BUTTONS = [KEEP_MINE, "Use the current text", "Download"];
+const sameList = (a, b) => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
 const ARM_MS = 180_000;
 /// The pump redials a socket that stays silent this long after a push.
 const SILENCE_MS = 4_000;
@@ -212,32 +237,41 @@ function sentUpdates(wire, path, since = 0) {
   return out.sort((a, b) => a.at - b.at);
 }
 
-/// Record, from the first parse of each document the page loads, every
-/// question, prompt and recovery banner it shows, however briefly.
-async function watchPrompts(page) {
-  await page.evaluateOnNewDocument(() => {
-    const seen = [];
-    globalThis.__c376Seen = seen;
-    const look = () => {
-      const found = [];
-      for (const el of document.querySelectorAll(".recovery-banner")) {
-        const buttons = [...el.querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
-        found.push({ kind: el.classList.contains("recovery-banner-question") ? "question" : "banner", text: (el.querySelector(".recovery-banner-text")?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 300), buttons });
-      }
-      if (document.querySelector("#confirm-title")) found.push({ kind: "confirm", text: document.querySelector("#confirm-title")?.textContent?.trim() ?? "" });
-      if (document.querySelector('[aria-labelledby="conflict-title"]')) found.push({ kind: "conflict", text: "" });
-      for (const f of found) {
-        const key = JSON.stringify(f);
-        if (!seen.some((s) => s.key === key)) seen.push({ key, at: Date.now(), ...f });
-      }
-    };
-    const start = () => new MutationObserver(look).observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
-    if (document.documentElement) start();
-    else document.addEventListener("readystatechange", start, { once: true });
-  });
+/// Every question, prompt and banner the page showed, from its first
+/// document on and across its reloads, as one list; fails when the page has
+/// no watcher.
+async function seenOn(page) {
+  const seen = await readPrompts(page);
+  check(seen && Array.isArray(seen.prompts) && Array.isArray(seen.banners) && seen.live === "read", `the page's prompt history cannot be read: ${JSON.stringify(seen && { live: seen.live, documents: seen.documents })}`);
+  return [...seen.prompts, ...seen.banners].map(({ kind, text, buttons, at, load }) => ({ kind, text, buttons, at, load }));
 }
 
-const readPrompts = (page) => page.evaluate(() => (globalThis.__c376Seen ?? []).map(({ key, ...rest }) => rest));
+/// Record, from the first parse of each document the page loads, every
+/// recovery copy it writes: its id, history and kind, the ids its lineage
+/// names and the keys it supersedes, never its text.
+async function watchCopyWrites(page) {
+  await page.evaluateOnNewDocument((prefix) => {
+    const log = [];
+    globalThis.__c376CopyWrites = log;
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (this === globalThis.localStorage && typeof key === "string" && key.startsWith(prefix) && log.length < 5_000) {
+        try {
+          const v = JSON.parse(value);
+          log.push({
+            id: v?.id ?? null, history: v?.history ?? null, kind: v?.kind ?? null, gen: v?.gen ?? null, at: Date.now(),
+            lineage: Array.isArray(v?.lineage) ? v.lineage.map((l) => l?.id ?? null) : [], preds: Array.isArray(v?.preds) ? v.preds.map((p) => p?.key ?? null) : [],
+          });
+        } catch {
+          log.push({ id: null, history: null, kind: null, gen: null, at: Date.now(), lineage: [], preds: [] });
+        }
+      }
+      return set.call(this, key, value);
+    };
+  }, COPY_PREFIX);
+}
+
+const readCopyWrites = (page) => page.evaluate(() => globalThis.__c376CopyWrites ?? null);
 
 /// The probe's hubs for `path`'s tabs (by text the tab holds), or null when
 /// the page has no probe.
@@ -320,6 +354,26 @@ async function readCopies(page, path) {
   return copies.filter((c) => c.draft === false && c.part === path && !named.has(`${c.key}#${c.gen}`) && c.gen === top.get(c.history));
 }
 
+/// Every format-2 copy of the file `path` in the page's origin, current or
+/// not, whatever its kind.
+async function readStored(page, path) {
+  const raw = await page.evaluate((prefix) => {
+    const out = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(prefix)) out.push(localStorage.getItem(key));
+    }
+    return out;
+  }, COPY_PREFIX);
+  const copies = [];
+  for (const r of raw) {
+    let value;
+    try { value = JSON.parse(r ?? "null"); } catch { continue; }
+    if (value?.format === 2 && value.draft === false && value.part === path) copies.push(value);
+  }
+  return copies;
+}
+
 /// A copy as a result may hold it: no text, its queue by id and number.
 function copySummary(c) {
   const body = c.kind === "replica" ? c.copy : null;
@@ -342,6 +396,7 @@ async function openPage(ctx, proxy, record, w, label) {
   record.watch(page, label);
   await page.setViewport({ width: 1400, height: 900 });
   await watchPrompts(page);
+  await watchCopyWrites(page);
   const { wire, cdp } = await watchWire(page);
   const url = new URL(ctx.serverUrl);
   url.port = new URL(proxy.url).port;
@@ -555,7 +610,32 @@ async function crashLeg(ctx, record, n, reversed, out) {
           `the later edit ${m.trim()} went out as ${JSON.stringify(out.later)}, not under a fresh id from 1`);
       }
       assertOnce(readFileSync(file, "utf8"), [m1, m2, n1, n2], "the file");
-      const seen = await readPrompts(again.page);
+
+      // Which copy each pane resumed: a tab writes its copies under the id
+      // that numbers its edits, and a resumed tab's copy carries the run it
+      // took over in its lineage and names the claimed copy's key as
+      // superseded, so the copies written under the id its later edit went
+      // out under name the copy it resumed. The loads pair the copies newest
+      // first, in the order they began: the first pane's load begins first,
+      // so it takes the newer copy, which is the second marker's in the
+      // first run and the first marker's in the reversed one.
+      const writes = await readCopyWrites(again.page);
+      check(Array.isArray(writes), "the reopened page has no copy-write log");
+      const newest = copies[0].writtenAt > copies[1].writtenAt ? 0 : 1;
+      check(copies[0].writtenAt !== copies[1].writtenAt, `the two copies were written at the same time: ${JSON.stringify(out.copies)}`);
+      check(newest === (reversed ? 0 : 1), `the copy typed last is not the newer one: ${JSON.stringify(out.copies)}`);
+      out.pairing = [];
+      for (const [i, m] of [n1, n2].entries()) {
+        const id = later.find((p) => p.markers.includes(m)).updates[0].client;
+        const mine = writes.filter((x) => x.id === id);
+        const named = copies.flatMap((c, k) => (mine.some((x) => x.lineage.includes(c.id) || x.preds.includes(c.key)) ? [`copy${k + 1}`] : []));
+        out.pairing.push({ pane: reopened[i], writes: mine.length, resumed: named });
+      }
+      const wantPairing = [[`copy${newest + 1}`], [`copy${2 - newest}`]];
+      check(JSON.stringify(out.pairing.map((p) => p.resumed)) === JSON.stringify(wantPairing),
+        `the panes did not resume the copies newest first in pane order (want ${JSON.stringify(wantPairing)}): ${JSON.stringify(out.pairing)}`);
+
+      const seen = await seenOn(again.page);
       out.prompts = seen;
       check(seen.length === 0, `the reopened window showed a prompt, question or banner: ${JSON.stringify(seen)}`);
       check(again.wire.puts.length === 0, `the reopened window wrote the file ${again.wire.puts.length} times`);
@@ -636,7 +716,7 @@ async function raceLeg(ctx, record, out) {
       check(winnerNext && winnerNext.updates[0].client !== xId, `the winner's next edit went out under the copy's id: ${JSON.stringify(winnerNext)}`);
       assertOnce(readFileSync(file, "utf8"), [mx, mp, mq], "the file");
       for (const win of [p, q]) {
-        const seen = await readPrompts(win.page);
+        const seen = await seenOn(win.page);
         check(seen.length === 0, `${win.label} showed a prompt, question or banner: ${JSON.stringify(seen)}`);
         check(win.wire.puts.length === 0, `${win.label} wrote the file over the files route`);
       }
@@ -735,53 +815,81 @@ async function stealLeg(ctx, record, mode, out) {
       const waiting = await until("the holder waiting on F's name", 10_000, async () =>
         ((await readHubs(a.page)) ?? []).find((h) => h.awaitingOwner === fId) ?? null, () => readHubs(a.page));
       out.waitingReading = { status: waiting.status, queue: waiting.queue.map((u) => ({ client: u.client === fId ? "F" : "fresh", seq: u.seq })) };
+      const shown = await until("the holder's wait shown", 10_000, async () => (await seenOn(a.page)).find(isWait), () => seenOn(a.page));
+      out.waitShown = { wait: shown.text.startsWith(SUSPENDED) ? "suspended" : "awaiting", buttons: shown.buttons };
+      // Every attach the holder made while the other window held F, read
+      // just before that window lets go of it.
       const underSteal = attachesOf(a.wire, doc, thawAt);
-      check(underSteal.every((x) => x.client !== fId), `the holder attached under F while another window held it: ${JSON.stringify(underSteal)}`);
+      out.attachesUnderSteal = underSteal.map((x) => ({ via: x.via, client: x.client === fId ? "F" : "other", snapshot: x.snapshot }));
+      check(underSteal.every((x) => x.client !== fId), `the holder attached under F while another window held it: ${JSON.stringify(out.attachesUnderSteal)}`);
       check(sentUpdates(a.wire, doc, thawAt).length === 0, "the holder pushed while another window held F");
-      const suspended = await until("the holder's wait shown", 10_000, async () => (await readPrompts(a.page)).find((x) => x.text.startsWith(SUSPENDED)));
-      out.suspended = suspended.buttons;
       const releaseAt = Date.now();
       await b.page.evaluate(() => globalThis.__c376Release?.());
-      const attach = await until("the thawed holder's attach", 30_000, () => attachesOf(a.wire, doc, thawAt)[0]);
-      out.attachAfterThaw = { via: attach.via, client: attach.client === fId ? "F" : "fresh", snapshot: attach.snapshot, afterRelease: attach.at >= releaseAt };
+      const attach = await until("the thawed holder's first attach after the release", 30_000, () => attachesOf(a.wire, doc, thawAt)[underSteal.length]);
+      out.attachAfterRelease = { via: attach.via, client: attach.client === fId ? "F" : "other", snapshot: attach.snapshot, afterRelease: attach.at >= releaseAt };
       // The attach names the head run's id, which is F while F's distrusted
-      // run leads the queue, and only once the page holds F again.
-      check(attach.client === fId ? attach.at >= releaseAt : Boolean(attach.client), `the thawed holder's attach: ${JSON.stringify(out.attachAfterThaw)}`);
-      check(attach.snapshot === "1", `the thawed holder's attach did not ask for a snapshot: ${JSON.stringify(out.attachAfterThaw)}`);
+      // run leads the queue, only once the page holds F again, and asks for
+      // a snapshot.
+      check(attach.client === fId && attach.at >= releaseAt && attach.snapshot === "1",
+        `the thawed holder's first attach after the release is not under F with a snapshot: ${JSON.stringify(out.attachAfterRelease)}`);
       const spent = await until("F's spent record", 30_000, async () => {
         const s = await readSpent(a.page, fId);
         return s && s.id === fId && Number.isSafeInteger(s.upTo) && s.upTo >= upTo ? s : null;
       }, () => readSpent(a.page, fId));
       out.spent = { format: spent.format, upTo: spent.upTo, queuedUpTo: upTo };
 
+      // What the holder may show: its wait, in either wording, and in the
+      // unspent case the one question an unknown outcome asks and the
+      // seven-day copy of the text its answer did not choose.
+      const allowed = (x) =>
+        (isWait(x) && sameList(x.buttons, WAIT_BUTTONS)) ||
+        (mode === "unspent" && x.kind === "question-banner" && x.text.startsWith(UNKNOWN_QUESTION) && sameList(x.buttons, QUESTION_BUTTONS)) ||
+        (mode === "unspent" && x.kind === "probe-question" && x.text.endsWith(` ${JSON.stringify(UNKNOWN_ASKED)}`)) ||
+        (mode === "unspent" && x.kind === "banner" && x.text.startsWith(NOT_CHOSEN) && sameList(x.buttons, NOT_CHOSEN_BUTTONS));
+      const checkShown = async (when) => {
+        const seen = await seenOn(a.page);
+        check(seen.every(allowed), `${when}, the holder showed more than ${mode === "consumed" ? "its wait though the server held its text" : "its wait, its unknown-outcome question and the copy of the text not chosen"}: ${JSON.stringify(seen)}`);
+        if (mode === "unspent") check(seen.some((x) => x.kind === "question-banner"), `${when}, no question banner was seen: ${JSON.stringify(seen)}`);
+        return seen;
+      };
+      // The text the question's answer did not choose: the server's, which
+      // never got the marker. The consumed holder asks nothing, so it keeps
+      // no such copy.
+      let notChosenWant = 0;
+      const checkNotChosen = async (when) => {
+        const kept = (await readStored(a.page, doc)).filter((c) => c.kind === "not-chosen");
+        check(kept.length === notChosenWant && kept.every((c) => c.text === seed),
+          `${when}, the not-chosen copies are not ${notChosenWant === 0 ? "none" : "one of the server's text"}: ${JSON.stringify(kept.map((c) => ({ id: c.id, isSeed: c.text === seed, markers: markersIn(c.text) })))}`);
+        return kept.length;
+      };
+
       if (mode === "consumed") {
         await waitDisk(file, withMark, "the file holding the forwarded marker");
         await waitSettled(a, doc, withMark, "the holder settled with no question");
-        const seen = await readPrompts(a.page);
-        out.prompts = seen;
-        check(seen.every(isWait),
-          `the holder showed more than its wait though the server held its text: ${JSON.stringify(seen)}`);
+        out.prompts = await checkShown("once settled");
+        await checkNotChosen("once settled");
       } else {
         const asking = await until("the holder's unknown-outcome question", 30_000, async () => {
           const hub = ((await readHubs(a.page)) ?? []).find((h) => h.question !== null);
           return hub ?? null;
         }, () => readHubs(a.page));
         out.question = asking.question;
-        check(asking.question.unknownOutcome === true, `the question does not say the outcome is unknown: ${JSON.stringify(asking.question)}`);
+        check(JSON.stringify(asking.question) === JSON.stringify(UNKNOWN_ASKED), `the question is not the unknown-outcome one: ${JSON.stringify(asking.question)}`);
         check(readFileSync(file, "utf8") === seed, "the marker reached the file before the question was answered");
+        await checkNotChosen("before the answer");
         const clicked = await a.page.evaluate((label) => {
           const button = [...document.querySelectorAll(".recovery-banner-question button")].find((x) => x.textContent?.trim() === label);
           button?.click();
           return !!button;
         }, KEEP_MINE);
-        check(clicked, `the question shows no ${KEEP_MINE} button: ${JSON.stringify(await readPrompts(a.page))}`);
+        check(clicked, `the question shows no ${KEEP_MINE} button: ${JSON.stringify(await seenOn(a.page))}`);
         await waitDisk(file, withMark, "the file holding the kept marker");
         await waitSettled(a, doc, withMark, "the holder settled after its answer");
-        const seen = await readPrompts(a.page);
-        out.prompts = seen;
-        check(seen.every((x) => x.kind === "question" || isWait(x) || x.text.startsWith(NOT_CHOSEN)),
-          `the holder showed more than its wait, its question and the copy of the text not chosen: ${JSON.stringify(seen)}`);
-        check(seen.filter((x) => x.buttons?.includes(RESTORE)).every((x) => x.text.startsWith(NOT_CHOSEN)), "the holder offered a recovery copy of its own edits");
+        out.prompts = await checkShown("once settled after the answer");
+        notChosenWant = 1;
+        await until("one not-chosen copy of the server's text", 10_000, async () => (await readStored(a.page, doc)).some((c) => c.kind === "not-chosen"),
+          async () => (await readStored(a.page, doc)).map((c) => ({ kind: c.kind, id: c.id })));
+        await checkNotChosen("once settled after the answer");
       }
       const nextMark = marker(` C3n${mode.slice(0, 1)}`);
       const nextAt = Date.now();
@@ -790,14 +898,34 @@ async function stealLeg(ctx, record, mode, out) {
       await waitDisk(file, withNext, "the file holding the holder's next edit");
       await waitSettled(a, doc, withNext, "the holder settled after its next edit");
       const next = sentUpdates(a.wire, doc, nextAt).find((x) => x.markers.includes(nextMark));
-      out.nextPush = next && next.updates.map((u) => ({ client: u.client === fId ? "F" : "fresh", seq: u.seq }));
-      const fresh = next?.updates[0].client;
-      const freshSeqs = sentUpdates(a.wire, doc, thawAt).flatMap((x) => x.updates).filter((u) => u.client === fresh).map((u) => u.seq);
-      out.freshSeqs = [...new Set(freshSeqs)];
-      check(next && fresh !== fId && out.freshSeqs.every((n, i) => n === i + 1), `the holder's next edit is not under a fresh id numbered from 1: ${JSON.stringify({ next: out.nextPush, seqs: out.freshSeqs })}`);
+      check(next, "the holder's next edit was never pushed");
+      // F2: the fresh id the holder numbers under once F is lost. No attach
+      // or push before the thaw named it.
+      const f2 = next.updates[0].client;
+      const beforeThaw = new Set([
+        ...attachesOf(a.wire, doc).filter((x) => x.at < thawAt).map((x) => x.client),
+        ...sentUpdates(a.wire, doc).filter((x) => x.at < thawAt).flatMap((x) => x.updates.map((u) => u.client)),
+      ]);
+      const idName = (id) => (id === fId ? "F" : id === f2 ? "F2" : "other");
       const after = sentUpdates(a.wire, doc, thawAt);
-      out.pushesAfterThaw = after.map((s) => ({ via: s.via, updates: s.updates.map((u) => ({ client: u.client === fId ? "F" : "fresh", seq: u.seq })), markers: s.markers }));
-      check(after.every((s) => s.updates.every((u) => u.client !== fId)), `the thawed holder pushed under F: ${JSON.stringify(out.pushesAfterThaw)}`);
+      out.pushesAfterThaw = after.map((s) => ({ via: s.via, updates: s.updates.map((u) => ({ client: idName(u.client), seq: u.seq })), markers: s.markers }));
+      out.freshSeqs = [...new Set(after.flatMap((x) => x.updates).map((u) => u.seq))];
+      check(f2 && f2 !== fId && !beforeThaw.has(f2), `the holder's next edit is not under a fresh id: ${JSON.stringify(out.pushesAfterThaw)}`);
+      check(after.every((s) => s.updates.every((u) => u.client === f2)), `the thawed holder pushed under another id than its fresh one: ${JSON.stringify(out.pushesAfterThaw)}`);
+      check(out.freshSeqs.every((n, i) => n === i + 1), `the fresh id is not numbered from 1 in order: ${JSON.stringify(out.pushesAfterThaw)}`);
+      // The unspent holder's kept marker goes out first, under F2 at 1; the
+      // consumed holder never sends it again.
+      if (mode === "unspent") {
+        check(after[0]?.markers.join() === ma && after[0].updates[0].seq === 1, `the kept marker was not the fresh id's first push: ${JSON.stringify(out.pushesAfterThaw)}`);
+      } else {
+        check(after.every((s) => !s.markers.includes(ma)), `the consumed holder sent its marker again: ${JSON.stringify(out.pushesAfterThaw)}`);
+      }
+      const attachesAfter = attachesOf(a.wire, doc, thawAt);
+      out.attachesAfterThaw = attachesAfter.map((x) => ({ via: x.via, client: idName(x.client), snapshot: x.snapshot, afterRelease: x.at >= releaseAt }));
+      check(attachesAfter.every((x) => x.client === f2 || (x.client === fId && x.at >= releaseAt)),
+        `an attach after the thaw named neither F after the release nor the fresh id: ${JSON.stringify(out.attachesAfterThaw)}`);
+      out.promptsAtEnd = await checkShown("at the end");
+      await checkNotChosen("at the end");
       assertOnce(readFileSync(file, "utf8"), [ma, nextMark], "the file");
       check(a.wire.puts.length === 0, "the holder wrote the file over the files route");
     });
