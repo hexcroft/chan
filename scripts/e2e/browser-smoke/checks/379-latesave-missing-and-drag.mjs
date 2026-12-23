@@ -46,13 +46,14 @@
 // No page may show a first-attach question, a changed-on-disk banner or any
 // other question.
 //
-// `SMOKE_379_LEGS` (comma-separated leg names) runs only those legs.
+// `SMOKE_379_LEGS` (comma-separated leg names) runs only those legs; an empty
+// selection or an unknown name fails the check.
 
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { waitFor } from "../lib/drafts.mjs";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
-import { openReplicaPage, readPrompts } from "../lib/replica-e2e.mjs";
+import { openReplicaPage, readPrompts, selectLegs } from "../lib/replica-e2e.mjs";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import {
   C2S, S2C, count, insertAtLineEnd, masked, openDoc, pageUrl, readHubs, readTab, recordTraffic, sleep,
@@ -426,14 +427,18 @@ async function dragLeg(env) {
 export default {
   name: "latesave-missing-and-drag",
   async run(ctx) {
+    const plan = [
+      ["unchecked-then-missing", uncheckedThenMissing],
+      ["save-here-over-change", saveHereOverChange],
+      ["missing-close-keeps-copy", closeKeepsCopy],
+      ["cross-window-drag", dragLeg],
+    ];
+    const selected = selectLegs("SMOKE_379_LEGS", plan.map(([name]) => name));
     mkdirSync(join(ctx.workspaceDir, `latesave-missing-${RUN}`), { recursive: true });
     const legs = [];
-    const only = process.env.SMOKE_379_LEGS ? new Set(process.env.SMOKE_379_LEGS.split(",")) : null;
-    const leg = (name, body) => (only && !only.has(name) ? null : runLeg(ctx, legs, name, body));
-    await leg("unchecked-then-missing", uncheckedThenMissing);
-    await leg("save-here-over-change", saveHereOverChange);
-    await leg("missing-close-keeps-copy", closeKeepsCopy);
-    await leg("cross-window-drag", dragLeg);
+    for (const [name, body] of plan) {
+      if (selected.includes(name)) await runLeg(ctx, legs, name, body);
+    }
     const gaps = [
       "cross-window drag with the sync route held: no sync request is made inside the drain bound (no Save runs and the sync fallback needs two silent redials), so only the socket is held; syncsDuringDrain records it",
     ];

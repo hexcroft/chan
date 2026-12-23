@@ -49,10 +49,11 @@
 //   B's marker must each be there once, with no prompt.
 // Proxy errors for requests that met the stopped server are expected and
 // only those are excused, by trace position; the two deny rules are excused
-// only as disabled and unused. Without `retarget` the restart legs are
-// reported as gaps.
+// only as disabled and unused. A proxy without `retarget` fails the restart
+// legs.
 //
-// `SMOKE_372_LEGS=<name,...>` runs only the named legs.
+// `SMOKE_372_LEGS=<name,...>` runs only the named legs; an empty selection or
+// an unknown name fails the check.
 //
 // The pre-replica client sends no named attach and has no numbered resume:
 // on it lost-answer and typing-offline fail at the attach query.
@@ -64,7 +65,7 @@ import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { check, until } from "../lib/hybrid-nav-files.mjs";
 import {
   assertNoPrompt, consecutive, countIn, diskText, entriesOf, focusAt, insertAt, launchServerAt, openFileInPage,
-  openFromFiles, openReplicaPage, proxiedUrl, readEditor, readPrompts, readHubs, hubOf, waitSettled,
+  openFromFiles, openReplicaPage, proxiedUrl, readEditor, readPrompts, readHubs, hubOf, waitSettled, selectLegs,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -328,7 +329,7 @@ async function restartSetup(ctx, scope, out) {
   const firstUrl = await first.url;
   const proxy = await startDocHoldProxy({ targetUrl: originOf(firstUrl) });
   scope.proxies.push(proxy);
-  if (typeof proxy.retarget !== "function") return null;
+  check(typeof proxy.retarget === "function", "the proxy has no retarget(), so a page cannot follow the server to its new port");
   proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
   const a = await openOn(scope, ctx.browser, firstUrl, proxy, `replica-372-restart-a-${RUN}`, doc, seed);
   const b = await openOn(scope, ctx.browser, firstUrl, proxy, `replica-372-restart-b-${RUN}`, doc, seed);
@@ -413,10 +414,6 @@ function cleanBeyondOutage(proxy, downFrom, downTo, excusedArms, out) {
 
 async function restartSettled(ctx, scope, _dir, out) {
   const setup = await restartSetup(ctx, scope, out);
-  if (!setup) {
-    out.gap = "the proxy has no retarget(), so a page cannot follow the server to its new port";
-    return "gap";
-  }
   const { proxy, a, b, doc, file, markers, downFrom, secondUrl } = setup;
   let { want } = setup;
   proxy.retarget(originOf(secondUrl));
@@ -452,10 +449,6 @@ async function restartSettled(ctx, scope, _dir, out) {
 /// waiting for anything to settle.
 async function restartTypingAcrossReload(ctx, scope, _dir, out) {
   const setup = await restartSetup(ctx, scope, out);
-  if (!setup) {
-    out.gap = "the proxy has no retarget(), so a page cannot follow the server to its new port";
-    return "gap";
-  }
   const { proxy, a, b, doc, file, markers, client, downFrom, secondUrl } = setup;
   let aReloaded = false;
   const ws = proxy.armFrame({
@@ -559,20 +552,20 @@ const LEGS = [
 export default {
   name: "replica-reattach",
   async run(ctx) {
+    const selected = selectLegs("SMOKE_372_LEGS", LEGS.map(([name]) => name));
     const dir = `replica-372-${RUN}`;
     mkdirSync(join(ctx.workspaceDir, dir));
     const record = { legs: {} };
     const failed = [];
     try {
-      const only = process.env.SMOKE_372_LEGS?.split(",").filter(Boolean);
       for (const [name, leg] of LEGS) {
-        if (only && !only.includes(name)) continue;
+        if (!selected.includes(name)) continue;
         const out = {};
         record.legs[name] = out;
         const scope = legScope();
         try {
-          const verdict = await leg(ctx, scope, dir, out);
-          out.status = verdict === "gap" ? "gap" : "pass";
+          await leg(ctx, scope, dir, out);
+          out.status = "pass";
         } catch (error) {
           out.status = "fail";
           out.error = maskTokens(error.message).slice(0, 4_000);

@@ -54,6 +54,22 @@ import { maskTokens } from "./token-mask.mjs";
 const PROMPTS = "__smokeReplicaPrompts";
 const FRAME_LIMIT = 20_000;
 
+/// The legs a check runs, in the check's order: every leg when `envName` is
+/// unset, else the comma-separated names it gives. A selection that names no
+/// leg, or names one the check does not have, throws before anything runs,
+/// so a mistyped filter cannot pass by running nothing.
+export function selectLegs(envName, known, env = process.env) {
+  const raw = env[envName];
+  if (raw === undefined) return [...known];
+  const names = raw.split(",").map((name) => name.trim()).filter(Boolean);
+  const unknown = names.filter((name) => !known.includes(name));
+  if (names.length === 0 || unknown.length > 0) {
+    const what = names.length === 0 ? "no leg" : `unknown legs ${unknown.join(", ")}`;
+    throw new Error(`${envName}=${JSON.stringify(raw)} selects ${what}; the legs are ${known.join(", ")}`);
+  }
+  return known.filter((name) => names.includes(name));
+}
+
 export function countIn(text, needle) {
   return typeof text === "string" ? text.split(needle).length - 1 : 0;
 }

@@ -59,12 +59,14 @@
 // keeps only text copies (no replica copy with its unsent run) fails at the
 // first wait for a replica copy in every leg.
 //
-// `SMOKE_376_LEGS` (comma-separated leg names) runs a subset.
+// `SMOKE_376_LEGS` (comma-separated leg names) runs a subset; an empty
+// selection or an unknown name fails the check.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { consoleRecord, paneList, shellFor } from "../lib/hybrid-nav-files.mjs";
+import { selectLegs } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
 const RUN = Date.now().toString(36);
@@ -804,9 +806,12 @@ async function stealLeg(ctx, record, mode, out) {
   }
 }
 
+const LEG_NAMES = ["c1-crash-reopen", "c1-crash-reopen-reversed", "c2-race", "c3-steal-consumed", "c3-steal-unspent"];
+
 export default {
   name: "replica-copy-resume",
   async run(ctx) {
+    const selected = selectLegs("SMOKE_376_LEGS", LEG_NAMES);
     if (!ctx.controlSocket) ctx.skip("control socket not found for the server pid");
     const record = consoleRecord();
     const result = { browser: await ctx.browser.browser().version(), legs: {}, gaps: GAPS };
@@ -817,10 +822,9 @@ export default {
       ["c3-steal-consumed", (out) => stealLeg(ctx, record, "consumed", out)],
       ["c3-steal-unspent", (out) => stealLeg(ctx, record, "unspent", out)],
     ];
-    const only = process.env.SMOKE_376_LEGS ? new Set(process.env.SMOKE_376_LEGS.split(",")) : null;
     const failed = [];
     for (const [name, leg] of legs) {
-      if (only && !only.has(name)) continue;
+      if (!selected.includes(name)) continue;
       const out = {};
       result.legs[name] = out;
       const started = Date.now();

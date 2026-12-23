@@ -53,6 +53,9 @@
 //
 // Every leg forbids a PUT of its file, ends with `verifyArms()` and
 // `assertClean()`, and reads no prompt on the page.
+//
+// `SMOKE_373_LEGS=<name,...>` (silence, fallback, unknown, wake) runs only
+// the named legs; an empty selection or an unknown name fails the check.
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -61,7 +64,7 @@ import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import { check, readFileTab, until } from "../lib/hybrid-nav-files.mjs";
 import {
-  assertNoPrompt, countIn, diskText, entriesOf, focusAt, hubOf, insertAt, openReplicaPage, proxiedUrl, readEditor, readHubs,
+  assertNoPrompt, countIn, diskText, entriesOf, focusAt, hubOf, insertAt, openReplicaPage, proxiedUrl, readEditor, readHubs, selectLegs,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -439,15 +442,14 @@ const LEGS = { silence: silenceLeg, fallback: fallbackLeg, unknown: unknownAnswe
 export default {
   name: "replica-redial",
   async run(ctx) {
+    const selected = selectLegs("SMOKE_373_LEGS", Object.keys(LEGS));
     const dir = `replica-373-${RUN}`;
     mkdirSync(join(ctx.workspaceDir, dir));
     const legs = [];
     const record = { legs: {}, gaps: [skip("exact-silence-boundary", "the 3,999/4,000 ms boundary needs a fake clock: pump.silence unit tests")] };
-    // SMOKE_373_LEGS=silence,wake runs a subset while iterating.
-    const only = (process.env.SMOKE_373_LEGS ?? "").split(",").filter(Boolean);
     try {
       for (const [name, run] of Object.entries(LEGS)) {
-        if (only.length && !only.includes(name)) continue;
+        if (!selected.includes(name)) continue;
         try {
           await run(ctx, legs, dir);
         } finally {

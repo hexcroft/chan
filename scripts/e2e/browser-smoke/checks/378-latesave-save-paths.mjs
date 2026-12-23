@@ -55,7 +55,8 @@
 // path, not a directory, whose content hashes to T, and a resolve record
 // with the same fields and no text.
 //
-// `SMOKE_378_LEGS` (comma-separated leg names) runs only those legs.
+// `SMOKE_378_LEGS` (comma-separated leg names) runs only those legs; an empty
+// selection or an unknown name fails the check.
 
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -63,7 +64,7 @@ import { createHash } from "node:crypto";
 import { waitFor } from "../lib/drafts.mjs";
 import { dispatchCommand } from "../lib/pane-strip.mjs";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
-import { openReplicaPage, readPrompts } from "../lib/replica-e2e.mjs";
+import { openReplicaPage, readPrompts, selectLegs } from "../lib/replica-e2e.mjs";
 import {
   C2S, S2C, count, insertAtLineEnd, launcherSave, masked, openDoc, pageUrl, readHubs, readTab, recordTraffic, sleep,
   upstreamOf, waitSettled,
@@ -505,22 +506,25 @@ async function readingLeg(env, which) {
 export default {
   name: "latesave-save-paths",
   async run(ctx) {
-    mkdirSync(join(ctx.workspaceDir, `latesave-paths-${RUN}`), { recursive: true });
-    const legs = [];
-    const only = process.env.SMOKE_378_LEGS ? new Set(process.env.SMOKE_378_LEGS.split(",")) : null;
-    const leg = (name, body) => (only && !only.has(name) ? null : runLeg(ctx, legs, name, body));
+    const plan = [];
     for (const phase of ["before-attach", "uncertain-push", "after-reconnect"]) {
       for (const path of ["autosave", "save", "close"]) {
-        await leg(`${path}-${phase}`, (env) => savePathLeg(env, phase, path));
+        plan.push([`${path}-${phase}`, (env) => savePathLeg(env, phase, path)]);
       }
     }
-    await leg("save-here-settled", (env) => saveHereLeg(env, false));
-    await leg("save-here-uncertain-push", (env) => saveHereLeg(env, true));
-    await leg("overwrite-written", (env) => resolveLeg(env, "write", "overwrite"));
-    await leg("overwrite-deleted", (env) => resolveLeg(env, "delete", "overwrite"));
-    await leg("use-disk-text", (env) => resolveLeg(env, "write", "reload"));
+    plan.push(["save-here-settled", (env) => saveHereLeg(env, false)]);
+    plan.push(["save-here-uncertain-push", (env) => saveHereLeg(env, true)]);
+    plan.push(["overwrite-written", (env) => resolveLeg(env, "write", "overwrite")]);
+    plan.push(["overwrite-deleted", (env) => resolveLeg(env, "delete", "overwrite")]);
+    plan.push(["use-disk-text", (env) => resolveLeg(env, "write", "reload")]);
     for (const which of ["saved", "unsaved", "offline", "copy-warning", "flush-error"]) {
-      await leg(`reading-${which}`, (env) => readingLeg(env, which));
+      plan.push([`reading-${which}`, (env) => readingLeg(env, which)]);
+    }
+    const selected = selectLegs("SMOKE_378_LEGS", plan.map(([name]) => name));
+    mkdirSync(join(ctx.workspaceDir, `latesave-paths-${RUN}`), { recursive: true });
+    const legs = [];
+    for (const [name, body] of plan) {
+      if (selected.includes(name)) await runLeg(ctx, legs, name, body);
     }
     const gaps = [
       "Overwrite disk before attach: a tab shows a disk conflict only from an attached session's word, so there is none to resolve before the first attach",
