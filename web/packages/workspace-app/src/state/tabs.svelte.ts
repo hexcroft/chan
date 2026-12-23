@@ -9698,8 +9698,11 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
 /// the tab's one writer until then, so it never hands a save to the PUT
 /// path while it lives. A drawing's session answers "degraded" and
 /// "unresolved" for a save its flush could not complete.
+///
+/// `beforeSave` is the caller's step for the turn a pump takes the Save: a pump's delegate runs it just before it hands the Save to its pump, so an edit it makes goes out in that Save's own exchange and not by a push ahead of it. Every other delegate ignores it.
 export type DocSaveDelegate = (
   t: FileTab,
+  beforeSave?: () => void,
 ) => Promise<"saved" | "unproved" | "degraded" | "classic" | "unresolved" | "refused" | "held">;
 
 export type PushSettlement = "settled" | "unresolved";
@@ -10126,15 +10129,15 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// written: a save asked for then does not run, and a pass queued behind a
 /// running save writes nothing when its turn comes (`performSaveOnce`).
 ///
-/// A tab whose load bound a pump saves through that pump alone, found by the tab's life and the load that bound it (`pumpBindingOf`) before the running save of that life is read: a classic save still running for an earlier load of the same life is that load's, and a Save of the pumped load never joins it or waits on it. Every Save asked for reaches the pump, which runs or joins its own exchanges (`savePumped`).
-function performSave(t: FileTab, byOp?: string): Promise<SaveHold> {
+/// A tab whose load bound a pump saves through that pump alone, found by the tab's life and the load that bound it (`pumpBindingOf`) before the running save of that life is read: a classic save still running for an earlier load of the same life is that load's, and a Save of the pumped load never joins it or waits on it. Every Save asked for reaches the pump, which runs or joins its own exchanges (`savePumped`), with `beforePumpedSave` run in the turn the pump takes it.
+function performSave(t: FileTab, byOp?: string, beforePumpedSave?: (t: FileTab) => void): Promise<SaveHold> {
   const pumped = untrack(() => {
     const live = tabOfLife(t);
     return live !== null && pumpedLoad(live) ? live : null;
   });
   if (pumped !== null) {
     if (closeRefusesWrite(pumped, byOp)) return Promise.resolve("held");
-    return savePumped(pumped);
+    return savePumped(pumped, beforePumpedSave);
   }
   // Read untracked: a save started from an effect must not make that effect
   // depend on the entry the save then writes.
@@ -10208,14 +10211,14 @@ function queuedPassRuns(t: FileTab): boolean {
   return now !== null && isDirty(now) && !pumpedLoad(now);
 }
 
-/// A Save of a pumped tab, asked of its live session, which hands it to the tab's pump; nothing here writes the text by a request of its own. Only the pump's answer that it saved is null; every other answer, or none, is "unsettled", whatever the pump's reading says.
-async function savePumped(t: FileTab): Promise<SaveHold> {
+/// A Save of a pumped tab, asked of its live session, which hands it to the tab's pump; nothing here writes the text by a request of its own. Only the pump's answer that it saved is null; every other answer, or none, is "unsettled", whatever the pump's reading says. `beforeSave` runs in the turn the pump takes the Save (`DocSaveDelegate`).
+async function savePumped(t: FileTab, beforeSave?: (t: FileTab) => void): Promise<SaveHold> {
   if (t.loading) {
     t.error = "file is still loading";
     return null;
   }
   for (const delegate of docSaveDelegates) {
-    const r = await delegate(t);
+    const r = await delegate(t, beforeSave === undefined ? undefined : () => beforeSave(t));
     if (r === "classic") continue;
     if (r === "refused") return "refused";
     if (r !== "saved" && r !== "unproved") break;
@@ -13391,11 +13394,27 @@ function firstLeafId(nodeId: string): string {
   return firstLeafId(n.a);
 }
 
+/// The Save of `t` a person asks for (`app.file.save`), or a close asks for as one of its steps (`byOp`). The person's Save of a pumped tab strips its trailing whitespace where their setting asks for it (`stripBeforePumpedSave`); a close's never does, since its drain converges the edits the tab already holds and must make none of its own.
 export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   if (t.kind !== "file") return;
   if (closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp)) return;
   if (byOp === undefined) notePersonWrite(t.tabLifetimeId);
-  await performSave(t, byOp);
+  await performSave(t, byOp, byOp === undefined ? stripBeforePumpedSave : undefined);
+}
+
+/// The strip of trailing whitespace a person's Save of a pumped tab makes where their setting asks for it, run by the pump's delegate in the turn the pump takes the Save (`DocSaveDelegate`): one edit of the person's that the Save's own exchange carries and flushes. Made any earlier, the pump's own push would send it ahead of the Save, which could then only learn whether it landed.
+///
+/// It strips only while the tab of `t`'s life takes the person's edits as its pump's: loaded, not read only, not shown missing its file, with no close holding its writes, and a pump that has not stopped, found the file gone or left it unchecked, and asks no question. Anywhere else the strip would be an edit the pump may never send, one that answers the question unasked, or one a reload that is reading or a close that holds the tab would meet as the person's unconfirmed edit; the Save goes on without it, as it does where the strip is refused over a live preedit.
+function stripBeforePumpedSave(t: FileTab): void {
+  untrack(() => {
+    if (!editorToolsPrefs.stripTrailingWhitespaceOnSave) return;
+    const live = tabOfLife(t);
+    if (live === null || live.loading || tabSendsNothing(live) || live.fileMissing !== null || closeRefusesWrite(live)) return;
+    const reading = replicaReadingOf(live);
+    if (reading === null || reading.stop !== null || reading.missing || reading.unchecked) return;
+    if (hubFor(live.id)?.replica().question !== null) return;
+    stripTabTrailingWhitespace(live);
+  });
 }
 
 /// End the missing state of a tab a move of the page's took to the path its

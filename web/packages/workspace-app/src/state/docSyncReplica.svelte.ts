@@ -601,10 +601,13 @@ registerLiveSessionKind({
   // Explicit Save drains input and asks the pump for its own exchange with a flush. Only a settled, error-free flush answers saved; every other result keeps the save with its reason on the save line, and nothing is written another way.
   //
   // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
-  async save(t: FileTab) {
+  //
+  // `beforeSave` runs in this turn, just before the pump takes the Save, so an edit it makes is in the exchange the Save sends.
+  async save(t: FileTab, beforeSave?: () => void) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
     endOutcome(liveTabOfLife(t) ?? t);
+    beforeSave?.();
     const result = await pump.save();
     const live = liveTabOfLife(t);
     if (live === null || !stillServes(pump)) return "held";
