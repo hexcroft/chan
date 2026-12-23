@@ -286,10 +286,12 @@ pub struct WorkspaceCell {
 pub type WorkspaceCellLock = tokio::sync::RwLock<Option<WorkspaceCell>>;
 
 /// What a mutation of a set of prefixes holds from its admission
-/// ([`AppState::admit_mutation`]) to its end: the keys of every path it may
-/// touch, the claim whose fences keep a new admission from adding a path
-/// under the prefixes, and the lease it hands to the session and history
-/// work it does on those paths. The claim goes first when it drops, then the
+/// ([`AppState::admit_mutation`]): the keys of every path it may touch, the
+/// claim whose fences keep a new admission from adding a path under the
+/// prefixes, and the lease it hands to the session and history work it does
+/// on those paths. It holds them to its end, or until it turns into its
+/// fenced state ([`Self::into_fenced`]), which lets the keys and the lease
+/// go and keeps the claim. The claim goes first when it drops, then the
 /// keys and the tree.
 pub(crate) struct MutationPaths {
     /// The paths whose keys the lease holds, sorted: the prefixes, the paths
@@ -310,15 +312,12 @@ impl MutationPaths {
     /// the claim's fences stay raised and the sealed keys are kept, and the
     /// keys and the tree go once the lease's last share drops, so a caller
     /// turns once every job it gave a share to has returned. Its owner
-    /// re-enters ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)).
-    /// Meanwhile only the claimed prefixes are refused: an exact key beside
-    /// them (a create's folder, the root's key) is free to any admission, so
-    /// what it guards is looked at again under the re-entered lease, and a
-    /// mutation of no prefix keeps nothing refused.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nothing outside the tests turns an admission")
-    )]
+    /// re-enters ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)). A
+    /// workspace copy is the mutation that turns. Meanwhile only the claimed
+    /// prefixes are refused: an exact key beside them (a copy's destination
+    /// folder, the root's key for a copy into the root) is free to any
+    /// admission, so what it guards is looked at again under the re-entered
+    /// lease, and a mutation of no prefix keeps nothing refused.
     pub(crate) fn into_fenced(self) -> FencedPaths {
         crate::path_gate::Mutation {
             claim: self._claim,
@@ -425,11 +424,13 @@ impl AppState {
     /// failure.
     ///
     /// `exact` names paths held by their exact keys alone beside the
-    /// prefixes, a create's folders: they join the inventory, so the lease
-    /// holds them in the gate's one order and each look again at the
-    /// inventory takes them, and they are neither claimed nor looked under,
-    /// so a create never fences the folder it creates in and the root's key
-    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
+    /// prefixes, a create's folders and a copy's destination folder: they
+    /// join the inventory, so the lease holds them in the gate's one order
+    /// and each look again at the inventory takes them, and they are neither
+    /// claimed nor looked under, so a create never fences the folder it
+    /// creates in, a copy never fences the folder it copies into, and the
+    /// root's key ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the
+    /// tree.
     /// `cutoff` ends the admission earlier than its own deadline, as the
     /// gate's cutoff does.
     pub(crate) async fn admit_mutation(

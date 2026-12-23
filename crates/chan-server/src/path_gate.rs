@@ -38,18 +38,18 @@
 //! attempt whose plan is the one before's, met by contention at a key, a
 //! fence or its fence step, tries again on the pace until the deadline.
 //!
-//! A mutation of a set of prefixes (a create, a delete, a move, a transfer)
-//! is admitted in one order ([`PathGate::admit_mutation`]). It plans from its
-//! inventory, the sorted paths it must hold: the prefixes, any paths it
-//! holds by their exact keys alone beside them (a create's folders, the
-//! root's key [`ROOT_KEY`] among them), and every indexed history and live
-//! document and drawing at or under the prefixes. With the tree and those
-//! keys held and no fence over them, it takes the inventory again and
-//! requires it equal, claims the prefixes without waiting, which raises
-//! their fences, takes the inventory a third time and requires it equal, and
-//! checks its life. A difference or a refused claim lets go of everything,
-//! the claim first, for the next attempt; an inventory or a claim that fails
-//! is the admission's failure, with nothing held. The tenant composes the
+//! A mutation of a set of prefixes (a create, a delete, a move, a transfer) is
+//! admitted in one order ([`PathGate::admit_mutation`]). It plans from its
+//! inventory, the sorted paths it must hold: the prefixes, any paths it holds
+//! by their exact keys alone beside them (a create's folders, a copy's
+//! destination folder, the root's key [`ROOT_KEY`] among them), and every
+//! indexed history and live document and drawing at or under the prefixes. With
+//! the tree and those keys held and no fence over them, it takes the inventory
+//! again and requires it equal, claims the prefixes without waiting, which
+//! raises their fences, takes the inventory a third time and requires it equal,
+//! and checks its life. A difference or a refused claim lets go of everything,
+//! the claim first, for the next attempt; an inventory or a claim that fails is
+//! the admission's failure, with nothing held. The tenant composes the
 //! inventory and the claim from its registries
 //! ([`crate::state::AppState::admit_mutation`]); the gate knows neither.
 //!
@@ -271,14 +271,15 @@ impl<C: OwnedFences> Mutation<C> {
 /// had, and its owner, the claim's ([`OwnedFences`]), re-enters
 /// ([`Self::reenter`]).
 ///
-/// A sealed key no fence covers, a path held by its exact key alone (a
-/// folder created in, the root's key), is held by nobody in the fenced
-/// state: any admission may take it and let it go, a re-entry waits for it
-/// as any admission waits for a key, and what it guards is to be looked at
-/// again under the re-entered lease. A claim over no prefix raises no fence:
-/// its fenced value keeps nothing refused and does not hold back the root
-/// fence, and once a root fence begins a new generation beside it, its
-/// re-entry answers busy at once.
+/// A workspace copy is the mutation that turns. A sealed key no fence covers, a
+/// path held by its exact key alone (a copy's destination folder, the root's
+/// key for a copy into the root), is held by nobody in the fenced state: any
+/// admission may take it and let it go, a re-entry waits for it as any
+/// admission waits for a key, and what it guards is to be looked at again under
+/// the re-entered lease. A claim over no prefix raises no fence: its fenced
+/// value keeps nothing refused and does not hold back the root fence, and once
+/// a root fence begins a new generation beside it, its re-entry answers busy at
+/// once.
 ///
 /// Dropping it drops the claim, which lowers the fences on whatever thread
 /// drops it and takes no lock but the fences' own; it does nothing else. One
@@ -308,13 +309,6 @@ impl<C: OwnedFences> Fenced<C> {
     /// the tree go and leaves the fences raised, the fenced state again.
     /// [`Busy`] holds nothing and leaves the value as it was; each call is a
     /// fresh admission with a deadline of its own.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nothing outside the tests turns an admission, so nothing re-enters one"
-        )
-    )]
     pub(crate) async fn reenter(&self, op: Op, cutoff: Option<Instant>) -> Result<Lease, Busy> {
         let reentry = Reentry {
             owner: self.claim.owner(),
@@ -359,12 +353,13 @@ pub(crate) fn under(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The key of the workspace root, the empty path: the key a create holds
-/// for the root where it creates there. An exact key only, never a claim
-/// prefix and never a prefix a session registry is asked about: [`under`]
-/// puts every path under the empty prefix, so a claim at it would fence the
-/// whole tree and an inventory at it would name every history, while the
-/// registries' lookups at or under a path put no path under it.
+/// The key of the workspace root, the empty path: the key a create holds for
+/// the root where it creates there, and a copy where it copies there. An exact
+/// key only, never a claim prefix and never a prefix a session registry is
+/// asked about: [`under`] puts every path under the empty prefix, so a claim at
+/// it would fence the whole tree and an inventory at it would name every
+/// history, while the registries' lookups at or under a path put no path under
+/// it.
 pub(crate) const ROOT_KEY: &str = "";
 
 /// The owner of the fences one raise raised: minted by [`Fences`] at each

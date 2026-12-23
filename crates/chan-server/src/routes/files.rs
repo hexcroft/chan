@@ -3564,8 +3564,10 @@ pub(super) mod commit_handover_hold {
 }
 
 /// How many admissions a disk-path write's publication, and its take-back of
-/// each folder it made, makes before it gives up: each a fresh one, bounded
-/// by its own admission wait, the write's stage kept between them.
+/// each folder it made, makes before it gives up, and how many times a
+/// workspace copy's publication re-enters its sealed keys: each a fresh
+/// one, bounded by its own admission wait, the write's stage or the copy's
+/// stages kept between them.
 const DISK_WRITE_ADMISSIONS: usize = 3;
 
 /// The disk path of a workspace write. It runs as a task of its own from its
@@ -7749,6 +7751,131 @@ pub(super) mod upload_lane_hold {
             .remove(&(root, rel, at));
         if let Some(step) = step {
             step();
+        }
+    }
+}
+
+/// Runs a test's step in a workspace copy's staging, on the lane worker,
+/// before an item's stage is made, with nothing of the path gate held but
+/// the copy's fences.
+#[cfg(test)]
+pub(super) mod copy_stage_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` before the next workspace copy of an item to `rel` under
+    /// `root` is staged.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Runs a test's step in a workspace copy's publication job, on the
+/// blocking pool under its re-entered lease, once its job is claimed, after
+/// its look at a close of the editors and before an item's notes are
+/// reserved.
+#[cfg(test)]
+pub(super) mod copy_publish_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` before the next workspace copy of an item to `rel` under
+    /// `root` is published.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Runs a test's step where a workspace copy's staged batch is let go, on
+/// the thread that lets it go, once its stages are removed and before its
+/// fences are lowered.
+#[cfg(test)]
+pub(super) mod copy_drop_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` where the next staged batch of a workspace copy whose
+    /// first item's destination is `rel` under `root` is let go.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    /// What a staged batch carries: it runs its step as it drops. The step
+    /// sits behind a lock, so a batch the copy reads across its awaits is
+    /// shared between threads.
+    pub(super) struct Probe(Mutex<Option<Step>>);
+
+    impl Probe {
+        /// The step set for a batch whose first destination is `first`;
+        /// none for a batch with no item.
+        pub(super) fn take(root: &Path, first: Option<&str>) -> Self {
+            let step = first.and_then(|rel| {
+                STEPS
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&super::hold_key(root, rel))
+            });
+            Self(Mutex::new(step))
+        }
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let step = self
+                .0
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(step) = step {
+                step();
+            }
         }
     }
 }
@@ -12461,7 +12588,7 @@ pub enum TransferOp {
 pub(crate) struct TransferResponse {
     /// Completed source/destination pairs in request order, with collision-suffixed destinations.
     pub(crate) moved: Vec<TransferItem>,
-    /// Sources skipped because the destination is their current parent (a no-op move). Resolution and mutation errors fail the batch; earlier entries stay applied, but no partial response is returned.
+    /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's earlier entries stay applied, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
     /// Link-rewrite CAS conflicts accumulated across all moved entries.
     pub(crate) conflicts: Vec<String>,
@@ -12519,91 +12646,7 @@ pub async fn api_fs_transfer(
         None
     };
     match op {
-        TransferOp::Copy => {
-            use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
-            // One admission, over the sources and the destinations, is kept
-            // through publication; the worker is released while it is made.
-            let job = match state.bulk_transfer.submit_parking({
-                let workspace = Arc::clone(&workspace);
-                let body = Arc::clone(&body);
-                move |_| match TransferPlan::resolve(&workspace, &body) {
-                    Ok(plan) => Staging::Park(plan),
-                    Err(error) => Staging::Done(error),
-                }
-            }) {
-                Ok(job) => job,
-                Err(full) => return full.into_response(),
-            };
-            let (_alive_tx, alive_rx) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
-            if let Some(tracking) = &tracking {
-                crate::routes::ws::spawn_transfer_queue_reporter(
-                    state.events_tx.clone(),
-                    tracking.window_id.clone(),
-                    tracking.transfer_id.clone(),
-                    job.tracker(),
-                    alive_rx,
-                );
-            }
-            let cancelled = || {
-                err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "copy did not complete".into(),
-                )
-            };
-            let parked = match job.outcome().await {
-                BulkOutcome::Done(Staged::Parked(parked)) => parked,
-                BulkOutcome::Done(Staged::Done(error)) => return err_from(&error),
-                _ => return cancelled(),
-            };
-            let checked = tokio::select! {
-                checked = TransferPlan::checked(&state, &workspace, &body, parked.staged()) => checked,
-                _ = parked.cancelled() => return cancelled(),
-            };
-            let (plan, paths) = match checked {
-                Ok(checked) => checked,
-                Err(response) => return response,
-            };
-            if editors_closing(&state) {
-                return editors_frozen_response("copy");
-            }
-            // A disconnected caller may cancel the parked copy, but the
-            // sources' writes and the retirement already under way finish
-            // under its claim. The sources' keys and claims go on with the
-            // destinations' into the copy's job, until it ends.
-            let preparation = crate::routes::run_to_end("prepare copy", {
-                let state = Arc::clone(&state);
-                let workspace = Arc::clone(&workspace);
-                async move {
-                    write_sessions_a_copy_reads(&state, &workspace, &plan.items, &paths).await?;
-                    prepare_destinations(&paths, &state, &workspace, &plan.items).await?;
-                    Ok::<_, chan_workspace::ChanError>((plan, paths))
-                }
-            })
-            .await;
-            let (plan, paths) = match preparation {
-                Ok(Ok(ready)) => ready,
-                Ok(Err(error)) => return err_from(&error),
-                Err(failed) => return failed.into_response(),
-            };
-            let job = parked.resume(move |_, cancel| {
-                let _paths = paths;
-                if editors_closing(&state) {
-                    return None;
-                }
-                Some(plan.publish(
-                    &workspace,
-                    &self_writes,
-                    source_w.as_deref(),
-                    TransferWork::Copy(cancel),
-                ))
-            });
-            match job.outcome().await {
-                BulkOutcome::Done(Some(Ok(response))) => Json(response).into_response(),
-                BulkOutcome::Done(Some(Err(error))) => err_from(&error),
-                BulkOutcome::Done(None) => editors_frozen_response("copy"),
-                _ => cancelled(),
-            }
-        }
+        TransferOp::Copy => copy_workspace_batch(state, workspace, body, source_w, tracking).await,
         TransferOp::Move => {
             let initial = match TransferPlan::resolve_async(&workspace, &body).await {
                 Ok(plan) => plan,
@@ -12645,12 +12688,8 @@ pub async fn api_fs_transfer(
                         if editors_closing(&state) {
                             return (hold, None);
                         }
-                        let result = plan.publish(
-                            &workspace,
-                            &self_writes,
-                            source_w.as_deref(),
-                            TransferWork::Move(&mut hold),
-                        );
+                        let result =
+                            plan.publish(&workspace, &self_writes, source_w.as_deref(), &mut hold);
                         (hold, Some(result))
                     }
                 })
@@ -12674,9 +12713,487 @@ pub async fn api_fs_transfer(
     }
 }
 
-enum TransferWork<'a> {
-    Copy(&'a crate::bulk_transfer::BulkCancel),
-    Move(&'a mut MoveHold),
+/// The answer to a copy whose job ended before its claim: a dropped
+/// request, a lane that shut down.
+fn copy_cancelled() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "copy did not complete".into(),
+    )
+}
+
+/// The workspace copy: one lane job that holds its slot from before the
+/// path gate is asked anything until its batch is published or its stages
+/// are removed, in seven steps.
+///
+/// 1. Reserve and plan. The job takes its lane slot, plans the batch's
+///    names on a lane worker ([`TransferPlan::resolve`]) and parks with the
+///    plan: a full lane is the first answer, and nothing of the gate is
+///    held.
+/// 2. The first admission, raced against the job's end
+///    ([`TransferPlan::checked`]): the tree shared; the keys of every
+///    source, every destination name, every indexed history and live
+///    document and drawing at or under them, and the destination folder;
+///    the claim, whose fences cover the sources and the destination names.
+///    Under it, in a task of its own ([`prepare_copy`]), the destination
+///    folder is opened once for the batch, the live sources are written,
+///    the destinations swept and each source recorded.
+/// 3. The turn: the admission turns into its fenced value
+///    ([`MutationPaths::into_fenced`]), letting the tree and the keys go.
+///    From here to the end the claim's fences stay raised.
+/// 4. The staging, on a lane worker with the fences and nothing else of
+///    the gate ([`stage_copies`]): each item is staged in private in the
+///    destination folder through its one descriptor, and the job parks
+///    with the stages. One item refused, or the job ended, removes every
+///    stage, and nothing is published.
+/// 5. Parked with the stages: the slot, no worker, the fences and the
+///    folder's one descriptor through the stages. The owner re-enters its
+///    sealed keys up to [`DISK_WRITE_ADMISSIONS`] times, each a fresh
+///    admission with its own wait raced against the job's end, the stages
+///    and the fences kept between them; the last busy answer is 503
+///    `path_busy`.
+/// 6. The claim and the publication: an admitted re-entry is followed by
+///    the claim with no await between them, and a task of its own
+///    ([`CopyPublication`]) publishes the stages in request order on the
+///    blocking pool under the re-entered lease ([`publish_staged_copies`]).
+/// 7. The end. A publication, whatever it answers, lets go in this order:
+///    the lease; the stages left unpublished, the folder's descriptor
+///    closing with the last of them; the claim; then it answers, and a
+///    lane worker releases the slot. A staging refused or cancelled holds
+///    no lease: its stages and then its claim go on the lane worker, before
+///    its answer. A third busy re-entry and a job ended while parked answer
+///    first, and a lane worker, or the blocking pool once the lane has none,
+///    then removes the stages and lets the claim go.
+///
+/// A copy has no client cancel. Before the claim a dropped request or a
+/// lane that shuts down ends the job and publishes nothing; from the claim
+/// on neither changes anything, and the copy's tracking ends with its
+/// publication, not with its request.
+async fn copy_workspace_batch(
+    state: Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    body: Arc<TransferBody>,
+    source_w: Option<String>,
+    tracking: Option<crate::routes::transfer::TransferTracking>,
+) -> Response {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+
+    let job = match state.bulk_transfer.submit_parking({
+        let workspace = Arc::clone(&workspace);
+        let body = Arc::clone(&body);
+        move |_| match TransferPlan::resolve(&workspace, &body) {
+            Ok(plan) => Staging::Park(plan),
+            Err(error) => Staging::Done(error),
+        }
+    }) {
+        Ok(job) => job,
+        Err(full) => return full.into_response(),
+    };
+    let (_alive_tx, alive_rx) = tokio::sync::oneshot::channel::<Infallible>();
+    if let Some(tracking) = &tracking {
+        crate::routes::ws::spawn_transfer_queue_reporter(
+            state.events_tx.clone(),
+            tracking.window_id.clone(),
+            tracking.transfer_id.clone(),
+            job.tracker(),
+            alive_rx,
+        );
+    }
+    let parked = match job.outcome().await {
+        BulkOutcome::Done(Staged::Parked(parked)) => parked,
+        BulkOutcome::Done(Staged::Done(error)) => return err_from(&error),
+        _ => return copy_cancelled(),
+    };
+    let checked = tokio::select! {
+        checked = TransferPlan::checked(&state, &workspace, &body, parked.staged()) => checked,
+        _ = parked.cancelled() => return copy_cancelled(),
+    };
+    let (plan, paths) = match checked {
+        Ok(checked) => checked,
+        Err(response) => return response,
+    };
+    if editors_closing(&state) {
+        return editors_frozen_response("copy");
+    }
+    // A request gone meanwhile leaves the preparation to run to its end:
+    // what it answers is dropped where it ends.
+    let prepared = crate::routes::run_to_end(
+        "prepare copy",
+        prepare_copy(
+            Arc::clone(&state),
+            Arc::clone(&workspace),
+            Arc::clone(&body),
+            plan,
+            paths,
+        ),
+    )
+    .await;
+    let prepared = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(refusal)) => return refusal,
+        Err(failed) => return failed.into_response(),
+    };
+    let resumed = parked.resume_parking({
+        let workspace = Arc::clone(&workspace);
+        move |_, cancel| stage_copies(&workspace, prepared, cancel)
+    });
+    let parked = match parked_or(resumed.outcome().await, |refused| refused) {
+        Ok(parked) => parked,
+        Err(BulkOutcome::Done(refused)) => return err_from(&refused),
+        // A job that ended while its items were staged: the lane delivers
+        // why it ended, never the work's refusal.
+        Err(_) => return copy_cancelled(),
+    };
+    let mut attempts = 0;
+    let lease = loop {
+        attempts += 1;
+        let reentered = tokio::select! {
+            biased;
+            () = parked.cancelled() => {
+                drop(parked);
+                return copy_cancelled();
+            }
+            reentered = parked
+                .staged()
+                .batch
+                .fenced
+                .reenter(crate::path_gate::Op::Transfer, None) => reentered,
+        };
+        match reentered {
+            Ok(lease) => break lease,
+            Err(crate::path_gate::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
+            Err(crate::path_gate::Busy) => {
+                drop(parked);
+                return crate::error::path_busy_response();
+            }
+        }
+    };
+    let claimed = match parked.claim::<Infallible>() {
+        Ok(claimed) => claimed,
+        // A lane shut down since the look at the job's end: the claim let
+        // the parked value go with the job.
+        Err(_) => {
+            drop(lease);
+            return copy_cancelled();
+        }
+    };
+    let publication = CopyPublication {
+        lease,
+        claimed,
+        state,
+        workspace,
+        source_w,
+        _tracking: tracking,
+    };
+    match crate::routes::run_to_end("publish copy", publication.run()).await {
+        Ok(response) => response,
+        Err(failed) => failed.into_response(),
+    }
+}
+
+/// What a copy's first admission hands its staging once the work under it
+/// has ended ([`prepare_copy`]): the plan; each item's source as recorded
+/// after the sources were written, in request order; the destination
+/// folder, opened once for the batch and held so that no runtime thread
+/// closes it; and the admission turned into its fenced value.
+struct PreparedCopy {
+    plan: TransferPlan,
+    sources: Vec<chan_workspace::CopySource>,
+    folder: super::DropOnPool<chan_workspace::CopyFolder>,
+    fenced: crate::state::FencedPaths,
+}
+
+/// The work under a copy's first admission, `paths`, in this order, the
+/// first failure ending the copy with nothing staged and the admission let
+/// go whole: the destination folder is opened once for the batch
+/// ([`open_copy_folder`]), a missing one not found; the live sources are
+/// written ([`write_sessions_a_copy_reads`]) and the destinations swept
+/// ([`prepare_destinations`]); each source is recorded
+/// ([`record_copy_sources`]). Last, the admission turns into its fenced
+/// value: every job given a share of its lease has let its share go by
+/// then, so the tree and the keys go with the turn.
+async fn prepare_copy(
+    state: Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    body: Arc<TransferBody>,
+    plan: TransferPlan,
+    paths: MutationPaths,
+) -> Result<PreparedCopy, Response> {
+    let folder = open_copy_folder(&workspace, &body.dest_dir, &paths.lease).await?;
+    write_sessions_a_copy_reads(&state, &workspace, &plan.items, &paths)
+        .await
+        .map_err(|error| err_from(&error))?;
+    prepare_destinations(&paths, &state, &workspace, &plan.items)
+        .await
+        .map_err(|error| err_from(&error))?;
+    let sources = record_copy_sources(&workspace, &plan.items, &paths.lease).await?;
+    Ok(PreparedCopy {
+        plan,
+        sources,
+        folder,
+        fenced: paths.into_fenced(),
+    })
+}
+
+/// Open a copy's destination folder `dir` once for its batch
+/// ([`chan_workspace::Workspace::copy_folder`]) under `lease`, its first
+/// admission: one job on the blocking pool, which holds a share of the
+/// lease and lets it go before it answers. The folder is then held so that
+/// its drop goes to the blocking pool. A folder missing on the way, itself
+/// included, is not found, naming it.
+async fn open_copy_folder(
+    workspace: &Arc<chan_workspace::Workspace>,
+    dir: &str,
+    lease: &crate::path_gate::Lease,
+) -> Result<super::DropOnPool<chan_workspace::CopyFolder>, Response> {
+    let opened = run_blocking("open a copy's folder", {
+        let (workspace, dir, cover) = (Arc::clone(workspace), dir.to_owned(), lease.share());
+        move || {
+            let opened = workspace.copy_folder(&dir);
+            drop(cover);
+            opened
+        }
+    })
+    .await;
+    match opened {
+        Ok(Ok(folder)) => Ok(super::DropOnPool::new(folder)),
+        Ok(Err(error)) => Err(err_from(&error)),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
+/// Record each item's source as a staged copy will read it
+/// ([`chan_workspace::Workspace::copy_source`]), in request order, under
+/// `lease`, the copy's first admission, once its sources are written: one
+/// job on the blocking pool for the batch, which holds a share of the lease
+/// and lets it go before it answers. The first source refused is the
+/// copy's refusal.
+async fn record_copy_sources(
+    workspace: &Arc<chan_workspace::Workspace>,
+    items: &[TransferItem],
+    lease: &crate::path_gate::Lease,
+) -> Result<Vec<chan_workspace::CopySource>, Response> {
+    let sources: Vec<String> = items.iter().map(|item| item.from.clone()).collect();
+    let recorded = run_blocking("record a copy's sources", {
+        let (workspace, cover) = (Arc::clone(workspace), lease.share());
+        move || {
+            let recorded = sources
+                .iter()
+                .map(|from| workspace.copy_source(from))
+                .collect::<chan_workspace::Result<Vec<_>>>();
+            drop(cover);
+            recorded
+        }
+    })
+    .await;
+    match recorded {
+        Ok(Ok(sources)) => Ok(sources),
+        Ok(Err(error)) => Err(err_from(&error)),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
+/// A copy's staged batch: the stages made so far, in request order; in
+/// tests, a probe of the batch's drop; and the copy's fenced value. The
+/// fields are declared in the order they are let go, however the batch
+/// goes (its work's return, an unwind, a parked job dropped, its
+/// publication's end): every stage left is removed before the claim lowers
+/// the copy's fences.
+struct StagedCopies {
+    stages: std::collections::VecDeque<chan_workspace::StagedCopy>,
+    #[cfg(test)]
+    _probe: copy_drop_hold::Probe,
+    fenced: crate::state::FencedPaths,
+}
+
+/// A copy parked with its stages: its plan and its staged batch.
+struct ParkedCopies {
+    plan: TransferPlan,
+    batch: StagedCopies,
+}
+
+/// What a copy's job holds parked with its stages. Dropping the stages asks
+/// the workspace's filesystem: a lane worker drops them in place, and a
+/// runtime thread, where a lane that has shut down leaves them, hands them
+/// to the blocking pool.
+type ParkedCopy = super::DropOnPool<ParkedCopies>;
+
+/// A copy's staging, its job resumed on a lane worker with nothing of the
+/// path gate held but the copy's fences, and no session or registry lock
+/// taken: each item, in request order, is staged in private in the batch's
+/// folder through its one descriptor
+/// ([`chan_workspace::Workspace::stage_copy`]), the job's cancel asked
+/// before each file and with each chunk, and nothing is published. The
+/// folder, taken out of its holder here, is let go when the staging ends,
+/// whichever way, before the work answers, so from then on only the stages
+/// keep its descriptor open. An item refused, a job ended meanwhile
+/// included, drops the batch here, every stage made so far removed and then
+/// the claim let go, and answers the refusal. Every item staged parks the
+/// job with the plan and the batch, held so that a lane that has shut down
+/// drops them on the blocking pool.
+fn stage_copies(
+    workspace: &chan_workspace::Workspace,
+    prepared: PreparedCopy,
+    cancel: &crate::bulk_transfer::BulkCancel,
+) -> crate::bulk_transfer::Staging<ParkedCopy, chan_workspace::ChanError> {
+    use crate::bulk_transfer::Staging;
+
+    let PreparedCopy {
+        plan,
+        sources,
+        folder,
+        fenced,
+    } = prepared;
+    let folder = folder.into_inner();
+    let mut batch = StagedCopies {
+        stages: std::collections::VecDeque::with_capacity(plan.items.len()),
+        #[cfg(test)]
+        _probe: copy_drop_hold::Probe::take(
+            workspace.root(),
+            plan.items.first().map(|item| item.to.as_str()),
+        ),
+        fenced,
+    };
+    for (item, source) in plan.items.iter().zip(&sources) {
+        #[cfg(test)]
+        copy_stage_hold::run(workspace.root(), &item.to);
+        match workspace.stage_copy(source, &folder, &item.to, &|| cancel.is_cancelled()) {
+            Ok(staged) => batch.stages.push_back(staged),
+            Err(refused) => {
+                drop(batch);
+                drop(folder);
+                return Staging::Done(refused);
+            }
+        }
+    }
+    drop(folder);
+    Staging::Park(ParkedCopy::new(ParkedCopies { plan, batch }))
+}
+
+/// What a copy owns from its claim until its publication ends, in a task of
+/// its own, whether or not its request is still there to be answered: the
+/// re-entered lease; the claimed job, with its slot and the parked value;
+/// what the publication works with; and the copy's tracking, so its cancel
+/// registration ends with the publication and not with the request.
+///
+/// The fields are declared in the order they are let go where the task is
+/// dropped whole: the lease, then the claimed job, which hands what is left
+/// of the parked value to a lane worker that drops it and then releases the
+/// slot; the tracking last.
+struct CopyPublication {
+    lease: crate::path_gate::Lease,
+    claimed: crate::bulk_transfer::ClaimedBulkJob<ParkedCopy>,
+    state: Arc<AppState>,
+    workspace: Arc<chan_workspace::Workspace>,
+    source_w: Option<String>,
+    _tracking: Option<crate::routes::transfer::TransferTracking>,
+}
+
+impl CopyPublication {
+    /// Publish the claimed copy on the blocking pool
+    /// ([`publish_staged_copies`]) and answer it. The parked value is taken
+    /// out of the claimed job and out of its holder and, with no await
+    /// between, handed bare to one job with the lease ([`HeldCopies`]): a
+    /// job the pool refuses lets them go in that order where it is refused.
+    /// Then the claimed job is let go, holding nothing staged, and a lane
+    /// worker releases its slot; then the tracking. A job that did not
+    /// return answers as a task that did not return.
+    async fn run(self) -> Response {
+        // Bound in the reverse of the order they are let go.
+        let Self {
+            _tracking,
+            source_w,
+            workspace,
+            state,
+            mut claimed,
+            lease,
+        } = self;
+        let Some(parked) = claimed.take_staged() else {
+            return copy_cancelled();
+        };
+        let held = HeldCopies {
+            lease,
+            copies: parked.into_inner(),
+        };
+        let published = run_blocking("publish copy", move || {
+            publish_staged_copies(&state, &workspace, source_w.as_deref(), held)
+        })
+        .await;
+        drop(claimed);
+        published.unwrap_or_else(IntoResponse::into_response)
+    }
+}
+
+/// What a claimed copy's publication job owns, bare: the re-entered lease
+/// and the parked value, declared in the order they are let go.
+struct HeldCopies {
+    lease: crate::path_gate::Lease,
+    copies: ParkedCopies,
+}
+
+/// A claimed copy's publication, on the blocking pool under its re-entered
+/// lease ([`publish_copies`]). Before its answer the job lets go, in this
+/// order: the lease, its keys and then the tree; the parked value, which
+/// removes each stage left and then lowers the copy's fences. Whoever has
+/// the answer finds no key, no fence and no stage of the copy, and no
+/// descriptor of its destination folder.
+fn publish_staged_copies(
+    state: &AppState,
+    workspace: &chan_workspace::Workspace,
+    source_w: Option<&str>,
+    mut held: HeldCopies,
+) -> Response {
+    let answer = publish_copies(state, workspace, source_w, &mut held.copies);
+    drop(held.lease);
+    drop(held.copies);
+    answer
+}
+
+/// Publish a claimed copy's stages, under its re-entered lease. A close of
+/// the editors under way publishes nothing ([`editors_frozen_response`]).
+/// Then each item, in request order: its self-write notes are reserved for
+/// the requesting window `source_w` (each path its stage creates, its
+/// source and its destination), and its stage is published without
+/// replacing anything ([`chan_workspace::Workspace::publish_staged_copy`]).
+/// A publication that fails, after its name was taken included, cancels
+/// every note of its item and ends the copy with its error: the items
+/// before it stay published and noted, and the items after it are not
+/// published. The stages are taken out of the batch one at a time, so the
+/// batch is never taken apart and goes whole.
+fn publish_copies(
+    state: &AppState,
+    workspace: &chan_workspace::Workspace,
+    source_w: Option<&str>,
+    copies: &mut ParkedCopies,
+) -> Response {
+    if editors_closing(state) {
+        return editors_frozen_response("copy");
+    }
+    let ParkedCopies { plan, batch } = copies;
+    let stages = std::iter::from_fn(|| batch.stages.pop_front());
+    for (item, staged) in plan.items.iter().zip(stages) {
+        #[cfg(test)]
+        copy_publish_hold::run(workspace.root(), &item.to);
+        let mut reservations: Vec<_> = staged
+            .created()
+            .iter()
+            .map(|path| state.self_writes.reserve_from(path, source_w))
+            .collect();
+        reservations.push(state.self_writes.reserve_from(&item.from, source_w));
+        reservations.push(state.self_writes.reserve_from(&item.to, source_w));
+        if let Err(error) = workspace.publish_staged_copy(staged) {
+            for reservation in reservations {
+                state.self_writes.cancel(reservation);
+            }
+            return err_from(&error);
+        }
+    }
+    Json(TransferResponse {
+        moved: std::mem::take(&mut plan.items),
+        skipped: std::mem::take(&mut plan.skipped),
+        conflicts: Vec::new(),
+    })
+    .into_response()
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -12723,12 +13240,15 @@ impl TransferPlan {
             .map_err(|error| err_from(&error))
     }
 
-    /// Admit the transfer to its names, a move's and a copy's alike: each
-    /// source and each destination is a prefix of one mutation
-    /// ([`admit_mutation`]), and the names are planned again under it. Where
-    /// one was taken meanwhile the transfer lets go and is admitted on the
-    /// new names, once: a name taken again by then answers 503 `path_busy`,
-    /// with nothing changed.
+    /// Admit the transfer to its names: each source and each destination is
+    /// a prefix of one mutation ([`admit_mutation`]), and a copy holds the
+    /// key of its destination folder beside them ([`folder_key`] of each
+    /// destination, the root's for a copy into the root), an exact key
+    /// never claimed, so two copies into one folder take turns at its key
+    /// and neither fences the folder; a move holds none. The names are
+    /// planned again under the admission. Where one was taken meanwhile the
+    /// transfer lets go and is admitted on the new names, once: a name
+    /// taken again by then answers 503 `path_busy`, with nothing changed.
     async fn checked(
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
@@ -12745,12 +13265,23 @@ impl TransferPlan {
             }
             prefixes.sort();
             prefixes.dedup();
+            let mut folders = Vec::new();
+            if body.op == TransferOp::Copy {
+                folders.extend(
+                    planned
+                        .items
+                        .iter()
+                        .map(|item| folder_key(&item.to).to_owned()),
+                );
+                folders.sort();
+                folders.dedup();
+            }
             let paths = admit_mutation(
                 state,
                 workspace,
                 crate::path_gate::Op::Transfer,
                 &prefixes,
-                &[],
+                &folders,
                 None,
             )
             .await?;
@@ -12766,42 +13297,28 @@ impl TransferPlan {
         }
     }
 
-    /// Publish exactly the checked names. If an outside writer has taken
-    /// one since the recheck, the workspace refuses to clobber it.
+    /// Publish exactly the checked names of a move, under its `hold`. If an
+    /// outside writer has taken one since the recheck, the workspace refuses
+    /// to clobber it. A copy publishes its stages instead
+    /// ([`publish_copies`]).
     fn publish(
         self,
         workspace: &chan_workspace::Workspace,
         self_writes: &crate::self_writes::SelfWrites,
         source_w: Option<&str>,
-        mut work: TransferWork<'_>,
+        hold: &mut MoveHold,
     ) -> chan_workspace::Result<TransferResponse> {
         let mut conflicts = Vec::new();
         for TransferItem { from, to } in &self.items {
-            match &mut work {
-                TransferWork::Move(hold) => {
-                    let outcome = hold.rename(workspace, from, to)?;
-                    for (from, to) in &outcome.renamed {
-                        self_writes.note_from(from, source_w);
-                        self_writes.note_from(to, source_w);
-                    }
-                    for path in &outcome.rewritten {
-                        self_writes.note(path);
-                    }
-                    conflicts.extend(outcome.conflicts);
-                }
-                TransferWork::Copy(cancel) => {
-                    // Workspace::copy cannot be interrupted within an entry.
-                    if cancel.is_cancelled() {
-                        return Err(chan_workspace::ChanError::Io(
-                            "transfer cancelled before it completed".into(),
-                        ));
-                    }
-                    let outcome = workspace.copy(from, to)?;
-                    for path in &outcome.created {
-                        self_writes.note_from(path, source_w);
-                    }
-                }
+            let outcome = hold.rename(workspace, from, to)?;
+            for (from, to) in &outcome.renamed {
+                self_writes.note_from(from, source_w);
+                self_writes.note_from(to, source_w);
             }
+            for path in &outcome.rewritten {
+                self_writes.note(path);
+            }
+            conflicts.extend(outcome.conflicts);
             self_writes.note_from(from, source_w);
             self_writes.note_from(to, source_w);
         }
@@ -18288,12 +18805,12 @@ mod scene_divert_tests {
     }
 
     /// A copy holds its sources from before it reads their bytes until its
-    /// job ends. Paused inside its byte copy, the source's key has the copy
-    /// as its one user and the source is fenced; a delete of the source
-    /// answers 503 `path_busy`; a flusher tick leaves the source's newer
-    /// edit unwritten and owed. Once the copy ends no key or fence is left,
-    /// the next tick writes the edit, and the copy holds the text the source
-    /// held when the copy began.
+    /// job ends, through its byte copy by its fences alone. Paused inside
+    /// its byte copy, the source's key has no user, the source is fenced and
+    /// the tree is free; a delete of the source answers 503 `path_busy`; a
+    /// flusher tick leaves the source's newer edit unwritten and owed. Once
+    /// the copy ends no key or fence is left, the next tick writes the edit,
+    /// and the copy holds the text the source held when the copy began.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_copy_holds_its_sources_through_its_byte_copy() {
@@ -18343,10 +18860,11 @@ mod scene_divert_tests {
         assert_eq!(
             (
                 state.gate.test_users(SOURCE),
-                state.gate.fences().covers(SOURCE)
+                state.gate.fences().covers(SOURCE),
+                state.gate.test_tree_free()
             ),
-            (1, true),
-            "(the source key's users, the source fenced) inside the byte copy"
+            (0, true, true),
+            "(the source key's users, the source fenced, the tree free) inside the byte copy"
         );
         let (status, refused) = http(&state, "DELETE", &format!("/api/fs/{SOURCE}"), "").await;
         assert_eq!(
@@ -29797,22 +30315,22 @@ mod workspace_upload_ordering_tests {
     use crate::window_bus::ExportJob;
 
     /// Bounds a wait the upload ends; a green run never reaches it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
+    pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
     const BOUNDARY: &str = "ordering-upload";
-    const WINDOW: &str = "w-ordering";
+    pub(super) const WINDOW: &str = "w-ordering";
 
     /// An app on a transfer lane of its own, so the lane's counts are this
     /// test's alone and the test can shut the lane down.
-    struct Fixture {
-        _cfg: TempDir,
-        root: TempDir,
-        state: Arc<AppState>,
-        lane: Option<Arc<BulkTransferLane>>,
-        tenant: BulkTransferTenant,
+    pub(super) struct Fixture {
+        pub(super) _cfg: TempDir,
+        pub(super) root: TempDir,
+        pub(super) state: Arc<AppState>,
+        pub(super) lane: Option<Arc<BulkTransferLane>>,
+        pub(super) tenant: BulkTransferTenant,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let (lane, tenant) = test_support::isolated_tenant();
             let (cfg, root, state) =
                 super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
@@ -29825,16 +30343,16 @@ mod workspace_upload_ordering_tests {
             }
         }
 
-        fn path(&self, rel: &str) -> PathBuf {
+        pub(super) fn path(&self, rel: &str) -> PathBuf {
             self.root.path().join(rel)
         }
 
         /// The path the workspace writes `rel` at: the key of its hooks.
-        fn target(&self, rel: &str) -> PathBuf {
+        pub(super) fn target(&self, rel: &str) -> PathBuf {
             self.state.try_workspace().unwrap().root().join(rel)
         }
 
-        fn users(&self, key: &str) -> usize {
+        pub(super) fn users(&self, key: &str) -> usize {
             self.state.gate.test_users(key)
         }
 
@@ -29850,7 +30368,7 @@ mod workspace_upload_ordering_tests {
         Replace(&'a str),
     }
 
-    fn headers(export: Option<&str>, transfer: Option<&str>) -> HeaderMap {
+    pub(super) fn headers(export: Option<&str>, transfer: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(id) = export {
             headers.insert("x-chan-export-job", id.parse().unwrap());
@@ -30017,7 +30535,7 @@ mod workspace_upload_ordering_tests {
         }
     }
 
-    async fn json(response: Response) -> (StatusCode, Value) {
+    pub(super) async fn json(response: Response) -> (StatusCode, Value) {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (
@@ -30026,7 +30544,7 @@ mod workspace_upload_ordering_tests {
         )
     }
 
-    async fn cancel(state: &Arc<AppState>, transfer: &str) -> String {
+    pub(super) async fn cancel(state: &Arc<AppState>, transfer: &str) -> String {
         let response = crate::routes::transfer::api_cancel_transfer(
             State(Arc::clone(state)),
             headers(None, Some(transfer)),
@@ -30051,7 +30569,7 @@ mod workspace_upload_ordering_tests {
     /// between looks and the real clock bounds the wait, since a look that
     /// sleeps lets a paused clock move while the upload's work on a lane
     /// worker runs, which nothing holds the clock for.
-    async fn until_yielding(what: &str, mut ready: impl FnMut() -> bool) {
+    pub(super) async fn until_yielding(what: &str, mut ready: impl FnMut() -> bool) {
         let start = std::time::Instant::now();
         while !ready() {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
@@ -30066,7 +30584,7 @@ mod workspace_upload_ordering_tests {
     }
 
     /// The `Retry-After` header of `response`.
-    fn retry_after(response: &Response) -> Option<String> {
+    pub(super) fn retry_after(response: &Response) -> Option<String> {
         response
             .headers()
             .get(header::RETRY_AFTER)
@@ -30078,7 +30596,7 @@ mod workspace_upload_ordering_tests {
     /// the job let its slot go: the job's handle is dropped while it runs,
     /// so its delivery drops the value it returns, and that drop waits for
     /// the sender this answers, once the worker is held.
-    fn hold_a_worker(fx: &Fixture) -> std::sync::mpsc::Sender<()> {
+    pub(super) fn hold_a_worker(fx: &Fixture) -> std::sync::mpsc::Sender<()> {
         let (dropped_tx, dropped) = std::sync::mpsc::channel();
         let (release, hold) = std::sync::mpsc::channel::<()>();
         let (running_tx, running) = std::sync::mpsc::channel();
@@ -31435,7 +31953,7 @@ mod workspace_upload_ordering_tests {
     }
 
     /// A fixture whose tenant the test can tell to stop.
-    fn stoppable() -> (Fixture, tokio::sync::watch::Sender<bool>) {
+    pub(super) fn stoppable() -> (Fixture, tokio::sync::watch::Sender<bool>) {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (lane, tenant) = test_support::isolated_tenant();
         let cfg = TempDir::new().unwrap();
@@ -34723,5 +35241,2050 @@ mod workspace_upload_ordering_tests {
              they were)), (the next flush written, the file's elements then))"
         );
         assert_clean_yielding(&fx, &[""], REL, None).await;
+    }
+}
+
+#[cfg(test)]
+mod workspace_copy_tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use axum::response::Response;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::doc_divert_tests::{answered as request, entries_in, http, path_busy};
+    use super::workspace_upload_ordering_tests::{
+        cancel, hold_a_worker, json as status_and_body, retry_after, stoppable, until_yielding,
+        Fixture, HANG_GUARD, WINDOW,
+    };
+    use crate::bulk_transfer::test_support;
+    use crate::path_gate::ADMISSION_WAIT;
+    use crate::self_writes::SelfWriteOrigin;
+
+    /// The error a copy answers while its tenant closes its editors.
+    const FROZEN: &str =
+        "the workspace is closing or being reset, so the copy was not applied; retry once it is open";
+
+    /// A workspace copy of `sources` into `dest` through the tenant's
+    /// router for the window [`WINDOW`], tracked under `transfer` where one
+    /// is given, on a task of its own.
+    fn start_copy(
+        fx: &Fixture,
+        sources: &[&str],
+        dest: &str,
+        transfer: Option<&str>,
+    ) -> tokio::task::JoinHandle<Response> {
+        let body = json!({"op": "copy", "sources": sources, "dest_dir": dest}).to_string();
+        let mut request = Request::post(format!("/api/fs/transfer?w={WINDOW}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        if transfer.is_some() {
+            request
+                .headers_mut()
+                .extend(super::workspace_upload_ordering_tests::headers(
+                    None, transfer,
+                ));
+        }
+        let app = crate::router(Arc::clone(&fx.state));
+        tokio::spawn(async move { app.oneshot(request).await.unwrap() })
+    }
+
+    /// A copy's answer, waited for by yielding: its status, its
+    /// `Retry-After` and its JSON body.
+    async fn answered(
+        copying: tokio::task::JoinHandle<Response>,
+    ) -> (StatusCode, Option<String>, Value) {
+        until_yielding("the copy is answered", || copying.is_finished()).await;
+        let response = copying.await.unwrap();
+        let retry = retry_after(&response);
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The copy stages in the folder `dir`: the hidden folders a staged
+    /// copy makes beside its destination, sorted.
+    fn stages(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.contains(".chan-copy-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What an ended copy leaves of the gate once its stages in `dest` are
+    /// removed and its slot released, waited for by yielding: the keys in
+    /// use, and whether no fence is raised.
+    async fn settled(fx: &Fixture, dest: &str) -> (usize, bool) {
+        let dest = fx.path(dest);
+        until_yielding("the copy's stages removed and its slot released", || {
+            stages(&dest).is_empty() && test_support::lane_counts(&fx.tenant) == (0, 0)
+        })
+        .await;
+        (
+            fx.state.gate.test_keys_in_use(),
+            fx.state.gate.fences().is_empty(),
+        )
+    }
+
+    /// [`Fixture::new`] with a transfer ceiling of `cap` bytes.
+    fn capped(cap: u64) -> Fixture {
+        let (lane, tenant) = test_support::isolated_tenant();
+        let (cfg, root, state) =
+            super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), Some(cap));
+        Fixture {
+            _cfg: cfg,
+            root,
+            state,
+            lane: Some(lane),
+            tenant,
+        }
+    }
+
+    /// A copy held at one of its seams: the step there tells the test what
+    /// it saw and waits for the test to let it go on. A step on a lane
+    /// worker or in a pool job asserts nothing itself.
+    struct Held<T> {
+        reached: std::sync::mpsc::Receiver<T>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    /// A step that holds a copy where it runs, telling the test what `see`
+    /// saw there, and the test's end of it.
+    fn holding<T: Send + 'static>(
+        see: impl FnOnce() -> T + Send + 'static,
+    ) -> (Box<dyn FnOnce() + Send>, Held<T>) {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let step: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = reached_tx.send(see());
+            let _ = wait.recv_timeout(HANG_GUARD);
+        });
+        (step, Held { reached, release })
+    }
+
+    impl<T> Held<T> {
+        /// What the step saw, once the copy is there, waited for by
+        /// yielding.
+        async fn reached(&self) -> T {
+            let start = std::time::Instant::now();
+            loop {
+                if let Ok(seen) = self.reached.try_recv() {
+                    return seen;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the copy never reached its hold"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Let the copy go on.
+        fn release(self) {
+            drop(self.release);
+        }
+    }
+
+    /// A step that tells the test what `see` saw where it runs, and the
+    /// test's end of it.
+    fn noting<T: Send + 'static>(
+        see: impl FnOnce() -> T + Send + 'static,
+    ) -> (Box<dyn FnOnce() + Send>, std::sync::mpsc::Receiver<T>) {
+        let (seen, noted) = std::sync::mpsc::channel();
+        let step: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = seen.send(see());
+        });
+        (step, noted)
+    }
+
+    /// What a step sent, waited for by yielding.
+    async fn heard<T>(noted: &std::sync::mpsc::Receiver<T>) -> T {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(seen) = noted.try_recv() {
+                return seen;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the step never ran"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Shut `fx`'s lane down on a thread of its own, as a stopping process
+    /// does, and wait by yielding until the lane announces it, by when the
+    /// jobs it ends are ended.
+    async fn shut_down(fx: &mut Fixture) -> std::thread::JoinHandle<()> {
+        let changes = test_support::lane_changes(&fx.tenant);
+        let lane = fx.lane.take().expect("the fixture owns its lane");
+        let dropping = std::thread::spawn(move || drop(lane));
+        until_yielding("the lane announces its shutdown", || {
+            changes.has_changed().unwrap_or(true)
+        })
+        .await;
+        dropping
+    }
+
+    /// Drop a copy's request, as a closed connection does, and wait by
+    /// yielding until its handler is gone.
+    async fn drop_request(copying: &tokio::task::JoinHandle<Response>) {
+        copying.abort();
+        until_yielding("the dropped handler ends", || copying.is_finished()).await;
+    }
+
+    /// Run `step` each time a staged copy into the folder `dest` publishes
+    /// its staged file `leaf` in its stage, on the thread that copies, until
+    /// the guard drops. The workspace's durability seam meets every test's
+    /// operations, so a stage is told by its place.
+    #[cfg(unix)]
+    fn at_staged_leaf(
+        fx: &Fixture,
+        dest: &str,
+        leaf: &str,
+        step: impl Fn() + Send + Sync + 'static,
+    ) -> chan_workspace::fs_ops::durability_hooks::ObserverGuard {
+        use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
+        let (dest, leaf) = (fx.path(dest), std::ffi::OsString::from(leaf));
+        observe(move |op| {
+            if let Op::Publish { dir, leaf: name } = op {
+                if *name == leaf
+                    && stages(&dest)
+                        .iter()
+                        .any(|stage| node(&dest.join(stage)).is_ok_and(|found| found == *dir))
+                {
+                    step();
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// [`at_staged_leaf`], pausing the first such publication: the receiver
+    /// hears that the copy is there, and the sender lets it go on.
+    #[cfg(unix)]
+    fn paused_at_staged_leaf(
+        fx: &Fixture,
+        dest: &str,
+        leaf: &str,
+    ) -> (
+        chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, at) = tokio::sync::oneshot::channel();
+        let entered = std::sync::Mutex::new(Some(entered));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let guard = at_staged_leaf(fx, dest, leaf, move || {
+            if let Some(entered) = entered.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = released.lock().unwrap().recv_timeout(HANG_GUARD);
+            }
+        });
+        (guard, at, release)
+    }
+
+    /// A copy holds nothing of the gate but its fences through its byte
+    /// copy: paused where it publishes its staged file in its stage, the
+    /// tree is free, no key is in use, and its source and its destination
+    /// name are fenced; meanwhile an unrelated move, an attach of an
+    /// unrelated document, a read of an unrelated file and a tick's flush
+    /// of an unrelated live document's edit each complete. Released, the
+    /// copy lands and leaves no key and no fence.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_holds_only_its_fences_through_its_byte_copy() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        for (path, text) in [
+            ("a.md", "copied\n"),
+            ("other.md", "moved\n"),
+            ("read.md", "read\n"),
+            ("attached.md", "attached\n"),
+            ("live.md", "live\n"),
+        ] {
+            workspace.write_text(path, text).unwrap();
+        }
+        workspace.create_dir("to").unwrap();
+        let mut live = fx
+            .state
+            .doc_sessions
+            .attach(&workspace, "live.md", "win-1", None)
+            .await
+            .unwrap();
+        let _frames = live.take_frames();
+        let session = Arc::clone(live.session());
+        let (_paused, at_bytes, release) = paused_at_staged_leaf(&fx, "to", "a.md");
+        let copying = start_copy(&fx, &["a.md"], "to", None);
+        tokio::time::timeout(HANG_GUARD, at_bytes)
+            .await
+            .expect("the copy reaches its byte copy")
+            .unwrap();
+        let gate = &fx.state.gate;
+        let inside = (
+            gate.test_tree_free(),
+            gate.test_keys_in_use(),
+            gate.fences().covers("a.md"),
+            gate.fences().covers("to/a.md"),
+        );
+        let (moved, _) = http(
+            &fx.state,
+            "POST",
+            "/api/move",
+            r#"{"from":"other.md","to":"moved.md"}"#,
+        )
+        .await;
+        let attached = fx
+            .state
+            .doc_sessions
+            .attach(&workspace, "attached.md", "win-2", None)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let (read, _) = http(&fx.state, "GET", "/api/fs/read.md", "").await;
+        session.apply_replace("page", "live typed\n").unwrap();
+        // The last page leaves: the session's flush is owed now.
+        drop(live);
+        crate::path_gate::top_level(
+            fx.state
+                .doc_sessions
+                .flush_pass(&workspace, &fx.state.self_writes),
+        )
+        .await;
+        let flushed = workspace.read_text("live.md").unwrap();
+        let held = !copying.is_finished();
+        release.send(()).unwrap();
+        let (status, _, answer) = answered(copying).await;
+        assert_eq!(
+            (
+                inside,
+                (moved, attached, read, flushed, held),
+                status,
+                workspace.read_text("to/a.md").ok(),
+                gate.test_keys_in_use(),
+                gate.fences().is_empty(),
+            ),
+            (
+                (true, 0, true, true),
+                (
+                    StatusCode::OK,
+                    Ok(()),
+                    StatusCode::OK,
+                    "live typed\n".to_string(),
+                    true
+                ),
+                StatusCode::OK,
+                Some("copied\n".to_string()),
+                0,
+                true,
+            ),
+            "((the tree free, the keys in use, the source fenced, the destination name fenced) \
+             inside the byte copy, (the move, the attach, the read, the flushed file, the copy \
+             still held) meanwhile, the copy's status, its file, the keys in use, no fence): \
+             {answer}"
+        );
+    }
+
+    /// A source changed while it is copied publishes nothing: 409
+    /// `write_conflict`, with nothing at any destination name, no stage, no
+    /// key and no fence, and the slot released. Each write changes the
+    /// file's length, so no clock's grain decides it. Written by another
+    /// program as its staged file is published in its stage, once its read
+    /// ended, it is refused by the publication's look at the source; written
+    /// between the read of its marks and its first byte, by the staging;
+    /// written once its stage is sealed, the second item not yet staged, by
+    /// the publication.
+    #[tokio::test]
+    async fn a_source_changed_while_it_is_copied_publishes_nothing() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        #[cfg(unix)]
+        {
+            let fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let written = Arc::new(AtomicBool::new(false));
+            let _writing = at_staged_leaf(&fx, "to", "a.md", {
+                let (written, source) = (Arc::clone(&written), fx.path("a.md"));
+                move || {
+                    // The write is told by its flag: a step on the copying
+                    // thread asserts nothing itself.
+                    if !written.load(Ordering::SeqCst)
+                        && std::fs::write(&source, "one, and then more\n").is_ok()
+                    {
+                        written.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+            let (status, _, body) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+            seen.push((
+                "written after its read",
+                status,
+                body["code"].as_str().map(str::to_owned),
+                written.load(Ordering::SeqCst),
+                fx.path("to/a.md").exists(),
+                settled(&fx, "to").await,
+            ));
+            expected.push((
+                "written after its read",
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_owned()),
+                true,
+                false,
+                (0, true),
+            ));
+        }
+        for change in ["written as it is read", "written once its stage is sealed"] {
+            let fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.write_text("b.md", "two\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let written = Arc::new(AtomicBool::new(false));
+            let write = {
+                let (written, source) = (Arc::clone(&written), fx.path("a.md"));
+                move || {
+                    if std::fs::write(&source, "one, and then more\n").is_ok() {
+                        written.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let _reading = if change == "written as it is read" {
+                Some(chan_workspace::staged_copy_hooks::while_reading(
+                    &fx.target("a.md"),
+                    write,
+                ))
+            } else {
+                super::copy_stage_hold::set(workspace.root(), "to/b.md", Box::new(write));
+                None
+            };
+            let (status, _, body) = answered(start_copy(&fx, &["a.md", "b.md"], "to", None)).await;
+            seen.push((
+                change,
+                status,
+                body["code"].as_str().map(str::to_owned),
+                written.load(Ordering::SeqCst),
+                fx.path("to/a.md").exists() || fx.path("to/b.md").exists(),
+                settled(&fx, "to").await,
+            ));
+            expected.push((
+                change,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_owned()),
+                true,
+                false,
+                (0, true),
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the change, the status, the code, the source written, a file at any destination \
+             name, (the keys in use, no fence) once no stage and no slot is left)"
+        );
+    }
+
+    /// A copy into a folder that is missing is not found, naming the
+    /// folder, before it writes its sources: no folder is made and no stage,
+    /// a live source's edit stays unwritten in its file, and no key, no
+    /// fence and no slot is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_copy_into_a_missing_folder_is_not_found_and_makes_nothing() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = fx
+            .state
+            .doc_sessions
+            .attach(&workspace, "a.md", "win-1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.session().apply_replace("page", "one typed\n").unwrap();
+        let (status, _, body) = answered(start_copy(&fx, &["a.md"], "missing", None)).await;
+        let left = settled(&fx, "").await;
+        assert_eq!(
+            (
+                status,
+                body["error"].as_str().map(str::to_owned),
+                fx.path("missing").exists(),
+                workspace.read_text("a.md").unwrap(),
+                left,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                Some("io error: not found: missing".to_owned()),
+                false,
+                "one\n".to_string(),
+                (0, true),
+            ),
+            "(the status, the error, the folder made, the source's file, (the keys in use, no \
+             fence) once no stage and no slot is left)"
+        );
+        drop(page);
+    }
+
+    /// The names of what the stages in the folder `dir` are, with their
+    /// inodes, sorted.
+    #[cfg(unix)]
+    fn stage_entries(dir: &Path) -> Vec<(String, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        stages(dir)
+            .into_iter()
+            .map(|name| {
+                let ino = std::fs::symlink_metadata(dir.join(&name)).unwrap().ino();
+                (name, ino)
+            })
+            .collect()
+    }
+
+    /// Under a staging copy's fences a read and an attach of its source and
+    /// of its destination name are refused: held before its item is staged,
+    /// a GET of either answers 503 `path_busy` with `Retry-After: 1` at the
+    /// admission's wait, and an attach of either answers busy. Once the copy
+    /// has landed each passes.
+    #[tokio::test(start_paused = true)]
+    async fn reads_and_attaches_under_a_staging_copys_fences_answer_busy() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let copying = start_copy(&fx, &["a.md"], "to", None);
+        held.reached().await;
+        let mut refused = Vec::new();
+        for path in ["a.md", "to/a.md"] {
+            let start = tokio::time::Instant::now();
+            let read = request(&fx.state, "GET", &format!("/api/fs/{path}"), "").await;
+            let waited = start.elapsed();
+            let attach = fx
+                .state
+                .doc_sessions
+                .attach(&workspace, path, "win-1", None)
+                .await;
+            refused.push((
+                path,
+                read,
+                waited,
+                matches!(attach, Err(crate::doc_sessions::AttachError::Busy)),
+            ));
+        }
+        held.release();
+        let (status, _, answer) = answered(copying).await;
+        let mut passed = Vec::new();
+        for path in ["a.md", "to/a.md"] {
+            let (read, _) = http(&fx.state, "GET", &format!("/api/fs/{path}"), "").await;
+            let attached = fx
+                .state
+                .doc_sessions
+                .attach(&workspace, path, "win-1", None)
+                .await
+                .is_ok();
+            passed.push((path, read, attached));
+        }
+        assert_eq!(
+            (refused, status, passed),
+            (
+                ["a.md", "to/a.md"]
+                    .map(|path| (path, path_busy(), ADMISSION_WAIT, true))
+                    .to_vec(),
+                StatusCode::OK,
+                ["a.md", "to/a.md"]
+                    .map(|path| (path, StatusCode::OK, true))
+                    .to_vec(),
+            ),
+            "((the path, (the GET's status, Retry-After and body), its wait, the attach busy) \
+             while the copy stages, the copy's status, (the path, the GET's status, the attach \
+             passed) once it landed): {answer}"
+        );
+    }
+
+    /// A copy whose publication meets a key held past its first re-entry's
+    /// wait lands at a later one, its stage kept: for the destination
+    /// folder's key and for the source's, held from before the item is
+    /// staged until one admission's wait has passed, the copy has not landed
+    /// while the key is held, its stage is the same entry before its first
+    /// re-entry and after the busy one, and it lands once the key is let go,
+    /// its staged file published in its stage once.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_copys_publication_is_admitted_again_with_its_stage_kept() {
+        use std::sync::atomic::AtomicUsize;
+        let mut seen = Vec::new();
+        for key in ["to", "a.md"] {
+            let fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let published = Arc::new(AtomicUsize::new(0));
+            let _counting = at_staged_leaf(&fx, "to", "a.md", {
+                let published = Arc::clone(&published);
+                move || {
+                    published.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let (step, held) = holding(|| ());
+            super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+            let copying = start_copy(&fx, &["a.md"], "to", None);
+            held.reached().await;
+            let key_held = fx.state.gate.test_hold_key(key).await;
+            held.release();
+            until_yielding("the copy's first re-entry waiting for the held key", || {
+                fx.users(key) == 2
+            })
+            .await;
+            let (before, first) = (stage_entries(&fx.path("to")), fx.state.gate.test_attempts());
+            tokio::time::sleep(ADMISSION_WAIT * 3 / 2).await;
+            until_yielding(
+                "the copy's second re-entry waiting for the held key",
+                || fx.state.gate.test_attempts() > first && fx.users(key) == 2,
+            )
+            .await;
+            let after = stage_entries(&fx.path("to"));
+            let landed_while_held = fx.path("to/a.md").exists() || copying.is_finished();
+            drop(key_held);
+            let (status, _, _) = answered(copying).await;
+            seen.push((
+                key,
+                before.len(),
+                before == after,
+                landed_while_held,
+                status,
+                workspace.read_text("to/a.md").ok(),
+                published.load(Ordering::SeqCst),
+            ));
+        }
+        assert_eq!(
+            seen,
+            ["to", "a.md"]
+                .map(|key| (
+                    key,
+                    1,
+                    true,
+                    false,
+                    StatusCode::OK,
+                    Some("one\n".to_owned()),
+                    1
+                ))
+                .to_vec(),
+            "(the key held, the stages before the first re-entry, the same stage after the busy \
+             one, landed while the key was held, the status, the file, the staged file's \
+             publications in its stage)"
+        );
+    }
+
+    /// A copy whose publication meets a key held past three admissions'
+    /// waits answers 503 `path_busy` with `Retry-After: 1` three waits from
+    /// its first re-entry's start, after three attempts of the gate, and
+    /// leaves no stage, no fence, no key but the one held, no slot and
+    /// nothing at the destination name.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_busy_at_three_reentries_answers_path_busy_and_leaves_nothing() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let mut copying = start_copy(&fx, &["a.md"], "to", None);
+        held.reached().await;
+        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        let (before, start) = (fx.state.gate.test_attempts(), tokio::time::Instant::now());
+        held.release();
+        until_yielding("the copy's first re-entry waiting for the held key", || {
+            fx.users("to/a.md") == 2
+        })
+        .await;
+        let response = tokio::time::timeout(ADMISSION_WAIT * 4, &mut copying)
+            .await
+            .expect("the copy is answered at its third re-entry's deadline")
+            .unwrap();
+        let (waited, attempts) = (start.elapsed(), fx.state.gate.test_attempts() - before);
+        let retry = retry_after(&response);
+        let (status, body) = status_and_body(response).await;
+        let left = settled(&fx, "to").await;
+        assert_eq!(
+            (
+                status,
+                retry,
+                body["code"].as_str().map(str::to_owned),
+                waited,
+                attempts,
+                left,
+                fx.users("to/a.md"),
+                fx.path("to/a.md").exists(),
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("1".to_owned()),
+                Some("path_busy".to_owned()),
+                ADMISSION_WAIT * 3,
+                3,
+                (1, true),
+                1,
+                false,
+            ),
+            "(the status, the Retry-After, the code, the wait from the first re-entry, the \
+             gate's attempts, (the keys in use, no fence) once no stage and no slot is left, the \
+             held key's users, a file at the destination name)"
+        );
+        drop(key);
+    }
+
+    /// A copy ended while it stages, its first item staged and its second
+    /// not begun, publishes nothing and reads no byte of its second item:
+    /// its request dropped, and its lane shut down, which answers 503 `copy
+    /// did not complete` with no code and no `Retry-After`. Each leaves no
+    /// stage, no fence, no key and no slot.
+    #[tokio::test]
+    async fn a_copy_ended_while_it_stages_publishes_nothing() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for ending in ["the request dropped", "the lane shut down"] {
+            let mut fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.write_text("b.md", "two\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let read_second = Arc::new(AtomicBool::new(false));
+            let _reading = chan_workspace::staged_copy_hooks::while_reading(&fx.target("b.md"), {
+                let read_second = Arc::clone(&read_second);
+                move || read_second.store(true, Ordering::SeqCst)
+            });
+            let (step, held) = holding(|| ());
+            super::copy_stage_hold::set(workspace.root(), "to/b.md", step);
+            let copying = start_copy(&fx, &["a.md", "b.md"], "to", None);
+            held.reached().await;
+            let answer = if ending == "the request dropped" {
+                drop_request(&copying).await;
+                held.release();
+                None
+            } else {
+                let dropping = shut_down(&mut fx).await;
+                held.release();
+                let (status, retry, body) = answered(copying).await;
+                dropping.join().unwrap();
+                Some((status, retry, body["error"].clone(), body["code"].clone()))
+            };
+            until_yielding("the copy's stages, fences and slot gone", || {
+                stages(&fx.path("to")).is_empty()
+                    && fx.state.gate.fences().is_empty()
+                    && test_support::lane_counts(&fx.tenant) == (0, 0)
+            })
+            .await;
+            seen.push((
+                ending,
+                answer,
+                read_second.load(Ordering::SeqCst),
+                entries_in(&fx.path("to")),
+                fx.state.gate.test_keys_in_use(),
+            ));
+            expected.push((
+                ending,
+                (ending == "the lane shut down").then(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        None,
+                        json!("copy did not complete"),
+                        Value::Null,
+                    )
+                }),
+                false,
+                Some(Vec::new()),
+                0,
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the ending, (the status, the Retry-After, the error, the code), the second item's \
+             read begun, what the destination folder holds, the keys in use)"
+        );
+    }
+
+    /// A copy ended between two re-entries of its publication, a sealed key
+    /// held past the first, publishes nothing and is answered before the
+    /// admission's wait has passed: its request dropped, and its lane shut
+    /// down, answered as a cancelled copy. Each removes its stages, lowers
+    /// its fences and returns its slot while the key is still held, on a
+    /// thread other than the one the request was served on: a lane worker,
+    /// or the blocking pool once the lane has none.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_ended_between_its_reentries_publishes_nothing() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for ending in ["the request dropped", "the lane shut down"] {
+            let mut fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let here = std::thread::current().id();
+            let (probe, probed) = noting(|| std::thread::current().id());
+            super::copy_drop_hold::set(workspace.root(), "to/a.md", probe);
+            let (step, held) = holding(|| ());
+            super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+            let copying = start_copy(&fx, &["a.md"], "to", None);
+            held.reached().await;
+            let key = fx.state.gate.test_hold_key("to/a.md").await;
+            held.release();
+            until_yielding("the copy's first re-entry waiting for the held key", || {
+                fx.users("to/a.md") == 2
+            })
+            .await;
+            let start = tokio::time::Instant::now();
+            let (answer, dropping) = if ending == "the request dropped" {
+                drop_request(&copying).await;
+                (None, None)
+            } else {
+                let dropping = shut_down(&mut fx).await;
+                let (status, retry, body) = answered(copying).await;
+                (
+                    Some((status, retry, body["error"].clone(), body["code"].clone())),
+                    Some(dropping),
+                )
+            };
+            let waited = start.elapsed();
+            until_yielding("the copy's stages, fences and slot gone", || {
+                stages(&fx.path("to")).is_empty()
+                    && fx.state.gate.fences().is_empty()
+                    && test_support::lane_counts(&fx.tenant) == (0, 0)
+            })
+            .await;
+            let removed_on = heard(&probed).await;
+            seen.push((
+                ending,
+                answer,
+                (ending == "the lane shut down").then_some(waited < ADMISSION_WAIT),
+                removed_on != here,
+                fx.path("to/a.md").exists(),
+                (fx.users("to/a.md"), fx.state.gate.test_keys_in_use()),
+            ));
+            expected.push((
+                ending,
+                (ending == "the lane shut down").then(|| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        None,
+                        json!("copy did not complete"),
+                        Value::Null,
+                    )
+                }),
+                (ending == "the lane shut down").then_some(true),
+                true,
+                false,
+                (1, 1),
+            ));
+            drop(key);
+            if let Some(dropping) = dropping {
+                dropping.join().unwrap();
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "(the ending, (the status, the Retry-After, the error, the code), answered before \
+             the admission's wait, the stages removed on another thread than the request's, a \
+             file at the destination name, (the held key's users, the keys in use) with no \
+             stage, no fence and no slot left)"
+        );
+    }
+
+    /// A copy claimed at its publication's admission ends with its
+    /// publication, not its request: held before its item is published, a
+    /// cancel under its transfer id is not cancellable; its request dropped,
+    /// and in a second arm its lane shut down, changes nothing, and the
+    /// cancel is still not cancellable; released, the file is published and
+    /// noted for its window, no key and no fence is left, and the transfer
+    /// is then not found.
+    #[tokio::test]
+    async fn a_claimed_copy_ends_with_its_publication() {
+        const TRANSFER: &str = "t-copy";
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for ending in ["the request dropped", "the lane shut down"] {
+            let mut fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let (step, held) = holding(|| ());
+            super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
+            let copying = start_copy(&fx, &["a.md"], "to", Some(TRANSFER));
+            held.reached().await;
+            let first = cancel(&fx.state, TRANSFER).await;
+            let (copying, dropping) = if ending == "the request dropped" {
+                drop_request(&copying).await;
+                (None, None)
+            } else {
+                let dropping = shut_down(&mut fx).await;
+                (Some(copying), Some(dropping))
+            };
+            let again = cancel(&fx.state, TRANSFER).await;
+            held.release();
+            let status = match copying {
+                Some(copying) => Some(answered(copying).await.0),
+                None => {
+                    until_yielding("the copy published its file", || {
+                        fx.path("to/a.md").exists()
+                    })
+                    .await;
+                    None
+                }
+            };
+            let noted = fx.state.self_writes.origin("to/a.md");
+            let start = std::time::Instant::now();
+            let mut after = cancel(&fx.state, TRANSFER).await;
+            while after != "not_found" && start.elapsed() < Duration::from_secs(10) {
+                tokio::task::yield_now().await;
+                after = cancel(&fx.state, TRANSFER).await;
+            }
+            if let Some(dropping) = dropping {
+                dropping.join().unwrap();
+            }
+            seen.push((
+                ending,
+                first,
+                again,
+                status,
+                workspace.read_text("to/a.md").ok(),
+                noted,
+                fx.state.gate.test_keys_in_use(),
+                fx.state.gate.fences().is_empty(),
+                after,
+            ));
+            expected.push((
+                ending,
+                "not_cancellable".to_owned(),
+                "not_cancellable".to_owned(),
+                (ending == "the lane shut down").then_some(StatusCode::OK),
+                Some("one\n".to_owned()),
+                SelfWriteOrigin::Window(WINDOW.to_owned()),
+                0,
+                true,
+                "not_found".to_owned(),
+            ));
+        }
+        assert_eq!(
+            seen, expected,
+            "(the ending, the cancel held, the cancel after the ending, the status, the file, \
+             its note, the keys in use, no fence, the cancel once published)"
+        );
+    }
+
+    /// The root fence is not had beside a staging copy: with a two-item copy
+    /// held before its second item is staged, the gate's root fence asked in
+    /// an operation of its own answers busy at its deadline after its paced
+    /// attempts, the copy's destination names still fenced and nothing
+    /// landed. Released, the copy lands.
+    #[tokio::test(start_paused = true)]
+    async fn the_root_fence_is_not_had_beside_a_staging_copy() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "two\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/b.md", step);
+        let copying = start_copy(&fx, &["a.md", "b.md"], "to", None);
+        held.reached().await;
+        let gate = &fx.state.gate;
+        let (before, start) = (gate.test_attempts(), tokio::time::Instant::now());
+        let fenced = crate::path_gate::top_level(gate.fence(None)).await;
+        let during = (
+            fenced.is_err(),
+            start.elapsed(),
+            gate.test_attempts() - before,
+            gate.fences().covers("to/a.md"),
+            gate.fences().covers("to/b.md"),
+            entries_in(&fx.path("to")).map(|names| {
+                names
+                    .into_iter()
+                    .filter(|name| !name.contains(".chan-copy-"))
+                    .count()
+            }),
+        );
+        drop(fenced);
+        held.release();
+        let (status, _, answer) = answered(copying).await;
+        assert_eq!(
+            (
+                during,
+                status,
+                workspace.read_text("to/a.md").ok(),
+                workspace.read_text("to/b.md").ok(),
+            ),
+            (
+                (true, ADMISSION_WAIT, 100, true, true, Some(0)),
+                StatusCode::OK,
+                Some("one\n".to_owned()),
+                Some("two\n".to_owned()),
+            ),
+            "((the root fence busy, its wait, its attempts, each destination name fenced, what \
+             landed) beside the staging copy, the copy's status, its files): {answer}"
+        );
+    }
+
+    /// A second copy onto a staging copy's destination name, of another
+    /// source of the same name into the same folder, answers 503
+    /// `path_busy` at its first admission's deadline after its paced
+    /// attempts, stages nothing and returns its slot; the first then lands
+    /// at the name.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_copy_onto_a_staging_copys_name_answers_path_busy() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a/x.md", "first\n").unwrap();
+        workspace.write_text("b/x.md", "second\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/x.md", step);
+        let first = start_copy(&fx, &["a/x.md"], "to", None);
+        held.reached().await;
+        let gate = &fx.state.gate;
+        let (before, start) = (gate.test_attempts(), tokio::time::Instant::now());
+        let mut second = start_copy(&fx, &["b/x.md"], "to", None);
+        until_yielding("the second copy asked the gate", || {
+            gate.test_attempts() > before
+        })
+        .await;
+        let response = tokio::time::timeout(ADMISSION_WAIT * 2, &mut second)
+            .await
+            .expect("the second copy is answered at its admission's deadline")
+            .unwrap();
+        let (waited, attempts) = (start.elapsed(), gate.test_attempts() - before);
+        let (status, body) = status_and_body(response).await;
+        until_yielding("the second copy's slot returned", || {
+            test_support::lane_counts(&fx.tenant) == (1, 0)
+        })
+        .await;
+        let busy = (
+            status,
+            body["code"].as_str().map(str::to_owned),
+            waited,
+            attempts,
+            entries_in(&fx.path("to")),
+        );
+        held.release();
+        let (status, _, answer) = answered(first).await;
+        assert_eq!(
+            (busy, status, workspace.read_text("to/x.md").ok()),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("path_busy".to_owned()),
+                    ADMISSION_WAIT,
+                    100,
+                    Some(Vec::new()),
+                ),
+                StatusCode::OK,
+                Some("first\n".to_owned()),
+            ),
+            "((the second's status, its code, its wait, the gate's attempts, what the folder \
+             holds), the first's status, the file at the name): {answer}"
+        );
+    }
+
+    /// A copy holds one lease at a time, and no admission it makes waits
+    /// while it holds one, which the gate's check of nested admissions would
+    /// refuse by failing the copy's task: a whole copy answers after two
+    /// attempts of the gate, its first admission and one re-entry; while it
+    /// stages no key is in use and the tree is free; while it publishes its
+    /// sealed keys (the source, the destination folder and the destination
+    /// name) have one user each and no other key is in use. A copy whose
+    /// first admission meets a key held past its deadline answers 503
+    /// `path_busy` after one attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_holds_one_lease_at_a_time() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "two\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let gate = Arc::clone(&fx.state.gate);
+        let (staging_step, staging) = noting({
+            let gate = Arc::clone(&gate);
+            move || (gate.test_keys_in_use(), gate.test_tree_free())
+        });
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", staging_step);
+        let (publishing_step, publishing) = noting({
+            let gate = Arc::clone(&gate);
+            move || {
+                (
+                    gate.test_users("a.md"),
+                    gate.test_users("to"),
+                    gate.test_users("to/a.md"),
+                    gate.test_keys_in_use(),
+                )
+            }
+        });
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", publishing_step);
+        let before = gate.test_attempts();
+        let (status, _, _) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+        let whole = (
+            status,
+            staging.try_recv().ok(),
+            publishing.try_recv().ok(),
+            gate.test_attempts() - before,
+        );
+
+        let key = gate.test_hold_key("b.md").await;
+        let before = gate.test_attempts();
+        let mut copying = start_copy(&fx, &["b.md"], "to", None);
+        until_yielding("the busy copy asked the gate", || {
+            gate.test_attempts() > before
+        })
+        .await;
+        let response = tokio::time::timeout(ADMISSION_WAIT * 2, &mut copying)
+            .await
+            .expect("the busy copy is answered at its admission's deadline")
+            .unwrap();
+        let (status, body) = status_and_body(response).await;
+        let busy = (
+            status,
+            body["code"].as_str().map(str::to_owned),
+            gate.test_attempts() - before,
+            fx.path("to/b.md").exists(),
+        );
+        drop(key);
+        assert_eq!(
+            (whole, busy),
+            (
+                (StatusCode::OK, Some((0, true)), Some((1, 1, 1, 3)), 2),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("path_busy".to_owned()),
+                    1,
+                    false
+                ),
+            ),
+            "((the status, (the keys in use, the tree free) while it stages, (the source's, the \
+             folder's and the name's users, the keys in use) while it publishes, the gate's \
+             attempts) of a whole copy, (the status, the code, the gate's attempts, the file \
+             made) of a busy one)"
+        );
+    }
+
+    /// A copy holds one slot of its lane from before it asks the gate until
+    /// a worker ran its removal, and a worker only while it plans and
+    /// stages: `(1, 0)` while it stages, parked between two re-entries, and
+    /// while it publishes, where its job is finalizing; `(0, 0)` once it has
+    /// ended. A full lane answers its 503 before the gate is asked
+    /// anything, with nothing made.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_holds_one_slot_until_it_ends() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let lane = || {
+            (
+                test_support::lane_counts(&fx.tenant),
+                test_support::finalizing_jobs(&fx.tenant),
+            )
+        };
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let (publishing_step, publishing) = holding(|| ());
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", publishing_step);
+        let copying = start_copy(&fx, &["a.md"], "to", None);
+        held.reached().await;
+        let staging = lane();
+        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        held.release();
+        until_yielding("the copy's first re-entry waiting for the held key", || {
+            fx.users("to/a.md") == 2
+        })
+        .await;
+        let parked = lane();
+        drop(key);
+        publishing.reached().await;
+        let published = lane();
+        publishing.release();
+        let (status, _, _) = answered(copying).await;
+        until_yielding("the copy's slot released", || {
+            test_support::lane_counts(&fx.tenant) == (0, 0)
+        })
+        .await;
+
+        let (releases, jobs) = test_support::saturate_admission(&fx.tenant);
+        let before = fx.state.gate.test_attempts();
+        let (full, retry, _) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+        let refused = (
+            full,
+            retry,
+            fx.state.gate.test_attempts() - before,
+            entries_in(&fx.path("to")),
+        );
+        drop(releases);
+        for job in jobs {
+            let _ = job.outcome().await;
+        }
+        assert_eq!(
+            (staging, parked, published, status, refused),
+            (
+                ((1, 0), 0),
+                ((1, 0), 0),
+                ((1, 0), 1),
+                StatusCode::OK,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(
+                        crate::bulk_transfer::BulkFull
+                            .retry_after_secs()
+                            .to_string()
+                    ),
+                    0,
+                    Some(vec!["a.md".to_owned()]),
+                ),
+            ),
+            "(((the lane's counts, its finalizing jobs) while it stages, parked between \
+             re-entries, while it publishes), the status, (a full lane's status, its \
+             Retry-After, the gate's attempts, what the folder holds))"
+        );
+    }
+
+    /// A copy whose destination folder is removed once it was opened, before
+    /// its item is staged, is not found by the stage's make through the held
+    /// folder, with the system's own message: nothing is published, no stage
+    /// is left, and no key, fence or slot. The answer of the make through a
+    /// removed folder's handle is known on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_copy_whose_folder_is_removed_once_opened_is_not_found() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, removed) = noting({
+            let folder = fx.path("to");
+            move || std::fs::remove_dir(folder).is_ok()
+        });
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let (status, _, body) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+        let left = settled(&fx, "").await;
+        assert_eq!(
+            (
+                removed.try_recv().ok(),
+                status,
+                body["error"].as_str().map(str::to_owned),
+                fx.path("to").exists(),
+                left,
+            ),
+            (
+                Some(true),
+                StatusCode::NOT_FOUND,
+                Some("io error: No such file or directory (os error 2)".to_owned()),
+                false,
+                (0, true),
+            ),
+            "(the folder removed, the status, the error, a folder at its name, (the keys in \
+             use, no fence) once no stage and no slot is left)"
+        );
+    }
+
+    /// A copy whose destination folder is renamed aside before its
+    /// publication, another folder put at its path, publishes nothing: 409
+    /// `write_conflict`, nothing published and no stage in either folder,
+    /// and no folder made.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_whose_folder_is_swapped_before_its_publication_publishes_nothing() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, swapped) = noting({
+            let (folder, aside) = (fx.path("to"), fx.path("aside"));
+            move || std::fs::rename(&folder, aside).is_ok() && std::fs::create_dir(folder).is_ok()
+        });
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
+        let (status, _, body) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+        let left = settled(&fx, "to").await;
+        let mut root: Vec<String> = entries_in(fx.root.path())
+            .unwrap()
+            .into_iter()
+            .filter(|name| name != ".chan")
+            .collect();
+        root.sort();
+        assert_eq!(
+            (
+                swapped.try_recv().ok(),
+                status,
+                body["code"].as_str().map(str::to_owned),
+                entries_in(&fx.path("to")),
+                entries_in(&fx.path("aside")),
+                root,
+                left,
+            ),
+            (
+                Some(true),
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_owned()),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                ["a.md", "aside", "to"].map(str::to_owned).to_vec(),
+                (0, true),
+            ),
+            "(the folder swapped, the status, the code, what the folder at the path holds, what \
+             the folder aside holds, what the root holds, (the keys in use, no fence) once no \
+             slot is left)"
+        );
+    }
+
+    /// A batch is judged whole before it publishes and published item by
+    /// item. A second item refused at its staging (over a small transfer
+    /// budget, 413) or before it (its source missing, 404, nothing staged)
+    /// publishes nothing and leaves no stage. A second of three items whose
+    /// name another program takes at its publication answers 409 with no
+    /// `moved`: the first is published and noted, the taker kept, the
+    /// second's notes cancelled and the third not published. A copy of no
+    /// source answers 200 with nothing moved into a folder that exists, and
+    /// is not found into one that is missing. Each leaves no stage, no key,
+    /// no fence and no slot.
+    #[tokio::test]
+    async fn a_copy_batch_is_judged_whole_and_published_item_by_item() {
+        const CAP: u64 = 4096;
+        let fx = capped(CAP);
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        std::fs::write(fx.path("big.bin"), vec![0x42; CAP as usize + 1]).unwrap();
+        workspace.create_dir("to").unwrap();
+        let (status, _, body) = answered(start_copy(&fx, &["a.md", "big.bin"], "to", None)).await;
+        assert_eq!(
+            (
+                status,
+                body.get("moved").is_some(),
+                entries_in(&fx.path("to")),
+                settled(&fx, "to").await,
+            ),
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                false,
+                Some(Vec::new()),
+                (0, true)
+            ),
+            "the second item's stage refused: (the status, a body with moved, what the folder \
+             holds, (the keys in use, no fence))"
+        );
+
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, staged) = noting(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let (status, _, body) = answered(start_copy(&fx, &["a.md", "gone.md"], "to", None)).await;
+        assert_eq!(
+            (
+                status,
+                body.get("moved").is_some(),
+                staged.try_recv().is_ok(),
+                entries_in(&fx.path("to")),
+                settled(&fx, "to").await,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                false,
+                false,
+                Some(Vec::new()),
+                (0, true)
+            ),
+            "the second item's source missing: (the status, a body with moved, an item staged, \
+             what the folder holds, (the keys in use, no fence))"
+        );
+
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        for source in ["a.md", "b.md", "c.md"] {
+            workspace.write_text(source, "one\n").unwrap();
+        }
+        workspace.create_dir("to").unwrap();
+        let (step, taken) = noting({
+            let taker = fx.path("to/b.md");
+            move || std::fs::write(taker, "theirs\n").is_ok()
+        });
+        super::copy_publish_hold::set(workspace.root(), "to/b.md", step);
+        let (status, _, body) =
+            answered(start_copy(&fx, &["a.md", "b.md", "c.md"], "to", None)).await;
+        let notes = (
+            fx.state.self_writes.origin("to/a.md"),
+            fx.state.self_writes.origin("a.md"),
+            fx.state.self_writes.origin("to/b.md").is_noted(),
+            fx.state.self_writes.origin("b.md").is_noted(),
+        );
+        assert_eq!(
+            (
+                taken.try_recv().ok(),
+                status,
+                body.get("moved").is_some(),
+                notes,
+                workspace.read_text("to/a.md").ok(),
+                workspace.read_text("to/b.md").ok(),
+                fx.path("to/c.md").exists(),
+                settled(&fx, "to").await,
+            ),
+            (
+                Some(true),
+                StatusCode::CONFLICT,
+                false,
+                (
+                    SelfWriteOrigin::Window(WINDOW.to_owned()),
+                    SelfWriteOrigin::Window(WINDOW.to_owned()),
+                    false,
+                    false,
+                ),
+                Some("one\n".to_owned()),
+                Some("theirs\n".to_owned()),
+                false,
+                (0, true),
+            ),
+            "the second of three taken at its publication: (the name taken, the status, a body \
+             with moved, (the first's note, its source's note, the second's noted, its source's \
+             noted), the first's file, the taker's, the third published, (the keys in use, no \
+             fence))"
+        );
+
+        let mut seen = Vec::new();
+        for dest in ["to", "missing"] {
+            let fx = Fixture::new();
+            fx.state.try_workspace().unwrap().create_dir("to").unwrap();
+            let (status, _, body) = answered(start_copy(&fx, &[], dest, None)).await;
+            seen.push((
+                dest,
+                status,
+                body["moved"].clone(),
+                body["error"].clone(),
+                fx.path("missing").exists(),
+                settled(&fx, "").await,
+            ));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "to",
+                    StatusCode::OK,
+                    json!([]),
+                    Value::Null,
+                    false,
+                    (0, true)
+                ),
+                (
+                    "missing",
+                    StatusCode::NOT_FOUND,
+                    Value::Null,
+                    json!("io error: not found: missing"),
+                    false,
+                    (0, true)
+                ),
+            ],
+            "a copy of no source: (its folder, the status, moved, the error, the missing \
+             folder made, (the keys in use, no fence))"
+        );
+    }
+
+    /// A copy's notes come before its name: when the copy has just taken
+    /// its destination's name, the destination's note is already the
+    /// requesting window's.
+    #[tokio::test]
+    async fn a_copys_notes_are_its_windows_before_it_takes_its_name() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (seen, noted) = std::sync::mpsc::channel();
+        let _named = chan_workspace::staged_copy_hooks::after_named(&fx.target("to/a.md"), {
+            let self_writes = Arc::clone(&fx.state.self_writes);
+            move || {
+                let _ = seen.send(self_writes.origin("to/a.md"));
+            }
+        });
+        let (status, _, _) = answered(start_copy(&fx, &["a.md"], "to", None)).await;
+        assert_eq!(
+            (status, noted.try_recv().ok()),
+            (
+                StatusCode::OK,
+                Some(SelfWriteOrigin::Window(WINDOW.to_owned()))
+            ),
+            "(the status, the destination's note when the copy took its name)"
+        );
+    }
+
+    /// A copy publishes nothing once its tenant closes its editors: with
+    /// the drawings frozen, and with the tenant stopping, from its staging
+    /// on, it answers the copy's frozen 503 with `Retry-After: 1`,
+    /// publishes nothing, and leaves no stage, no key and no fence.
+    #[tokio::test]
+    async fn a_copy_publishes_nothing_once_its_tenant_closes_its_editors() {
+        let mut rows = Vec::new();
+        for close in ["the drawings frozen", "the tenant stopping"] {
+            let (fx, stop) = stoppable();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let (step, held) = holding(|| ());
+            super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+            let copying = start_copy(&fx, &["a.md"], "to", None);
+            held.reached().await;
+            let frozen = if close == "the drawings frozen" {
+                Some(fx.state.scene_sessions.freeze())
+            } else {
+                stop.send(true).unwrap();
+                None
+            };
+            held.release();
+            let (status, retry, body) = answered(copying).await;
+            rows.push((
+                close,
+                status,
+                retry,
+                body["error"].clone(),
+                fx.path("to/a.md").exists(),
+                settled(&fx, "to").await,
+            ));
+            drop(frozen);
+        }
+        assert_eq!(
+            rows,
+            ["the drawings frozen", "the tenant stopping"]
+                .map(|close| (
+                    close,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_owned()),
+                    json!(FROZEN),
+                    false,
+                    (0, true)
+                ))
+                .to_vec(),
+            "(the close, the status, the Retry-After, the error, a file at the destination name, \
+             (the keys in use, no fence) once no stage and no slot is left)"
+        );
+    }
+
+    /// A copy asks whether its tenant closes its editors once, in its
+    /// publication, before its first item: with the tenant stopping while
+    /// its first re-entry waits for a held key, it answers the copy's frozen
+    /// 503 once the key is let go and publishes nothing; with the tenant
+    /// stopping once its first item's publication has begun, it publishes
+    /// both items and answers 200.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_asks_about_its_tenants_close_once_before_it_publishes() {
+        let (fx, stop) = stoppable();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, held) = holding(|| ());
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let copying = start_copy(&fx, &["a.md"], "to", None);
+        held.reached().await;
+        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        held.release();
+        until_yielding("the copy's first re-entry waiting for the held key", || {
+            fx.users("to/a.md") == 2
+        })
+        .await;
+        stop.send(true).unwrap();
+        drop(key);
+        let (status, retry, body) = answered(copying).await;
+        let reentering = (
+            status,
+            retry,
+            body["error"].clone(),
+            fx.path("to/a.md").exists(),
+            settled(&fx, "to").await,
+        );
+
+        let (fx, stop) = stoppable();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "two\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let stop = Arc::new(stop);
+        let (step, stopped) = noting({
+            let stop = Arc::clone(&stop);
+            move || stop.send(true).is_ok()
+        });
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
+        let (status, _, _) = answered(start_copy(&fx, &["a.md", "b.md"], "to", None)).await;
+        let publishing = (
+            stopped.try_recv().ok(),
+            status,
+            workspace.read_text("to/a.md").ok(),
+            workspace.read_text("to/b.md").ok(),
+        );
+        assert_eq!(
+            (reentering, publishing),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_owned()),
+                    json!(FROZEN),
+                    false,
+                    (0, true)
+                ),
+                (
+                    Some(true),
+                    StatusCode::OK,
+                    Some("one\n".to_owned()),
+                    Some("two\n".to_owned())
+                ),
+            ),
+            "((the status, the Retry-After, the error, a file at the destination name, (the keys \
+             in use, no fence)) with the tenant stopping during the first re-entry, (stopped, \
+             the status, the first file, the second) with the tenant stopping in the first \
+             item's publication)"
+        );
+    }
+
+    /// A copy's destination folder is held by its key as the path names it,
+    /// whatever the body's spelling, and only where a copy has an item: a
+    /// copy into `./to/` holds the key `to`, one user while it publishes;
+    /// with the test holding that key, a copy of no source into `to` and a
+    /// move into `to` each answer 200 without waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_holds_its_folders_key_by_its_path_and_a_move_holds_none() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "two\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (step, publishing) = noting({
+            let gate = Arc::clone(&fx.state.gate);
+            move || gate.test_users("to")
+        });
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
+        let (status, _, _) = answered(start_copy(&fx, &["a.md"], "./to/", None)).await;
+        let spelled = (status, publishing.try_recv().ok());
+
+        let key = fx.state.gate.test_hold_key("to").await;
+        let (status, _, body) = answered(start_copy(&fx, &[], "to", None)).await;
+        let empty = (status, body["moved"].clone());
+        let moving = tokio::spawn({
+            let state = Arc::clone(&fx.state);
+            let body = json!({"op": "move", "sources": ["b.md"], "dest_dir": "to"}).to_string();
+            async move { request(&state, "POST", "/api/fs/transfer", &body).await }
+        });
+        until_yielding("the move is answered", || moving.is_finished()).await;
+        let (status, _, _) = moving.await.unwrap();
+        let moved = (status, workspace.read_text("to/b.md").ok());
+        let still_held = fx.users("to");
+        drop(key);
+        assert_eq!(
+            (spelled, empty, moved, still_held),
+            (
+                (StatusCode::OK, Some(1)),
+                (StatusCode::OK, json!([])),
+                (StatusCode::OK, Some("two\n".to_owned())),
+                1,
+            ),
+            "((the status, the folder key's users while it publishes) of a copy into ./to/, (the \
+             status, moved) of a copy of no source, (the status, the moved file) of a move, the \
+             held key's users) with the test holding the key of to"
+        );
+    }
+
+    /// A folder's copy notes every path it makes for the requesting window
+    /// before it takes its name: when the copy has just taken the folder's
+    /// name, its file's note is already the window's, and after the 200 the
+    /// folder's note and its file's are the window's. With the destination
+    /// folder's sync failing once the name is taken, neither is noted.
+    #[tokio::test]
+    async fn a_folder_copys_notes_are_its_windows() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("n/a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let (seen, noted) = std::sync::mpsc::channel();
+        let _named = chan_workspace::staged_copy_hooks::after_named(&fx.target("to/n"), {
+            let self_writes = Arc::clone(&fx.state.self_writes);
+            move || {
+                let _ = seen.send(self_writes.origin("to/n/a.md"));
+            }
+        });
+        let (status, _, _) = answered(start_copy(&fx, &["n"], "to", None)).await;
+        let window = SelfWriteOrigin::Window(WINDOW.to_owned());
+        assert_eq!(
+            (
+                status,
+                noted.try_recv().ok(),
+                fx.state.self_writes.origin("to/n/a.md"),
+                fx.state.self_writes.origin("to/n"),
+                workspace.read_text("to/n/a.md").ok(),
+            ),
+            (
+                StatusCode::OK,
+                Some(window.clone()),
+                window.clone(),
+                window,
+                Some("one\n".to_owned()),
+            ),
+            "(the status, the file's note when the folder took its name, the file's note, the \
+             folder's note, the file)"
+        );
+        #[cfg(unix)]
+        {
+            use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
+            let fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("n/a.md", "one\n").unwrap();
+            workspace.create_dir("to").unwrap();
+            let folder = node(&fx.path("to")).unwrap();
+            let failed = AtomicBool::new(false);
+            let _failing = observe(move |op| match op {
+                Op::SyncDir(synced)
+                    if *synced == folder && !failed.swap(true, Ordering::SeqCst) =>
+                {
+                    Err(std::io::Error::other("the folder's sync failed"))
+                }
+                _ => Ok(()),
+            });
+            let (status, _, _) = answered(start_copy(&fx, &["n"], "to", None)).await;
+            assert_eq!(
+                (
+                    status,
+                    workspace.read_text("to/n/a.md").ok(),
+                    ["to/n/a.md", "to/n"].map(|path| fx.state.self_writes.origin(path).is_noted()),
+                ),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("one\n".to_owned()),
+                    [false, false],
+                ),
+                "with the folder's sync failing: (the status, the file at its name, (the file \
+                 noted, the folder noted))"
+            );
+        }
+    }
+
+    /// A copy stages on a lane worker and publishes on the blocking pool,
+    /// neither on a lane worker nor on the thread its request is served on:
+    /// with
+    /// both of the lane's workers held in deliveries once it has staged, its
+    /// publication completes and it is answered, its slot still taken; once
+    /// a worker frees, its slot is released.
+    #[tokio::test(start_paused = true)]
+    async fn a_copys_publication_waits_for_no_lane_worker() {
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let here = std::thread::current().id();
+        let thread = || {
+            (
+                std::thread::current().name().map(str::to_owned),
+                std::thread::current().id(),
+            )
+        };
+        let (step, held) = holding(thread);
+        super::copy_stage_hold::set(workspace.root(), "to/a.md", step);
+        let (publishing_step, publishing) = noting(thread);
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", publishing_step);
+        let copying = start_copy(&fx, &["a.md"], "to", None);
+        let staged_on = held.reached().await;
+        let key = fx.state.gate.test_hold_key("to/a.md").await;
+        held.release();
+        until_yielding("the copy's first re-entry waiting for the held key", || {
+            fx.users("to/a.md") == 2
+        })
+        .await;
+        let first = hold_a_worker(&fx);
+        let second = hold_a_worker(&fx);
+        let workers_held = test_support::lane_counts(&fx.tenant);
+        drop(key);
+        let (status, _, _) = answered(copying).await;
+        let answered_with = (
+            status,
+            workspace.read_text("to/a.md").ok(),
+            test_support::lane_counts(&fx.tenant),
+        );
+        let published_on = publishing.try_recv().ok();
+        drop(first);
+        until_yielding("the copy's slot released once a worker freed", || {
+            test_support::lane_counts(&fx.tenant) == (0, 0)
+        })
+        .await;
+        drop(second);
+        assert_eq!(
+            (
+                staged_on
+                    .0
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("chan-bulk-transfer-")),
+                published_on.as_ref().is_some_and(|(name, id)| {
+                    !name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with("chan-bulk-transfer-"))
+                        && *id != here
+                }),
+                workers_held,
+                answered_with,
+            ),
+            (
+                true,
+                true,
+                (1, 0),
+                (StatusCode::OK, Some("one\n".to_owned()), (1, 0))
+            ),
+            "(staged on a lane worker, published on neither a lane worker nor the thread the \
+             request was served on, the lane with both workers held, (the status, the file, the \
+             lane) once answered): staged on {staged_on:?}, published on {published_on:?}"
+        );
+    }
+
+    /// A copy lets go in order at its end, as the probe in its staged batch
+    /// sees where the batch drops: no stage is left in the destination
+    /// folder, no key is in use but one the test holds, and the destination
+    /// name is still fenced; after it no fence is left. For a batch
+    /// published whole, a publication that failed at its second item, a
+    /// publication whose job unwinds, three busy re-entries, a copy ended
+    /// while it stages and one ended between its re-entries; each answers as
+    /// its end does, the unwound publication as a job that did not return.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_removes_its_stages_before_its_fences_whatever_its_end() {
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for end in [
+            "published whole",
+            "failed at its second item",
+            "unwound in its publication",
+            "busy three times",
+            "ended while it stages",
+            "ended between its re-entries",
+        ] {
+            let fx = Fixture::new();
+            let workspace = fx.state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            for source in ["a.md", "b.md", "c.md"] {
+                workspace.write_text(source, "one\n").unwrap();
+            }
+            workspace.create_dir("to").unwrap();
+            let (probe, at_probe) = noting({
+                let (gate, folder) = (Arc::clone(&fx.state.gate), fx.path("to"));
+                move || {
+                    (
+                        stages(&folder),
+                        gate.test_keys_in_use(),
+                        gate.fences().covers("to/a.md"),
+                    )
+                }
+            });
+            super::copy_drop_hold::set(&root, "to/a.md", probe);
+            let mut key = None;
+            let status = match end {
+                "published whole" | "failed at its second item" | "unwound in its publication" => {
+                    let sources: &[&str] = match end {
+                        "published whole" => &["a.md", "b.md"],
+                        "failed at its second item" => {
+                            let taker = fx.path("to/b.md");
+                            super::copy_publish_hold::set(
+                                &root,
+                                "to/b.md",
+                                Box::new(move || {
+                                    let _ = std::fs::write(taker, "theirs\n");
+                                }),
+                            );
+                            &["a.md", "b.md", "c.md"]
+                        }
+                        _ => {
+                            super::copy_publish_hold::set(
+                                &root,
+                                "to/a.md",
+                                Box::new(|| panic!("the publication's job unwinds")),
+                            );
+                            &["a.md", "b.md"]
+                        }
+                    };
+                    let (status, _, body) = answered(start_copy(&fx, sources, "to", None)).await;
+                    Some((status, body["error"].as_str().map(str::to_owned)))
+                }
+                "ended while it stages" => {
+                    let (step, held) = holding(|| ());
+                    super::copy_stage_hold::set(&root, "to/b.md", step);
+                    let copying = start_copy(&fx, &["a.md", "b.md"], "to", None);
+                    held.reached().await;
+                    drop_request(&copying).await;
+                    held.release();
+                    None
+                }
+                _ => {
+                    let (step, held) = holding(|| ());
+                    super::copy_stage_hold::set(&root, "to/a.md", step);
+                    let mut copying = start_copy(&fx, &["a.md"], "to", None);
+                    held.reached().await;
+                    key = Some(fx.state.gate.test_hold_key("to/a.md").await);
+                    held.release();
+                    until_yielding("the copy's first re-entry waiting for the held key", || {
+                        fx.users("to/a.md") == 2
+                    })
+                    .await;
+                    if end == "busy three times" {
+                        let response = tokio::time::timeout(ADMISSION_WAIT * 4, &mut copying)
+                            .await
+                            .expect("the copy is answered at its third re-entry's deadline")
+                            .unwrap();
+                        Some((response.status(), None))
+                    } else {
+                        drop_request(&copying).await;
+                        None
+                    }
+                }
+            };
+            let probed = heard(&at_probe).await;
+            until_yielding("no fence left after the probe", || {
+                fx.state.gate.fences().is_empty()
+            })
+            .await;
+            let answer = status.map(|(status, error)| {
+                (
+                    status,
+                    error.is_some_and(|error| error.starts_with("publish copy task panicked")),
+                )
+            });
+            seen.push((end, probed, answer));
+            expected.push((
+                end,
+                (Vec::new(), usize::from(key.is_some()), true),
+                match end {
+                    "published whole" => Some((StatusCode::OK, false)),
+                    "failed at its second item" => Some((StatusCode::CONFLICT, false)),
+                    "unwound in its publication" => Some((StatusCode::INTERNAL_SERVER_ERROR, true)),
+                    "busy three times" => Some((StatusCode::SERVICE_UNAVAILABLE, false)),
+                    _ => None,
+                },
+            ));
+            drop(key);
+        }
+        assert_eq!(
+            seen, expected,
+            "(the end, (the stages in the folder, the keys in use, the destination name fenced) \
+             at the probe, (the status, an answer as a job that did not return))"
+        );
+    }
+
+    /// A copy whose publication fails after it took its name answers that
+    /// failure: the destination folder's sync failing in the first of two
+    /// items' publications, with an error of another kind than not found,
+    /// answers its `Io` error, 500, with no `moved`; the first copy is at
+    /// its name with its source's bytes, the second is not published, no
+    /// stage, key or fence is left, and none of the first item's paths is
+    /// noted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_whose_folder_sync_fails_once_named_answers_its_error() {
+        use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "two\n").unwrap();
+        workspace.create_dir("to").unwrap();
+        let folder = node(&fx.path("to")).unwrap();
+        let failed = AtomicBool::new(false);
+        let _failing = observe(move |op| match op {
+            Op::SyncDir(synced) if *synced == folder && !failed.swap(true, Ordering::SeqCst) => {
+                Err(std::io::Error::other("the folder's sync failed"))
+            }
+            _ => Ok(()),
+        });
+        let (status, _, body) = answered(start_copy(&fx, &["a.md", "b.md"], "to", None)).await;
+        let noted = ["to/a.md", "a.md"].map(|path| fx.state.self_writes.origin(path).is_noted());
+        assert_eq!(
+            (
+                status,
+                body.get("moved").is_some(),
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("the folder's sync failed")),
+                workspace.read_text("to/a.md").ok(),
+                fx.path("to/b.md").exists(),
+                settled(&fx, "to").await,
+                noted,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                true,
+                Some("one\n".to_owned()),
+                false,
+                (0, true),
+                [false, false],
+            ),
+            "(the status, a body with moved, the sync's error answered, the first's file, the \
+             second published, (the keys in use, no fence) once no stage and no slot is left, \
+             (the first's destination noted, its source noted)): {body}"
+        );
+    }
+
+    /// A batch holds one descriptor of its destination folder, whatever its
+    /// size, and none of any source or stage: at the first of three items'
+    /// publication the descriptors of its sources and at or under its
+    /// destination folder beyond those open before the copy are one, and
+    /// once the copy has answered none. Counted through the process's open
+    /// descriptors.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_copy_batch_holds_one_descriptor_of_its_folder() {
+        const SETTLE_READS: usize = 32;
+        let fx = Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        for source in ["a.md", "b.md", "c.md"] {
+            workspace.write_text(source, "one\n").unwrap();
+        }
+        workspace.create_dir("to").unwrap();
+        let folder = fx.path("to").canonicalize().unwrap();
+        let sources =
+            ["a.md", "b.md", "c.md"].map(|source| fx.path(source).canonicalize().unwrap());
+        let open = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .filter(|target| sources.contains(target) || target.starts_with(&folder))
+                .count()
+        };
+        let before = open();
+        let (step, held) = holding(|| ());
+        super::copy_publish_hold::set(workspace.root(), "to/a.md", step);
+        let copying = start_copy(&fx, &["a.md", "b.md", "c.md"], "to", None);
+        held.reached().await;
+        // A background walk can briefly hold the folder too, so a count must
+        // survive scheduler yields to stand.
+        let mut during = open().saturating_sub(before);
+        for _ in 0..SETTLE_READS {
+            if during == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            during = open().saturating_sub(before);
+        }
+        held.release();
+        let (status, _, _) = answered(copying).await;
+        let mut after = open().saturating_sub(before);
+        for _ in 0..SETTLE_READS {
+            if after == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            after = open().saturating_sub(before);
+        }
+        assert_eq!(
+            (during, status, after),
+            (1, StatusCode::OK, 0),
+            "(the folder's descriptors beyond those before at the first publication, the \
+             status, once answered)"
+        );
     }
 }

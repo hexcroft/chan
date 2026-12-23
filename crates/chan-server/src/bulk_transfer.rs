@@ -556,8 +556,8 @@ impl BulkTransferTenant {
     /// goes back to the lane while the job keeps its slot, and the caller
     /// receives a [`ParkedBulkJob`] holding what was staged: it can wait for
     /// something no thread should be held for, then resume the job on a
-    /// worker, with work that ends it ([`resume`](ParkedBulkJob::resume)) or
-    /// that parks it again ([`resume_parking`](ParkedBulkJob::resume_parking)).
+    /// worker with work that ends it or parks it again
+    /// ([`resume_parking`](ParkedBulkJob::resume_parking)).
     /// The slot is released when the job ends, or when what was staged has
     /// been removed after a parked job was dropped, so the number of staged
     /// bodies never exceeds the number of slots.
@@ -792,33 +792,14 @@ impl<S: Send + 'static> ParkedBulkJob<S> {
         outcome_of(&state, None)
     }
 
-    /// Run `commit` with the staged value on a lane worker, on the slot this
-    /// job has held since it was admitted, and end the job with its value.
-    /// `commit` gets the job's own cancellation signal and decides, with
-    /// [`begin_finalization`](BulkCancel::begin_finalization), whether a
-    /// cancel that arrived first wins. A lane that has shut down runs
-    /// nothing: the staged value is dropped here and the outcome is
-    /// `Cancelled`.
-    pub(crate) fn resume<T, F>(self, commit: F) -> ResumedBulkJob<T>
-    where
-        F: FnOnce(S, &BulkCancel) -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        self.resume_on_slot(move |staged, signal, tx| {
-            let state = Arc::clone(&signal.0);
-            let value = commit(staged, signal);
-            Finished::Release(Box::new(move || {
-                let _ = tx.send(outcome_of(&state, Some(value)));
-            }))
-        })
-    }
-
     /// Run `work` with the staged value on a lane worker, on the slot this
-    /// job has held since it was admitted, as [`resume`](Self::resume) runs
-    /// its commit, with work that may park the job again: it answers
-    /// [`Staging::Park`] to keep the slot and hand its caller a new parked
-    /// job holding what it staged, as a first phase that parks does, or
-    /// [`Staging::Done`] to end the job with its value. The work must not
+    /// job has held since it was admitted. `work` gets the job's own
+    /// cancellation signal and decides, with
+    /// [`begin_finalization`](BulkCancel::begin_finalization), whether a
+    /// cancel that arrived first wins. It answers [`Staging::Park`] to keep
+    /// the slot and hand its caller a new parked job holding what it
+    /// staged, as a first phase that parks does, or [`Staging::Done`] to
+    /// end the job with its value. The work must not
     /// claim finalization before it parks again: a parked job that claimed
     /// is cancelled by nothing, so its wait on [`cancelled`](Self::cancelled)
     /// would end at once and its [`claim`](Self::claim) would lose. A job
@@ -875,7 +856,8 @@ impl<S: Send + 'static> ParkedBulkJob<S> {
     /// the one transition
     /// [`begin_finalization`](BulkCancel::begin_finalization) makes, on the
     /// job's own state. For a phase that waits for what no lane worker may
-    /// be held for, and so cannot run in [`resume`](Self::resume). A
+    /// be held for, and so cannot run as resumed work on a worker
+    /// ([`resume_parking`](Self::resume_parking)). A
     /// cancel, a stall or a shutdown that ended
     /// the job first keeps it ended: the job is abandoned as
     /// [`abandon`](Self::abandon) abandons it, and `Err` says why it ended.
@@ -2387,6 +2369,18 @@ mod tests {
         }
     }
 
+    /// What resumed work that ends its job delivered, its value taken out
+    /// of [`Staged::Done`]: the outcome the job's end reports.
+    fn delivered<T>(outcome: BulkOutcome<Staged<(), T>>) -> BulkOutcome<T> {
+        match outcome {
+            BulkOutcome::Done(Staged::Done(value)) => BulkOutcome::Done(value),
+            BulkOutcome::Done(Staged::Parked(_)) => panic!("the resumed work ends its job"),
+            BulkOutcome::ClientCancelled => BulkOutcome::ClientCancelled,
+            BulkOutcome::Cancelled => BulkOutcome::Cancelled,
+            BulkOutcome::Stalled => BulkOutcome::Stalled,
+        }
+    }
+
     /// Wait for the lane's counts to reach `counts`, as `(holding a slot,
     /// waiting)`.
     fn counts_reach(tenant: &BulkTransferTenant, counts: (usize, usize)) {
@@ -2471,12 +2465,12 @@ mod tests {
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
-        let resumed = first.resume(move |value, _| {
+        let resumed = first.resume_parking(move |value, _| {
             started_tx
                 .send(std::thread::current().name().map(str::to_string))
                 .unwrap();
             let _ = hold.recv_timeout(HANG_GUARD);
-            value + 10
+            Staging::<(), _>::Done(value + 10)
         });
         let name = started_rx
             .recv_timeout(HANG_GUARD)
@@ -2490,7 +2484,10 @@ mod tests {
         );
 
         release.send(()).unwrap();
-        assert_eq!(block_on(resumed.outcome()), BulkOutcome::Done(11));
+        assert_eq!(
+            delivered(block_on(resumed.outcome())),
+            BulkOutcome::Done(11)
+        );
         assert_eq!(
             third.wait(),
             BulkOutcome::Done(3),
@@ -2503,9 +2500,9 @@ mod tests {
         counts_reach(&tenant, (0, 0));
     }
 
-    /// `resume` runs its work on a lane worker and delivers its value, and
-    /// the job's handle, dropped once it delivered the parked job, did not
-    /// cancel it: the work claims finalization.
+    /// Resumed work that ends its job runs on a lane worker and delivers its
+    /// value, and the job's handle, dropped once it delivered the parked
+    /// job, did not cancel it: the work claims finalization.
     #[test]
     fn resumed_work_runs_on_a_worker_and_claims_after_the_handle_is_gone() {
         let lane = BulkTransferLane::new();
@@ -2519,14 +2516,15 @@ mod tests {
         };
         drop(job);
         assert_eq!(*parked.staged(), "staged");
-        let resumed = parked.resume(|value, cancel| {
-            (
+        let resumed = parked.resume_parking(|value, cancel| {
+            Staging::<(), _>::Done((
                 std::thread::current().name().map(str::to_string),
                 value,
                 cancel.begin_finalization().is_ok(),
-            )
+            ))
         });
-        let BulkOutcome::Done((name, value, claimed)) = block_on(resumed.outcome()) else {
+        let BulkOutcome::Done((name, value, claimed)) = delivered(block_on(resumed.outcome()))
+        else {
             panic!("the resumed work delivers its value");
         };
         assert!(is_worker(name.as_deref().unwrap_or("")), "{name:?}");
@@ -2715,13 +2713,14 @@ mod tests {
         let (ran_tx, ran_rx) = mpsc::channel();
         let outcome = within(
             resumed
-                .resume(move |_, _| {
+                .resume_parking(move |_, _| {
                     let _ = ran_tx.send(());
+                    Staging::<(), ()>::Done(())
                 })
                 .outcome(),
         );
         assert_eq!(
-            outcome,
+            outcome.map(delivered),
             Some(BulkOutcome::Cancelled),
             "a resume after shutdown answers at once"
         );
@@ -2831,8 +2830,9 @@ mod tests {
             })
             .expect("a slot is free");
         assert_eq!(queued.position(), Some(1), "no worker is free to take it");
-        let resumed = parked.resume(move |(), _| {
+        let resumed = parked.resume_parking(move |(), _| {
             let _ = ran_tx.send("resumed");
+            Staging::<(), ()>::Done(())
         });
 
         first.send(()).unwrap();
@@ -2845,7 +2845,10 @@ mod tests {
         assert_eq!(order, ["resumed", "queued"]);
 
         second.send(()).unwrap();
-        assert_eq!(within(resumed.outcome()), Some(BulkOutcome::Done(())));
+        assert_eq!(
+            within(resumed.outcome()).map(delivered),
+            Some(BulkOutcome::Done(()))
+        );
         assert_eq!(within(queued.outcome()), Some(BulkOutcome::Done(())));
         counts_reach(&tenant, (0, 0));
     }
@@ -2871,13 +2874,13 @@ mod tests {
             let (go, wait) = mpsc::channel::<()>();
             let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let done = Arc::clone(&finished);
-            let resumed = parked.resume(move |(), signal| {
+            let resumed = parked.resume_parking(move |(), signal| {
                 let early = claim_first && signal.begin_finalization().is_ok();
                 at_tx.send(()).unwrap();
                 let _ = wait.recv_timeout(HANG_GUARD);
                 let claimed = early || signal.begin_finalization().is_ok();
                 done.store(true, Ordering::SeqCst);
-                claimed
+                Staging::<(), _>::Done(claimed)
             });
             at_rx
                 .recv_timeout(HANG_GUARD)
@@ -2888,12 +2891,18 @@ mod tests {
         let (cancel, resumed, go, _) = resume_held(false);
         assert_eq!(cancel.cancel(), ClientCancelResult::Requested);
         go.send(()).unwrap();
-        assert_eq!(block_on(resumed.outcome()), BulkOutcome::ClientCancelled);
+        assert_eq!(
+            delivered(block_on(resumed.outcome())),
+            BulkOutcome::ClientCancelled
+        );
 
         let (cancel, resumed, go, _) = resume_held(true);
         assert_eq!(cancel.cancel(), ClientCancelResult::NotCancellable);
         go.send(()).unwrap();
-        assert_eq!(block_on(resumed.outcome()), BulkOutcome::Done(true));
+        assert_eq!(
+            delivered(block_on(resumed.outcome())),
+            BulkOutcome::Done(true)
+        );
         counts_reach(&tenant, (0, 0));
 
         let (_cancel, resumed, go, finished) = resume_held(true);
@@ -2920,7 +2929,10 @@ mod tests {
             dropping.join().unwrap(),
             "the lane's drop returned before the claimed work finished"
         );
-        assert_eq!(block_on(resumed.outcome()), BulkOutcome::Done(true));
+        assert_eq!(
+            delivered(block_on(resumed.outcome())),
+            BulkOutcome::Done(true)
+        );
         assert_eq!(test_support::lane_counts(&tenant), (0, 0));
     }
 
@@ -3192,7 +3204,11 @@ mod tests {
             .count();
         let beside = test_support::lane_counts(&tenant);
         let value = *again.staged();
-        let ended = block_on(again.resume(|value, _| value + 10).outcome());
+        let ended = delivered(block_on(
+            again
+                .resume_parking(|value, _| Staging::<(), _>::Done(value + 10))
+                .outcome(),
+        ));
         counts_reach(&tenant, (0, 0));
         assert_eq!(
             (first, second, value, ran, beside, ended),
