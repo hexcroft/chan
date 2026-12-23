@@ -399,6 +399,17 @@ impl RenamePlan {
     pub fn unread(&self) -> usize {
         self.unread
     }
+
+    /// The pairs of [`renamed`](Self::renamed) that move a file: all of
+    /// them but the folder's own pair, which a plan of a folder holds where
+    /// its walk found no file pair (a folder with no file under it, or one
+    /// whose files could not be read).
+    fn moved_files(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
+        self.renamed
+            .iter()
+            .filter(|(old, new)| !(self.is_folder() && *old == self.from && *new == self.to))
+            .map(|(old, new)| (old, new))
+    }
 }
 
 /// What the walk of a rename's source folder found: each file under it
@@ -409,6 +420,130 @@ struct RenameTree {
     entries: usize,
     unread: usize,
 }
+
+/// The link rewrite of renames [`Workspace::record_renames`] recorded: the
+/// rename log as it stood once they were recorded, and the files they moved.
+/// [`rewrite`](Self::rewrite) is its pure function. It holds no handle.
+#[derive(Clone, Debug)]
+pub struct RewritePlan {
+    /// Each old path the log holds, mapped to the path it has now.
+    effective: HashMap<String, String>,
+    /// `effective` with the stems of its `.md` pairs added.
+    augmented: HashMap<String, String>,
+    /// Each file the recorded renames moved, by its new path, mapped to its
+    /// old path.
+    moved: HashMap<String, String>,
+}
+
+impl RewritePlan {
+    /// The plan of `effective`, each old path mapped to its current path, for
+    /// the files `moved` moved (old path, new path).
+    fn new<'a>(
+        effective: HashMap<String, String>,
+        moved: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Self {
+        // Wiki-link targets are stored in the graph extensionless
+        // (`[[old]]` -> dst "old"), per chan's wiki convention. The
+        // markdown rewriter resolves them the same way; `normalize_href`
+        // returns the bare stem. Augment the effective mapping with
+        // extensionless pairs so both backlinks lookups and the rewrite
+        // callback succeed for either form.
+        let mut augmented = effective.clone();
+        for (old, new) in &effective {
+            if let (Some(old_stem), Some(new_stem)) =
+                (old.strip_suffix(".md"), new.strip_suffix(".md"))
+            {
+                augmented.insert(old_stem.to_string(), new_stem.to_string());
+            }
+        }
+        // Reverse view of the moved files so a file that moved can recover
+        // its pre-rename directory for the rewriter's source-dir resolution.
+        // Files that did not move fall through and treat their current dir
+        // as the source dir on both sides.
+        let moved = moved
+            .into_iter()
+            .map(|(old, new)| (new.clone(), old.clone()))
+            .collect();
+        Self {
+            effective,
+            augmented,
+            moved,
+        }
+    }
+
+    /// The text `text` of the file whose current path is `path`, rewritten
+    /// as [`Workspace::rename_with_link_rewrite`] rewrites it, or `None`
+    /// where no link changes: each link whose target a recorded rename moved
+    /// is made to name the target's current path, and in a file the recorded
+    /// renames moved each link to a file that did not move is made relative
+    /// to the file's new folder. A rewritten link is relative (a
+    /// workspace-rooted one is made relative, a wiki link takes `./` or
+    /// `../`) and keeps its query and anchor. It reads and writes nothing and
+    /// takes no lock; a path no file has is answered by the text alone.
+    /// `path` is spelled as the rename log spells paths, as
+    /// [`RenamePlan::from_path`] is: a path spelled otherwise is read as a
+    /// file that did not move.
+    ///
+    /// It has two limits. A file the recorded renames moved is taken to hold
+    /// its text from before its rename, its relative links resolving from
+    /// its old folder: given the text `rewrite` answered, they resolve from
+    /// the old folder again, and the answer is another, wrong text, or none
+    /// where a link then leads out of the root. And a link that names a path
+    /// the log maps onward is rewritten whoever holds that name now: the log
+    /// cannot tell a link to the name's earlier holder from one to its
+    /// present holder (a name one rename left and a later rename took), on a
+    /// first visit as on a second; the one-call rename shares this, and a
+    /// reindex, which clears the log, ends it. So every file, moved or not,
+    /// is given to `rewrite` once per recorded plan.
+    pub fn rewrite(&self, path: &str, text: &str) -> Option<String> {
+        let old = self.moved.get(path).map_or(path, String::as_str);
+        let old_dir = parent_dir(old);
+        let new_dir = parent_dir(path);
+        markdown::links::rewrite_link_targets(text, |link| {
+            rewrite_href_for_move(link, &old_dir, &new_dir, &self.augmented)
+        })
+    }
+}
+
+/// The files a link rewrite visits ([`Workspace::rewrite_candidates`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteCandidates {
+    /// Each file's current path, once, sorted.
+    pub paths: Vec<String>,
+    /// Whether the graph answered every query asked of it: false where it
+    /// could not be opened or read, `paths` then holding what it answered
+    /// before.
+    pub complete: bool,
+}
+
+/// What [`Workspace::rewrite_candidate`] did with one file.
+#[derive(Debug)]
+pub enum RewriteStep {
+    /// The file held a link the plan rewrites and holds the new text now:
+    /// its stat after the write.
+    Rewritten(FileStat),
+    /// No link of the file changes; nothing was written.
+    Unchanged,
+    /// The path does not name a note the graph indexes (`.md`, `.txt`);
+    /// nothing was looked at.
+    NotIndexable,
+    /// The file's bytes are not UTF-8; nothing was written.
+    NotUtf8,
+    /// No regular file has the path: no entry, a folder on the way gone, or
+    /// a folder, a symlink or a special file at the name; nothing was made.
+    Missing,
+    /// The file is no longer the file that was read, or changed while it
+    /// was read: what has the name was kept, and nothing was written.
+    Changed,
+    /// The step failed, and nothing of the new text is at the name.
+    Failed(ChanError),
+    /// The step failed after the new text may have taken the name.
+    Unconfirmed(ChanError),
+}
+
+/// The most keys one graph query of [`Workspace::rewrite_candidates`] holds,
+/// so that each is one statement and one reader checkout.
+const REWRITE_KEYS_PER_QUERY: usize = 500;
 
 /// Result of `Workspace::copy`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -4090,6 +4225,221 @@ impl Workspace {
         self.fs.rename_planned(&plan.look)
     }
 
+    /// Record renames that happened, and answer their link rewrite
+    /// ([`RewritePlan`]). `renamed` holds the plans whose
+    /// [`rename_planned`](Self::rename_planned) answered true, in the order
+    /// they were renamed, each taken as given.
+    ///
+    /// Under one hold of the rename log's mutex, every pair of each plan's
+    /// [`RenamePlan::renamed`] is redirected into the log in that order (an
+    /// old path whose new path a later pair moves maps to the later one's),
+    /// the log is persisted once, its file synced, a failure logged and not
+    /// answered, and the answer is made from the log as it then stands. With
+    /// no pair nothing is written. A poisoned mutex is taken as it is.
+    ///
+    /// This is all a rename records: the index, the graph, the sidecar stores
+    /// and the drafts are told nothing, and no file of the workspace is read.
+    /// Its cost grows with the log's size times the pairs and ends in the log
+    /// file's sync. No plan's source may be at or under another's, which
+    /// nothing here checks: a plan of a folder holds the files that were
+    /// under it when it was planned, so a file an earlier plan moved out of
+    /// it would still be among its pairs.
+    pub fn record_renames(&self, renamed: &[&RenamePlan]) -> RewritePlan {
+        let mut log = self
+            .rename_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut recorded = false;
+        for plan in renamed {
+            for (old, new) in plan.renamed() {
+                redirect(&mut log, old, new);
+                recorded = true;
+            }
+        }
+        if recorded {
+            if let Err(e) = persist_rename_log(&self.paths.graph_dir, &log) {
+                tracing::warn!(
+                    ?e,
+                    "failed to persist rename_log after recorded renames; \
+                     cross-process chain will rely on reindex to recover",
+                );
+            }
+        }
+        RewritePlan::new(
+            log.clone(),
+            renamed.iter().flat_map(|plan| plan.moved_files()),
+        )
+    }
+
+    /// The files a link rewrite of `plan` visits ([`RewriteCandidates`]):
+    /// those the graph knows to link to an old path the plan maps, or to its
+    /// `.md` stem, each taken from the path the last index gave it to its
+    /// current path through the plan's map; the files the plan's renames
+    /// moved; and every path of `live` (current paths, which the graph may
+    /// lack), spelled as the rename log spells paths, without a leading `./`
+    /// or a trailing `/`. Only the paths of the notes the graph indexes
+    /// (`.md`, `.txt`) are kept, each once, sorted.
+    ///
+    /// The graph is asked in batches of at most 500 keys, one statement and
+    /// one reader checkout each, and `cancelled` is asked before each batch,
+    /// a yes being [`ChanError::Cancelled`]. A graph that cannot be opened or
+    /// read ends the asking at the first batch that fails (a reader checkout
+    /// can wait 2 s), and the answer is not complete: it holds what the
+    /// earlier batches found, the moved files and `live`. No file of the
+    /// workspace is touched.
+    pub fn rewrite_candidates(
+        &self,
+        plan: &RewritePlan,
+        live: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RewriteCandidates> {
+        let mut keys: Vec<String> = plan.augmented.keys().cloned().collect();
+        keys.sort();
+        let mut paths = std::collections::BTreeSet::new();
+        let mut complete = true;
+        for batch in keys.chunks(REWRITE_KEYS_PER_QUERY) {
+            if cancelled() {
+                return Err(ChanError::Cancelled);
+            }
+            let edges = self
+                .graph()
+                .and_then(|graph| graph.edges_to(batch, &[crate::graph::EdgeKind::Link]));
+            match edges {
+                Ok(edges) => {
+                    for edge in edges {
+                        let current = plan.effective.get(&edge.src).cloned().unwrap_or(edge.src);
+                        paths.insert(current);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "graph unreadable; rewrite candidates are incomplete"
+                    );
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        paths.extend(plan.moved.keys().cloned());
+        paths.extend(live.iter().map(|path| canonical_posix(path)));
+        paths.retain(|path| fs_ops::is_indexable_text(path));
+        Ok(RewriteCandidates {
+            paths: paths.into_iter().collect(),
+            complete,
+        })
+    }
+
+    /// Rewrite the links of one file, `path`, by `plan`
+    /// ([`RewritePlan::rewrite`]), as it is on the disk now, and answer what
+    /// was done ([`RewriteStep`]). In this order:
+    ///
+    /// - a path that is not a note the graph indexes is `NotIndexable`, with
+    ///   nothing looked at;
+    /// - the file is judged as [`judge_file`](Self::judge_file) judges one,
+    ///   the root checked first: no entry, a folder on the way gone, or a
+    ///   folder, a symlink or a special file at the name is `Missing`; any
+    ///   other failure (the root's, a file where a folder of the path was)
+    ///   is `Failed`;
+    /// - its bytes are read as [`judged_look`](Self::judged_look) reads them,
+    ///   at most [`RECOVERY_RECORD_LIMIT`]: a name that no longer holds the
+    ///   judged file unwritten, or a file that changed while it was read, is
+    ///   `Changed`; a file over the bound and any other failure `Failed`;
+    /// - bytes that are not UTF-8 are `NotUtf8`;
+    /// - a text the plan leaves as it is is `Unchanged`, with nothing written;
+    /// - a stage is opened in the file's folder as
+    ///   [`open_stage_in_existing`](Self::open_stage_in_existing) opens one,
+    ///   no folder made, and fed nothing ([`feed_stage`](Self::feed_stage)):
+    ///   a folder missing by then is `Missing`, any other refusal `Failed` (a
+    ///   read-only file is `path is read-only: <path>`);
+    /// - the new text is written into the stage's temporary and published
+    ///   over the judged file as
+    ///   [`publish_staged_text_judged`](Self::publish_staged_text_judged)
+    ///   publishes one (its gates, a text over the write budget refused; the
+    ///   file's mode and attributes kept, the temporary synced, the replace
+    ///   made only while the root and the folder are still named and the path
+    ///   still names the judged file, unwritten), except that the file's
+    ///   folder is synced after and no directory above it. Success is
+    ///   `Rewritten` with the file's stat; a publication that published
+    ///   nothing is `Changed` for the write conflict and `Failed` for any
+    ///   other error; one after which the name may hold the new text is
+    ///   `Unconfirmed`.
+    ///
+    /// `path` is spelled as the rename log spells paths, as
+    /// [`RenamePlan::from_path`] is: a path spelled otherwise is read as a
+    /// file that did not move. No folder is made and no temporary is left,
+    /// whatever the answer. It takes and checks no path lock, holds nothing
+    /// once it returns and keeps nothing between calls: a file that is open
+    /// elsewhere is written as any other, and keeping it still from its read
+    /// to its replace is the caller's.
+    ///
+    /// It remembers no visit, and the two limits of
+    /// [`RewritePlan::rewrite`] are its own. A file the recorded renames
+    /// moved, visited again, has its rewritten text read as its text from
+    /// before its rename: its relative links resolve from its old folder
+    /// again, and it is given another, wrong text, or none where a link then
+    /// leads out of the root. And a link that names a path the log maps
+    /// onward is rewritten whoever holds that name now: the log cannot tell a
+    /// link to the name's earlier holder from one to its present holder, on a
+    /// first visit as on a second; the one-call rename shares this, and a
+    /// reindex, which clears the log, ends it. So every candidate, moved or
+    /// not, is visited once per recorded plan, which is the caller's to hold.
+    pub fn rewrite_candidate(&self, plan: &RewritePlan, path: &str) -> RewriteStep {
+        use crate::rooted_fs::{Judged, JudgedRead};
+
+        if !fs_ops::is_indexable_text(path) {
+            return RewriteStep::NotIndexable;
+        }
+        let judgment = match self.fs.judge_name(path) {
+            Ok((_, Judged::File(judgment))) => judgment,
+            Ok((_, Judged::Absent(_) | Judged::Folder | Judged::Special(_))) => {
+                return RewriteStep::Missing;
+            }
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        let bytes = match self.fs.judged_read(path, &judgment) {
+            Ok(JudgedRead::Live { bytes, .. }) => bytes,
+            Ok(JudgedRead::Moved) => return RewriteStep::Changed,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return RewriteStep::NotUtf8;
+        };
+        let Some(rewritten) = plan.rewrite(path, &text) else {
+            return RewriteStep::Unchanged;
+        };
+        let open = match self.fs.open_stage_in_existing(path, AtomicWriteKind::Text) {
+            Ok(open) => open,
+            Err(ChanError::NotFound(_)) => return RewriteStep::Missing,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        // The publication writes the text into the temporary itself.
+        let staged = match self.fs.feed_stage(open, |_| Ok(())) {
+            Ok(staged) => staged,
+            Err(error) => return RewriteStep::Failed(error),
+        };
+        match self.fs.publish_staged_text_judged_as(
+            staged,
+            judgment,
+            &rewritten,
+            fs_ops::Durability::Folder,
+        ) {
+            Ok(stat) => RewriteStep::Rewritten(stat),
+            Err(WriteFailure {
+                error: ChanError::WriteConflict { .. },
+                published: Published::No,
+            }) => RewriteStep::Changed,
+            Err(WriteFailure {
+                error,
+                published: Published::No,
+            }) => RewriteStep::Failed(error),
+            Err(WriteFailure {
+                error,
+                published: Published::Unknown,
+            }) => RewriteStep::Unconfirmed(error),
+        }
+    }
+
     /// Copy a regular file or a directory subtree from `from` to `to`,
     /// both workspace-rooted POSIX paths. Unlike `rename` this DUPLICATES:
     /// the source is left untouched and no inbound links are rewritten
@@ -4382,21 +4732,10 @@ impl Workspace {
         for (old, new) in &mapping {
             redirect(&mut effective, old, new);
         }
-
-        // Wiki-link targets are stored in the graph extensionless
-        // (`[[old]]` -> dst "old"), per chan's wiki convention. The
-        // markdown rewriter resolves them the same way; `normalize_href`
-        // returns the bare stem. Augment the effective mapping with
-        // extensionless pairs so both backlinks lookups and the rewrite
-        // callback succeed for either form.
-        let mut augmented = effective.clone();
-        for (old, new) in &effective {
-            if let (Some(old_stem), Some(new_stem)) =
-                (old.strip_suffix(".md"), new.strip_suffix(".md"))
-            {
-                augmented.insert(old_stem.to_string(), new_stem.to_string());
-            }
-        }
+        // The plan adds the wiki stems to the effective mapping and keeps
+        // the reverse view of this rename's mapping; each source's new text
+        // is its `rewrite`.
+        let plan = RewritePlan::new(effective, &mapping);
 
         // Collect source files that need a rewrite pass. Two sources of
         // candidates:
@@ -4410,10 +4749,10 @@ impl Workspace {
         //      did not move.
         let mut sources_current: HashSet<String> = HashSet::new();
         if let Ok(graph) = self.graph() {
-            for old in augmented.keys() {
+            for old in plan.augmented.keys() {
                 if let Ok(edges) = graph.backlinks(old) {
                     for e in edges {
-                        let current = effective.get(&e.src).cloned().unwrap_or(e.src);
+                        let current = plan.effective.get(&e.src).cloned().unwrap_or(e.src);
                         sources_current.insert(current);
                     }
                 }
@@ -4422,16 +4761,6 @@ impl Workspace {
         for new in mapping.values() {
             sources_current.insert(new.clone());
         }
-
-        // Reverse view of this rename's mapping so a source that moved
-        // in this op can recover its pre-rename directory for the
-        // rewriter's source-dir resolution. Sources that did NOT move
-        // in this op fall through to the `unwrap_or` and treat their
-        // current dir as the source dir on both sides.
-        let inverse_this: HashMap<String, String> = mapping
-            .iter()
-            .map(|(k, v)| (v.clone(), k.clone()))
-            .collect();
 
         let mut rewritten = Vec::new();
         let mut conflicts = Vec::new();
@@ -4456,16 +4785,7 @@ impl Workspace {
                 Ok(pair) => pair,
                 Err(_) => continue,
             };
-            let src_old_for_dir = inverse_this
-                .get(&src_current)
-                .cloned()
-                .unwrap_or_else(|| src_current.clone());
-            let src_old_dir = parent_dir(&src_old_for_dir);
-            let src_new_dir = parent_dir(&src_current);
-            let new_content = markdown::links::rewrite_link_targets(&content, |link| {
-                rewrite_href_for_move(link, &src_old_dir, &src_new_dir, &augmented)
-            });
-            if let Some(new_md) = new_content {
+            if let Some(new_md) = plan.rewrite(&src_current, &content) {
                 match self.write_text_if_unchanged(&src_current, stat.mtime_ns, None, &new_md) {
                     Ok(()) => rewritten.push(src_current),
                     Err(_) => conflicts.push(src_current),
@@ -13651,6 +13971,1093 @@ mod tests {
             b"# x\n"
         );
         assert!(dest.is_empty(), "{dest:?}");
+    }
+
+    /// The rename of `from` to `to` planned, renamed and recorded, the rename
+    /// answering true: the plan, and the link rewrite the record answers.
+    fn record_rename(workspace: &Workspace, from: &str, to: &str) -> (RenamePlan, RewritePlan) {
+        let plan = workspace
+            .plan_rename(from, to, None, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&plan).unwrap(), "{from} -> {to}");
+        let rewrite = workspace.record_renames(&[&plan]);
+        (plan, rewrite)
+    }
+
+    /// The rename log in memory, and its persisted body parsed (`None` where
+    /// it has none).
+    fn rename_log_maps(
+        workspace: &Workspace,
+    ) -> (HashMap<String, String>, Option<HashMap<String, String>>) {
+        let (memory, disk) = rename_log_state(workspace);
+        let disk = disk.map(|body| serde_json::from_slice(&body).unwrap());
+        (memory, disk)
+    }
+
+    /// A rewrite plan and its candidates are owned values a thread can send
+    /// and share, and a step's answer one it can send: a plan recorded on one
+    /// thread lists and rewrites its candidates on another.
+    #[test]
+    fn a_rewrite_plan_recorded_on_one_thread_rewrites_on_another() {
+        fn sendable<T: Send + Sync + 'static>() {}
+        fn sendable_alone<T: Send + 'static>() {}
+        sendable::<RewritePlan>();
+        sendable::<RewriteCandidates>();
+        sendable_alone::<RewriteStep>();
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("src.md", b"see [o](./old.md)\n")],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let steps = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let live = ["src.md".to_string()];
+                let candidates = workspace
+                    .rewrite_candidates(&plan, &live, &never_cancelled)
+                    .unwrap();
+                candidates
+                    .paths
+                    .into_iter()
+                    .map(|path| {
+                        let step = workspace.rewrite_candidate(&plan, &path);
+                        (path, step)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [(moved, RewriteStep::Unchanged), (linker, RewriteStep::Rewritten(_))]
+                    if moved == "new.md" && linker == "src.md"
+            ),
+            "{steps:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src.md")).unwrap(),
+            b"see [o](./new.md)\n"
+        );
+    }
+
+    /// The record of renamed plans puts each of their pairs in the rename
+    /// log, in memory and in its file, and a workspace opened again reads
+    /// them; a second recorded rename of a file onward leaves its first name
+    /// mapped to its last; a record of no plan writes nothing.
+    #[test]
+    fn recording_renames_logs_their_pairs_in_memory_and_on_disk() {
+        let cfg = TempDir::new().unwrap();
+        let workspace_dir = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_dir.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
+        let root = workspace_dir.path();
+        plant(
+            root,
+            &["dest"],
+            &[
+                ("a.md", b"# a\n"),
+                ("src/x.md", b"# x\n"),
+                ("src/sub/y.txt", b"y\n"),
+            ],
+        );
+
+        let (file, _) = record_rename(&workspace, "a.md", "dest/a.md");
+        let (folder, _) = record_rename(&workspace, "src", "dest/src");
+        let pairs: HashMap<String, String> = file
+            .renamed()
+            .iter()
+            .chain(folder.renamed())
+            .cloned()
+            .collect();
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert_eq!(
+            rename_log_maps(&workspace),
+            (pairs.clone(), Some(pairs.clone()))
+        );
+
+        drop(workspace);
+        let workspace = lib.open_workspace(root).unwrap();
+        assert_eq!(
+            rename_log_maps(&workspace),
+            (pairs.clone(), Some(pairs.clone()))
+        );
+
+        record_rename(&workspace, "dest/a.md", "b.md");
+        let mut onward = pairs;
+        onward.insert("a.md".into(), "b.md".into());
+        onward.insert("dest/a.md".into(), "b.md".into());
+        assert_eq!(rename_log_maps(&workspace), (onward.clone(), Some(onward)));
+
+        let log_file = workspace.paths.graph_dir.join(RENAME_LOG_FILE);
+        std::fs::write(&log_file, b"{\"kept\":\"as written\"}").unwrap();
+        workspace.record_renames(&[]);
+        assert_eq!(
+            std::fs::read(&log_file).unwrap(),
+            b"{\"kept\":\"as written\"}"
+        );
+    }
+
+    /// An empty folder named like a note, renamed and recorded, is logged by
+    /// its one pair, and the candidates of its rewrite do not list it.
+    #[test]
+    fn a_recorded_empty_folder_named_like_a_note_is_logged_and_no_candidate() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["n.md", "dest"], &[]);
+        let (plan, rewrite) = record_rename(&workspace, "n.md", "dest/n.md");
+
+        let pair = ("n.md".to_string(), "dest/n.md".to_string());
+        assert_eq!(plan.renamed().to_vec(), vec![pair.clone()]);
+        let logged = HashMap::from([pair]);
+        assert_eq!(rename_log_maps(&workspace), (logged.clone(), Some(logged)));
+        let candidates = workspace
+            .rewrite_candidates(&rewrite, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: Vec::new(),
+                complete: true
+            }
+        );
+    }
+
+    /// The rewrite of a recorded rename gives a text that links to the moved
+    /// file by a markdown link, an anchor, a wiki stem or a workspace-rooted
+    /// link the strings the one-call rename's tests pin, the moved file's own
+    /// relative link to a file that did not move resolved from its old
+    /// folder; a path no file has answers by the text alone, and a text with
+    /// no link the rename moved answers `None`. Nothing is written.
+    #[test]
+    fn a_rewrite_plan_rewrites_links_as_the_one_call_rename_does() {
+        for (from, to, path, text, rewritten) in [
+            (
+                "old.md",
+                "new.md",
+                "src.md",
+                "see [target](./old.md) for context\n",
+                "see [target](./new.md) for context\n",
+            ),
+            (
+                "old.md",
+                "new.md",
+                "src.md",
+                "see [target](./old.md#section-2) for context\n",
+                "see [target](./new.md#section-2) for context\n",
+            ),
+            (
+                "old.md",
+                "archive/old.md",
+                "src.md",
+                "see [[old]] for context\n",
+                "see [[./archive/old]] for context\n",
+            ),
+            (
+                "old.md",
+                "deep/new.md",
+                "notes/src.md",
+                "see [target](/old.md) for context\n",
+                "see [target](../deep/new.md) for context\n",
+            ),
+            (
+                "old.md",
+                "deep/new.md",
+                "nowhere/ghost.md",
+                "see [t](../old.md)\n",
+                "see [t](../deep/new.md)\n",
+            ),
+            (
+                "A",
+                "deep/B",
+                "deep/B/x.md",
+                "see [s](../shared/note.md)\n",
+                "see [s](../../shared/note.md)\n",
+            ),
+        ] {
+            let (_cfg, root, workspace) = fixture();
+            plant(
+                root.path(),
+                &["archive", "deep"],
+                &[
+                    ("old.md", b"# Old\n"),
+                    ("A/x.md", b"see [s](../shared/note.md)\n"),
+                    ("shared/note.md", b"# Shared\n"),
+                ],
+            );
+            let (_, plan) = record_rename(&workspace, from, to);
+            let tree = tree_below(root.path());
+
+            assert_eq!(
+                plan.rewrite(path, text).as_deref(),
+                Some(rewritten),
+                "{from} -> {to}: {path}"
+            );
+            assert_eq!(
+                plan.rewrite(
+                    "elsewhere.md",
+                    "see [x](./other.md), [[other]] and [s](shared/note.md)\n"
+                ),
+                None,
+                "{from} -> {to}"
+            );
+            assert_eq!(tree_below(root.path()), tree, "{from} -> {to}");
+        }
+    }
+
+    /// After a reindex, the candidates of a recorded folder rename are the
+    /// note that links into it by a markdown link, the note that links by a
+    /// wiki stem, the moved note and each indexable path of `live` (one given
+    /// twice, one the graph finds too), each once and sorted; the moved image
+    /// and a `live` path that is not a note are not listed. A `live` path
+    /// spelled with a leading `./` beside its plain spelling, and a moved
+    /// note's path so spelled, are each listed once, plainly spelled.
+    #[test]
+    fn the_candidates_of_a_recorded_folder_rename_are_its_linkers_moved_notes_and_live_paths() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("A/x.md", b"# X\n"),
+                ("A/cat.png", b"\x89PNG\r\n\x1a\n"),
+                ("md.md", b"see [x](A/x.md)\n"),
+                ("wiki.md", b"see [[A/x]]\n"),
+                ("other.md", b"# Other\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        let (_, plan) = record_rename(&workspace, "A", "B");
+
+        let expected = RewriteCandidates {
+            paths: ["B/x.md", "live.md", "md.md", "wiki.md"]
+                .map(String::from)
+                .to_vec(),
+            complete: true,
+        };
+        let live = ["live.md", "live.md", "md.md", "photo.png"].map(String::from);
+        let candidates = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates, expected);
+
+        let spelled = ["./live.md", "live.md", "./B/x.md"].map(String::from);
+        let candidates = workspace
+            .rewrite_candidates(&plan, &spelled, &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates, expected);
+    }
+
+    /// A note an earlier recorded rename moved, linking to the file a later
+    /// one moves, is a candidate at its current path.
+    #[test]
+    fn a_note_an_earlier_recorded_rename_moved_is_a_candidate_at_its_current_path() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["archive"],
+            &[
+                ("notes/beta.md", b"# Beta\n"),
+                ("friends/alice.md", b"ref [beta](../notes/beta.md)\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "friends/alice.md", "archive/alice-2.md");
+        let (_, plan) = record_rename(&workspace, "notes/beta.md", "archive/beta.md");
+
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: vec!["archive/alice-2.md".into(), "archive/beta.md".into()],
+                complete: true
+            }
+        );
+    }
+
+    /// A cancel that answers yes ends the candidates as `Cancelled`, and a
+    /// graph that cannot be read (its `edges` table dropped through a second
+    /// connection) leaves them incomplete, the moved file and the `live`
+    /// path still listed.
+    #[test]
+    fn a_cancel_ends_the_candidates_and_an_unreadable_graph_leaves_them_incomplete() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[("a.md", b"# A\n"), ("src.md", b"see [a](a.md)\n")],
+        );
+        workspace.reindex(None).unwrap();
+        let (_, plan) = record_rename(&workspace, "a.md", "dest/a.md");
+        let live = ["live.md".to_string()];
+
+        let cancelled = workspace.rewrite_candidates(&plan, &live, &|| true);
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        let readable = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            readable,
+            RewriteCandidates {
+                paths: ["dest/a.md", "live.md", "src.md"]
+                    .map(String::from)
+                    .to_vec(),
+                complete: true
+            }
+        );
+
+        let graph = rusqlite::Connection::open(&workspace.paths.graph_db).unwrap();
+        graph.execute("DROP TABLE edges", []).unwrap();
+        drop(graph);
+        let unreadable = workspace
+            .rewrite_candidates(&plan, &live, &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            unreadable,
+            RewriteCandidates {
+                paths: vec!["dest/a.md".into(), "live.md".into()],
+                complete: false
+            }
+        );
+    }
+
+    /// A note that did not move, holding a link a recorded rename moved, is
+    /// rewritten to the one-call rename's text, keeps its mode on Unix and
+    /// answers the stat the workspace then gives; visited again it is
+    /// unchanged, its bytes and modification time as the first visit left
+    /// them.
+    #[test]
+    fn a_candidate_with_a_moved_link_is_rewritten_and_then_unchanged() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("src.md", b"see [target](./old.md) for context\n"),
+            ],
+        );
+        let file = root.path().join("src.md");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+
+        let first = workspace.rewrite_candidate(&plan, "src.md");
+        let RewriteStep::Rewritten(stat) = &first else {
+            panic!("{first:?}")
+        };
+        assert_eq!(*stat, workspace.stat("src.md").unwrap());
+        let text = std::fs::read(&file).unwrap();
+        assert_eq!(text, b"see [target](./new.md) for context\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let again = workspace.rewrite_candidate(&plan, "src.md");
+        assert!(matches!(again, RewriteStep::Unchanged), "{again:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    /// A path that is not a note is not indexable though no file has it, and
+    /// a note whose bytes are not UTF-8 is refused as such, though it holds a
+    /// link the rename moved; nothing changes.
+    #[test]
+    fn a_candidate_not_indexable_or_not_utf8_is_refused_untouched() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("bad.md", b"see [target](./old.md) \xff\xfe\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let image = workspace.rewrite_candidate(&plan, "ghost.png");
+        assert!(matches!(image, RewriteStep::NotIndexable), "{image:?}");
+        let not_text = workspace.rewrite_candidate(&plan, "bad.md");
+        assert!(matches!(not_text, RewriteStep::NotUtf8), "{not_text:?}");
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// No regular file at the path is `Missing`, with nothing made: no entry,
+    /// a folder on the way gone (it is not made), a folder at the name and,
+    /// on Unix, a symlink at the name to a note holding a moved link. On Unix
+    /// a path through a file where a folder was is `Failed` with the system's
+    /// not-a-directory error, with nothing made.
+    #[test]
+    fn a_candidate_with_no_regular_file_at_its_name_is_missing_and_nothing_is_made() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dir.md"],
+            &[
+                ("old.md", b"# Old\n"),
+                ("target.md", b"see [o](./old.md)\n"),
+                ("f", b"file"),
+            ],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let mut paths = vec!["absent.md", "gone/x.md", "dir.md"];
+        if cfg!(unix) {
+            paths.push("link.md");
+        }
+        for path in paths {
+            let step = workspace.rewrite_candidate(&plan, path);
+            assert!(matches!(step, RewriteStep::Missing), "{path}: {step:?}");
+        }
+        #[cfg(unix)]
+        {
+            let through_a_file = workspace.rewrite_candidate(&plan, "f/x.md");
+            assert!(
+                matches!(&through_a_file, RewriteStep::Failed(ChanError::Io(message))
+                    if message == "Not a directory (os error 20)"),
+                "{through_a_file:?}"
+            );
+        }
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// On Unix, a note whose folder is renamed away while it is read is
+    /// `Missing`: no folder is made at its old path, and the note in the
+    /// moved folder keeps its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_whose_folder_is_renamed_away_while_it_is_read_is_missing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("a/x.md", b"see [o](../old.md)\n")],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let (from, to) = (root.path().join("a"), root.path().join("b"));
+        let _hook = crate::look_hooks::before_second_stat(&workspace.root().join("a/x.md"), {
+            move || std::fs::rename(&from, &to)
+        });
+
+        let step = workspace.rewrite_candidate(&plan, "a/x.md");
+        assert!(matches!(step, RewriteStep::Missing), "{step:?}");
+        assert!(!root.path().join("a").exists());
+        assert_eq!(
+            tree_below(&root.path().join("b")),
+            std::collections::BTreeMap::from([(
+                "x.md".to_string(),
+                Some(b"see [o](../old.md)\n".to_vec())
+            )])
+        );
+    }
+
+    /// A note another program writes at the publish point, or writes to
+    /// another length while it is read, is `Changed`: the other program's
+    /// bytes are kept and no temporary is left in its folder.
+    #[test]
+    fn a_candidate_another_program_writes_during_its_rewrite_is_changed() {
+        let changed = |theirs: &'static str, at_publish: bool| {
+            let (_cfg, root, workspace) = fixture();
+            plant(
+                root.path(),
+                &[],
+                &[
+                    ("old.md", b"# Old\n"),
+                    ("notes/src.md", b"see [o](../old.md)\n"),
+                ],
+            );
+            let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+            let file = root.path().join("notes/src.md");
+            let key = workspace.root().join("notes/src.md");
+            let _publish_hook = at_publish.then(|| {
+                let file = file.clone();
+                crate::judged_publish_hooks::set(&key, move || {
+                    std::fs::write(&file, theirs).unwrap();
+                })
+            });
+            let _look_hook = (!at_publish).then(|| {
+                let file = file.clone();
+                crate::look_hooks::before_second_stat(&key, move || std::fs::write(&file, theirs))
+            });
+
+            let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+            assert!(
+                matches!(step, RewriteStep::Changed),
+                "at the publish point {at_publish}: {step:?}"
+            );
+            assert_eq!(
+                tree_below(&root.path().join("notes")),
+                std::collections::BTreeMap::from([(
+                    "src.md".to_string(),
+                    Some(theirs.as_bytes().to_vec())
+                )]),
+                "at the publish point {at_publish}"
+            );
+        };
+        changed("theirs\n", true);
+        changed("theirs, longer\n", false);
+    }
+
+    /// A sparse note one byte over the bound a judged read reads, holding
+    /// nothing but zeros, is refused by its length before a byte is read and
+    /// is `Failed`, and so, on Unix, is a read-only note at the root holding
+    /// a moved link, which the stage refuses; each keeps its bytes.
+    #[test]
+    fn a_candidate_its_read_or_its_stage_refuses_is_failed_with_its_bytes_kept() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("old.md", b"# Old\n")]);
+        let big = root.path().join("big.md");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(RECOVERY_RECORD_LIMIT + 1)
+            .unwrap();
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let marks = |meta: std::fs::Metadata| (meta.len(), meta.modified().unwrap());
+        let before = marks(std::fs::metadata(&big).unwrap());
+
+        let sparse = workspace.rewrite_candidate(&plan, "big.md");
+        let refusal = format!(
+            "big.md holds {} bytes, over the {RECOVERY_RECORD_LIMIT} a judged look reads",
+            RECOVERY_RECORD_LIMIT + 1
+        );
+        assert!(
+            matches!(&sparse, RewriteStep::Failed(ChanError::Io(message)) if *message == refusal),
+            "{sparse:?}"
+        );
+        assert_eq!(marks(std::fs::metadata(&big).unwrap()), before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let read_only = root.path().join("ro.md");
+            std::fs::write(&read_only, b"see [o](./old.md)\n").unwrap();
+            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let step = workspace.rewrite_candidate(&plan, "ro.md");
+            assert!(
+                matches!(&step, RewriteStep::Failed(ChanError::Io(message))
+                    if message == "path is read-only: ro.md"),
+                "{step:?}"
+            );
+            assert_eq!(std::fs::read(&read_only).unwrap(), b"see [o](./old.md)\n");
+        }
+    }
+
+    /// On Unix, a note whose folder sync fails after its rename is
+    /// `Unconfirmed`, and holds the new text.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_whose_folder_sync_fails_after_its_rename_is_unconfirmed() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("notes/src.md", b"see [o](../old.md)\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let _fault =
+            crate::fs_ops::published_dir_sync_faults::fail_next(&root.path().join("notes"))
+                .unwrap();
+
+        let step = workspace.rewrite_candidate(&plan, "notes/src.md");
+        assert!(matches!(step, RewriteStep::Unconfirmed(_)), "{step:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("notes/src.md")).unwrap(),
+            b"see [o](../new.md)\n"
+        );
+    }
+
+    /// On Unix, a note rewritten two folders down syncs its temporary just
+    /// before the rename that names it and its own folder just after, and no
+    /// directory above that folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_rewritten_two_folders_down_syncs_its_folder_and_nothing_above() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        use std::sync::Mutex;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("a/b/src.md", b"see [o](../../old.md)\n"),
+            ],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let on = std::thread::current().id();
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let observing = durability_hooks::observe({
+            let ops = Arc::clone(&ops);
+            move |op| {
+                if std::thread::current().id() == on {
+                    ops.lock().unwrap().push(op.clone());
+                }
+                Ok(())
+            }
+        });
+
+        let step = workspace.rewrite_candidate(&plan, "a/b/src.md");
+        drop(observing);
+        assert!(matches!(step, RewriteStep::Rewritten(_)), "{step:?}");
+        let ops = ops.lock().unwrap().clone();
+        let node = |path: &Path| durability_hooks::node(path).unwrap();
+        let folder = root.path().join("a/b");
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, Op::Publish { .. }))
+            .unwrap_or_else(|| panic!("no publication call among {ops:?}"));
+        assert_eq!(
+            ops[..at].last(),
+            Some(&Op::SyncFile(node(&folder.join("src.md")))),
+            "{ops:?}"
+        );
+        assert_eq!(
+            ops[at..].to_vec(),
+            vec![
+                Op::Publish {
+                    dir: node(&folder),
+                    leaf: "src.md".into()
+                },
+                Op::SyncDir(node(&folder)),
+            ]
+        );
+        for above in [root.path().join("a"), root.path().to_path_buf()] {
+            assert!(!ops.contains(&Op::SyncDir(node(&above))), "{ops:?}");
+        }
+    }
+
+    /// The steps in sequence (the plan, the rename, the record, the
+    /// candidates, each candidate) leave the names, bytes and rename log the
+    /// one-call rename leaves on a twin workspace, and rewrite the notes it
+    /// answers as rewritten, for the fixtures of its tests with their
+    /// destination folders made first in both twins. A recorded rename whose
+    /// candidates were never visited is finished by the next recorded
+    /// rename's pass for the notes that link to it, while a note it moved
+    /// keeps the relative link it had.
+    #[test]
+    fn the_steps_in_sequence_leave_what_the_one_call_rename_leaves() {
+        type Files = &'static [(&'static str, &'static [u8])];
+        type Renames = &'static [(&'static str, &'static str)];
+        let fixtures: &[(&str, &[&str], Files, Renames)] = &[
+            (
+                "an inbound markdown link",
+                &[],
+                &[
+                    ("src.md", b"see [target](./old.md) for context\n"),
+                    ("old.md", b"# Old\n"),
+                ],
+                &[("old.md", "new.md")],
+            ),
+            (
+                "an anchor",
+                &[],
+                &[
+                    ("src.md", b"see [target](./old.md#section-2) for context\n"),
+                    ("old.md", b"# Old\n\n## Section 2\n"),
+                ],
+                &[("old.md", "new.md")],
+            ),
+            (
+                "a wiki link",
+                &["archive"],
+                &[
+                    ("src.md", b"see [[old]] for context\n"),
+                    ("old.md", b"# Old\n"),
+                ],
+                &[("old.md", "archive/old.md")],
+            ),
+            (
+                "an image",
+                &["img"],
+                &[
+                    ("images/cat.png", b"\x89PNG\r\n\x1a\n"),
+                    ("src.md", b"![cat](images/cat.png) ok\n"),
+                ],
+                &[("images/cat.png", "img/cat.png")],
+            ),
+            (
+                "a folder with inbound links",
+                &[],
+                &[
+                    ("A/x.md", b"# X\n"),
+                    ("A/y.md", b"# Y\n"),
+                    ("src.md", b"links: [x](A/x.md) and [y](A/y.md) end\n"),
+                ],
+                &[("A", "B")],
+            ),
+            (
+                "a self-referential link in a moved folder",
+                &[],
+                &[
+                    ("A/x.md", b"see [sib](./sib.md)\n"),
+                    ("A/sib.md", b"# Sib\n"),
+                ],
+                &[("A", "B")],
+            ),
+            (
+                "a moved note's link out of its folder",
+                &["deep"],
+                &[
+                    ("A/x.md", b"see [s](../shared/note.md)\n"),
+                    ("shared/note.md", b"# Shared\n"),
+                ],
+                &[("A", "deep/B")],
+            ),
+            (
+                "a chain of renames of one file",
+                &[],
+                &[("src.md", b"see [a](./a.md) end\n"), ("a.md", b"# A\n")],
+                &[("a.md", "b.md"), ("b.md", "c.md")],
+            ),
+            (
+                "a source moved by an earlier rename",
+                &["archive"],
+                &[
+                    ("notes/beta.md", b"# Beta\n"),
+                    ("friends/alice.md", b"ref [beta](../notes/beta.md)\n"),
+                ],
+                &[
+                    ("friends/alice.md", "archive/alice-2.md"),
+                    ("notes/beta.md", "archive/beta.md"),
+                ],
+            ),
+        ];
+        for (name, folders, files, renames) in fixtures {
+            let (_cfg, root, workspace) = fixture();
+            let (_twin_cfg, twin_root, twin) = fixture();
+            for (root, workspace) in [(root.path(), &workspace), (twin_root.path(), &twin)] {
+                plant(root, folders, files);
+                workspace.reindex(None).unwrap();
+            }
+            for (from, to) in renames.iter() {
+                let (_, plan) = record_rename(&workspace, from, to);
+                let candidates = workspace
+                    .rewrite_candidates(&plan, &[], &never_cancelled)
+                    .unwrap();
+                assert!(candidates.complete, "{name}");
+                let mut rewritten = Vec::new();
+                for path in candidates.paths {
+                    match workspace.rewrite_candidate(&plan, &path) {
+                        RewriteStep::Rewritten(_) => rewritten.push(path),
+                        RewriteStep::Unchanged => {}
+                        other => panic!("{name}: {path}: {other:?}"),
+                    }
+                }
+                let outcome = twin.rename_with_link_rewrite(from, to).unwrap();
+                assert_eq!(rewritten, outcome.rewritten, "{name}: {from} -> {to}");
+                assert!(outcome.conflicts.is_empty(), "{name}: {outcome:?}");
+            }
+            assert_eq!(
+                tree_below(root.path()),
+                tree_below(twin_root.path()),
+                "{name}"
+            );
+            assert_eq!(
+                rename_log_maps(&workspace),
+                rename_log_maps(&twin),
+                "{name}"
+            );
+        }
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["deep"],
+            &[
+                ("a.md", b"see [s](shared.md)\n"),
+                ("src.md", b"see [a](./a.md) end\n"),
+                ("shared.md", b"# Shared\n"),
+                ("other.md", b"# Other\n"),
+            ],
+        );
+        workspace.reindex(None).unwrap();
+        record_rename(&workspace, "a.md", "deep/a.md");
+        let (_, plan) = record_rename(&workspace, "other.md", "other-2.md");
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(candidates.paths, ["other-2.md", "src.md"]);
+        let steps: Vec<RewriteStep> = candidates
+            .paths
+            .iter()
+            .map(|path| workspace.rewrite_candidate(&plan, path))
+            .collect();
+        assert!(
+            matches!(
+                steps.as_slice(),
+                [RewriteStep::Unchanged, RewriteStep::Rewritten(_)]
+            ),
+            "{steps:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src.md")).unwrap(),
+            b"see [a](./deep/a.md) end\n"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("deep/a.md")).unwrap(),
+            b"see [s](shared.md)\n"
+        );
+    }
+
+    /// Several plans recorded in one call, a file and a folder planned first
+    /// and both renamed: every pair of both is in the rename log, in memory
+    /// and in its file; the candidates are the notes both moved; and the
+    /// rewrite resolves a moved note of each plan from its own old folder.
+    #[test]
+    fn plans_recorded_in_one_call_log_every_pair_and_rewrite_each_note_from_its_own_folder() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[
+                ("a.md", b"see [n](note.md)\n"),
+                ("note.md", b"# Note\n"),
+                ("src/x.md", b"see [n](../note.md)\n"),
+                ("src/sub/y.md", b"see [n](../../note.md)\n"),
+            ],
+        );
+        let file = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        let folder = workspace
+            .plan_rename("src", "dest/src", None, &never_cancelled)
+            .unwrap();
+        assert!(workspace.rename_planned(&file).unwrap());
+        assert!(workspace.rename_planned(&folder).unwrap());
+        let plan = workspace.record_renames(&[&file, &folder]);
+
+        let pairs: HashMap<String, String> = file
+            .renamed()
+            .iter()
+            .chain(folder.renamed())
+            .cloned()
+            .collect();
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+        assert_eq!(rename_log_maps(&workspace), (pairs.clone(), Some(pairs)));
+        let candidates = workspace
+            .rewrite_candidates(&plan, &[], &never_cancelled)
+            .unwrap();
+        assert_eq!(
+            candidates,
+            RewriteCandidates {
+                paths: ["dest/a.md", "dest/src/sub/y.md", "dest/src/x.md"]
+                    .map(String::from)
+                    .to_vec(),
+                complete: true
+            }
+        );
+        for (path, text, rewritten) in [
+            ("dest/a.md", "see [n](note.md)\n", "see [n](../note.md)\n"),
+            (
+                "dest/src/x.md",
+                "see [n](../note.md)\n",
+                "see [n](../../note.md)\n",
+            ),
+            (
+                "dest/src/sub/y.md",
+                "see [n](../../note.md)\n",
+                "see [n](../../../note.md)\n",
+            ),
+        ] {
+            assert_eq!(
+                plan.rewrite(path, text).as_deref(),
+                Some(rewritten),
+                "{path}"
+            );
+        }
+    }
+
+    /// A note of exactly the text write budget, holding a link the rewrite
+    /// lengthens, is `Failed` with the budget's refusal, which the
+    /// publication's gates make before anything is published: its bytes are
+    /// kept and no temporary is left in its folder.
+    #[test]
+    fn a_candidate_whose_new_text_passes_its_write_budget_is_failed_untouched() {
+        let (_cfg, root, workspace) = fixture();
+        let head = "see [o](../old.md)\n\n";
+        let size = usize::try_from(TEXT_WRITE_LIMIT).unwrap();
+        let body = format!("{head}{}\n", "x".repeat(size - head.len() - 1));
+        assert_eq!(body.len(), size);
+        plant(
+            root.path(),
+            &[],
+            &[("old.md", b"# Old\n"), ("notes/big.md", body.as_bytes())],
+        );
+        let (_, plan) = record_rename(&workspace, "old.md", "a-much-longer-name.md");
+
+        let step = workspace.rewrite_candidate(&plan, "notes/big.md");
+        assert!(
+            matches!(&step, RewriteStep::Failed(ChanError::WriteTooLarge { .. })),
+            "{step:?}"
+        );
+        assert!(
+            tree_below(&root.path().join("notes"))
+                == std::collections::BTreeMap::from([(
+                    "big.md".to_string(),
+                    Some(body.into_bytes())
+                )]),
+            "the note changed or a temporary is left beside it"
+        );
+    }
+
+    /// The candidates of a plan with more keys than one graph query holds
+    /// ask `cancelled` before each query: twice for a little over 500 keys,
+    /// and a yes at the second asking ends them as `Cancelled`; a graph that
+    /// cannot be read ends the asking at its first query, the answer not
+    /// complete.
+    #[test]
+    fn the_candidates_of_more_keys_than_one_query_holds_are_asked_in_batches() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        workspace
+            .rename_log
+            .lock()
+            .unwrap()
+            .extend((0..251).map(|i| (format!("old-{i}.md"), format!("new-{i}.md"))));
+        // 252 `.md` pairs once this rename is recorded, each with its stem:
+        // 504 keys, two queries.
+        let (_, plan) = record_rename(&workspace, "a.md", "b.md");
+        let asked = std::cell::Cell::new(0);
+        let counting = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+
+        let candidates = workspace.rewrite_candidates(&plan, &[], &counting).unwrap();
+        assert_eq!((asked.get(), candidates.complete), (2, true));
+
+        asked.set(0);
+        let cancelled = workspace.rewrite_candidates(&plan, &[], &|| {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        });
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert_eq!(asked.get(), 2);
+
+        let graph = rusqlite::Connection::open(&workspace.paths.graph_db).unwrap();
+        graph.execute("DROP TABLE edges", []).unwrap();
+        drop(graph);
+        asked.set(0);
+        let unreadable = workspace.rewrite_candidates(&plan, &[], &counting).unwrap();
+        assert_eq!((asked.get(), unreadable.complete), (1, false));
+    }
+
+    /// On Unix, nothing is staged before the step knows it will write: a
+    /// read-only note (by its mode bits, whoever asks) with no link the
+    /// rename moved is `Unchanged`, and a read-only note whose bytes are not
+    /// UTF-8 is `NotUtf8`, where a stage would have refused each as
+    /// read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_candidate_with_nothing_to_write_is_answered_before_any_stage() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("old.md", b"# Old\n"),
+                ("plain.md", b"see [x](./other.md)\n"),
+                ("bad.md", b"see [o](./old.md) \xff\n"),
+            ],
+        );
+        for name in ["plain.md", "bad.md"] {
+            std::fs::set_permissions(
+                root.path().join(name),
+                std::fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+        }
+        let (_, plan) = record_rename(&workspace, "old.md", "new.md");
+        let tree = tree_below(root.path());
+
+        let plain = workspace.rewrite_candidate(&plan, "plain.md");
+        assert!(matches!(plain, RewriteStep::Unchanged), "{plain:?}");
+        let bad = workspace.rewrite_candidate(&plan, "bad.md");
+        assert!(matches!(bad, RewriteStep::NotUtf8), "{bad:?}");
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// The record when its log cannot be locked cleanly or written: after a
+    /// thread panicked while it held the rename log's mutex, a record does
+    /// not panic, and the log, read past the poison, holds its pair; with
+    /// `rename_log.json` made a folder, so that the persist fails, a record
+    /// answers its plan and the log in memory holds its pair.
+    #[test]
+    fn a_record_survives_a_poisoned_log_and_a_failed_persist() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let pair = HashMap::from([("a.md".to_string(), "b.md".to_string())]);
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        let poisoner = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                let _held = workspace.rename_log.lock().unwrap();
+                panic!("a panic while the rename log is held");
+            }
+        });
+        assert!(poisoner.join().is_err());
+        assert!(workspace.rename_log.is_poisoned());
+        let recorded = catch_unwind(AssertUnwindSafe(|| {
+            record_rename(&workspace, "a.md", "b.md")
+        }));
+        assert!(recorded.is_ok(), "the record panicked on a poisoned log");
+        let log = workspace
+            .rename_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(log, pair);
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# A\n")]);
+        let log_file = workspace.paths.graph_dir.join(RENAME_LOG_FILE);
+        std::fs::create_dir_all(&log_file).unwrap();
+        let recorded = catch_unwind(AssertUnwindSafe(|| {
+            record_rename(&workspace, "a.md", "b.md")
+        }));
+        let Ok((_, plan)) = recorded else {
+            panic!("the record panicked on a failed persist")
+        };
+        assert!(log_file.is_dir());
+        assert_eq!(
+            plan.rewrite("src.md", "see [a](./a.md)\n").as_deref(),
+            Some("see [a](./b.md)\n")
+        );
+        assert_eq!(*workspace.rename_log.lock().unwrap(), pair);
     }
 
     #[test]

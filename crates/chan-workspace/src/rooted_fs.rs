@@ -828,8 +828,25 @@ impl RootedFs {
         judgment: FileJudgment,
         text: &str,
     ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        self.publish_staged_text_judged_as(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
+    /// [`publish_staged_text_judged`](Self::publish_staged_text_judged),
+    /// with `durability` saying what is synced after the file's folder.
+    pub(crate) fn publish_staged_text_judged_as(
+        &self,
+        staged: StagedWrite,
+        judgment: FileJudgment,
+        text: &str,
+        durability: fs_ops::Durability,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
         self.judged_text_gates(&staged.rel, &judgment, text)?;
-        self.publish_text_judged(staged, judgment, text)
+        self.publish_text_judged(staged, judgment, text, durability)
     }
 
     /// The answer of a staged write's commit, `committed` being whether its
@@ -922,14 +939,14 @@ impl RootedFs {
     /// holds and is published over the file `judgment` judged, in the
     /// folder the temporary was made in
     /// ([`fs_ops::StagedStream::commit_text_judged_in`]), with the folder
-    /// and every directory above it up to the root synced after
-    /// ([`fs_ops::Durability::ToTop`]), and settled as
-    /// [`settle_reported`](Self::settle_reported) says.
+    /// synced after and `durability` saying what is synced above it, and
+    /// settled as [`settle_reported`](Self::settle_reported) says.
     fn publish_text_judged(
         &self,
         staged: StagedWrite,
         judgment: FileJudgment,
         text: &str,
+        durability: fs_ops::Durability,
     ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
         let StagedWrite { rel, stream } = staged;
         let (dir, _) = self.resolve_io(&rel).map_err(fs_ops::WriteFailure::none)?;
@@ -937,7 +954,7 @@ impl RootedFs {
             &dir,
             judgment,
             text.as_bytes(),
-            fs_ops::Durability::ToTop(self.climb_top()),
+            durability,
             &self.publish_point(&rel),
         );
         self.settle_reported(&rel, published)
@@ -950,28 +967,51 @@ impl RootedFs {
     /// file is `SpecialFile`, a directory is the error `not a file: <rel>`,
     /// and a missing file is `NotFound`.
     pub(crate) fn judge_file(&self, rel: &str) -> Result<FileJudgment> {
+        let (rel_path, judged) = self.judge_name(rel)?;
+        match judged {
+            Judged::File(judgment) => Ok(judgment),
+            Judged::Absent(error) => Err(map_cap_err(error, &rel_path)),
+            Judged::Folder => Err(ChanError::Io(format!("not a file: {rel}"))),
+            Judged::Special(kind) => Err(ChanError::SpecialFile {
+                kind: kind.to_string(),
+                path: rel_path,
+            }),
+        }
+    }
+
+    /// The look of [`judge_file`](Self::judge_file), answering what the name
+    /// holds ([`Judged`]) beside the path it resolved: the root is checked,
+    /// the folder is opened through the root handle and the leaf is judged
+    /// in it without following a symlink or blocking on a special file.
+    /// Every other failure is the error: the root's, a path the sandbox
+    /// refuses, a folder on the way that is something else (the system's
+    /// not-a-directory error for a file there), a look that fails.
+    pub(crate) fn judge_name(&self, rel: &str) -> Result<(std::path::PathBuf, Judged)> {
         use crate::file_identity::Unjudged;
 
         self.ensure_root_available()?;
         let (dir, rel_path) = self.resolve_io(rel)?;
         let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
         let parent = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => Some(
-                dir.open_dir(parent)
-                    .map_err(|error| map_cap_err(error, &rel_path))?,
-            ),
+            Some(parent) => match dir.open_dir(parent) {
+                Ok(parent) => Some(parent),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((rel_path, Judged::Absent(error)));
+                }
+                Err(error) => return Err(map_cap_err(error, &rel_path)),
+            },
             None => None,
         };
-        crate::file_identity::judge(parent.as_ref().unwrap_or(&*dir), leaf).map_err(|unjudged| {
-            match unjudged {
-                Unjudged::Directory => ChanError::Io(format!("not a file: {rel}")),
-                Unjudged::Special(kind) => ChanError::SpecialFile {
-                    kind: kind.to_string(),
-                    path: rel_path.clone(),
-                },
-                Unjudged::Io(error) => map_cap_err(error, &rel_path),
+        let judged = match crate::file_identity::judge(parent.as_ref().unwrap_or(&*dir), leaf) {
+            Ok(judgment) => Judged::File(judgment),
+            Err(Unjudged::Directory) => Judged::Folder,
+            Err(Unjudged::Special(kind)) => Judged::Special(kind),
+            Err(Unjudged::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Judged::Absent(error)
             }
-        })
+            Err(Unjudged::Io(error)) => return Err(map_cap_err(error, &rel_path)),
+        };
+        Ok((rel_path, judged))
     }
 
     /// Whether `rel` still names the file `judgment` judged, unwritten, and
@@ -1007,6 +1047,22 @@ impl RootedFs {
     /// file system's clock as the file's last change moves neither time,
     /// and is not seen.
     pub(crate) fn judged_look(&self, rel: &str, judgment: &FileJudgment) -> Result<JudgedLook> {
+        Ok(match self.judged_read(rel, judgment)? {
+            JudgedRead::Moved => JudgedLook::Moved,
+            JudgedRead::Live { stat, bytes } => {
+                let sha256 = {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(&bytes).into()
+                };
+                JudgedLook::Live { stat, sha256 }
+            }
+        })
+    }
+
+    /// The read of [`judged_look`](Self::judged_look), with its looks, its
+    /// bound and its answers, keeping the bytes it read where it found the
+    /// judged file live ([`JudgedRead`]).
+    pub(crate) fn judged_read(&self, rel: &str, judgment: &FileJudgment) -> Result<JudgedRead> {
         use crate::file_identity::{file_at, node_of};
         use std::io::Read;
 
@@ -1087,19 +1143,15 @@ impl RootedFs {
                 stat.size
             )));
         }
-        let sha256 = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(&bytes).into()
-        };
-        Ok(JudgedLook::Live { stat, sha256 })
+        Ok(JudgedRead::Live { stat, bytes })
     }
 
-    /// A judged look's answer for a name that no longer holds the judged
+    /// A judged read's answer for a name that no longer holds the judged
     /// file unwritten: moved while the root still answers, and the root's
     /// own error otherwise.
-    fn judged_moved(&self) -> Result<JudgedLook> {
+    fn judged_moved(&self) -> Result<JudgedRead> {
         self.ensure_root_available()?;
-        Ok(JudgedLook::Moved)
+        Ok(JudgedRead::Moved)
     }
 
     /// Replace the file at `rel` from caller-fed chunks, judged: the file is
@@ -2290,7 +2342,12 @@ impl RootedFs {
         let staged = self
             .stage_atomic_stream(rel, AtomicWriteKind::Text, |_| Ok(()))
             .map_err(fs_ops::WriteFailure::none)?;
-        self.publish_text_judged(staged, judgment, text)
+        self.publish_text_judged(
+            staged,
+            judgment,
+            text,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
     }
 
     /// The conditional text write of
@@ -5114,6 +5171,29 @@ pub enum JudgedLook {
         /// The SHA-256 of the file's raw bytes, as read.
         sha256: [u8; 32],
     },
+}
+
+/// What a judged read found ([`RootedFs::judged_read`]): a
+/// [`JudgedLook`] with the bytes in place of their digest.
+pub(crate) enum JudgedRead {
+    /// As [`JudgedLook::Moved`].
+    Moved,
+    /// The judged file, unwritten, read whole through one handle while it
+    /// stayed so: that handle's stat and the file's raw bytes.
+    Live { stat: FileStat, bytes: Vec<u8> },
+}
+
+/// What the name of a path holds for a judgment ([`RootedFs::judge_name`]).
+pub(crate) enum Judged {
+    /// The regular file at the name, judged.
+    File(FileJudgment),
+    /// No entry at the name, or a folder on the way gone: the look's error.
+    Absent(std::io::Error),
+    /// A folder at the name.
+    Folder,
+    /// A symlink or another special file at the name, by the name
+    /// [`fs_ops::describe_file_kind`] gives its kind.
+    Special(&'static str),
 }
 
 /// A regular file a look read whole through one handle, between two stats of
