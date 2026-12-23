@@ -12,28 +12,57 @@
 // Save paths. Autosave (a typed marker), Save file run from the command
 // launcher, and the tab's close, each in three phases:
 //
-// - before attach: the relay drops the server's first `hello`;
+// - before attach: the relay drops every frame the server sends on the
+//   file's sockets until the path runs (the Save request is out, the close
+//   is asked for, or the autosave marker is in the editor), so no attach is
+//   answered before it; the page must have heard no frame, sent no push and
+//   no sync request, and read offline as the path runs;
 // - during an uncertain push: the relay drops everything the server sends
 //   on the first socket once the tab is attached, and a first marker is
-//   typed, so its push is forwarded and never answered;
+//   typed, so its push is forwarded and never answered; the path must run
+//   while that socket is still the only one and nothing confirmed the push;
 // - after a reconnect: the relay cuts the socket right after a first
 //   marker's push, and the tab reattaches and settles before the path runs.
 //
 // Each must end with every marker once in the file and the tab saved, no
-// PUT and no create. A Save in the first two phases must ask for its flush
-// on the sync route with no push (attach-only). A close may ask first, as
-// the drain is bounded; Keep editing then lets the tab settle and close.
+// PUT and no create. A Save takes the request offset just before it runs
+// and must send exactly one sync request with `flush: true` after it, named
+// by the tab's `client`, with no push in the first two phases (attach-only);
+// that exchange must complete with HTTP 200 at the page and at the relay,
+// its answer end in its own error-free final flush, and a document socket
+// opened after it must hear a `hello` (the tab goes back to the socket). A
+// push a Save after a reconnect carries must be the tab's own M2. A close
+// may ask first, as the drain is bounded; Keep editing then lets the tab
+// settle and close.
 //
-// Save here: the file is deleted under a settled tab, and under one whose
-// push is uncertain. Save here must send exactly one exclusive create,
-// `POST /api/fs {path, is_dir: false, content: T}` with T the tab's text and
-// no overwrite, and the file must end holding T.
+// Save here: the file is deleted under a settled tab, under one that
+// reattached after a cut, and under one whose push is uncertain. For the
+// uncertain one the relay drops only the server's echo of M1 and its push
+// reply on the first socket, so the `removed` that follows reaches the
+// page there while M1 is unconfirmed. Just before Save here the page must
+// still be on that one socket, M1's `{client, seq}` still queued in the
+// probe's hub, and no frame or answer have confirmed it. Save here must send
+// exactly one exclusive create, `POST /api/fs {path, is_dir: false, content:
+// T}` with T the tab's text and no overwrite, answered 201 at the page and
+// the relay, and the file must end holding T; after it no push carries M1's
+// number again, the tab dials under another client, and its queue is empty.
 //
 // Overwrite disk and Use disk text: a disk conflict is made by writing (or
 // deleting) the file from outside within the server's flush debounce after
 // a push. Overwrite must resolve with `action: "overwrite"`, `disk_side` the
 // conflict's side, and `disk_mtime_ns` its time (null for a deletion), and
 // no text; Use disk text with `action: "reload"` and neither disk field.
+// Each resolution must be answered 200 at the page and the relay. Use disk
+// text keeps the outside bytes as written, checks they are on disk and
+// differ from the tab's text before it is pressed, and requires exactly
+// those bytes in the file and the editor after it. Overwrite runs on a
+// settled tab, on one that reattached after a cut, and before attach: a
+// second page on the server's own origin holds the session and its
+// conflict, and the leg's page opens the file with every frame the server
+// sends its first socket dropped, so its pump holds the conflict its load's
+// read named and the resolution goes out before any frame reached it. The
+// page dials again once the resolution is answered, and the live text must
+// end in both pages and the file.
 //
 // Readings, from the probe's `pump.reading` and the strip:
 //
@@ -55,31 +84,270 @@
 // path, not a directory, whose content hashes to T, and a resolve record
 // with the same fields and no text.
 //
+// The cells of the save-path matrix this check does not drive are listed in
+// its result details (`gaps`).
+//
 // `SMOKE_378_LEGS` (comma-separated leg names) runs only those legs; an empty
 // selection or an unknown name fails the check.
 
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { openFileTab, showFiles } from "../lib/files.mjs";
 import { waitFor } from "../lib/drafts.mjs";
-import { dispatchCommand } from "../lib/pane-strip.mjs";
+import { dispatchCommand, selectLauncherCommand } from "../lib/pane-strip.mjs";
 import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
+import { maskTokens } from "../lib/token-mask.mjs";
 import { openReplicaPage, readPrompts, selectLegs } from "../lib/replica-e2e.mjs";
-import {
-  C2S, S2C, count, insertAtLineEnd, launcherSave, masked, openDoc, pageUrl, readHubs, readTab, recordTraffic, sleep,
-  upstreamOf, waitSettled,
-} from "./377-latesave-named-attach.mjs";
 
 const RUN = Date.now().toString(36);
 const SEED = "first line\n\nlast line\n";
 const FLUSH_ERROR = "No space left on device (os error 28)";
 const OVERWRITE = "Overwrite disk (revert external edits)";
 const USE_DISK = "Use disk text (replace everyone's live edits)";
+const EDITOR = ".editor-tab.active";
+const S2C = "server->client";
+const C2S = "client->server";
+// What the server sends a pusher about its push: the echo of its entries,
+// then the reply.
+const CONFIRMING = new Set(["updates", "push-ok", "push-stale", "push-failed"]);
+const PUSH_REPLIES = new Set(["push-ok", "push-stale", "push-failed"]);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const count = (text, needle) => (text ?? "").split(needle).length - 1;
+const masked = (value) => JSON.parse(maskTokens(JSON.stringify(value ?? null)));
+const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const isCreate = (r) => r.route === "fs" && r.method === "POST";
+const isPut = (r) => r.route === "fs" && r.method === "PUT";
+const pushesOf = (traffic) => traffic.sent.filter((f) => f.type === "push");
+
+/// A page URL on the server's origin for window `w`, optionally with its
+/// port swapped for the relay's.
+function pageUrl(serverUrl, w, port = null) {
+  const url = new URL(serverUrl);
+  if (port !== null) url.port = String(port);
+  url.searchParams.set("w", w);
+  return url.href;
+}
+
+/// The relay's upstream: the server's bare origin.
+function upstreamOf(serverUrl) {
+  return `${new URL(serverUrl).origin}/`;
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/// The page's own document sockets (query without the token), the frames
+/// each sent and received (parsed), and its requests to the files, sync and
+/// resolve routes (method, path, parsed body, status, a sync's parsed
+/// answer, when it finished), each with when it happened, read through
+/// devtools.
+async function recordTraffic(page) {
+  const t = { sockets: [], sent: [], received: [], requests: [] };
+  const byId = new Map();
+  const requests = new Map();
+  const cdp = await page.createCDPSession();
+  await cdp.send("Network.enable", { maxPostDataSize: 4 * 1024 * 1024 });
+  cdp.on("Network.webSocketCreated", ({ requestId, url }) => {
+    const parsed = new URL(url);
+    if (!parsed.pathname.endsWith("/api/doc/ws")) return;
+    const socket = {
+      id: requestId, n: t.sockets.length + 1, at: Date.now(), closedAt: null,
+      path: parsed.searchParams.get("path"),
+      query: Object.fromEntries([...parsed.searchParams].filter(([name]) => name !== "t")),
+    };
+    byId.set(requestId, socket);
+    t.sockets.push(socket);
+  });
+  cdp.on("Network.webSocketClosed", ({ requestId }) => {
+    const socket = byId.get(requestId);
+    if (socket) socket.closedAt = Date.now();
+  });
+  const frame = (list) => ({ requestId, response }) => {
+    const socket = byId.get(requestId);
+    if (!socket) return;
+    const body = parseJson(response.payloadData);
+    list.push({ socket: socket.n, path: socket.path, at: Date.now(), type: body?.type ?? null, body });
+  };
+  cdp.on("Network.webSocketFrameSent", frame(t.sent));
+  cdp.on("Network.webSocketFrameReceived", frame(t.received));
+  cdp.on("Network.requestWillBeSent", ({ requestId, request }) => {
+    const url = new URL(request.url);
+    const fs = url.pathname.indexOf("/api/fs");
+    let route = null;
+    if (fs >= 0) route = "fs";
+    else if (url.pathname.endsWith("/api/doc/sync")) route = "sync";
+    else if (url.pathname.endsWith("/api/session-conflicts/resolve")) route = "resolve";
+    if (route === null) return;
+    let path = null;
+    if (route === "fs") {
+      const raw = url.pathname.slice(fs + "/api/fs".length).replace(/^\//, "");
+      try {
+        path = decodeURIComponent(raw);
+      } catch {
+        path = raw;
+      }
+    }
+    const body = request.postData === undefined ? null : parseJson(request.postData);
+    if (path === "" && typeof body?.path === "string") path = body.path;
+    if (route !== "fs" && typeof body?.path === "string") path = body.path;
+    const entry = { route, method: request.method, path, at: Date.now(), body, status: null, doneAt: null };
+    requests.set(requestId, entry);
+    t.requests.push(entry);
+  });
+  cdp.on("Network.responseReceived", ({ requestId, response }) => {
+    const entry = requests.get(requestId);
+    if (entry) entry.status = response.status;
+  });
+  // A sync answer's frames, kept so a check can read the final flush, or
+  // answer a later sync with the frames the server gave this one.
+  cdp.on("Network.loadingFinished", ({ requestId }) => {
+    const entry = requests.get(requestId);
+    if (!entry) return;
+    entry.doneAt = Date.now();
+    if (entry.route !== "sync") return;
+    cdp.send("Network.getResponseBody", { requestId })
+      .then(({ body, base64Encoded }) => { entry.answer = parseJson(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body); })
+      .catch(() => {});
+  });
+  cdp.on("Network.loadingFailed", ({ requestId, errorText }) => {
+    const entry = requests.get(requestId);
+    if (entry) entry.failed = errorText;
+  });
+  return t;
+}
+
+/// Each update entry of `frames` (push or updates) with the frame's socket
+/// and type, and whether its changes insert `needle`.
+function entriesOf(frames, needle = null) {
+  const out = [];
+  for (const frame of frames) {
+    const updates = frame.body?.updates;
+    if (!Array.isArray(updates)) continue;
+    for (const update of updates) {
+      out.push({
+        socket: frame.socket, type: frame.type, at: frame.at, clientID: update?.clientID ?? null, seq: update?.seq ?? null,
+        carries: needle === null ? null : JSON.stringify(update?.changes ?? null).includes(JSON.stringify(needle)),
+      });
+    }
+  }
+  return out;
+}
+
+/// The active editor's text, whether its tab reads unsaved, and every
+/// question, dialog and banner the page shows.
+function readTab(page) {
+  return page.evaluate((selector) => {
+    const tab = document.querySelector(selector);
+    const view = tab?.querySelector(".cm-content")?.cmTile?.root?.view;
+    const texts = (sel) => [...document.querySelectorAll(sel)].map((el) => el.textContent?.trim() ?? "");
+    return {
+      open: !!tab,
+      doc: view ? view.state.doc.toString() : null,
+      unsaved: !!document.querySelector(".tabs .tab.active .dirty.unsaved"),
+      saveLine: tab?.querySelector(".editor-toolbar .error")?.textContent?.trim() ?? null,
+      confirm: texts("#confirm-title"),
+      conflict: texts('[aria-labelledby="conflict-title"]'),
+      banners: texts(".recovery-banner[role=alert]"),
+      copyWarning: texts(".copy-warning"),
+      missing: texts(".missing-file-state .missing-title"),
+    };
+  }, EDITOR);
+}
+
+/// Every hub the replica probe lists, or null on a page without one.
+function readHubs(page) {
+  return page.evaluate(() => {
+    const probe = globalThis.__chanReplicaProbe;
+    if (!probe) return null;
+    return probe.hubs().map((hub) => ({
+      tabId: hub.tabId, key: hub.key, text: hub.text, content: hub.content, queue: hub.queue, views: hub.views,
+      load: hub.pump?.load ?? null, reading: hub.pump?.reading ?? null, question: hub.question ?? null,
+    }));
+  });
+}
 
 /// The one hub of the page, or null.
 async function hubNow(page) {
   const hubs = (await readHubs(page)) ?? [];
   return hubs.length === 1 ? hubs[0] : null;
+}
+
+/// Put the caret at the end of `line` (1-based) of the active editor and
+/// insert `text` there as one edit, as typing does.
+async function insertAtLineEnd(page, text, line = 1) {
+  await page.bringToFront();
+  await page.evaluate((selector, at) => {
+    const view = document.querySelector(`${selector} .cm-content`)?.cmTile?.root?.view;
+    if (!view) throw new Error("editor view unavailable");
+    view.dispatch({ selection: { anchor: view.state.doc.line(at).to } });
+    view.focus();
+  }, EDITOR, line);
+  const cdp = await page.createCDPSession();
+  try {
+    await cdp.send("Input.insertText", { text });
+  } finally {
+    await cdp.detach();
+  }
+}
+
+/// Run Save file from the command launcher with Enter. Answers whether the
+/// launcher listed it; a launcher without it is closed and nothing runs.
+async function launcherSave(page) {
+  await page.bringToFront();
+  try {
+    await selectLauncherCommand(page, "Save file");
+  } catch (error) {
+    await page.keyboard.press("Escape").catch(() => {});
+    return { listed: false, error: maskTokens(error.message) };
+  }
+  await page.keyboard.press("Enter");
+  await page.waitForSelector('[role="dialog"][aria-label="Command launcher"]', { hidden: true, timeout: 10_000 });
+  return { listed: true };
+}
+
+/// Open `path` from the Files tab and wait for its editor to hold `text`
+/// (or one of `text`, given a list). Answers the text it holds.
+async function openDoc(page, path, text, label) {
+  const wanted = Array.isArray(text) ? text : [text];
+  await page.waitForSelector(".pane .editor-wrap", { timeout: 30_000 });
+  // The Files tab's path entry can miss its first click on a page still
+  // laying out; one more try from the start, never more.
+  try {
+    await showFiles(page);
+    await openFileTab(page, path);
+  } catch (error) {
+    console.log(`[smoke] ${label}: opening ${path} from Files failed once (${maskTokens(error.message)}); trying again`);
+    await sleep(500);
+    await showFiles(page);
+    await openFileTab(page, path);
+  }
+  return waitFor(`${label}: the document in the editor`, 30_000, async () => {
+    const doc = (await readTab(page)).doc;
+    return wanted.includes(doc) ? { doc } : null;
+  }).then(({ doc }) => doc)
+    .catch(async (error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(await readTab(page))}`); });
+}
+
+/// Wait until the active tab's hub reads saved with nothing queued and no
+/// question, and the editor holds `text`.
+async function waitSettled(page, text, label, timeoutMs = 30_000) {
+  return waitFor(`${label}: the tab settled and saved`, timeoutMs, async () => {
+    const tab = await readTab(page);
+    const hubs = await readHubs(page);
+    const hub = hubs?.find((h) => h.text === text) ?? null;
+    if (tab.doc !== text || tab.unsaved) return null;
+    if (hubs !== null && (hub === null || hub.queue.length !== 0 || hub.reading?.status !== "saved" || hub.question !== null)) return null;
+    return { tab, hub };
+  }).catch(async (error) => {
+    throw new Error(`${error.message}; the tab reads ${JSON.stringify(await readTab(page))}, hubs ${JSON.stringify(await readHubs(page))}`);
+  });
 }
 
 /// The banner's text and its button labels.
@@ -118,16 +386,27 @@ function tabOpen(page, path) {
   return page.evaluate((wanted) => [...document.querySelectorAll(".pane .tab")].some((el) => el.getAttribute("title") === wanted), path);
 }
 
-const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
-const isCreate = (r) => r.route === "fs" && r.method === "POST";
-const isPut = (r) => r.route === "fs" && r.method === "PUT";
-
-function relayCreates(proxy, path) {
-  return { count: proxy.createCount(path), records: proxy.httpRecords().filter((r) => r.route === "create") };
+/// Every word the page heard that confirms the update `entry` ({clientID,
+/// seq}) pushed at `entry.at`: an echo of it on any socket or in any sync
+/// answer, or a push reply on any socket after it.
+function confirmationsOf(traffic, entry) {
+  const echoes = entriesOf(traffic.received).filter((e) => e.clientID === entry.clientID && e.seq === entry.seq)
+    .map((e) => ({ via: `socket ${e.socket}`, type: e.type, at: e.at }));
+  const replies = traffic.received.filter((f) => PUSH_REPLIES.has(f.type) && f.at >= entry.at)
+    .map((f) => ({ via: `socket ${f.socket}`, type: f.type, at: f.at }));
+  const answers = traffic.requests.filter((r) => r.route === "sync" && Array.isArray(r.answer?.frames))
+    .flatMap((r) => entriesOf(r.answer.frames.map((body) => ({ socket: null, type: body?.type ?? null, at: r.doneAt, body })))
+      .filter((e) => e.clientID === entry.clientID && e.seq === entry.seq).map((e) => ({ via: "sync", type: e.type, at: e.at })));
+  return [...echoes, ...replies, ...answers];
 }
 
-function relayResolves(proxy) {
-  return proxy.resolveRecords();
+/// The relay's record of request `pick` among those opened after `offset`,
+/// once it has an outcome.
+function relayRecord(proxy, offset, label, pick) {
+  return waitFor(`${label}: the relay's record`, 15_000, () => {
+    const rec = proxy.httpRecords().slice(offset).find(pick) ?? null;
+    return rec && rec.outcome !== "pending" ? rec : null;
+  });
 }
 
 /// A fresh page through a fresh relay on a fresh file; `body` runs the leg.
@@ -136,14 +415,16 @@ async function runLeg(ctx, legs, name, body, { seed = SEED } = {}) {
   legs.push(leg);
   const doc = `latesave-paths-${RUN}/${name}.md`;
   const file = join(ctx.workspaceDir, doc);
-  writeFileSync(file, seed);
-  const proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
+  let proxy = null;
   let page = null;
+  const extraPages = [];
   try {
+    writeFileSync(file, seed);
+    proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
     proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
     ({ page } = await openReplicaPage(ctx.browser, pageUrl(ctx.serverUrl, `latesave-378-${name}-${RUN}`, new URL(proxy.url).port)));
     const traffic = await recordTraffic(page);
-    const env = { ctx, proxy, page, traffic, doc, file, seed, leg };
+    const env = { ctx, proxy, page, traffic, doc, file, seed, leg, extraPages };
     leg.details = await body(env);
     const puts = traffic.requests.filter((r) => isPut(r) && r.path === doc).length;
     leg.puts = { relay: proxy.putCount(doc), page: puts };
@@ -154,15 +435,17 @@ async function runLeg(ctx, legs, name, body, { seed = SEED } = {}) {
   } catch (error) {
     leg.status = "fail";
     leg.error = error.message.slice(0, 2_000);
-    leg.trace = proxy.dumpTrace().slice(-20_000);
+    if (proxy) leg.trace = proxy.dumpTrace().slice(-20_000);
     if (page) {
       leg.tab = await readTab(page).catch(() => null);
       leg.hubs = await readHubs(page).catch(() => null);
       await ctx.shot(`378-${name}-failure`, page).catch(() => {});
     }
   } finally {
-    if (page && !page.isClosed()) await page.close().catch(() => {});
-    await proxy.close().catch(() => {});
+    for (const p of [page, ...extraPages]) {
+      if (p && !p.isClosed()) await p.close().catch(() => {});
+    }
+    if (proxy) await proxy.close().catch(() => {});
   }
   return leg;
 }
@@ -173,22 +456,27 @@ async function openSettled(env) {
   return waitSettled(env.page, env.seed, `${env.leg.name}: first attach`);
 }
 
-/// Hold the leg in a phase; answers what the phase typed.
+/// Hold the leg in a phase; answers what the phase typed and what proves it
+/// still holds.
 async function enterPhase(env, phase) {
   const { proxy, page, traffic, doc } = env;
   if (phase === "before-attach") {
-    const arm = proxy.armFrame({ id: "first-hello", path: doc, direction: S2C, type: "hello", action: "drop", ordinal: 1, count: 1 });
+    // Every frame the server sends, the first socket's and any redial's, is dropped until the path runs.
+    const hold = proxy.armFrame({ id: "unattached", path: doc, direction: S2C, action: "drop", count: Infinity });
     await openDoc(page, doc, env.seed, env.leg.name);
-    await arm.waitForHit(1, 30_000);
-    return { typed: [] };
+    await hold.waitForHit(1, 30_000);
+    return { phase, typed: [], hold, syncsAtEntry: 0 };
   }
   await openSettled(env);
   if (phase === "uncertain-push") {
-    const pushes = traffic.sent.filter((f) => f.type === "push").length;
+    const pushes = pushesOf(traffic).length;
+    const armedAt = Date.now();
     proxy.armFrame({ id: "first-socket-silent", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity });
     await insertAtLineEnd(page, " M1", 1);
-    await waitFor(`${env.leg.name}: M1's push on the wire`, 10_000, () => traffic.sent.filter((f) => f.type === "push").length > pushes || null);
-    return { typed: ["M1"] };
+    const push = await waitFor(`${env.leg.name}: M1's push on the wire`, 10_000, () => pushesOf(traffic)[pushes] ?? null);
+    const m1 = entriesOf([push], " M1").find((e) => e.carries) ?? null;
+    if (!m1) throw new Error(`${env.leg.name}: the first push after M1 does not carry it: ${JSON.stringify(entriesOf([push]))}`);
+    return { phase, typed: ["M1"], m1, armedAt, syncsAtEntry: traffic.requests.filter((r) => r.route === "sync").length };
   }
   if (phase === "after-reconnect") {
     const cut = proxy.armFrame({ id: "first-push-cut", path: doc, direction: C2S, type: "push", action: "disconnect", when: "after", ordinal: 1, count: 1 });
@@ -197,33 +485,119 @@ async function enterPhase(env, phase) {
     const want = SEED.replace("first line", "first line M1");
     await waitSettled(page, want, `${env.leg.name}: settled after the reconnect`);
     if (traffic.sockets.length < 2) throw new Error(`${env.leg.name}: the tab did not reconnect`);
-    return { typed: ["M1"] };
+    return { phase, typed: ["M1"] };
   }
   throw new Error(`unknown phase ${phase}`);
 }
 
+/// Throw unless the phase still holds now; answers what was read.
+async function assertPhaseHolds(env, state, moment) {
+  const { page, traffic } = env;
+  const label = `${env.leg.name}: ${moment}`;
+  const hub = await hubNow(page);
+  const syncs = traffic.requests.filter((r) => r.route === "sync").length;
+  if (state.phase === "before-attach") {
+    const seen = {
+      framesHeard: traffic.received.length, pushesSent: pushesOf(traffic).length, syncs,
+      sockets: traffic.sockets.length, droppedFrames: state.hold.hits, reading: hub?.reading?.status ?? null,
+    };
+    if (seen.framesHeard || seen.pushesSent || seen.syncs || seen.reading !== "offline") {
+      throw new Error(`${label}: the tab is not unattached: ${JSON.stringify(seen)}`);
+    }
+    return seen;
+  }
+  if (state.phase === "uncertain-push") {
+    const { m1 } = state;
+    const seen = {
+      sockets: traffic.sockets.length, m1: { clientID: m1.clientID, seq: m1.seq },
+      queued: (hub?.queue ?? []).some((e) => e.client === m1.clientID && e.seq === m1.seq),
+      confirmations: confirmationsOf(traffic, m1), syncsSincePhase: syncs - state.syncsAtEntry,
+      heardSinceArm: traffic.received.filter((f) => f.socket === 1 && f.at > state.armedAt).length,
+      reading: hub?.reading?.status ?? null,
+    };
+    if (seen.sockets !== 1 || !seen.queued || seen.confirmations.length || seen.syncsSincePhase || seen.heardSinceArm) {
+      throw new Error(`${label}: M1's push is no longer uncertain: ${JSON.stringify(seen)}`);
+    }
+    return seen;
+  }
+  return null;
+}
+
+/// The phase held up to `at`, by the recorded times: nothing was heard
+/// before attach, or no redial and no confirmation of M1 came first.
+function phaseHeldUntil(env, state, at, moment) {
+  const { traffic } = env;
+  if (state.phase === "before-attach") {
+    const heard = traffic.received.filter((f) => f.at < at).map((f) => ({ socket: f.socket, type: f.type }));
+    if (heard.length) throw new Error(`${env.leg.name}: the page heard ${JSON.stringify(heard)} before ${moment}`);
+  }
+  if (state.phase === "uncertain-push") {
+    const redials = traffic.sockets.filter((s) => s.n > 1 && s.at < at).map((s) => s.n);
+    const confirmed = confirmationsOf(traffic, state.m1).filter((c) => c.at < at);
+    if (redials.length || confirmed.length) {
+      throw new Error(`${env.leg.name}: before ${moment} the tab redialed ${JSON.stringify(redials)} or heard M1 confirmed ${JSON.stringify(confirmed)}`);
+    }
+  }
+}
+
 /// The save-path matrix: one leg per phase and path.
 async function savePathLeg(env, phase, path) {
-  const { page, traffic, doc, file } = env;
-  const { typed } = await enterPhase(env, phase);
-  const out = { phase, path, typed: [...typed, "M2"] };
-  const syncsBefore = traffic.requests.filter((r) => r.route === "sync").length;
+  const { proxy, page, traffic, doc, file } = env;
+  const state = await enterPhase(env, phase);
+  const out = { phase, path, typed: [...state.typed, "M2"] };
   await insertAtLineEnd(page, " M2", 3);
   let want = SEED.replace("last line", "last line M2");
-  if (typed.includes("M1")) want = want.replace("first line", "first line M1");
+  if (state.typed.includes("M1")) want = want.replace("first line", "first line M1");
   await waitFor(`${env.leg.name}: M2 in the editor`, 10_000, async () => (await readTab(page)).doc === want || null);
+  const client = traffic.sockets[0]?.query?.client ?? null;
+  if (!client) throw new Error(`${env.leg.name}: the first document socket names no client: ${JSON.stringify(masked(traffic.sockets[0]?.query ?? null))}`);
+  let reqOffset = null;
   if (path === "save") {
+    out.phaseAtSave = await assertPhaseHolds(env, state, "before Save");
+    // The offset is taken here, just before the Save runs.
+    reqOffset = traffic.requests.length;
+    const relayOffset = proxy.httpRecords().length;
     const save = await launcherSave(page);
     if (!save.listed) throw new Error(`${env.leg.name}: the launcher does not list Save file: ${save.error}`);
     const sync = await waitFor(`${env.leg.name}: the Save's flush request`, 15_000, () =>
-      traffic.requests.slice(syncsBefore).find((r) => r.route === "sync" && r.body?.flush === true) ?? null);
-    out.saveSync = { push: !!sync.body.push, status: sync.status };
-    if (phase !== "after-reconnect" && sync.body.push) {
-      throw new Error(`${env.leg.name}: the Save sent a push on the sync route while the tab's attachment was unproved`);
+      traffic.requests.slice(reqOffset).find((r) => r.route === "sync" && r.body?.flush === true) ?? null);
+    state.hold?.disable();
+    phaseHeldUntil(env, state, sync.at, "the Save's request");
+    const first = traffic.requests.slice(reqOffset).find((r) => r.route === "sync");
+    if (first !== sync) throw new Error(`${env.leg.name}: a sync request without flush went before the Save's: ${JSON.stringify(first.body && { ...first.body, push: !!first.body.push })}`);
+    await waitFor(`${env.leg.name}: the Save's answer`, 15_000, () => sync.failed || (sync.status !== null && sync.answer !== undefined) || null);
+    const frames = Array.isArray(sync.answer?.frames) ? sync.answer.frames : null;
+    const final = frames?.at(-1) ?? null;
+    const rec = await relayRecord(proxy, relayOffset, `${env.leg.name}: the Save`, (r) => r.route === "sync" && r.path === doc);
+    const pushed = sync.body.push ? entriesOf([{ socket: null, type: "push", at: sync.at, body: sync.body.push }], " M2") : null;
+    out.saveSync = {
+      client: sync.body.client === client ? "the tab's" : masked(sync.body.client ?? null), push: !!sync.body.push, pushed,
+      status: sync.status, failed: sync.failed ?? null, frames: frames?.map((f) => f.type) ?? null,
+      final: final && { type: final.type, dirty: final.dirty, error: final.error ?? null },
+      relay: { seq: rec.seq, status: rec.status, outcome: rec.outcome },
+    };
+    const failures = [];
+    if (typeof sync.body.client !== "string" || !sync.body.client) failures.push("the Save names no client");
+    else if (sync.body.client !== client) failures.push("the Save names another client than the tab's socket");
+    if (phase !== "after-reconnect" && sync.body.push) failures.push("the Save sent a push on the sync route while the tab's attachment was unproved");
+    if (pushed && !(pushed.length && pushed.every((e) => e.clientID === client) && pushed.some((e) => e.carries))) {
+      failures.push(`the Save's push is not the tab's M2: ${JSON.stringify(pushed)}`);
     }
+    if (sync.failed || sync.status !== 200) failures.push(`the Save's exchange ended ${sync.failed ?? sync.status}`);
+    if (final?.type !== "flush" || final.error !== undefined) failures.push(`the Save's answer ends ${JSON.stringify(final)}`);
+    if (rec.status !== 200 || rec.outcome !== "forwarded") failures.push(`the relay's record reads ${rec.status} ${rec.outcome}`);
+    if (failures.length) throw new Error(`${env.leg.name}: ${failures.join("; ")}; ${JSON.stringify(out.saveSync)}`);
+    // Back on the socket: one dialed after the Save hears the server's hello.
+    const hello = await waitFor(`${env.leg.name}: a socket after the Save hearing hello`, 15_000, () =>
+      traffic.received.find((f) => f.type === "hello" && traffic.sockets[f.socket - 1]?.at > sync.at) ?? null);
+    out.saveSync.backOnSocket = hello.socket;
   }
   if (path === "close") {
+    out.phaseAtClose = await assertPhaseHolds(env, state, "before the close");
+    const closeAt = Date.now();
     await dispatchCommand(page, "app.tab.close");
+    state.hold?.disable();
+    phaseHeldUntil(env, state, closeAt, "the close");
     const outcome = await waitFor(`${env.leg.name}: the close's end`, 15_000, async () => {
       const question = await readQuestion(page);
       if (question) return { question };
@@ -239,6 +613,10 @@ async function savePathLeg(env, phase, path) {
       out.closedAfterSettle = true;
     }
   } else {
+    if (path === "autosave") {
+      out.phaseAtAutosave = await assertPhaseHolds(env, state, "with M2 typed");
+      state.hold?.disable();
+    }
     await waitSettled(page, want, `${env.leg.name}: settled`, 40_000);
   }
   await waitFor(`${env.leg.name}: the file holding every marker`, 20_000, () => readFileSync(file, "utf8") === want || null)
@@ -247,9 +625,14 @@ async function savePathLeg(env, phase, path) {
   const disk = readFileSync(file, "utf8");
   out.once = out.typed.map((m) => count(disk, m));
   if (disk !== want || out.once.some((n) => n !== 1)) throw new Error(`${env.leg.name}: the file reads ${JSON.stringify(disk)}`);
+  if (reqOffset !== null) {
+    const flushes = traffic.requests.slice(reqOffset).filter((r) => r.route === "sync" && r.body?.flush === true).length;
+    out.saveSync.flushRequests = flushes;
+    if (flushes !== 1) throw new Error(`${env.leg.name}: the Save sent ${flushes} flush requests`);
+  }
   const creates = traffic.requests.filter(isCreate);
-  if (creates.length || env.proxy.createCount(doc)) {
-    throw new Error(`${env.leg.name}: the page created files: ${JSON.stringify(creates.map((r) => r.body?.path))}, relay ${env.proxy.createCount(doc)}`);
+  if (creates.length || proxy.createCount(doc)) {
+    throw new Error(`${env.leg.name}: the page created files: ${JSON.stringify(creates.map((r) => r.body?.path))}, relay ${proxy.createCount(doc)}`);
   }
   const prompts = ((await readPrompts(page))?.prompts ?? []).filter((p) => !(path === "close" && p.kind === "confirm"));
   out.prompts = prompts;
@@ -258,88 +641,166 @@ async function savePathLeg(env, phase, path) {
 }
 
 /// Delete the file under the tab and press Save here.
-async function saveHereLeg(env, uncertain) {
+async function saveHereLeg(env, phase) {
   const { proxy, page, traffic, doc, file } = env;
-  await openSettled(env);
   let want = SEED.replace("first line", "first line M1");
-  if (uncertain) {
-    proxy.armFrame({ id: "first-socket-silent", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity });
+  let m1 = null;
+  let quiet = null;
+  if (phase === "after-reconnect") {
+    await enterPhase(env, "after-reconnect");
+    m1 = entriesOf(pushesOf(traffic), " M1").find((e) => e.carries) ?? null;
+    if (!m1) throw new Error(`${env.leg.name}: no push carried M1: ${JSON.stringify(entriesOf(pushesOf(traffic)))}`);
+  } else {
+    await openSettled(env);
+    if (phase === "uncertain-push") {
+      // Only what confirms the push is withheld; flushes and the removal still reach the page on this socket.
+      quiet = proxy.armFrame({ id: "m1-unconfirmed", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity, match: (frame) => CONFIRMING.has(frame?.type) });
+    }
+    const pushes = pushesOf(traffic).length;
+    await insertAtLineEnd(page, " M1", 1);
+    const push = await waitFor(`${env.leg.name}: M1's push on the wire`, 10_000, () => pushesOf(traffic)[pushes] ?? null);
+    m1 = entriesOf([push], " M1").find((e) => e.carries) ?? null;
+    if (!m1) throw new Error(`${env.leg.name}: the first push after M1 does not carry it: ${JSON.stringify(entriesOf([push]))}`);
   }
-  await insertAtLineEnd(page, " M1", 1);
   // The server writes M1 before the file goes, so the deletion is a removal, not a conflict.
   await waitFor(`${env.leg.name}: M1 in the file`, 15_000, () => readFileSync(file, "utf8") === want || null);
-  if (!uncertain) await waitSettled(page, want, `${env.leg.name}: settled`);
-  await sleep(1_200);
+  if (phase === "uncertain-push") {
+    // Any frame the server sends restarts the tab's silence clock; the file goes at once after its clean flush, well inside it.
+    await waitFor(`${env.leg.name}: the clean flush after M1`, 10_000, () =>
+      traffic.received.find((f) => f.socket === 1 && f.type === "flush" && f.body?.dirty === false && f.at > m1.at) ?? null);
+    await quiet.waitForHit(2, 10_000);
+  } else {
+    await waitSettled(page, want, `${env.leg.name}: settled`);
+    await sleep(1_200);
+  }
+  const removedAt = Date.now();
   rmSync(file);
   const banner = await waitFor(`${env.leg.name}: the missing-file banner`, 30_000, async () =>
     (await readBanner(page)).find((b) => b.text.startsWith("This file is no longer on the server.")) ?? null);
+  const removed = traffic.received.find((f) => f.type === "removed") ?? null;
   // An edit made while the file is gone is part of T.
   await insertAtLineEnd(page, " M2", 3);
   want = want.replace("last line", "last line M2");
   await waitFor(`${env.leg.name}: M2 in the editor`, 10_000, async () => (await readTab(page)).doc === want || null);
+  const out = { phase, banner: banner.buttons, removed: removed && { socket: removed.socket, msAfterDelete: removed.at - removedAt } };
+  if (phase === "uncertain-push") {
+    // Read just before Save here: M1 must still be outstanding, on the socket it went out on.
+    const hub = await hubNow(page);
+    const dropped = proxy.trace().filter((e) => e.event === "drop" && e.rule === "m1-unconfirmed").map((e) => e.type);
+    out.m1AtSaveHere = {
+      m1: { clientID: m1.clientID, seq: m1.seq }, queue: hub?.queue ?? null,
+      queued: (hub?.queue ?? []).some((e) => e.client === m1.clientID && e.seq === m1.seq),
+      missing: hub?.reading?.missing ?? null, sockets: traffic.sockets.length,
+      confirmations: confirmationsOf(traffic, m1), syncs: traffic.requests.filter((r) => r.route === "sync").length,
+      withheld: dropped,
+    };
+    const s = out.m1AtSaveHere;
+    if (!s.queued || s.confirmations.length || s.sockets !== 1 || s.syncs || s.missing !== true || removed?.socket !== 1 ||
+        !dropped.includes("updates") || !dropped.some((type) => PUSH_REPLIES.has(type))) {
+      throw new Error(`${env.leg.name}: M1 is not outstanding at Save here: ${JSON.stringify({ ...s, removed: out.removed })}`);
+    }
+  }
+  const relayOffset = proxy.httpRecords().length;
+  const clickAt = Date.now();
   await clickBanner(page, "Save here");
   const create = await waitFor(`${env.leg.name}: the create`, 15_000, () => traffic.requests.find(isCreate) ?? null);
   await waitFor(`${env.leg.name}: the create's answer`, 15_000, () => create.status ?? null);
-  await waitSettled(page, want, `${env.leg.name}: settled after Save here`, 40_000);
+  const settled = await waitSettled(page, want, `${env.leg.name}: settled after Save here`, 40_000);
   await waitFor(`${env.leg.name}: the file back with T`, 20_000, () => (existsSync(file) && readFileSync(file, "utf8") === want) || null);
   await sleep(1_500);
   const creates = traffic.requests.filter(isCreate);
   const body = creates[0].body ?? {};
-  const out = {
-    uncertain, banner: banner.buttons, creates: creates.length, status: create.status,
+  const rec = await relayRecord(proxy, relayOffset, `${env.leg.name}: the create`, (r) => r.route === "create" && r.path === doc);
+  Object.assign(out, {
+    creates: creates.length, status: create.status,
     body: { path: body.path, is_dir: body.is_dir, overwrite: body.overwrite ?? null, contentIsT: body.content === want, keys: Object.keys(body).sort() },
-    relay: relayCreates(proxy, doc), disk: readFileSync(file, "utf8"),
-  };
+    relay: {
+      count: proxy.createCount(doc), isDir: rec.isDir, contentBytes: rec.contentBytes, sameContent: rec.contentSha256 === sha256(want),
+      status: rec.status, outcome: rec.outcome,
+    },
+    disk: readFileSync(file, "utf8"),
+  });
   if (creates.length !== 1) throw new Error(`${env.leg.name}: ${creates.length} creates`);
   if (body.path !== doc || body.is_dir !== false || body.content !== want || body.overwrite === true) {
     throw new Error(`${env.leg.name}: the create is not exclusive with T: ${JSON.stringify(out.body)}`);
   }
   if (create.status !== 201) throw new Error(`${env.leg.name}: the create answered ${create.status}`);
-  {
-    const rec = out.relay.records.filter((r) => r.path === doc);
-    out.relay.mine = rec.map((r) => ({ isDir: r.isDir, contentBytes: r.contentBytes, sameContent: r.contentSha256 === sha256(want), status: r.status }));
-    if (out.relay.count !== 1 || rec.length !== 1 || rec[0].isDir !== false || rec[0].contentSha256 !== sha256(want)) {
-      throw new Error(`${env.leg.name}: the relay's create records ${JSON.stringify(out.relay.mine)}`);
-    }
-    delete out.relay.records;
+  if (out.relay.count !== 1 || rec.isDir !== false || !out.relay.sameContent || rec.status !== 201 || rec.outcome !== "forwarded") {
+    throw new Error(`${env.leg.name}: the relay's create record reads ${JSON.stringify(out.relay)}`);
   }
   if (out.disk !== want) throw new Error(`${env.leg.name}: the file reads ${JSON.stringify(out.disk)}`);
+  if (m1 !== null) {
+    // M1's run is retired: nothing carries its number again, and the tab goes on under another name.
+    const resent = [
+      ...entriesOf(traffic.sent.filter((f) => f.at > clickAt)),
+      ...entriesOf(traffic.requests.filter((r) => r.route === "sync" && r.at > clickAt && r.body?.push)
+        .map((r) => ({ socket: null, type: "sync push", at: r.at, body: r.body.push }))),
+    ].filter((e) => e.clientID === m1.clientID && e.seq === m1.seq);
+    const after = traffic.sockets.filter((s) => s.at > clickAt);
+    out.retired = {
+      resent: resent.length, queue: settled.hub?.queue ?? null, socketsAfter: after.length,
+      freshClient: after.length > 0 && after.every((s) => s.query.client && s.query.client !== m1.clientID),
+    };
+    if (resent.length || (settled.hub && settled.hub.queue.length) || !out.retired.freshClient) {
+      throw new Error(`${env.leg.name}: M1's run is not retired after Save here: ${JSON.stringify(out.retired)}`);
+    }
+  }
   return out;
 }
 
 /// A disk conflict: a push, then the file written (or deleted) from outside
-/// inside the server's flush debounce. Answers the reading's disk side.
-async function makeConflict(env, outside) {
+/// inside the server's flush debounce. Answers the reading's disk side and
+/// the outside text written.
+async function makeConflict(env, outside, { open = true } = {}) {
   const { page, traffic, file } = env;
-  await openSettled(env);
+  if (open) await openSettled(env);
+  const misses = [];
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const pushes = traffic.sent.filter((f) => f.type === "push").length;
-    await insertAtLineEnd(page, ` M${attempt}`, 1);
-    await waitFor(`${env.leg.name}: the push`, 10_000, () => traffic.sent.filter((f) => f.type === "push").length > pushes || null);
+    const pushes = pushesOf(traffic).length;
+    await insertAtLineEnd(page, ` C${attempt}`, 1);
+    await waitFor(`${env.leg.name}: the push`, 10_000, () => pushesOf(traffic).length > pushes || null);
+    const outsideText = outside === "delete" ? null : `outside edit ${attempt}\n\nlast line\n`;
     if (outside === "delete") rmSync(file, { force: true });
-    else writeFileSync(file, `outside edit ${attempt}\n\nlast line\n`);
-    const conflict = await waitFor(`${env.leg.name}: the conflict`, 8_000, async () => {
-      const hub = await hubNow(page);
-      return hub?.reading?.conflict ? hub.reading.conflictDisk ?? { mtimeNs: undefined, side: undefined } : null;
-    }).catch(() => null);
-    if (conflict) return { attempt, conflictDisk: conflict };
+    else writeFileSync(file, outsideText);
+    try {
+      const conflictDisk = await waitFor(`${env.leg.name}: the conflict`, 8_000, async () => {
+        const hub = await hubNow(page);
+        return hub?.reading?.conflict ? hub.reading.conflictDisk ?? { mtimeNs: undefined, side: undefined } : null;
+      });
+      return { attempt, misses, conflictDisk, outsideText };
+    } catch (error) {
+      misses.push(error.message);
+    }
     // The server took the outside text first; try again over the new disk text.
     if (outside === "delete") writeFileSync(file, SEED);
     await sleep(1_500);
   }
-  throw new Error(`${env.leg.name}: no disk conflict in 3 tries; reading ${JSON.stringify((await hubNow(page))?.reading)}`);
+  throw new Error(`${env.leg.name}: no disk conflict in 3 tries (${misses.join("; ")}); reading ${JSON.stringify((await hubNow(page))?.reading)}`);
 }
 
-async function resolveLeg(env, outside, action) {
+/// Press the conflict's `action` button on the leg's page, confirm it, and
+/// check the resolve request and its answer. `unattached` requires that the
+/// page heard no frame before the request went out.
+async function resolveConflict(env, made, action, { unattached = false } = {}) {
   const { proxy, page, traffic, file } = env;
-  const made = await makeConflict(env, outside);
   const label = action === "overwrite" ? OVERWRITE : USE_DISK;
   await waitFor(`${env.leg.name}: the ${label} button`, 15_000, async () =>
     (await readBanner(page)).some((b) => b.buttons.includes(label)) || null);
   const textBefore = (await readTab(page)).doc;
+  const out = { action, attempt: made.attempt, misses: made.misses, conflictDisk: made.conflictDisk };
+  if (action === "reload") {
+    // The outside bytes, as written, before the press: on disk now, and not the tab's text.
+    const onDisk = existsSync(file) ? readFileSync(file, "utf8") : null;
+    out.outsideBytes = { sha256: sha256(made.outsideText), bytes: Buffer.byteLength(made.outsideText, "utf8"), onDisk: onDisk === made.outsideText, differsFromTab: made.outsideText !== textBefore };
+    if (!out.outsideBytes.onDisk || !out.outsideBytes.differsFromTab) {
+      throw new Error(`${env.leg.name}: the outside bytes before Use disk text: ${JSON.stringify(out.outsideBytes)}; disk ${JSON.stringify(onDisk)}, tab ${JSON.stringify(textBefore)}`);
+    }
+  }
+  const relayOffset = proxy.httpRecords().length;
   await clickBanner(page, label);
   // The tab asks first, with the same words on its confirm button.
   const question = await waitFor(`${env.leg.name}: the confirm question`, 10_000, () => readQuestion(page));
+  out.question = question.title;
   if (!question.buttons.includes(label)) throw new Error(`${env.leg.name}: the question offers ${JSON.stringify(question.buttons)}`);
   if (traffic.requests.some((r) => r.route === "resolve")) throw new Error(`${env.leg.name}: the resolution went before the answer`);
   await page.evaluate((wanted) => {
@@ -347,13 +808,22 @@ async function resolveLeg(env, outside, action) {
   }, label);
   const request = await waitFor(`${env.leg.name}: the resolve request`, 15_000, () =>
     traffic.requests.find((r) => r.route === "resolve") ?? null);
-  await waitFor(`${env.leg.name}: the resolve answer`, 15_000, () => request.status ?? null);
+  if (unattached) {
+    const heard = traffic.received.filter((f) => f.at <= request.at).map((f) => ({ socket: f.socket, type: f.type }));
+    out.framesHeardBeforeResolve = heard.length;
+    if (heard.length) throw new Error(`${env.leg.name}: the page heard ${JSON.stringify(heard)} before its resolution`);
+  }
+  await waitFor(`${env.leg.name}: the resolve answer`, 15_000, () => request.failed || (request.status !== null && request.doneAt !== null) || null);
+  const rec = await relayRecord(proxy, relayOffset, `${env.leg.name}: the resolve`, (r) => r.route === "resolve" && r.path === env.doc);
   const body = request.body ?? {};
-  const out = {
-    outside, action, attempt: made.attempt, question: question.title, conflictDisk: made.conflictDisk, status: request.status,
-    body: { ...body, text: undefined, content: undefined }, keys: Object.keys(body).sort(), relay: relayResolves(proxy),
-  };
+  Object.assign(out, {
+    status: request.status, failed: request.failed ?? null,
+    body: { ...body, text: undefined, content: undefined }, keys: Object.keys(body).sort(),
+    relayRecord: { seq: rec.seq, status: rec.status, outcome: rec.outcome, fields: rec.fields },
+  });
   const failures = [];
+  if (request.failed || request.status !== 200) failures.push(`the resolution ended ${request.failed ?? request.status}`);
+  if (rec.status !== 200 || rec.outcome !== "forwarded") failures.push(`the relay's record reads ${rec.status} ${rec.outcome}`);
   if (body.action !== action) failures.push(`action ${JSON.stringify(body.action)}`);
   if ("text" in body || "content" in body || Object.values(body).some((v) => v === textBefore)) failures.push("the body carries text");
   if (action === "overwrite") {
@@ -361,28 +831,85 @@ async function resolveLeg(env, outside, action) {
     if (!("disk_mtime_ns" in body)) failures.push("no disk_mtime_ns");
     const mtime = made.conflictDisk.mtimeNs ?? null;
     if (body.disk_mtime_ns !== mtime) failures.push(`disk_mtime_ns ${JSON.stringify(body.disk_mtime_ns)} not ${JSON.stringify(mtime)}`);
-    if (outside === "delete" && body.disk_mtime_ns !== null) failures.push("a deletion's time is not null");
-    if (outside === "write" && typeof body.disk_mtime_ns !== "string") failures.push("a written side's time is not a string");
+    if (made.outsideText === null && body.disk_mtime_ns !== null) failures.push("a deletion's time is not null");
+    if (made.outsideText !== null && typeof body.disk_mtime_ns !== "string") failures.push("a written side's time is not a string");
   } else if ("disk_side" in body || "disk_mtime_ns" in body) {
     failures.push("Use disk text names a disk side");
   }
-  {
-    const rec = out.relay.find((r) => r.path === env.doc && r.fields?.action === action) ?? null;
-    const fields = rec?.fields ?? {};
-    out.relayRecord = rec;
-    if (!rec) failures.push(`the relay recorded no ${action} resolve: ${JSON.stringify(out.relay)}`);
-    else if (Object.values(fields).some((v) => v?.hasText)) failures.push("the relay saw text in the resolve");
-    else if (action === "overwrite" && (fields.disk_side !== body.disk_side || fields.disk_mtime_ns !== body.disk_mtime_ns)) {
-      failures.push(`the relay's record names another disk side: ${JSON.stringify(fields)}`);
-    } else if (action === "reload" && ("disk_side" in fields || "disk_mtime_ns" in fields)) {
-      failures.push("the relay's reload record names a disk side");
-    }
+  const fields = rec.fields ?? {};
+  if (fields.action !== action) failures.push(`the relay recorded ${JSON.stringify(fields.action)}, not ${action}`);
+  else if (Object.values(fields).some((v) => v?.hasText)) failures.push("the relay saw text in the resolve");
+  else if (action === "overwrite" && (fields.disk_side !== body.disk_side || fields.disk_mtime_ns !== body.disk_mtime_ns)) {
+    failures.push(`the relay's record names another disk side: ${JSON.stringify(fields)}`);
+  } else if (action === "reload" && ("disk_side" in fields || "disk_mtime_ns" in fields)) {
+    failures.push("the relay's reload record names a disk side");
   }
   if (failures.length) throw new Error(`${env.leg.name}: ${failures.join("; ")}; body keys ${JSON.stringify(out.keys)}`);
-  const disk = action === "overwrite" ? textBefore : readFileSync(file, "utf8");
-  await waitSettled(page, disk, `${env.leg.name}: settled after the resolution`, 40_000);
-  await waitFor(`${env.leg.name}: the file after the resolution`, 20_000, () => (existsSync(file) && readFileSync(file, "utf8") === disk) || null);
-  out.end = readFileSync(file, "utf8");
+  return { out, textBefore };
+}
+
+/// The resolution legs on one page: a conflict on a settled tab, or on one
+/// that reattached after a cut.
+async function resolveLeg(env, outside, action, phase = "settled") {
+  const { page, file } = env;
+  let made;
+  if (phase === "after-reconnect") {
+    await enterPhase(env, "after-reconnect");
+    made = await makeConflict(env, outside, { open: false });
+  } else {
+    made = await makeConflict(env, outside);
+  }
+  const { out, textBefore } = await resolveConflict(env, made, action);
+  Object.assign(out, { outside, phase });
+  const end = action === "overwrite" ? textBefore : made.outsideText;
+  await waitSettled(page, end, `${env.leg.name}: settled after the resolution`, 40_000);
+  await waitFor(`${env.leg.name}: the file after the resolution`, 20_000, () => (existsSync(file) && readFileSync(file, "utf8") === end) || null)
+    .catch((error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(existsSync(file) ? readFileSync(file, "utf8") : null)}`); });
+  const editor = (await readTab(page)).doc;
+  out.end = { disk: readFileSync(file, "utf8"), editorMatches: editor === end };
+  if (action === "reload") {
+    out.end.outsideBytesKept = out.end.disk === made.outsideText && editor === made.outsideText;
+    if (!out.end.outsideBytesKept) throw new Error(`${env.leg.name}: after Use disk text the file reads ${JSON.stringify(out.end.disk)} and the editor ${JSON.stringify(editor)}, not the outside bytes`);
+  }
+  return out;
+}
+
+/// Overwrite disk before the first attach: a second page on the server's
+/// own origin holds the session and its conflict; the leg's page opens the
+/// file with every frame its first socket would hear dropped.
+async function overwriteBeforeAttachLeg(env) {
+  const { ctx, proxy, page, traffic, doc, file } = env;
+  const { page: peer } = await openReplicaPage(ctx.browser, pageUrl(ctx.serverUrl, `latesave-378-${env.leg.name}-peer-${RUN}`));
+  env.extraPages.push(peer);
+  const peerTraffic = await recordTraffic(peer);
+  const made = await makeConflict({ ...env, page: peer, traffic: peerTraffic }, "write");
+  const live = (await readTab(peer)).doc;
+  const peerSide = made.conflictDisk;
+  // The page closes this socket as its resolution goes out and dials the next once it is answered; that one is left alone.
+  const hold = proxy.armFrame({ id: "unattached", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity });
+  const opened = await openDoc(page, doc, [live, made.outsideText], `${env.leg.name}: page`);
+  await hold.waitForHit(1, 30_000);
+  const hub = await waitFor(`${env.leg.name}: the conflict the page's load named`, 10_000, async () => {
+    const h = await hubNow(page);
+    return h?.reading?.conflict ? h : null;
+  }).catch(async (error) => { throw new Error(`${error.message}; hub ${JSON.stringify(await hubNow(page))}`); });
+  const atLoad = {
+    opened: opened === live ? "live text" : "outside text", reading: hub.reading.status, conflictDisk: hub.reading.conflictDisk,
+    sameSideAsPeer: hub.reading.conflictDisk?.side === peerSide.side && (hub.reading.conflictDisk?.mtimeNs ?? null) === (peerSide.mtimeNs ?? null),
+    framesHeard: traffic.received.length, sockets: traffic.sockets.length, droppedFrames: hold.hits,
+  };
+  if (atLoad.framesHeard || !atLoad.sameSideAsPeer) throw new Error(`${env.leg.name}: the page's load-time conflict: ${JSON.stringify(atLoad)}; the peer's ${JSON.stringify(peerSide)}`);
+  const { out } = await resolveConflict(env, { ...made, conflictDisk: hub.reading.conflictDisk }, "overwrite", { unattached: true });
+  hold.disable();
+  Object.assign(out, { outside: "write", phase: "before-attach", atLoad });
+  // The live text wins: the page, the peer and the file all end with it.
+  await waitSettled(page, live, `${env.leg.name}: the page settled after the resolution`, 40_000);
+  await waitSettled(peer, live, `${env.leg.name}: the peer settled after the resolution`, 40_000);
+  await waitFor(`${env.leg.name}: the file after the resolution`, 20_000, () => (existsSync(file) && readFileSync(file, "utf8") === live) || null)
+    .catch((error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(existsSync(file) ? readFileSync(file, "utf8") : null)}`); });
+  const peerPuts = peerTraffic.requests.filter((r) => isPut(r) && r.path === doc).length;
+  out.end = { disk: readFileSync(file, "utf8"), peerPuts, attachedAfter: traffic.received.some((f) => f.type === "hello") };
+  if (peerPuts) throw new Error(`${env.leg.name}: the peer sent ${peerPuts} PUT of the file`);
   return out;
 }
 
@@ -437,10 +964,10 @@ async function readingLeg(env, which) {
       if (filled < 0) throw new Error(`${env.leg.name}: localStorage never filled`);
     }
     proxy.armFrame({ id: "first-socket-silent", path: doc, direction: S2C, connection: 1, action: "drop", count: Infinity });
-    const pushes = traffic.sent.filter((f) => f.type === "push").length;
+    const pushes = pushesOf(traffic).length;
     await insertAtLineEnd(page, " M1", 1);
     if (which === "unsaved") {
-      await waitFor(`${env.leg.name}: the push`, 10_000, () => traffic.sent.filter((f) => f.type === "push").length > pushes || null);
+      await waitFor(`${env.leg.name}: the push`, 10_000, () => pushesOf(traffic).length > pushes || null);
     }
     const seen = await waitFor(`${env.leg.name}: the reading`, 6_000, async () => {
       const hub = await hubNow(page);
@@ -512,23 +1039,35 @@ export default {
         plan.push([`${path}-${phase}`, (env) => savePathLeg(env, phase, path)]);
       }
     }
-    plan.push(["save-here-settled", (env) => saveHereLeg(env, false)]);
-    plan.push(["save-here-uncertain-push", (env) => saveHereLeg(env, true)]);
+    plan.push(["save-here-settled", (env) => saveHereLeg(env, "settled")]);
+    plan.push(["save-here-uncertain-push", (env) => saveHereLeg(env, "uncertain-push")]);
+    plan.push(["save-here-after-reconnect", (env) => saveHereLeg(env, "after-reconnect")]);
+    plan.push(["overwrite-before-attach", (env) => overwriteBeforeAttachLeg(env)]);
     plan.push(["overwrite-written", (env) => resolveLeg(env, "write", "overwrite")]);
     plan.push(["overwrite-deleted", (env) => resolveLeg(env, "delete", "overwrite")]);
+    plan.push(["overwrite-after-reconnect", (env) => resolveLeg(env, "write", "overwrite", "after-reconnect")]);
     plan.push(["use-disk-text", (env) => resolveLeg(env, "write", "reload")]);
     for (const which of ["saved", "unsaved", "offline", "copy-warning", "flush-error"]) {
       plan.push([`reading-${which}`, (env) => readingLeg(env, which)]);
     }
     const selected = selectLegs("SMOKE_378_LEGS", plan.map(([name]) => name));
-    mkdirSync(join(ctx.workspaceDir, `latesave-paths-${RUN}`), { recursive: true });
+    const dir = join(ctx.workspaceDir, `latesave-paths-${RUN}`);
     const legs = [];
-    for (const [name, body] of plan) {
-      if (selected.includes(name)) await runLeg(ctx, legs, name, body);
+    try {
+      mkdirSync(dir, { recursive: true });
+      for (const [name, body] of plan) {
+        if (selected.includes(name)) await runLeg(ctx, legs, name, body);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
+    // The cells of the save-path matrix (autosave, Save, close, Save here and
+    // Overwrite disk, each before attach, during an uncertain push and after
+    // a reconnect) no leg drives.
     const gaps = [
-      "Overwrite disk before attach: a tab shows a disk conflict only from an attached session's word, so there is none to resolve before the first attach",
-      "Overwrite disk during an uncertain push: not driven; the conflict legs run on a settled attachment",
+      "Save here before attach: not driven",
+      "Overwrite disk during an uncertain push: not driven",
+      "Save after a reconnect carrying a push: not forced; each run records whether the Save carried one (saveSync.push)",
     ];
     const summary = legs.map((l) => `${l.name}:${l.status}`);
     const failed = legs.filter((l) => l.status !== "pass");
