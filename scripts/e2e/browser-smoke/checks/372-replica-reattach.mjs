@@ -11,8 +11,9 @@
 // its sockets (attach query, token left out) and frames comes from CDP. Each
 // leg ends with the marker once in every editor and once on disk, every hub
 // drained and saved, no PUT of the file (a forbid rule), no prompt of any
-// kind, and the proxy's `verifyArms()` and `assertClean()` clean. The legs
-// run in turn and each is judged on its own; the check fails if any fails.
+// kind and no recovery banner in any window, and the proxy's `verifyArms()`
+// and `assertClean()` clean. The legs run in turn and each is judged on its
+// own; the check fails if any fails.
 //
 // - lost-answer: the proxy forwards the first push and then cuts the socket,
 //   so the server takes the edit and the page never hears so. The next attach
@@ -63,7 +64,7 @@ import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { check, until } from "../lib/hybrid-nav-files.mjs";
 import {
   assertNoPrompt, consecutive, countIn, diskText, entriesOf, focusAt, insertAt, launchServerAt, openFileInPage,
-  openFromFiles, openReplicaPage, proxiedUrl, readEditor, readHubs, hubOf, waitSettled,
+  openFromFiles, openReplicaPage, proxiedUrl, readEditor, readPrompts, readHubs, hubOf, waitSettled,
 } from "../lib/replica-e2e.mjs";
 import { maskTokens } from "../lib/token-mask.mjs";
 
@@ -118,6 +119,14 @@ async function openOn(scope, browserContext, serverUrl, proxy, windowId, doc, te
   return { page, wire, tabId, windowId };
 }
 
+/// No prompt, and no recovery banner either, seen on the page since it last
+/// loaded: an edit parked behind a Restore or Discard banner is not landed.
+async function assertQuiet(page, label) {
+  const seen = await assertNoPrompt(page, label);
+  check(seen.banners.length === 0, `${label}: the page showed a banner: ${JSON.stringify(seen.banners.map((b) => b.text))}`);
+  return seen;
+}
+
 function markersOnce(text, markers) {
   return markers.map((m) => countIn(text, m.trim()));
 }
@@ -127,7 +136,7 @@ async function converged(windows, doc, file, want, markers, out) {
   out.windows = {};
   for (const w of windows) {
     const settled = await waitSettled(w.page, { tabId: w.tabId, path: doc, want, label: `${w.windowId}: converged`, timeoutMs: 60_000 });
-    const prompts = await assertNoPrompt(w.page, w.windowId);
+    const prompts = await assertQuiet(w.page, w.windowId);
     out.windows[w.windowId] = { tabId: settled.tabId, once: markersOnce(settled.doc, markers), banners: prompts.banners };
   }
   await until("the converged text on disk", 30_000, () => diskText(file) === want, () => ({ disk: diskText(file), want }));
@@ -524,7 +533,8 @@ async function restartTypingAcrossReload(ctx, scope, _dir, out) {
   out.wireA = wireOf(a);
   out.wireB = wireOf(b);
   out.syncs = proxy.httpRecords().filter((r) => r.route === "sync").map((r) => ({ status: r.status, outcome: r.outcome, rule: r.rule }));
-  for (const w of [a, b]) out[`prompts-${w.windowId}`] = await assertNoPrompt(w.page, w.windowId);
+  for (const w of [a, b]) out[`prompts-${w.windowId}`] = await readPrompts(w.page);
+  for (const w of [a, b]) await assertQuiet(w.page, w.windowId);
   check(out.reloadA && out.oldPageAtRelease && out.deniedBeforeHealth > 0,
     `the order was not forced: ${JSON.stringify({ reloaded: out.reloadA, oldPage: out.oldPageAtRelease, denied: out.deniedBeforeHealth })}`);
   const where = JSON.stringify(out.end);
