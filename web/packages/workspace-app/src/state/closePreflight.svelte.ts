@@ -78,6 +78,7 @@ import {
   noteInputHold,
   prepareDiscard,
   registerCloseBarrier,
+  releaseReloadReservations,
   storeAllCopiesNow,
   storeCopyNow,
   type CopyFailure,
@@ -1275,10 +1276,11 @@ function giveFinalProof(f: Frozen, backstopMs: number): void {
 }
 
 /// The page's restore for a frozen operation: its fences lifted, every copy
-/// stored, the freeze and its timers ended. Idempotent: a second call for
-/// an operation no longer frozen changes nothing. `replaced` is the end of a
-/// host operation a newer freeze takes the page from: a handoff that waited
-/// on its end goes on waiting, for the newer one's.
+/// stored, a reload's reservations taken back, the freeze and its timers
+/// ended. Idempotent: a second call for an operation no longer frozen
+/// changes nothing. `replaced` is the end of a host operation a newer freeze
+/// takes the page from: a handoff that waited on its end goes on waiting,
+/// for the newer one's.
 function restore(f: Frozen, notice: string | null, replaced = false): void {
   // A committed departure stays inert for good.
   if (frozen !== f || departedByHandoff || (f.op.owner === "local" && f.op.phase === "departed")) return;
@@ -1287,6 +1289,9 @@ function restore(f: Frozen, notice: string | null, replaced = false): void {
   if (f.backstopTimer !== null) clearTimeout(f.backstopTimer);
   clearDiscardFences(f.operationId, f.targets.map((t) => t.tabLifetimeId));
   storeAllCopiesNow();
+  // A reload's departure steps reserved the copies for a next page load
+  // that is not coming: the page keeps their ids, so none stays reserved.
+  if (f.action === "reload") releaseReloadReservations();
   lowerCloseBarrier(f.op.id);
   if (f.op.owner === "local") {
     endLocal(f.op, notice);

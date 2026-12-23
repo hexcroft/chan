@@ -4,7 +4,9 @@
 // the drain, the report for each row of the action and mode matrix, the
 // receipts installed before `done`, strict correlation of a freeze with the
 // report it names, the waiters, and every finalize step in precedence order,
-// with the leases, the backstop and a persisted pageshow.
+// with the leases, the backstop and a persisted pageshow. A reload's freeze
+// reserves the page's copies for its next load, and a restore of it takes
+// the reservations back.
 //
 // Each test loads a page through the recovery harness (its own tabs, copies
 // and lock manager over the jsdom localStorage), drives a fake desktop
@@ -1587,6 +1589,28 @@ describe("a reload freeze", () => {
     stop();
 
     expect({ order, sends, reply: lastReply().status }).toEqual({ order: ["session", "reply"], sends: [], reply: "frozen_ok" });
+  });
+
+  test.each([
+    ["the host's restore", (b: Booted, op: string) => step(b, "resume_and_restore", op)],
+    ["the backstop", () => void vi.advanceTimersByTime(180_000)],
+    ["a persisted pageshow", () => void window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))],
+  ])("reserves the page's copy for its next load, and %s, which keeps the page, takes the reservation back", async (_name, restore) => {
+    const b = await boot([{ content: "unsaved one" }]);
+    const reserved = (): string[] => Object.keys(localStorage).filter((k) => k.startsWith("chan:recovery-reload:"));
+    const id = b.p.copies.copyFieldsOf(life(b.p)).copyId;
+    request(b, { action: "reload" });
+    await settled(b);
+    const op = freeze(b, lastReport());
+    await settled(b);
+    const frozen = { reply: lastReply().status, reserved: reserved() };
+    restore(b, op);
+    await settled(b);
+
+    expect({ frozen, restored: { reserved: reserved(), frozen: b.barrier.isPageFrozen() } }).toEqual({
+      frozen: { reply: "frozen_ok", reserved: [`chan:recovery-reload:${id}`] },
+      restored: { reserved: [], frozen: false },
+    });
   });
 
   test("a freeze for a report that is not a reload runs no departure step", async () => {

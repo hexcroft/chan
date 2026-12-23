@@ -11,9 +11,10 @@ import {
   WAKE_GAP_MS,
   WAKE_PROBE_MS,
   type WakeGapOptions,
+  type WakeReason,
 } from "@chan/web-shared/wake-gap";
 
-export { WAKE_COALESCE_MS, WAKE_GAP_MS, WAKE_PROBE_MS, type WakeGapOptions };
+export { WAKE_COALESCE_MS, WAKE_GAP_MS, WAKE_PROBE_MS, type WakeGapOptions, type WakeReason };
 
 export function installWakeGapDetector(
   onWake: () => void,
@@ -23,7 +24,7 @@ export function installWakeGapDetector(
 }
 
 export function installResumeWakeListeners(
-  onWake: () => void,
+  onWake: (reason: WakeReason) => void,
   options: WakeGapOptions = {},
 ): () => void {
   return sharedInstallResumeWakeListeners(onWake, options);

@@ -15,6 +15,8 @@ export const SPENT_PREFIX = "chan:recovery-spent:";
 /// What every copy may take in UTF-16 code units, keys included.
 export const RECOVERY_BUDGET_UNITS = 4_718_592;
 export const COPY_TTL_MS = 604_800_000;
+/// The age past which a page that reloads itself stamps a copy it leaves as written at the reload: half the lifetime, so a copy a live tab departs with has at least half of that lifetime ahead of it.
+export const COPY_RESTAMP_AGE_MS = COPY_TTL_MS / 2;
 
 const COPY_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const GEN = /^(?:0|[1-9][0-9]*)$/;
@@ -109,6 +111,38 @@ export type CopyValue =
   | (CopyEnvelope & { kind: "text" | "not-chosen"; text: string })
   | (CopyEnvelope & { kind: "replica"; copy: ReplicaCopy });
 
+/// Where a window that reloads itself reserves the copy under an id for its next page load: outside `RECOVERY_PREFIX` like the spent records, so no scan of copies reads, counts or prunes it, and under a prefix of its own, so no scan of spent records does either.
+export const RELOAD_PREFIX = "chan:recovery-reload:";
+/// How long a reservation keeps other windows from a reloading window's copy: the time a reload has to bring its next page up, after which the copy is any window's again.
+export const RELOAD_GRACE_MS = 5_000;
+
+/// Where a window keeps the token of its last reload, in its own `sessionStorage`: the next page load of the same window reads it there, and no other window does, since one the browser duplicated from it earlier copied the store before the token was written.
+export const RELOAD_TOKEN_KEY = "chan.recovery.reload";
+
+/// A reservation as stored: the token of the reload whose next page load takes the copy first, and the wall-clock time it stands until.
+export interface ReloadReservation {
+  reload: string;
+  until: number;
+}
+
+export function reloadKey(id: string): string {
+  return RELOAD_PREFIX + id;
+}
+
+export function encodeReloadReservation(r: ReloadReservation): string {
+  return JSON.stringify({ format: 1, reload: r.reload, until: r.until });
+}
+
+/// The reservation `raw` holds, or null for anything `encodeReloadReservation` does not write.
+export function parseReloadReservation(raw: string): ReloadReservation | null {
+  const o = parseJson(raw);
+  if (!isRecord(o) || own(o, "format") !== 1) return null;
+  const reload = own(o, "reload");
+  const until = own(o, "until");
+  if (typeof reload !== "string" || reload === "" || typeof until !== "number" || !Number.isFinite(until)) return null;
+  return { reload, until };
+}
+
 /// The stored form, fields in one order so equal values store equal bytes.
 export function encodeCopy(v: CopyValue): string {
   const envelope = {
@@ -127,6 +161,13 @@ export function encodeCopy(v: CopyValue): string {
     unverifiedLost: v.unverifiedLost.map((l) => ({ id: l.id, key: l.key, gen: l.gen })),
   };
   return JSON.stringify(v.kind === "replica" ? { ...envelope, copy: v.copy } : { ...envelope, text: v.text });
+}
+
+/// The stored copy `raw` with `at` as the time it was written and nothing else changed, or null when `raw` holds no JSON object that names such a time. The value is rebuilt from what `raw` parses to, never from what this version reads of it, so a field this version does not know is kept.
+export function restampCopy(raw: string, at: number): string | null {
+  const o = parseJson(raw);
+  if (!isRecord(o) || !Object.hasOwn(o, "writtenAt")) return null;
+  return JSON.stringify({ ...o, writtenAt: at });
 }
 
 /// One `getItem`: what it returned, or what it threw.

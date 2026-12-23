@@ -9,7 +9,7 @@ import type { Mirror } from "../state/replica/mirror";
 import type { ReplicaCopy } from "../state/replica/wire";
 import type { FileTab } from "../state/tabs.svelte";
 import type { FakeLockManager } from "./fakeLocks";
-import { openPage, settle, type Page } from "./recoveryHarness";
+import { openPage, settle, type Page, type PageOptions } from "./recoveryHarness";
 import { L1 } from "./replicaPump";
 
 export const PATH = "notes/a.md";
@@ -40,8 +40,8 @@ export async function loadTab(p: Page, content = DISK, id = TAB): Promise<void> 
 }
 
 /// A page of window `client` with replica sync on and one tab of PATH that has loaded `content`: its pump has dialed and waits for the server's hello.
-export async function pumpedPage(manager: FakeLockManager, client: string, content = DISK): Promise<Page> {
-  const p = await openPage(manager, client, { sync: true });
+export async function pumpedPage(manager: FakeLockManager, client: string, content = DISK, options: Pick<PageOptions, "session" | "reload"> = {}): Promise<Page> {
+  const p = await openPage(manager, client, { ...options, sync: true });
   p.harness.resetLayout([p.harness.fileTab({ id: TAB, path: PATH, content: "", saved: "", savedMtime: null, savedMtimeNs: null, loading: true, mode: "source" })]);
   await settle(p);
   await loadTab(p, content);

@@ -25,7 +25,12 @@ import {
   type MobileRecoveryStatePayload,
 } from "./mobileRecovery";
 import { closePreflightSupport, hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
-import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
+import {
+  runBeforeReloadHooks,
+  runPreRecoveryFlushHooks,
+  runReloadKeptPageHooks,
+  unprovedReloadEdits,
+} from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 import { isWindowDiscarded } from "./windowDiscard";
 
@@ -456,7 +461,21 @@ export interface MobileRecoverResult {
   outcome: "recovered" | "tooSoon";
 }
 
-/// Reload the chan window.
+/// Whether a reload took the page: `reloaded` once the page is on its way
+/// out, `stayed` when it is kept (the app kept it, or the library discarded
+/// the window).
+export type ReloadOutcome = "reloaded" | "stayed";
+
+/// The refusal of a reload that would lose edits: the page stays, and the
+/// message says why they could not be kept.
+export class UnkeptEditsError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "UnkeptEditsError";
+  }
+}
+
+/// Reload the chan window, as the person asks for it.
 ///
 /// A page registered for the close preflight leaves the reload to the host:
 /// it invokes `reload_window` and nothing else. The host asks the page
@@ -479,26 +498,69 @@ export interface MobileRecoverResult {
 /// storage. An app whose vocabulary lacks the preflight is older than it, and
 /// a failed IPC there falls back to `window.location.reload()`. An app with
 /// the preflight asks the page before it reloads, so its refusal keeps the
-/// page, which rejects with the reason, and a stay resolves; neither is
-/// followed by a browser reload. A vocabulary that cannot be read says
-/// neither, so the page is treated as one whose standing is unknown: nothing
-/// runs and the reload rejects with why, and the next reload reads the
-/// vocabulary again. A browser runs the departure hooks and reloads itself.
+/// page, which rejects with the reason after the kept-page hooks ran, and a
+/// stay resolves after them too; neither is followed by a browser reload. A
+/// vocabulary that cannot be read says neither, so the page is treated as
+/// one whose standing is unknown: nothing runs and the reload rejects with
+/// why, and the next reload reads the vocabulary again. A browser runs the
+/// departure hooks and reloads itself.
+///
+/// Where the page runs its own departure hooks, nothing proves the open
+/// tabs' edits kept: the person chose to leave now, as with the browser's
+/// own reload. A reload nobody chose goes through
+/// `reloadWindowKeepingEdits()`.
 export async function reloadWindow(): Promise<void> {
-  if (isWindowDiscarded()) return;
+  await leaveByReload(false);
+}
+
+/// Reload the chan window for the app's own reasons (a restarted server, a
+/// resumed session, imported metadata), by the paths of `reloadWindow()`,
+/// and answer whether the page went.
+///
+/// Nobody chose this moment to leave, so it may not cost a tab its text.
+/// Where the page runs its own departure hooks (a browser, or an app the
+/// page is not registered with), every open tab that needs a recovery copy
+/// has one proved after those hooks, or the page stays: the kept-page hooks
+/// run and the reload rejects with an `UnkeptEditsError` naming the reason.
+/// An older app whose reload fails is asked across an await, so the browser
+/// reload that follows runs the hooks and the proof once more. A registered
+/// page's host asks for that proof itself before it reloads.
+export function reloadWindowKeepingEdits(): Promise<ReloadOutcome> {
+  return leaveByReload(true);
+}
+
+/// What `reload_window` answered: an app with the leave outcome says when it
+/// kept the page, and the unit answer of an older app is a reload.
+function reloadOutcome(answer: unknown): ReloadOutcome {
+  return decodeLeaveOutcome(answer)?.outcome === "stayed_on_page" ? "stayed" : "reloaded";
+}
+
+/// The page's own departure: the departure hooks, then, when the reload may
+/// lose no edit, the proof that none is lost. An unproved edit keeps the
+/// page, with what the hooks wrote for the next page load taken back.
+function departForReload(requireKeptEdits: boolean): void {
+  runBeforeReloadHooks();
+  if (!requireKeptEdits) return;
+  const reason = unprovedReloadEdits();
+  if (reason === null) return;
+  runReloadKeptPageHooks();
+  throw new UnkeptEditsError(reason);
+}
+
+async function leaveByReload(requireKeptEdits: boolean): Promise<ReloadOutcome> {
+  if (isWindowDiscarded()) return "stayed";
   if (isTauriDesktop()) {
     if (preflightStanding === "indeterminate") throw unconfirmedReload();
     if (preflightStanding === "registered") {
       try {
-        await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
+        return reloadOutcome(await tauriInvoke("reload_window", { tokenStored: hasStoredToken() }));
       } catch (err) {
-        if (isWindowDiscarded()) return;
+        if (isWindowDiscarded()) return "stayed";
         throw err instanceof Error ? err : new Error(errorText(err));
       }
-      return;
     }
     const vocab = peekHostVocabulary() ?? (await hostVocabulary());
-    if (isWindowDiscarded()) return;
+    if (isWindowDiscarded()) return "stayed";
     const support = closePreflightSupport(vocab);
     if (support === "unknown") throw unconfirmedReload();
     if (vocab?.has("mobile_recover_connection")) {
@@ -506,32 +568,47 @@ export async function reloadWindow(): Promise<void> {
       try {
         await tauriInvoke<MobileRecoverResult | void>("mobile_recover_connection");
       } catch (err) {
-        if (isWindowDiscarded()) return;
+        if (isWindowDiscarded()) return "stayed";
         console.warn("reloadWindow: mobile_recover_connection IPC failed", err);
         throw err instanceof Error ? err : new Error(errorText(err));
       }
-      if (isWindowDiscarded()) return;
+      if (isWindowDiscarded()) return "stayed";
     }
-    runBeforeReloadHooks();
+    departForReload(requireKeptEdits);
+    let answer: unknown;
     try {
-      await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
-      return;
+      answer = await tauriInvoke("reload_window", { tokenStored: hasStoredToken() });
     } catch (err) {
-      if (isWindowDiscarded()) return;
+      if (isWindowDiscarded()) return "stayed";
       // An app with the preflight that refused the reload has kept the page,
-      // and a browser reload would leave it without asking.
+      // and a browser reload would leave it without asking. What the
+      // departure hooks wrote for the next page load is taken back.
       if (support === "supported") {
+        runReloadKeptPageHooks();
         throw err instanceof Error ? err : new Error(errorText(err));
       }
       console.warn(
         "reloadWindow: reload_window IPC failed, falling back",
         err,
       );
+      // The proof ran before the app was asked, and an edit made while it
+      // answered is in no copy yet: the reload that takes the app's place
+      // goes through the departure and its proof again.
+      if (requireKeptEdits) departForReload(true);
+      window.location.reload();
+      return "reloaded";
     }
-  } else {
-    runBeforeReloadHooks();
+    // An app that kept the page answers so instead of refusing: the page
+    // holds everything it reserved for a next load that is not coming.
+    if (reloadOutcome(answer) === "stayed") {
+      runReloadKeptPageHooks();
+      return "stayed";
+    }
+    return "reloaded";
   }
+  departForReload(requireKeptEdits);
   window.location.reload();
+  return "reloaded";
 }
 
 /// Open another window for the invoking desktop window's connection.

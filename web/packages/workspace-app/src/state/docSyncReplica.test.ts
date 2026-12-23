@@ -25,6 +25,7 @@ import {
   answer,
   blank,
   docSockets,
+  type DocSocket,
   goLive,
   installDocSockets,
   L1,
@@ -44,6 +45,7 @@ import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { WAKE_COALESCE_MS } from "../wakeGap";
 import type { Mirror } from "./replica/mirror";
+import { WS_RETRY_MIN_MS } from "./replica/pump";
 import { queueOf } from "./replica/replica";
 import { onWatchEvent } from "./store.svelte";
 import { hubHoldsText, pumpFor, replicaReading, resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
@@ -76,6 +78,13 @@ const OTHER = "other-tab";
 
 let notes: string[] = [];
 let views: EditorView[] = [];
+/// The latest clock any test here reached.
+let clockHigh = 0;
+
+/// The shared wake detector outlives each test and drops a wake within WAKE_COALESCE_MS of the one before, which may be an earlier test's at nearly the same clock: a test of wakes starts its clock past every earlier test's, as one page's clock only runs forward.
+function clockPastEarlierWakes(): void {
+  vi.setSystemTime(Math.max(Date.now(), clockHigh + WAKE_COALESCE_MS + 1));
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -86,6 +95,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  clockHigh = Math.max(clockHigh, Date.now());
   for (const view of views.splice(0)) view.destroy();
   if (confirmState.open) resolveConfirm(false);
   lowerCloseBarrier("op-test");
@@ -653,6 +663,8 @@ describe("Reload from disk of a pumped tab", () => {
 });
 
 describe("a wake", () => {
+  beforeEach(clockPastEarlierWakes);
+
   test("a return online attaches every pump again; a short hidden spell does not", async () => {
     resetLayout([blank(TAB)]);
     await pumped();
@@ -688,5 +700,144 @@ describe("a wake", () => {
 
     expect({ taken, sockets: docSockets.length, closed: before.map((s) => s.closed), paths: docSockets.slice(2).map((s) => s.param("path")).sort() })
       .toEqual({ taken: true, sockets: 4, closed: [true, true], paths: ["notes/a.md", "notes/b.md"] });
+  });
+
+  test("a return to visible attaches every pump again after a hidden spell of 4000 ms, and not after one of 3999 ms", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    const first = lastDocSocket();
+    // A hidden page's timers may not run, so only the wall clock moves across a spell: the return to visible is its one wake. The second spell's own length puts its wake past the window that coalesces it with the first.
+    let state: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    const spell = (ms: number) => {
+      state = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.setSystemTime(Date.now() + ms);
+      state = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      return { sockets: docSockets.length, firstClosed: first.closed };
+    };
+    let spells: Array<ReturnType<typeof spell>>;
+    try {
+      spells = [spell(3999), spell(4000)];
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+
+    expect(spells).toEqual([{ sockets: 1, firstClosed: false }, { sockets: 2, firstClosed: true }]);
+  });
+});
+
+describe("a thaw from a Page Lifecycle freeze", () => {
+  beforeEach(clockPastEarlierWakes);
+
+  /// Two pumped tabs of two paths, each with a live socket.
+  async function twoLive(): Promise<DocSocket[]> {
+    resetLayout([blank(TAB), blank(OTHER, "notes/b.md")]);
+    await load(TAB, "hello\n");
+    await load(OTHER, "other\n");
+    expect([pumpFor(TAB) !== undefined, pumpFor(OTHER) !== undefined], "each load bound a pump").toEqual([true, true]);
+    for (const s of docSockets) goLive(s);
+    return [...docSockets];
+  }
+
+  /// The browser freezes the page for `ms`: every socket still open once the page's `freeze` listeners ran is ended there, and returned, its close yet to be delivered. A frozen page runs no timers, so only the wall clock moves.
+  function freezeFor(ms: number): DocSocket[] {
+    document.dispatchEvent(new Event("freeze"));
+    const ended = docSockets.filter((s) => !s.closed);
+    vi.setSystemTime(Date.now() + ms);
+    return ended;
+  }
+
+  /// The browser delivers the close of sockets it ended (1001, going away).
+  function browserCloses(sockets: DocSocket[]): void {
+    for (const s of sockets) s.onclose?.({ code: 1001 });
+  }
+
+  // Nothing here advances a timer, so the sockets read are the ones the thaw dialed in its own turn, and neither the socket's backoff nor the wall-clock probe can have dialed one.
+  test.each([
+    [5000, "before"],
+    [5000, "after"],
+    [3000, "before"],
+    [3000, "after"],
+  ] as const)("after a freeze of %i ms attaches every pump again at once, with the browser's close of the old socket delivered %s the thaw", async (ms, closeAt) => {
+    const live = await twoLive();
+    const ended = freezeFor(ms);
+    if (closeAt === "before") browserCloses(ended);
+    const atThaw = docSockets.length;
+
+    document.dispatchEvent(new Event("resume"));
+    await turns();
+    const dialed = docSockets.slice(atThaw);
+    const atOnce = { paths: dialed.map((s) => s.param("path")).sort(), open: dialed.map((s) => !s.closed), oldClosed: live.map((s) => s.closed) };
+    if (closeAt === "after") browserCloses(ended);
+    await turns();
+
+    expect({ atOnce, afterClose: { sockets: docSockets.length - atThaw, open: dialed.map((s) => !s.closed) } }).toEqual({
+      atOnce: { paths: ["notes/a.md", "notes/b.md"], open: [true, true], oldClosed: [true, true] },
+      afterClose: { sockets: 2, open: [true, true] },
+    });
+  });
+
+  // The freeze is 3 s, so the wall-clock probe's sample gap stays at most 5 s, within its 6 s threshold, through the advance below: only a backoff a close armed could dial in it.
+  test.each(["before", "after"] as const)("a close delivered %s the thaw neither ends the socket the thaw dialed nor dials again once the socket's backoff would have run", async (closeAt) => {
+    await twoLive();
+    const ended = freezeFor(3000);
+    if (closeAt === "before") browserCloses(ended);
+    const atThaw = docSockets.length;
+
+    document.dispatchEvent(new Event("resume"));
+    await turns();
+    const atOnce = docSockets.length - atThaw;
+    if (closeAt === "after") browserCloses(ended);
+    await vi.advanceTimersByTimeAsync(2 * WS_RETRY_MIN_MS);
+    const dialed = docSockets.slice(atThaw);
+    for (const s of dialed) goLive(s);
+    await edit("hello!\n");
+
+    expect({
+      atOnce,
+      later: dialed.length,
+      open: dialed.map((s) => !s.closed),
+      pushes: Object.fromEntries(dialed.map((s) => [s.param("path"), s.pushes().length])),
+    }).toEqual({ atOnce: 2, later: 2, open: [true, true], pushes: { "notes/a.md": 1, "notes/b.md": 0 } });
+  });
+
+  // The browser may end the sockets as the page thaws, however briefly the page was hidden before the freeze.
+  test("attaches every pump again at once after a hidden spell shorter than the socket's silence", async () => {
+    const live = await twoLive();
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    let dialed: DocSocket[];
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.setSystemTime(Date.now() + 1000);
+      const ended = freezeFor(1000);
+      const atThaw = docSockets.length;
+      document.dispatchEvent(new Event("resume"));
+      await turns();
+      dialed = docSockets.slice(atThaw);
+      browserCloses(ended);
+      await turns();
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+
+    expect({ paths: dialed.map((s) => s.param("path")).sort(), open: dialed.map((s) => !s.closed), oldClosed: live.map((s) => s.closed) })
+      .toEqual({ paths: ["notes/a.md", "notes/b.md"], open: [true, true], oldClosed: [true, true] });
+  });
+
+  // The barrier's hold, not the thaw, decides when a held pump dials.
+  test("while a close's barrier holds the pump, dials nothing until the barrier is down", async () => {
+    resetLayout([blank(TAB)]);
+    await pumped();
+    raiseCloseBarrier("op-test", { kind: "page" });
+    browserCloses(freezeFor(5000));
+
+    document.dispatchEvent(new Event("resume"));
+    await turns();
+    const held = docSockets.length;
+    lowerCloseBarrier("op-test");
+
+    expect({ held, lowered: docSockets.length }).toEqual({ held: 1, lowered: 2 });
   });
 });

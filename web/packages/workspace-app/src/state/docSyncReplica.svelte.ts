@@ -196,7 +196,7 @@ let watching = false;
 /// When the page last went hidden, while it has not been woken since.
 let hiddenAt: number | null = null;
 
-/// Every bound pump is woken on a resume, a persisted pageshow or a return online, and follows its holds at every raise and lower of a close's barrier. Set up with the first pump, so a page that never has one listens to nothing.
+/// Every bound pump is woken on a return from hidden, a thaw from a freeze, a persisted pageshow or a return online, and follows its holds at every raise and lower of a close's barrier. Set up with the first pump, so a page that never has one listens to nothing.
 function watchOnce(): void {
   if (watching) return;
   watching = true;
@@ -205,11 +205,13 @@ function watchOnce(): void {
       if (document.visibilityState === "hidden") hiddenAt ??= Date.now();
     });
   }
-  installResumeWakeListeners(() => {
+  installResumeWakeListeners((reason) => {
     // A wake with no hidden spell before it is a wall-clock jump or a return online, after which a socket may be dead with no close heard.
     const gapMs = hiddenAt === null ? SILENCE_MS : Date.now() - hiddenAt;
     hiddenAt = null;
-    for (const { pump } of boundPumps()) pump.wake({ gapMs, suspended: false });
+    // A frozen page heard nothing, and the browser may end its sockets as it thaws (Chrome closes them then), so a thaw attaches every pump again at once, past the socket's backoff, however short the freeze. The dial still waits for the page's names, which the freeze put in doubt until the wake check settles it.
+    const wake = reason === "resume" ? { gapMs: 0, suspended: true } : { gapMs, suspended: false };
+    for (const { pump } of boundPumps()) pump.wake(wake);
   });
   onMobileTransportReplaced(() => {
     for (const { pump } of boundPumps()) pump.wake({ gapMs: 0, suspended: true });

@@ -59,6 +59,7 @@ import {
 } from "./survey.svelte";
 import { applySessionRoster, isFollower, sessionState, showHandover, type SessionParticipant } from "./session.svelte";
 import { replicaRosterChanged } from "./docSyncReplica.svelte";
+import { needsCopy } from "./recoveryCopies.svelte";
 import { refreshExtensions } from "./extensions.svelte";
 import { sceneSyncRosterChanged } from "./sceneSync.svelte";
 import { clearWindowHidden, isWindowEnded, markWindowClosed, markWindowClosePending, markWindowDiscarded, markWindowHidden } from "./windowLifecycle.svelte";
@@ -160,9 +161,11 @@ import {
   isManagedNativeCloseSurface,
   supportsNativeWindowClose,
   openReverseTunnel,
+  reloadWindowKeepingEdits,
   requestCloseWindow,
   runDesktopDownload,
   runDesktopUpload,
+  UnkeptEditsError,
   writeClipboardText,
 } from "../api/desktop";
 import { retainedTerminalLayout } from "./nativeTerminalLayout";
@@ -3016,8 +3019,8 @@ async function healthInstanceWithRetry(): Promise<string | undefined> {
 /// blip; nothing to do. Different id = the process restarted: its PTYs
 /// and in-memory state are gone, and without a reload the window sits
 /// on a stale view with stuck terminals until a manual Cmd+R -- the
-/// reload is that Cmd+R, automated. Health answers on every tenant
-/// (terminal-only included), so the check applies everywhere.
+/// reload is that Cmd+R, automated (`reloadForRestart`). Health answers on
+/// every tenant (terminal-only included), so the check applies everywhere.
 /// Best-effort: a read that still fails after the bounded retry waits
 /// for the next reconnect or show.
 async function checkServerInstance(): Promise<void> {
@@ -3030,16 +3033,126 @@ async function checkServerInstance(): Promise<void> {
       serverInstance = instance;
       return;
     }
-    if (serverInstance !== instance) {
-      // A discard's cover is terminal, while a hidden page checks again when
-      // shown. A reload boots the page without its cover: an empty layout for
-      // a discard, the saved layout for a record that is still hidden.
-      if (isWindowEnded() || windowDiscardedByLibrary) return;
-      window.location.reload();
+    if (serverInstance === instance) {
+      // The process this page booted on answers again, so nothing it held
+      // is gone and a reload waiting for a restart has no cause.
+      endRestartReload();
+      return;
     }
+    // A discard's cover is terminal, while a hidden page checks again when
+    // shown. A reload boots the page without its cover: an empty layout for
+    // a discard, the saved layout for a record that is still hidden.
+    if (isWindowEnded() || windowDiscardedByLibrary) return;
+    reloadForRestart();
   } catch {
     // No health answer (workspace-less tenant or persistent failure):
     // try again on the next reconnect or show.
+  }
+}
+
+/// How long a restart's reload waits for the open tabs to hand their
+/// unconfirmed edits to the new process, from the first health read that saw
+/// it. The bound keeps a tab that cannot settle from holding a stale window,
+/// with its stuck terminals, open indefinitely.
+const RESTART_RELOAD_WAIT_MS = 10_000;
+
+/// A reload a server restart asked for.
+interface RestartReload {
+  /// Ends the wait: its deadline and its watch of the tabs and the window.
+  /// Null once the reload runs for it, until the page goes or stays.
+  stop: (() => void) | null;
+}
+
+/// The restart reload under way, from the first health read that saw a new
+/// process until the page reloads, stays or stops waiting. One at a time: a
+/// reconnect or show meanwhile neither starts another nor moves its deadline.
+let restartReload: RestartReload | null = null;
+
+/// Whether an open file tab may hold text no other place keeps (`needsCopy`):
+/// edits the server has not confirmed, a save in flight, input the editor has
+/// not read. Read reactively.
+function tabsHoldUnconfirmedText(): boolean {
+  return openFileTabs().some(needsCopy);
+}
+
+/// Ends the restart reload's wait, if one waits, without a reload.
+function endRestartReload(): void {
+  const pending = restartReload;
+  restartReload = null;
+  pending?.stop?.();
+}
+
+/// Reload for a server restart, unless such a reload is already under way.
+/// An open tab's unconfirmed edits hold it back: the tab's live session
+/// reattaches to the new process and delivers them, while a reload hands them
+/// to a recovery copy that another window showing the same file can claim
+/// first. The reload runs once no tab holds such text, or at the deadline
+/// from this first observation; the wait ends with no reload when the window
+/// ends or the old process answers again.
+function reloadForRestart(): void {
+  if (restartReload !== null) return;
+  const pending: RestartReload = { stop: () => {} };
+  restartReload = pending;
+  if (!tabsHoldUnconfirmedText()) {
+    void runRestartReload(pending);
+    return;
+  }
+  const deadline = setTimeout(() => void runRestartReload(pending), RESTART_RELOAD_WAIT_MS);
+  const stopWatch = $effect.root(() => {
+    $effect(() => {
+      const ended = isWindowEnded();
+      const settled = !ended && !tabsHoldUnconfirmedText();
+      if (!ended && !settled) return;
+      // Either outcome ends this effect's root, which must not happen while
+      // the effect runs, so the outcome runs once it returns.
+      queueMicrotask(() => {
+        if (restartReload !== pending) return;
+        if (ended) {
+          endRestartReload();
+          return;
+        }
+        // An edit made since the effect read the tabs holds the reload back
+        // again: the watch and its deadline stand as they were.
+        if (tabsHoldUnconfirmedText()) return;
+        void runRestartReload(pending);
+      });
+    });
+  });
+  pending.stop = () => {
+    clearTimeout(deadline);
+    stopWatch();
+  };
+}
+
+/// Runs a restart's reload through `reloadWindowKeepingEdits()`, so the
+/// departure hooks keep each tab's copy, a desktop or phone app is asked
+/// first, and the end of the wait alone never costs a tab its text. A page
+/// that stays (the app refused, its standing is unknown, it kept the page,
+/// or a tab's edits could not be kept) keeps the instance it booted on and
+/// lets the reload go, so the next reconnect or show checks again.
+async function runRestartReload(pending: RestartReload): Promise<void> {
+  if (restartReload !== pending || pending.stop === null) return;
+  pending.stop();
+  pending.stop = null;
+  // The window may have ended in the same turn as the deadline, before the
+  // watch heard of it.
+  if (isWindowEnded() || windowDiscardedByLibrary) {
+    restartReload = null;
+    return;
+  }
+  try {
+    await reloadWindowKeepingEdits();
+  } catch (err) {
+    console.warn("[chan] reload for a restarted server did not happen:", err);
+    // The window stays on the old process's view, its terminals stuck, and
+    // nothing else on the page says what holds it there.
+    if (err instanceof UnkeptEditsError) {
+      ui.status = `the server restarted, but this window was not reloaded: ${err.message}`;
+      ui.statusKind = "persistent";
+      ui.statusAction = null;
+    }
+  } finally {
+    if (restartReload === pending) restartReload = null;
   }
 }
 
@@ -5249,6 +5362,7 @@ export function teardown(): void {
   rootRetryWake = null;
   rootReconciliation = null;
   rootReconcileRerun = false;
+  endRestartReload();
   stopIndexStatusPoller();
 }
 
