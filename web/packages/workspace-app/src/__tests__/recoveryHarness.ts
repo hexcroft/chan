@@ -95,11 +95,12 @@ export interface LockRecord {
 /// the way a broken manager does (a throw, a rejected promise). `late`
 /// holds back the page's callback of a granted request whose name it
 /// matches until its promise settles, as a browser that runs the grant's
-/// task after other tasks of the page.
+/// task after other tasks of the page; `until` may answer a promise of its
+/// own for each name, so a test lets the grants go one at a time.
 export interface LockFaults {
   request: "ok" | "throw";
   query: "ok" | "reject";
-  late: { names: (name: string) => boolean; until: Promise<void> } | null;
+  late: { names: (name: string) => boolean; until: Promise<void> | ((name: string) => Promise<void>) } | null;
 }
 
 function recordingClient(inner: FakeLockClient, record: LockRecord, faults: LockFaults): FakeLockClient {
@@ -110,7 +111,7 @@ function recordingClient(inner: FakeLockClient, record: LockRecord, faults: Lock
     if (faults.request === "throw") throw new DOMException("the lock manager is gone", "InvalidStateError");
     const late = faults.late;
     const run = late && late.names(name)
-      ? (lock: Lock | null) => (lock === null ? callback(lock) : late.until.then(() => callback(lock)))
+      ? (lock: Lock | null) => (lock === null ? callback(lock) : (typeof late.until === "function" ? late.until(name) : late.until).then(() => callback(lock)))
       : callback;
     return inner.request(name, options, run as LockGrantedCallback<unknown>);
   }) as LockManager["request"];

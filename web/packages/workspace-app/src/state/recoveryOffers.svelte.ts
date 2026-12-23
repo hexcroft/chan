@@ -989,6 +989,8 @@ interface Taken {
   readonly writtenAt: number;
 }
 
+/// The grants a sweep's takes brought that the sweep has not acted on yet, by claim: it acts on none before every take of its batch has answered, and a page told meanwhile that it may sleep gives each back unread.
+const sweepGrants = new Map<Claim, Hold>();
 /// Each path's running loads, in the order they began.
 const slotsOf = new Map<string, SlotState[]>();
 const slotStates = new Map<LoadSlot, SlotState>();
@@ -1094,7 +1096,7 @@ export type SweepEnd = "resumed" | "offered" | "none" | "ended";
 
 /// The sweep of a pumped load's path, run once its hub is installed and before its pump dials; it answers once both of its passes are done. Sweeps of one path run in turn. It waits on no lock: every take is `ifAvailable`, and an answer slow to come counts as a refusal. After each await and before its one install it checks that the load still stands. A page without Web Locks, in doubt, or whose offers are not installed resumes nothing; its copies are offered once the tab shows its text.
 ///
-/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused, as does an id granted once the page is in doubt. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
+/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused, as does an id granted once the page is in doubt or given back when a doubt was armed before the last take answered. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
 export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
   const state = slotStates.get(s.slot);
   if (state === undefined || state.phase !== "reading") return s.current() ? "none" : "ended";
@@ -1182,18 +1184,14 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
   const answers = await Promise.all(asked.map((a) => a.answer));
   const refused: Claim[] = [];
   asked.forEach(({ claim }, i) => {
-    const hold = answers[i];
+    // A grant the page gave back when a doubt was armed since is none: the name may be another window's now.
+    const hold = sweepGrants.get(claim) === answers[i] ? answers[i] : null;
+    sweepGrants.delete(claim);
     if (claim.ended) {
       hold?.release();
       return;
     }
     if (!hold) {
-      refused.push(claim);
-      return;
-    }
-    // A grant that reaches the page in doubt goes back untouched, as any other does (`granted`).
-    if (doubtArmed()) {
-      hold.release();
       refused.push(claim);
       return;
     }
@@ -1272,7 +1270,7 @@ function reservedFor(key: string): boolean {
   return false;
 }
 
-/// Asks for the claim's id once, `ifAvailable`, and answers its hold, or null when the name was refused or no answer came within `IMMEDIATE_TAKE_MS`; an answer that comes later is then the claim's, as a waiting claim's grant is.
+/// Asks for the claim's id once, `ifAvailable`, and answers its hold, or null when the name was refused or no answer came within `IMMEDIATE_TAKE_MS`; an answer that comes later is then the claim's, as a waiting claim's grant is. A grant that reaches the page in doubt goes back here, untouched, and answers null: the sweep waits for its other takes before it acts on any, and a page asleep meanwhile would keep the id from every window. A grant answered is the sweep's to act on (`sweepGrants`).
 function takeNow(claim: Claim): Promise<Hold | null> {
   const locks = pageLockManager();
   if (locks === null) return Promise.resolve(null);
@@ -1288,6 +1286,12 @@ function takeNow(claim: Claim): Promise<Hold | null> {
       clearTimeout(timer);
       if (!counted) {
         if (claim.take === asking) claim.take = null;
+        if (hold !== null && doubtArmed()) {
+          hold.release();
+          resolve(null);
+          return;
+        }
+        if (hold !== null) sweepGrants.set(claim, hold);
         resolve(hold);
         return;
       }
@@ -1385,6 +1389,9 @@ export function installRecoveryOffers(): () => void {
         }
         for (const asking of probes.values()) asking.abort();
         probes.clear();
+        // A grant a sweep still waits to act on is held by nothing the page has read: it goes back as a request does.
+        for (const hold of sweepGrants.values()) hold.release();
+        sweepGrants.clear();
         return;
       }
       if (event === "doubt-ended") {

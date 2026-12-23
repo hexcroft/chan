@@ -146,6 +146,24 @@ async function reopenTab(p: Page): Promise<void> {
   await settle(p);
 }
 
+/// Holds back the page's callback of each grant of one of `ids`' copy locks until the test lets that id go, by the function it answers under the id.
+function gate(p: Page, ids: string[]): Record<string, () => void> {
+  const open: Record<string, () => void> = {};
+  const until = new Map(ids.map((id) => [name(id), new Promise<void>((resolve) => (open[id] = resolve))]));
+  p.faults.late = { names: (n) => until.has(n), until: (n) => until.get(n)! };
+  return open;
+}
+
+/// Starts the load of the page's one tab of PATH and answers once the page has asked for what the load's sweep asks for; `ended` settles when the load ends.
+async function startLoad(p: Page): Promise<{ ended: Promise<unknown> }> {
+  p.harness.resetLayout([unloadedTab(p)]);
+  await settle(p);
+  vi.spyOn(p.client.api, "readStream").mockResolvedValue(fileAnswer(DISK));
+  const ended = p.tabs.reloadTabFromDisk(TAB);
+  await settle(p);
+  return { ended };
+}
+
 /// The two ways a browser tells a page it may be put to sleep, each with its wake.
 const SLEEPS = [
   { how: "kept by the browser at a pagehide", sleep: (p: Page) => pagehide(p, true), wake: (p: Page) => pageshow(p, true) },
@@ -541,6 +559,69 @@ describe("a window showing the same file that may be asleep", () => {
     });
   });
 
+  // The load asks for every copy of its path at once and acts on none before each request is answered, so one answer may wait on another across the page's sleep.
+  for (const when of ["after", "before"] as const) {
+    test(`whose load is granted the writer's reserved copy ${when} it is told it may sleep, its request for another copy still unanswered, gives the writer's id back at once and unread: the writer's next page resumes the copy inside the grace`, async () => {
+      const a = await writer("a", "A");
+      const names = { [a.id]: "a-old" };
+      plantReplica({ path: PATH, id: "n", copy: queuedCopy("n"), lineage: [{ id: "n", upTo: 1 }] });
+      await appReload(manager, a.page);
+      const b = await openPage(manager, "b", { sync: true });
+      const open = gate(b, [a.id, "n"]);
+      const loading = await startLoad(b);
+      const asked = { writer: manager.holder(name(a.id)), other: manager.holder(name("n")) };
+      if (when === "before") {
+        open[a.id]!();
+        await settle(b);
+      }
+      pagehide(b, true);
+      if (when === "after") open[a.id]!();
+      await settle(b);
+      const asleep = { armed: b.copies.doubtArmed(), writer: manager.holder(name(a.id)), other: manager.holder(name("n")), reserved: reservationKeys() };
+      const a2 = await successor("a2", a.page);
+      const recovered = { text: hubOf(a2).text(), queue: queueOf(a2, names), writer: manager.holder(name(a.id)), reserved: reservationKeys() };
+      open.n!();
+      await loading.ended;
+      await settle(b);
+      pageshow(b, true);
+      await settleAll(b, a2);
+
+      expect({ asked, asleep, recovered, woken: { armed: b.copies.doubtArmed(), text: hubOf(b).text(), offers: offered(b), writer: manager.holder(name(a.id)) } }).toEqual({
+        asked: { writer: "b", other: "b" },
+        asleep: { armed: true, writer: null, other: "b", reserved: [reservationKey(a.id)] },
+        recovered: { text: `A${DISK}`, queue: ["a-old:1"], writer: "a2", reserved: [] },
+        woken: { armed: false, text: DISK, offers: [], writer: "a2" },
+      });
+    });
+  }
+
+  test("told it may sleep and woken again while its load's request for a second copy is unanswered, has given the first copy's id back, acts on no grant it gave back, and offers each copy only under a grant it holds", async () => {
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "one\n", writtenAt: Date.now() });
+    plantText({ path: PATH, id: "x2", keyGen: null, text: "two\n", writtenAt: Date.now() - 1_000 });
+    const b = await openPage(manager, "b", { sync: true });
+    const open = gate(b, ["x2"]);
+    const loading = await startLoad(b);
+    const asked = [manager.holder(name("x1")), manager.holder(name("x2"))];
+    pagehide(b, true);
+    await settle(b);
+    const asleep = [manager.holder(name("x1")), manager.holder(name("x2"))];
+    pageshow(b, true);
+    await settle(b);
+    const woken = { armed: b.copies.doubtArmed(), holders: [manager.holder(name("x1")), manager.holder(name("x2"))] };
+    open.x2!();
+    await loading.ended;
+    await settle(b);
+
+    expect({ asked, asleep, woken, offers: offered(b), holders: [manager.holder(name("x1")), manager.holder(name("x2"))] }).toEqual({
+      asked: ["b", "b"],
+      asleep: [null, "b"],
+      woken: { armed: false, holders: [null, "b"] },
+      // The copy the load's sweep was granted is the tab's own; the one it asks for again comes after.
+      offers: ["claim:two\n", "claim:one\n"],
+      holders: ["b", "b"],
+    });
+  });
+
   // Control: an id the page held before it slept stays its own through the sleep, with the offer it shows.
   test("keeps the id of a copy it already offered, and the offer, through its sleep", async () => {
     const a = await writer("a", "A");
@@ -632,6 +713,63 @@ describe("a reservation another window left", () => {
 
     const waited = { text: DISK, offers: [], reserved: [reservationKey(a.id)] };
     expect(seen).toEqual([waited, waited, { text: `A${DISK}`, offers: [], reserved: [] }]);
+  });
+
+  test("that had one second left when the page first read it is waited on for what is left of that second by a tab closed and opened again meanwhile, the wall clock set back an hour", async () => {
+    // The clock no one sets moves with the timers here, as a browser's does.
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: [...CLOCKS, "performance"] });
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    localStorage.setItem(reservationKey("x"), JSON.stringify({ format: 1, reload: "w", until: Date.now() + 1_000 }));
+    const b = await pumpedPage(manager, "b");
+    const seen: Array<{ asks: number; offers: string[]; reserved: string[] }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, "x"), offers: offered(b), reserved: reservationKeys() });
+    };
+    await look();
+    vi.setSystemTime(Date.now() - 3_600_000);
+    vi.advanceTimersByTime(400);
+    await closeTab(b);
+    await reopenTab(b);
+    await look();
+    vi.advanceTimersByTime(599);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    const reserved = [reservationKey("x")];
+    expect(seen).toEqual([
+      { asks: 1, offers: [], reserved },
+      { asks: 2, offers: [], reserved },
+      { asks: 2, offers: [], reserved },
+      { asks: 3, offers: ["claim:theirs\n"], reserved: [] },
+    ]);
+  });
+
+  // Control: the wait first given ends the value here by a timer of that length, so it ends then even where the clock no one sets has not moved.
+  test("that had one second left when the page first read it is waited on for that second and no longer, the wall clock set back an hour meanwhile", async () => {
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    localStorage.setItem(reservationKey("x"), JSON.stringify({ format: 1, reload: "w", until: Date.now() + 1_000 }));
+    const b = await pumpedPage(manager, "b");
+    const seen: Array<{ asks: number; offers: string[]; reserved: string[] }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, "x"), offers: offered(b), reserved: reservationKeys() });
+    };
+    await look();
+    vi.setSystemTime(Date.now() - 3_600_000);
+    vi.advanceTimersByTime(999);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    const reserved = [reservationKey("x")];
+    expect(seen).toEqual([
+      { asks: 1, offers: [], reserved },
+      { asks: 1, offers: [], reserved },
+      { asks: 2, offers: ["claim:theirs\n"], reserved: [] },
+    ]);
   });
 
   test("that the page has waited out is not waited on again by a tab opened afterwards, whatever either clock reads", async () => {

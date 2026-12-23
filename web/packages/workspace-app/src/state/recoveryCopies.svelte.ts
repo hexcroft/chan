@@ -2244,10 +2244,10 @@ function reloadToken(): string | null {
 
 /// The copy ids this page reserved: a reload that keeps the page takes exactly these back.
 const reloadReserved = new Set<string>();
-/// What the page keeps of another window's reservation it gave an id back for: the bytes read, when it first read them on the clock nothing sets (`performance.now()`), and whether the wait it gave them then has run out, which a timer of its own records.
+/// What the page keeps of another window's reservation it gave an id back for: the bytes read, when the wait it first gave them runs out on the clock nothing sets (`performance.now()`), and whether that wait has run out, which a timer of its own records.
 interface ReloadGrace {
   readonly raw: string;
-  readonly at: number;
+  readonly deadline: number;
   ended: boolean;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -2299,7 +2299,7 @@ export function releaseReloadReservations(): void {
   reloadReserved.clear();
 }
 
-/// What the reload reservation of copy `id` asks of this page, which has just been granted the id's lock: `"own"` when it names the token this window holds, so a load here takes it before any other copy; how long to give the id back for when another window's reservation still stands; null when there is none. A reservation read here is spent: one that is this window's, has run out, or holds nothing `encodeReloadReservation` writes is removed. Another window's is deferred to until the time it names and never longer than one grace from this page's first read of that value. The grace is measured on the clock nothing sets and ends for good once the wait first given has run out, so neither a time far ahead (a damaged value) nor a wall clock set back while the page waits keeps a copy from every window. Other bytes under the id are another reload's reservation, with a grace of its own.
+/// What the reload reservation of copy `id` asks of this page, which has just been granted the id's lock: `"own"` when it names the token this window holds, so a load here takes it before any other copy; how long to give the id back for when another window's reservation still stands; null when there is none. A reservation read here is spent: one that is this window's, has run out, or holds nothing `encodeReloadReservation` writes is removed. Another window's is deferred to until the time it names and never longer than one grace from this page's first read of that value. The wait given at that first read is the whole of the value's grace here: its end is kept on the clock nothing sets, every later read waits for no more than what is left until then, and it ends for good once that wait has run out, so neither a time far ahead (a damaged value) nor a wall clock set back while the page waits keeps a copy from every window. Other bytes under the id are another reload's reservation, with a grace of its own.
 export function takeReloadReservation(id: string, now = Date.now()): "own" | { waitMs: number } | null {
   const key = reloadKey(id);
   const read = readKey(key);
@@ -2318,7 +2318,7 @@ export function takeReloadReservation(id: string, now = Date.now()): "own" | { w
   }
   const seen = reloadDeferred.get(id);
   const grace = seen?.raw === read.raw ? seen : null;
-  const left = grace === null ? RELOAD_GRACE_MS : grace.ended ? 0 : grace.at + RELOAD_GRACE_MS - performance.now();
+  const left = grace === null ? RELOAD_GRACE_MS : grace.ended ? 0 : Math.max(0, grace.deadline - performance.now());
   const waitMs = Math.min(Math.max(0, r.until - now), left);
   if (waitMs <= 0) {
     spend();
@@ -2330,8 +2330,8 @@ export function takeReloadReservation(id: string, now = Date.now()): "own" | { w
   }
   if (grace === null) {
     forgetReloadGrace(id);
-    const first: ReloadGrace = { raw: read.raw, at: performance.now(), ended: false, timer: null };
-    // The wait given now is the whole of this value's grace here: once it has run out the value is ended, whatever either clock reads when the page next looks.
+    const first: ReloadGrace = { raw: read.raw, deadline: performance.now() + waitMs, ended: false, timer: null };
+    // Once the wait given now has run out the value is ended, whatever either clock reads when the page next looks.
     first.timer = setTimeout(() => {
       first.timer = null;
       first.ended = true;
