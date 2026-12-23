@@ -58,7 +58,6 @@ import {
   type SurveyCloseReason,
 } from "./survey.svelte";
 import { applySessionRoster, isFollower, sessionState, showHandover, type SessionParticipant } from "./session.svelte";
-import { docSyncRosterChanged } from "./docSync.svelte";
 import { replicaRosterChanged } from "./docSyncReplica.svelte";
 import { refreshExtensions } from "./extensions.svelte";
 import { sceneSyncRosterChanged } from "./sceneSync.svelte";
@@ -1354,7 +1353,6 @@ export function onWatchEvent(e: unknown): void {
     );
     // Peer caret name flags resolve through this roster; restamp any
     // bound editors so a rename swaps flag text without flashing it.
-    docSyncRosterChanged();
     replicaRosterChanged();
     // Scene collaborator labels resolve through the same roster.
     sceneSyncRosterChanged();

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// The tab module's routes for a tab a hub holds: the person's whole-text writes and the person's strip go through the hub, a load that meets input in progress leaves it, a hub tab never becomes a board, a save as a new draft lets it go, and it takes no live session. A legacy tab beside it takes a save's strip, a conflict's answer and a sibling's save as it always has. Each hub's pump dials a fake document socket behind the transport's factory.
+// The tab module's routes for a tab a hub holds: the person's whole-text writes and the person's strip go through the hub, a load that meets input in progress leaves it, a hub tab never becomes a board, and a save as a new draft lets it go. A legacy tab beside it takes a save's strip, a conflict's answer and a sibling's save as it always has. Each hub's pump dials a fake document socket behind the transport's factory.
 
 import { ChangeSet, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -16,7 +16,6 @@ import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
 import { sourceCaretForRenderedCaret } from "../editor/caret_mapping";
-import { acquireDocSession, isDocSyncEligible, resetDocSyncForTests } from "./docSync.svelte";
 import { resetDraftsForTests } from "./drafts.svelte";
 import { editorToolsPrefs } from "./editorTools.svelte";
 import { setNotifyHandler } from "./notify.svelte";
@@ -56,21 +55,6 @@ const PATH = "notes/a.md";
 let views: EditorView[] = [];
 let notes: string[] = [];
 
-/// A document socket that is never answered: an acquired session dials it
-/// and waits.
-class QuietSocket {
-  readyState = 0;
-  onopen: (() => void) | null = null;
-  onmessage: ((e: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  constructor(readonly url: string) {}
-  send(): void {}
-  close(): void {
-    this.readyState = 3;
-  }
-}
-
 beforeEach(() => {
   notes = [];
   setNotifyHandler((msg) => notes.push(msg));
@@ -82,7 +66,6 @@ afterEach(async () => {
   document.body.innerHTML = "";
   cancelPaneMode();
   dismissConflict();
-  resetDocSyncForTests();
   setSocketFactory(null);
   vi.restoreAllMocks();
   resetTabDocsForTests();
@@ -488,30 +471,5 @@ describe("a save as a new draft", () => {
 
     expect({ doc: tabDocFor(TAB), retired: hub.retired, path: readTab(TAB)!.path, content: readTab(TAB)!.content })
       .toEqual({ doc: "legacy", retired: true, path: fresh, content: "# Draft\n\nwords\n" });
-  });
-});
-
-describe("a hub tab takes no live session", () => {
-  beforeEach(() => {
-    localStorage.setItem("chan.docsync", "1");
-    setSocketFactory((url) => new QuietSocket(url) as unknown as WebSocket);
-  });
-
-  // A load leaves an entry, a hub or "legacy", and a tab with one takes no session. A tab nothing loaded has none: the control that the answer can be yes.
-  test("its eligibility for one is false, as is that of a tab a load left legacy", async () => {
-    resetLayout([blank(TAB), blank(SIB, "notes/b.md"), blank("unloaded-tab", "notes/c.md")]);
-    await install(TAB, "text");
-    await load(SIB, "a\r\nb");
-
-    expect({ hub: isDocSyncEligible(readTab(TAB)!), legacy: isDocSyncEligible(readTab(SIB)!), unloaded: isDocSyncEligible(readTab("unloaded-tab")!) })
-      .toEqual({ hub: false, legacy: false, unloaded: true });
-  });
-
-  test("acquiring one for it answers none", async () => {
-    resetLayout([blank(TAB), blank(SIB, "notes/b.md")]);
-    await install(TAB, "text");
-    await load(SIB, "a\r\nb");
-
-    expect({ hub: acquireDocSession(readTab(TAB)!), legacy: acquireDocSession(readTab(SIB)!) !== null }).toEqual({ hub: null, legacy: true });
   });
 });

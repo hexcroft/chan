@@ -176,12 +176,6 @@
   } from "../state/tabs.svelte";
   import { csvDelimiter, isCsv, isExcalidraw, isJson, isMarkdown } from "../state/fileTypes";
   import {
-    acquireDocSession,
-    isDocSyncEligible,
-    releaseDocSession,
-    type DocSession,
-  } from "../state/docSync.svelte";
-  import {
     acquireSceneSession,
     isSceneSyncEligible,
     releaseSceneSession,
@@ -1102,51 +1096,11 @@
   const slidesSpec = $derived(parseSlidesSpec(tab.content));
   const slideShortcutOS = currentOS();
 
-  /// Live doc-session lifecycle. The effect tracks ONLY the eligibility
-  /// inputs (path, mode, loading, fileMissing via isDocSyncEligible);
-  /// the acquire itself runs untracked so its size-gate read of
-  /// tab.content does not re-fire the effect on every keystroke (which
-  /// would release + reacquire the session and re-mint the editor's
-  /// extension per character). The cleanup release lingers briefly so a
-  /// cross-pane move (a full remount) keeps the socket + shadow. Tab
-  /// close and rename release immediately through the tabs hook instead.
-  /// So does a mounted tab that stops being eligible (a mode with no live
-  /// session, a load, a missing file): a session holds the tab's classic
-  /// save for as long as it lives, and one that is leaving must not hold
-  /// it through the linger, nor outlive a load whose text it never saw.
-  /// The effect also tracks `sessionRetakes`: a resolution that let go of
-  /// the tab's session for a file no session holds leaves the eligibility
-  /// as it was, and the tab takes a session again at once, as after a load.
-  let docSession: DocSession | null = $state(null);
-  $effect(() => {
-    const eligible = isDocSyncEligible(tab);
-    const tabId = tab.id;
-    sessionRetakes(tabId);
-    untrack(() => {
-      docSession = eligible ? acquireDocSession(tab) : null;
-      if (!eligible) releaseDocSession(tabId, { immediate: true });
-    });
-    return () =>
-      untrack(() => {
-        docSession = null;
-        releaseDocSession(tabId);
-      });
-  });
-  /// Live scene-session lifecycle for canvas tabs, the shape of the doc
-  /// effect above: eligibility inputs tracked, the acquire untracked (its
-  /// size gate reads tab.content), release lingering so a cross-pane move
-  /// keeps the socket + shadow. A drawing that stops being eligible (Source
-  /// mode, a load, a missing file) releases at once, as a document does: a
-  /// session left to linger would read the tab as attached while no board
-  /// shows it, and judge a Reload answered meanwhile by the board's edits,
-  /// of which typing in Source makes none. A board that leaves for Source
-  /// with its last stroke's push on the wire, or acked and not yet written,
-  /// still lets the tab go at once, and the push's socket stays for its
-  /// answer or that flush, which the text typed there is saved after
-  /// (`awaitAnswerAfterRelease`). The effect tells sceneSync when the board
-  /// leaves for Source and when it comes back, where text typed there is
-  /// written before the board takes a session. It tracks `sessionRetakes` as
-  /// the doc effect does.
+  /// Live scene-session lifecycle for canvas tabs. The effect tracks only what decides eligibility (`isSceneSyncEligible`: path, mode, loading, a missing file); the acquire runs untracked, since it reads the tab's text for its size gate and must not run the effect again at every stroke, releasing and taking the session each time. The cleanup's release lingers, so a cross-pane move (a full remount) keeps the socket and the shadow; a tab's close and a rename release at once through the tabs hook instead.
+  ///
+  /// A drawing that stops being eligible (Source mode, a load, a missing file) releases at once too: a session left to linger would read the tab as attached while no board shows it, and judge a Reload answered meanwhile by the board's edits, of which typing in Source makes none. A board that leaves for Source with its last stroke's push on the wire, or acked and not yet written, still lets the tab go at once, and the push's socket stays for its answer or that flush, which the text typed there is saved after (`awaitAnswerAfterRelease`). The effect tells sceneSync when the board leaves for Source and when it comes back, where text typed there is written before the board takes a session.
+  ///
+  /// The effect also tracks `sessionRetakes`: a resolution that let go of the tab's session for a file no session holds leaves the eligibility as it was, and the tab takes a session again at once, as after a load.
   let sceneSession: SceneSession | null = $state(null);
   /// The mode the scene effect saw last.
   let sceneModeSeen: string | null = null;
@@ -1168,27 +1122,14 @@
         releaseSceneSession(tabId);
       });
   });
-  /// A classic save that began before source/canvas acquisition owns its
-  /// request until it settles. This effect only fills an empty slot after
-  /// that save; a save on an existing session never releases the session.
+  /// A classic save that began before the board took its session owns its request until it settles. This effect only fills an empty slot after that save; a save on an existing session never releases the session.
   $effect(() => {
     if (isClassicSaveRunning(tab.id)) return;
     untrack(() => {
-      if (docSession === null && isDocSyncEligible(tab)) {
-        docSession = acquireDocSession(tab);
-      }
       if (sceneSession === null && isSceneSyncEligible(tab)) {
         sceneSession = acquireSceneSession(tab);
       }
     });
-  });
-  // A document session builds no edit of a read-only tab's text and sends
-  // nothing of what its editor holds, so it is told when the tab can be
-  // written again: what it held back goes then, with no other event to pump
-  // it.
-  $effect(() => {
-    const session = docSession;
-    if (session && !tabSendsNothing(tab)) untrack(() => session.tabTurnedWritable());
   });
   // A read-only tab pushes nothing, so its scene session is told when the
   // tab turns read only and drops an appState claim no push can then end.
@@ -1240,25 +1181,7 @@
       }
     }),
   ];
-  /// Per-editor-mount collab + presence extension bundle, minted ONCE
-  /// per (session, mode) and memoized. session.extension() mints a fresh
-  /// compartment + ViewPlugin every call, and the ViewPlugin's
-  /// constructor drives bindView -> tryAttach -> dispatch; returning a
-  /// fresh bundle on every derived recompute would reconstruct the
-  /// plugin on each attach-driven state write and storm microtasks. A
-  /// stable reference per (session, mode) means the editors'
-  /// extraExtensions compartment only reconfigures on a real change (new
-  /// session, or a mode toggle that mounts a fresh editor - the toggle
-  /// is where collab genuinely needs a fresh compartment).
-  let docExtCache: { key: string; ext: Extension[] } | null = null;
-  const docExtensions = $derived.by((): Extension[] => {
-    const key = docSession ? `${docSession.token}:${tab.mode}` : "none";
-    if (docExtCache?.key === key) return docExtCache.ext;
-    const ext = docSession ? [...outlineTracking, docSession.extension()] : outlineTracking;
-    docExtCache = { key, ext };
-    return ext;
-  });
-  /// A hub editor's bundle, one per (hub, mode), as above: a new array would have the mounted editor reconfigure its compartment, a dispatch into a view that may be composing or holding input CodeMirror has not read. The hub's presence (its peers' carets, and the tab's own going out) is one value for the hub's life too.
+  /// A hub editor's bundle, minted once per (hub, mode) and kept: a new array would have the mounted editor reconfigure its compartment, a dispatch into a view that may be composing or holding input CodeMirror has not read. The hub's presence (its peers' carets, and the tab's own going out) is one value for the hub's life too. An editor of a tab with no hub takes `outlineTracking` alone, which is one array for the component's life.
   let hubExtCache: { key: string; ext: Extension[] } | null = null;
   const hubExtensions = $derived.by((): Extension[] => {
     if (!hub) return outlineTracking;
@@ -2667,7 +2590,7 @@
                 shown={active}
                 readonly={readOnly}
                 frozen={editorsFrozen}
-                extraExtensions={docExtensions}
+                extraExtensions={outlineTracking}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
                 onLocalEdit={countLocalEdit}
@@ -2794,7 +2717,7 @@
                 path={tab.path}
                 readonly={readOnly}
                 frozen={editorsFrozen}
-                extraExtensions={docExtensions}
+                extraExtensions={outlineTracking}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}

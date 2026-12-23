@@ -37,6 +37,7 @@ import {
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
+import { consumedReplacementGeneration, deliverTransportReplacement } from "../api/mobileRecovery";
 import { setSocketFactory } from "../api/transport";
 import { lowerCloseBarrier, raiseCloseBarrier } from "./closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
@@ -672,5 +673,19 @@ describe("a wake", () => {
     }
 
     expect({ online, shortSpell: docSockets.length }).toEqual({ online: { sockets: 2, firstClosed: true }, shortSpell: 2 });
+  });
+
+  test("a transport the host replaced under the page attaches every pump again at once, with no hidden spell before it", async () => {
+    resetLayout([blank(TAB), blank(OTHER, "notes/b.md")]);
+    await load(TAB, "hello\n");
+    await load(OTHER, "other\n");
+    expect([pumpFor(TAB) !== undefined, pumpFor(OTHER) !== undefined], "each load bound a pump").toEqual([true, true]);
+    for (const s of docSockets) goLive(s);
+    const before = [...docSockets];
+
+    const taken = deliverTransportReplacement(consumedReplacementGeneration() + 1);
+
+    expect({ taken, sockets: docSockets.length, closed: before.map((s) => s.closed), paths: docSockets.slice(2).map((s) => s.param("path")).sort() })
+      .toEqual({ taken: true, sockets: 4, closed: [true, true], paths: ["notes/a.md", "notes/b.md"] });
   });
 });

@@ -20,12 +20,8 @@ const h = vi.hoisted(() => ({
   /// Every write of a tab's caret through `setTabCaret`, from an editor or
   /// from a hub.
   carets: [] as Array<{ id: string; from: number; to: number }>,
-  /// Every document session asked for, and whether one was given.
-  sessions: [] as Array<{ id: string; took: boolean }>,
   /// Focus probes registered and not yet removed, by tab id.
   probes: new Map<string, number>(),
-  /// Whether a tab that asks for a document session is given none, so a tab with no hub saves classically.
-  noSessions: false,
 }));
 
 vi.mock("./Terminals.svelte", () => ({ default: () => {} }));
@@ -43,18 +39,6 @@ vi.mock("../state/tabs.svelte", async (importOriginal) => {
     setTabCaret: (...args: Parameters<typeof actual.setTabCaret>) => {
       h.carets.push({ id: args[0].id, from: args[1], to: args[2] });
       actual.setTabCaret(...args);
-    },
-  };
-});
-
-vi.mock("../state/docSync.svelte", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../state/docSync.svelte")>();
-  return {
-    ...actual,
-    acquireDocSession: (tab: Parameters<typeof actual.acquireDocSession>[0]) => {
-      const session = h.noSessions ? null : actual.acquireDocSession(tab);
-      h.sessions.push({ id: tab.id, took: session !== null });
-      return session;
     },
   };
 });
@@ -93,7 +77,6 @@ import { fileTab, resetLayout } from "../__tests__/tabs";
 import { commandById } from "../state/commands";
 import "../state/commands/install";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import type { Mirror } from "../state/replica/mirror";
 import { loadReplica, queueOf } from "../state/replica/replica";
@@ -184,9 +167,7 @@ const onRejection = (e: PromiseRejectionEvent): void => {
 beforeEach(async () => {
   localStorage.clear();
   h.carets.length = 0;
-  h.sessions.length = 0;
   h.probes.clear();
-  h.noSessions = false;
   timers = trackTimers();
   disk = installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 7, textCount: 7 },
@@ -219,7 +200,6 @@ afterEach(async () => {
   const failures = { console: consoleError.mock.calls.map((call) => call.map(String).join(" ")), uncaught, failed };
   window.removeEventListener("error", onError);
   window.removeEventListener("unhandledrejection", onRejection);
-  resetDocSyncForTests();
   resetSceneSyncForTests();
   resetTabDocsForTests();
   clearRecentlyClosedTabsForTest();
@@ -396,7 +376,6 @@ function place(view: EditorView, pos: number): void {
   view.dispatch({ selection: { anchor: pos } });
 }
 
-const sessionsTaken = (): string[] => h.sessions.filter((s) => s.took).map((s) => s.id);
 const zeroCarets = (id: string) => h.carets.filter((c) => c.id === id && c.from === 0 && c.to === 0);
 
 /// Counts the editors mounted from now on.
@@ -451,7 +430,7 @@ function puts(write: MockInstance<typeof api.write>): Array<[string, string]> {
 }
 
 describe("the first load", () => {
-  test("mounts no editor while the read runs, then one hub view of the file's text, whose typing queues seq 1, 2 and 3 under one client with no document session and one socket, its pump's", async () => {
+  test("mounts no editor while the read runs, then one hub view of the file's text, whose typing queues seq 1, 2 and 3 under one client with one socket dialed, its pump's", async () => {
     const hold = holdFileStreams();
     const target = await mountLayout();
     const opening = openInActivePane(PATH);
@@ -471,12 +450,11 @@ describe("the first load", () => {
     type(hubView(id), "xyz");
     await settle();
 
-    expect({ reading, loaded, queued: queued(hub), content: live(id).content, sessions: sessionsTaken(), docSockets: docSockets.length }).toEqual({
+    expect({ reading, loaded, queued: queued(hub), content: live(id).content, docSockets: docSockets.length }).toEqual({
       reading: { loading: true, editors: 0, toolbar: true, doc: undefined },
       loaded: { views: 1, editors: 1, text: TEXT },
       queued: { seqs: [1, 2, 3], clients: 1 },
       content: `xyz${TEXT}`,
-      sessions: [],
       docSockets: 1,
     });
   });
@@ -899,11 +877,6 @@ describe("a change between a hub and none", () => {
     ["no hub over the budget, then a reload under it", () => capNextRead(8), false, () => {}, TEXT],
   ] as const;
 
-  beforeEach(() => {
-    // The legacy editor here saves classically.
-    h.noSessions = true;
-  });
-
   test.each(transitions)("%s: one remount that keeps the caret and the focus, then typing, a save and the dirty state work", async (_name, start, hubBefore, change, installed) => {
     start();
     const target = await mountLayout();
@@ -1172,7 +1145,7 @@ describe("what keeps the hub's text, caret and queue", () => {
     }],
   ] as const;
 
-  test.each(ops)("%s keeps them exactly, takes no document session and dials no socket but its pump's", async (_name, op) => {
+  test.each(ops)("%s keeps them exactly and dials no socket but its pump's", async (_name, op) => {
     await mountLayout();
     const id = await open(PATH);
     const view = hubView(id);
@@ -1185,11 +1158,10 @@ describe("what keeps the hub's text, caret and queue", () => {
     await op(id, () => between.push(held()));
     await settle();
 
-    expect({ before, between, after: held(), sessions: sessionsTaken(), docSockets: docSockets.length }).toEqual({
+    expect({ before, between, after: held(), docSockets: docSockets.length }).toEqual({
       before: { text: `ab${TEXT}`, content: `ab${TEXT}`, caret: { from: 7, to: 7 }, queue: before.queue, views: 1 },
       between: between.map(() => before),
       after: before,
-      sessions: [],
       docSockets: 1,
     });
     expect(before.queue.map((u) => u.seq)).toEqual([1, 2]);

@@ -1,18 +1,7 @@
 // @vitest-environment jsdom
 //
-// The person's edits of a mounted tab move the count of the tab's lifetime
-// (`localEditRevision`), whichever editor took them and whether or not a
-// live session holds the tab: typing in a classic tab, in a draft and in a
-// live one, a table cell, a stroke on a board with no session. A change the
-// person did not make there moves nothing: a peer's update into an attached
-// editor, the session's own replace and replay at its attach, the tab's text
-// applied from outside. Typing in a classic tab's editor is also the person
-// going on with the tab: a close the host reported and never froze, which
-// holds the tab's autosave while it waits, ends there, and the autosave
-// writes. The editors' flush registered for the tab holds input with nothing
-// sent, or sends it, and the hold says whether input stayed unread.
+// The person's edits of a mounted tab move the count of the tab's lifetime (`localEditRevision`), whichever editor took them and whether or not a pump holds the tab: typing in a classic tab, in a draft and in a live-synced one, a table cell, a stroke on a board with no session. A change the person did not make there moves nothing: a peer's update into a live-synced tab's editor, the tab's text applied from outside. Typing in a classic tab's editor is also the person going on with the tab: a close the host reported and never froze, which holds the tab's autosave while it waits, ends there, and the autosave writes. The editors' flush registered for the tab holds input with nothing sent, or sends it, and the hold says whether input stayed unread.
 
-import { ChangeSet } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -40,16 +29,18 @@ vi.mock("../editor/ExcalidrawCanvas.svelte", () => ({
 import FileEditorTab from "./FileEditorTab.svelte";
 import { fakeHost, type FakeHost } from "../__tests__/closePreflightHost";
 import { draftPath } from "../__tests__/drafts";
+import { peer as peerUpdate } from "../__tests__/replicaPump";
+import { blank, docSockets, goLive, installDocSockets, load, type DocSocket } from "../__tests__/replicaSync";
 import { fileTab } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
+import { pumpBindingOf, resetTabDocsForTests } from "../state/tabDocs.svelte";
 import {
   classicWriteSuspended,
   clearRecentlyClosedTabsForTest,
@@ -87,48 +78,16 @@ Object.defineProperty(window, "matchMedia", {
   }),
 });
 
-/// A document session's socket that answers only what a test feeds it.
-class FakeDocSocket {
-  readyState = 0;
-  sent: string[] = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((e: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  constructor(readonly url: string) {
-    docSockets.push(this);
-  }
-  send(s: string): void {
-    this.sent.push(s);
-  }
-  close(): void {
-    this.readyState = 3;
-  }
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.();
-  }
-  frame(f: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(f) });
-  }
-  pushes(): Record<string, unknown>[] {
-    return this.sent.map((s) => JSON.parse(s) as Record<string, unknown>).filter((f) => f.type === "push");
-  }
-}
-
 const PANE = "local-edits-pane";
 const PATH = "notes/live.md";
-const docSockets: FakeDocSocket[] = [];
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
 let desktop: FakeHost | null = null;
 
 beforeEach(async () => {
-  docSockets.length = 0;
   board.props = null;
   board.hold = null;
   board.flush = null;
-  localStorage.setItem("chan.docsync", "1");
   timers = trackTimers();
   installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 2, textCount: 2 },
@@ -137,7 +96,7 @@ beforeEach(async () => {
       { path: "data/t.csv", kind: "text", size: 24, mtime: 100, content: "name,qty\napple,1\npear,2\n" },
     ],
   });
-  setSocketFactory((url) => new FakeDocSocket(url) as unknown as WebSocket);
+  installDocSockets();
   await refreshWorkspace();
 });
 
@@ -149,8 +108,8 @@ afterEach(async () => {
   document.body.innerHTML = "";
   await settle(2);
   clearRecentlyClosedTabsForTest();
-  resetDocSyncForTests();
   resetSceneSyncForTests();
+  resetTabDocsForTests();
   setSocketFactory(null);
   uninstallDemoWorkspace();
   timers.release();
@@ -177,17 +136,19 @@ async function host(seed: FileTab): Promise<{ tab: FileTab; target: HTMLElement 
   return { tab, target };
 }
 
-/// A live tab of PATH over "hello", attached to a session whose snapshot
-/// holds `server`.
-async function attached(mode: "source" | "wysiwyg", content = "hello", server = "hello") {
-  const { tab, target } = await host(fileTab({ id: "live-tab", path: PATH, mode, content, saved: "hello", savedMtimeNs: "1000000000" }));
-  expect(docSockets).toHaveLength(1);
-  const socket = docSockets[0]!;
-  socket.open();
-  socket.frame({ type: "hello" });
-  socket.frame({ type: "snapshot", path: PATH, version: 0, doc: server, dirty: false, mtime_ns: "1000000000", size: server.length, conflicted: false, cursors: [] });
+/// A tab of PATH that loaded "hello" under a pump, mounted, its one socket live.
+async function pumped(mode: "source" | "wysiwyg"): Promise<{ tab: FileTab; target: HTMLElement; socket: DocSocket }> {
+  layout.nodes = { [PANE]: { kind: "leaf", id: PANE, tabs: [blank("live-tab", PATH, { mode })], activeTabId: "live-tab" } };
+  layout.rootId = PANE;
+  layout.activePaneId = PANE;
+  await load("live-tab", "hello");
+  const tab = (layout.nodes[PANE] as LeafNode).tabs[0] as FileTab;
+  const target = document.body.appendChild(document.createElement("div"));
+  mounted.push(mount(FileEditorTab, { target, props: { tab, active: true, focused: false } }));
   await settle();
-  expect(tab.doc?.state).toBe("attached");
+  expect({ sockets: docSockets.length, pumped: pumpBindingOf(tab) !== null }).toEqual({ sockets: 1, pumped: true });
+  const socket = goLive();
+  await settle();
   return { tab, target, socket };
 }
 
@@ -214,7 +175,6 @@ async function commitCell(target: HTMLElement, cell: string, value: string): Pro
 
 describe("the person's edit moves the count of the tab's lifetime", () => {
   test.each(["source", "wysiwyg"] as const)("typing in a classic %s tab whose file the workspace does not hold", async (mode) => {
-    localStorage.setItem("chan.docsync", "0");
     const { tab, target } = await host(fileTab({ id: "absent-tab", path: "notes/absent.md", mode, content: "kept", saved: "kept" }));
     const before = localEditRevision(tab.tabLifetimeId);
     type(editorView(target), "ab");
@@ -225,7 +185,7 @@ describe("the person's edit moves the count of the tab's lifetime", () => {
     });
   });
 
-  test("typing in a draft, which takes no live session", async () => {
+  test("typing in a draft, which dials no socket", async () => {
     const { tab, target } = await host(fileTab({ id: "draft-tab", path: draftPath("plan"), mode: "source", content: "draft", saved: "draft" }));
     const before = localEditRevision(tab.tabLifetimeId);
     type(editorView(target), "!");
@@ -234,13 +194,13 @@ describe("the person's edit moves the count of the tab's lifetime", () => {
     expect({ sessions: docSockets.length, moved: localEditRevision(tab.tabLifetimeId) > before }).toEqual({ sessions: 0, moved: true });
   });
 
-  test("typing in a tab a live session holds", async () => {
-    const { tab, target } = await attached("source");
+  test("typing in a tab a pump holds", async () => {
+    const { tab, target, socket } = await pumped("source");
     const before = localEditRevision(tab.tabLifetimeId);
     type(editorView(target), "!");
     await settle();
 
-    expect(localEditRevision(tab.tabLifetimeId) > before).toBe(true);
+    expect({ moved: localEditRevision(tab.tabLifetimeId) > before, pushes: socket.pushes().length }).toEqual({ moved: true, pushes: 1 });
   });
 
   test("a table cell committed on a tab no hub holds, which the live session's count also takes", async () => {
@@ -267,7 +227,6 @@ describe("the person's edit moves the count of the tab's lifetime", () => {
 
 describe("a close the host reported and never froze, which holds the tab's autosave", () => {
   test.each(["source", "wysiwyg"] as const)("ends when the person types in a classic %s tab's editor: the autosave writes", async (mode) => {
-    localStorage.setItem("chan.docsync", "0");
     desktop = fakeHost();
     const { tab, target } = await host(fileTab({ id: "reported-tab", path: PATH, mode, content: "hello, not saved", saved: "hello", savedMtimeNs: "100000000000" }));
     startClosePreflight();
@@ -293,10 +252,10 @@ describe("a close the host reported and never froze, which holds the tab's autos
 });
 
 describe("a change the person did not make there moves nothing", () => {
-  test.each(["source", "wysiwyg"] as const)("a peer's update into an attached %s editor", async (mode) => {
-    const { tab, target, socket } = await attached(mode);
+  test.each(["source", "wysiwyg"] as const)("a peer's update into a pumped tab's %s editor", async (mode) => {
+    const { tab, target, socket } = await pumped(mode);
     const before = localEditRevision(tab.tabLifetimeId);
-    socket.frame({ type: "updates", version: 0, updates: [{ clientID: "peer-1", changes: ChangeSet.of({ from: 5, insert: "!" }, 5).toJSON() }] });
+    socket.deliver(peerUpdate(5, { from: 5, insert: "!" }, 1));
     await settle();
     const peer = { text: editorView(target).state.doc.toString(), count: localEditRevision(tab.tabLifetimeId) };
     type(editorView(target), "?");
@@ -305,16 +264,7 @@ describe("a change the person did not make there moves nothing", () => {
     expect({ peer, typed: localEditRevision(tab.tabLifetimeId) > before }).toEqual({ peer: { text: "hello!", count: before }, typed: true });
   });
 
-  test("the session's own replace and replay of the tab's text at its attach", async () => {
-    const { tab, target, socket } = await attached("source", "helloZ", "hello");
-
-    expect({ text: editorView(target).state.doc.toString(), pushes: socket.pushes().length, count: localEditRevision(tab.tabLifetimeId) }).toEqual({
-      text: "helloZ", pushes: 1, count: 0,
-    });
-  });
-
   test("the tab's text applied from outside into a classic editor", async () => {
-    localStorage.setItem("chan.docsync", "0");
     const { tab, target } = await host(fileTab({ id: "classic-tab", path: PATH, mode: "source", content: "hello", saved: "hello" }));
     setTabContent(tab, "hello from outside");
     await settle();
@@ -327,7 +277,6 @@ describe("a change the person did not make there moves nothing", () => {
 
 describe("the editors' flush registered for the tab", () => {
   test("its hold reads true while the editor holds a key it has not read, and false once it reads it", async () => {
-    localStorage.setItem("chan.docsync", "0");
     const { tab, target } = await host(fileTab({ id: "held-tab", path: PATH, mode: "source", content: "hello", saved: "hello" }));
     const input = (editorView(target) as unknown as { inputState: Record<string, unknown> }).inputState;
     input.pendingIOSKey = { key: "Enter", keyCode: 13, mods: 0 };
@@ -351,7 +300,6 @@ describe("the editors' flush registered for the tab", () => {
   });
 
   test("a tab whose editor is gone holds nothing", async () => {
-    localStorage.setItem("chan.docsync", "0");
     const { tab } = await host(fileTab({ id: "gone-editor", path: PATH, mode: "source", content: "hello", saved: "hello" }));
     unmount(mounted.pop()!);
     await settle(2);

@@ -16,6 +16,7 @@ import { beginLocalClose, drainLocalClose, finishLocalClose, resetClosePreflight
 import { riskReasons } from "./closeState.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { needsCopy } from "./recoveryCopies.svelte";
+import { applyPaneExec } from "./store.svelte";
 import { pumpFor, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
@@ -185,6 +186,26 @@ describe("a close's drain", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(ended).toBe(true);
     finishLocalClose(close, "restored");
+  });
+});
+
+describe("a scripted close's wait on a pumped tab's pump", () => {
+  test("ends 2,000 ms after the page took the command, not after the close began, and the tab stays", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "hello\n");
+    expect(pumpFor(TAB) !== undefined, "the load bound a pump").toBe(true);
+    goLive();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await turns();
+    let answered = false;
+    void applyPaneExec({ kind: "close_tab", pane_id: "pane-test", tab_id: TAB } as never, undefined, Date.now() - 1_500).then(() => (answered = true));
+    await vi.advanceTimersByTimeAsync(499);
+    await turns(80);
+    const early = answered;
+    await vi.advanceTimersByTimeAsync(1);
+    await turns(80);
+
+    expect({ early, answered, open: readTab(TAB) !== undefined }).toEqual({ early: false, answered: true, open: true });
   });
 });
 

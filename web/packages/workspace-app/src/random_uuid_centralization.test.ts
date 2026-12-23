@@ -20,7 +20,6 @@ const ID_MODULE = "./state/ids.ts";
 const OWN_MINT = [
   "./api/client.ts",
   "./api/desktop.ts",
-  "./state/docSync.svelte.ts",
   "./state/extensions.svelte.ts",
 ];
 

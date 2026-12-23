@@ -51,11 +51,13 @@ import { availableCommands, commandContext } from "./state/commands";
 import { demoData, hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { demoTransportSettled } from "./demo/install";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
+import { hello, L1, resume } from "./__tests__/replicaPump";
+import { blank, load } from "./__tests__/replicaSync";
 import { fileTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { uiCloseConfirm } from "./state/closeConfirm.svelte";
 import { confirmState, uiConfirm } from "./state/confirm.svelte";
-import { resetDocSyncForTests } from "./state/docSync.svelte";
 import { resetSceneSyncForTests } from "./state/sceneSync.svelte";
+import { pumpBindingOf, resetTabDocsForTests } from "./state/tabDocs.svelte";
 import {
   browserSidePanes, discardWindowSession, onWatchEvent, scheduleSessionSave, ui, uiPathPrompt, uiPrompt,
 } from "./state/store.svelte";
@@ -71,7 +73,9 @@ import {
   paneMode,
   paneSideToggleFlash,
   releaseDocSessionForTab,
+  setTabContentByPerson,
   splitPane,
+  type FileTab,
   type LayoutState,
   type LeafNode,
   type Split,
@@ -729,7 +733,7 @@ describe("the strip's tabs while the mode is up", () => {
 });
 
 describe("a file tab closed without saving during the mode", () => {
-  /// A document's or a drawing's live session socket, as the page meets it.
+  /// A drawing's live session socket or a document's pump socket, as the page meets it.
   class SessionSocket {
     readyState = 0;
     sent: Array<Record<string, unknown>> = [];
@@ -748,9 +752,16 @@ describe("a file tab closed without saving during the mode", () => {
     }
     /// Accept the upgrade and say `frames`, the greeting first as the server does.
     answer(...frames: unknown[]): void {
+      this.say({ type: "hello" }, ...frames);
+    }
+    /// Accept the upgrade and say `frames` alone.
+    say(...frames: unknown[]): void {
       this.readyState = 1;
       this.onopen?.();
-      for (const frame of [{ type: "hello" }, ...frames]) this.onmessage?.({ data: JSON.stringify(frame) });
+      for (const frame of frames) this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+    pushes(): Array<Record<string, unknown>> {
+      return this.sent.filter((frame) => frame.type === "push");
     }
   }
   const sessionSockets: SessionSocket[] = [];
@@ -760,7 +771,8 @@ describe("a file tab closed without saving during the mode", () => {
   const STROKE = { id: "discarded", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false };
 
   /// The tab, and the frame with which the server answers an attach of it
-  /// over the text the file holds.
+  /// over the text the file holds. The document is a classic one: no load
+  /// gave it a pump, so nothing dials for it.
   const KINDS = {
     document: {
       path: "notes/a.md",
@@ -777,11 +789,11 @@ describe("a file tab closed without saving during the mode", () => {
     },
   } as const;
 
-  /// Let go of every live session. One that an earlier test's tab left in
-  /// its release linger is taken again, with no dial, by a tab of the same
-  /// id and path.
+  /// Let go of every live session and pump. A session that an earlier test's
+  /// tab left in its release linger is taken again, with no dial, by a tab of
+  /// the same id and path.
   function noSessions(): void {
-    resetDocSyncForTests();
+    resetTabDocsForTests();
     resetSceneSyncForTests();
   }
 
@@ -802,19 +814,46 @@ describe("a file tab closed without saving during the mode", () => {
   }
 
   /// The README's pane and, beside it and focused, the pane of a tab that
-  /// holds text its file lacks. The server refuses the tab's attach for
-  /// good, so its save is a write of the file, and that write fails: the
-  /// close asks. Answers the tab's pane.
+  /// holds text its file lacks. The server refuses a drawing's attach for
+  /// good, and the document has no pump, so the tab's save is a write of the
+  /// file, and that write fails: the close asks. Answers the tab's pane.
   async function unsavedBesideTheReadme(kind: keyof typeof KINDS): Promise<string> {
     resetLayout([fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
     const other = splitPane("pane-test", "row")!;
     leaf(layout, other).tabs.push(KINDS[kind].tab());
     leaf(layout, other).activeTabId = "doc";
     await settle();
-    await vi.waitFor(() => expect(dialedFor(KINDS[kind].path)).toHaveLength(1));
-    dialedFor(KINDS[kind].path)[0]!.answer({ type: "error", reason: "attach-failed", message: "refused" });
-    await settle();
+    if (kind === "drawing") {
+      await vi.waitFor(() => expect(dialedFor(KINDS[kind].path)).toHaveLength(1));
+      dialedFor(KINDS[kind].path)[0]!.answer({ type: "error", reason: "attach-failed", message: "refused" });
+      await settle();
+    }
     return other;
+  }
+
+  /// The README's pane and, beside it and focused, the pane of a live-synced document whose pump's socket is live and carries one push of the person's the server has not answered: the close asks. Answers the tab's pane and that socket.
+  async function pumpedBesideTheReadme(): Promise<{ other: string; socket: SessionSocket }> {
+    resetLayout([fileTab({ id: "readme", path: "README.md", content: "hello", saved: "hello" })]);
+    const other = splitPane("pane-test", "row")!;
+    leaf(layout, other).tabs.push(blank("doc", "notes/a.md"));
+    leaf(layout, other).activeTabId = "doc";
+    await settle();
+    await load("doc", "hello");
+    await settle();
+    const tab = leaf(layout, other).tabs[0] as FileTab;
+    expect({ pumped: pumpBindingOf(tab) !== null, dialed: dialedFor("notes/a.md").length }).toEqual({ pumped: true, dialed: 1 });
+    const socket = dialedFor("notes/a.md")[0]!;
+    socket.say(hello(), resume(1, L1));
+    await settle();
+    expect(setTabContentByPerson(tab, "hello\ndiscarded")).toBe("applied");
+    await settle();
+    expect(socket.pushes()).toHaveLength(1);
+    return { other, socket };
+  }
+
+  /// Every frame the page sent on the document sockets but its heartbeat.
+  function sentOnDocSockets(): number {
+    return dialedFor("notes/a.md").reduce((n, s) => n + s.sent.filter((frame) => frame.type !== "ping").length, 0);
   }
 
   function stripTab(path: string): HTMLElement | null {
@@ -854,6 +893,51 @@ describe("a file tab closed without saving during the mode", () => {
 
     expect({ drawn: closed.drawn, dialed: dialedFor(path).length - closed.dials, sent, written: write.mock.calls.length - closed.writes })
       .toEqual({ drawn: false, dialed: 0, sent: [], written: 0 });
+  });
+
+  test("a live-synced document: the strip stops drawing it, and a swap dials no socket and sends none of its text", async () => {
+    await pumpedBesideTheReadme();
+    const write = vi.spyOn(api, "write");
+    const sync = vi.spyOn(api, "docSync");
+    await enterHybridNav();
+
+    stripTab("notes/a.md")!.querySelector<HTMLButtonElement>(".close")!.click();
+    // The close waits on the pump for its drain's 2,000 ms before it asks.
+    await vi.waitFor(() => expect(document.querySelector(".modal .title")?.textContent).toBe("Close without saving?"), { timeout: 5_000 });
+    document.querySelector<HTMLButtonElement>(".modal .actions button.ok")!.click();
+    await vi.waitFor(() => expect(heldIds()).toEqual(["readme"]));
+    await settle();
+    const closed = { dials: dialedFor("notes/a.md").length, sent: sentOnDocSockets(), syncs: sync.mock.calls.length, drawn: !!stripTab("notes/a.md") };
+    await keys("a");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+
+    expect({
+      drawn: closed.drawn, dialed: dialedFor("notes/a.md").length - closed.dials, sent: sentOnDocSockets() - closed.sent,
+      written: write.mock.calls.length, synced: sync.mock.calls.length - closed.syncs,
+    }).toEqual({ drawn: false, dialed: 0, sent: 0, written: 0, synced: 0 });
+  });
+
+  test("a live-synced document the layout let go of with the draft still drawing it: a swap that mounts its editor anew dials no socket and sends nothing", async () => {
+    const { other } = await pumpedBesideTheReadme();
+    const write = vi.spyOn(api, "write");
+    const sync = vi.spyOn(api, "docSync");
+    await enterHybridNav();
+    // What a close does, less the draft's part: the pump is released and the layout's pane lets go of the tab.
+    releaseDocSessionForTab("doc", true);
+    leaf(layout, other).tabs.splice(0, 1);
+    await settle();
+    const before = { dials: dialedFor("notes/a.md").length, sent: sentOnDocSockets() };
+    expect({ held: heldIds(), drawn: !!stripTab("notes/a.md") }).toEqual({ held: ["readme"], drawn: true });
+
+    await keys("a");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+
+    expect({
+      dialed: dialedFor("notes/a.md").length - before.dials, sent: sentOnDocSockets() - before.sent,
+      written: write.mock.calls.length, synced: sync.mock.calls.length,
+    }).toEqual({ dialed: 0, sent: 0, written: 0, synced: 0 });
   });
 
   test.each(["document", "drawing"] as const)("a %s the layout let go of with the draft still drawing it: a swap that mounts its editor anew dials no session", async (kind) => {

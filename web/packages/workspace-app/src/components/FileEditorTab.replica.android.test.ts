@@ -43,7 +43,6 @@ import { DEMO_MAX_EDITABLE_BYTES, type MockWorkspaceStore } from "../demo/store"
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { goLiveOver, installDocSocketsOver, land } from "../__tests__/replicaSync";
 import { resetLayout } from "../__tests__/tabs";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { KEYBOARD_OWNER_ATTR, LAUNCHER_SHOWN_ATTR, ownerTag } from "../state/keyboardOwner.svelte";
 import type { Mirror } from "../state/replica/mirror";
 import { queueOf } from "../state/replica/replica";
@@ -140,7 +139,6 @@ afterEach(async () => {
   const failures = { console: consoleError.mock.calls.map((call) => call.map(String).join(" ")), uncaught, failed };
   window.removeEventListener("error", onError);
   window.removeEventListener("unhandledrejection", onRejection);
-  resetDocSyncForTests();
   resetSceneSyncForTests();
   resetTabDocsForTests();
   clearRecentlyClosedTabsForTest();

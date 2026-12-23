@@ -7,6 +7,8 @@
 // stored copy proves the tab's text; and the banner that offers another page
 // load's copy, with Restore and Discard acting on it.
 //
+// A live-synced tab says a copy that is not kept on the same warning line, beside its own banner, and a copy that is kept never makes its edits read saved.
+//
 // The page's lock manager is one window of a FakeLockManager, installed
 // before the registry loads, which takes it at load. A copy another load
 // left is planted as that load wrote it.
@@ -24,15 +26,19 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import FileEditorTab from "./FileEditorTab.svelte";
+import { pushFailed } from "../__tests__/replicaPump";
+import { blank, goLive, installDocSocketsOver, lastDocSocket, load } from "../__tests__/replicaSync";
 import { fileTab } from "../__tests__/tabs";
 import { FakeLockManager, settleLocks } from "../__tests__/fakeLocks";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
+import { demoSocketFactory } from "../demo/socket";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { copyKey, encodeCopy } from "../state/recoveryCodec";
 import { copyStatus, installRecoveryCopies, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { installRecoveryOffers } from "../state/recoveryOffers.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
-import { layout, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { pumpBindingOf, resetTabDocsForTests } from "../state/tabDocs.svelte";
+import { holdsUnsavedText, layout, setTabContentByPerson, type FileTab, type LeafNode } from "../state/tabs.svelte";
 import { workspace } from "../state/workspace.svelte";
 
 class TestResizeObserver {
@@ -98,6 +104,7 @@ afterEach(async () => {
   document.body.innerHTML = "";
   await settle();
   teardown();
+  resetTabDocsForTests();
   uninstallDemoWorkspace();
   timers.release();
   localStorage.clear();
@@ -196,6 +203,38 @@ describe("the warning", () => {
     flushSync();
 
     expect({ shown, after: warning(target) }).toEqual({ shown: QUOTA, after: null });
+  });
+});
+
+describe("a live-synced tab whose edit the server could not record", () => {
+  test("says a copy the store refuses on the warning line beside its banner, and once a write is kept the line goes and the tab still reads unsaved", async () => {
+    install();
+    localStorage.removeItem("chan.docsync");
+    installDocSocketsOver(demoSocketFactory);
+    const { target, tab } = await host(blank("p1", PATH));
+    await load("p1", DISK);
+    await settle();
+    expect(pumpBindingOf(tab) !== null, "the load bound a pump").toBe(true);
+    goLive();
+    expect(setTabContentByPerson(tab, `${DISK}mine\n`)).toBe("applied");
+    await settle();
+    lastDocSocket().deliver(pushFailed(1, "quota"));
+    await settle();
+    refuse = true;
+    storeCopyNow(tab.tabLifetimeId);
+    flushSync();
+    const refused = { banner: target.querySelector(".recovery-banner") !== null, warning: warning(target), noCopy: target.textContent!.includes(NO_COPY) };
+    refuse = false;
+    const kept = storeCopyNow(tab.tabLifetimeId);
+    flushSync();
+
+    expect({ refused, kept: kept.stored, warning: warning(target), banner: target.querySelector(".recovery-banner") !== null, unsaved: holdsUnsavedText(tab) }).toEqual({
+      refused: { banner: true, warning: { text: QUOTA, role: "status", inToolbar: false }, noCopy: false },
+      kept: true,
+      warning: null,
+      banner: true,
+      unsaved: true,
+    });
   });
 });
 

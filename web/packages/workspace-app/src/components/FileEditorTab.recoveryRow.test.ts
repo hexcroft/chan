@@ -53,7 +53,6 @@ import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
 import {
@@ -195,7 +194,6 @@ afterEach(async () => {
   document.body.innerHTML = "";
   await settle();
   teardown();
-  resetDocSyncForTests();
   resetSceneSyncForTests();
   setSocketFactory(null);
   resetLayout([]);

@@ -18,7 +18,6 @@ import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { demoSocketFactory } from "../demo/socket";
-import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
@@ -1793,7 +1792,6 @@ describe("a recovery copy another window wrote", () => {
       // good, and this harness's socket never answers one. The reset drops
       // a session an earlier test's tab of the same id left registered.
       if (action === "saves") {
-        resetDocSyncForTests();
         localStorage.setItem("chan.docsync", "0");
       }
       // Written before this tab's offer check, or after it, so an empty check
@@ -2941,7 +2939,6 @@ describe("the not-saved line", () => {
 
   beforeEach(() => {
     // No session of an earlier test may answer for this tab.
-    resetDocSyncForTests();
     resetSceneSyncForTests();
     localStorage.setItem("chan.docsync", "0");
   });
@@ -3213,7 +3210,6 @@ describe("a drawing whose save is refused", () => {
     beforeEach(() => {
       sessionSockets.length = 0;
       resetSceneSyncForTests();
-      resetDocSyncForTests();
       setSocketFactory((url) =>
         url.includes("/api/scene/ws") || url.includes("/api/doc/ws")
           ? (new SessionSocket(url) as unknown as WebSocket)
@@ -3223,7 +3219,6 @@ describe("a drawing whose save is refused", () => {
 
     afterEach(() => {
       resetSceneSyncForTests();
-      resetDocSyncForTests();
       setSocketFactory(demoSocketFactory);
     });
 
@@ -3325,7 +3320,7 @@ describe("a drawing whose save is refused", () => {
       }
     });
 
-    test("a rename out of the check takes the line away and no document session until the write lands", async () => {
+    test("a rename out of the check takes the line away, and the classic save writes the text with no document socket dialed", async () => {
       const realWrite = api.write.bind(api);
       const { tab, target, write } = await refused();
       const gate = heldWrites(write, realWrite);
@@ -3338,7 +3333,7 @@ describe("a drawing whose save is refused", () => {
       await settle();
 
       expect({ renamed, inFlight, doc: dialled("doc"), disk: disk.get("notes/board.json")?.content }).toEqual({
-        renamed: { line: undefined, doc: 0 }, inFlight: 0, doc: 1, disk: BROKEN,
+        renamed: { line: undefined, doc: 0 }, inFlight: 0, doc: 0, disk: BROKEN,
       });
     });
 
@@ -3590,7 +3585,7 @@ describe("recovery copies of two tabs of one file", () => {
 
 describe("document save notices", () => {
   withRecovery();
-  beforeEach(() => { resetDocSyncForTests(); localStorage.setItem("chan.docsync", "0"); });
+  beforeEach(() => { localStorage.setItem("chan.docsync", "0"); });
 
   test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
     const tab = seat(fileTab({ content: "base", saved: "base" }));

@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
+// The app's store loads the close controller at startup: a close in a page without it would wait on its import.
+import "./closePreflight.svelte";
 import { diskState, flushFrame, hello, peer, resume } from "../__tests__/replicaPump";
 import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";

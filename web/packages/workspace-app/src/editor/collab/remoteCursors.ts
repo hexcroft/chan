@@ -1,6 +1,6 @@
 // Remote peer cursors for co-edited documents.
 //
-// Presentation layer for the document socket's `cursor` frames: a StateField keyed by the server ATTACH id (not window_id - two panes of one window attach the same doc separately) renders every remote peer as a translucent selection plus a zero-width caret widget carrying the peer's name flag. Two callers own a socket and dispatch the effects below: the doc session (`state/docSync.svelte.ts`) for a tab it holds, and the presence of a live-synced tab's hub (`state/docSyncReplica.svelte.ts`), which takes its pump's frames. This module never talks to the network and imports neither.
+// Presentation layer for the document socket's `cursor` frames: a StateField keyed by the server ATTACH id (not window_id - two panes of one window attach the same doc separately) renders every remote peer as a translucent selection plus a zero-width caret widget carrying the peer's name flag. One caller owns a socket and dispatches the effects below: the presence of a live-synced tab's hub (`state/docSyncReplica.svelte.ts`), which takes its pump's frames. This module never talks to the network and does not import its caller.
 //
 // What the caller dispatches for each server frame (server frame -> dispatch):
 //

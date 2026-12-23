@@ -1,58 +1,21 @@
 // @vitest-environment jsdom
 //
-// Escape drops Hybrid Nav's draft, and the pane hands each file tab's editor
-// its tab from the layout, keyed by tab id, so the editor stays and its value
-// sync applies the tab's text. The draft held that same tab, so a document
-// whose live session holds its saves keeps the text the editor shows: the
-// value sync has nothing to apply and nothing goes back to the server over
-// another writer's edit.
+// Escape drops Hybrid Nav's draft, and the pane hands each file tab's editor its tab from the layout, keyed by tab id, so the editor stays. The draft held that same tab, so a live-synced document keeps the text its editor shows: another writer's edit heard while Hybrid Nav was up stays in the tab, its hub and its editor, and nothing goes back to the server over it. The app is mounted over the demo workspace; the tab's read names an editable cap, which the demo's own reads do not, and its pump dials a document socket of the test's own.
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { ChangeSet } from "@codemirror/state";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
 
-import { setSocketFactory } from "./api/transport";
 import { demoSocketFactory } from "./demo/socket";
 import { demoData, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
-import { fileTab, readTab, resetLayout } from "./__tests__/tabs";
-import { resetDocSyncForTests } from "./state/docSync.svelte";
+import { peer } from "./__tests__/replicaPump";
+import { blank, docSockets, goLive, installDocSocketsOver, load } from "./__tests__/replicaSync";
+import { readTab, resetLayout } from "./__tests__/tabs";
+import { hubFor, pumpBindingOf, resetTabDocsForTests } from "./state/tabDocs.svelte";
 import { cancelPaneMode, paneMode } from "./state/tabs.svelte";
 
 stubAppEnvironment();
 
-/// The document socket, as the server drives it: frames go in through
-/// `frame`, and what the page sent stays in `sent`.
-class DocSocket {
-  readyState = 0;
-  sent: Record<string, unknown>[] = [];
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  constructor(readonly url: string) {
-    docSockets.push(this);
-  }
-  send(data: string): void {
-    this.sent.push(JSON.parse(data) as Record<string, unknown>);
-  }
-  close(): void {
-    this.readyState = 3;
-  }
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.();
-  }
-  frame(frame: Record<string, unknown>): void {
-    this.onmessage?.({ data: JSON.stringify(frame) });
-  }
-  pushes(): Record<string, unknown>[] {
-    return this.sent.filter((frame) => frame.type === "push");
-  }
-}
-
-const docSockets: DocSocket[] = [];
-
-/// Turns enough for an effect, a microtask push and the frames it answers.
+/// Turns enough for an effect, a pump's turn and the frames it answers.
 async function turns(): Promise<void> {
   for (let i = 0; i < 4; i += 1) {
     await settle();
@@ -69,48 +32,42 @@ function editor(): EditorView {
 }
 
 beforeEach(async () => {
-  docSockets.length = 0;
-  localStorage.setItem("chan.docsync", "1");
   await mountApp(demoData([{ path: "notes/a.md", kind: "document", size: 5, mtime: 100, content: "hello" }]));
-  setSocketFactory((url) =>
-    url.includes("/api/doc/ws") ? (new DocSocket(url) as unknown as WebSocket) : demoSocketFactory(url),
-  );
+  installDocSocketsOver(demoSocketFactory);
 });
 
 afterEach(async () => {
   cancelPaneMode();
-  resetDocSyncForTests();
   await unmountApp();
+  resetTabDocsForTests();
+  vi.restoreAllMocks();
   localStorage.clear();
 });
 
-describe("Escape over a document a live session holds", () => {
-  test("another writer's edit heard while Hybrid Nav is up stays in the tab and its editor, and nothing is pushed back", async () => {
-    resetLayout([fileTab({ id: "doc", path: "notes/a.md", mode: "source", content: "hello", saved: "hello" })]);
+describe("Escape over a live-synced document", () => {
+  test("another writer's edit heard while Hybrid Nav is up stays in the tab, its hub and its editor, and nothing is pushed back", async () => {
+    resetLayout([blank("doc", "notes/a.md")]);
+    await load("doc", "hello");
     await turns();
-    expect(docSockets).toHaveLength(1);
-    const socket = docSockets[0]!;
-    socket.open();
-    socket.frame({ type: "hello" });
-    socket.frame({ type: "snapshot", path: "notes/a.md", version: 0, doc: "hello", dirty: false, mtime_ns: "1000000000",
-      size: 5, conflicted: false, cursors: [] });
+    expect({ pumped: pumpBindingOf(readTab("doc")!) !== null, sockets: docSockets.length }).toEqual({ pumped: true, sockets: 1 });
+    const socket = goLive();
     await turns();
-    expect(readTab("doc")!.doc?.state).toBe("attached");
 
     press({ key: ".", code: "Period", ctrlKey: true });
     await turns();
     expect(paneMode.active).toBe(true);
-    socket.frame({ type: "updates", version: 0,
-      updates: [{ clientID: "peer", changes: ChangeSet.of({ from: 5, insert: "!" }, 5).toJSON() }] });
+    socket.deliver(peer(5, { from: 5, insert: "!" }, 1));
     await turns();
     const heard = { editor: editor().state.doc.toString(), layout: readTab("doc")!.content };
 
     press({ key: "Escape", code: "Escape" });
     await turns();
-    expect({ heard, active: paneMode.active, editor: editor().state.doc.toString(), tab: readTab("doc")!.content,
-      pushes: socket.pushes() }).toEqual({
+    expect({
+      heard, active: paneMode.active, editor: editor().state.doc.toString(), tab: readTab("doc")!.content, hub: hubFor("doc")?.text(),
+      pushes: docSockets.flatMap((s) => s.pushes()), sockets: docSockets.length,
+    }).toEqual({
       heard: { editor: "hello!", layout: "hello!" },
-      active: false, editor: "hello!", tab: "hello!", pushes: [],
+      active: false, editor: "hello!", tab: "hello!", hub: "hello!", pushes: [], sockets: 1,
     });
   });
 });

@@ -4,8 +4,6 @@
 ///
 /// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as its save line, for that line's older readers, never back into the engine; the file's time and size a snapshot or a flush names go to the tree's entry. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
-// The document sessions register their live session kind first. Both defer on tabs the other holds, so the order says nothing of who answers.
-import "./docSync.svelte";
 import type { Extension, StateEffect } from "@codemirror/state";
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { untrack } from "svelte";
