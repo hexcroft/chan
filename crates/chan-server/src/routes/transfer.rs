@@ -507,11 +507,11 @@ impl UploadControl {
         self.admit(map_err, || bulk.submit(write))
     }
 
-    /// [`submit`](Self::submit) for a job in two phases
+    /// [`submit`](Self::submit) for a job in phases
     /// ([`BulkTransferTenant::submit_parking`]). The capability installed
     /// here is the job's own, so a client's cancel reaches it while it
-    /// stages, while it is parked and once it is resumed, until its commit
-    /// claims finalization.
+    /// stages, each time it is parked and each time it is resumed, until
+    /// finalization is claimed.
     pub(crate) fn submit_parking<S, T, F>(
         &self,
         bulk: &BulkTransferTenant,

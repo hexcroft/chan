@@ -333,6 +333,12 @@ pub(crate) enum UploadWriter {
     Unretired,
 }
 
+/// How many turns one admission of an upload takes at most
+/// ([`DocRegistry::admit_upload`]): the first look at the path, one more
+/// for a session its load left removed, which that turn retires, and one
+/// more for a session a close took between its load and the look after it.
+const UPLOAD_ADMISSION_TURNS: usize = 3;
+
 /// Why an upload's admission to its path failed.
 #[derive(Debug)]
 pub(crate) enum UploadAdmitError {
@@ -342,7 +348,8 @@ pub(crate) enum UploadAdmitError {
     Disk(ChanError),
     /// A stored history could not be loaded.
     Load(AttachError),
-    /// The path gate did not admit the upload in time ([`Busy`]).
+    /// The path gate did not admit the upload in time ([`Busy`]), or the
+    /// admission's turns ran out ([`UPLOAD_ADMISSION_TURNS`]).
     Busy,
 }
 
@@ -1540,6 +1547,54 @@ pub(crate) mod upload_job_faults {
             ));
         if armed {
             panic!("an injected failure of an upload's job");
+        }
+    }
+}
+
+/// A test fault of an upload's admission ([`DocRegistry::admit_upload`]):
+/// each session a load for an upload of the path builds is closed at once,
+/// as a close that comes between the load and the look after it would
+/// close it, so the load leaves no session to write through.
+#[cfg(test)]
+pub(crate) mod upload_turn_faults {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use chan_workspace::Workspace;
+
+    type Armed = Vec<(PathBuf, String, Arc<AtomicUsize>)>;
+
+    static CLOSE_EACH_LOAD: Mutex<Armed> = Mutex::new(Vec::new());
+
+    /// Close each session an upload's load of `path` in `workspace` builds,
+    /// and count those loads in the answer.
+    pub(crate) fn close_each_load(workspace: &Workspace, path: &str) -> Arc<AtomicUsize> {
+        let loads = Arc::new(AtomicUsize::new(0));
+        CLOSE_EACH_LOAD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((
+                workspace.paths().editor_sessions.clone(),
+                path.to_string(),
+                Arc::clone(&loads),
+            ));
+        loads
+    }
+
+    /// Close `session`, which an upload's load of `path` in `workspace`
+    /// built, where that path's loads are to be closed.
+    pub(super) fn loaded(workspace: &Workspace, path: &str, session: &super::DocSession) {
+        let sessions = &workspace.paths().editor_sessions;
+        let armed = CLOSE_EACH_LOAD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(at, armed, _)| at == sessions && armed == path)
+            .map(|(_, _, loads)| Arc::clone(loads));
+        if let Some(loads) = armed {
+            session.closed.store(true, Ordering::SeqCst);
+            loads.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -12253,45 +12308,68 @@ impl DocRegistry {
 
     /// Admit an upload of `path`, in a task of its own: a caller dropped
     /// while it waits drops the wait alone, so a load the admission began
-    /// ends with its session in the registry. See [`Self::admit_upload`].
+    /// ends with its session in the registry. `folder` is the key of the
+    /// folder the path names. See [`Self::admit_upload`].
     pub(crate) async fn upload_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
+        folder: &str,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
-        let (docs, ws, path) = (Arc::clone(self), Arc::clone(workspace), path.to_owned());
+        let (docs, ws) = (Arc::clone(self), Arc::clone(workspace));
+        let (path, folder) = (path.to_owned(), folder.to_owned());
         tokio::spawn(path_gate::carry(async move {
-            docs.admit_upload(&ws, &path, serving).await
+            docs.admit_upload(&ws, &path, &folder, serving).await
         }))
         .await
         .map_err(|e| UploadAdmitError::Load(AttachError::Task(e.to_string())))?
     }
 
-    /// Under the path's lease and the history pin ([`Self::admit_pinned`]): a
-    /// live session that is not removed answers that session, pinned, with
-    /// the lock, whatever the freeze, which its caller reads before it
-    /// writes. A stored history is loaded unattached, as a classic write
-    /// loads it ([`Self::http_writer`]), and answers its session the same
-    /// way; it is not loaded ([`UploadWriter::Unloaded`]) while the
-    /// registry's editors are frozen or `serving` says the caller's handle
-    /// of the workspace is no longer the one to load through. A path with
-    /// no history answers the lock alone, and so do a removed session and a
-    /// history proved gone once they are retired, as a classic write on the
-    /// disk path is answered ([`Self::disk_writer`]); that retirement does
-    /// not run while the editors are frozen ([`UploadWriter::Unretired`]).
+    /// Under a lease of the path's key and of `folder`'s, the key of the
+    /// folder the path names (the root's, [`path_gate::ROOT_KEY`], for a
+    /// path at the root), and the path's history pin, as
+    /// [`Self::disk_writer`] admits a write's publication: a live session
+    /// that is not removed answers that session, pinned, with the lock,
+    /// whatever the freeze, which its caller reads before it writes. A
+    /// stored history is loaded unattached, as a classic write loads it
+    /// ([`Self::http_writer`]), and answers its session the same way; it is
+    /// not loaded ([`UploadWriter::Unloaded`]) while the registry's editors
+    /// are frozen or `serving` says the caller's handle of the workspace is
+    /// no longer the one to load through. A path with no history answers the
+    /// lock alone, and so do a removed session and a history proved gone
+    /// once they are retired, as a classic write on the disk path is
+    /// answered ([`Self::disk_writer`]); that retirement does not run while
+    /// the editors are frozen ([`UploadWriter::Unretired`]).
+    ///
+    /// A load that leaves no session to write through looks at the path
+    /// again under a fresh admission, up to [`UPLOAD_ADMISSION_TURNS`]
+    /// turns in all, every turn's admission ending at the first one's
+    /// deadline: turns exhausted, or that deadline passed, is busy.
     async fn admit_upload(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
+        folder: &str,
         serving: UploadGate,
     ) -> Result<UploadWriter, UploadAdmitError> {
         self.ensure_inventory(workspace).await;
-        loop {
-            let (guard, pin) = self
-                .admit_pinned(Op::Upload, path, None)
+        let mut cutoff = None;
+        for _ in 0..UPLOAD_ADMISSION_TURNS {
+            let start = tokio::time::Instant::now();
+            let deadline = *cutoff.get_or_insert(start + path_gate::ADMISSION_WAIT);
+            let plan =
+                || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
+            let pin = |_: &[String]| Ok(self.histories.try_pin(path));
+            let (guard, pin) = match self
+                .gate
+                .admit_fenced(Op::Upload, Some(deadline), plan, pin)
                 .await
-                .map_err(|Busy| UploadAdmitError::Busy)?;
+            {
+                Ok(admitted) => admitted,
+                Err(Refused::Busy) => return Err(UploadAdmitError::Busy),
+                Err(Refused::Failed(never)) => match never {},
+            };
             let retired = match self.pin_writer(path) {
                 Some(writer) if writer.session.is_removed() => Some(writer),
                 Some(writer) => {
@@ -12319,6 +12397,8 @@ impl DocRegistry {
                                 .load_guarded(workspace, path, guard, pin)
                                 .await
                                 .map_err(UploadAdmitError::Load)?;
+                            #[cfg(test)]
+                            upload_turn_faults::loaded(workspace, path, &_session);
                             match self.pin_writer(path) {
                                 Some(writer) if !writer.session.is_removed() => {
                                     return Ok(UploadWriter::Session(SessionUpload {
@@ -12329,7 +12409,7 @@ impl DocRegistry {
                                 }
                                 // The load left no session to write through,
                                 // or a removed one: the path is looked at
-                                // again.
+                                // again, the lease let go first.
                                 _ => continue,
                             }
                         }
@@ -12355,6 +12435,7 @@ impl DocRegistry {
                 None => UploadWriter::Unretired,
             });
         }
+        Err(UploadAdmitError::Busy)
     }
 
     /// Cold readers and writers share this path-guarded load. The job owns
