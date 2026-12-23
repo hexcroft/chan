@@ -25,7 +25,7 @@ import {
   type MobileRecoveryStatePayload,
 } from "./mobileRecovery";
 import { closePreflightSupport, hostVocabulary, isAclRefusal, peekHostVocabulary } from "./nativeVocabulary";
-import { runBeforeReloadHooks, runPreRecoveryFlushHooks } from "./reloadHooks";
+import { runBeforeReloadHooks, runPreRecoveryFlushHooks, runReloadKeptPageHooks } from "./reloadHooks";
 import { hasStoredToken, setGatewayCsrfTokenReader, withTokenQuery } from "./transport";
 import { isWindowDiscarded } from "./windowDiscard";
 
@@ -479,11 +479,12 @@ export interface MobileRecoverResult {
 /// storage. An app whose vocabulary lacks the preflight is older than it, and
 /// a failed IPC there falls back to `window.location.reload()`. An app with
 /// the preflight asks the page before it reloads, so its refusal keeps the
-/// page, which rejects with the reason, and a stay resolves; neither is
-/// followed by a browser reload. A vocabulary that cannot be read says
-/// neither, so the page is treated as one whose standing is unknown: nothing
-/// runs and the reload rejects with why, and the next reload reads the
-/// vocabulary again. A browser runs the departure hooks and reloads itself.
+/// page, which rejects with the reason after the kept-page hooks ran, and a
+/// stay resolves; neither is followed by a browser reload. A vocabulary that
+/// cannot be read says neither, so the page is treated as one whose standing
+/// is unknown: nothing runs and the reload rejects with why, and the next
+/// reload reads the vocabulary again. A browser runs the departure hooks and
+/// reloads itself.
 export async function reloadWindow(): Promise<void> {
   if (isWindowDiscarded()) return;
   if (isTauriDesktop()) {
@@ -519,8 +520,10 @@ export async function reloadWindow(): Promise<void> {
     } catch (err) {
       if (isWindowDiscarded()) return;
       // An app with the preflight that refused the reload has kept the page,
-      // and a browser reload would leave it without asking.
+      // and a browser reload would leave it without asking. What the
+      // departure hooks wrote for the next page load is taken back.
       if (support === "supported") {
+        runReloadKeptPageHooks();
         throw err instanceof Error ? err : new Error(errorText(err));
       }
       console.warn(

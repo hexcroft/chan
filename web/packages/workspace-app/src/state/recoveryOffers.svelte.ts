@@ -1,6 +1,6 @@
 /// Recovery copies other page loads left, resumed by the loads of their path or offered in its tabs.
 ///
-/// A pumped load takes its place among its path's loads as it begins (`beginLoadSlot`) and sweeps the path once its hub is installed, before its pump dials (`sweepAtInstall`). The sweep never waits on a lock: it asks for each protected copy's id once, `ifAvailable`. Each full replica copy it was granted that still reads the same under the grant, numbers under its own id and has a lineage covering its whole queue is paired, newest first, with the path's loads still to sweep in the order they began: the load resumes its own under its fresh allocator and keeps the claimed id held until its run has gone, and one paired with a load still reading is held for that load. Whatever no load resumes is offered, and each tab's own offer is chosen only once the page knows which ids it holds, so a copy another window holds never displaces a free one. A copy refused at once waits for its id: a grant soon after the load, while the tab is untouched, still resumes it; any other grant offers it. While a load of a path runs, nothing else claims that path's copies.
+/// A pumped load takes its place among its path's loads as it begins (`beginLoadSlot`) and sweeps the path once its hub is installed, before its pump dials (`sweepAtInstall`). The sweep never waits on a lock: it asks for each protected copy's id once, `ifAvailable`. Each full replica copy it was granted that still reads the same under the grant, numbers under its own id and has a lineage covering its whole queue is paired, newest first, with the path's loads still to sweep in the order they began: the load resumes its own under its fresh allocator and keeps the claimed id held until its run has gone, and one paired with a load still reading is held for that load. Whatever no load resumes is offered, and each tab's own offer is chosen only once the page knows which ids it holds, so a copy another window holds never displaces a free one. A copy refused at once waits for its id: a grant soon after the load, while the tab is untouched, still resumes it; any other grant offers it. While a load of a path runs, nothing else claims that path's copies. A copy its writer's window reserved across a reload it ran itself is that window's next page load's first: that load pairs it before any other copy, and a page of another window that is granted its id gives the id back and asks once more when the reservation ends (`yieldsToReload`).
 ///
 /// A protected copy (written under its id's lock) is claimed before it is
 /// offered: the page takes the id's lock, first `ifAvailable` and then by one
@@ -61,6 +61,7 @@ import {
   storeCopyNow,
   tabBusy,
   tabOfLifetime,
+  takeReloadReservation,
   trackLifetimeSet,
 } from "./recoveryCopies.svelte";
 import { lineageOf, queueOf, replicaText, restoreFromRecovery } from "./replica/replica";
@@ -129,6 +130,10 @@ interface Claim {
   ended: boolean;
   /// The load whose sweep was refused this copy at once, while its grant may still resume it there.
   late: LateResume | null;
+  /// Armed while the claim gave its id back to the window that reserved the copy across its reload: it asks for the id once more when it fires, and nothing asks before.
+  retry: ReturnType<typeof setTimeout> | null;
+  /// This window reserved the copy across its own reload: a load here pairs it before any other copy.
+  ours: boolean;
 }
 
 const claims = new Map<string, Claim>();
@@ -300,6 +305,8 @@ function dropClaim(c: Claim): void {
   c.ended = true;
   c.take?.abort();
   c.take = null;
+  if (c.retry !== null) clearTimeout(c.retry);
+  c.retry = null;
   c.hold?.release();
   c.hold = null;
   c.late = null;
@@ -491,7 +498,7 @@ function assign(prefix: string, list: Scanned[], tabsOfPath: Array<{ lifetime: s
       claim.role = "extra";
     }
     if (claim.hold && !claim.hidden && claim.lifetime !== shownIn.get(claim)) claim.redecide = true;
-    if (!claim.hold && !claim.take && !claim.ended) startClaim(claim);
+    if (!claim.hold && !claim.take && claim.retry === null && !claim.ended) startClaim(claim);
   }
 }
 
@@ -511,6 +518,8 @@ function makeClaim(key: string, id: string, prefix: string, writtenAt: number): 
     redecide: false,
     ended: false,
     late: null,
+    retry: null,
+    ours: false,
   };
   claims.set(key, claim);
   return claim;
@@ -577,8 +586,27 @@ function granted(claim: Claim, hold: Hold, gen: number): void {
   settleGrant(claim);
 }
 
-/// Acts on a held claim: a copy a load could not take at once resumes into that load if it still may, else the claim is decided. While that load still runs (sweeping, or its tab still loading), the claim keeps its hold and waits for the load's end (`endLoadSlot`), which tries the resume again.
+/// Reads, under the hold the claim was just granted, what its copy's reload reservation asks. A copy another window reserved is that window's next page load's: the claim gives the hold back with the copy untouched (not resumed, offered, removed or left alone) and asks for the id once more when the reservation ends, by a timer and not a waiting request, which the browser would grant again at once while the reserving window's next page is still loading. A copy this window reserved is marked for the load that pairs it first. Answers whether the hold went back.
+function yieldsToReload(claim: Claim): boolean {
+  const reserved = takeReloadReservation(claim.id);
+  if (reserved === null) return false;
+  if (reserved === "own") {
+    claim.ours = true;
+    return false;
+  }
+  claim.hold?.release();
+  claim.hold = null;
+  // The claim's end clears the timer (`dropClaim`), so it fires only for a claim that still stands.
+  claim.retry = setTimeout(() => {
+    claim.retry = null;
+    startClaim(claim);
+  }, reserved.waitMs);
+  return true;
+}
+
+/// Acts on a held claim: one whose copy another window reserved across its reload gives its hold back (`yieldsToReload`); a copy a load could not take at once resumes into that load if it still may, else the claim is decided. While that load still runs (sweeping, or its tab still loading), the claim keeps its hold and waits for the load's end (`endLoadSlot`), which tries the resume again.
 function settleGrant(claim: Claim): void {
+  if (yieldsToReload(claim)) return;
   if (claim.late !== null) {
     if (slotStates.has(claim.late.slot)) return;
     if (resumeLate(claim)) return;
@@ -1056,7 +1084,7 @@ export type SweepEnd = "resumed" | "offered" | "none" | "ended";
 
 /// The sweep of a pumped load's path, run once its hub is installed and before its pump dials; it answers once both of its passes are done. Sweeps of one path run in turn. It waits on no lock: every take is `ifAvailable`, and an answer slow to come counts as a refusal. After each await and before its one install it checks that the load still stands. A page without Web Locks, in doubt, or whose offers are not installed resumes nothing; its copies are offered once the tab shows its text.
 ///
-/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id, a replica copy among them still able to resume into this load on a grant soon after it.
+/// The first pass pairs the full replica copies the page could take at once, newest first, with the path's loads still to be paired in the order they began (a claim this page already held for the load's tab, or an extra it showed, counts as taken): the load's own is resumed through `resume`, its id's hold kept with the tab until its run has gone, and one paired with a load still reading is held for that load. A copy equal to the loaded text is removed instead only when it is inert with an empty lineage. A copy this window reserved across its own reload is paired before any other, and one another window reserved is given back at once and counts as refused. The second pass leaves the rest to the offers: each copy taken becomes a claim of this tab, its own offer the newest taken, and each refused one waits for its id (one given back to a reload, for its reservation's end), a replica copy among them still able to resume into this load on a grant soon after it.
 export async function sweepAtInstall(s: InstallSweep): Promise<SweepEnd> {
   const state = slotStates.get(s.slot);
   if (state === undefined || state.phase !== "reading") return s.current() ? "none" : "ended";
@@ -1149,10 +1177,14 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
       hold?.release();
       return;
     }
-    if (hold) {
-      claim.hold = hold;
-      held.push(claim);
-    } else refused.push(claim);
+    if (!hold) {
+      refused.push(claim);
+      return;
+    }
+    claim.hold = hold;
+    // A grant across a sleep is read once the doubt ends (`settleGrant`), as any other grant is.
+    if (!doubtArmed() && yieldsToReload(claim)) refused.push(claim);
+    else held.push(claim);
   });
   const standing = s.current() && !doubtArmed() && lifeGen() === gen;
 
@@ -1174,7 +1206,8 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
     }
     full.push({ claim, value, raw: entry.raw });
   }
-  full.sort((a, b) => Number(b.claim === mine) - Number(a.claim === mine) || b.value.writtenAt - a.value.writtenAt);
+  // The copy held for this load, then the copies this window reserved across its own reload, then the rest newest first.
+  full.sort((a, b) => Number(b.claim === mine) - Number(a.claim === mine) || Number(b.claim.ours) - Number(a.claim.ours) || b.value.writtenAt - a.value.writtenAt);
   let resumed = false;
   if (standing) {
     // The copy held for this load is its own; any other goes to the loads still to be paired in the order they began, this one in its turn.
@@ -1211,7 +1244,7 @@ async function sweep(s: InstallSweep, state: SlotState, late: Claim[]): Promise<
         late.push(claim);
       }
     }
-    if (claim.take === null) waitFor(claim);
+    if (claim.take === null && claim.retry === null) waitFor(claim);
   }
   if (!s.current()) return "ended";
   if (resumed) return "resumed";

@@ -5,8 +5,10 @@
 import {
   registerBeforeReloadHook,
   registerPreRecoveryFlushHook,
+  registerReloadKeptPageHook,
 } from "../api/reloadHooks";
 import { setWindowDiscardedReader } from "../api/windowDiscard";
+import { releaseReloadReservations, reserveCopiesForReload } from "./recoveryCopies.svelte";
 import {
   flushSessionSaveOnExit,
   isWindowDiscardedByLibrary,
@@ -32,6 +34,14 @@ registerBeforeReloadHook(() => {
   flushEditsBeforeLeave();
 });
 
+// After the flush, which stores the copies: the reservation names the copy
+// ids the page holds then, so this window's next page load takes them
+// before a window showing the same file is handed them.
+registerBeforeReloadHook(() => {
+  if (discardedByLibrary()) return;
+  reserveCopiesForReload();
+});
+
 registerBeforeReloadHook(() => {
   if (discardedByLibrary()) return;
   persistLayoutToHash({ exiting: true });
@@ -42,10 +52,19 @@ registerBeforeReloadHook(() => {
   flushSessionSaveOnExit();
 });
 
+// The host refused the reload and the page stays: it holds its copy ids
+// still, and a reservation left standing would delay the copies' offer to
+// another window if the person closed this one right after.
+registerReloadKeptPageHook(() => {
+  releaseReloadReservations();
+});
+
 /// The departure steps of a reload the host asked this page about: the
-/// layout hash written for the reload and the session's save, and never an
-/// edit's send, since the page is frozen for the host's operation and what
-/// leaves with its edits is that operation's to decide. The close
+/// page's recovery copies reserved for its next load (the operation's
+/// checks stored them), the layout hash written for the reload and the
+/// session's save, and never an edit's send, since the page is frozen for
+/// the host's operation and what leaves with its edits is that operation's
+/// to decide. The close
 /// controller runs them once, inside the host's freeze for that reload,
 /// after its checks have passed and before it answers. A page registered
 /// with the host runs nothing before `reload_window` itself
@@ -54,6 +73,11 @@ registerBeforeReloadHook(() => {
 /// skip the next or the answer.
 export function runReloadDepartureSteps(): void {
   if (discardedByLibrary()) return;
+  try {
+    reserveCopiesForReload();
+  } catch (err) {
+    console.error("[chan] reload departure: reserving the recovery copies failed", err);
+  }
   try {
     persistLayoutToHash({ exiting: true });
   } catch (err) {

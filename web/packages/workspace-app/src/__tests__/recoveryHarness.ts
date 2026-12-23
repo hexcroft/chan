@@ -5,7 +5,9 @@
 // loaded after `vi.resetModules()` with `navigator.locks` set to that page's
 // view of the manager. A page's lifecycle events go to a window and a
 // document of its own, so a `pagehide` reaches one page and not another, as
-// a browser fires it.
+// a browser fires it. Each page's window has a `sessionStorage` of its own,
+// which the next page load of one window is given again, as a reload keeps
+// it, and which a duplicate of the window starts with a copy of.
 //
 // A page's view of the manager is recorded (every request with its options,
 // every query) and can be made to fail, so a pin can read which names a page
@@ -37,10 +39,50 @@ export class PageDocument extends EventTarget {
   visibilityState: DocumentVisibilityState = "visible";
 }
 
-/// A page's window: the listeners the registry adds to its page.
+/// A window's own `sessionStorage`: what its pages wrote, in the order they first wrote each key.
+export class PageSession implements Storage {
+  #entries = new Map<string, string>();
+
+  constructor(from?: Storage) {
+    if (from !== undefined) for (let i = 0; i < from.length; i += 1) this.#entries.set(from.key(i)!, from.getItem(from.key(i)!)!);
+  }
+
+  get length(): number {
+    return this.#entries.size;
+  }
+
+  key(index: number): string | null {
+    return [...this.#entries.keys()][index] ?? null;
+  }
+
+  getItem(key: string): string | null {
+    return this.#entries.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.#entries.set(key, String(value));
+  }
+
+  removeItem(key: string): void {
+    this.#entries.delete(key);
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+
+  [name: string]: unknown;
+}
+
+/// A page's window: the listeners the registry adds to its page, and the window's `sessionStorage`, which throws on the read where the page may not use it (`session` null), as a browser's does.
 export class PageWindow extends EventTarget {
-  constructor(readonly document: PageDocument) {
+  constructor(readonly document: PageDocument, private readonly session: Storage | null) {
     super();
+  }
+
+  get sessionStorage(): Storage {
+    if (this.session === null) throw new DOMException("the page may not use this store", "SecurityError");
+    return this.session;
   }
 }
 
@@ -94,6 +136,13 @@ export type ReactivityModule = typeof import("svelte/reactivity");
 export type SyncDoubles = typeof import("./replicaSync");
 export type ClientModule = typeof import("../api/client");
 
+/// A page's reload boundary: the hooks an app-run reload runs, the module that registers the app's own, and the reload entry point.
+export interface ReloadBoundary {
+  readonly hooks: typeof import("../api/reloadHooks");
+  readonly steps: typeof import("../state/windowReload");
+  readonly desktop: typeof import("../api/desktop");
+}
+
 export interface Page {
   readonly id: string;
   readonly copies: CopiesModule;
@@ -112,8 +161,12 @@ export interface Page {
   readonly client: ClientModule;
   /// With `sync`, the page's own socket doubles and load helpers (`docSockets`, `load`, `goLive`, `land`), installed through the page's own transport; null otherwise.
   readonly sync: SyncDoubles | null;
+  /// With `reload`, the page's own reload boundary; null otherwise.
+  readonly reload: ReloadBoundary | null;
   readonly win: PageWindow;
   readonly doc: PageDocument;
+  /// The `sessionStorage` of the page's window, or null where the page may not use it.
+  readonly session: Storage | null;
   readonly locks: LockRecord;
   readonly faults: LockFaults;
   /// Runs the page's pending effects.
@@ -135,6 +188,10 @@ export interface PageOptions {
   install?: boolean;
   /// Loads pumped: the sync module loaded in the page's module graph, so a load of eligible text binds a pump, and the page's document sockets recorded (`Page.sync`).
   sync?: boolean;
+  /// The `sessionStorage` of the page's window: a new empty one unless given, the store of the page it follows for the next load of one window (a reload keeps it), a copy of another page's (`new PageSession(other.session)`) for a duplicate of that window, and null for a window whose page may not use it.
+  session?: Storage | null;
+  /// The page's reload boundary loaded in its module graph (`Page.reload`), so the page can leave by a reload the app runs.
+  reload?: boolean;
 }
 
 const open: Page[] = [];
@@ -160,6 +217,9 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
   const mirror = await import("../state/replica/mirror");
   const reactivity = await import("svelte/reactivity");
   const client = await import("../api/client");
+  const reload: ReloadBoundary | null = options.reload === true
+    ? { hooks: await import("../api/reloadHooks"), steps: await import("../state/windowReload"), desktop: await import("../api/desktop") }
+    : null;
   let sync: SyncDoubles | null = null;
   if (options.sync === true) {
     await import("../state/docSyncReplica.svelte");
@@ -169,7 +229,8 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
   const root = options.root === undefined ? ROOT : options.root;
   workspace.workspace.info = root === null ? null : ({ root, label: "w" } as never);
   const doc = new PageDocument();
-  const win = new PageWindow(doc);
+  const session = options.session === undefined ? new PageSession() : options.session;
+  const win = new PageWindow(doc, session);
   const stops: Array<() => void> = [];
   const page: Page = {
     id,
@@ -186,8 +247,10 @@ export async function openPage(manager: FakeLockManager, id: string, options: Pa
     reactivity,
     client,
     sync,
+    reload,
     win,
     doc,
+    session,
     locks: record,
     faults,
     flush: () => svelte.flushSync(),
@@ -259,6 +322,35 @@ export function beforeunload(page: Page): void {
 
 export function focus(page: Page): void {
   page.win.dispatchEvent(new FocusEvent("focus"));
+}
+
+/// The page goes for good, as a tab the person closes or a reload the browser runs: its unload events, then every lock it holds.
+export function unload(manager: FakeLockManager, page: Page): void {
+  beforeunload(page);
+  pagehide(page, false);
+  manager.kill(page.id);
+}
+
+/// The page leaves by a reload the app runs in a browser (`reloadWindow`): its departure hooks, then the browser's reload, which unloads it.
+export async function appReload(manager: FakeLockManager, page: Page): Promise<void> {
+  const location = window.location;
+  const url = location.href;
+  // jsdom's `location.reload` is not configurable, so the whole object is swapped for the call.
+  Object.defineProperty(window, "location", { value: { ...location, reload: () => unload(manager, page) }, configurable: true, writable: true });
+  try {
+    await page.reload!.desktop.reloadWindow();
+  } finally {
+    Object.defineProperty(window, "location", { value: location, configurable: true, writable: true });
+    // The layout hash the departure wrote is the reloading window's alone.
+    window.history.replaceState(null, "", url);
+  }
+}
+
+/// The page leaves by a reload its desktop host runs after asking it: the host's freeze stores the copies, the page runs its departure steps, and the host replaces it with no unload event.
+export function hostReload(manager: FakeLockManager, page: Page): void {
+  page.copies.flushEditsToRecovery();
+  page.reload!.steps.runReloadDepartureSteps();
+  manager.kill(page.id);
 }
 
 /// The storage event a browser fires in `page` after another window changed

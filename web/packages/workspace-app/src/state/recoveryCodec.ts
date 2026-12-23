@@ -109,6 +109,38 @@ export type CopyValue =
   | (CopyEnvelope & { kind: "text" | "not-chosen"; text: string })
   | (CopyEnvelope & { kind: "replica"; copy: ReplicaCopy });
 
+/// Where a window that reloads itself reserves the copy under an id for its next page load: outside `RECOVERY_PREFIX` like the spent records, so no scan of copies reads, counts or prunes it, and under a prefix of its own, so no scan of spent records does either.
+export const RELOAD_PREFIX = "chan:recovery-reload:";
+/// How long a reservation keeps other windows from a reloading window's copy: the time a reload has to bring its next page up, after which the copy is any window's again.
+export const RELOAD_GRACE_MS = 5_000;
+
+/// Where a window keeps the token of its last reload, in its own `sessionStorage`: the next page load of the same window reads it there, and no other window does, since one the browser duplicated from it earlier copied the store before the token was written.
+export const RELOAD_TOKEN_KEY = "chan.recovery.reload";
+
+/// A reservation as stored: the token of the reload whose next page load takes the copy first, and the wall-clock time it stands until.
+export interface ReloadReservation {
+  reload: string;
+  until: number;
+}
+
+export function reloadKey(id: string): string {
+  return RELOAD_PREFIX + id;
+}
+
+export function encodeReloadReservation(r: ReloadReservation): string {
+  return JSON.stringify({ format: 1, reload: r.reload, until: r.until });
+}
+
+/// The reservation `raw` holds, or null for anything `encodeReloadReservation` does not write.
+export function parseReloadReservation(raw: string): ReloadReservation | null {
+  const o = parseJson(raw);
+  if (!isRecord(o) || own(o, "format") !== 1) return null;
+  const reload = own(o, "reload");
+  const until = own(o, "until");
+  if (typeof reload !== "string" || reload === "" || typeof until !== "number" || !Number.isFinite(until)) return null;
+  return { reload, until };
+}
+
 /// The stored form, fields in one order so equal values store equal bytes.
 export function encodeCopy(v: CopyValue): string {
   const envelope = {

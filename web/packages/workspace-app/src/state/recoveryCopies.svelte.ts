@@ -37,9 +37,15 @@ import {
   copyUnits,
   COPY_TTL_MS,
   encodeCopy,
+  encodeReloadReservation,
   parseCopyKey,
+  parseReloadReservation,
   RECOVERY_BUDGET_UNITS,
   RECOVERY_PREFIX,
+  RELOAD_GRACE_MS,
+  RELOAD_PREFIX,
+  RELOAD_TOKEN_KEY,
+  reloadKey,
   type CopyPath,
   type LineageEntry,
   type LostRef,
@@ -2192,6 +2198,107 @@ export function commitDiscard(
 }
 
 // ---------------------------------------------------------------------------
+// Reload reservations.
+//
+// A page that reloads itself lets its copy ids go before its next page load exists, and the browser hands each to whichever window asks first: a window showing the same file, which would resume the edits into its own tab or offer them behind a banner while the reloaded window reads the file as saved. So a page that reloads itself reserves each copy it holds for a short grace, under a token it mints for that reload and leaves in its window's `sessionStorage`, and a page of any other window that comes to hold such an id gives it back until the grace ends. Only the next page load of the same window finds the token: the window's id would not tell it from a duplicate the browser made of it, which shares the id, while the duplicate's store was copied before the token was written. A window the person closes, and a reload the browser runs, reserve nothing: their copies go to the next window at once.
+
+/// The window the registry is installed in: its `sessionStorage` is this window's alone. Set while lifetimes are tracked.
+let reloadPage: Window | null = null;
+
+/// The token of the last reload this window ran, which brought this page if it is that reload's; null when the window ran none or its store cannot be read (reading the store itself throws where the page may not use it).
+function reloadToken(): string | null {
+  try {
+    return reloadPage?.sessionStorage.getItem(RELOAD_TOKEN_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/// The copy ids this page reserved: a reload that keeps the page takes exactly these back.
+const reloadReserved = new Set<string>();
+/// Reservations of other windows this page gave an id back for, by copy id: the bytes read and when they were first read, so each is deferred to for one grace at most whatever time it names.
+const reloadDeferred = new Map<string, { raw: string; at: number }>();
+
+/// Reserves, for this window's next page load, the copy under every protected key a live lifetime owns: only a copy written under its id's lock is handed on by that lock. Called at a reload this page runs itself, after its copies are stored. The reload's token goes into the window's `sessionStorage` first, over any earlier one, and a window whose store refuses it reserves nothing: a reservation no page can prove its own would only keep the copy from every window for the grace. Best-effort beyond that: a reservation storage refuses is skipped, since the copies are stored already and the reload goes on either way.
+export function reserveCopiesForReload(): void {
+  const s = store();
+  if (s === null) return;
+  const ids: string[] = [];
+  for (const l of lifetimes.values()) {
+    for (const key of l.owned.keys()) {
+      const parts = parseCopyKey(key);
+      if (parts !== null && parts.gen === null) ids.push(parts.id);
+    }
+  }
+  if (ids.length === 0) return;
+  const reload = newUuid();
+  try {
+    // A lifetime owns a key only while the registry is installed, so the page is set.
+    reloadPage!.sessionStorage.setItem(RELOAD_TOKEN_KEY, reload);
+  } catch {
+    return;
+  }
+  const value = encodeReloadReservation({ reload, until: Date.now() + RELOAD_GRACE_MS });
+  for (const id of ids) {
+    try {
+      s.setItem(reloadKey(id), value);
+      reloadReserved.add(id);
+    } catch {
+      // The copy goes unreserved: another window may take it first, as it would with no reservation at all.
+    }
+  }
+}
+
+/// Takes back the reservations this page wrote: the reload they were written for kept the page, which still holds every id, so none is left to stand past the page's own later close. The token stays: the window's next reload writes over it.
+export function releaseReloadReservations(): void {
+  for (const id of reloadReserved) removeKey(reloadKey(id));
+  reloadReserved.clear();
+}
+
+/// What the reload reservation of copy `id` asks of this page, which has just been granted the id's lock: `"own"` when it names the token this window holds, so a load here takes it before any other copy; how long to give the id back for when another window's reservation still stands; null when there is none. A reservation read here is spent: one that is this window's, has run out, or holds nothing `encodeReloadReservation` writes is removed. Another window's is deferred to until the time it names and never longer than one grace from this page's first read of it, so a time far ahead (a clock that moved, a damaged value) cannot keep a copy from every window.
+export function takeReloadReservation(id: string, now = Date.now()): "own" | { waitMs: number } | null {
+  const key = reloadKey(id);
+  const read = readKey(key);
+  if (!("raw" in read) || read.raw === null) {
+    reloadDeferred.delete(id);
+    return null;
+  }
+  const spend = (): void => {
+    removeKey(key);
+    reloadDeferred.delete(id);
+  };
+  const r = parseReloadReservation(read.raw);
+  if (r === null) {
+    spend();
+    return null;
+  }
+  const seen = reloadDeferred.get(id);
+  const since = seen?.raw === read.raw ? seen.at : now;
+  const waitMs = Math.min(Math.max(0, r.until - now), since + RELOAD_GRACE_MS - now);
+  if (waitMs <= 0) {
+    spend();
+    return null;
+  }
+  if (r.reload === reloadToken()) {
+    spend();
+    return "own";
+  }
+  reloadDeferred.set(id, { raw: read.raw, at: since });
+  return { waitMs };
+}
+
+/// At app load: removes every reservation that has run out or holds nothing `encodeReloadReservation` writes, so none outlives the reload it was written for. One that still stands is left for the page that is granted its id.
+function sweepReloadReservations(now: number): void {
+  for (const key of storedKeys()) {
+    if (!key.startsWith(RELOAD_PREFIX)) continue;
+    const read = readKey(key);
+    if (!("raw" in read) || read.raw === null) continue;
+    const r = parseReloadReservation(read.raw);
+    if (r === null || r.until <= now) removeKey(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Storage events from other windows.
 
 const keyListeners = new Set<(key: string | null) => void>();
@@ -2224,7 +2331,8 @@ function onStorage(event: Event): void {
 // ---------------------------------------------------------------------------
 // App-load sweep.
 
-/// At app load: the ledger, and the 7-day TTL by class. A protected key is
+/// At app load: the ledger, the reload reservations that ran out
+/// (`sweepReloadReservations`), and the 7-day TTL by class. A protected key is
 /// removed only under an `ifAvailable` hold of its id, only while a re-read
 /// finds the same old value, and only when no arm came between the ask and
 /// the grant (a grant during a doubt, or across one, removes nothing); an
@@ -2232,6 +2340,7 @@ function onStorage(event: Event): void {
 /// never. Then the spent records (`sweepSpent`), only when every key read.
 function sweepAtLoad(now: number): void {
   rescanLedger();
+  sweepReloadReservations(now);
   const listed = walkKeys();
   let complete = listed.complete;
   const named = new Set<string>();
@@ -2334,6 +2443,7 @@ let armedByPagehide = false;
 export function installRecoveryCopies(page: Window = window): () => void {
   if (installed) return () => {};
   installed = true;
+  reloadPage = page;
   if (lockManager && !noLock) {
     pageLocks = new PageLocks(lockManager, onLockFailure, onRevoked);
     // A failed manager's page life is let go but may still answer a check it
@@ -2411,6 +2521,7 @@ export function installRecoveryCopies(page: Window = window): () => void {
     page.removeEventListener("storage", onStorage);
     stopEffects();
     for (const l of [...lifetimes.values()]) endLifetime(l);
+    reloadPage = null;
     installed = false;
   };
 }
