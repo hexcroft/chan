@@ -35,6 +35,7 @@ import {
   copyKey,
   copyPathPrefix,
   copyUnits,
+  COPY_RESTAMP_AGE_MS,
   COPY_TTL_MS,
   encodeCopy,
   encodeReloadReservation,
@@ -46,6 +47,7 @@ import {
   RELOAD_PREFIX,
   RELOAD_TOKEN_KEY,
   reloadKey,
+  restampCopy,
   type CopyPath,
   type LineageEntry,
   type LostRef,
@@ -509,8 +511,8 @@ const uncaptured = new SvelteSet<string>();
 /// Bumped whenever a lifetime's proof, failure or schedule changes, so a
 /// status read re-runs.
 const statusTicks = new SvelteMap<string, number>();
-/// What a lifetime's listeners hear. `stranded` names a lifetime whose pumped tab the manager's failure left with work under ids the page can no longer prove; it follows `lock-failed`, once per such lifetime.
-export type LifetimeEvent = "lost" | "doubt-ended" | "ended" | "stored" | "lock-failed" | "stranded";
+/// What a lifetime's listeners hear. `doubt-armed` and `doubt-ended` are the page's, told with no lifetime: the page may be put to sleep from the first on, and its wake check has answered at the second. `stranded` names a lifetime whose pumped tab the manager's failure left with work under ids the page can no longer prove; it follows `lock-failed`, once per such lifetime.
+export type LifetimeEvent = "lost" | "doubt-armed" | "doubt-ended" | "ended" | "stored" | "lock-failed" | "stranded";
 /// Listeners of lifetime changes: the offers' module, and whoever answers a stranded lifetime.
 const lifetimeListeners = new Set<(event: LifetimeEvent, lifetime: string) => void>();
 
@@ -2037,12 +2039,38 @@ export function flushEditsToRecovery(): StoreAllResult {
   return storeAllCopiesNow();
 }
 
+/// Stamps the protected copy under `key`, which `l` owns, as written at `now` once it is older than `COPY_RESTAMP_AGE_MS`. Its tab is open here, so the time since the write is no sign that its text was abandoned, yet once the page is gone the app-load sweep of whichever page loads next, this window's own among them, would remove the copy for that time alone. It is written as every protected copy is, under the hold of its id and outside a doubt, and only over the bytes the lifetime last wrote there. Nothing but the time changes, in storage and in what the lifetime keeps of those bytes, so a proof of the copy stands as it stood. A stamp storage refuses leaves the copy and its proof as they are.
+function restampDeparting(l: Lifetime, key: string, id: string, entry: { gen: number; value: string }, now: number): void {
+  if (doubtArmed() || !heldBy(l, id)) return;
+  const read = readKey(key);
+  if (!("raw" in read) || read.raw !== entry.value) return;
+  const c = classifyStored(key, read);
+  if (c.class !== "valid" || now - c.value.writtenAt <= COPY_RESTAMP_AGE_MS) return;
+  const value = restampCopy(read.raw, now);
+  if (value === null || put(key, value) !== null) return;
+  entry.value = value;
+  if (l.proof?.key === key) l.proof.value = value;
+}
+
+/// Stamps every protected copy a live lifetime owns that has grown old (`restampDeparting`). Called where the page itself is about to go, by a reload it runs, a reload or a close the browser runs, or a close the person confirmed: from then on nothing of this page vouches for the copy, and its lifetime counts from here. A hide alone stamps nothing, since the page lives on behind it.
+function stampDepartingCopies(): void {
+  const now = Date.now();
+  for (const l of lifetimes.values()) {
+    for (const [key, entry] of l.owned) {
+      const parts = parseCopyKey(key);
+      if (parts !== null && parts.gen === null) restampDeparting(l, key, parts.id, entry, now);
+    }
+  }
+}
+
 /// The flush before a deliberate leave or a real unload: the hide flush,
+/// the stamp of each copy that has grown old (`stampDepartingCopies`),
 /// then each tab's last push, a throw caught per tab. A tab whose edits a
 /// close discarded, or whose editors the close barrier covers, pushes
 /// nothing: the close decides what of it leaves.
 export function flushEditsBeforeLeave(): void {
   flushEditsToRecovery();
+  stampDepartingCopies();
   for (const tabId of host?.flushTabIds() ?? []) {
     const lifetime = host!.tabById(tabId)?.tabLifetimeId;
     if (lifetime !== undefined && (isWriteFenced(lifetime) || closeBarrier?.covers(lifetime))) continue;
@@ -2216,13 +2244,29 @@ function reloadToken(): string | null {
 
 /// The copy ids this page reserved: a reload that keeps the page takes exactly these back.
 const reloadReserved = new Set<string>();
-/// Reservations of other windows this page gave an id back for, by copy id: the bytes read and when they were first read, so each is deferred to for one grace at most whatever time it names.
-const reloadDeferred = new Map<string, { raw: string; at: number }>();
+/// What the page keeps of another window's reservation it gave an id back for: the bytes read, when it first read them on the clock nothing sets (`performance.now()`), and whether the wait it gave them then has run out, which a timer of its own records.
+interface ReloadGrace {
+  readonly raw: string;
+  readonly at: number;
+  ended: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+}
 
-/// Reserves, for this window's next page load, the copy under every protected key a live lifetime owns: only a copy written under its id's lock is handed on by that lock. Called at a reload this page runs itself, after its copies are stored. The reload's token goes into the window's `sessionStorage` first, over any earlier one, and a window whose store refuses it reserves nothing: a reservation no page can prove its own would only keep the copy from every window for the grace. Best-effort beyond that: a reservation storage refuses is skipped, since the copies are stored already and the reload goes on either way.
+/// Reservations of other windows this page gave an id back for, by copy id, so each value is deferred to for one grace at most whatever time it names and wherever the wall clock moves meanwhile. A claim that ends and one that follows it read the same entry.
+const reloadDeferred = new Map<string, ReloadGrace>();
+
+function forgetReloadGrace(id: string): void {
+  const seen = reloadDeferred.get(id);
+  if (seen === undefined) return;
+  if (seen.timer !== null) clearTimeout(seen.timer);
+  reloadDeferred.delete(id);
+}
+
+/// Reserves, for this window's next page load, the copy under every protected key a live lifetime owns: only a copy written under its id's lock is handed on by that lock. Called at a reload this page runs itself, after its copies are stored. Each such copy is first stamped as written now where it has grown old (`stampDepartingCopies`), reserved or not, since a reload its host runs comes here with no leave flush before it, and the copy must outlive the reservation for whichever window comes for it later. The reload's token goes into the window's `sessionStorage` first, over any earlier one, and a window whose store refuses it reserves nothing: a reservation no page can prove its own would only keep the copy from every window for the grace. Best-effort beyond that: a reservation storage refuses is skipped, since the copies are stored already and the reload goes on either way.
 export function reserveCopiesForReload(): void {
   const s = store();
   if (s === null) return;
+  stampDepartingCopies();
   const ids: string[] = [];
   for (const l of lifetimes.values()) {
     for (const key of l.owned.keys()) {
@@ -2255,17 +2299,17 @@ export function releaseReloadReservations(): void {
   reloadReserved.clear();
 }
 
-/// What the reload reservation of copy `id` asks of this page, which has just been granted the id's lock: `"own"` when it names the token this window holds, so a load here takes it before any other copy; how long to give the id back for when another window's reservation still stands; null when there is none. A reservation read here is spent: one that is this window's, has run out, or holds nothing `encodeReloadReservation` writes is removed. Another window's is deferred to until the time it names and never longer than one grace from this page's first read of it, so a time far ahead (a clock that moved, a damaged value) cannot keep a copy from every window.
+/// What the reload reservation of copy `id` asks of this page, which has just been granted the id's lock: `"own"` when it names the token this window holds, so a load here takes it before any other copy; how long to give the id back for when another window's reservation still stands; null when there is none. A reservation read here is spent: one that is this window's, has run out, or holds nothing `encodeReloadReservation` writes is removed. Another window's is deferred to until the time it names and never longer than one grace from this page's first read of that value. The grace is measured on the clock nothing sets and ends for good once the wait first given has run out, so neither a time far ahead (a damaged value) nor a wall clock set back while the page waits keeps a copy from every window. Other bytes under the id are another reload's reservation, with a grace of its own.
 export function takeReloadReservation(id: string, now = Date.now()): "own" | { waitMs: number } | null {
   const key = reloadKey(id);
   const read = readKey(key);
   if (!("raw" in read) || read.raw === null) {
-    reloadDeferred.delete(id);
+    forgetReloadGrace(id);
     return null;
   }
   const spend = (): void => {
     removeKey(key);
-    reloadDeferred.delete(id);
+    forgetReloadGrace(id);
   };
   const r = parseReloadReservation(read.raw);
   if (r === null) {
@@ -2273,8 +2317,9 @@ export function takeReloadReservation(id: string, now = Date.now()): "own" | { w
     return null;
   }
   const seen = reloadDeferred.get(id);
-  const since = seen?.raw === read.raw ? seen.at : now;
-  const waitMs = Math.min(Math.max(0, r.until - now), since + RELOAD_GRACE_MS - now);
+  const grace = seen?.raw === read.raw ? seen : null;
+  const left = grace === null ? RELOAD_GRACE_MS : grace.ended ? 0 : grace.at + RELOAD_GRACE_MS - performance.now();
+  const waitMs = Math.min(Math.max(0, r.until - now), left);
   if (waitMs <= 0) {
     spend();
     return null;
@@ -2283,8 +2328,26 @@ export function takeReloadReservation(id: string, now = Date.now()): "own" | { w
     spend();
     return "own";
   }
-  reloadDeferred.set(id, { raw: read.raw, at: since });
+  if (grace === null) {
+    forgetReloadGrace(id);
+    const first: ReloadGrace = { raw: read.raw, at: performance.now(), ended: false, timer: null };
+    // The wait given now is the whole of this value's grace here: once it has run out the value is ended, whatever either clock reads when the page next looks.
+    first.timer = setTimeout(() => {
+      first.timer = null;
+      first.ended = true;
+    }, waitMs);
+    reloadDeferred.set(id, first);
+  }
   return { waitMs };
+}
+
+/// Whether a reload reservation of copy `id` stands at `now`. It is read and nothing more: the page it was written for still finds it, and no grace starts here for it. One that cannot be read counts as standing, since what it may keep is not removed on a guess.
+function reloadReservationStands(id: string, now: number): boolean {
+  const read = readKey(reloadKey(id));
+  if (!("raw" in read)) return true;
+  if (read.raw === null) return false;
+  const r = parseReloadReservation(read.raw);
+  return r !== null && r.until > now;
 }
 
 /// At app load: removes every reservation that has run out or holds nothing `encodeReloadReservation` writes, so none outlives the reload it was written for. One that still stands is left for the page that is granted its id.
@@ -2337,7 +2400,11 @@ function onStorage(event: Event): void {
 /// finds the same old value, and only when no arm came between the ask and
 /// the grant (a grant during a doubt, or across one, removes nothing); an
 /// unprotected key by its exact key; legacy, foreign and unreadable values
-/// never. Then the spent records (`sweepSpent`), only when every key read.
+/// never. A protected copy whose reload reservation stands is its window's
+/// next page load's, however old: its id is not asked for, so that load's
+/// own request is not refused for this one, and a reservation written
+/// between the ask and the grant is read again under the hold.
+/// Then the spent records (`sweepSpent`), only when every key read.
 function sweepAtLoad(now: number): void {
   rescanLedger();
   sweepReloadReservations(now);
@@ -2360,14 +2427,14 @@ function sweepAtLoad(now: number): void {
       continue;
     }
     const locks = pageLockManager();
-    if (!locks) continue;
+    if (!locks || reloadReservationStands(parts.id, now)) continue;
     const raw = read.raw;
     const owner = {};
     const gen = lifeGen();
     void locks.take(copyLockName(parts.id), owner, { ifAvailable: true }).then((hold) => {
       if (!hold) return;
       try {
-        if (!doubtArmed() && !noLock && lifeGen() === gen) removeHeldKey(key, raw);
+        if (!doubtArmed() && !noLock && lifeGen() === gen && !reloadReservationStands(parts.id, Date.now())) removeHeldKey(key, raw);
       } finally {
         hold.release();
       }
@@ -2467,7 +2534,9 @@ export function installRecoveryCopies(page: Window = window): () => void {
     flushEditsToRecovery();
   };
   const arm = (): void => {
-    pageLife?.arm();
+    if (pageLife === null) return;
+    pageLife.arm();
+    for (const listener of lifetimeListeners) listener("doubt-armed", "");
   };
   const wake = (): void => {
     for (const l of lifetimes.values()) if (uncaptured.has(l.id)) writeTrigger(l);
@@ -2521,6 +2590,7 @@ export function installRecoveryCopies(page: Window = window): () => void {
     page.removeEventListener("storage", onStorage);
     stopEffects();
     for (const l of [...lifetimes.values()]) endLifetime(l);
+    for (const id of [...reloadDeferred.keys()]) forgetReloadGrace(id);
     reloadPage = null;
     installed = false;
   };

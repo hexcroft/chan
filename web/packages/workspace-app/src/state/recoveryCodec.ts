@@ -15,6 +15,8 @@ export const SPENT_PREFIX = "chan:recovery-spent:";
 /// What every copy may take in UTF-16 code units, keys included.
 export const RECOVERY_BUDGET_UNITS = 4_718_592;
 export const COPY_TTL_MS = 604_800_000;
+/// The age past which a page that reloads itself stamps a copy it leaves as written at the reload: half the lifetime, so a copy a live tab departs with has at least half of that lifetime ahead of it.
+export const COPY_RESTAMP_AGE_MS = COPY_TTL_MS / 2;
 
 const COPY_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const GEN = /^(?:0|[1-9][0-9]*)$/;
@@ -159,6 +161,13 @@ export function encodeCopy(v: CopyValue): string {
     unverifiedLost: v.unverifiedLost.map((l) => ({ id: l.id, key: l.key, gen: l.gen })),
   };
   return JSON.stringify(v.kind === "replica" ? { ...envelope, copy: v.copy } : { ...envelope, text: v.text });
+}
+
+/// The stored copy `raw` with `at` as the time it was written and nothing else changed, or null when `raw` holds no JSON object that names such a time. The value is rebuilt from what `raw` parses to, never from what this version reads of it, so a field this version does not know is kept.
+export function restampCopy(raw: string, at: number): string | null {
+  const o = parseJson(raw);
+  if (!isRecord(o) || !Object.hasOwn(o, "writtenAt")) return null;
+  return JSON.stringify({ ...o, writtenAt: at });
 }
 
 /// One `getItem`: what it returned, or what it threw.

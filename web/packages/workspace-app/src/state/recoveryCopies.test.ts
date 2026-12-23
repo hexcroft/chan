@@ -1025,6 +1025,8 @@ describe("the wake check", () => {
   // WebKit also drops a cached page's queued requests, and rejects each
   // with an AbortError, never granted, once the page is shown again: a
   // claim waiting on a live writer's copy must wait on, not fail the page.
+  // The claim withdraws its own request as the page goes, so it asks twice
+  // once the page is back, at once and then by one waiting request.
   test.each([
     ["before its wake check ends", false],
     ["after its wake check ends", true],
@@ -1087,7 +1089,7 @@ describe("the wake check", () => {
       before: { offers: [], waiting: 1, asked: 2 },
       dropped: { waiting: 0 },
       woken: {
-        armedAtDrop: !late, armed: false, lockFree: false, failedMidLife: false, warned: 0, offers: [], sent: [false], waiting: 1, holder: "a",
+        armedAtDrop: !late, armed: false, lockFree: false, failedMidLife: false, warned: 0, offers: [], sent: [false, false], waiting: 1, holder: "a",
       },
       written: { form: "protected", holder: "b" },
       claimed: "b",

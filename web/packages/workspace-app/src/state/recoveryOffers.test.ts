@@ -599,7 +599,7 @@ describe("under every grant", () => {
     });
   });
 
-  test("a claim granted while the doubt is armed decides only once the check ends it", async () => {
+  test("a claim whose id comes free while the doubt is armed takes it and decides only once the check ends the doubt", async () => {
     holdName(manager, "w", name("x"));
     plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
     const b = await load();
@@ -611,7 +611,9 @@ describe("under every grant", () => {
     pageshow(b, true);
     await settle(b);
 
-    expect({ armed, after: shown(b).map((o) => o.text) }).toEqual({ armed: { offers: [], holder: "b" }, after: ["theirs"] });
+    expect({ armed, after: shown(b).map((o) => o.text), holder: manager.holder(name("x")) }).toEqual({
+      armed: { offers: [], holder: null }, after: ["theirs"], holder: "b",
+    });
   });
 
   // Nothing read before an arm is acted on after it: a grant whose lifecycle
@@ -964,6 +966,32 @@ describe("Restore", () => {
 
     expect({ first, blocked, second, blocking, enabled, third, content: tab(b).content, holderA: manager.holder(name("a")) }).toEqual({
       first: "held", blocked: true, second: "held", blocking: 1, enabled: true, third: "applied", content: "theirs", holderA: null,
+    });
+  });
+
+  test("a page that may be asleep withdraws the probe, so it never holds the name in its sleep, and probes again once it has woken", async () => {
+    holdName(manager, "w", name("a"));
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const first = await restore(b, offer);
+    const waiting = manager.waiting(name("a"));
+    pagehide(b, true);
+    const asleep = { waiting: manager.waiting(name("a")), blocked: b.offers.offerBlocked(offer) };
+    // The name's holder goes while the page sleeps, and another window takes the name.
+    manager.kill("w");
+    await settle(b);
+    const free = manager.holder(name("a"));
+    holdName(manager, "w2", name("a"));
+    pageshow(b, true);
+    await settle(b);
+    const woken = { waiting: manager.waiting(name("a")), blocked: b.offers.offerBlocked(offer) };
+    manager.kill("w2");
+    await settle(b);
+
+    expect({ first, waiting, asleep, free, woken, enabled: !b.offers.offerBlocked(offer), holder: manager.holder(name("a")) }).toEqual({
+      first: "held", waiting: 1, asleep: { waiting: 0, blocked: true }, free: null, woken: { waiting: 1, blocked: true }, enabled: true, holder: null,
     });
   });
 

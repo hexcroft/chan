@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Whose a recovery copy is across a reload its window runs itself, while another window shows the same file. The reloading window reserves each copy it holds for its next page load, under a token it leaves in its own `sessionStorage`: that load resumes the copy under the copy's own id, ahead of any newer copy another writer left, and a page of any other window that is handed the copy's id meanwhile, a duplicate of the reloading window among them, gives it back untouched and asks once more when the reservation ends. A window the person closes reserves nothing, so its copy goes to the other window at once; a reload whose next page never comes leaves the copy to the other window after five seconds, however far ahead its reservation's time reads.
+// Whose a recovery copy is across a reload its window runs itself, while another window shows the same file. The reloading window reserves each copy it holds for its next page load, under a token it leaves in its own `sessionStorage`: that load resumes the copy under the copy's own id, ahead of any newer copy another writer left, and a page of any other window that is handed the copy's id meanwhile, a duplicate of the reloading window among them, gives it back untouched and asks once more when the reservation ends. A window the person closes reserves nothing, so its copy goes to the other window at once; a reload whose next page never comes leaves the copy to the other window after five seconds, however far ahead its reservation's time reads and wherever the wall clock is set meanwhile. A page that may be asleep holds no copy's id it did not hold before: it withdraws the requests it has waiting, asks for none, and gives back untouched any id granted to it before its wake check answers, so a sleeping window never keeps a copy from the reloading window's next page.
 //
 // Each page is loaded through `pumpedPage` (fresh module instances over the one jsdom localStorage and one FakeLockManager, the page's own socket doubles), with a `sessionStorage` of its own: the next page of the same window is given the same store, and a duplicate of a window a copy of it. A reload the app runs goes through the page's own `reloadWindow`.
 
@@ -10,6 +10,8 @@ import { FakeLockManager } from "../__tests__/fakeLocks";
 import {
   appReload,
   closePages,
+  freeze,
+  holdName,
   openPage,
   pagehide,
   PageSession,
@@ -17,13 +19,14 @@ import {
   plantReplica,
   plantText,
   recoveryKeys,
+  resume,
   settle,
   storageEvent,
   stored,
   unload,
   type Page,
 } from "../__tests__/recoveryHarness";
-import { asksFor, copyIdOf, DISK, fileAnswer, hubOf, PATH, pumpedPage, pushesOf, queueOf, queuedCopy, TAB, tabOf, typeText } from "../__tests__/pumpedPage";
+import { asksFor, copyIdOf, DISK, fileAnswer, hubOf, loadTab, PATH, pumpedPage, pushesOf, queueOf, queuedCopy, TAB, tabOf, typeText } from "../__tests__/pumpedPage";
 
 /// The clocks faked here: Date and the timers, never the microtasks lock grants run on.
 const CLOCKS = ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] as const;
@@ -114,6 +117,40 @@ async function successor(client: string, of: Page): Promise<Page> {
 async function settleAll(...pages: Page[]): Promise<void> {
   for (const p of pages) await settle(p);
 }
+
+/// The page's tab of PATH, not yet loaded.
+function unloadedTab(p: Page) {
+  return p.harness.fileTab({ id: TAB, path: PATH, content: "", saved: "", savedMtime: null, savedMtimeNs: null, loading: true, mode: "source" });
+}
+
+/// Opens PATH in a page that shows no tab yet: the tab loads and goes live on its socket.
+async function openTab(p: Page): Promise<void> {
+  p.harness.resetLayout([unloadedTab(p)]);
+  await settle(p);
+  await loadTab(p);
+  p.sync!.goLive();
+  await settle(p);
+}
+
+/// The person closes the page's tab, with no question asked.
+async function closeTab(p: Page): Promise<void> {
+  await p.tabs.closeTab(p.tabs.layout.rootId, TAB, { force: true });
+  await settle(p);
+}
+
+/// The person opens the closed tab again: a new tab, which loads the file and goes live on its socket.
+async function reopenTab(p: Page): Promise<void> {
+  p.tabs.reopenClosedTab();
+  await settle(p);
+  p.sync!.goLive();
+  await settle(p);
+}
+
+/// The two ways a browser tells a page it may be put to sleep, each with its wake.
+const SLEEPS = [
+  { how: "kept by the browser at a pagehide", sleep: (p: Page) => pagehide(p, true), wake: (p: Page) => pageshow(p, true) },
+  { how: "frozen", sleep: freeze, wake: resume },
+] as const;
 
 describe("a window reloads itself beside a window showing the same file", () => {
   test("its next page resumes the copy under the copy's id and pushes its run; the other window, typed in since its load, offers and resumes nothing", async () => {
@@ -250,11 +287,11 @@ describe("a window reloads itself beside a window showing the same file", () => 
     });
   });
 
-  test("its next page, asleep while its load waits for the copy's id, takes the reservation only once it has woken", async () => {
+  test("its next page, asleep by the time its load is granted the copy's id, gives the id back untouched and takes the reservation only once it has woken", async () => {
     const a = await writer("a", "A");
     await appReload(manager, a.page);
     const a2 = await openPage(manager, "a2", { sync: true, session: a.page.session });
-    a2.harness.resetLayout([a2.harness.fileTab({ id: TAB, path: PATH, content: "", saved: "", savedMtime: null, savedMtimeNs: null, loading: true, mode: "source" })]);
+    a2.harness.resetLayout([unloadedTab(a2)]);
     await settle(a2);
     // The grant of the copy's id reaches the page only after it went to sleep.
     let letGo!: () => void;
@@ -266,16 +303,18 @@ describe("a window reloads itself beside a window showing the same file", () => 
     letGo();
     await loading;
     await settle(a2);
-    const asleep = { armed: a2.copies.doubtArmed(), reserved: reservationKeys(), holder: manager.holder(name(a.id)) };
+    const asleep = { armed: a2.copies.doubtArmed(), reserved: reservationKeys(), holder: manager.holder(name(a.id)), asks: asksFor(a2, a.id) };
     pageshow(a2, true);
     await settle(a2);
 
-    expect({ asleep, armed: a2.copies.doubtArmed(), reserved: reservationKeys(), text: hubOf(a2).text(), offers: offered(a2) }).toEqual({
-      asleep: { armed: true, reserved: [reservationKey(a.id)], holder: "a2" },
+    expect({ asleep, armed: a2.copies.doubtArmed(), reserved: reservationKeys(), text: hubOf(a2).text(), offers: offered(a2), holder: manager.holder(name(a.id)), asks: asksFor(a2, a.id) }).toEqual({
+      asleep: { armed: true, reserved: [reservationKey(a.id)], holder: null, asks: 1 },
       armed: false,
       reserved: [],
       text: DISK,
       offers: [`claim:A${DISK}`],
+      holder: "a2",
+      asks: 2,
     });
   });
 
@@ -366,6 +405,162 @@ describe("a window reloads itself and its next page never loads", () => {
   });
 });
 
+describe("a window showing the same file that may be asleep", () => {
+  for (const { how, sleep, wake } of SLEEPS) {
+    test(`${how} while its request for the writer's copy waits, withdraws the request: the reloading window's next page resumes the copy, and it offers nothing when it wakes after the reservation has run out`, async () => {
+      const a = await writer("a", "A");
+      const names = { [a.id]: "a-old" };
+      const b = await sibling("b", true);
+      const waiting = manager.waiting(name(a.id));
+      sleep(b);
+      const asleep = { armed: b.copies.doubtArmed(), waiting: manager.waiting(name(a.id)) };
+      await appReload(manager, a.page);
+      await settle(b);
+      const gone = { holder: manager.holder(name(a.id)), reserved: reservationKeys() };
+      const a2 = await successor("a2", a.page);
+      await settleAll(b, a2);
+      const loaded = { successor: reading(a2, names), holder: manager.holder(name(a.id)) };
+      vi.advanceTimersByTime(GRACE + 1);
+      wake(b);
+      await settleAll(b, a2);
+
+      expect({ waiting, asleep, gone, loaded, woken: { armed: b.copies.doubtArmed(), sibling: reading(b, names), successor: hubOf(a2).text(), holder: manager.holder(name(a.id)) } }).toEqual({
+        waiting: 1,
+        asleep: { armed: true, waiting: 0 },
+        gone: { holder: null, reserved: [reservationKey(a.id)] },
+        loaded: {
+          successor: { text: `A${DISK}`, queue: ["a-old:1"], attaches: ["a-old"], pushes: [["a-old:1"]], offers: [] },
+          holder: "a2",
+        },
+        woken: {
+          armed: false,
+          sibling: { text: `${DISK}B`, queue: [], attaches: ["fresh"], pushes: [["fresh:1"]], offers: [] },
+          successor: `A${DISK}`,
+          holder: "a2",
+        },
+      });
+    });
+  }
+
+  test("while the writer's window reloads and its next page never comes, asks again when it wakes, gives the id back while the reservation stands and offers the copy when it ends", async () => {
+    const a = await writer("a", "A");
+    const b = await sibling("b", true);
+    const before = asksFor(b, a.id);
+    pagehide(b, true);
+    await appReload(manager, a.page);
+    const seen: Array<{ asks: number; offers: string[]; holder: string | null }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, a.id) - before, offers: offered(b), holder: manager.holder(name(a.id)) });
+    };
+    await look();
+    vi.advanceTimersByTime(1_000);
+    pageshow(b, true);
+    await look();
+    vi.advanceTimersByTime(GRACE - 1_000 - 1);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    const asleep = { asks: 0, offers: [], holder: null };
+    const gaveBack = { asks: 1, offers: [], holder: null };
+    expect({ seen, reserved: reservationKeys() }).toEqual({
+      seen: [asleep, gaveBack, gaveBack, { asks: 2, offers: [`claim:A${DISK}`], holder: "b" }],
+      reserved: [],
+    });
+  });
+
+  test("after it gave the writer's copy back, sleeps through the reservation's end: it asks for the id only once it has woken, and offers the copy then", async () => {
+    const a = await writer("a", "A");
+    const b = await sibling("b", true);
+    const before = asksFor(b, a.id);
+    await appReload(manager, a.page);
+    const seen: Array<{ asks: number; offers: string[]; holder: string | null }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, a.id) - before, offers: offered(b), holder: manager.holder(name(a.id)) });
+    };
+    await look();
+    vi.advanceTimersByTime(1_000);
+    pagehide(b, true);
+    vi.advanceTimersByTime(GRACE);
+    await look();
+    pageshow(b, true);
+    await look();
+
+    const none = { asks: 0, offers: [], holder: null };
+    expect(seen).toEqual([none, none, { asks: 1, offers: [`claim:A${DISK}`], holder: "b" }]);
+  });
+
+  test("when a copy of its file appears, asks for the copy's id only once it has woken", async () => {
+    const b = await sibling("b", true);
+    pagehide(b, true);
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+    const asleep = { asks: asksFor(b, "x"), offers: offered(b), holder: manager.holder(name("x")) };
+    pageshow(b, true);
+    await settle(b);
+
+    expect({ asleep, asks: asksFor(b, "x"), offers: offered(b), holder: manager.holder(name("x")) }).toEqual({
+      asleep: { asks: 0, offers: [], holder: null },
+      asks: 1,
+      offers: ["claim:theirs\n"],
+      holder: "b",
+    });
+  });
+
+  test("by the time a grant it waited for reaches its claim, gives the id back at once with the copy and its reservation untouched, and asks again once it has woken", async () => {
+    // A window that still shows the copy's file holds its id, so the page's request waits.
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    holdName(manager, "z", name("x"));
+    const b = await openPage(manager, "b", { sync: true });
+    let letGo!: () => void;
+    const until = new Promise<void>((resolve) => (letGo = resolve));
+    b.faults.late = { names: (n) => n === name("x"), until };
+    await openTab(b);
+    // A reservation that holds nothing a reload writes: the page that reads it removes it.
+    localStorage.setItem(reservationKey("x"), JSON.stringify({ format: 1, reload: "w" }));
+    manager.kill("z");
+    await settle(b);
+    const grantedTo = manager.holder(name("x"));
+    // The browser runs the grant first (it waits on `until` since the settle above), and the page is told it may sleep before the claim's own turn comes.
+    void until.then(() => pagehide(b, true));
+    letGo();
+    await settle(b);
+    const asleep = { armed: b.copies.doubtArmed(), holder: manager.holder(name("x")), reserved: reservationKeys(), offers: offered(b), copy: localStorage.getItem(key) !== null };
+    pageshow(b, true);
+    await settle(b);
+
+    expect({ grantedTo, asleep, holder: manager.holder(name("x")), reserved: reservationKeys(), offers: offered(b) }).toEqual({
+      grantedTo: "b",
+      asleep: { armed: true, holder: null, reserved: [reservationKey("x")], offers: [], copy: true },
+      holder: "b",
+      reserved: [],
+      offers: ["claim:theirs\n"],
+    });
+  });
+
+  // Control: an id the page held before it slept stays its own through the sleep, with the offer it shows.
+  test("keeps the id of a copy it already offered, and the offer, through its sleep", async () => {
+    const a = await writer("a", "A");
+    const b = await sibling("b", true);
+    unload(manager, a.page);
+    await settle(b);
+    pagehide(b, true);
+    await settle(b);
+    const asleep = { armed: b.copies.doubtArmed(), offers: offered(b), holder: manager.holder(name(a.id)) };
+    pageshow(b, true);
+    await settle(b);
+
+    const held = { offers: [`claim:A${DISK}`], holder: "b" };
+    expect({ asleep, woken: { armed: b.copies.doubtArmed(), offers: offered(b), holder: manager.holder(name(a.id)) } }).toEqual({
+      asleep: { armed: true, ...held },
+      woken: { armed: false, ...held },
+    });
+  });
+});
+
 describe("a reservation another window left", () => {
   test("is deferred to for five seconds and no longer when its time reads far ahead", async () => {
     const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
@@ -387,6 +582,105 @@ describe("a reservation another window left", () => {
       seen: [waited, waited, { asks: 2, offers: ["claim:theirs\n"], reserved: [] }],
       kept: true,
     });
+  });
+
+  test("is deferred to for five seconds and no longer when the wall clock is set back an hour while the page waits", async () => {
+    const a = await writer("a", "A");
+    const b = await sibling("b", true);
+    const before = asksFor(b, a.id);
+    await appReload(manager, a.page);
+    await settle(b);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    const seen: Array<{ asks: number; offers: string[]; reserved: string[] }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, a.id) - before, offers: offered(b), reserved: reservationKeys() });
+    };
+    vi.advanceTimersByTime(GRACE - 1);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    expect(seen).toEqual([
+      { asks: 0, offers: [], reserved: [reservationKey(a.id)] },
+      { asks: 1, offers: [`claim:A${DISK}`], reserved: [] },
+    ]);
+  });
+
+  test("is deferred to for what is left of its five seconds by a tab closed and opened again while the page waits, the wall clock set back an hour meanwhile", async () => {
+    // The clock no one sets moves with the timers here, as a browser's does.
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: [...CLOCKS, "performance"] });
+    const a = await writer("a", "A");
+    const b = await sibling("b", false);
+    await appReload(manager, a.page);
+    await settle(b);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    vi.advanceTimersByTime(GRACE / 2);
+    await closeTab(b);
+    await reopenTab(b);
+    const seen: Array<{ text: string; offers: string[]; reserved: string[] }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ text: hubOf(b).text(), offers: offered(b), reserved: reservationKeys() });
+    };
+    await look();
+    vi.advanceTimersByTime(GRACE / 2 - 1);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    const waited = { text: DISK, offers: [], reserved: [reservationKey(a.id)] };
+    expect(seen).toEqual([waited, waited, { text: `A${DISK}`, offers: [], reserved: [] }]);
+  });
+
+  test("that the page has waited out is not waited on again by a tab opened afterwards, whatever either clock reads", async () => {
+    const a = await writer("a", "A");
+    const b = await sibling("b", false);
+    await appReload(manager, a.page);
+    await settle(b);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    vi.advanceTimersByTime(GRACE / 2);
+    // The tab closes, so nothing of the page asks for the copy when the wait runs out.
+    await closeTab(b);
+    vi.advanceTimersByTime(GRACE);
+    const waitedOut = reservationKeys();
+    await reopenTab(b);
+
+    expect({ waitedOut, text: hubOf(b).text(), offers: offered(b), reserved: reservationKeys() }).toEqual({
+      waitedOut: [reservationKey(a.id)],
+      text: `A${DISK}`,
+      offers: [],
+      reserved: [],
+    });
+  });
+
+  test("is deferred to anew, for a grace of its own, when another reload's reservation has replaced it", async () => {
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs\n" });
+    localStorage.setItem(reservationKey("x"), JSON.stringify({ format: 1, reload: "w", until: Date.now() + GRACE }));
+    const b = await pumpedPage(manager, "b");
+    const seen: Array<{ asks: number; offers: string[]; reserved: string[] }> = [];
+    const look = async (): Promise<void> => {
+      await settle(b);
+      seen.push({ asks: asksFor(b, "x"), offers: offered(b), reserved: reservationKeys() });
+    };
+    await look();
+    vi.advanceTimersByTime(GRACE / 2);
+    localStorage.setItem(reservationKey("x"), JSON.stringify({ format: 1, reload: "w2", until: Date.now() + GRACE }));
+    vi.advanceTimersByTime(GRACE / 2);
+    await look();
+    vi.advanceTimersByTime(GRACE / 2 - 1);
+    await look();
+    vi.advanceTimersByTime(1);
+    await look();
+
+    const reserved = [reservationKey("x")];
+    expect(seen).toEqual([
+      { asks: 1, offers: [], reserved },
+      { asks: 2, offers: [], reserved },
+      { asks: 2, offers: [], reserved },
+      { asks: 3, offers: ["claim:theirs\n"], reserved: [] },
+    ]);
   });
 
   test("that holds nothing a reload writes keeps no copy from the page handed its id, and is removed", async () => {
