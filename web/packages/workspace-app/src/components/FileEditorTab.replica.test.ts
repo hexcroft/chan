@@ -288,7 +288,7 @@ function live(id: string): FileTab {
 
 function hubOf(id: string): Mirror {
   const doc = tabDocFor(id);
-  if (doc === undefined || doc === "legacy") throw new Error(`tab ${id} holds no hub: ${String(doc)}`);
+  if (doc === undefined || doc === "legacy") expect.fail(`tab ${id} holds no hub: ${String(doc)}`);
   if (pumpFor(id) === undefined) throw new Error(`the hub of tab ${id} has no pump`);
   return doc;
 }

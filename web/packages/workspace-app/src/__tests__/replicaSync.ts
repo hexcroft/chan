@@ -1,6 +1,6 @@
 // Doubles for the tests of pumped hubs through the real tab, registry and sync modules: a document socket installed through the transport's socket factory, a stubbed read for the tab's load, and helpers that make a pumped tab's socket live and land its pushes as the server does.
 
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
 import type { FileResponse } from "../api/types";
@@ -77,7 +77,8 @@ export function installDocSocketsOver(rest: (url: string) => WebSocket): void {
 
 export function lastDocSocket(): DocSocket {
   const s = docSockets[docSockets.length - 1];
-  if (s === undefined) throw new Error("no document socket opened");
+  // An assertion, so a test whose page dialed no socket fails as a test, not as a crash of its helper.
+  if (s === undefined) expect.fail("no document socket opened");
   return s;
 }
 
