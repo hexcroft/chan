@@ -11,19 +11,26 @@
 // as another writer's update.
 //
 // `n.md` holds `hello`. Page B, on the server's own origin, holds it open
-// and attached. Page A loads through a relay (`lib/doc-hold-proxy.mjs`) that
-// drops the server's first `hello` on A's document socket, so A's first
-// attach is never answered on it. A types `Y` at the end of the line and
-// runs Save file (`app.file.save`) through the command launcher at once. The
-// relay cuts A's socket right after it forwards A's first `push`, so the
-// server records the edit and A hears no answer. A must then:
+// and attached, and must hear its attach answered. Page A loads through a
+// relay (`lib/doc-hold-proxy.mjs`) that drops every `hello` the server sends
+// on A's document sockets until A's Save request reaches it, so no attach of
+// A's is answered before the Save, however late the launcher runs. The relay
+// holds that request until it has stopped dropping, then lets it through. A
+// types `Y` at the end of the line and runs Save file (`app.file.save`)
+// through the command launcher at once. The relay cuts A's socket right after
+// it forwards A's first `push`, so the server records the edit and A hears no
+// answer. A must then:
 //
 // - send no PUT of the file, ever (the relay forbids it, and devtools counts
 //   the page's own requests too);
 // - attach by name: every document socket and sync request A makes names
 //   one `client` F, and the socket that carries the first push names F with
 //   no other client;
-// - send `Y` as its first push, `{clientID: F, seq: 1}`;
+// - send, as its first sync request and before any attach of its is
+//   answered or any push leaves it, the Save: `POST /api/doc/sync` with
+//   `flush: true`, `client` F and no push, answered 200;
+// - send `Y` as its first push, `{clientID: F, seq: 1}`, on a socket whose
+//   attach was answered after the Save;
 // - after the cut, attach again as F and hear its own entry in the resume
 //   (an `updates` frame holding `{clientID: F, seq: 1}`), then a `flush`
 //   with `dirty: false`;
@@ -32,6 +39,10 @@
 //   question, a conflict or a banner, and A's hub reads saved with an empty
 //   queue and no question.
 //
+// That order (Save, first answered attach, `Y` push, cut, named echo, clean
+// flush) is checked from devtools times and again from the relay's trace,
+// and lands in the result details as `timeline`.
+//
 // Devtools (`Network` events) reads the page's own socket URLs and frames,
 // since the relay's trace reduces every query value but `path` and `w`.
 //
@@ -39,11 +50,11 @@
 // attaches without a name fails at the named attach; one that pushed the edit
 // again after the lost answer fails at B's update count or the file. A
 // build without Save file fails on the command only after the PUT and
-// named-attach checks, so the page from before live replicas were on by
-// default (`BIN=basectl`, whose session dials with no client name) fails on
-// how it attaches.
+// named-attach checks, so a build from before live replicas were on by
+// default, whose session dials with no client name, fails on how it
+// attaches: run this check alone with `CHAN_BIN` at such a build to see it.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import { waitFor } from "../lib/drafts.mjs";
@@ -294,7 +305,6 @@ export async function waitSettled(page, text, label, timeoutMs = 30_000) {
 export default {
   name: "latesave-named-attach",
   async run(ctx) {
-    const proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
     const dir = `latesave-${RUN}`;
     const doc = `${dir}/n.md`;
     const file = join(ctx.workspaceDir, doc);
@@ -303,7 +313,9 @@ export default {
     const record = { doc };
     const pageB = ctx.page;
     let pageA = null;
+    let proxy = null;
     try {
+      proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
       mkdirSync(join(ctx.workspaceDir, dir));
       writeFileSync(file, seed);
       proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
@@ -312,17 +324,38 @@ export default {
       const trafficB = await recordTraffic(pageB);
       await openDoc(pageB, doc, seed, "page B");
       await waitFor("page B attached", 30_000, () => trafficB.received.some((f) => f.type === "hello") || null);
-      await waitFor("page B answered", 30_000, () =>
-        trafficB.received.some((f) => f.type === "snapshot" || f.type === "updates") || null).catch(() => null);
-      record.b = { sockets: trafficB.sockets.length };
+      await waitFor("page B's attach answered", 30_000, () =>
+        trafficB.received.some((f) => f.type === "snapshot" || f.type === "updates") || null)
+        .catch((error) => { throw new Error(`${error.message}; B received ${JSON.stringify(trafficB.received.map((f) => f.type))}`); });
+      record.b = { sockets: trafficB.sockets.length, answered: trafficB.received.filter((f) => f.type === "snapshot" || f.type === "updates").length };
 
-      // A's first hello never arrives; its first push's answer is lost.
-      const firstHello = proxy.armFrame({ id: "first-hello", path: doc, direction: S2C, type: "hello", action: "drop", ordinal: 1, count: 1 });
+      // No attach of A's is answered until its Save reaches the relay: every
+      // hello is dropped until then. The Save request is held while the
+      // relay stops dropping, then let through. A's first push's answer is
+      // lost.
+      let saveArrived = false;
+      const dropped = [];
+      const helloDrop = proxy.armFrame({
+        id: "hello-until-save", path: doc, direction: S2C, type: "hello", action: "drop", count: Infinity,
+        match: (_frame, meta) => {
+          if (saveArrived) return false;
+          dropped.push({ connection: meta.pathConnection, at: Date.now() });
+          return true;
+        },
+      });
+      const saveHold = proxy.armHttp({
+        id: "save-reaches-relay", route: "sync", path: doc, action: "holdRequest", count: 1,
+        match: (body) => {
+          if (body?.flush !== true) return false;
+          saveArrived = true;
+          return true;
+        },
+      });
       const firstPush = proxy.armFrame({ id: "first-push-lost", path: doc, direction: C2S, type: "push", action: "disconnect", when: "after", ordinal: 1, count: 1 });
       ({ page: pageA } = await openReplicaPage(ctx.browser, pageUrl(ctx.serverUrl, `latesave-377-${RUN}`, new URL(proxy.url).port)));
       const trafficA = await recordTraffic(pageA);
       await openDoc(pageA, doc, seed, "page A");
-      await firstHello.waitForHit(1, 30_000).catch(() => {
+      await helloDrop.waitForHit(1, 30_000).catch(() => {
         throw new Error(`page A's first document socket got no hello to drop; sockets ${JSON.stringify(masked(trafficA.sockets))}`);
       });
       const helloDroppedAt = Date.now();
@@ -331,10 +364,15 @@ export default {
       await waitFor("Y in page A's editor", 10_000, async () => (await readTab(pageA)).doc === done || null);
       const save = await launcherSave(pageA);
       record.save = { ...save, afterHelloDropMs: Date.now() - helloDroppedAt };
-
-      // The edit lands, by whatever path the page took.
-      await waitFor("helloY in the file", 30_000, () => readFileSync(file, "utf8").includes("Y") || null)
-        .catch((error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(readFileSync(file, "utf8"))}`); });
+      // The Save's request at the relay; its absence fails below, after the
+      // PUT and named-attach checks.
+      const saveHeld = await saveHold.waitForHeld(1, 15_000).then(() => true, () => false);
+      if (saveHeld) {
+        saveHold.release();
+        helloDrop.disable();
+      }
+      record.save.reachedRelay = saveHeld;
+      record.save.droppedHellos = dropped.length;
 
       const putsA = trafficA.requests.filter((r) => r.route === "fs" && r.method === "PUT");
       record.puts = { relay: proxy.putCount(doc), page: putsA.length };
@@ -347,6 +385,13 @@ export default {
         throw new Error(`page A attached without a name: ${unnamed.length} of ${trafficA.sockets.length} document sockets name no client`);
       }
       if (!save.listed) throw new Error(`the command launcher does not list Save file: ${save.error}`);
+      if (!saveHeld) {
+        throw new Error(`the Save sent no flush request on the sync route within 15 s; syncs ${JSON.stringify(trafficA.requests.filter((r) => r.route === "sync").map((r) => ({ flush: r.body?.flush ?? false, push: !!r.body?.push })))}`);
+      }
+
+      // The edit lands.
+      await waitFor("helloY in the file", 30_000, () => readFileSync(file, "utf8").includes("Y") || null)
+        .catch((error) => { throw new Error(`${error.message}; it reads ${JSON.stringify(readFileSync(file, "utf8"))}`); });
 
       // The first push, its socket and its name.
       await firstPush.waitForHit(1, 30_000).catch(() => {
@@ -369,9 +414,22 @@ export default {
       const names = new Set([...trafficA.sockets.map((s) => s.query.client ?? null), ...syncs.map((s) => s.body?.client ?? null)]);
       record.name.all = [...names];
       if (names.size !== 1 || !names.has(name)) throw new Error(`page A attached under ${JSON.stringify([...names])}, not one name`);
-      const saveSync = syncs.find((s) => s.body?.flush === true) ?? null;
-      record.name.saveSync = saveSync ? { at: saveSync.at - helloDroppedAt, status: saveSync.status, attachOnly: !saveSync.body.push } : null;
-      if (saveSync === null) throw new Error("the Save sent no flush request on the sync route");
+
+      // The Save is A's first sync request: named, flushing, attach-only, answered 200.
+      const saveSync = syncs[0] ?? null;
+      if (saveSync === null || saveSync.body?.flush !== true) {
+        throw new Error(`page A's first sync request is not the Save's flush: ${JSON.stringify(record.first.syncs)}`);
+      }
+      await waitFor("the Save's answer", 20_000, () => saveSync.status !== null || saveSync.failed !== undefined || null);
+      record.name.saveSync = {
+        at: saveSync.at - helloDroppedAt, status: saveSync.status, failed: saveSync.failed ?? null, client: saveSync.body.client,
+        attachOnly: !saveSync.body.push, answer: (saveSync.answer?.frames ?? []).map((f) => f?.type ?? null),
+      };
+      if (typeof saveSync.body.client !== "string" || saveSync.body.client === "" || saveSync.body.client !== name) {
+        throw new Error(`the Save's sync request names ${JSON.stringify(saveSync.body.client)}, not ${name}`);
+      }
+      if (saveSync.body.push) throw new Error("the Save's sync request carried a push");
+      if (saveSync.status !== 200) throw new Error(`the Save's sync request was answered ${saveSync.status} (${saveSync.failed ?? "no failure"})`);
 
       // After the cut, A attaches again as F and hears its own entry, then a clean flush.
       const resume = await waitFor("page A's resume carrying its own entry", 30_000, () => {
@@ -379,14 +437,59 @@ export default {
         const own = entriesOf(later.filter((f) => f.type === "updates")).find((u) => u.clientID === name && u.seq === 1);
         if (!own) return null;
         const flush = later.find((f) => f.type === "flush" && f.at >= own.at && f.body?.dirty === false && !f.body?.error);
-        return flush ? { own, flush: flush.body, socket: trafficA.sockets.find((s) => s.n === own.socket)?.query ?? null } : null;
+        return flush ? { own, flush, socket: trafficA.sockets.find((s) => s.n === own.socket) ?? null } : null;
       }).catch((error) => {
         throw new Error(`${error.message}; frames after the cut ${JSON.stringify(trafficA.received.filter((f) => f.socket > firstY.socket).map((f) => [f.socket, f.type]))}`);
       });
-      record.resume = { socket: resume.socket, flush: resume.flush };
-      if (resume.socket?.client !== name || resume.socket?.epoch === undefined || resume.socket?.version === undefined) {
-        throw new Error(`the reattach is not named: ${JSON.stringify(masked(resume.socket))}`);
+      record.resume = { socket: resume.socket?.query ?? null, flush: resume.flush.body };
+      if (resume.socket?.query?.client !== name || resume.socket?.query?.epoch === undefined || resume.socket?.query?.version === undefined) {
+        throw new Error(`the reattach is not named: ${JSON.stringify(masked(resume.socket?.query ?? null))}`);
       }
+
+      // The order: Save, then the first answered attach, the Y push, the cut,
+      // the named echo and the clean flush; nothing answered or pushed before
+      // the Save, by devtools and by the relay.
+      const answered = trafficA.received.filter((f) => f.type === "hello");
+      const firstAnswered = answered[0] ?? null;
+      const early = {
+        hellos: answered.filter((f) => f.at < saveSync.at).length,
+        pushes: trafficA.sent.filter((f) => f.type === "push" && f.at < saveSync.at).length,
+      };
+      const trace = proxy.trace();
+      const traceIndex = (test) => trace.findIndex(test);
+      const relay = {
+        save: traceIndex((e) => e.event === "http" && e.route === "sync"),
+        hello: traceIndex((e) => e.event === "forward" && e.direction === S2C && e.type === "hello"),
+        push: traceIndex((e) => e.event === "frame" && e.direction === C2S && e.type === "push"),
+        cut: traceIndex((e) => e.event === "disconnect"),
+      };
+      const at = (t) => (typeof t === "number" ? t - saveSync.at : null);
+      record.timeline = {
+        devtools: [
+          ["save request", at(saveSync.at)],
+          ["first answered attach", at(firstAnswered?.at)],
+          ["Y push", at(firstY.at)],
+          ["cut", at(carrier?.closedAt)],
+          ["named reattach socket", at(resume.socket?.at)],
+          ["own echo", at(resume.own.at)],
+          ["clean flush", at(resume.flush.at)],
+        ],
+        early,
+        // Relay times in ms from its record of the Save request.
+        relay: Object.fromEntries(Object.entries(relay).map(([key, index]) =>
+          [key, index < 0 || relay.save < 0 ? null : Number((trace[index].t - trace[relay.save].t).toFixed(3))])),
+      };
+      const order = [];
+      if (early.hellos || early.pushes) order.push(`before the Save page A heard ${early.hellos} hellos and sent ${early.pushes} pushes`);
+      if (firstAnswered === null || firstAnswered.at < saveSync.at) order.push("no attach of page A's was answered after the Save");
+      if (firstAnswered !== null && firstAnswered.socket > firstY.socket) order.push("Y left on a socket before its attach was answered");
+      if (firstAnswered !== null && firstY.at < firstAnswered.at) order.push("Y left before page A's first answered attach");
+      if (carrier?.closedAt === null || carrier?.closedAt === undefined || carrier.closedAt < firstY.at) order.push("the socket that carried Y was not cut after it");
+      if (resume.socket === null || resume.socket.n <= firstY.socket || (carrier?.closedAt != null && resume.socket.at < carrier.closedAt - 50)) order.push("the named reattach did not follow the cut");
+      if (resume.flush.at < resume.own.at) order.push("the clean flush came before the echo");
+      if (relay.save < 0 || relay.hello < 0 || relay.push < 0 || relay.cut < 0) order.push(`the relay missed a step: ${JSON.stringify(relay)}`);
+      else if (!(relay.save < relay.hello && relay.hello < relay.push && relay.push < relay.cut)) order.push(`the relay saw ${JSON.stringify(relay)}, not save < hello < push < cut`);
+      if (order.length) throw new Error(`out of order: ${order.join("; ")}; timeline ${JSON.stringify(record.timeline)}`);
 
       // helloY once everywhere, one update carrying Y at B, no prompt.
       const settledA = await waitSettled(pageA, done, "page A");
@@ -421,7 +524,7 @@ export default {
       await ctx.shot("377-end", pageA);
       return masked(record);
     } catch (error) {
-      record.trace = proxy.dumpTrace().slice(-60_000);
+      record.trace = proxy ? proxy.dumpTrace().slice(-60_000) : null;
       record.failTabA = pageA ? await readTab(pageA).catch(() => null) : null;
       record.failTabB = await readTab(pageB).catch(() => null);
       record.failHubsA = pageA ? await readHubs(pageA).catch(() => null) : null;
@@ -430,7 +533,8 @@ export default {
       throw error;
     } finally {
       if (pageA && !pageA.isClosed()) await pageA.close().catch(() => {});
-      await proxy.close().catch(() => {});
+      if (proxy) await proxy.close().catch(() => {});
+      rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
     }
   },
 };

@@ -40,9 +40,14 @@
 // another window. A's tab is dragged to B through the app's own dragstart,
 // drop and dragend handlers with a replayed DataTransfer, as check 124 does.
 // B must open the file without T. After the local drain bound (2000 ms) A
-// must still hold the tab, T and the notice that it stays. A's own redial
-// then sends T, which must land once, in B too. A clean move of a settled
-// tab must close A's tab inside the drain bound, with no flush waited for.
+// must still hold the tab, T and the notice that it stays, having made no
+// sync request meanwhile. A's own redial then sends T, which must land once,
+// in B too. Then a clean move: T5 is typed, its push answered and written to
+// disk, while the relay drops every `flush` frame A would hear from before
+// T5 until A's tab is gone. B must claim the drop, A's dragend must run, and
+// A's tab must close inside the drain bound having heard no flush and made no
+// sync request, so a close that waited for the disk cannot pass; T5 must
+// then show in B.
 // No page may show a first-attach question, a changed-on-disk banner or any
 // other question.
 //
@@ -56,7 +61,7 @@ import { startDocHoldProxy } from "../lib/doc-hold-proxy.mjs";
 import { openReplicaPage, readPrompts, selectLegs } from "../lib/replica-e2e.mjs";
 import { openFileTab, showFiles } from "../lib/files.mjs";
 import {
-  C2S, S2C, count, insertAtLineEnd, masked, openDoc, pageUrl, readHubs, readTab, recordTraffic, sleep,
+  C2S, S2C, count, entriesOf, insertAtLineEnd, masked, openDoc, pageUrl, readHubs, readTab, recordTraffic, sleep,
   upstreamOf, waitSettled,
 } from "./377-latesave-named-attach.mjs";
 
@@ -104,10 +109,11 @@ async function runLeg(ctx, legs, name, body) {
   legs.push(leg);
   const doc = `latesave-missing-${RUN}/${name}.md`;
   const file = join(ctx.workspaceDir, doc);
-  writeFileSync(file, SEED);
-  const proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
   const pages = [];
+  let proxy = null;
   try {
+    writeFileSync(file, SEED);
+    proxy = await startDocHoldProxy({ targetUrl: upstreamOf(ctx.serverUrl), deadlineMs: 90_000 });
     proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: doc });
     const { page } = await openReplicaPage(ctx.browser, pageUrl(ctx.serverUrl, `latesave-379-${name}-${RUN}`, new URL(proxy.url).port));
     pages.push(page);
@@ -123,7 +129,7 @@ async function runLeg(ctx, legs, name, body) {
   } catch (error) {
     leg.status = "fail";
     leg.error = error.message.slice(0, 2_000);
-    leg.trace = proxy.dumpTrace().slice(-20_000);
+    leg.trace = proxy ? proxy.dumpTrace().slice(-20_000) : null;
     leg.tabs = [];
     for (const page of pages) {
       if (page.isClosed()) continue;
@@ -132,7 +138,7 @@ async function runLeg(ctx, legs, name, body) {
     }
   } finally {
     for (const page of pages) if (!page.isClosed()) await page.close().catch(() => {});
-    await proxy.close().catch(() => {});
+    if (proxy) await proxy.close().catch(() => {});
   }
   return leg;
 }
@@ -375,7 +381,7 @@ async function dragLeg(env) {
   });
   await page.bringToFront();
   const endedAt = Date.now();
-  await endDrag(page, doc);
+  if (!(await endDrag(page, doc))) throw new Error(`${env.leg.name}: A had no tab to end the drag on`);
   // Past the local drain bound A must still hold the tab, T and the notice.
   await sleep(DRAIN_MS + 600);
   const stay = { open: await tabOpen(page, doc), doc: (await readTab(page)).doc, status: await statusText(page), sinceDragEnd: Date.now() - endedAt, sincePush: Date.now() - pushedAt };
@@ -386,6 +392,7 @@ async function dragLeg(env) {
   if (!stay.open) failures.push("A closed the tab inside the drain bound");
   if (stay.doc !== want) failures.push(`A holds ${JSON.stringify(stay.doc)}`);
   if (!stay.status.includes("was not saved and stays in this window.")) failures.push(`A's status reads ${JSON.stringify(stay.status)}`);
+  if (syncsDuringDrain !== 0) failures.push(`A made ${syncsDuringDrain} sync requests inside the drain bound, which the relay did not hold`);
   if (failures.length) throw new Error(`${env.leg.name}: ${failures.join("; ")}`);
   // A's redial sends T; it lands once, in B too.
   await waitSettled(page, want, `${env.leg.name}: A settled after its redial`, 40_000);
@@ -395,26 +402,59 @@ async function dragLeg(env) {
   out.landed = { disk: readFileSync(file, "utf8"), once: count(readFileSync(file, "utf8"), "T4"), b: await readDocOf(other, doc) };
   if (out.landed.once !== 1 || out.landed.b !== want) throw new Error(`${env.leg.name}: after the redial ${JSON.stringify(out.landed)}`);
 
-  // A clean move: settled, then dragged; A's tab closes inside the bound, with no flush waited for.
+  // A clean move: T5 is answered and on disk, but every flush the server
+  // sends A is dropped from before T5 until A's tab is gone, so a close that
+  // waited for a flush (on the socket or by a Save's sync request) would
+  // hear none and stay past the drain bound.
   const want2 = want.replace("last line", "last line T5");
+  let suppressing = true;
+  const droppedFlushes = [];
+  const flushDrop = proxy.armFrame({
+    id: "t5-flush-withheld", path: doc, direction: S2C, type: "flush", action: "drop", count: Infinity,
+    match: (frame) => {
+      if (!suppressing) return false;
+      droppedFlushes.push({ dirty: frame?.dirty ?? null, at: Date.now() });
+      return true;
+    },
+  });
   const sentBefore = traffic.sent.length;
+  const requestsBefore = traffic.requests.length;
   await insertAtLineEnd(page, " T5", 3);
   await waitFor(`${env.leg.name}: T5 answered`, 10_000, async () => {
     const hub = await hubNow(page);
     return hub?.queue?.length === 0 && hub?.text === want2 && hub?.reading?.status === "saved" ? hub : null;
   });
-  const pushT5 = traffic.sent.slice(sentBefore).find((f) => f.type === "push");
+  const pushT5 = traffic.sent.slice(sentBefore).find((f) => f.type === "push") ?? null;
+  const t5 = pushT5 ? entriesOf([pushT5], " T5") : [];
+  if (!t5.some((u) => u.carries)) throw new Error(`${env.leg.name}: A's push after T5 does not carry it: ${JSON.stringify(t5)}`);
+  await waitFor(`${env.leg.name}: T5 on disk with its flush withheld`, 15_000, () =>
+    (readFileSync(file, "utf8") === want2 && droppedFlushes.some((f) => f.dirty === false)) || null)
+    .catch((error) => { throw new Error(`${error.message}; disk ${JSON.stringify(readFileSync(file, "utf8"))}, dropped ${JSON.stringify(droppedFlushes)}`); });
   const payload2 = await startDrag(page, doc);
+  if (!payload2[CROSS_TAB_MIME]) throw new Error(`${env.leg.name}: the clean drag stamped ${JSON.stringify(Object.keys(payload2))}`);
   await other.bringToFront();
   const claimed2 = await dropOnStrip(other, payload2);
+  if (claimed2 !== true) throw new Error(`${env.leg.name}: window B did not claim the clean drop`);
   await page.bringToFront();
   const ended2 = Date.now();
-  await endDrag(page, doc);
-  const closed = await waitFor(`${env.leg.name}: A's clean tab closed`, DRAIN_MS + 2_000, async () => (await tabOpen(page, doc)) ? null : Date.now());
-  const flushesBeforeClose = traffic.received.filter((f) => f.type === "flush" && pushT5 && f.at > pushT5.at && f.at <= closed).length;
-  out.clean = { claimed: claimed2, closeMs: closed - ended2, flushesBeforeClose, diskHadT5AtClose: readFileSync(file, "utf8") === want2 };
-  if (out.clean.closeMs >= DRAIN_MS) throw new Error(`${env.leg.name}: the clean move took ${out.clean.closeMs} ms to close A's tab`);
-  await waitFor(`${env.leg.name}: T5 on disk`, 20_000, () => readFileSync(file, "utf8") === want2 || null);
+  const ended2Ok = await endDrag(page, doc);
+  const closed = await waitFor(`${env.leg.name}: A's clean tab closed`, DRAIN_MS + 2_000, async () => (await tabOpen(page, doc)) ? null : Date.now())
+    .finally(() => { suppressing = false; });
+  flushDrop.disable();
+  const flushesBeforeClose = traffic.received.filter((f) => f.type === "flush" && f.at > pushT5.at && f.at <= closed).length;
+  const syncsBeforeClose = traffic.requests.slice(requestsBefore).filter((r) => r.route === "sync" && r.at <= closed).length;
+  out.clean = {
+    claimed: claimed2, dragEnded: ended2Ok, closeMs: closed - ended2, flushesBeforeClose, syncsBeforeClose,
+    withheld: droppedFlushes.length, diskHadT5AtClose: readFileSync(file, "utf8") === want2,
+  };
+  const clean = [];
+  if (claimed2 !== true) clean.push("window B did not claim the drop");
+  if (!ended2Ok) clean.push("A had no tab to end the drag on");
+  if (out.clean.closeMs >= DRAIN_MS) clean.push(`the move took ${out.clean.closeMs} ms to close A's tab`);
+  if (flushesBeforeClose !== 0) clean.push(`A heard ${flushesBeforeClose} flushes before its tab closed`);
+  if (syncsBeforeClose !== 0) clean.push(`A made ${syncsBeforeClose} sync requests before its tab closed`);
+  if (clean.length) throw new Error(`${env.leg.name}: clean move: ${clean.join("; ")}: ${JSON.stringify(out.clean)}`);
+  await waitFor(`${env.leg.name}: T5 in window B`, 20_000, async () => (await readDocOf(other, doc)) === want2 || null);
   const prompts = { a: await relayPrompts(page), b: await relayPrompts(other) };
   out.prompts = prompts;
   if (prompts.a.length || prompts.b.length) throw new Error(`${env.leg.name}: a page asked ${JSON.stringify(prompts)}`);
@@ -434,13 +474,18 @@ export default {
       ["cross-window-drag", dragLeg],
     ];
     const selected = selectLegs("SMOKE_379_LEGS", plan.map(([name]) => name));
-    mkdirSync(join(ctx.workspaceDir, `latesave-missing-${RUN}`), { recursive: true });
+    const dir = join(ctx.workspaceDir, `latesave-missing-${RUN}`);
     const legs = [];
-    for (const [name, body] of plan) {
-      if (selected.includes(name)) await runLeg(ctx, legs, name, body);
+    try {
+      mkdirSync(dir, { recursive: true });
+      for (const [name, body] of plan) {
+        if (selected.includes(name)) await runLeg(ctx, legs, name, body);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
     const gaps = [
-      "cross-window drag with the sync route held: no sync request is made inside the drain bound (no Save runs and the sync fallback needs two silent redials), so only the socket is held; syncsDuringDrain records it",
+      "cross-window drag with the sync route held: no sync request is made inside the drain bound (no Save runs and the sync fallback needs two silent redials), so only the socket is held; syncsDuringDrain records it and must be 0",
     ];
     const failed = legs.filter((l) => l.status !== "pass");
     const details = masked({ summary: legs.map((l) => `${l.name}:${l.status}`), gaps, legs });
