@@ -3444,6 +3444,97 @@ pub(crate) fn list_tree_prefix_with_limit(
     list_tree_inner(root, subtree_abs, 0, None, limit, cancel)
 }
 
+/// What [`list_tree_prefix_counted`] kept of a subtree, and how many of
+/// the entries it walked it could not read.
+#[derive(Debug, Default)]
+pub(crate) struct CountedTree {
+    pub(crate) entries: Vec<TreeEntry>,
+    pub(crate) unread: usize,
+}
+
+/// [`list_tree_prefix_with_limit`]'s walk of the subtree at `subtree_abs`,
+/// with its start (the subtree's own entry first), filter, path spelling
+/// and bound, a missing subtree being empty. `cancelled` is asked with each
+/// walked entry, a yes being [`ChanError::Cancelled`]. An entry the walk
+/// cannot read (a walk error, an entry whose metadata fails) is skipped as
+/// there and counted in [`CountedTree::unread`], so the caller can tell a
+/// complete listing from one that left something out.
+pub(crate) fn list_tree_prefix_counted(
+    root: &Path,
+    subtree_abs: &Path,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CountedTree> {
+    if !subtree_abs.exists() {
+        return Ok(CountedTree::default());
+    }
+    let walked = subtree_walk(subtree_abs, 0, None)
+        .map(|walked| walked_entry(walked.map_err(std::io::Error::from)));
+    collect_tree(root, walked, limit, cancelled, &walked_metadata)
+}
+
+/// A walked item of [`list_tree_prefix_counted`]: the item itself, except
+/// that, compiled for tests and `test-hooks`, an entry of a folder whose
+/// entries a test fails as entries (`walk_fault`) is a walk error.
+fn walked_entry(walked: std::io::Result<DirEntry>) -> std::io::Result<DirEntry> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if matches!(&walked, Ok(entry)
+        if walk_fault(entry) == Some(crate::rooted_fs::list_entry_faults::Fault::Entry))
+    {
+        return Err(std::io::Error::other("injected walk entry failure"));
+    }
+    walked
+}
+
+/// The metadata of an entry of [`list_tree_prefix_counted`], as the walk
+/// reads it ([`entry_metadata`]), except that, compiled for tests and
+/// `test-hooks`, an entry of a folder whose entries a test fails by their
+/// type (`walk_fault`) has metadata that cannot be read.
+fn walked_metadata(entry: &DirEntry) -> std::io::Result<Metadata> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if walk_fault(entry) == Some(crate::rooted_fs::list_entry_faults::Fault::Type) {
+        return Err(std::io::Error::other("injected walk metadata failure"));
+    }
+    entry_metadata(entry)
+}
+
+/// The test fault, if any, of the folder that holds `entry`
+/// ([`crate::rooted_fs::list_entry_faults`]).
+#[cfg(any(test, feature = "test-hooks"))]
+fn walk_fault(entry: &DirEntry) -> Option<crate::rooted_fs::list_entry_faults::Fault> {
+    entry
+        .path()
+        .parent()
+        .and_then(crate::rooted_fs::list_entry_faults::failing)
+}
+
+/// The walker of a subtree listing from `walk_from`, counted where it is
+/// built (`listing_limit_test_hooks::walks_built`): no link followed, no
+/// other filesystem entered, the entries [`listing_walk_keeps`] drops not
+/// entered, and only folders and regular files yielded, beside the walk's
+/// errors.
+fn subtree_walk(
+    walk_from: &Path,
+    min_depth: usize,
+    filter: Option<WalkFilter>,
+) -> impl Iterator<Item = walkdir::Result<DirEntry>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::workspace::listing_limit_test_hooks::record_walk_built(walk_from);
+    WalkDir::new(walk_from)
+        .min_depth(min_depth)
+        .follow_links(false)
+        .same_file_system(true)
+        .into_iter()
+        .filter_entry(move |e| listing_walk_keeps(e, filter.as_ref()))
+        .filter(|walked| match walked {
+            Ok(e) => {
+                let ft = e.file_type();
+                ft.is_dir() || ft.is_file()
+            }
+            Err(_) => true,
+        })
+}
+
 /// Subtree listing governed by one generated scope policy.
 pub fn list_tree_prefix_scoped(
     root: &Path,
@@ -3506,14 +3597,45 @@ fn tree_entries<'a>(
     limit: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<TreeEntry>> {
-    let mut out = Vec::new();
-    for entry in iter {
-        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+    let cancelled = || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+    collect_tree(root, iter.map(Ok), limit, &cancelled, &entry_metadata).map(|tree| tree.entries)
+}
+
+/// The metadata of a walked entry, as the walk reads it.
+fn entry_metadata(entry: &DirEntry) -> std::io::Result<Metadata> {
+    entry.metadata().map_err(std::io::Error::from)
+}
+
+/// [`tree_entries`] over a walk that can yield errors, with `cancelled`
+/// asked with each walked entry and the entry's metadata read by
+/// `metadata`: a walk error, and an entry whose metadata fails, are
+/// skipped, not kept toward `limit`, and counted in
+/// [`CountedTree::unread`]. The bound is checked before the metadata is
+/// read, so an entry that arrives once `limit` entries are kept is refused
+/// whether or not its metadata would have failed.
+fn collect_tree(
+    root: &Path,
+    walked: impl Iterator<Item = std::io::Result<DirEntry>>,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+    metadata: &dyn Fn(&DirEntry) -> std::io::Result<Metadata>,
+) -> Result<CountedTree> {
+    let mut tree = CountedTree::default();
+    for entry in walked {
+        if cancelled() {
             return Err(ChanError::Cancelled);
         }
-        if out.len() >= limit {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!("walkdir error: {error}");
+                tree.unread += 1;
+                continue;
+            }
+        };
+        if tree.entries.len() >= limit {
             return Err(ChanError::ListingTooLarge {
-                observed: out.len(),
+                observed: tree.entries.len(),
                 limit,
             });
         }
@@ -3522,10 +3644,11 @@ fn tree_entries<'a>(
             .strip_prefix(root)
             .map_err(|_| ChanError::PathEscape)?;
         let path_str = rel_path_text(rel);
-        let meta = match entry.metadata() {
+        let meta = match metadata(&entry) {
             Ok(metadata) => metadata,
             Err(error) => {
                 tracing::warn!(?path_str, ?error, "metadata failed; skipping");
+                tree.unread += 1;
                 continue;
             }
         };
@@ -3534,14 +3657,14 @@ fn tree_entries<'a>(
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs() as i64);
-        out.push(TreeEntry {
+        tree.entries.push(TreeEntry {
             path: path_str,
             is_dir: meta.is_dir(),
             mtime,
             size: if meta.is_dir() { 0 } else { meta.len() },
         });
     }
-    Ok(out)
+    Ok(tree)
 }
 
 fn list_tree_inner(
@@ -3566,25 +3689,13 @@ fn list_tree_inner(
         // itself is included for callers that want to see it. When a
         // `WalkFilter` is supplied it also prunes the blocklisted dir
         // basenames at any depth, matching `walk_workspace_filtered`.
-        let filter = filter.cloned();
-        #[cfg(any(test, feature = "test-hooks"))]
-        crate::workspace::listing_limit_test_hooks::record_walk_built(walk_from);
-        let walker = WalkDir::new(walk_from)
-            .min_depth(min_depth)
-            .follow_links(false)
-            .same_file_system(true)
-            .into_iter()
-            .filter_entry(move |e| listing_walk_keeps(e, filter.as_ref()))
-            .filter_map(|res| match res {
+        let walker =
+            subtree_walk(walk_from, min_depth, filter.cloned()).filter_map(|res| match res {
                 Ok(e) => Some(e),
                 Err(e) => {
                     tracing::warn!("walkdir error: {e}");
                     None
                 }
-            })
-            .filter(|e| {
-                let ft = e.file_type();
-                ft.is_dir() || ft.is_file()
             });
         Box::new(walker)
     };

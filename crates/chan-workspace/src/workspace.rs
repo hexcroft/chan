@@ -28,8 +28,8 @@ use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
     canonical_posix, describe_cap_file_kind, CopyFolder, CopySource, FolderRemoval, JudgedLook,
-    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RootedFs,
-    StagedCopy, StagedWrite,
+    Look, MadeFolder, MissingFolders, MoveRefused, OpenStage, OwnedFolder, PutBack, RenameLook,
+    RootedFs, StagedCopy, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -327,6 +327,87 @@ pub struct RenameOutcome {
     /// itself still stands; a follow-up reindex + rewrite-retry can
     /// reconcile these later.
     pub conflicts: Vec<String>,
+}
+
+/// A rename [`Workspace::plan_rename`] planned with nothing changed, which
+/// [`Workspace::rename_planned`] issues later, on any thread: what the
+/// rename checked, what it found at both ends, and what it moves if its
+/// rename answers true (one that answers false moves nothing). It holds no
+/// handle.
+#[derive(Clone, Debug)]
+pub struct RenamePlan {
+    look: RenameLook,
+    from: String,
+    to: String,
+    renamed: Vec<(String, String)>,
+    entries: usize,
+    unread: usize,
+}
+
+impl RenamePlan {
+    /// The source's workspace-relative path, as the rename log spells it:
+    /// without a leading `./` or a trailing `/`.
+    pub fn from_path(&self) -> &str {
+        &self.from
+    }
+
+    /// The destination's workspace-relative path, spelled as
+    /// [`from_path`](Self::from_path) is.
+    pub fn to_path(&self) -> &str {
+        &self.to
+    }
+
+    /// What the plan found at the destination: nothing, or the source
+    /// itself.
+    pub fn destination_class(&self) -> RenameDestination {
+        self.look.destination()
+    }
+
+    /// Whether the source is a folder; it is a regular file otherwise.
+    pub fn is_folder(&self) -> bool {
+        self.look.is_folder()
+    }
+
+    /// Whether the two paths are the same path: no walk was made, and no
+    /// rename will be.
+    pub fn is_noop(&self) -> bool {
+        self.look.is_noop()
+    }
+
+    /// Every `(old_path, new_path)` pair a rename of this plan moves when
+    /// it answers true, as [`RenameOutcome::renamed`] answers them for the
+    /// same tree: a file's one pair; one pair per regular file under a
+    /// folder, sorted by old path; a folder's own pair where no file is
+    /// under it; none for a same-path plan. A plan onto another name of the
+    /// source itself that is not the same path (a hard link, a symlink
+    /// alias, a spelling that differs only in case on a filesystem that
+    /// folds it) holds its pairs too, but its rename can answer false, which
+    /// moves nothing, and the one-call rename then answers no pair.
+    pub fn renamed(&self) -> &[(String, String)] {
+        &self.renamed
+    }
+
+    /// The entries the walk of a folder kept, its folders and files and the
+    /// folder itself; 1 for a file, and 0 for a same-path plan.
+    pub fn entry_count(&self) -> usize {
+        self.entries
+    }
+
+    /// The entries the walk of a folder could not read. A plan with any is
+    /// incomplete: what is under them is missing from
+    /// [`renamed`](Self::renamed).
+    pub fn unread(&self) -> usize {
+        self.unread
+    }
+}
+
+/// What the walk of a rename's source folder found: each file under it
+/// paired with its path under the destination, how many entries the walk
+/// kept, and how many it could not read.
+struct RenameTree {
+    pairs: HashMap<String, String>,
+    entries: usize,
+    unread: usize,
 }
 
 /// Result of `Workspace::copy`.
@@ -3896,6 +3977,119 @@ impl Workspace {
         self.fs.preflight_rename(from, to)
     }
 
+    /// Plan the rename of `from` to `to` ([`RenamePlan`]), changing nothing
+    /// on disk or in the rename log, for
+    /// [`rename_planned`](Self::rename_planned) to issue later. In this
+    /// order:
+    ///
+    /// - the checks of [`preflight_rename`](Self::preflight_rename),
+    ///   requiring the class `expected` names (`None` requires none), their
+    ///   answers standing: a destination inside the source is
+    ///   `DestinationInsideSource`, a missing source `NotFound`, a source
+    ///   that is neither a regular file nor a folder `SpecialFile`, a
+    ///   destination that holds anything but the source
+    ///   `PathAlreadyExists(to)`, another class the write conflict with no
+    ///   time;
+    /// - unless the two paths are the same path or a folder is renamed onto
+    ///   another spelling of itself, where [`rename`](Self::rename) runs no
+    ///   write preflight, that preflight's two read-only refusals, taken as
+    ///   looks and in its order: a read-only file at the destination's name
+    ///   (`path is read-only: <path>`), then the read-only folder that holds
+    ///   it (`destination directory is read-only: <folder>`), both `Io`;
+    /// - the source, recorded as [`copy_source`](Self::copy_source) records
+    ///   one;
+    /// - the folder that holds the destination's name, which must exist: a
+    ///   missing one is `NotFound` naming it (`not found: <folder>`), and
+    ///   nothing is made; its identity is recorded;
+    /// - unless the two paths are the same path, the walk of a folder source
+    ///   that [`rename_with_link_rewrite`](Self::rename_with_link_rewrite)
+    ///   takes before it renames: the same entries and spelling, bounded at
+    ///   [`fs_ops::LIST_TREE_LIMIT`] entries (`ListingTooLarge`), with
+    ///   `cancelled` asked with each walked entry (`Cancelled` on a yes), and
+    ///   each entry it cannot read counted ([`RenamePlan::unread`]).
+    ///
+    /// No folder and no probe temporary is made, no handle is held once it
+    /// returns, and no mutex of this crate is taken. Neither step takes or
+    /// checks a path lock: keeping the plan true until its rename is the
+    /// caller's.
+    pub fn plan_rename(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenamePlan> {
+        self.plan_rename_with_limit(from, to, expected, cancelled, fs_ops::LIST_TREE_LIMIT)
+    }
+
+    fn plan_rename_with_limit(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+        cancelled: &dyn Fn() -> bool,
+        limit: usize,
+    ) -> Result<RenamePlan> {
+        let look = self.fs.plan_rename(from, to, expected)?;
+        let from_canon = canonical_posix(from);
+        let to_canon = canonical_posix(to);
+        let (renamed, entries, unread) = if look.is_noop() {
+            (Vec::new(), 0, 0)
+        } else if look.is_folder() {
+            let from_rel = self.rel(&from_canon)?;
+            let tree =
+                self.walk_rename_tree(&from_canon, &to_canon, &from_rel, limit, cancelled)?;
+            let mut renamed: Vec<(String, String)> = tree.pairs.into_iter().collect();
+            renamed.sort();
+            if renamed.is_empty() {
+                renamed.push((from_canon.clone(), to_canon.clone()));
+            }
+            (renamed, tree.entries, tree.unread)
+        } else {
+            (vec![(from_canon.clone(), to_canon.clone())], 1, 0)
+        };
+        Ok(RenamePlan {
+            look,
+            from: from_canon,
+            to: to_canon,
+            renamed,
+            entries,
+            unread,
+        })
+    }
+
+    /// Issue the rename `plan` planned, answering true when the entry was
+    /// renamed and false for a verified no-op, as the checked rename of
+    /// [`rename`](Self::rename) answers. In this order:
+    ///
+    /// - the checks of [`preflight_rename`](Self::preflight_rename),
+    ///   requiring the class the plan found, their answers standing: a source
+    ///   gone is `NotFound`, a destination taken `PathAlreadyExists(to)`,
+    ///   another class [`ChanError::WriteConflict`] with no time;
+    /// - the same path is false;
+    /// - the source must still be what the plan recorded (a file the same and
+    ///   unwritten, a folder the same), else the write conflict with no time;
+    /// - the folder that holds the destination's name must be the folder the
+    ///   plan recorded: a missing one is `NotFound` naming it, another one
+    ///   the same write conflict;
+    /// - the rename, committed as `rename` commits it, so a destination
+    ///   taken meanwhile is kept and the answer is `PathAlreadyExists(to)`.
+    ///
+    /// No write preflight runs: what the plan looked at (a read-only folder,
+    /// a read-only file at a name that is the source's) is not looked at
+    /// again, so a mode changed since the plan leaves the system's answer to
+    /// the rename to stand. It reads no file, walks nothing, syncs nothing
+    /// and leaves the rename log as it was. On a filesystem with the native
+    /// no-replace rename it also makes no folder and no temporary and takes
+    /// no mutex of this crate: its one write is the rename, and a refused one
+    /// has made nothing. Where the rename falls back, a file moves through a
+    /// private name and a folder under the process-wide fallback lock.
+    /// Recording what moved is the caller's, from [`RenamePlan::renamed`],
+    /// where the rename answered true.
+    pub fn rename_planned(&self, plan: &RenamePlan) -> Result<bool> {
+        self.fs.rename_planned(&plan.look)
+    }
+
     /// Copy a regular file or a directory subtree from `from` to `to`,
     /// both workspace-rooted POSIX paths. Unlike `rename` this DUPLICATES:
     /// the source is left untouched and no inbound links are rewritten
@@ -4354,21 +4548,42 @@ impl Workspace {
         if !meta.is_dir() {
             return Ok(HashMap::new());
         }
+        // The one-call rename has no cutoff: its walk runs to the end.
+        Ok(self
+            .walk_rename_tree(from, to, &from_rel, limit, &|| false)?
+            .pairs)
+    }
+
+    /// The walk of the source folder `from`, at `from_rel`, of a rename to
+    /// `to`: every regular file under it, keyed by its path as the walk
+    /// spells it, paired with its path under `to`; how many entries the walk
+    /// kept, the folder itself included; and how many it could not read
+    /// ([`fs_ops::list_tree_prefix_counted`], bounded at `limit` and asking
+    /// `cancelled` with each walked entry).
+    fn walk_rename_tree(
+        &self,
+        from: &str,
+        to: &str,
+        from_rel: &std::path::Path,
+        limit: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenameTree> {
         // Subtree entries stay workspace-relative, including source paths
         // reached through an in-root symlink component.
-        let entries = fs_ops::list_tree_prefix_with_limit(
+        let walked = fs_ops::list_tree_prefix_counted(
             self.root(),
-            &self.root().join(&from_rel),
+            &self.root().join(from_rel),
             limit,
-            None,
+            cancelled,
         )?;
         let prefix = if from.is_empty() {
             String::new()
         } else {
             format!("{from}/")
         };
-        let mut out = HashMap::new();
-        for e in entries {
+        let entries = walked.entries.len();
+        let mut pairs = HashMap::new();
+        for e in walked.entries {
             if e.is_dir {
                 continue;
             }
@@ -4383,9 +4598,13 @@ impl Workspace {
             } else {
                 format!("{to}/{suffix}")
             };
-            out.insert(e.path, new_path);
+            pairs.insert(e.path, new_path);
         }
-        Ok(out)
+        Ok(RenameTree {
+            pairs,
+            entries,
+            unread: walked.unread,
+        })
     }
 
     // ---- search ----
@@ -12473,6 +12692,967 @@ mod tests {
         assert!(workspace.rename_log.lock().unwrap().is_empty());
     }
 
+    /// A cancel that never answers yes.
+    fn never_cancelled() -> bool {
+        false
+    }
+
+    /// Everything under `dir`, by its `/`-joined path below it: a file with
+    /// its bytes, a symlink with its target, a folder as `None`.
+    fn tree_below(dir: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(
+            dir: &Path,
+            below: &str,
+            into: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel = if below.is_empty() {
+                    name
+                } else {
+                    format!("{below}/{name}")
+                };
+                let file_type = entry.file_type().unwrap();
+                if file_type.is_dir() {
+                    into.insert(rel.clone(), None);
+                    walk(&entry.path(), &rel, into);
+                } else if file_type.is_symlink() {
+                    let target = std::fs::read_link(entry.path()).unwrap();
+                    into.insert(rel, Some(target.into_os_string().into_encoded_bytes()));
+                } else {
+                    into.insert(rel, Some(std::fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut found = std::collections::BTreeMap::new();
+        walk(dir, "", &mut found);
+        found
+    }
+
+    /// The rename log in memory, and its persisted body (`None` where it
+    /// has none).
+    fn rename_log_state(workspace: &Workspace) -> (HashMap<String, String>, Option<Vec<u8>>) {
+        let memory = workspace.rename_log.lock().unwrap().clone();
+        let disk = match std::fs::read(workspace.paths.graph_dir.join(RENAME_LOG_FILE)) {
+            Ok(body) => Some(body),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("rename log unreadable: {error}"),
+        };
+        (memory, disk)
+    }
+
+    /// Give `workspace` a rename log with one pair in it, in memory and on
+    /// disk, by a one-call rename of a file of its own.
+    fn seed_rename_log(workspace: &Workspace) {
+        workspace.write_text("seed-old.md", "seed\n").unwrap();
+        workspace
+            .rename_with_link_rewrite("seed-old.md", "seed-new.md")
+            .unwrap();
+        let (memory, disk) = rename_log_state(workspace);
+        assert!(!memory.is_empty() && disk.is_some());
+    }
+
+    /// Make each of `folders` and write each of `files` under `root`.
+    fn plant(root: &Path, folders: &[&str], files: &[(&str, &[u8])]) {
+        for folder in folders {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for (path, bytes) in files {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), bytes).unwrap();
+        }
+    }
+
+    /// Whether `result` is the write conflict with no time of a plan whose
+    /// source or destination folder is no longer what it recorded.
+    fn plan_changed<T>(result: &Result<T>) -> bool {
+        matches!(
+            result,
+            Err(ChanError::WriteConflict {
+                current_mtime_ns: None
+            })
+        )
+    }
+
+    /// A plan of a file, of a folder tree, of the same tree spelled with a
+    /// leading `./` and a trailing `/`, and of an empty folder records the
+    /// pairs the one-call rename of the same tree answers, the spellings the
+    /// rename log keeps, the entries its walk kept and none unread, and
+    /// changes nothing: the tree's names and bytes, the rename log in memory
+    /// and on disk. On Unix a symlink in the tree is neither an entry nor a
+    /// pair, in the plan and in the one-call rename alike.
+    #[test]
+    fn a_rename_plan_records_what_the_one_call_rename_moves_and_changes_nothing() {
+        let folders: &[&str] = &["dest", "empty", "src/sub/empty", "src/.git/objects"];
+        let files: &[(&str, &[u8])] = &[
+            ("note.md", b"# note\n"),
+            ("src/a.md", b"# a\n"),
+            ("src/b.bin", b"\x00\x01"),
+            ("src/sub/c.md", b"# c\n"),
+            ("src/sub/deeper/d.txt", b"d\n"),
+            ("src/.git/config", b"[core]\n"),
+            ("src/.git/objects/x", b"x"),
+            ("src/.chan-write-stale", b"half"),
+        ];
+        assert!(crate::fs_ops::is_atomic_write_temp_name(
+            ".chan-write-stale"
+        ));
+        // The walk keeps the folder, its four files and its three folders,
+        // and leaves out the control folder, the write temporary and, on
+        // Unix, the symlink.
+        for (from, to, entries, spelled) in [
+            ("note.md", "dest/note.md", 1, ("note.md", "dest/note.md")),
+            ("src", "dest/src", 8, ("src", "dest/src")),
+            ("./src/", "dest/src/", 8, ("src", "dest/src")),
+            ("empty", "dest/empty", 1, ("empty", "dest/empty")),
+        ] {
+            let (_cfg, root, workspace) = fixture();
+            let (_twin_cfg, twin_root, twin) = fixture();
+            for root in [root.path(), twin_root.path()] {
+                plant(root, folders, files);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("a.md", root.join("src/link.md")).unwrap();
+            }
+            seed_rename_log(&workspace);
+            let tree = tree_below(root.path());
+            let log = rename_log_state(&workspace);
+
+            let plan = workspace
+                .plan_rename(from, to, Some(RenameDestination::Absent), &never_cancelled)
+                .unwrap();
+
+            assert_eq!(tree_below(root.path()), tree, "{from}");
+            assert_eq!(rename_log_state(&workspace), log, "{from}");
+            let outcome = twin.rename_with_link_rewrite(from, to).unwrap();
+            assert_eq!(plan.renamed(), outcome.renamed.as_slice(), "{from}");
+            assert!(
+                !plan
+                    .renamed()
+                    .iter()
+                    .any(|(old, _)| old.ends_with("link.md")),
+                "{from}: {:?}",
+                plan.renamed()
+            );
+            assert_eq!(plan.entry_count(), entries, "{from}");
+            assert_eq!(plan.unread(), 0, "{from}");
+            assert_eq!((plan.from_path(), plan.to_path()), spelled);
+            assert_eq!(plan.destination_class(), RenameDestination::Absent);
+            assert_eq!(plan.is_folder(), from != "note.md", "{from}");
+            assert!(!plan.is_noop());
+        }
+    }
+
+    /// A refused plan answers as the preflight answers, and changes nothing.
+    #[test]
+    fn a_refused_rename_plan_answers_as_the_preflight_and_changes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("a/file.md", b"# a\n"), ("other.md", b"other\n")],
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("other.md", root.path().join("link.md")).unwrap();
+        seed_rename_log(&workspace);
+        let tree = tree_below(root.path());
+        let log = rename_log_state(&workspace);
+        let plan = |from, to, expected| workspace.plan_rename(from, to, expected, &never_cancelled);
+
+        let inside = plan("a", "a/x/y", None);
+        assert!(
+            matches!(&inside, Err(ChanError::DestinationInsideSource(path)) if path == "a/x/y"),
+            "{inside:?}"
+        );
+        let occupied = plan("a/file.md", "other.md", None);
+        assert!(
+            matches!(&occupied, Err(ChanError::PathAlreadyExists(path)) if path == "other.md"),
+            "{occupied:?}"
+        );
+        let class = plan(
+            "a/file.md",
+            "free.md",
+            Some(RenameDestination::Source { directory: false }),
+        );
+        assert!(plan_changed(&class), "{class:?}");
+        let missing = plan("nope.md", "free.md", None);
+        assert!(
+            matches!(missing, Err(ChanError::NotFound(_))),
+            "{missing:?}"
+        );
+        #[cfg(unix)]
+        {
+            let special = plan("link.md", "free.md", None);
+            assert!(
+                matches!(special, Err(ChanError::SpecialFile { .. })),
+                "{special:?}"
+            );
+        }
+
+        assert_eq!(tree_below(root.path()), tree);
+        assert_eq!(rename_log_state(&workspace), log);
+    }
+
+    /// A plan whose destination folder is missing, by one level or by two,
+    /// is `NotFound` naming that folder, and makes no folder on the way.
+    #[test]
+    fn a_rename_plan_into_a_missing_folder_is_not_found_and_makes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"# a\n")]);
+        let tree = tree_below(root.path());
+        for (to, folder) in [("one/a.md", "one"), ("one/two/a.md", "one/two")] {
+            let plan = workspace.plan_rename("a.md", to, None, &never_cancelled);
+            assert!(
+                matches!(&plan, Err(ChanError::NotFound(message)) if *message == format!("not found: {folder}")),
+                "{to}: {plan:?}"
+            );
+        }
+        assert!(!root.path().join("one").exists());
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// The plan's walk is bounded by the source's own entries (a larger
+    /// sibling tree does not count), a source one entry over the bound is
+    /// `ListingTooLarge` naming it, a cancel that says yes is `Cancelled`
+    /// through the public entry, and neither changes anything.
+    #[test]
+    fn a_rename_plan_is_bounded_by_its_source_and_cancelled_and_changes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        let limit = 4;
+        let mut files: Vec<(String, &[u8])> = Vec::new();
+        for n in 0..limit - 1 {
+            files.push((format!("small/{n}.md"), b"small\n"));
+        }
+        for n in 0..limit {
+            files.push((format!("over/{n}.md"), b"over\n"));
+        }
+        for n in 0..4 * limit {
+            files.push((format!("big/{n}.md"), b"big\n"));
+        }
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+        plant(root.path(), &[], &files);
+        let tree = tree_below(root.path());
+
+        let small = workspace
+            .plan_rename_with_limit("small", "moved", None, &never_cancelled, limit)
+            .unwrap();
+        assert_eq!(small.entry_count(), limit);
+        let over = workspace.plan_rename_with_limit("over", "moved", None, &never_cancelled, limit);
+        assert!(
+            matches!(over, Err(ChanError::ListingTooLarge { limit: 4, .. })),
+            "{over:?}"
+        );
+        let asked = std::cell::Cell::new(0);
+        let cancelled = workspace.plan_rename("small", "moved", None, &|| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert!(
+            matches!(cancelled, Err(ChanError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(tree_below(root.path()), tree);
+    }
+
+    /// With every entry of one subfolder failing, as a walk error or as
+    /// metadata that cannot be read, the plan counts each of them unread and
+    /// holds every other pair and none of theirs; with no fault it counts
+    /// none. What it cannot read is kept out of its bound: under a walk
+    /// error a bound of the entries it can read plans; an entry whose
+    /// metadata fails meets the bound before its metadata is read, so under
+    /// that fault the largest bound every walked entry would pass if unread
+    /// entries counted (one under them all) plans.
+    #[test]
+    fn a_rename_plan_counts_the_entries_its_walk_cannot_read() {
+        use crate::list_entry_faults::{fail, Fault};
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("src/a.md", b"a"),
+                ("src/keep/b.md", b"b"),
+                ("src/bad/c.md", b"c"),
+                ("src/bad/d.md", b"d"),
+                ("src/bad/e.md", b"e"),
+            ],
+        );
+        let pair = |name: &str| (format!("src/{name}"), format!("moved/{name}"));
+        let plan = || {
+            workspace
+                .plan_rename("src", "moved", None, &never_cancelled)
+                .unwrap()
+        };
+
+        let whole = plan();
+        assert_eq!(whole.unread(), 0);
+        assert_eq!(
+            whole.renamed(),
+            ["a.md", "bad/c.md", "bad/d.md", "bad/e.md", "keep/b.md"].map(pair)
+        );
+        // Five entries read (the folder, a.md, keep, keep/b.md, bad) and
+        // three that are not.
+        for (fault, bound) in [(Fault::Entry, 5), (Fault::Type, 7)] {
+            let _fault = fail(&workspace.root().join("src/bad"), fault);
+            let partial = plan();
+            assert_eq!(partial.unread(), 3, "{fault:?}");
+            assert_eq!(
+                partial.renamed(),
+                ["a.md", "keep/b.md"].map(pair),
+                "{fault:?}"
+            );
+            let bounded =
+                workspace.plan_rename_with_limit("src", "moved", None, &never_cancelled, bound);
+            assert!(
+                matches!(&bounded, Ok(plan) if plan.unread() == 3 && plan.entry_count() == 5),
+                "{fault:?}: {bounded:?}"
+            );
+        }
+    }
+
+    /// A subfolder the process cannot list leaves the plan's walk one error,
+    /// which the plan counts unread; it holds no pair under that subfolder
+    /// and every other pair.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_counts_a_subfolder_its_walk_cannot_list() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("src/a.md", b"a"),
+                ("src/keep/b.md", b"b"),
+                ("src/locked/c.md", b"c"),
+                ("src/locked/d.md", b"d"),
+            ],
+        );
+        let locked = root.path().join("src/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = ModeGuard(locked.clone(), 0o755);
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("SKIPPED: this process lists a 0o000 directory");
+            return;
+        }
+
+        let plan = workspace.plan_rename("src", "moved", None, &never_cancelled);
+        drop(guard);
+
+        eprintln!("plan={plan:?}");
+        let plan = plan.unwrap();
+        assert_eq!(plan.unread(), 1);
+        assert_eq!(plan.entry_count(), 5);
+        assert_eq!(
+            plan.renamed(),
+            ["a.md", "keep/b.md"].map(|name| (format!("src/{name}"), format!("moved/{name}")))
+        );
+    }
+
+    /// One plan of a folder builds one walk, from the source; a same-path
+    /// plan builds none, is a no-op and moves nothing.
+    #[test]
+    fn one_rename_plan_builds_one_walk_from_its_source_and_a_same_path_plan_none() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("src/a.md", b"a"), ("src/sub/b.md", b"b")],
+        );
+        await_recovery_ready(&workspace);
+        let walks = || listing_limit_test_hooks::walks_built(&workspace);
+
+        let before = walks();
+        workspace
+            .plan_rename("src", "moved", None, &never_cancelled)
+            .unwrap();
+        let mut expected = before.clone();
+        *expected.entry("src".to_string()).or_default() += 1;
+        assert_eq!(walks(), expected);
+
+        let before = walks();
+        let same = workspace
+            .plan_rename("src", "./src/", None, &never_cancelled)
+            .unwrap();
+        assert_eq!(walks(), before);
+        assert!(same.is_noop());
+        assert!(same.renamed().is_empty());
+        assert_eq!(same.entry_count(), 0);
+        assert_eq!(same.unread(), 0);
+        assert_eq!(
+            same.destination_class(),
+            RenameDestination::Source { directory: true }
+        );
+    }
+
+    /// A planned file and a planned folder are renamed: the source name is
+    /// gone, the destination holds the same bytes (on Unix the same inode),
+    /// and the rename log and the walks built are what they were.
+    #[test]
+    fn a_planned_rename_moves_the_entry_and_leaves_the_rename_log_and_the_walks_alone() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest"],
+            &[
+                ("a.md", b"# a\n"),
+                ("tree/b.md", b"# b\n"),
+                ("tree/sub/c.bin", b"c"),
+            ],
+        );
+        seed_rename_log(&workspace);
+        await_recovery_ready(&workspace);
+        let contents = |path: &Path| {
+            if path.is_dir() {
+                (None, tree_below(path))
+            } else {
+                (Some(std::fs::read(path).unwrap()), Default::default())
+            }
+        };
+        for (from, to) in [("a.md", "dest/a.md"), ("tree", "dest/tree")] {
+            let before = contents(&root.path().join(from));
+            #[cfg(unix)]
+            let inode = {
+                use std::os::unix::fs::MetadataExt as _;
+                std::fs::symlink_metadata(root.path().join(from))
+                    .unwrap()
+                    .ino()
+            };
+            let plan = workspace
+                .plan_rename(from, to, Some(RenameDestination::Absent), &never_cancelled)
+                .unwrap();
+            let log = rename_log_state(&workspace);
+            let walks = listing_limit_test_hooks::walks_built(&workspace);
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(matches!(renamed, Ok(true)), "{from}: {renamed:?}");
+            assert!(!root.path().join(from).exists(), "{from}");
+            assert_eq!(contents(&root.path().join(to)), before, "{from}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let moved = std::fs::symlink_metadata(root.path().join(to)).unwrap();
+                assert_eq!(moved.ino(), inode, "{from}");
+            }
+            assert_eq!(rename_log_state(&workspace), log, "{from}");
+            assert_eq!(listing_limit_test_hooks::walks_built(&workspace), walks);
+        }
+    }
+
+    /// A destination folder removed after the plan is `NotFound` naming it,
+    /// and the planned rename makes it no more than it moves the source.
+    #[test]
+    fn a_planned_rename_into_a_folder_removed_after_the_plan_is_not_found_and_makes_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::remove_dir(root.path().join("dest")).unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(
+            matches!(&renamed, Err(ChanError::NotFound(message)) if message == "not found: dest"),
+            "{renamed:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"# a\n");
+        assert!(!root.path().join("dest").exists());
+    }
+
+    /// A destination folder replaced after the plan (renamed aside, another
+    /// made at its path) is the write conflict with no time; the source
+    /// stays and neither folder gets an entry.
+    #[test]
+    fn a_planned_rename_into_a_folder_replaced_after_the_plan_is_a_conflict() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::rename(root.path().join("dest"), root.path().join("aside")).unwrap();
+        std::fs::create_dir(root.path().join("dest")).unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(plan_changed(&renamed), "{renamed:?}");
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"# a\n");
+        assert!(tree_below(&root.path().join("dest")).is_empty());
+        assert!(tree_below(&root.path().join("aside")).is_empty());
+    }
+
+    /// A source that changed after the plan is the write conflict with no
+    /// time, both names as they were: a file written to another length; a
+    /// file written at its length with its modification time set back; a
+    /// file replaced by another renamed over it; a folder renamed aside with
+    /// another made at its path; a file removed with a folder made at its
+    /// path.
+    #[test]
+    fn a_planned_rename_of_a_source_changed_after_the_plan_is_a_conflict() {
+        let (_cfg, root, workspace) = fixture();
+        let at = |rel: &str| root.path().join(rel);
+        let cases: [(&str, &str, &dyn Fn()); 5] = [
+            ("written.md", "w.md", &|| {
+                std::fs::write(at("written.md"), "longer than it was\n").unwrap()
+            }),
+            ("touched.md", "t.md", &|| {
+                std::fs::write(at("touched.md"), "# y\n").unwrap();
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(at("touched.md"))
+                    .unwrap();
+                let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+                file.set_modified(old).unwrap();
+            }),
+            ("replaced.md", "r.md", &|| {
+                std::fs::write(at("beside.md"), "# x\n").unwrap();
+                std::fs::rename(at("beside.md"), at("replaced.md")).unwrap();
+            }),
+            ("folder", "f", &|| {
+                std::fs::rename(at("folder"), at("folder-aside")).unwrap();
+                std::fs::create_dir(at("folder")).unwrap();
+            }),
+            ("gone.md", "g.md", &|| {
+                std::fs::remove_file(at("gone.md")).unwrap();
+                std::fs::create_dir(at("gone.md")).unwrap();
+            }),
+        ];
+        plant(
+            root.path(),
+            &[],
+            &[
+                ("written.md", b"# x\n"),
+                ("touched.md", b"# x\n"),
+                ("replaced.md", b"# x\n"),
+                ("folder/a.md", b"# x\n"),
+                ("gone.md", b"# x\n"),
+            ],
+        );
+        for (from, to, change) in cases {
+            let plan = workspace
+                .plan_rename(from, to, None, &never_cancelled)
+                .unwrap();
+            change();
+            let tree = tree_below(root.path());
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(plan_changed(&renamed), "{from}: {renamed:?}");
+            assert_eq!(tree_below(root.path()), tree, "{from}");
+            assert!(!at(to).exists(), "{from}");
+        }
+    }
+
+    /// A destination that changed after the plan moves nothing: a file made
+    /// at a free destination is kept and the planned rename is
+    /// `PathAlreadyExists(to)`; on Unix, a plan onto a hard link of the
+    /// source requires that class at the rename, so the link removed after
+    /// the plan is the write conflict with no time and nothing is at the
+    /// destination. The source stays in place.
+    #[test]
+    fn a_planned_rename_onto_a_destination_changed_after_the_plan_moves_nothing() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &[], &[("a.md", b"mine")]);
+        let plan = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::write(root.path().join("b.md"), "theirs").unwrap();
+
+        let renamed = workspace.rename_planned(&plan);
+
+        assert!(
+            matches!(&renamed, Err(ChanError::PathAlreadyExists(path)) if path == "b.md"),
+            "{renamed:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("b.md")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"mine");
+
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(root.path().join("a.md"), root.path().join("c.md")).unwrap();
+            let plan = workspace
+                .plan_rename("a.md", "c.md", None, &never_cancelled)
+                .unwrap();
+            assert_eq!(
+                plan.destination_class(),
+                RenameDestination::Source { directory: false }
+            );
+            std::fs::remove_file(root.path().join("c.md")).unwrap();
+
+            let renamed = workspace.rename_planned(&plan);
+
+            assert!(plan_changed(&renamed), "{renamed:?}");
+            assert_eq!(std::fs::read(root.path().join("a.md")).unwrap(), b"mine");
+            assert!(!root.path().join("c.md").exists());
+        }
+    }
+
+    /// A same-path plan answers false and changes nothing, before its
+    /// source is compared, so a file written since its plan answers false
+    /// too; on Unix a plan onto a hard link of the source holds the pair of
+    /// the two names and answers false with both names one inode; a plan to
+    /// a spelling that differs only in case renames, the folder listing the
+    /// new spelling and the bytes kept.
+    #[test]
+    fn planned_renames_onto_the_source_itself_or_another_case_answer_as_the_rename() {
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &[],
+            &[("same.md", b"same"), ("Note.md", b"note")],
+        );
+        let plan = |from, to| {
+            workspace
+                .plan_rename(from, to, None, &never_cancelled)
+                .unwrap()
+        };
+
+        let tree = tree_below(root.path());
+        let same = workspace.rename_planned(&plan("same.md", "same.md"));
+        assert!(matches!(same, Ok(false)), "{same:?}");
+        assert_eq!(tree_below(root.path()), tree);
+
+        let unwritten = plan("same.md", "same.md");
+        std::fs::write(root.path().join("same.md"), "same, written\n").unwrap();
+        let written = workspace.rename_planned(&unwritten);
+        assert!(matches!(written, Ok(false)), "{written:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("same.md")).unwrap(),
+            b"same, written\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::hard_link(root.path().join("same.md"), root.path().join("link.md")).unwrap();
+            let link_plan = plan("same.md", "link.md");
+            assert_eq!(
+                link_plan.renamed(),
+                [("same.md".to_string(), "link.md".to_string())]
+            );
+            let linked = workspace.rename_planned(&link_plan);
+            assert!(matches!(linked, Ok(false)), "{linked:?}");
+            let ino = |rel: &str| std::fs::metadata(root.path().join(rel)).unwrap().ino();
+            assert_eq!(ino("same.md"), ino("link.md"));
+        }
+
+        let case = workspace.rename_planned(&plan("Note.md", "note.md"));
+        assert!(matches!(case, Ok(true)), "{case:?}");
+        let names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "note.md")
+                && !names.iter().any(|name| name == "Note.md"),
+            "{names:?}"
+        );
+        assert_eq!(std::fs::read(root.path().join("note.md")).unwrap(), b"note");
+    }
+
+    /// A plan is an owned value a thread can send and share, and a plan made
+    /// on one thread is renamed on another.
+    #[test]
+    fn a_rename_plan_made_on_one_thread_renames_on_another() {
+        fn sendable<T: Send + Sync + 'static>() {}
+        sendable::<RenamePlan>();
+
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let plan = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let renamed = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || workspace.rename_planned(&plan)
+        })
+        .join()
+        .unwrap();
+
+        assert!(matches!(renamed, Ok(true)), "{renamed:?}");
+        assert_eq!(
+            std::fs::read(root.path().join("dest/a.md")).unwrap(),
+            b"# a\n"
+        );
+    }
+
+    /// A plan into a folder that exists and is read-only, of a file and of
+    /// a folder, is refused with the text the one-call rename answers for
+    /// the same two paths, and nothing is made or changed in either
+    /// workspace; a destination whose folder is missing under a read-only
+    /// folder is `NotFound` naming the missing folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_refuses_a_read_only_destination_folder_as_the_rename_does() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(
+                root,
+                &["ro"],
+                &[("a.md", b"# a\n"), ("tree/b.md", b"# b\n")],
+            );
+            std::fs::set_permissions(root.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            guards.push(ModeGuard(root.join("ro"), 0o755));
+        }
+        seed_rename_log(&workspace);
+        seed_rename_log(&twin);
+        let trees = (tree_below(root.path()), tree_below(twin_root.path()));
+        let logs = (rename_log_state(&workspace), rename_log_state(&twin));
+
+        let mut answers = Vec::new();
+        for (from, to) in [("a.md", "ro/a.md"), ("tree", "ro/tree")] {
+            let plan = workspace.plan_rename(from, to, None, &never_cancelled);
+            let renamed = twin.rename(from, to);
+            answers.push((from, plan.map(|_| ()), renamed));
+        }
+        let missing = workspace.plan_rename("a.md", "ro/missing/a.md", None, &never_cancelled);
+        let after = (tree_below(root.path()), tree_below(twin_root.path()));
+        drop(guards);
+
+        for (from, plan, renamed) in answers {
+            eprintln!("{from}: plan={plan:?}; rename={renamed:?}");
+            let text = "destination directory is read-only: ro";
+            assert!(
+                matches!(&plan, Err(ChanError::Io(message)) if message == text),
+                "{from}: {plan:?}"
+            );
+            assert_eq!(format!("{plan:?}"), format!("{renamed:?}"), "{from}");
+        }
+        assert!(
+            matches!(&missing, Err(ChanError::NotFound(message)) if message == "not found: ro/missing"),
+            "{missing:?}"
+        );
+        assert_eq!(after, trees);
+        assert_eq!(
+            (rename_log_state(&workspace), rename_log_state(&twin)),
+            logs
+        );
+    }
+
+    /// A plan of a read-only file onto a hard link of itself is refused
+    /// with the text the one-call rename answers, both names still one
+    /// inode with their bytes and their mode. Inside a read-only folder the
+    /// name's refusal comes first, as in the one-call rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_refuses_a_read_only_file_at_a_hard_link_as_the_rename_does() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(root, &[], &[("a.md", b"# a\n"), ("ro/a.md", b"# a\n")]);
+            for (file, link) in [("a.md", "b.md"), ("ro/a.md", "ro/b.md")] {
+                std::fs::set_permissions(root.join(file), std::fs::Permissions::from_mode(0o444))
+                    .unwrap();
+                std::fs::hard_link(root.join(file), root.join(link)).unwrap();
+            }
+            std::fs::set_permissions(root.join("ro"), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            guards.push(ModeGuard(root.join("ro"), 0o755));
+        }
+
+        let plan = workspace.plan_rename("a.md", "b.md", None, &never_cancelled);
+        let renamed = twin.rename("a.md", "b.md");
+        let inside = workspace.plan_rename("ro/a.md", "ro/b.md", None, &never_cancelled);
+        let inside_renamed = twin.rename("ro/a.md", "ro/b.md");
+        drop(guards);
+
+        eprintln!("plan={plan:?}; rename={renamed:?}");
+        eprintln!("inside: plan={inside:?}; rename={inside_renamed:?}");
+        assert!(
+            matches!(&inside, Err(ChanError::Io(message)) if message == "path is read-only: ro/b.md"),
+            "{inside:?}"
+        );
+        assert_eq!(
+            format!("{:?}", inside.map(|_| ())),
+            format!("{inside_renamed:?}")
+        );
+        assert!(
+            matches!(&plan, Err(ChanError::Io(message)) if message == "path is read-only: b.md"),
+            "{plan:?}"
+        );
+        assert_eq!(format!("{:?}", plan.map(|_| ())), format!("{renamed:?}"));
+        for root in [root.path(), twin_root.path()] {
+            let (a, b) = (
+                std::fs::metadata(root.join("a.md")).unwrap(),
+                std::fs::metadata(root.join("b.md")).unwrap(),
+            );
+            assert_eq!(a.ino(), b.ino());
+            assert_eq!(a.permissions().mode() & 0o777, 0o444);
+            assert_eq!(std::fs::read(root.join("b.md")).unwrap(), b"# a\n");
+        }
+    }
+
+    /// Where the one-call rename runs no write preflight, the plan takes
+    /// neither read-only look: a read-only file in a read-only folder
+    /// planned onto its own path, and a folder planned onto itself through
+    /// a symlink to its read-only parent, are planned and renamed as no-ops,
+    /// as the one-call rename of the same two paths is.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_takes_no_read_only_look_where_the_rename_runs_no_write_preflight() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = fixture();
+        let (_twin_cfg, twin_root, twin) = fixture();
+        let mut guards = Vec::new();
+        for root in [root.path(), twin_root.path()] {
+            plant(
+                root,
+                &[],
+                &[("ro/a.md", b"# a\n"), ("a/sub/b.md", b"# b\n")],
+            );
+            std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+            std::fs::set_permissions(root.join("ro/a.md"), std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            for folder in ["ro", "a"] {
+                std::fs::set_permissions(root.join(folder), std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                guards.push(ModeGuard(root.join(folder), 0o755));
+            }
+        }
+        let tree = tree_below(root.path());
+
+        let same = workspace.plan_rename("ro/a.md", "ro/a.md", None, &never_cancelled);
+        let same_renamed = same
+            .as_ref()
+            .ok()
+            .map(|plan| workspace.rename_planned(plan));
+        let same_twin = twin.rename("ro/a.md", "ro/a.md");
+        let alias = workspace.plan_rename("a/sub", "link/sub", None, &never_cancelled);
+        let alias_renamed = alias
+            .as_ref()
+            .ok()
+            .map(|plan| workspace.rename_planned(plan));
+        let alias_twin = twin.rename("a/sub", "link/sub");
+        let after = (tree_below(root.path()), tree_below(twin_root.path()));
+        drop(guards);
+
+        eprintln!("same: plan={same:?}; renamed={same_renamed:?}; twin={same_twin:?}");
+        eprintln!("alias: plan={alias:?}; renamed={alias_renamed:?}; twin={alias_twin:?}");
+        let same = same.unwrap();
+        assert!(same.is_noop());
+        assert!(matches!(same_renamed, Some(Ok(false))), "{same_renamed:?}");
+        assert!(same_twin.is_ok(), "{same_twin:?}");
+        let alias = alias.unwrap();
+        assert_eq!(
+            alias.destination_class(),
+            RenameDestination::Source { directory: true }
+        );
+        assert!(
+            matches!(alias_renamed, Some(Ok(false))),
+            "{alias_renamed:?}"
+        );
+        assert!(alias_twin.is_ok(), "{alias_twin:?}");
+        assert_eq!(after, (tree.clone(), tree));
+    }
+
+    /// The plan makes no probe in the destination's folder: the folder's
+    /// modification time, set back, is where it was set after the plan,
+    /// while the write preflight of the same destination moves it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_plan_makes_no_probe_in_the_destination_folder() {
+        let (_cfg, root, workspace) = fixture();
+        plant(root.path(), &["dest"], &[("a.md", b"# a\n")]);
+        let folder = std::fs::File::open(root.path().join("dest")).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        folder.set_modified(old).unwrap();
+        let modified = || folder.metadata().unwrap().modified().unwrap();
+
+        workspace
+            .plan_rename("a.md", "dest/a.md", None, &never_cancelled)
+            .unwrap();
+        assert_eq!(modified(), old);
+
+        workspace.fs.ensure_writable("dest/a.md").unwrap();
+        assert_ne!(modified(), old);
+    }
+
+    /// The planned rename looks at no mode again. A plan onto a hard link
+    /// of the source, the file made read-only after it, is a no-op with both
+    /// names one inode. A plan into a writable folder made read-only after
+    /// it answers what the system answers to the rename: where the mode
+    /// stops this process, the permission error of the rename, with the
+    /// source in place and nothing in the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_planned_rename_after_a_mode_change_answers_what_the_rename_meets() {
+        use super::look_tests::ModeGuard;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let (_cfg, root, workspace) = fixture();
+        plant(
+            root.path(),
+            &["dest", "probe"],
+            &[("a.md", b"# a\n"), ("src/x.md", b"# x\n")],
+        );
+        std::fs::hard_link(root.path().join("a.md"), root.path().join("b.md")).unwrap();
+        let linked = workspace
+            .plan_rename("a.md", "b.md", None, &never_cancelled)
+            .unwrap();
+        std::fs::set_permissions(
+            root.path().join("a.md"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let renamed = workspace.rename_planned(&linked);
+        assert!(matches!(renamed, Ok(false)), "{renamed:?}");
+        let ino = |rel: &str| std::fs::metadata(root.path().join(rel)).unwrap().ino();
+        assert_eq!(ino("a.md"), ino("b.md"));
+
+        let plan = workspace
+            .plan_rename("src/x.md", "dest/x.md", None, &never_cancelled)
+            .unwrap();
+        let mut guards = Vec::new();
+        for folder in ["dest", "probe"] {
+            std::fs::set_permissions(
+                root.path().join(folder),
+                std::fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+            guards.push(ModeGuard(root.path().join(folder), 0o755));
+        }
+        if std::fs::write(root.path().join("probe/write.md"), "x").is_ok() {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            return;
+        }
+        let renamed = workspace.rename_planned(&plan);
+        let dest = tree_below(&root.path().join("dest"));
+        drop(guards);
+
+        eprintln!("renamed={renamed:?}");
+        assert!(
+            matches!(&renamed, Err(ChanError::Io(message))
+                if message == "Permission denied (os error 13)"),
+            "{renamed:?}"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("src/x.md")).unwrap(),
+            b"# x\n"
+        );
+        assert!(dest.is_empty(), "{dest:?}");
+    }
+
     #[test]
     fn drafts_reject_traversal_and_existing() {
         // Name validation + collision detection.
@@ -15768,7 +16948,7 @@ mod look_tests {
 
     /// Puts a directory's mode back when it drops.
     #[cfg(unix)]
-    struct ModeGuard(PathBuf, u32);
+    pub(super) struct ModeGuard(pub(super) PathBuf, pub(super) u32);
 
     #[cfg(unix)]
     impl Drop for ModeGuard {

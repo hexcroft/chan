@@ -146,10 +146,10 @@ pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
     DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, Published, RecoveryAction,
-    RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RenameOutcome, ResolvedLink,
-    SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath,
-    WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
-    TEXT_WRITE_LIMIT,
+    RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RenameOutcome, RenamePlan,
+    ResolvedLink, SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration,
+    WorkspacePath, WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE,
+    TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

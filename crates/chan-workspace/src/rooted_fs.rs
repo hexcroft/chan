@@ -3168,11 +3168,140 @@ impl RootedFs {
                 self.dir().create_dir_all(parent).map_err(ChanError::from)?;
             }
         }
+        self.commit_rename(from, to, &from_rel, &to_rel, destination)
+    }
+
+    /// The looks of a rename planned to be issued later
+    /// ([`rename_planned`](Self::rename_planned)), which change nothing and
+    /// hold no handle when they return ([`RenameLook`]). In this order:
+    /// [`preflight_rename_checked`](Self::preflight_rename_checked) with
+    /// `expected`, its answers standing; then, unless the two paths are the
+    /// same path or a folder is renamed onto another spelling of itself, the
+    /// two cases in which [`rename_checked`](Self::rename_checked) runs no
+    /// write preflight, the look that preflight takes at the destination's
+    /// name ([`writable_name`](Self::writable_name)), a read-only file there
+    /// refused as it refuses one; then the source, recorded as
+    /// [`copy_source`](Self::copy_source) records one; then the folder that
+    /// holds the destination's name, opened once as [`existing_folder`]
+    /// opens it, a missing one being `NotFound` naming it with nothing made,
+    /// and, where the name's look ran, refused where it is read-only as the
+    /// write preflight refuses it ([`refuse_read_only_folder`]); its identity
+    /// is recorded and the handle dropped. What the write preflight makes,
+    /// the missing folders and a probe temporary in the last one, is never
+    /// made.
+    pub(crate) fn plan_rename(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+    ) -> Result<RenameLook> {
+        let destination = self.preflight_rename_checked(from, to, expected)?;
+        let from_rel = self.rel(from)?;
+        let to_rel = self.rel(to)?;
+        let same_path =
+            from_rel == to_rel && matches!(destination, RenameDestination::Source { .. });
+        let looks = !same_path && destination != (RenameDestination::Source { directory: true });
+        if looks {
+            self.writable_name(to)?;
+        }
+        let source = self.copy_source(from)?.entry;
+        let folder = {
+            let folder = existing_folder(&self.dir(), &to_rel)?;
+            if looks {
+                refuse_read_only_folder(&folder, &to_rel)?;
+            }
+            crate::file_identity::dir_node(&folder).map_err(|error| map_cap_err(error, &to_rel))?
+        };
+        Ok(RenameLook {
+            from: from.to_string(),
+            to: to.to_string(),
+            destination,
+            same_path,
+            source,
+            folder,
+        })
+    }
+
+    /// Issue the rename `look` planned ([`plan_rename`](Self::plan_rename)),
+    /// answering as [`rename_checked`](Self::rename_checked) answers: true
+    /// when the entry was renamed, false for a verified no-op. In this
+    /// order: [`preflight_rename_checked`](Self::preflight_rename_checked)
+    /// requiring the class the plan found, its answers standing; the same
+    /// path is false; the source, looked at once in its opened folder, must
+    /// still be what the plan recorded (a file the same and unwritten, a
+    /// folder the same), else the write conflict with no time
+    /// ([`copy_changed`]); the folder that holds the destination's name,
+    /// opened as the plan opened it, must be the folder the plan recorded, a
+    /// missing one being `NotFound` naming it and another one the same write
+    /// conflict; then the commit `rename_checked` ends in. The write
+    /// preflight is not run, so no folder and no probe is made: what the
+    /// plan looked at (a read-only folder, a read-only file at a name that is
+    /// the source's) is not looked at again, so a mode changed since the plan
+    /// leaves the system's answer to the rename to stand. Neither look's
+    /// handle is held across the commit.
+    pub(crate) fn rename_planned(&self, look: &RenameLook) -> Result<bool> {
+        let destination =
+            self.preflight_rename_checked(&look.from, &look.to, Some(look.destination))?;
+        let from_rel = self.rel(&look.from)?;
+        let to_rel = self.rel(&look.to)?;
+        if from_rel == to_rel && matches!(destination, RenameDestination::Source { .. }) {
+            return Ok(false);
+        }
+        if !self.source_is(&from_rel, look.source)? {
+            return Err(copy_changed());
+        }
+        let folder = {
+            let folder = existing_folder(&self.dir(), &to_rel)?;
+            crate::file_identity::dir_node(&folder).map_err(|error| map_cap_err(error, &to_rel))?
+        };
+        if folder != look.folder {
+            return Err(copy_changed());
+        }
+        self.commit_rename(&look.from, &look.to, &from_rel, &to_rel, destination)
+    }
+
+    /// Whether the name `from_rel` holds the entry `recorded`, by one look
+    /// in its opened folder that follows no final link: a file the same and
+    /// unwritten, a folder the same. A name that holds nothing or another
+    /// kind of entry does not.
+    fn source_is(&self, from_rel: &std::path::Path, recorded: SourceEntry) -> Result<bool> {
+        use crate::file_identity::{dir_at, file_at};
+
+        let (parent, leaf) = parent_of(&self.dir(), from_rel)?;
+        match recorded {
+            SourceEntry::File(file) => present(file_at(&parent, leaf)).map(|now| {
+                now.flatten()
+                    .is_some_and(|now| file.same_file_unwritten(&now))
+            }),
+            SourceEntry::Folder(node) => {
+                present(dir_at(&parent, leaf)).map(|now| now.flatten() == Some(node))
+            }
+        }
+        .map_err(|error| map_cap_err(error, from_rel))
+    }
+
+    /// The commit of a checked rename once its checks are done, which
+    /// [`rename_checked`](Self::rename_checked) and
+    /// [`rename_planned`](Self::rename_planned) share. A destination found
+    /// absent is taken by a rename that refuses an existing name
+    /// ([`move_entry`](Self::move_entry)). A destination that is the source
+    /// itself is, on Unix, left alone, false, unless its spelling differs
+    /// only in case and the folder does not store it
+    /// ([`changes_stored_case`](Self::changes_stored_case)); that spelling,
+    /// and every one off Unix, is taken by a plain rename.
+    fn commit_rename(
+        &self,
+        from: &str,
+        to: &str,
+        from_rel: &std::path::Path,
+        to_rel: &std::path::Path,
+        destination: RenameDestination,
+    ) -> Result<bool> {
         #[cfg(test)]
         rename_window::open();
         match destination {
             RenameDestination::Absent => self
-                .move_entry(&from_rel, &to_rel)
+                .move_entry(from_rel, to_rel)
                 .map_err(|refused| refused.into_error(to)),
             RenameDestination::Source { .. } => {
                 #[cfg(unix)]
@@ -3180,14 +3309,16 @@ impl RootedFs {
                     // A rename between hard links has no effect while both
                     // names still denote the same inode. Issuing it could
                     // replace an intervening file and vacate the source.
-                    let case_change = self.changes_stored_case(&from_rel, &to_rel)?;
+                    let case_change = self.changes_stored_case(from_rel, to_rel)?;
                     self.preflight_rename_checked(from, to, Some(destination))?;
                     if !case_change {
                         return Ok(false);
                     }
                 }
+                #[cfg(not(unix))]
+                let _ = from;
                 self.dir()
-                    .rename(&from_rel, &self.dir(), &to_rel)
+                    .rename(from_rel, &self.dir(), to_rel)
                     .map_err(ChanError::from)
             }
         }?;
@@ -4304,6 +4435,38 @@ pub enum RenameDestination {
     Source { directory: bool },
 }
 
+/// What [`RootedFs::plan_rename`] recorded of a rename's two ends: the two
+/// paths as the caller spelled them, the destination's class, whether the
+/// two paths are the same path, the source by its identity (a regular file
+/// with the marks a write moves, or a folder), and the folder that holds
+/// the destination's name by its identity. It holds no handle.
+#[derive(Clone, Debug)]
+pub(crate) struct RenameLook {
+    from: String,
+    to: String,
+    destination: RenameDestination,
+    same_path: bool,
+    source: SourceEntry,
+    folder: crate::file_identity::NodeId,
+}
+
+impl RenameLook {
+    /// What the plan found at the destination.
+    pub(crate) fn destination(&self) -> RenameDestination {
+        self.destination
+    }
+
+    /// Whether the source is a folder; it is a regular file otherwise.
+    pub(crate) fn is_folder(&self) -> bool {
+        matches!(self.source, SourceEntry::Folder(_))
+    }
+
+    /// Whether the two paths are the same path, which no rename moves.
+    pub(crate) fn is_noop(&self) -> bool {
+        self.same_path
+    }
+}
+
 /// A copy's stage directory beside its destination. Dropping it removes the
 /// stage, best effort and logged on failure, unless it was published or
 /// discarded, so a copy that unwinds between creating the stage and
@@ -4387,8 +4550,10 @@ fn feed_copied_bytes(
 }
 
 /// The answer of a staged copy whose source or stage is no longer what it
-/// read or sealed: the write conflict a copy that lost its destination
-/// gives, with no time, since no file at the destination is the cause.
+/// read or sealed, and of a planned rename whose source or destination
+/// folder is no longer what its plan recorded: the write conflict a copy
+/// that lost its destination gives, with no time, since no file at the
+/// destination is the cause.
 fn copy_changed() -> ChanError {
     ChanError::WriteConflict {
         current_mtime_ns: None,
@@ -5483,8 +5648,10 @@ fn windows_change_time(file: &cap_std::fs::File) -> std::io::Result<i64> {
 /// A test's fault in the listings of one directory: while its guard lives,
 /// every entry a one-level listing of that directory reads is an entry
 /// error, or has a type that cannot be read, the shapes a filesystem that
-/// fails one entry gives. Keyed by the directory as the core's root path and
-/// the listed path spell it.
+/// fails one entry gives, and every entry a counted subtree walk
+/// (`fs_ops::list_tree_prefix_counted`) meets in that directory is a walk
+/// error, or has metadata that cannot be read. Keyed by the directory as
+/// the core's root path and the listed path spell it.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
 /// enable `test-hooks`.
@@ -5500,7 +5667,7 @@ pub mod list_entry_faults {
     pub enum Fault {
         /// The entry itself is an error.
         Entry,
-        /// The entry reads, its type does not.
+        /// The entry reads, its type (in a walk, its metadata) does not.
         Type,
     }
 
@@ -7129,6 +7296,35 @@ mod mutation_tests {
             fs::read_to_string(root.path().join("mine.md")).unwrap(),
             "mine",
             "the source stays where it was"
+        );
+    }
+
+    /// A planned rename ends in the checked rename's commit, so a file made
+    /// at its free destination after every look, inside the commit's window,
+    /// is kept and the rename is `PathAlreadyExists`.
+    #[test]
+    fn a_planned_rename_keeps_a_file_created_inside_the_race_window() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        fs::write(root.path().join("mine.md"), "mine").unwrap();
+        let look = rooted.plan_rename("mine.md", "taken.md", None).unwrap();
+        assert_eq!(look.destination(), RenameDestination::Absent);
+        let theirs = root.path().join("taken.md");
+        rename_window::set(move || fs::write(theirs, "theirs").unwrap());
+
+        let result = rooted.rename_planned(&look);
+
+        assert!(
+            matches!(result, Err(ChanError::PathAlreadyExists(ref path)) if path == "taken.md"),
+            "a destination created inside the window must be a conflict: {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("taken.md")).unwrap(),
+            "theirs"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("mine.md")).unwrap(),
+            "mine"
         );
     }
 
