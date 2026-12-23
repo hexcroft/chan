@@ -12169,16 +12169,26 @@ impl DocRegistry {
 
     /// Wait outside the blocking pool. A cancellation during retirement
     /// drops the wait alone, leaving both guards with the retiring task.
+    ///
+    /// The admission holds `folder`'s key beside the path's, the key of the
+    /// folder the path names (the root's, [`path_gate::ROOT_KEY`], for a
+    /// path at the root), and pins the path alone, as
+    /// [`Self::admit_pinned`] does: a publication is ordered with a create,
+    /// a write or a take-back of a folder in that folder.
     pub(crate) async fn disk_writer(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         path: &str,
+        folder: &str,
     ) -> Result<Option<DiskWriter>, Refused<ChanError>> {
         self.ensure_inventory(workspace).await;
-        let (lease, pin) = self
-            .admit_pinned(Op::Write, path, None)
-            .await
-            .map_err(|Busy| Refused::Busy)?;
+        let plan = || Ok::<_, std::convert::Infallible>(vec![folder.to_owned(), path.to_owned()]);
+        let pin = |_: &[String]| Ok(self.histories.try_pin(path));
+        let (lease, pin) = match self.gate.admit_fenced(Op::Write, None, plan, pin).await {
+            Ok(admitted) => admitted,
+            Err(Refused::Busy) => return Err(Refused::Busy),
+            Err(Refused::Failed(never)) => match never {},
+        };
         let hold = ReadHold { lease, _pin: pin };
         let retired = match self.pin_writer(path) {
             Some(writer) if writer.session.is_removed() => Some(writer),

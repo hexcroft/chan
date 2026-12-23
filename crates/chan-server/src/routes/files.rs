@@ -2567,15 +2567,63 @@ async fn feed_request_body(body: Body, tx: mpsc::Sender<RequestBodyMessage>) {
 async fn feed_body_until_consumed<T>(
     body: Body,
     tx: mpsc::Sender<RequestBodyMessage>,
+    consumer: tokio::task::JoinHandle<T>,
+) -> Result<T, tokio::task::JoinError> {
+    feed_until_consumed(feed_request_body(body, tx), consumer).await
+}
+
+/// Drive `feed` while `consumer` takes what it sends, and answer the
+/// consumer's end.
+async fn feed_until_consumed<T>(
+    feed: impl std::future::Future<Output = ()>,
     mut consumer: tokio::task::JoinHandle<T>,
 ) -> Result<T, tokio::task::JoinError> {
-    let feed = feed_request_body(body, tx);
     tokio::pin!(feed);
     // A consumer can refuse while the body stays silent. A completed feed
     // still waits for the consumer to finish or discard its atomic write.
     tokio::select! {
         result = &mut consumer => result,
         () = &mut feed => consumer.await,
+    }
+}
+
+/// A disk-path write's request, seen from the write's own task: nothing is
+/// ever sent on it, and it reads as gone from the moment its sender drops
+/// with the request (a closed connection, a tunnel substream gone). The
+/// close of a watch channel stays: every later look, through any clone,
+/// finds the request gone, so the body's feed and the publication each
+/// look at it, as often as they need.
+#[derive(Clone)]
+struct RequestGone(tokio::sync::watch::Receiver<()>);
+
+impl RequestGone {
+    /// The sender a request keeps, and what its write's task looks at.
+    fn new() -> (tokio::sync::watch::Sender<()>, Self) {
+        let (request, gone) = tokio::sync::watch::channel(());
+        (request, Self(gone))
+    }
+
+    /// Whether the request is gone now.
+    fn now(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    /// Wait until the request is gone: nothing is ever sent, so the wait
+    /// ends only at the sender's drop.
+    async fn wait(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
+/// Feed `body` into `tx` as [`feed_request_body`] does until the request it
+/// came with is gone: then the feed ends with no last message, which its
+/// consumer reads as a body that ended before its end. A request gone before
+/// the feed began has no byte of its body read.
+async fn feed_until_gone(body: Body, tx: mpsc::Sender<RequestBodyMessage>, gone: RequestGone) {
+    tokio::select! {
+        biased;
+        () = gone.wait() => {}
+        () = feed_request_body(body, tx) => {}
     }
 }
 
@@ -2836,9 +2884,15 @@ enum DiskWrite {
     /// ([`editors_closing`]): nothing was written, and the write is safe to
     /// send again once the workspace is open.
     Frozen,
-    /// The path gate did not admit the commit in time: nothing was written,
+    /// The path gate did not admit the write in time: its stage, before
+    /// anything was made, or its publication, at none of its admissions,
+    /// after which the folders it made were taken back. Nothing was written,
     /// and the write is safe to send again.
     Busy,
+    /// The write's request went before its commit began: nothing was
+    /// written, its staged body was removed and the folders it made were
+    /// taken back. No request waits for its answer.
+    Abandoned,
 }
 
 /// Hashes a write's body as it streams, for the equal-body check.
@@ -3383,7 +3437,8 @@ pub(super) mod move_rename_hold {
 }
 
 /// Runs a test's step where a disk-path write's staged body is dropped
-/// without its commit having taken it, on the thread that drops it.
+/// without its commit having taken it, on the thread that drops it, before
+/// its temporary is removed.
 #[cfg(test)]
 pub(super) mod staged_drop_hold {
     use std::collections::HashMap;
@@ -3432,111 +3487,482 @@ pub(super) mod staged_drop_hold {
     }
 }
 
-/// The disk path of a workspace write, in two steps on the blocking pool
-/// with the path's lock between them. First the body streams into a
-/// temporary beside the file, and a write the file already refuses is
-/// answered as soon as its body differs from the file ([`EarlyRefusal`]).
-/// Then, once the body is whole, the path's lock is awaited on the runtime,
-/// and the write's commit, which owns the lock, judges the write and renames
-/// it over the file. An attach holds the same lock from before its disk read
-/// through its insert, so a document or drawing session built while the
-/// body was arriving either saw this write's file or refuses it here. Since
-/// the lock is taken before the commit takes a thread of the pool, no
-/// thread of the pool waits for a path whose attach waits for a thread, and
-/// a body still arriving holds no lock: neither an attach nor another write
-/// of the path waits for it. A session in the removed state takes no write
-/// and does not refuse one. The file is judged by streamed reads
-/// ([`FileDigest`], [`file_holds`]), whatever its size. The commit writes
-/// nothing once a close of the tenant's editors is under way
-/// ([`DiskWrite::Frozen`]).
+/// Runs a test's step in a disk-path write, on the thread that opens its
+/// stage, after the folders the write made and before its stage opens,
+/// while the write holds its first admission, so the test can act while
+/// the write holds the keys of its folders and has opened nothing.
+#[cfg(test)]
+pub(super) mod stage_open_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next disk-path write of `rel` under `root`.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Runs a test's step in a disk-path write once its publication is admitted
+/// and before its last look at its request, which comes just before its
+/// commit job is handed to the blocking pool: on the blocking pool, awaited
+/// by the write's task under that admission, so the test can drop the
+/// request in between or wait there for a step of its own.
+#[cfg(test)]
+pub(super) mod commit_handover_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next disk-path write of `rel` under `root`, once
+    /// its publication is admitted.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) async fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            // On the pool: a step may wait for its test, which the runtime
+            // runs.
+            tokio::task::spawn_blocking(step)
+                .await
+                .expect("a write's handover step returns");
+        }
+    }
+}
+
+/// How many admissions a disk-path write's publication, and its take-back of
+/// each folder it made, makes before it gives up: each a fresh one, bounded
+/// by its own admission wait, the write's stage kept between them.
+const DISK_WRITE_ADMISSIONS: usize = 3;
+
+/// The disk path of a workspace write. It runs as a task of its own from its
+/// first look to its end (the caller's [`crate::routes::run_to_end`]). A
+/// request dropped while its body arrives ends the body's feed
+/// ([`RequestGone`]) and the stage fails; one dropped before the commit
+/// begins ends the write with nothing published; either way the folders it
+/// made are taken back as for any write that publishes nothing. One dropped
+/// after changes nothing. No byte of the body is read under a lease of the
+/// path gate, and the temporary is synced before the publication's
+/// admission, with nothing held; the commit syncs it again only where the
+/// replaced file's mode or attributes changed since.
+///
+/// - The folders above the path are looked at off the runtime with nothing
+///   held, and the stage is opened under one short admission, the folders
+///   the path lacks made under it ([`stage_text`]).
+/// - The body streams into the stage with nothing of the gate held, a write
+///   the file already refuses being answered as soon as its body differs
+///   from the file ([`EarlyRefusal`]), and the temporary is synced ahead of
+///   its publication.
+/// - The publication is admitted to the path and the folder it publishes
+///   into, unless the request goes first, and judges and publishes the
+///   write ([`publish_text`]); a request gone before the commit begins ends
+///   the write with nothing published, and from then on changes nothing. An
+///   attach holds the path's key from before its disk read through its
+///   insert, so a document or drawing session built while the body was
+///   arriving either saw this write's file or refuses it here; a session in
+///   the removed state takes no write and does not refuse one. The file is
+///   judged by streamed reads ([`FileDigest`], [`file_holds`]), whatever its
+///   size, and nothing is written once a close of the tenant's editors is
+///   under way ([`DiskWrite::Frozen`]).
+/// - A write whose file does not hold its body when it ends has its staged
+///   body removed on the blocking pool, then takes back the folders it made
+///   ([`take_back_written_folders`]), and only then ends.
+///
+/// Answers how the write ended, which the request answers once this task
+/// has ended ([`disk_write_response`]), or the answer of a look at the
+/// folders that failed.
 async fn write_streamed_text(
     state: &Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     path: String,
     preconditions: WritePreconditions,
     body: Body,
-) -> chan_workspace::Result<DiskWrite> {
-    let (tx, mut rx) = mpsc::channel(8);
-    let cancel = state.bulk_transfer.stall_signal();
-    let stage = {
-        let workspace = Arc::clone(&workspace);
-        let path = path.clone();
-        let preconditions = preconditions.clone();
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            let measured = judged_reads::measure(workspace.root(), &path);
-            let mut body_digest = BodyDigest::new();
-            let digest = || {
-                digest_file(|take| {
-                    workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
-                })
-            };
-            let holds = |at: u64, chunk: &[u8]| {
-                file_holds(
-                    workspace.read_bytes_bounded_slice(&path, at, chunk.len() as u64),
-                    chunk,
-                )
-            };
-            // A look that makes no folder: a write this judgment refuses
-            // leaves none behind, and one whose folder went while its body
-            // arrived is not given it back.
-            let judge_now = || {
-                let target = workspace.writable_target(&path)?;
-                EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
-            };
-            let mut early = judge_now()?;
-            #[cfg(test)]
-            early_judgment_hold::judged(workspace.root(), &path);
-            let staged = workspace.stage_atomic_stream(&path, AtomicWriteKind::Text, |sink| {
-                consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
-                    if let Some(judgment) = early.take() {
-                        early = judgment.advance(chunk, holds, judge_now)?;
-                    }
-                    body_digest.update(chunk);
-                    sink.write_chunk(chunk)
-                })
-            });
-            #[cfg(test)]
-            let measured = measured.map(judged_reads::Measured::carry);
-            #[cfg(not(test))]
-            let measured = ();
-            staged.map(|staged| {
-                super::DropOnPool::new(Box::new(StagedBody {
-                    staged,
-                    body_digest,
-                    measured,
-                    #[cfg(test)]
-                    dropped: staged_drop_hold::Probe::take(workspace.root(), &path),
-                }))
-            })
-        })
+    request_gone: RequestGone,
+) -> Result<chan_workspace::Result<DiskWrite>, Response> {
+    let folders = look_at_folders("look at a write's folders", &workspace, &path).await?;
+    let stage = TextStage {
+        workspace: Arc::clone(&workspace),
+        path: path.clone(),
+        preconditions,
+        cancel: state.bulk_transfer.stall_signal(),
     };
-    let staged = match feed_body_until_consumed(body, tx, stage)
+    let mut made = Vec::new();
+    let staged = stage_text(
+        state,
+        &stage,
+        folders,
+        body,
+        request_gone.clone(),
+        &mut made,
+    )
+    .await;
+    let written = match staged {
+        Ok(Some(staged)) => publish_text(state, stage, staged, request_gone).await,
+        Ok(None) => Ok(DiskWrite::Busy),
+        Err(chan_workspace::ChanError::WriteConflict { .. }) if session_took(state, &path) => {
+            Ok(DiskWrite::SessionTook)
+        }
+        Err(error) => Err(error),
+    };
+    // A file that holds the body, written or found so, keeps every folder.
+    if !matches!(written, Ok(DiskWrite::Written(_) | DiskWrite::Unchanged(_))) {
+        take_back_written_folders(state, &workspace, made).await;
+    }
+    Ok(written)
+}
+
+/// What a disk-path write's stage is opened and fed with.
+#[derive(Clone)]
+struct TextStage {
+    workspace: Arc<chan_workspace::Workspace>,
+    path: String,
+    preconditions: WritePreconditions,
+    cancel: crate::bulk_transfer::BulkCancel,
+}
+
+/// A disk-path write's body, staged and synced for its publication: dropped
+/// before its commit takes it, its temporary is removed on the blocking pool.
+type StagedText = super::DropOnPool<Box<StagedBody>>;
+
+/// How a disk-path write's stage job tells its route that the stage is
+/// open, or why it ended before.
+enum Opening {
+    /// The stage is open in the folder the path names, and these are the
+    /// folders the write made, shallowest first.
+    Open(Vec<chan_workspace::OwnedFolder>),
+    /// The folders above the path are not the ones the admission was
+    /// planned from: nothing was made.
+    Replan(chan_workspace::MissingFolders),
+    /// The write ended before its stage opened, after making these folders.
+    Failed(
+        Vec<chan_workspace::OwnedFolder>,
+        Box<chan_workspace::ChanError>,
+    ),
+}
+
+/// Stage a disk-path write's body. The write is admitted
+/// ([`crate::path_gate::Op::Write`]) to the exact keys of the folder it
+/// writes in, the root's ([`crate::path_gate::ROOT_KEY`]) for the root, of
+/// each folder of `folders` it must make and of its path, and under that
+/// lease one job on the blocking pool opens its stage ([`open_text_stage`]).
+/// The job lets its share of the lease go before it tells the route how
+/// that went, the route lets its own go, and only then is the body fed to
+/// the job, which feeds the stage and syncs it ahead of its publication
+/// with nothing of the gate held ([`stage_text_job`]). A look under the
+/// lease that finds other folders lets the lease go and plans again from
+/// what it found, once, the second admission ending at the first one's
+/// deadline; a second difference is busy. None is busy, with nothing made.
+/// `made` takes the folders the write made, also where it then fails.
+async fn stage_text(
+    state: &AppState,
+    stage: &TextStage,
+    mut folders: chan_workspace::MissingFolders,
+    body: Body,
+    request_gone: RequestGone,
+    made: &mut Vec<chan_workspace::OwnedFolder>,
+) -> chan_workspace::Result<Option<StagedText>> {
+    // Once the plan changed: the first admission's deadline, which the
+    // next shares.
+    let mut cutoff = None;
+    let mut replanned = false;
+    let (job, tx) = loop {
+        #[cfg(test)]
+        create_plan_hold::run(stage.workspace.root(), &stage.path).await;
+        let start = tokio::time::Instant::now();
+        let mut keys = create_folder_keys(&folders);
+        keys.push(stage.path.clone());
+        let Ok(lease) = state
+            .gate
+            .admit(crate::path_gate::Op::Write, keys, cutoff)
+            .await
+        else {
+            return Ok(None);
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let job = tokio::task::spawn_blocking({
+            let (stage, folders, cover) = (stage.clone(), folders.clone(), lease.share());
+            move || stage_text_job(stage, &folders, cover, opened_tx, rx)
+        });
+        let opening = opened.await;
+        // The job let its share go before it answered.
+        drop(lease);
+        match opening {
+            Ok(Opening::Open(tokens)) => {
+                *made = tokens;
+                break (job, tx);
+            }
+            Ok(Opening::Replan(again)) => {
+                if replanned {
+                    return Ok(None);
+                }
+                replanned = true;
+                cutoff.get_or_insert(start + crate::path_gate::ADMISSION_WAIT);
+                folders = again;
+            }
+            Ok(Opening::Failed(tokens, error)) => {
+                *made = tokens;
+                return Err(*error);
+            }
+            // The job ended without a word: it did not return.
+            Err(_) => {
+                return Err(chan_workspace::ChanError::Io(match job.await {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "a write's stage ended before it opened".into(),
+                }));
+            }
+        }
+    };
+    feed_until_consumed(feed_until_gone(body, tx, request_gone), job)
         .await
         .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
-    {
-        Err(chan_workspace::ChanError::WriteConflict { .. }) if session_took(state, &path) => {
-            return Ok(DiskWrite::SessionTook);
-        }
-        other => other?,
+        .expect("a stage job that opened its stage answers its feed")
+        .map(Some)
+}
+
+/// A disk-path write's stage job, on the blocking pool. Under `cover`, a
+/// share of the write's first lease, it opens the stage
+/// ([`open_text_stage`]), lets `cover` go, and tells `opened` how that
+/// went; where the stage is open it feeds it from `rx`, the early judgment
+/// going on as the body arrives ([`EarlyRefusal`]), and syncs it ahead of
+/// its publication ([`chan_workspace::Workspace::sync_staged_replace`]),
+/// holding nothing of the gate. None where it ended before its stage
+/// opened.
+fn stage_text_job(
+    stage: TextStage,
+    folders: &chan_workspace::MissingFolders,
+    cover: crate::path_gate::Lease,
+    opened: tokio::sync::oneshot::Sender<Opening>,
+    mut rx: mpsc::Receiver<RequestBodyMessage>,
+) -> Option<chan_workspace::Result<StagedText>> {
+    let TextStage {
+        workspace,
+        path,
+        preconditions,
+        cancel,
+    } = stage;
+    #[cfg(test)]
+    let measured = judged_reads::measure(workspace.root(), &path);
+    let mut body_digest = BodyDigest::new();
+    let digest = || {
+        digest_file(|take| workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take))
     };
-    // A request dropped while it waits for the path (a closed connection, a
-    // tunnel substream gone) drops the staged body here, and its temporary's
-    // removal asks the workspace's filesystem: the pool takes that.
-    let path_lock = match state.doc_sessions.disk_writer(&workspace, &path).await {
-        Ok(Some(path_lock)) => path_lock,
-        Ok(None) => {
-            return Ok(if editors_closing(state) {
-                DiskWrite::Frozen
-            } else {
-                DiskWrite::SessionTook
-            });
+    let holds = |at: u64, chunk: &[u8]| {
+        file_holds(
+            workspace.read_bytes_bounded_slice(&path, at, chunk.len() as u64),
+            chunk,
+        )
+    };
+    // A look that makes no folder: a write this judgment refuses leaves none
+    // behind, and one whose folder went while its body arrived is not given
+    // it back.
+    let judge_now = || {
+        let target = workspace.writable_target(&path)?;
+        EarlyRefusal::at_start(target.stat.as_ref(), digest, &preconditions)
+    };
+    let opening = open_text_stage(&workspace, &path, folders, judge_now);
+    // The route reads the body once it hears of the stage: no share of the
+    // lease is held by then.
+    drop(cover);
+    let (open, mut early) = match opening {
+        Ok((open, early, made)) => {
+            if opened.send(Opening::Open(made)).is_err() {
+                // No route waits for the stage, which only a stopping
+                // runtime does: the stage is removed here.
+                return None;
+            }
+            (open, early)
         }
-        Err(crate::path_gate::Refused::Busy) => return Ok(DiskWrite::Busy),
-        Err(crate::path_gate::Refused::Failed(error)) => return Err(error),
+        Err(ended) => {
+            let _ = opened.send(ended);
+            return None;
+        }
+    };
+    let staged = workspace.feed_stage(open, |sink| {
+        consume_transfer_body(&mut rx, &cancel, &path, |chunk| {
+            if let Some(judgment) = early.take() {
+                early = judgment.advance(chunk, holds, judge_now)?;
+            }
+            body_digest.update(chunk);
+            sink.write_chunk(chunk)
+        })
+    });
+    let mut staged = match staged {
+        Ok(staged) => staged,
+        Err(error) => return Some(Err(error)),
+    };
+    // A stage whose sync failed is spent, and is removed here.
+    if let Err(error) = workspace.sync_staged_replace(&mut staged) {
+        return Some(Err(error));
+    }
+    #[cfg(test)]
+    let measured = measured.map(judged_reads::Measured::carry);
+    #[cfg(not(test))]
+    let measured = ();
+    Some(Ok(super::DropOnPool::new(Box::new(StagedBody {
+        staged,
+        body_digest,
+        measured,
+        #[cfg(test)]
+        dropped: staged_drop_hold::Probe::take(workspace.root(), &path),
+    }))))
+}
+
+/// Open a disk-path write's stage under its first lease, making nothing
+/// before the write is judged: look at the folders above the path again,
+/// and end with the folders found where they are not `folders`; judge the
+/// write as its file is now (`judge_now`); refuse a file name that is not
+/// editable text before a folder is made, as the stage would refuse it
+/// after (a path with folders still to make has no file for the gate's
+/// sniff, so its name decides, as [`create_with_folders`] judges a create's);
+/// make each folder `folders` lacks, shallowest first ([`make_folders`]);
+/// then open the stage in the folder the path names, which makes nothing
+/// else. Answers the stage, the early judgment and the folders made, or the
+/// end to tell the route of.
+fn open_text_stage(
+    workspace: &chan_workspace::Workspace,
+    path: &str,
+    folders: &chan_workspace::MissingFolders,
+    judge_now: impl Fn() -> chan_workspace::Result<Option<EarlyRefusal>>,
+) -> Result<
+    (
+        chan_workspace::OpenStage,
+        Option<EarlyRefusal>,
+        Vec<chan_workspace::OwnedFolder>,
+    ),
+    Opening,
+> {
+    let unopened = |error| Opening::Failed(Vec::new(), Box::new(error));
+    let again = workspace.missing_folders(path).map_err(unopened)?;
+    if again != *folders {
+        return Err(Opening::Replan(again));
+    }
+    let early = judge_now().map_err(unopened)?;
+    #[cfg(test)]
+    early_judgment_hold::judged(workspace.root(), path);
+    if !folders.missing.is_empty() && !chan_workspace::fs_ops::is_editable_text(path) {
+        return Err(unopened(chan_workspace::ChanError::NotEditableText(
+            path.to_owned(),
+        )));
+    }
+    let mut made = Vec::new();
+    if let Err(error) = make_folders(workspace, &folders.missing, &mut made) {
+        return Err(Opening::Failed(made, Box::new(error)));
+    }
+    #[cfg(test)]
+    stage_open_hold::run(workspace.root(), path);
+    match workspace.open_stage_in_existing(path, AtomicWriteKind::Text) {
+        Ok(open) => Ok((open, early, made)),
+        Err(error) => Err(Opening::Failed(made, Box::new(error))),
+    }
+}
+
+/// Publish a disk-path write's staged body. The publication is admitted to
+/// the path, pinned as a classic write's is, and to the folder it publishes
+/// into
+/// ([`DocRegistry::disk_writer`](crate::doc_sessions::DocRegistry::disk_writer)),
+/// up to [`DISK_WRITE_ADMISSIONS`] times, each a fresh admission with its
+/// own wait, the staged body kept between them. Each wait is raced against
+/// `request` going, which is seen first where both are ready, and the
+/// request is looked at once more after the admission, just before the
+/// commit is handed to the blocking pool: a request gone by then ends the
+/// write ([`DiskWrite::Abandoned`]), its admission let go and no further one
+/// asked for. Under the admission the commit, which owns it and the staged
+/// body, judges the write whole and publishes it, whatever its request does
+/// from then on. A write that is not committed has its staged body removed
+/// on the blocking pool before it ends ([`remove_staged`]).
+async fn publish_text(
+    state: &Arc<AppState>,
+    stage: TextStage,
+    staged: StagedText,
+    request: RequestGone,
+) -> chan_workspace::Result<DiskWrite> {
+    let TextStage {
+        workspace,
+        path,
+        preconditions,
+        cancel: _,
+    } = stage;
+    let mut attempts = 0;
+    let path_lock = loop {
+        attempts += 1;
+        let admitted = tokio::select! {
+            biased;
+            () = request.clone().wait() => None,
+            admitted = state
+                .doc_sessions
+                .disk_writer(&workspace, &path, folder_key(&path)) => Some(admitted),
+        };
+        let Some(admitted) = admitted else {
+            remove_staged(staged).await;
+            return Ok(DiskWrite::Abandoned);
+        };
+        match admitted {
+            Ok(Some(path_lock)) => break path_lock,
+            Ok(None) => {
+                let ended = if editors_closing(state) {
+                    DiskWrite::Frozen
+                } else {
+                    DiskWrite::SessionTook
+                };
+                remove_staged(staged).await;
+                return Ok(ended);
+            }
+            Err(crate::path_gate::Refused::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
+            Err(crate::path_gate::Refused::Busy) => {
+                remove_staged(staged).await;
+                return Ok(DiskWrite::Busy);
+            }
+            Err(crate::path_gate::Refused::Failed(error)) => {
+                remove_staged(staged).await;
+                return Err(error);
+            }
+        }
     };
     if session_took(state, &path) {
+        drop(path_lock);
+        remove_staged(staged).await;
         return Ok(DiskWrite::SessionTook);
+    }
+    #[cfg(test)]
+    commit_handover_hold::run(workspace.root(), &path).await;
+    // The last look at the request: once the commit job is handed over, it
+    // runs to its end whatever the request does.
+    if request.now() {
+        drop(path_lock);
+        remove_staged(staged).await;
+        return Ok(DiskWrite::Abandoned);
     }
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
@@ -3556,15 +3982,15 @@ async fn write_streamed_text(
         // Held through the rename, or the discarded temporary.
         let create_only = path_lock.create_only || preconditions.creates_only_without_a_session();
         let _path_lock = path_lock;
+        let size = body_digest.len;
         let digest = || {
             digest_file(|take| {
                 workspace.read_text_with_stat_chunked(&path, JUDGED_READ_CHUNK, take)
             })
         };
         // The folder the body was staged in must still be the folder the path
-        // names, looked at before the preflight below, which makes the
-        // path's folders: a write whose folder moved away answers the
-        // conflict and leaves no folder behind at its path.
+        // names: a write whose folder moved away answers the conflict and
+        // publishes nothing, there or at its path.
         if !workspace.staged_folder_is_named(&staged)? {
             let current_mtime_ns = match workspace.classify_workspace_path(&path) {
                 Ok(chan_workspace::WorkspacePath::Regular(stat)) => stat.mtime_ns,
@@ -3572,13 +3998,26 @@ async fn write_streamed_text(
             };
             return Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns });
         }
-        let writable = workspace.ensure_writable(&path)?;
+        // A look that makes nothing: no folder, and no probe temporary in
+        // the folder, whose stage showed it takes one.
+        let writable = workspace.writable_target(&path)?;
         #[cfg(test)]
         after_preflight_hold::run(workspace.root(), &path);
         if let Judged::Unchanged(stat) =
             judge_disk_write(writable.stat.as_ref(), body_digest, digest, &preconditions)?
         {
             return Ok(DiskWrite::Unchanged(stat));
+        }
+        // The body streamed under the budget of the file at the stage's
+        // open; another program's file there now may allow less.
+        let limit =
+            chan_workspace::semantic_write_budget(writable.stat.as_ref().map(|stat| stat.size));
+        if size > limit {
+            return Err(chan_workspace::ChanError::WriteTooLarge {
+                kind: "text",
+                size,
+                limit,
+            });
         }
         // Looked at last, under the path's lock and as close to the rename as
         // the commit gets: a close that began before this look is refused
@@ -3608,13 +4047,151 @@ async fn write_streamed_text(
     .map_err(|error| chan_workspace::ChanError::Io(error.to_string()))?
 }
 
+/// The key of the folder `path` names: the root's
+/// ([`crate::path_gate::ROOT_KEY`]) for a path at the root.
+fn folder_key(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map_or(crate::path_gate::ROOT_KEY, |(folder, _)| folder)
+}
+
+/// Remove a staged body that is not published, on the blocking pool, and
+/// return once it is gone: a folder the write made is taken back only after
+/// that, since the temporary would keep the folder that holds it.
+async fn remove_staged(staged: StagedText) {
+    let _ = run_blocking("remove a write's staged body", move || {
+        drop(staged.into_inner());
+    })
+    .await;
+}
+
+/// Take back the folders a disk-path write that published nothing made
+/// (`made`, shallowest first): deepest first, each under a fresh admission
+/// of its own key alone ([`crate::path_gate::Op::Write`], up to
+/// [`DISK_WRITE_ADMISSIONS`] attempts, each with its own wait), by the
+/// facade's owned removal on the blocking pool ([`take_back_folder`]), and
+/// stop at the first one kept. A folder whose key is not admitted in time is
+/// kept and logged at warn. A create takes back its folders under the lease
+/// that made them ([`take_back_folders`]); a write holds no lease by then,
+/// since its body was read and its stage removed with none held, so each
+/// folder is admitted afresh.
+async fn take_back_written_folders(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    made: Vec<chan_workspace::OwnedFolder>,
+) {
+    for owned in made.into_iter().rev() {
+        let mut admitted = None;
+        for _ in 0..DISK_WRITE_ADMISSIONS {
+            if let Ok(lease) = state
+                .gate
+                .admit(
+                    crate::path_gate::Op::Write,
+                    vec![owned.path().to_owned()],
+                    None,
+                )
+                .await
+            {
+                admitted = Some(lease);
+                break;
+            }
+        }
+        let Some(lease) = admitted else {
+            tracing::warn!(
+                path = owned.path(),
+                "a write that published nothing kept a folder it made: its path stayed busy"
+            );
+            break;
+        };
+        let removed = run_blocking("take back a write's folder", {
+            let workspace = Arc::clone(workspace);
+            move || {
+                // The folder stays held until its removal ends.
+                let _lease = lease;
+                take_back_folder(&workspace, &owned, "write")
+            }
+        })
+        .await;
+        if !matches!(removed, Ok(true)) {
+            break;
+        }
+    }
+}
+
+/// The answer of a write on the disk path.
+fn disk_write_response(
+    state: &AppState,
+    path: &str,
+    written: chan_workspace::Result<DiskWrite>,
+) -> Response {
+    let stat = match written {
+        Ok(DiskWrite::Written(stat) | DiskWrite::Unchanged(stat)) => stat,
+        Ok(DiskWrite::Frozen) => return editors_frozen_response("write"),
+        Ok(DiskWrite::Busy) => return crate::error::path_busy_response(),
+        // A write ends so only once its request has gone, so this answer is
+        // never sent: the request that would send it is the one gone.
+        Ok(DiskWrite::Abandoned) => {
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the write's request went before its commit began: nothing was written".into(),
+            );
+        }
+        Ok(DiskWrite::SessionTook) => {
+            // The session that now holds the path names itself, so the
+            // retry can name its version.
+            let view = state
+                .doc_sessions
+                .get(path)
+                .map(|session| session.http_write_view())
+                .or_else(|| {
+                    state
+                        .scene_sessions
+                        .get(path)
+                        .map(|session| session.http_write_view())
+                });
+            return match view {
+                Some(view) => match view.conflict_mtime_ns {
+                    Some(side) => session_disk_conflict_response(
+                        side.or(view.disk_mtime_ns),
+                        side,
+                        view.conflict_disk_side.clone(),
+                        view.authority(),
+                    ),
+                    None => {
+                        session_write_conflict_response(view.disk_mtime_ns, view.authority(), false)
+                    }
+                },
+                None => write_precondition_response(StatusCode::CONFLICT, None, None, false),
+            };
+        }
+        Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => {
+            return write_precondition_response(
+                StatusCode::CONFLICT,
+                current_mtime_ns,
+                None,
+                false,
+            );
+        }
+        Err(error) => return err_from(&error),
+    };
+    Json(WriteResponse {
+        mtime: stat.mtime,
+        mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
+        authority_version: None,
+        authority_epoch: None,
+        disk_conflicted: false,
+    })
+    .into_response()
+}
+
 /// A disk-path write's body, staged for its commit.
 struct StagedBody {
+    /// First, so it drops first: a test's step runs before the temporary
+    /// is removed.
+    #[cfg(test)]
+    dropped: staged_drop_hold::Probe,
     staged: chan_workspace::StagedWrite,
     body_digest: BodyDigest,
     measured: CarriedReads,
-    #[cfg(test)]
-    dropped: staged_drop_hold::Probe,
 }
 
 /// What a test's measurement of a write's judged reads carries from the
@@ -3860,57 +4437,24 @@ pub async fn api_write_file(
         Some(content) => Body::from(content),
         None => body.expect("a write's body is read only by a session's divert"),
     };
-    let result = write_streamed_text(&state, workspace, path.clone(), preconditions, body).await;
-    let stat = match result {
-        Ok(DiskWrite::Written(stat) | DiskWrite::Unchanged(stat)) => stat,
-        Ok(DiskWrite::Frozen) => return editors_frozen_response("write"),
-        Ok(DiskWrite::Busy) => return crate::error::path_busy_response(),
-        Ok(DiskWrite::SessionTook) => {
-            // The session that now holds the path names itself, so the
-            // retry can name its version.
-            let view = state
-                .doc_sessions
-                .get(&path)
-                .map(|session| session.http_write_view())
-                .or_else(|| {
-                    state
-                        .scene_sessions
-                        .get(&path)
-                        .map(|session| session.http_write_view())
-                });
-            return match view {
-                Some(view) => match view.conflict_mtime_ns {
-                    Some(side) => session_disk_conflict_response(
-                        side.or(view.disk_mtime_ns),
-                        side,
-                        view.conflict_disk_side.clone(),
-                        view.authority(),
-                    ),
-                    None => {
-                        session_write_conflict_response(view.disk_mtime_ns, view.authority(), false)
-                    }
-                },
-                None => write_precondition_response(StatusCode::CONFLICT, None, None, false),
-            };
+    // The disk path runs as a task of its own to its end; `_request` goes
+    // with this request, so a request dropped meanwhile ends the write's
+    // body where it is still arriving, and the write with nothing published
+    // where its commit has not begun ([`write_streamed_text`]). The answer
+    // is made here, in the request, once that task has ended.
+    let (_request, request_gone) = RequestGone::new();
+    let ended = crate::routes::run_to_end("write", {
+        let (state, path) = (Arc::clone(&state), path.clone());
+        async move {
+            write_streamed_text(&state, workspace, path, preconditions, body, request_gone).await
         }
-        Err(chan_workspace::ChanError::WriteConflict { current_mtime_ns }) => {
-            return write_precondition_response(
-                StatusCode::CONFLICT,
-                current_mtime_ns,
-                None,
-                false,
-            );
-        }
-        Err(error) => return err_from(&error),
-    };
-    Json(WriteResponse {
-        mtime: stat.mtime,
-        mtime_ns: stat.mtime_ns.map(|ns| ns.to_string()),
-        authority_version: None,
-        authority_epoch: None,
-        disk_conflicted: false,
     })
-    .into_response()
+    .await;
+    match ended {
+        Ok(Ok(written)) => disk_write_response(&state, &path, written),
+        Ok(Err(refused)) => refused,
+        Err(failed) => failed.into_response(),
+    }
 }
 
 /// Loading may publish recovery before returning the detached writer.
@@ -4797,7 +5341,7 @@ async fn admit_create(
     path: &str,
 ) -> Result<(MutationPaths, chan_workspace::MissingFolders), Response> {
     let leaf = [path.to_owned()];
-    let mut folders = look_at_folders(workspace, path).await?;
+    let mut folders = look_at_folders(CREATE_LOOK, workspace, path).await?;
     // Once the plan changed: the first admission's deadline, which the
     // next shares.
     let mut cutoff = None;
@@ -4815,7 +5359,7 @@ async fn admit_create(
             cutoff,
         )
         .await?;
-        let again = look_at_folders(workspace, path).await?;
+        let again = look_at_folders(CREATE_LOOK, workspace, path).await?;
         if again == folders {
             return Ok((paths, folders));
         }
@@ -4831,13 +5375,19 @@ async fn admit_create(
     }
 }
 
+/// What a create's look at its folders is named where its job does not
+/// return.
+const CREATE_LOOK: &str = "look at a create's folders";
+
 /// The folders above `path` ([`chan_workspace::Workspace::missing_folders`]),
-/// looked at on the blocking pool. A look that fails is the answer.
+/// looked at on the blocking pool by a job named `label`. A look that fails
+/// is the answer.
 async fn look_at_folders(
+    label: &'static str,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
 ) -> Result<chan_workspace::MissingFolders, Response> {
-    let looked = run_blocking("look at a create's folders", {
+    let looked = run_blocking(label, {
         let (workspace, path) = (Arc::clone(workspace), path.to_owned());
         move || workspace.missing_folders(&path)
     })
@@ -4912,32 +5462,44 @@ fn make_folders(
 }
 
 /// Take back the folders a failed create made (`made`, shallowest first),
-/// deepest first, each by the facade's owned removal
-/// ([`chan_workspace::Workspace::remove_owned_folder`]), which removes only
-/// the empty folder the create's own mkdir made, and stop at the first one
-/// kept: the folders above a kept one hold it, or held it until another
-/// program moved it, and are left as they are. The kept folder is logged
-/// with why, at warn where its look or its removal failed and at debug
-/// where it is gone, replaced or holds an entry, which keeps it on purpose.
+/// deepest first ([`take_back_folder`]), and stop at the first one kept: the
+/// folders above a kept one hold it, or held it until another program moved
+/// it, and are left as they are.
 fn take_back_folders(workspace: &chan_workspace::Workspace, made: &[chan_workspace::OwnedFolder]) {
     for owned in made.iter().rev() {
-        let chan_workspace::FolderRemoval::Kept(kept) = workspace.remove_owned_folder(owned) else {
-            continue;
-        };
-        match kept {
-            chan_workspace::FolderKept::Failed(error) => tracing::warn!(
-                path = owned.path(),
-                %error,
-                "a failed create kept a folder it made: its removal failed"
-            ),
-            kept => tracing::debug!(
-                path = owned.path(),
-                reason = ?kept,
-                "a failed create kept a folder it made"
-            ),
+        if !take_back_folder(workspace, owned, "create") {
+            break;
         }
-        break;
     }
+}
+
+/// Take back one folder a failed `what` (a create, a write) made, by the
+/// facade's owned removal ([`chan_workspace::Workspace::remove_owned_folder`]),
+/// which removes only the empty folder its own mkdir made, and tell whether
+/// it is gone. A kept folder is logged with why, at warn where its look or
+/// its removal failed and at debug where it is gone, replaced or holds an
+/// entry, which keeps it on purpose.
+fn take_back_folder(
+    workspace: &chan_workspace::Workspace,
+    owned: &chan_workspace::OwnedFolder,
+    what: &str,
+) -> bool {
+    let chan_workspace::FolderRemoval::Kept(kept) = workspace.remove_owned_folder(owned) else {
+        return true;
+    };
+    match kept {
+        chan_workspace::FolderKept::Failed(error) => tracing::warn!(
+            path = owned.path(),
+            %error,
+            "a failed {what} kept a folder it made: its removal failed"
+        ),
+        kept => tracing::debug!(
+            path = owned.path(),
+            reason = ?kept,
+            "a failed {what} kept a folder it made"
+        ),
+    }
+    false
 }
 
 /// Create the leaf of `body.path` in its folder, which exists: a file by a
@@ -4999,10 +5561,10 @@ mod create_race_window {
     }
 }
 
-/// Runs a test's step in a create, after the look at its folders that its
-/// next admission is planned from and before that admission, on the
-/// blocking pool, so the test can change the folders in between or wait
-/// there for a step of its own.
+/// Runs a test's step in a create or a disk-path write, after the look at
+/// its folders that its next admission is planned from and before that
+/// admission, on the blocking pool, so the test can change the folders in
+/// between or wait there for a step of its own.
 #[cfg(test)]
 pub(super) mod create_plan_hold {
     use std::collections::HashMap;
@@ -5014,8 +5576,8 @@ pub(super) mod create_plan_hold {
 
     static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
 
-    /// Run `step` in the next create of `rel` under `root`, before its next
-    /// admission.
+    /// Run `step` in the next create or disk-path write of `rel` under
+    /// `root`, before its next admission.
     pub(crate) fn set(root: &Path, rel: &str, step: Step) {
         STEPS
             .lock()
@@ -15042,7 +15604,7 @@ mod doc_divert_tests {
 
     /// Yield until `path`'s key in `state`'s gate has `count` holders and
     /// waiters, failing where one of `requests` answered first.
-    async fn until_queued<T>(
+    pub(super) async fn until_queued<T>(
         state: &AppState,
         path: &str,
         count: usize,
@@ -15059,7 +15621,7 @@ mod doc_divert_tests {
 
     /// Run `then` at the publish step of the next exclusive mkdir or create
     /// of `rel` in `workspace`, and tell whether one reached it.
-    fn asked_to_make(
+    pub(super) fn asked_to_make(
         workspace: &chan_workspace::Workspace,
         rel: &str,
         then: impl FnOnce() + Send + 'static,
@@ -15080,7 +15642,7 @@ mod doc_divert_tests {
 
     /// The names in the folder `dir`, sorted, or None where no folder is
     /// there.
-    fn entries_in(dir: &std::path::Path) -> Option<Vec<String>> {
+    pub(super) fn entries_in(dir: &std::path::Path) -> Option<Vec<String>> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .ok()?
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -25684,10 +26246,11 @@ mod text_safety_tests {
         }
     }
 
-    /// A disk-path write whose request is dropped while it waits for its
-    /// path's lock drops its staged body on the blocking pool, never on the
-    /// runtime worker that drops the request: removing its temporary asks
-    /// the workspace's filesystem, which may not answer. On a runtime of one
+    /// A disk-path write whose request is dropped while its publication
+    /// waits for its path's lock ends that wait at the drop and drops its
+    /// staged body on the blocking pool, never on a runtime worker:
+    /// removing its temporary asks the
+    /// workspace's filesystem, which may not answer. On a runtime of one
     /// worker, with that drop held, the worker still runs other tasks.
     #[test]
     fn a_write_dropped_while_it_waits_for_its_path_drops_its_body_off_the_runtime() {
@@ -25714,6 +26277,16 @@ mod text_safety_tests {
         let outcome = runtime.block_on(async {
             let workspace = state.try_workspace().unwrap();
             workspace.write_text("a.md", "seed").unwrap();
+            // The write's stage opens before the attach holds the path, its
+            // body still arriving.
+            let (body, put) = put_arriving(&state, "/api/fs/a.md".into(), "text".into());
+            let staged = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while staged_temporaries(root.path()) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok();
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release_attach, release_rx) = tokio::sync::oneshot::channel();
             state
@@ -25748,31 +26321,20 @@ mod text_safety_tests {
                     let _ = release_drop_rx.recv_timeout(std::time::Duration::from_secs(10));
                 }),
             );
-            let put = {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    super::doc_divert_tests::raw_put_body(
-                        State(state),
-                        AxumPath("a.md".to_string()),
-                        Body::from("text"),
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    .status()
-                })
-            };
-            let staged = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while staged_temporaries(root.path()) == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .is_ok();
-            // The staged write now waits for the path's lock.
+            // The body ends: the staged write's publication now waits for
+            // the path's lock.
+            drop(body);
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             put.abort();
+            // Its request gone, the write ends its wait for the path and
+            // drops its staged body, and the drop is held.
+            let dropped = tokio::task::spawn_blocking(move || {
+                dropping
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            })
+            .await
+            .unwrap();
             // Timed in real time: only a worker drives the runtime's timers,
             // so a timeout of the runtime's would wait out a parked worker.
             let asked = std::time::Instant::now();
@@ -25781,13 +26343,6 @@ mod text_safety_tests {
                     .await
                     .is_ok();
             let worker_free = ran && asked.elapsed() < std::time::Duration::from_secs(3);
-            let dropped = tokio::task::spawn_blocking(move || {
-                dropping
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .is_ok()
-            })
-            .await
-            .unwrap();
             let _ = release_drop.send(());
             let _ = release_attach.send(());
             let _ = tokio::time::timeout(std::time::Duration::from_secs(10), attach).await;
@@ -27244,6 +27799,1226 @@ mod text_safety_tests {
                 )
             ],
             "(status, body) for one file and for three"
+        );
+    }
+
+    // ---- the disk path's folders, leases and stage ------------------------
+
+    /// Wait until `done` says so, yielding to the runtime between looks, for
+    /// ten seconds of the real clock at most: a write whose body is still
+    /// arriving holds a thread of the blocking pool, and a paused clock does
+    /// not move while such a job runs.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{what} did not happen within ten seconds"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// What a write's request answered, within ten seconds: its status, its
+    /// `Retry-After` header and its JSON body.
+    async fn answer_of(
+        put: tokio::task::JoinHandle<axum::response::Response>,
+    ) -> (StatusCode, Option<String>, Value) {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), put)
+            .await
+            .expect("the write answered")
+            .unwrap();
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|value| value.to_str().unwrap().to_owned());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A PUT of `body` to `uri` through the tenant's router, on a task of its
+    /// own, answered as [`answer_of`] answers.
+    async fn put_body(
+        state: &Arc<AppState>,
+        uri: &str,
+        body: Body,
+    ) -> (StatusCode, Option<String>, Value) {
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = crate::router(state.clone());
+        let request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .body(body)
+            .unwrap();
+        answer_of(tokio::spawn(
+            async move { app.oneshot(request).await.unwrap() },
+        ))
+        .await
+    }
+
+    /// A body of `chunks` whose stream notes, each time it is polled, whether
+    /// any of `keys` had a holder or a waiter in `state`'s gate then.
+    fn noting_body(
+        state: &Arc<AppState>,
+        keys: &[&str],
+        chunks: &[&'static str],
+    ) -> (Body, Arc<std::sync::Mutex<Vec<bool>>>) {
+        let polls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (state, noted) = (Arc::clone(state), Arc::clone(&polls));
+        let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+        let mut chunks: std::collections::VecDeque<&'static str> = chunks.iter().copied().collect();
+        let stream = futures::stream::poll_fn(move |_| {
+            let held = keys.iter().any(|key| state.gate.test_users(key) > 0);
+            noted.lock().unwrap().push(held);
+            std::task::Poll::Ready(
+                chunks
+                    .pop_front()
+                    .map(|chunk| Ok::<_, Infallible>(Bytes::from_static(chunk.as_bytes()))),
+            )
+        });
+        (Body::from_stream(stream), polls)
+    }
+
+    /// What the workspace's durability seam met of a write: a sync of a
+    /// temporary of the atomic writer in the write's folder, with how many
+    /// holders and waiters the write's path had in the gate then, or the
+    /// publication of the write's name.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Met {
+        Sync { users: usize },
+        Publish,
+    }
+
+    /// Note what the durability seam meets of a write of `rel` into the
+    /// folder `dir` until the guard drops ([`Met`]), running `at_sync` at
+    /// each sync of a temporary there, on the thread that syncs it.
+    #[cfg(unix)]
+    fn meetings(
+        state: &Arc<AppState>,
+        dir: &std::path::Path,
+        rel: &str,
+        at_sync: impl Fn() + Send + Sync + 'static,
+    ) -> (
+        chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+        Arc<std::sync::Mutex<Vec<Met>>>,
+    ) {
+        use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
+        let met = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = Arc::clone(&met);
+        let (state, dir, rel) = (Arc::clone(state), dir.to_path_buf(), rel.to_owned());
+        let leaf = std::path::Path::new(&rel)
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let guard = observe(move |op| {
+            match op {
+                Op::SyncFile(synced) => {
+                    let temporary =
+                        std::fs::read_dir(&dir)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with(".chan-write-")
+                                    && node(&entry.path()).is_ok_and(|found| found == *synced)
+                            });
+                    if temporary {
+                        let users = state.gate.test_users(&rel);
+                        noted.lock().unwrap().push(Met::Sync { users });
+                        at_sync();
+                    }
+                }
+                Op::Publish {
+                    dir: into,
+                    leaf: name,
+                } if *name == leaf && node(&dir).is_ok_and(|found| found == *into) => {
+                    noted.lock().unwrap().push(Met::Publish);
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        (guard, met)
+    }
+
+    /// A write into folders it makes, whose body stalls once its stage is
+    /// open, holds nothing of the gate while it waits: no key in use and the
+    /// tree free. Meanwhile a move, a read of the write's own path, a first
+    /// attach and a flush each complete, and once the body ends the write
+    /// lands, in the folders it made.
+    #[tokio::test]
+    async fn a_write_whose_body_stalls_holds_nothing_of_the_gate() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a/other.md", "other\n").unwrap();
+        workspace.write_text("a/two.md", "two\n").unwrap();
+        let folder = root.path().join("a/b/c");
+        let (tx, put) = put_arriving(&state, "/api/fs/a/b/c/x.md".into(), "one ".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        assert_eq!(
+            (
+                state.gate.test_keys_in_use(),
+                state.gate.test_tree_free(),
+                state.gate.fences().is_empty()
+            ),
+            (0, true, true),
+            "(the keys in use, the tree free, no fence) while the write's body stalls"
+        );
+        let (moved, _) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a/two.md","to":"a/three.md"}"#,
+        )
+        .await;
+        let (read, _) = http(&state, "GET", "/api/fs/a/b/c/x.md", "").await;
+        let (_page, _frames, _) = attach_page(&state, "a/other.md", "w1").await;
+        let sync = json!({"path": "a/other.md", "w": "w2", "client": "c1"}).to_string();
+        let (synced, _) = http(&state, "POST", "/api/doc/sync", &sync).await;
+        assert_eq!(
+            (moved, read, synced, put.is_finished()),
+            (StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::OK, false),
+            "(the move, the read of the write's path, the sync of an attached document, the \
+             write answered) while the write's body stalls"
+        );
+        tx.send(Ok(Bytes::from_static(b"two"))).unwrap();
+        drop(tx);
+        assert_eq!(put_answered(put).await, StatusCode::OK);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("x.md")).unwrap(),
+            "one two"
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// No byte of a write's body is read under a lease: a body that notes,
+    /// at each poll, whether any key of the write had a holder or a waiter
+    /// notes none, for a write into folders it makes; and a write whose
+    /// first admission is refused, its path's key held past the admission's
+    /// deadline, answers 503 `path_busy` having polled no body at all.
+    #[tokio::test(start_paused = true)]
+    async fn no_byte_of_a_writes_body_is_read_under_a_lease() {
+        let (_cfg, root, state) = divert_app();
+        let keys = [crate::path_gate::ROOT_KEY, "a", "a/b", "a/b/x.md"];
+        let (body, polls) = noting_body(&state, &keys, &["one ", "two"]);
+        let (status, _, answer) = put_body(&state, "/api/fs/a/b/x.md", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a/b/x.md")).unwrap(),
+            "one two"
+        );
+        let polls = polls.lock().unwrap().clone();
+        assert!(
+            !polls.is_empty() && polls.iter().all(|held| !held),
+            "(a key of the write held or waited for) at each poll of its body: {polls:?}"
+        );
+
+        let held = state.gate.test_hold_key("y.md").await;
+        let (body, polls) = noting_body(&state, &["y.md"], &["one"]);
+        let start = tokio::time::Instant::now();
+        let answer = put_body(&state, "/api/fs/y.md", body).await;
+        assert_eq!(answer, super::doc_divert_tests::path_busy());
+        assert_eq!(start.elapsed(), crate::path_gate::ADMISSION_WAIT);
+        assert_eq!(
+            polls.lock().unwrap().len(),
+            0,
+            "the polls of the body of a write refused at its first admission"
+        );
+        assert!(!root.path().join("y.md").exists());
+        drop(held);
+    }
+
+    /// A folder of a write's chain that another program makes between the
+    /// write's look and its admission is found by the look the write makes
+    /// again under its keys: the write plans again once, makes only the
+    /// folder still missing and lands, after two admissions to stage and one
+    /// to publish. A chain that changed again by the next look answers 503
+    /// `path_busy`, makes nothing, holds nothing and reads no byte of the
+    /// body.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_whose_folders_changed_plans_again_once() {
+        use std::sync::atomic::Ordering;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        let made_by_another = |rel: &str| -> Box<dyn FnOnce() + Send> {
+            let at = root.join(rel);
+            Box::new(move || std::fs::create_dir(at).unwrap())
+        };
+
+        let (_a, asked_a) = super::doc_divert_tests::asked_to_make(&workspace, "a", || {});
+        let (_b, asked_b) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", || {});
+        super::create_plan_hold::set(&root, "a/b/x.md", made_by_another("a"));
+        let before = state.gate.test_attempts();
+        let (status, _, answer) = put_body(&state, "/api/fs/a/b/x.md", Body::from("x")).await;
+        assert_eq!(
+            (
+                status,
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+                state.gate.test_attempts() - before
+            ),
+            (StatusCode::OK, false, true, 3),
+            "(the status, asked to make a, asked to make a/b, admission attempts): {answer}"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a/b/x.md")).unwrap(), "x");
+
+        let (_c, asked_c) = super::doc_divert_tests::asked_to_make(&workspace, "c", || {});
+        let (_d, asked_d) = super::doc_divert_tests::asked_to_make(&workspace, "c/d", || {});
+        super::create_plan_hold::set(&root, "c/d/x.md", {
+            let (root, again) = (root.clone(), made_by_another("c/d"));
+            Box::new(move || {
+                std::fs::create_dir(root.join("c")).unwrap();
+                super::create_plan_hold::set(&root, "c/d/x.md", again);
+            })
+        });
+        let (body, polls) = noting_body(&state, &[], &["x"]);
+        let answer = put_body(&state, "/api/fs/c/d/x.md", body).await;
+        assert_eq!(answer, super::doc_divert_tests::path_busy());
+        assert_eq!(
+            (
+                asked_c.load(Ordering::SeqCst),
+                asked_d.load(Ordering::SeqCst),
+                root.join("c/d/x.md").exists(),
+                state.gate.test_keys_in_use(),
+                state.gate.test_tree_free(),
+                polls.lock().unwrap().len()
+            ),
+            (false, false, false, 0, true, 0),
+            "(asked to make c, asked to make c/d, the file made, the keys in use, the tree free, \
+             the polls of the body)"
+        );
+    }
+
+    /// A write whose request is dropped while its body arrives goes on as a
+    /// task of its own: its body ends there, its stage fails, and it takes
+    /// back the folders it made, leaving no folder and no temporary. A write
+    /// whose body stalls past the tenant's bound answers 408 once it has
+    /// taken them back.
+    #[tokio::test]
+    async fn a_dropped_or_stalled_write_takes_back_the_folders_it_made() {
+        use super::doc_divert_tests::entries_in;
+        for stalled in [false, true] {
+            let (_cfg, root, state) = if stalled {
+                super::doc_divert_tests::divert_app_with_tenant(
+                    crate::state::test_support::make_test_bulk_transfer_tenant()
+                        .with_stall_timeout(std::time::Duration::from_millis(100)),
+                    None,
+                )
+            } else {
+                divert_app()
+            };
+            let entries = entries_in(root.path());
+            let folder = root.path().join("a/b");
+            let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
+            if stalled {
+                let (status, _, answer) = answer_of(put).await;
+                assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{answer}");
+            } else {
+                until("the write's stage holding its first chunk", || {
+                    holds_a_staged_body(&folder)
+                })
+                .await;
+                put.abort();
+                until("the dropped write's folders taken back", || {
+                    !root.path().join("a").exists()
+                })
+                .await;
+            }
+            until("the write holding nothing", || {
+                state.gate.test_keys_in_use() == 0
+            })
+            .await;
+            assert_eq!(
+                entries_in(root.path()),
+                entries,
+                "the root after a write that was {}",
+                if stalled { "stalled" } else { "dropped" }
+            );
+            drop(tx);
+        }
+    }
+
+    /// A write that publishes nothing takes back only the folders it made,
+    /// and stops at the first one it must keep: a body cut after the write
+    /// made two folders, with a file another program put into the deeper
+    /// one meanwhile, keeps both, the deeper holding that file, after one
+    /// admission of its key; with the deeper folder's key held past the
+    /// take-back's three admissions of it, both are kept, no other folder is
+    /// asked for, and the write answers once it has given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_writes_take_back_stops_at_a_folder_it_must_keep() {
+        use super::doc_divert_tests::entries_in;
+        let incomplete =
+            crate::error::err_from(&chan_workspace::ChanError::IncompleteBody(String::new()))
+                .status();
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for held in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let folder = root.path().join("a/b");
+            let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
+            until("the write's stage holding its first chunk", || {
+                holds_a_staged_body(&folder)
+            })
+            .await;
+            let key = if held {
+                Some(state.gate.test_hold_key("a/b").await)
+            } else {
+                std::fs::write(folder.join("theirs.md"), "theirs").unwrap();
+                None
+            };
+            let before = state.gate.test_attempts();
+            let cut = tokio::time::Instant::now();
+            tx.send(Err(std::io::Error::other("cut"))).unwrap();
+            let (status, _, _) = answer_of(put).await;
+            answers.push((
+                held,
+                status,
+                cut.elapsed(),
+                state.gate.test_attempts() - before,
+                entries_in(&root.path().join("a")),
+                entries_in(&folder),
+                state.gate.test_keys_in_use(),
+            ));
+            expected.push((
+                held,
+                incomplete,
+                if held {
+                    crate::path_gate::ADMISSION_WAIT * 3
+                } else {
+                    std::time::Duration::ZERO
+                },
+                if held { 3 } else { 1 },
+                Some(vec!["b".to_owned()]),
+                Some(if held {
+                    Vec::new()
+                } else {
+                    vec!["theirs.md".to_owned()]
+                }),
+                usize::from(held),
+            ));
+            drop(key);
+        }
+        assert_eq!(
+            answers, expected,
+            "(the deeper folder's key held, the answer, the time from the cut to it, the \
+             admissions after the cut, what a holds, what a/b holds, the keys in use)"
+        );
+    }
+
+    /// A write whose name is not editable text, into folders it would make,
+    /// is refused by its name before any folder is made: 415, as its stage
+    /// answers it, with no folder's mkdir asked for, nothing made and no
+    /// byte of its body read.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_of_a_name_that_is_not_text_makes_no_folder() {
+        use std::sync::atomic::Ordering;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let entries = super::doc_divert_tests::entries_in(root.path());
+        let (_a, asked_a) = super::doc_divert_tests::asked_to_make(&workspace, "a", || {});
+        let (_b, asked_b) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", || {});
+        let (body, polls) = noting_body(&state, &[], &["x"]);
+        let (status, _, answer) = put_body(&state, "/api/fs/a/b/x.png", body).await;
+        let refusal = chan_workspace::ChanError::NotEditableText("a/b/x.png".to_owned());
+        assert_eq!(
+            (
+                status,
+                answer["error"].as_str(),
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+                super::doc_divert_tests::entries_in(root.path()) == entries,
+                polls.lock().unwrap().len(),
+                state.gate.test_keys_in_use()
+            ),
+            (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Some(refusal.to_string().as_str()),
+                false,
+                false,
+                true,
+                0,
+                0
+            ),
+            "(the status, the error, asked to make a, asked to make a/b, the root unchanged, the \
+             polls of the body, the keys in use)"
+        );
+    }
+
+    /// A write dropped while a second write of its path is held between its
+    /// admission and its stage, holding the folder the first made: the
+    /// first's take-back of that folder waits for the second's lease, then
+    /// finds the folder holding the second's stage and keeps it, and the
+    /// folder above with it. The second found the folders made and made
+    /// none, and lands whole: nothing it relies on is taken from under it.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_write_keeps_the_folder_a_second_write_opens_its_stage_in() {
+        use super::doc_divert_tests::{asked_to_make, entries_in};
+        use std::sync::atomic::Ordering;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let folder = root.path().join("a/b");
+        let (first_tx, first) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "first".into());
+        until("the first write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        let (_a, asked_a) = asked_to_make(&workspace, "a", || {});
+        let (_b, asked_b) = asked_to_make(&workspace, "a/b", || {});
+        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        super::stage_open_hold::set(
+            workspace.root(),
+            "a/b/x.md",
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            }),
+        );
+        let (second_tx, second) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "second".into());
+        until("the second write held before its stage", || {
+            reached.try_recv().is_ok()
+        })
+        .await;
+        first.abort();
+        until(
+            "the first write's take-back waiting for the second's lease",
+            || state.gate.test_users("a/b") == 2,
+        )
+        .await;
+        release.send(()).unwrap();
+        until("the first write's take-back done", || {
+            state.gate.test_keys_in_use() == 0
+        })
+        .await;
+        second_tx.send(Ok(Bytes::from_static(b" lands"))).unwrap();
+        drop(second_tx);
+        let (status, _, answer) = answer_of(second).await;
+        assert_eq!(
+            (
+                status,
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+                std::fs::read_to_string(folder.join("x.md")).ok(),
+                entries_in(&root.path().join("a")),
+                entries_in(&folder)
+            ),
+            (
+                StatusCode::OK,
+                false,
+                false,
+                Some("second lands".to_owned()),
+                Some(vec!["b".to_owned()]),
+                Some(vec!["x.md".to_owned()])
+            ),
+            "(the second's answer, it asked to make a, a/b, the file, what a holds, what a/b \
+             holds): {answer}"
+        );
+        drop(first_tx);
+    }
+
+    /// A write into folders it made, whose deeper folder another program
+    /// renames away while the body arrives, and once puts another folder at
+    /// its name, is the write conflict the swapped-folder tests pin, and
+    /// publishes nothing, in the folder where it went or at its path. Its
+    /// take-back finds that folder gone from its path, or another one there,
+    /// keeps it and stops: the folder moved away stays where it went, empty,
+    /// and the shallower folder the write made stays too.
+    #[tokio::test]
+    async fn a_write_whose_folder_was_swapped_keeps_it_where_it_went() {
+        use super::doc_divert_tests::entries_in;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for replaced in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let folder = root.path().join("a/b");
+            let moved = root.path().join("moved");
+            let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
+            until("the write's stage holding its first chunk", || {
+                holds_a_staged_body(&folder)
+            })
+            .await;
+            std::fs::rename(&folder, &moved).unwrap();
+            if replaced {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
+            drop(tx);
+            let (status, _, answer) = answer_of(put).await;
+            answers.push((
+                replaced,
+                status,
+                answer["code"].as_str().map(str::to_owned),
+                entries_in(&moved),
+                entries_in(&root.path().join("a")),
+                entries_in(&folder),
+            ));
+            expected.push((
+                replaced,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_owned()),
+                Some(Vec::new()),
+                Some(if replaced {
+                    vec!["b".to_owned()]
+                } else {
+                    Vec::new()
+                }),
+                replaced.then(Vec::new),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(a folder put at the moved one's name, the answer, its code, what the moved folder \
+             holds, what a holds, what a/b holds)"
+        );
+    }
+
+    /// A write's temporary is synced ahead of its publication's admission:
+    /// unchanged, it is synced once, with the write's path held by nobody,
+    /// and published; with the replaced file's mode changed after that sync
+    /// and before the publication, the written file takes that mode, its
+    /// temporary synced once more, under the publication's lease, before it
+    /// is published.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_is_synced_ahead_and_again_only_for_a_changed_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let mut seen = Vec::new();
+        for (rel, drift) in [("same.md", false), ("drift.md", true)] {
+            let file = root.path().join(rel);
+            std::fs::write(&file, "old").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if drift {
+                super::after_preflight_hold::set(workspace.root(), rel, {
+                    let file = file.clone();
+                    Box::new(move || {
+                        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                            .unwrap();
+                    })
+                });
+            }
+            let (_observing, met) = meetings(&state, root.path(), rel, || {});
+            let (status, _) = http(&state, "PUT", &format!("/api/fs/{rel}"), "new").await;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            let met = met.lock().unwrap().clone();
+            seen.push((
+                rel,
+                status,
+                met,
+                mode,
+                std::fs::read_to_string(&file).unwrap(),
+            ));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "same.md",
+                    StatusCode::OK,
+                    vec![Met::Sync { users: 0 }, Met::Publish],
+                    0o644,
+                    "new".to_owned()
+                ),
+                (
+                    "drift.md",
+                    StatusCode::OK,
+                    vec![Met::Sync { users: 0 }, Met::Sync { users: 1 }, Met::Publish],
+                    0o600,
+                    "new".to_owned()
+                ),
+            ],
+            "(the file, the answer, what the seam met, the written file's mode, its text)"
+        );
+    }
+
+    /// A write's temporary is synced ahead of its publication with nothing
+    /// of the gate held: held at the durability seam at that sync, a write
+    /// into folders it made leaves no key in use and the tree free, and once
+    /// let go it lands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_writes_sync_ahead_holds_nothing_of_the_gate() {
+        let (_cfg, root, state) = divert_app();
+        let folder = root.path().join("a/b");
+        let (reached_tx, reached) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(Some((reached_tx, released)));
+        let (_observing, _met) = meetings(&state, &folder, "a/b/x.md", move || {
+            let first = held.lock().unwrap().take();
+            if let Some((reached, released)) = first {
+                let _ = reached.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        });
+        let put = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { put_body(&state, "/api/fs/a/b/x.md", Body::from("x")).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached)
+            .await
+            .expect("the write's sync met the seam")
+            .unwrap();
+        let during = (state.gate.test_keys_in_use(), state.gate.test_tree_free());
+        release.send(()).unwrap();
+        let (status, _, answer) = put.await.unwrap();
+        assert_eq!(
+            (during, status),
+            ((0, true), StatusCode::OK),
+            "((the keys in use, the tree free) at the sync, the answer): {answer}"
+        );
+        assert_eq!(std::fs::read_to_string(folder.join("x.md")).unwrap(), "x");
+    }
+
+    /// A write whose publication is not admitted in time is admitted again,
+    /// its stage kept, up to three times: with its path's key held past one
+    /// admission wait and then let go, it lands on its second admission, its
+    /// one temporary synced once, before its publication's first admission,
+    /// and published once; held past three, it answers 503 `path_busy` once
+    /// it has removed its staged body and then taken back the folders it
+    /// made, one admission for each.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_writes_publication_is_admitted_again_with_its_stage_kept() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let folder = root.path().join("a/b");
+        let (tx, put) = put_arriving(&state, "/api/fs/a/b/x.md".into(), "one".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&folder)
+        })
+        .await;
+        let (_observing, met) = meetings(&state, &folder, "a/b/x.md", || {});
+        let leaf = state.gate.test_hold_key("a/b/x.md").await;
+        let before = state.gate.test_attempts();
+        tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
+        drop(tx);
+        tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 2).await;
+        let waited = (put.is_finished(), state.gate.test_attempts() - before);
+        drop(leaf);
+        let (status, _, answer) = answer_of(put).await;
+        assert_eq!(
+            (
+                waited,
+                status,
+                state.gate.test_attempts() - before,
+                met.lock().unwrap().clone(),
+                std::fs::read_to_string(folder.join("x.md")).ok()
+            ),
+            (
+                (false, 2),
+                StatusCode::OK,
+                2,
+                vec![Met::Sync { users: 1 }, Met::Publish],
+                Some("one two".to_owned())
+            ),
+            "((answered, admissions) while its path was held, the answer, the admissions, what \
+             the seam met (the path's users at the sync: the test's hold alone), the file): \
+             {answer}"
+        );
+
+        let (tx, put) = put_arriving(&state, "/api/fs/c/d/y.md".into(), "one".into());
+        until("the second write's stage holding its first chunk", || {
+            holds_a_staged_body(&root.path().join("c/d"))
+        })
+        .await;
+        let leaf = state.gate.test_hold_key("c/d/y.md").await;
+        // The removal of its staged body is held at the seam for a
+        // moment: a take-back that did not wait for that removal would
+        // come for c/d meanwhile, find the temporary there and keep it.
+        super::staged_drop_hold::set(
+            workspace.root(),
+            "c/d/y.md",
+            Box::new(|| std::thread::sleep(std::time::Duration::from_millis(300))),
+        );
+        let before = state.gate.test_attempts();
+        tx.send(Ok(Bytes::from_static(b" two"))).unwrap();
+        drop(tx);
+        let start = tokio::time::Instant::now();
+        let answer = answer_of(put).await;
+        assert_eq!(
+            (
+                answer,
+                start.elapsed(),
+                state.gate.test_attempts() - before,
+                root.path().join("c").exists(),
+                state.gate.test_keys_in_use()
+            ),
+            (
+                super::doc_divert_tests::path_busy(),
+                crate::path_gate::ADMISSION_WAIT * 3,
+                5,
+                false,
+                1
+            ),
+            "(the answer, the time from the body's end to it, the admissions: three to publish, \
+             one for each folder taken back, a folder left, the keys in use)"
+        );
+        drop(leaf);
+    }
+
+    /// A write's publication holds the key of the folder it publishes into
+    /// beside its path's: with that key held by a test it waits, and lands
+    /// once the test lets go; two writes of different files in one folder,
+    /// taking turns on that key, both land.
+    #[tokio::test(start_paused = true)]
+    async fn a_writes_publication_holds_its_folders_key() {
+        let (_cfg, root, state) = divert_app();
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let (tx, put) = put_arriving(&state, "/api/fs/notes/x.md".into(), "one".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&notes)
+        })
+        .await;
+        let folder = state.gate.test_hold_key("notes").await;
+        drop(tx);
+        super::doc_divert_tests::until_queued(&state, "notes", 2, &[&put]).await;
+        tokio::time::sleep(crate::path_gate::ADMISSION_WAIT / 2).await;
+        let waiting = (put.is_finished(), notes.join("x.md").exists());
+        drop(folder);
+        let status = put_answered(put).await;
+        assert_eq!(
+            (
+                waiting,
+                status,
+                std::fs::read_to_string(notes.join("x.md")).ok()
+            ),
+            ((false, false), StatusCode::OK, Some("one".to_owned())),
+            "((answered, the file there) while the folder's key was held, the answer, the file)"
+        );
+
+        let writes: Vec<_> = ["notes/a.md", "notes/b.md"]
+            .into_iter()
+            .map(|rel| {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    put_body(&state, &format!("/api/fs/{rel}"), Body::from(rel))
+                        .await
+                        .0
+                })
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for write in writes {
+            statuses.push(write.await.unwrap());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::OK]);
+        for rel in ["notes/a.md", "notes/b.md"] {
+            assert_eq!(std::fs::read_to_string(root.path().join(rel)).unwrap(), rel);
+        }
+    }
+
+    /// A disk-path write holds one lease at a time, and no admission it
+    /// makes waits while it holds one, which the gate's check of nested
+    /// admissions would refuse by failing the write's task: at its deepest
+    /// mkdir it holds, by its first admission alone, the key of the folder
+    /// it writes in, of each folder it makes and of its path, and no other
+    /// key, and it lands after two admissions, its stage's and its
+    /// publication's; a write whose request is dropped takes back its two
+    /// folders after three, one to stage and one for each folder; and a
+    /// write whose folder's key is held past its deadline answers 503
+    /// `path_busy` after one, with nothing made.
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_write_holds_one_lease_at_a_time() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let keys = [crate::path_gate::ROOT_KEY, "a", "a/b", "a/b/x.md"];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (_hook, _) = super::doc_divert_tests::asked_to_make(&workspace, "a/b", {
+            let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+            move || {
+                let gate = &state.gate;
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| gate.test_users(key)),
+                    gate.test_keys_in_use(),
+                ));
+            }
+        });
+        let before = state.gate.test_attempts();
+        let (status, _, answer) = put_body(&state, "/api/fs/a/b/x.md", Body::from("x")).await;
+        assert_eq!(
+            (
+                status,
+                seen.lock().unwrap().take(),
+                state.gate.test_attempts() - before
+            ),
+            (StatusCode::OK, Some(([1; 4], 4)), 2),
+            "(the answer, the holders and waiters of each of {keys:?} and the keys in use at the \
+             deepest mkdir, the admissions): {answer}"
+        );
+
+        let before = state.gate.test_attempts();
+        let (tx, put) = put_arriving(&state, "/api/fs/c/d/y.md".into(), "y".into());
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(&root.path().join("c/d"))
+        })
+        .await;
+        put.abort();
+        until("the dropped write's folders taken back", || {
+            !root.path().join("c").exists()
+        })
+        .await;
+        until("the write holding nothing", || {
+            state.gate.test_keys_in_use() == 0
+        })
+        .await;
+        assert_eq!(
+            state.gate.test_attempts() - before,
+            3,
+            "the admissions of a dropped write"
+        );
+        drop(tx);
+
+        let folder = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
+        let before = state.gate.test_attempts();
+        let answer = put_body(&state, "/api/fs/e/z.md", Body::from("z")).await;
+        assert_eq!(
+            (
+                answer,
+                state.gate.test_attempts() - before,
+                root.path().join("e").exists()
+            ),
+            (super::doc_divert_tests::path_busy(), 1, false),
+            "(the answer, the admissions, a folder made) with the root's key held"
+        );
+        drop(folder);
+    }
+
+    /// The budget a body streams under is its file's when the stage opened,
+    /// and is judged again under the publication's admission: a legacy file
+    /// past the text write limit that another program replaces with a small
+    /// file while a body larger than the limit, and smaller than the legacy
+    /// file, arrives is not replaced by that body. The write answers 413 and
+    /// the small file is kept.
+    #[tokio::test]
+    async fn a_body_past_the_budget_of_the_file_it_replaces_now_is_refused() {
+        let (_cfg, root, state) = divert_app();
+        let limit = usize::try_from(chan_workspace::TEXT_WRITE_LIMIT).unwrap();
+        let file = root.path().join("legacy.md");
+        std::fs::write(&file, "x".repeat(limit * 3 / 2)).unwrap();
+        let (tx, put) = put_arriving(&state, "/api/fs/legacy.md".into(), "y".repeat(limit));
+        until("the write's stage holding its first chunk", || {
+            holds_a_staged_body(root.path())
+        })
+        .await;
+        std::fs::write(&file, "small\n").unwrap();
+        tx.send(Ok(Bytes::from("y".repeat(limit / 4)))).unwrap();
+        drop(tx);
+        let (status, _, answer) = answer_of(put).await;
+        assert_eq!(
+            (status, std::fs::read_to_string(&file).unwrap() == "small\n"),
+            (StatusCode::PAYLOAD_TOO_LARGE, true),
+            "(the answer, the small file kept): {answer}"
+        );
+    }
+
+    /// The look at a write's target under its publication's admission makes
+    /// nothing in the write's folder: with the folder's modification time
+    /// set back at the write's sync ahead of its publication, the folder
+    /// still has that time once the commit has looked at its target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_writes_look_before_its_commit_makes_nothing_in_its_folder() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let notes = root.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("n.md"), "old").unwrap();
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let (_observing, _met) = meetings(&state, &notes, "notes/n.md", {
+            let notes = notes.clone();
+            move || {
+                std::fs::File::open(&notes)
+                    .unwrap()
+                    .set_modified(past)
+                    .unwrap();
+            }
+        });
+        let at_look = Arc::new(std::sync::Mutex::new(None));
+        super::after_preflight_hold::set(workspace.root(), "notes/n.md", {
+            let (notes, at_look) = (notes.clone(), Arc::clone(&at_look));
+            Box::new(move || {
+                *at_look.lock().unwrap() = std::fs::metadata(&notes)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+            })
+        });
+        let (status, answer) = http(&state, "PUT", "/api/fs/notes/n.md", "new").await;
+        assert_eq!(
+            (status, at_look.lock().unwrap().take()),
+            (StatusCode::OK, Some(past)),
+            "(the answer, the folder's time once the commit looked at its target): {answer}"
+        );
+    }
+
+    /// A request held by the test rather than on a task of its own.
+    type HeldPut =
+        std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response> + Send>>;
+
+    /// A PUT to `uri` through the tenant's router whose body is still
+    /// arriving, `first` sent now, as [`put_arriving`] makes it, its request
+    /// held here: the test drives it ([`until_driving`]), and dropping it
+    /// drops the request at once.
+    fn put_held(state: &Arc<AppState>, uri: &str, first: &str) -> (ArrivingBody, HeldPut) {
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        tx.send(Ok(Bytes::from(first.to_owned()))).unwrap();
+        let stream =
+            futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) });
+        let request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let app = crate::router(state.clone());
+        (
+            tx,
+            Box::pin(async move { app.oneshot(request).await.unwrap() }),
+        )
+    }
+
+    /// [`until`], polling `put` between looks, which must not answer
+    /// meanwhile.
+    async fn until_driving(put: &mut HeldPut, what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "{what} did not happen within ten seconds"
+            );
+            if let std::task::Poll::Ready(answer) = futures::poll!(put.as_mut()) {
+                panic!("the write answered {} before {what}", answer.status());
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until `done` says so, letting a paused clock move between looks,
+    /// for ten seconds of either clock at most: a write that waits for an
+    /// admission it should not wait for then reaches its deadline.
+    async fn until_advancing(what: &str, mut done: impl FnMut() -> bool) {
+        let (real, start) = (std::time::Instant::now(), tokio::time::Instant::now());
+        while !done() {
+            assert!(
+                real.elapsed() < std::time::Duration::from_secs(10)
+                    && start.elapsed() < std::time::Duration::from_secs(10),
+                "{what} did not happen within ten seconds"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A write whose request is dropped while its publication waits for its
+    /// path publishes nothing, though the path frees in the same instant:
+    /// the request's going is seen first, its staged body is removed and the
+    /// folders it made are taken back, with no admission asked for after the
+    /// drop but the take-back's, one for each folder, and no admission's
+    /// wait between the drop and the take-back's end. A file that was at the
+    /// path is as it was; one that was not is not there. With the path still
+    /// held after the drop, the write ends the same way at once, without
+    /// waiting its admissions out.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_dropped_while_its_publication_waits_publishes_nothing() {
+        use super::doc_divert_tests::entries_in;
+        let mut seen = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, there, freed) in [
+            ("a/b/x.md", None, true),
+            ("n.md", Some("old"), true),
+            ("c/d/y.md", None, false),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let file = root.path().join(rel);
+            if let Some(text) = there {
+                std::fs::write(&file, text).unwrap();
+            }
+            let entries = entries_in(root.path());
+            let folder = file.parent().unwrap().to_path_buf();
+            let (tx, mut put) = put_held(&state, &format!("/api/fs/{rel}"), "new");
+            until_driving(
+                &mut put,
+                "the write's stage holding its first chunk",
+                || holds_a_staged_body(&folder),
+            )
+            .await;
+            let leaf = state.gate.test_hold_key(rel).await;
+            drop(tx);
+            until_driving(
+                &mut put,
+                "the write's publication waiting for its path",
+                || state.gate.test_users(rel) == 2,
+            )
+            .await;
+            let (before, dropped) = (state.gate.test_attempts(), tokio::time::Instant::now());
+            drop(put);
+            let leaf = if freed {
+                drop(leaf);
+                None
+            } else {
+                Some(leaf)
+            };
+            until_advancing("the write's task ended", || {
+                state.gate.test_keys_in_use() == usize::from(leaf.is_some())
+                    && write_temporaries(&folder).is_empty()
+                    && (file.exists() || entries_in(root.path()) == entries)
+            })
+            .await;
+            seen.push((
+                rel,
+                freed,
+                std::fs::read_to_string(&file).ok(),
+                entries_in(root.path()) == entries,
+                state.gate.test_attempts() - before,
+                dropped.elapsed() < crate::path_gate::ADMISSION_WAIT,
+            ));
+            expected.push((
+                rel,
+                freed,
+                there.map(str::to_owned),
+                true,
+                if there.is_some() { 0 } else { 2 },
+                true,
+            ));
+            drop(leaf);
+        }
+        assert_eq!(
+            seen, expected,
+            "(the path, the path freed at the drop, the file there, the root as it was, the \
+             admissions after the drop, no admission's wait from the drop to the write's end)"
+        );
+    }
+
+    /// A write whose request is dropped after its publication was admitted
+    /// and before its commit began, held at the step between them, lets the
+    /// admission go and publishes nothing: its staged body is removed and the
+    /// folders it made are taken back, and once its task has ended the
+    /// path's key and its folder's are free.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_dropped_before_its_commit_begins_publishes_nothing() {
+        use super::doc_divert_tests::entries_in;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let entries = entries_in(root.path());
+        let file = root.path().join("a/b/x.md");
+        let folder = root.path().join("a/b");
+        let (tx, mut put) = put_held(&state, "/api/fs/a/b/x.md", "new");
+        until_driving(
+            &mut put,
+            "the write's stage holding its first chunk",
+            || holds_a_staged_body(&folder),
+        )
+        .await;
+        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        super::commit_handover_hold::set(
+            workspace.root(),
+            "a/b/x.md",
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            }),
+        );
+        drop(tx);
+        until_driving(
+            &mut put,
+            "the write held between its publication's admission and its commit",
+            || reached.try_recv().is_ok(),
+        )
+        .await;
+        let held = (
+            state.gate.test_users("a/b/x.md"),
+            state.gate.test_users("a/b"),
+        );
+        drop(put);
+        release.send(()).unwrap();
+        until("the write's task ended", || {
+            state.gate.test_keys_in_use() == 0
+                && (file.exists() || entries_in(root.path()) == entries)
+        })
+        .await;
+        assert_eq!(
+            (
+                held,
+                file.exists(),
+                entries_in(root.path()) == entries,
+                state.gate.test_users("a/b/x.md"),
+                state.gate.test_users("a/b")
+            ),
+            ((1, 1), false, true, 0, 0),
+            "((the path's and the folder's users at the step), the file there, the root as it \
+             was, the path's and the folder's users once the write ended)"
+        );
+    }
+
+    /// The control: a write whose request is dropped once its commit has
+    /// begun, held at its look at the file under the publication's
+    /// admission, lands: the file holds the body and every folder is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_dropped_once_its_commit_began_lands() {
+        use super::doc_divert_tests::entries_in;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let file = root.path().join("a/b/x.md");
+        let folder = root.path().join("a/b");
+        let (tx, mut put) = put_held(&state, "/api/fs/a/b/x.md", "new");
+        until_driving(
+            &mut put,
+            "the write's stage holding its first chunk",
+            || holds_a_staged_body(&folder),
+        )
+        .await;
+        let (reached_tx, reached) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        super::after_preflight_hold::set(
+            workspace.root(),
+            "a/b/x.md",
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(10));
+            }),
+        );
+        drop(tx);
+        until_driving(&mut put, "the write's commit begun", || {
+            reached.try_recv().is_ok()
+        })
+        .await;
+        drop(put);
+        release.send(()).unwrap();
+        until("the write's task ended", || {
+            state.gate.test_keys_in_use() == 0 && file.exists()
+        })
+        .await;
+        assert_eq!(
+            (
+                std::fs::read_to_string(&file).ok(),
+                entries_in(&root.path().join("a")),
+                entries_in(&folder)
+            ),
+            (
+                Some("new".to_owned()),
+                Some(vec!["b".to_owned()]),
+                Some(vec!["x.md".to_owned()])
+            ),
+            "(the file, what a holds, what a/b holds)"
         );
     }
 }
