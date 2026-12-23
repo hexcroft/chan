@@ -126,9 +126,9 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [a push acked before it is durable][durableack] | built | landed |
 | [version and id end with the object][lineage] | built | landed |
 | [lost answers settled by inference][settlement] | built | landed |
-| [edits live in an editor mount][replica] | part built | build |
+| [edits live in an editor mount][replica] | built | landed |
 | [one recovery copy per file][recoverycopy] | built | landed |
-| [a late classic save doubles][latesave] | not started | build |
+| [a late classic save doubles][latesave] | built | landed |
 | [closes do not ask the page][closeask] | built | landed |
 | [writers around a live session][pathgate] | not started | build |
 | [drawings on the envelope][drawepoch] | parked | after documents |

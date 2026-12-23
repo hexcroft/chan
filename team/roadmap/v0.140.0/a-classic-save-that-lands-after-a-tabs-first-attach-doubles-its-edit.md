@@ -1,6 +1,6 @@
 # A classic save that lands after a tab's first attach doubles its edit
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. It follows [a tab's unconfirmed edits live in an editor mount and are rebuilt from text](a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
+Status: built on `main` (merged at `930b70543`; real-browser guest verification follows). Accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"). It follows [a tab's unconfirmed edits live in an editor mount and are rebuilt from text](a-tabs-unconfirmed-edits-live-in-an-editor-mount-and-are-rebuilt-from-text.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 
@@ -31,3 +31,9 @@ A replica never writes whole text, and its state is read from the replica alone.
 3. "Save a copy" creates only, and is offered only while the server cannot record.
 4. Each exit of the missing-file question keeps the tab's text.
 5. Each removed mechanism has no remaining reader, and each rule has a test shown red with the rule removed.
+
+## Built
+
+- Merged at `930b70543`: eligible workspace text tabs bind a pumped replica from load to close with zero whole-text `PUT` writes on autosave, explicit `Save file` (`app.file.save`), close drain, `Save here` (exclusive create only), or `Overwrite disk` (version and disk-side resolution without whole text). Tab status, close questions, and pane snapshots read the replica's three states (`saved`, `unsaved`, `offline`) plus visible recovery-copy failure notices; `Save a copy` creates exclusively and appears only when the server cannot record; missing-file panel exits keep the replica text and withhold `Save here` and `Find` during the page's own move; classic tabs and drawings keep classic saves with load-identity failure checks on joined saves. Removed `state/docSync.svelte.ts`, `state/linesHeld.ts`, first-attach prompts, and replica readers of legacy save fields. Verified with red-at-base and green-at-tip regression proofs, isolated single-concern production mutants, `make web-check` (`18,150` workspace-app tests, `0` svelte-check errors or warnings, production build green), `make e2e-check`, and `make shortcuts-check`. Real-browser guest verification follows.
+
+Next: landed.
