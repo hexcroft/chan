@@ -243,7 +243,7 @@
     return !paneMode.active && tab.id === visibleActiveTabId && isVisibleTab(tab);
   }
 
-  /// Other windows with a caret in a file tab: as the live socket of its text's pump relays them, else as its own session counts them (a drawing's, or a document session's).
+  /// Other windows with a caret in a file tab: as the live socket of its text's pump relays them, else as its drawing's session counts them.
   function filePeers(t: FileTab): number {
     return replicaPeers(t) || (t.doc?.peers ?? 0);
   }

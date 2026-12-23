@@ -298,11 +298,7 @@
     ];
   }
 
-  // The strip's buttons run the same actions the keymap runs, and those take
-  // the live view. Wysiwyg keeps its view private, so a plugin self-registers
-  // it here the way docSync's does. This bundle is reconfigured rather than
-  // remounted when the lock flips, so the plugin is rebuilt against the same
-  // view and the ref never goes stale while the composer is alive.
+  // The strip's buttons run the same actions the keymap runs, and those take the live view. Wysiwyg keeps its view private, so a plugin registers the view here as it is built. This bundle is reconfigured rather than remounted when the lock flips, so the plugin is rebuilt against the same view and the ref never goes stale while the composer is alive.
   let promptView: EditorView | undefined;
 
   function richPromptExtensions(lock: CardLock): Extension[] {

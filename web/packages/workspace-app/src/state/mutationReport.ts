@@ -14,12 +14,7 @@ export function uncertainOutcomeText(action: string, err: UncertainOutcomeError)
   return `${action} may have completed: no answer within ${err.timeoutMs / 1000} s`;
 }
 
-/// When `err` is an uncertain outcome, run `refresh` at once and answer the
-/// sentence for `action`; otherwise null, and the caller says its own failure.
-/// `refresh` is null where the announcing frame is the only refresh: a session
-/// conflict's overwrite, whose bar the document session sets from its own
-/// `conflict` frame, the server's announcement of the overwrite, and a read
-/// would set that flag outside the session's mirror.
+/// When `err` is an uncertain outcome, run `refresh` at once and answer the sentence for `action`; otherwise null, and the caller says its own failure. `refresh` is null where the announcing frame is the only refresh: a session conflict's overwrite, whose bar the tab's pump or its drawing's session sets from its own `conflict` frame, the server's announcement of the overwrite, and a read would set that flag outside what they hold.
 export function reportUncertainOutcome(
   action: string,
   err: unknown,

@@ -11,15 +11,7 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// the tab degrades to the classic autosave + CAS path with the last
 /// flush token, once no unresolved push can race that replacement.
 ///
-/// One SceneSession per TAB (not per path), mirroring docSync: the
-/// session outlives canvas remounts (cross-pane move) via a short release
-/// linger. Unlike docSync there is no CodeMirror shadow/rebase machinery:
-/// the canvas IS the local state, remote content applies through
-/// `reconcileElements`, and the session's shadow of the scene (its elements,
-/// appState and files) is what a canvas that binds after the frames landed
-/// is replayed, with the appState keys this window picked laid over the
-/// shadow's. That appState is also the one a push lays those keys over, as
-/// the push goes on the wire.
+/// One SceneSession per TAB (not per path): the session outlives canvas remounts (cross-pane move) via a short release linger. There is no text to rebase: the canvas IS the local state, remote content applies through `reconcileElements`, and the session's shadow of the scene (its elements, appState and files) is what a canvas that binds after the frames landed is replayed, with the appState keys this window picked laid over the shadow's. That appState is also the one a push lays those keys over, as the push goes on the wire.
 ///
 /// The canvas half plugs in through [`SceneCanvasBinding`]
 /// (ExcalidrawCanvas.svelte implements it): the session drives the
@@ -32,11 +24,7 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// so dirty keeps meaning "unconfirmed local changes" for every existing
 /// consumer.
 ///
-/// Import cycle note: tabs.svelte.ts consumes this module only through the
-/// live-session kind registered at the bottom, whose members are shared
-/// array slots with docSync, so the import edge points one way (sceneSync
-/// -> tabs) and the classic save path works even if this module never
-/// loads.
+/// Import cycle note: tabs.svelte.ts consumes this module only through the live-session kind registered at the bottom, whose members are array slots it shares with the pumps' kind (state/docSyncReplica.svelte.ts), so the import edge points one way (sceneSync -> tabs) and the classic save path works even if this module never loads.
 
 import { SvelteSet } from "svelte/reactivity";
 import {
@@ -1992,9 +1980,7 @@ export class SceneSession {
       // No frame within the window: count the dial as failed.
       if (!this.sawFrameOnSocket) this.closeSocket(), this.onSocketClosed();
     }, SCENE_ATTACH_TIMEOUT_MS);
-    // Every dial answers with a full snapshot (no incremental catch-up
-    // in the scene contract), so `attached` always waits for it; there
-    // is no on-open promotion like docSync's resumed-socket path.
+    // Every dial answers with a full snapshot (no incremental catch-up in the scene contract), so `attached` always waits for it; an open socket alone promotes nothing.
     ws.onopen = () => {};
     ws.onmessage = (m) => {
       if (ws !== this.ws) return;

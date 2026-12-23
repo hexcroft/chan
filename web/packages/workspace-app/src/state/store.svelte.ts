@@ -1796,18 +1796,7 @@ function paneTabTitle(tab: Tab): string {
   return tab.kind === "file" ? basename(tab.path) : tab.title;
 }
 
-/// The close-blocker for a tab, or null when it closes freely. A non-null
-/// reason means `cs pane close*` needs `--force`: a file tab that holds text
-/// that may be its only copy, or a live terminal. Mirrors the query's
-/// `dirty` / `live` flags from public fields. For a tab attached to a live
-/// doc session, `content !== saved` means "local edits the authority has not
-/// confirmed yet" (tab.saved tracks the confirmed shadow), which is exactly
-/// what should block an unforced close. A tab whose file went, or whose
-/// draft is gone, may hold the only copy of its text however it reads
-/// (`holdsOnlyCopyText`), and so may one whose file a check has not
-/// answered for, which may be gone (`holdsUncheckedFileText`): the UI close
-/// asks before it drops that text, and an unforced close from the CLI is
-/// refused, saying so.
+/// The close-blocker for a tab, or null when it closes freely. A non-null reason means `cs pane close*` needs `--force`: a file tab that holds text that may be its only copy, or a live terminal. Mirrors the query's `dirty` / `live` flags from public fields. A tab a pump holds reads unsaved from its pump while anything it holds is unconfirmed or failed, and for a drawing attached to its live session `content !== saved` means "local edits the authority has not confirmed yet" (tab.saved tracks the confirmed scene): either is exactly what should block an unforced close. A tab whose file went, or whose draft is gone, may hold the only copy of its text however it reads (`holdsOnlyCopyText`), and so may one whose file a check has not answered for, which may be gone (`holdsUncheckedFileText`): the UI close asks before it drops that text, and an unforced close from the CLI is refused, saying so.
 function paneCloseBlock(tab: Tab): string | null {
   if (tab.kind === "file") {
     if (holdsUnsavedText(tab)) return "unsaved changes";
@@ -1839,10 +1828,7 @@ function paneQueryTab(
     title: paneTabTitle(tab),
     active: tab.id === activeTabId,
   };
-  // For attached tabs `saved` is the doc session's confirmed shadow, so
-  // `dirty` reads as "unconfirmed local edits" (sub-second transient);
-  // for classic tabs it stays "unsaved against disk". A missing file's or a
-  // gone draft's text reads dirty too: it may be the only copy.
+  // For a pumped tab `dirty` follows its pump's reading, and for an attached drawing `saved` is its session's confirmed scene, so `dirty` reads as "unconfirmed local edits" (sub-second transient); for classic tabs it stays "unsaved against disk". A missing file's or a gone draft's text reads dirty too: it may be the only copy.
   if (tab.kind === "file") snap.dirty = holdsOnlyCopyText(tab);
   if (tab.kind === "terminal") snap.live = !!tab.terminalSessionId;
   return snap;

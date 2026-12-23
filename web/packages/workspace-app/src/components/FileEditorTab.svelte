@@ -724,7 +724,7 @@
       ? `loading ${formatSize(tab.loadProgress.loadedBytes)} / ${formatSize(tab.loadProgress.totalBytes)}`
       : "loading...",
   );
-  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the load's legacy fields and the legacy session's banners say nothing of what its pump holds.
+  /// The reading of the pump that holds this tab's text, or null where none does (a classic tab, or a pump bound to an earlier life of this id). A pumped tab's banner and save line read it alone: the fields its load left on the tab say nothing of what its pump holds.
   const replicaReading = $derived(replicaReadingOf(tab));
   const pumped = $derived(replicaReading !== null);
 
@@ -1905,7 +1905,7 @@
     <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
   {#if replicaBanner}
-    <!-- A pumped tab's one banner, in place of the legacy session's: why its edits stop, wait or stay off the disk, with the ways out that keep its text, and a disk conflict's two resolutions. Reuses the recovery-banner palette + layout. -->
+    <!-- A pumped tab's one banner: why its edits stop, wait or stay off the disk, with the ways out that keep its text, and a disk conflict's two resolutions. Reuses the recovery-banner palette + layout. -->
     <div class="recovery-banner" class:recovery-banner-question={replicaBanner.question !== undefined} role="alert">
       <span class="recovery-banner-text">{replicaBanner.text}{#if replicaBanner.question && questionLine}{" "}<span class="recovery-banner-note">{questionLine.line}</span>{/if}</span>
       {#if replicaBanner.question}

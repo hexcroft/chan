@@ -27,6 +27,8 @@ import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { setNotifyHandler } from "./notify.svelte";
 import { parseCopyKey, RECOVERY_PREFIX, SPENT_PREFIX } from "./recoveryCodec";
 import { copyFieldsOf, installRecoveryCopies, numberingAllowed } from "./recoveryCopies.svelte";
 import { MAX_SEQ, queueOf, unprovedRetirements, type AskWhy, type Replica } from "./replica/replica";
@@ -35,6 +37,7 @@ import { hubFor, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   answerReplicaQuestion,
   clearRecentlyClosedTabsForTest,
+  forceReloadFromDisk,
   registerPendingEditFlush,
   reloadTabFromDisk,
   setTabContentByPerson,
@@ -591,6 +594,30 @@ describe("an answer around a load of the tab", () => {
       after: { kind: "answered", outcome: "adopted" },
       text: "other\n",
       kept: ["hello!\n"],
+    });
+  });
+});
+
+describe("Reload from disk while the question is open", () => {
+  test("sends no resolution and says the tab shows no server text to decide over", async () => {
+    const notes: string[] = [];
+    setNotifyHandler((m) => notes.push(m));
+    stops.push(() => setNotifyHandler(() => {}));
+    await asking();
+    const resolve = vi.spyOn(api, "resolveSessionConflict");
+
+    const reloading = forceReloadFromDisk(TAB);
+    await settle();
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(true);
+    await reloading;
+    await settle();
+
+    expect({ asked, resolves: resolve.mock.calls.length, said: notes.at(-1), question: shownReplicaQuestion(TAB) !== null }).toEqual({
+      asked: true,
+      resolves: 0,
+      said: `Reload from disk was not sent: this tab has not shown the live text of ${PATH}, which it would decide over. Choose it again once the tab shows that text (live editing connected).`,
+      question: true,
     });
   });
 });
