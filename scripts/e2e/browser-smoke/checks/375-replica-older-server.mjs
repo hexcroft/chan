@@ -25,9 +25,10 @@
 // the text (its queue is retired into plain text, `stop` in
 // state/replica/replica.ts) and must never push that edit.
 //
-// On both the tab must read the `older-server` stop, with the banner text
-// from `FileEditorTab.svelte` and exactly the buttons Reload, Save a copy
-// and Download. A marker typed then stays in the tab and goes nowhere: no
+// On both the tab must read the `older-server` stop, offline (never saved:
+// its text has nowhere to go), with the banner text from
+// `FileEditorTab.svelte` and exactly the buttons Reload, Save a copy and
+// Download. A marker typed then stays in the tab and goes nowhere: no
 // push frame, no further document socket and no further sync request, past
 // the pump's 4 s silence window, and no PUT of the file (a forbid rule). On
 // the older server the tab's recovery copy holds the typed text, and a Close
@@ -322,10 +323,24 @@ async function assertStopBanner(page, label) {
 
 async function newPage(ctx, url) {
   const page = await ctx.browser.newPage();
-  await page.setViewport({ width: 1280, height: 800 });
-  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  await page.waitForSelector(".pane", { timeout: 30_000 });
-  return page;
+  try {
+    await page.setViewport({ width: 1280, height: 800 });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await page.waitForSelector(".pane", { timeout: 30_000 });
+    return page;
+  } catch (error) {
+    await page.close().catch(() => {});
+    throw error;
+  }
+}
+
+/// A stopped tab's reading: the stop names `older-server` and the status is
+/// offline. A stopped tab has no transport and its text is on no server, so
+/// a saved reading would tell the person their text is safe when it is not.
+function assertStopReading(reading, label) {
+  if (reading?.stop !== "older-server") fail(`${label}: the reading left the stop: ${JSON.stringify(reading)}`);
+  if (reading.status === "saved") fail(`${label}: the stopped tab reads saved: ${JSON.stringify(reading)}`);
+  if (reading.status !== "offline") fail(`${label}: the stopped tab reads ${reading.status}, not offline: ${JSON.stringify(reading)}`);
 }
 
 const framesOf = (proxy, path, direction, type) =>
@@ -366,10 +381,12 @@ async function assertOneCreate(record, creates, proxy, path, status, label) {
 /// Click Download and read the file the browser saved into a directory of
 /// its own: its bytes, the source the browser named, and the server reads.
 async function downloadThrough(ctx, page, proxy, path, gets) {
-  const dir = mkdtempSync(join(tmpdir(), "chan-smoke-375-dl-"));
-  const session = await ctx.browser.browser().target().createCDPSession();
   const events = { begin: [], done: [] };
+  let dir = null;
+  let session = null;
   try {
+    dir = mkdtempSync(join(tmpdir(), "chan-smoke-375-dl-"));
+    session = await ctx.browser.browser().target().createCDPSession();
     session.on("Browser.downloadWillBegin", (e) => events.begin.push({ guid: e.guid, url: e.url, name: e.suggestedFilename }));
     session.on("Browser.downloadProgress", (e) => {
       if (e.state !== "inProgress") events.done.push({ guid: e.guid, state: e.state });
@@ -399,11 +416,13 @@ async function downloadThrough(ctx, page, proxy, path, gets) {
       },
     };
   } finally {
-    await session.send("Browser.setDownloadBehavior", {
-      behavior: "allow", downloadPath: ctx.downloadDir, browserContextId: ctx.browser.id,
-    }).catch(() => {});
-    await session.detach().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    if (session) {
+      await session.send("Browser.setDownloadBehavior", {
+        behavior: "allow", downloadPath: ctx.downloadDir, browserContextId: ctx.browser.id,
+      }).catch(() => {});
+      await session.detach().catch(() => {});
+    }
+    if (dir) rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -431,6 +450,7 @@ async function typeIntoStop(page, proxy, file, path, seed, before, marker, recor
   const problems = [];
   if (hub.text !== want) problems.push(`the hub holds ${JSON.stringify(hub.text?.slice(-80))}`);
   if (hub.pump?.reading?.stop !== "older-server") problems.push(`the reading left the stop: ${JSON.stringify(hub.pump?.reading)}`);
+  if (hub.pump?.reading?.status !== "offline") problems.push(`the stopped tab reads ${hub.pump?.reading?.status}, not offline`);
   if (record.quiet.pushes !== 0) problems.push(`${record.quiet.pushes} push frames went out`);
   if (record.quiet.connections !== connections) problems.push(`${record.quiet.connections - connections} more document sockets were dialed`);
   if (record.quiet.syncs !== syncs) problems.push(`${record.quiet.syncs} sync requests, not ${syncs}`);
@@ -450,7 +470,6 @@ function dumpTrace(ctx, proxy, leg) {
 /// and its collision, Close, and the escaped create's 413.
 async function olderLeg(ctx, olderBin, record) {
   const leg = (record.older = {});
-  const workspace = seedWorkspace();
   const dir = `older-${RUN}`;
   const doc = `${dir}/note-${RUN}.md`;
   const big = `${dir}/escaped-${RUN}.txt`;
@@ -458,18 +477,21 @@ async function olderLeg(ctx, olderBin, record) {
   const seed = `older server ${RUN}\n\nsecond line\n`;
   const taken = `already here ${RUN}\n`;
   const bigText = escapedText();
-  mkdirSync(join(workspace, dir));
-  writeFileSync(join(workspace, doc), seed);
-  writeFileSync(join(workspace, target), taken);
-  writeFileSync(join(workspace, big), bigText);
-  leg.escaped = { bytes: Buffer.byteLength(bigText), jsonBytes: Buffer.byteLength(JSON.stringify(bigText)) };
-  if (leg.escaped.jsonBytes <= OLD_JSON_LIMIT) fail(`the escaped text is only ${leg.escaped.jsonBytes} bytes as JSON`);
-
   const logLines = [];
-  const server = launchServer(olderBin, workspace, (line) => logLines.push(line));
+  let workspace = null;
+  let server = null;
   let proxy = null;
   const pages = [];
   try {
+    workspace = seedWorkspace();
+    mkdirSync(join(workspace, dir));
+    writeFileSync(join(workspace, doc), seed);
+    writeFileSync(join(workspace, target), taken);
+    writeFileSync(join(workspace, big), bigText);
+    leg.escaped = { bytes: Buffer.byteLength(bigText), jsonBytes: Buffer.byteLength(JSON.stringify(bigText)) };
+    if (leg.escaped.jsonBytes <= OLD_JSON_LIMIT) fail(`the escaped text is only ${leg.escaped.jsonBytes} bytes as JSON`);
+
+    server = launchServer(olderBin, workspace, (line) => logLines.push(line));
     const serverUrl = await server.url;
     leg.provenance = {
       binary: olderBin,
@@ -524,6 +546,7 @@ async function olderLeg(ctx, olderBin, record) {
     // A stop keeps T as plain text and retires the numbers it held: the
     // queue empties, the text stays.
     if (stopped.text !== seed + early) fail("the stop lost the edit typed before it");
+    assertStopReading(stopped.pump.reading, "older server");
     leg.banner = await assertStopBanner(page, "older server");
     await ctx.shot("375-older-banner", page);
 
@@ -591,6 +614,7 @@ async function olderLeg(ctx, olderBin, record) {
     const bigCreates = recordCreates(bigPage);
     const bigHub = await openStopped(bigPage, big, "escaped text");
     if (bigHub.text !== bigText) fail("the escaped text did not load whole");
+    assertStopReading(bigHub.pump.reading, "escaped text");
     await assertStopBanner(bigPage, "escaped text");
     const bigCopy = copyPathFor(big);
     await saveCopyAs(bigPage, null);
@@ -615,7 +639,9 @@ async function olderLeg(ctx, olderBin, record) {
     try {
       writeFileSync(join(ctx.outDir, "375-older-server.log"), maskTokens(logLines.join("\n")) + "\n");
     } catch {}
-    await teardownServer(olderBin, server.child, workspace, server.chanHome);
+    // The teardown removes the workspace and the server's home with it.
+    if (server) await teardownServer(olderBin, server.child, workspace, server.chanHome);
+    else if (workspace) rmSync(workspace, { recursive: true, force: true });
   }
 }
 
@@ -628,12 +654,13 @@ async function candidateLeg(ctx, record) {
   const big = `${dir}/escaped-${RUN}.txt`;
   const seed = `candidate 404 ${RUN}\n\nsecond line\n`;
   const bigText = escapedText();
-  mkdirSync(join(ctx.workspaceDir, dir));
-  writeFileSync(join(ctx.workspaceDir, doc), seed);
-  writeFileSync(join(ctx.workspaceDir, big), bigText);
-  const proxy = await startDocHoldProxy({ targetUrl: originOf(ctx.serverUrl) });
+  let proxy = null;
   const pages = [];
   try {
+    mkdirSync(join(ctx.workspaceDir, dir));
+    writeFileSync(join(ctx.workspaceDir, doc), seed);
+    writeFileSync(join(ctx.workspaceDir, big), bigText);
+    proxy = await startDocHoldProxy({ targetUrl: originOf(ctx.serverUrl) });
     const arms = {};
     for (const [tag, path] of [["doc", doc], ["big", big]]) {
       arms[tag] = {
@@ -651,6 +678,7 @@ async function candidateLeg(ctx, record) {
     const stopped = await openStopped(page, doc, "candidate 404");
     leg.stop = { reading: stopped.pump.reading, syncs: proxy.syncCount(doc), cuts: arms.doc.cut.hits };
     if (arms.doc.sync.hits !== 1 || leg.stop.syncs !== 1) fail(`the stop came after ${leg.stop.syncs} sync requests, not one answered 404`);
+    assertStopReading(stopped.pump.reading, "candidate 404");
     leg.banner = await assertStopBanner(page, "candidate 404");
     await ctx.shot("375-candidate-banner", page);
     await typeIntoStop(page, proxy, join(ctx.workspaceDir, doc), doc, seed, seed, ` N${RUN}n`, leg, 1);
@@ -662,6 +690,7 @@ async function candidateLeg(ctx, record) {
     const bigCreates = recordCreates(bigPage);
     const bigHub = await openStopped(bigPage, big, "candidate escaped");
     if (bigHub.text !== bigText) fail("the escaped text did not load whole");
+    assertStopReading(bigHub.pump.reading, "candidate escaped");
     const bigCopy = copyPathFor(big);
     await saveCopyAs(bigPage, null);
     leg.escaped = { bytes: Buffer.byteLength(bigText) };
@@ -679,12 +708,13 @@ async function candidateLeg(ctx, record) {
     leg.arms = proxy.verifyArms();
     proxy.assertClean();
   } catch (error) {
-    dumpTrace(ctx, proxy, "candidate");
+    if (proxy) dumpTrace(ctx, proxy, "candidate");
     for (const page of pages) await ctx.shot(`375-candidate-failure-${pages.indexOf(page)}`, page).catch(() => {});
     throw error;
   } finally {
     for (const page of pages) if (!page.isClosed()) await page.close().catch(() => {});
-    await proxy.close().catch(() => {});
+    await proxy?.close().catch(() => {});
+    rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
   }
 }
 

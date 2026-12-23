@@ -44,15 +44,27 @@
 // the pump's generation guards are unit-tested.
 //
 // Wake: an idle attached tab is frozen with CDP `Page.setWebLifecycleState`
-// for 5 s and then for 8 s (the page's wall-clock wake detector needs more
-// than 6 s), then set active. After each, the page must retire its socket and
-// dial a new one under the same client within 1,000 ms of the thaw, the
+// for 3 s, then 5 s, then 8 s, and set active after each. A thaw is a
+// suspended connection, so the page must attach again at once however short
+// the freeze (`resume` in docSyncReplica.svelte.ts wakes every pump as
+// suspended). Only that rule explains the dial after the 3 s freeze: the
+// page's own frozen spell is under the 4 s silence clock, and with the 2 s
+// probe tick no two wall-clock samples can be more than the 6 s wake gap
+// apart (`web-shared/src/wake-gap.ts`), so neither timer can account for it.
+// The 5 s freeze must read under 6 s in the page and the 8 s freeze over it,
+// so the wall-clock path is covered too. Each freeze must show in the page as exactly one `freeze` and
+// then one `resume` event, freeze inside the frozen spell and resume after
+// the thaw was sent. After each, the page must retire its socket and dial a
+// new one under the same client between 0 and 1,000 ms after the thaw (the
 // socket retry's first backoff, so the dial cannot be one waiting out a
-// backoff; and no socket may be dialed while frozen. A marker then lands
-// once over the new socket.
+// backoff), after its own `resume`; and no socket may be dialed while frozen.
+// The thaw is timed on the proxy's clock: the leg reads that clock's origin
+// off the trace entry of its first rule. A marker then lands once over the
+// new socket.
 //
 // Every leg forbids a PUT of its file, ends with `verifyArms()` and
-// `assertClean()`, and reads no prompt on the page.
+// `assertClean()`, and reads, over the page's whole history, no prompt and
+// no banner.
 //
 // `SMOKE_373_LEGS=<name,...>` (silence, fallback, unknown, wake) runs only
 // the named legs; an empty selection or an unknown name fails the check.
@@ -74,6 +86,10 @@ const S2C = "server->client";
 // From state/replica/pump.ts.
 const SILENCE_MS = 4000;
 const WS_RETRY_MIN_MS = 1000;
+// From web-shared/src/wake-gap.ts: a wall-clock gap over this is a wake.
+const WAKE_GAP_MS = 6000;
+// Under the silence clock, between it and the wake gap, and past the gap.
+const FREEZES_MS = [3_000, 5_000, 8_000];
 const SILENCE_BAND = [SILENCE_MS - 100, SILENCE_MS + 1500];
 const PUSH_ANSWERS = new Set(["push-ok", "push-stale", "push-failed"]);
 const SOCKET_ENDS = new Set(["close", "disconnect", "retire", "refused"]);
@@ -146,15 +162,23 @@ async function settle(leg, want, label) {
 }
 
 async function startLeg(ctx, legs, name, dir) {
-  const t0 = performance.now();
   const proxy = await startDocHoldProxy({ targetUrl: new URL(ctx.serverUrl).origin + "/" });
-  const leg = { name, proxy, now: () => performance.now() - t0, record: {} };
+  const leg = { name, proxy, record: {} };
   legs.push(leg);
   leg.doc = `${dir}/${name}-${RUN}.md`;
   leg.file = join(ctx.workspaceDir, leg.doc);
   leg.seed = `${name} head ${RUN}\nsecond line ${RUN}\n\ntail ${RUN}\n`;
   writeFileSync(leg.file, leg.seed);
+  // The forbid rule's trace entry is written inside this call: its `t` fixes
+  // the proxy clock's origin on this process's clock, so `now()` reads the
+  // proxy's clock to within the call's duration.
+  const before = performance.now();
   proxy.forbid({ id: "no-put", method: "PUT", route: "fs", path: leg.doc });
+  const after = performance.now();
+  const mark = proxy.trace().find((e) => e.event === "forbid" && e.rule === "no-put");
+  const origin = (before + after) / 2 - mark.t;
+  leg.now = () => performance.now() - origin;
+  leg.record.proxyClockErrorMs = Number(((after - before) / 2 + 0.0005).toFixed(4));
   const { page, wire } = await openReplicaPage(ctx.browser, proxiedUrl(ctx.serverUrl, proxy.url, `replica-373-${name}-${RUN}`));
   Object.assign(leg, { page, wire, syncs: recordSyncs(page, leg.doc) });
   await showFiles(page);
@@ -192,11 +216,19 @@ function editAfter(seed, marker) {
   return [head + marker, ...rest].join("\n");
 }
 
+/// No prompt and no banner of any kind over the page's whole history: no leg
+/// here has anything to ask or report.
+async function assertQuiet(page, label) {
+  const seen = await assertNoPrompt(page, label);
+  check(seen.banners.length === 0, `${label}: the page showed a banner: ${JSON.stringify(seen.banners)}`);
+  return seen;
+}
+
 async function finishLeg(leg) {
   leg.record.putCount = leg.proxy.putCount(leg.doc);
   leg.record.arms = leg.proxy.verifyArms();
   leg.proxy.assertClean();
-  leg.record.prompts = await assertNoPrompt(leg.page, leg.name);
+  leg.record.prompts = await assertQuiet(leg.page, leg.name);
   check(leg.record.putCount === 0, `${leg.name}: ${leg.record.putCount} PUT of the replica file`);
   // A passed leg leaves nothing open behind it for the next.
   await leg.page.close().catch(() => {});
@@ -384,23 +416,27 @@ async function wakeLeg(ctx, legs, dir) {
     window.__smoke373Life = seen;
     for (const name of ["freeze", "resume"]) document.addEventListener(name, () => seen.push({ name, at: Date.now() }));
   });
+  const spells = [];
   record.freezes = [];
   try {
-    for (const frozenMs of [5_000, 8_000]) {
+    for (const frozenMs of FREEZES_MS) {
       await leg.page.bringToFront();
       const before = socketsOf(proxy.trace(), doc);
       const live = before[before.length - 1];
+      const frozenWall = Date.now();
       const frozenAt = leg.now();
       await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
-      // The contract times this gap: a wake counts only after at least 4 s.
       await new Promise((resolve) => setTimeout(resolve, frozenMs));
+      const thawWall = Date.now();
       const thawAt = leg.now();
       await cdp.send("Page.setWebLifecycleState", { state: "active" });
       const dial = await proxy.waitFor((e) => e.event === "connection" && e.path === doc && e.connection > live.connection, 10_000).catch(() => null);
-      const close = await proxy.waitFor((e) => e.event === "close" && e.connection === live.connection && e.side === "client", 2_000).catch(() => null);
+      // The socket this freeze retired: one closed earlier cannot count.
+      const close = await proxy.waitFor((e) => e.event === "close" && e.connection === live.connection && e.side === "client" && e.t > frozenAt, 2_000).catch(() => null);
       const trace = proxy.trace();
       const sockets = dial ? await until("wake: the page's record of its new socket", 5_000,
         () => leg.wire.socketsFor(doc).length > before.length && leg.wire.socketsFor(doc)) : [];
+      spells.push({ frozenMs, frozenWall, thawWall, dialWall: sockets.length ? sockets[sockets.length - 1].at : null });
       record.freezes.push({
         frozenMs,
         thawToDialMs: dial ? Number((dial.t - thawAt).toFixed(1)) : null,
@@ -415,15 +451,42 @@ async function wakeLeg(ctx, legs, dir) {
     await cdp.send("Page.setWebLifecycleState", { state: "active" }).catch(() => {});
     await cdp.detach().catch(() => {});
   }
-  record.lifecycle = await leg.page.evaluate(() => window.__smoke373Life.map((e) => e.name));
+  const life = await leg.page.evaluate(() => window.__smoke373Life);
+  record.lifecycle = life.map((e) => e.name);
+  // Each freeze's own events: those from its freeze call up to the next one.
+  spells.forEach((spell, i) => {
+    const events = life.filter((e) => e.at >= spell.frozenWall && (i + 1 === spells.length || e.at < spells[i + 1].frozenWall));
+    const freeze = events[0]?.name === "freeze" ? events[0] : null;
+    const resume = events[1]?.name === "resume" ? events[1] : null;
+    Object.assign(record.freezes[i], {
+      events: events.map((e) => e.name),
+      freezeAfterCallMs: freeze ? freeze.at - spell.frozenWall : null,
+      freezeBeforeThawMs: freeze ? spell.thawWall - freeze.at : null,
+      resumeAfterThawMs: resume ? resume.at - spell.thawWall : null,
+      pageFrozenMs: freeze && resume ? resume.at - freeze.at : null,
+      resumeToDialMs: resume && spell.dialWall !== null ? spell.dialWall - resume.at : null,
+    });
+  });
+  check(record.lifecycle.length === 2 * FREEZES_MS.length,
+    `wake: the page heard ${JSON.stringify(record.lifecycle)}, not one freeze and one resume per freeze`);
   for (const f of record.freezes) {
     const at = `after a ${f.frozenMs} ms freeze`;
+    check(f.events.join() === "freeze,resume", `wake: the page heard ${JSON.stringify(f.events)} for the ${f.frozenMs} ms freeze`);
+    check(f.freezeAfterCallMs >= 0 && f.freezeBeforeThawMs >= 0 && f.resumeAfterThawMs >= 0,
+      `wake: the ${f.frozenMs} ms freeze's events fall outside its spell: ${JSON.stringify(f)}`);
     check(f.thawToDialMs !== null, `wake: no socket dialed within 10 s ${at}`);
     check(f.dialsWhileFrozen === 0, `wake: ${f.dialsWhileFrozen} socket(s) dialed while frozen`);
     check(f.thawToCloseMs !== null, `wake: the old socket was not closed ${at}`);
     check(f.sameClient === true, `wake: the redial ${at} named another client`);
   }
+  // What each spell covers, as the page itself timed it.
+  const [short, middle, long] = record.freezes;
+  check(short.pageFrozenMs < SILENCE_MS, `wake: the page read the ${short.frozenMs} ms freeze as ${short.pageFrozenMs} ms, not under ${SILENCE_MS} ms`);
+  check(middle.pageFrozenMs < WAKE_GAP_MS, `wake: the page read the ${middle.frozenMs} ms freeze as ${middle.pageFrozenMs} ms, not under ${WAKE_GAP_MS} ms`);
+  check(long.pageFrozenMs > WAKE_GAP_MS, `wake: the page read the ${long.frozenMs} ms freeze as ${long.pageFrozenMs} ms, not over ${WAKE_GAP_MS} ms`);
   for (const f of record.freezes) {
+    check(f.thawToDialMs >= 0 && f.resumeToDialMs >= 0,
+      `wake: the redial after the ${f.frozenMs} ms freeze came before its thaw or the page's resume: ${JSON.stringify(f)}`);
     check(f.thawToDialMs < WS_RETRY_MIN_MS,
       `wake: the redial came ${f.thawToDialMs} ms after a ${f.frozenMs} ms freeze ended, not before the first backoff (${WS_RETRY_MIN_MS} ms): ${JSON.stringify(record.freezes)}`);
   }
