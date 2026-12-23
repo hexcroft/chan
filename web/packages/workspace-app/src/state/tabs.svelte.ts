@@ -9045,7 +9045,7 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
 /// too, as it must: a Reload that changes the scene reaches the session as
 /// an update, which says nothing of the conflict.
 ///
-/// With no edit of the person's since the choice, an answer older than another writer's change its session heard since (`heardPastAnswer`) leaves the tab on that writer's newer text or scene, never on the answer's: what the person gave up goes, and nothing is said. A drawing's session whose bound board shows its scene keeps the scene it heard (`keptPastReload`), and the tab takes only the conflict's end from the answer; a pumped tab's pump attaches again and takes the newer text from the server, as a drawing's next board's bind brings its scene where no board was bound.
+/// With no edit of the person's since the choice, an answer older than another writer's change its session heard since (`heardPastAnswer`) leaves the tab on that writer's newer text or scene, never on the answer's: what the person gave up goes, and nothing is said. A drawing's session whose bound board shows its scene keeps the scene it heard (`keptPastReload`), and the tab takes only the conflict's end from the answer; a pumped tab, whose version fields are its load's and say nothing of what its pump heard since, is not asked this, and its pump attaches again and takes the newer text from the server, as a drawing's next board's bind brings its scene where no board was bound.
 function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string, editsAt: number): void {
   const asked = liveFileTabById(tab.id) ?? tab;
   if (!resolutionMetNoFile(response) && editedSince(asked, over, response, editsAt)) {
@@ -9073,7 +9073,7 @@ function adoptDiskResolution(tab: FileTab, response: FileResponse, over: string,
       if (isExcalidraw(tab.path)) for (const hook of docTookDiskHooks) hook(tab.id);
       releaseDocSessionForTab(tab.id, true);
       noteSessionRetake(tab.id);
-    } else if (heardPastAnswer(asked, response) && keptPastReloadHooks.some((kept) => kept(asked.id))) {
+    } else if (!pumpedLoad(asked) && heardPastAnswer(asked, response) && keptPastReloadHooks.some((kept) => kept(asked.id))) {
       // The conflict's end is the answer's word, as a Reload that changes the
       // scene sends no snapshot. The tab took the Reload, if not the
       // answer's scene: the changed-on-disk banner ends, as at an adopted
@@ -9734,11 +9734,10 @@ export function pumpedTabRisks(t: FileTab): PumpedRisk[] | null {
   const replica = replicaRisks(t);
   if (replica === null) return null;
   const out: PumpedRisk[] = [];
-  if (t.saved !== undefined) {
-    if (holdsMissingFileText(t)) out.push("missing-file");
-    if (holdsGoneDraftText(t)) out.push("gone-draft");
-    if (holdsUncheckedFileText(t)) out.push("unchecked-file");
-  }
+  // A pump is bound only to a load that installed, so the tab holds a load's text here whatever its classic saved text says.
+  if (holdsMissingFileText(t)) out.push("missing-file");
+  if (holdsGoneDraftText(t)) out.push("gone-draft");
+  if (holdsUncheckedFileText(t)) out.push("unchecked-file");
   if (writesOut(t.tabLifetimeId).length > 0) out.push("save");
   for (const risk of replica) out.push(`replica-${risk}`);
   return out;
