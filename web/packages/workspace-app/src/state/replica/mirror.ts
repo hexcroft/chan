@@ -25,6 +25,7 @@ import {
   Prec,
   Transaction,
   type AnnotationType,
+  type ChangeDesc,
   type Extension,
   type TransactionSpec,
 } from "@codemirror/state";
@@ -122,6 +123,8 @@ export interface Mirror {
   drainInput(): void;
   /// A file install: a new replica and an emptied history in every view.
   install(replica: Replica, budget: number): WriteResult;
+  /// Calls `listener`, for the hub's life, with each change of T, over T as it was before: an engine step's, a view's own edit, a person's write and an install's, with a view mounted or none. It hears of a change once every view has it or holds it as lag, and it can run inside a view's update, so it may read the hub and may dispatch nothing.
+  onTextChange(listener: (change: ChangeDesc) => void): void;
   retire(): void;
   /// For tests: the registered views, in registration order.
   views(): readonly EditorView[];
@@ -189,6 +192,7 @@ class Hub implements Mirror {
   #owner: Member | null = null;
   readonly #history = new Compartment();
   readonly #extension: Extension;
+  readonly #textListeners: Array<(change: ChangeDesc) => void> = [];
 
   constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean, freshClientId: (() => string | null) | null,
     numbering: (() => boolean) | null) {
@@ -253,6 +257,7 @@ class Hub implements Mirror {
     if (change !== null) {
       this.#mapPreedits(change);
       for (const m of this.#members.values()) this.#deliver(m, change);
+      this.#textChanged(change);
       this.#sinks.text(this.text());
     }
     this.#bump();
@@ -294,9 +299,14 @@ class Hub implements Mirror {
     for (const m of this.#members.values()) {
       m.view.dispatch(hubSpec(change, { effects: this.#history.reconfigure(freshHistory(m.view)) }));
     }
+    this.#textChanged(change);
     this.#sinks.text(this.text());
     this.#bump();
     return "applied";
+  }
+
+  onTextChange(listener: (change: ChangeDesc) => void): void {
+    this.#textListeners.push(listener);
   }
 
   retire(): void {
@@ -354,6 +364,7 @@ class Hub implements Mirror {
       this.#mapPreedits(change);
       if (m.view.composing || tr.isUserEvent("input.type.compose")) notePreedit(m, change);
       for (const other of this.#members.values()) if (other !== m) this.#deliver(other, change);
+      this.#textChanged(change);
       local = true;
     }
     if (local) this.#sinks.text(this.text());
@@ -403,6 +414,7 @@ class Hub implements Mirror {
     this.#applyLocal(change, built);
     this.#mapPreedits(change);
     for (const m of this.#members.values()) this.#deliver(m, change);
+    this.#textChanged(change);
     this.#sinks.text(this.text());
     this.#bump();
   }
@@ -431,6 +443,11 @@ class Hub implements Mirror {
   #take(next: Replica): void {
     if (contentChanged(this.#replica, next)) this.#contentRevision += 1;
     this.#replica = next;
+  }
+
+  /// Tells every listener of a change of T (`onTextChange`).
+  #textChanged(change: ChangeDesc): void {
+    for (const listener of this.#textListeners) listener(change);
   }
 
   #bump(): void {

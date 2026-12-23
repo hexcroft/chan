@@ -112,7 +112,7 @@ export function resolvePeerName(windowId: string): string {
 /// both boundaries (insertions at an edge stay outside the highlight,
 /// the findField convention) and preserve anchor/head orientation; a
 /// deletion spanning the whole range collapses it to a caret.
-function mapPeerRange(
+export function mapPeerRange(
   anchor: number,
   head: number,
   changes: ChangeDesc,

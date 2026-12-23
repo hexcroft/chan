@@ -4,7 +4,7 @@
 ///
 /// A pump is its tab's one writer: no member hands a save to the classic path, and none writes the tab's text whole. What a pump decides reaches the tab's own fields only as its save line, for that line's older readers, never back into the engine; the file's time and size a snapshot or a flush names go to the tree's entry. What an explicit Save answered is the tab's own state beside the pump's reading (`replicaSaveOutcome`).
 
-import type { Extension, StateEffect } from "@codemirror/state";
+import type { ChangeDesc, Extension, StateEffect } from "@codemirror/state";
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
@@ -20,6 +20,7 @@ import { installResumeWakeListeners } from "../wakeGap";
 import {
   clearPeersEffect,
   cursorFrameEffects,
+  mapPeerRange,
   peersIn,
   remoteCursorsField,
   removePeerEffect,
@@ -226,7 +227,7 @@ function reattach(tabId: string): void {
 /// The most often a pumped tab's own caret goes out: a trailing-edge throttle on its moves, which reads the caret when it fires. The fade of a peer's name flag (`remoteCursors.ts`) assumes about this rate.
 const CURSOR_THROTTLE_MS = 100;
 
-/// A caret the live socket relayed that moved, or one that went, since the views last took any.
+/// A caret the live socket relayed that moved, or one that went, since the views last took any. One that moved is in T's offsets, as `HubPresence` keeps every caret.
 type PresenceStep = { readonly moved: PeerCursor } | { readonly gone: number };
 
 /// A try again after a busy hub: a frame, then a zero timeout, so CodeMirror has read what its own frame reads.
@@ -238,19 +239,15 @@ interface Retry {
 /// One hub's presence: the other attachments' carets its pump's live socket relays, the editor views over the hub that show them, and this page's own caret going out. It lives as long as the hub, so a view that mounts again shows at once what is known.
 ///
 /// A transaction into a view that composes, or holds input CodeMirror has not read, throws that input away (`cmInput.ts`), so carets reach the views only while the hub says none is busy. Until then they wait, and each view is rebuilt from what is known once the hub is idle.
+///
+/// Every caret kept here is in T's offsets: the hub tells of each change of T, with a view mounted or none, and each caret moves through it (`#textChanged`). So a view that takes a caret later shows it where the text moved it, and what the socket says next of a caret replaces what was kept.
 class HubPresence {
   readonly extension: Extension;
   readonly #views = new Set<EditorView>();
   /// The view whose selection is the tab's caret: the latest to mount or to take the focus.
   #owner: EditorView | null = null;
-  /// Every caret the live socket relays, by attach id: where it last said, or where the person's edits since moved that (`#adopt`).
+  /// Every caret the live socket relays, by attach id: where it last said, moved through each change of T since.
   readonly #peers = new Map<number, PeerCursor>();
-  /// Counts what the socket said of the carets: each seed, clear, move and departure.
-  #heard = 0;
-  /// Per caret in `#peers`, `#heard` when the socket last said where it is.
-  readonly #saidAt = new Map<number, number>();
-  /// Per view, `#heard` when it last took everything known.
-  readonly #took = new Map<EditorView, number>();
   /// Views to rebuild from `#peers`, with no name flag shown: one that mounted, every view after a seed or a clear, and every view a busy hub kept from taking what came.
   readonly #stale = new Set<EditorView>();
   /// What moved or went since the views last took anything, for the views not rebuilt.
@@ -265,6 +262,7 @@ class HubPresence {
     readonly tabId: string,
     readonly hub: Mirror,
   ) {
+    hub.onTextChange((change) => this.#textChanged(change));
     // A plugin may not dispatch while its view is built or updated: what it asks for runs at the end of the turn.
     this.extension = [
       remoteCursorsField,
@@ -279,33 +277,30 @@ class HubPresence {
   }
 
   hear(p: Presence): void {
-    this.#heard += 1;
     switch (p.kind) {
       case "seed":
       case "clear":
         this.#peers.clear();
-        this.#saidAt.clear();
-        if (p.kind === "seed") {
-          for (const c of p.cursors) {
-            this.#peers.set(c.id, c);
-            this.#saidAt.set(c.id, this.#heard);
-          }
-        }
+        if (p.kind === "seed") for (const c of p.cursors) this.#peers.set(c.id, c);
         for (const view of this.#views) this.#stale.add(view);
         this.#steps = [];
         break;
       case "moved":
         this.#peers.set(p.cursor.id, p.cursor);
-        this.#saidAt.set(p.cursor.id, this.#heard);
         this.#steps.push({ moved: p.cursor });
         break;
       case "gone":
         this.#peers.delete(p.id);
-        this.#saidAt.delete(p.id);
         this.#steps.push({ gone: p.id });
         break;
     }
     this.#schedule();
+  }
+
+  /// T changed: every caret kept moves through the change, one still waiting for the views in `#steps` with the rest, since the views take both as T's offsets. Nothing is dispatched: a view that shows a caret moves it through the same change in its own field, and one that does not takes it from here later.
+  #textChanged(change: ChangeDesc): void {
+    for (const [id, c] of this.#peers) this.#peers.set(id, mapCaret(c, change));
+    this.#steps = this.#steps.map((step) => ("moved" in step ? { moved: mapCaret(step.moved, change) } : step));
   }
 
   restamp(): void {
@@ -324,7 +319,6 @@ class HubPresence {
 
   #leave(view: EditorView): void {
     this.#views.delete(view);
-    this.#took.delete(view);
     this.#stale.delete(view);
     this.#restamp.delete(view);
     if (this.#owner === view) this.#owner = [...this.#views].pop() ?? null;
@@ -336,23 +330,9 @@ class HubPresence {
   }
 
   #viewUpdated(view: EditorView, u: ViewUpdate): void {
-    if (u.docChanged) this.#adopt(view);
     const focused = u.focusChanged && view.hasFocus;
     if (focused) this.#owner = view;
     if (this.#owner === view && (u.selectionSet || focused)) this.#moved();
-  }
-
-  /// Takes into `#peers` where `view` shows each caret it took from the socket and has heard nothing newer of: its field maps a caret through every change of its text, the person's edits among them, so a view built from `#peers` later (one that mounts again or beside it, or one rebuilt after a busy hub) shows the caret where it moved, never back where the socket last said. Each change of the text reaches every view, so the views keep `#peers` current between them, the input a leaving view drains before it goes included.
-  #adopt(view: EditorView): void {
-    const took = this.#took.get(view);
-    if (took === undefined) return;
-    const shown = peersIn(view.state);
-    for (const [id, c] of this.#peers) {
-      const said = this.#saidAt.get(id);
-      const p = shown.get(id);
-      if (said === undefined || said > took || p === undefined) continue;
-      if (p.anchor !== c.anchor || p.head !== c.head) this.#peers.set(id, { ...c, anchor: p.anchor, head: p.head });
-    }
   }
 
   /// The owner's caret moved: it goes out when the throttle fires, as it is then. A hub whose pump has let go sends nothing, so nothing is timed.
@@ -406,7 +386,6 @@ class HubPresence {
         : [...(this.#restamp.has(view) ? rosterRestampEffects(view.state) : []), ...steps.flatMap(stepEffects)];
       if (effects.length > 0) view.dispatch({ effects });
     }
-    for (const view of this.#views) this.#took.set(view, this.#heard);
     this.#stale.clear();
     this.#restamp.clear();
   }
@@ -446,6 +425,11 @@ class HubPresence {
     if (retry.frame !== null) cancelAnimationFrame(retry.frame);
     if (retry.timer !== null) clearTimeout(retry.timer);
   }
+}
+
+/// `c` through a change of T, by the rule an editor's field moves a caret it shows (`mapPeerRange`). A frame may name offsets past T's end, which a view clamps as it paints them: they are clamped here first, since a change maps no offset past the text it was made over.
+function mapCaret(c: PeerCursor, change: ChangeDesc): PeerCursor {
+  return { ...c, ...mapPeerRange(Math.min(c.anchor, change.length), Math.min(c.head, change.length), change) };
 }
 
 function stepEffects(step: PresenceStep): StateEffect<unknown>[] {
