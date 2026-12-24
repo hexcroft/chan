@@ -61,9 +61,36 @@ impl FileId {
         self.node == other.node && self.len == other.len && self.modified == other.modified
     }
 
-    #[cfg_attr(not(unix), allow(dead_code, reason = "the copy arm is Unix-only"))]
     pub(crate) fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// The file's length as the look read it.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl NodeId {
+    /// Whether `other` lives on the same device (Unix) or volume (Windows)
+    /// as this entry. Necessary for a rename between the two and not
+    /// sufficient: two mounts of one filesystem share a device, and a rename
+    /// from one to the other is still refused as crossing devices, which only
+    /// a rename itself finds out.
+    pub(crate) fn same_device(&self, other: &NodeId) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev
+        }
+        #[cfg(windows)]
+        {
+            self.volume == other.volume
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
     }
 }
 

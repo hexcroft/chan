@@ -1357,12 +1357,16 @@ pub fn resolve_safe_strict_canon(
     Ok(joined)
 }
 
-/// Whether a component belongs to the reserved atomic-write namespace.
-/// Reserved files and directory subtrees are hidden from directory
-/// listings, recursive listing walks, indexing and watch events, including
-/// leftovers from an interrupted writer.
+/// Whether a component belongs to chan's reserved namespace: a name that
+/// begins with the atomic writer's prefix, `.chan-write-` (its temporaries
+/// and stage directories), or with `.chan-trash-del-`, the hidden name a
+/// folder or file takes for the moment it is being moved to the trash. The
+/// prefix alone decides, case-sensitively. Reserved files and directory
+/// subtrees are hidden from directory listings, recursive listing walks,
+/// indexing, watch events and copies, including leftovers from an
+/// interrupted writer or move.
 pub fn is_atomic_write_temp_name(name: &str) -> bool {
-    name.starts_with(atomic_write_temp::PREFIX)
+    name.starts_with(atomic_write_temp::PREFIX) || name.starts_with(crate::trash::TOMBSTONE_PREFIX)
 }
 
 /// Validate a request rel-path for use with the cap-std sandboxed
@@ -4581,6 +4585,147 @@ mod tests {
             .unwrap();
         drop(stage);
         assert!(paths(list_tree(root.path()).unwrap()).contains(&"sub/deep/upload.bin".to_string()));
+    }
+
+    /// The trash's hidden name is in the reserved namespace by its prefix
+    /// alone, case-sensitively; a name beside it stays ordinary.
+    #[test]
+    fn reserved_namespace_holds_the_trash_hidden_name() {
+        for name in [
+            ".chan-trash-del-",
+            ".chan-trash-del-1766534400000000000",
+            ".chan-trash-del-1766534400000000000-1",
+        ] {
+            assert!(is_atomic_write_temp_name(name), "reserved {name}");
+        }
+        for name in [
+            ".chan-trash-delx",
+            ".chan-trash-del",
+            "chan-trash-del-1",
+            ".CHAN-TRASH-DEL-1",
+            "a.chan-trash-del-1",
+            ".chan-trash-",
+        ] {
+            assert!(!is_atomic_write_temp_name(name), "ordinary {name}");
+        }
+    }
+
+    /// A folder with the trash's hidden name, everything in it, and a file
+    /// with that name are left out of every recursive listing walk at any
+    /// depth; a subtree walk asked for the folder answers empty. Names
+    /// beside the prefix stay listed.
+    #[test]
+    fn recursive_listing_walks_omit_the_trash_hidden_name() {
+        let root = TempDir::new().unwrap();
+        for name in [
+            ".chan-trash-del-1/inner.md",
+            "sub/.chan-trash-del-2/deeper/x.md",
+            "sub/deep/.chan-trash-del-3",
+            "sub/deep/a.md",
+            ".chan-trash-delx/y.md",
+            "chan-trash-del-1",
+        ] {
+            let path = root.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "user").unwrap();
+        }
+        let filter = WalkFilter::new([] as [&str; 0]);
+        let policy = IndexScopePolicy::new(
+            root.path().to_path_buf(),
+            crate::WorkspaceGeneration::INITIAL,
+            WalkFilter::new([] as [&str; 0]),
+        )
+        .unwrap();
+        let rel = |entry: DirEntry| rel_path_text(entry.path().strip_prefix(root.path()).unwrap());
+        let paths = |tree: Vec<TreeEntry>| -> Vec<String> {
+            tree.into_iter().map(|entry| entry.path).collect()
+        };
+        for (walk, listed) in [
+            ("list_tree", paths(list_tree(root.path()).unwrap())),
+            (
+                "list_tree_filtered",
+                paths(list_tree_filtered(root.path(), &filter).unwrap()),
+            ),
+            (
+                "list_tree_prefix",
+                paths(list_tree_prefix(root.path(), &root.path().join("sub")).unwrap()),
+            ),
+            (
+                "walk_workspace",
+                walk_workspace(root.path()).map(rel).collect(),
+            ),
+            (
+                "walk_workspace_scoped",
+                walk_workspace_scoped(root.path(), &policy)
+                    .map(rel)
+                    .collect(),
+            ),
+        ] {
+            assert!(
+                !listed.iter().any(|path| path
+                    .split('/')
+                    .any(|part| part.starts_with(".chan-trash-del-"))),
+                "{walk} lists the hidden name: {listed:?}"
+            );
+            assert!(
+                listed.iter().any(|path| path == "sub/deep/a.md"),
+                "{walk}: {listed:?}"
+            );
+            if walk != "list_tree_prefix" {
+                for name in [".chan-trash-delx/y.md", "chan-trash-del-1"] {
+                    assert!(listed.iter().any(|path| path == name), "{walk}: {listed:?}");
+                }
+            }
+        }
+        for name in [".chan-trash-del-1", "sub/.chan-trash-del-2"] {
+            assert_eq!(
+                paths(list_tree_prefix(root.path(), &root.path().join(name)).unwrap()),
+                Vec::<String>::new(),
+                "{name}"
+            );
+        }
+    }
+
+    /// The index scope excludes the trash's hidden name, as a folder, as a
+    /// file and below a folder, by hard exclusion that no ignore-file
+    /// negation reopens; names beside the prefix stay in scope.
+    #[test]
+    fn the_trash_hidden_name_is_hard_excluded_from_the_index_scope() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(
+            root.path().join(".gitignore"),
+            "!.chan-trash-del-*/\n!.chan-trash-del-*\n!*.md\n",
+        )
+        .unwrap();
+        let policy = IndexScopePolicy::new(
+            root.path().to_path_buf(),
+            crate::WorkspaceGeneration::INITIAL,
+            WalkFilter::new([] as [&str; 0]),
+        )
+        .unwrap();
+        for (name, is_dir) in [
+            (".chan-trash-del-1", true),
+            (".chan-trash-del-1/keep.md", false),
+            ("nested/.chan-trash-del-2/keep.md", false),
+            ("nested/.chan-trash-del-3", false),
+        ] {
+            assert_eq!(
+                policy.decision(name, is_dir),
+                IndexScopeDecision::Exclude(IndexScopeExclusion::Hard),
+                "{name}"
+            );
+        }
+        for (name, is_dir) in [
+            (".chan-trash-delx", true),
+            (".chan-trash-delx/keep.md", false),
+            ("chan-trash-del-1/keep.md", false),
+        ] {
+            assert_eq!(
+                policy.decision(name, is_dir),
+                IndexScopeDecision::Include,
+                "{name}"
+            );
+        }
     }
 
     #[test]

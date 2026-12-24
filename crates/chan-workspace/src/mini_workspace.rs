@@ -23,6 +23,7 @@ use crate::drafts::PromotionTarget;
 use crate::error::{ChanError, Result};
 use crate::fs_ops::{self, AtomicWriteKind, AtomicWriteSink, PathClass};
 use crate::rooted_fs::{describe_cap_file_kind, ListPolicy, MoveRefused, RootedFs};
+use crate::trash;
 use crate::workspace::{
     BoundedFileReader, DirEntry, FileStat, TextReadEvent, WorkspacePath, WritableFile,
 };
@@ -541,11 +542,14 @@ impl MiniWorkspace {
 
     /// Cross-device move fallback; see [`Self::move_plain`]. The source is
     /// removed only after the destination tree is complete and renamed; a
-    /// source-removal failure keeps BOTH trees and says so.
+    /// source-removal failure keeps BOTH trees and says so. A source tree
+    /// holding an entry with the trash's hidden name is refused before
+    /// anything is copied; see [`Self::refuse_trash_tombstones`].
     fn move_across_devices(&self, from: &str, to: &str) -> Result<()> {
         // Repeated from `move_plain` rather than assumed from it: this lane
         // is the one that actually recurses, and it is reachable on its own.
         self.fs.ensure_destination_outside_source(from, to)?;
+        self.refuse_trash_tombstones(from)?;
         self.stage_tree_copy(from, to)?;
         if let Err(error) = self.fs.remove_tree(from) {
             let message = format!(
@@ -557,6 +561,46 @@ impl MiniWorkspace {
             } else {
                 ChanError::Io(message)
             });
+        }
+        Ok(())
+    }
+
+    /// Refuse, with `ProtectedPath` naming the first one found (spelled
+    /// `<from>/<names below it>`), a folder `from` that holds, at any depth,
+    /// an entry whose name begins with `trash::TOMBSTONE_PREFIX`: a folder
+    /// or file a workspace is moving to the trash at that moment. The copy
+    /// leaves reserved names out and the move then removes the source tree,
+    /// so going on would destroy a delete in flight, perhaps the only copy
+    /// of what it moves. Every folder below `from` is read, reserved ones
+    /// included, and none is entered through a link; a file `from` holds
+    /// nothing. A folder that cannot be read is refused as the copy's
+    /// preflight refuses it. A hidden name made after this walk is not seen.
+    fn refuse_trash_tombstones(&self, from: &str) -> Result<()> {
+        let (dir, from_path) = self.fs.resolve_io(from)?;
+        if !dir
+            .symlink_metadata(&from_path)
+            .map_err(ChanError::from)?
+            .is_dir()
+        {
+            return Ok(());
+        }
+        let mut folders = vec![(from_path, from.to_string())];
+        while let Some((path, spelled)) = folders.pop() {
+            let entries = dir.read_dir(&path).map_err(|e| {
+                ChanError::io_with_context(e, format!("unreadable source directory {spelled}"))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(ChanError::from)?;
+                let name = entry.file_name();
+                let shown = name.to_string_lossy();
+                let child = format!("{spelled}/{shown}");
+                if shown.starts_with(trash::TOMBSTONE_PREFIX) {
+                    return Err(ChanError::ProtectedPath(child));
+                }
+                if entry.file_type().map_err(ChanError::from)?.is_dir() {
+                    folders.push((path.join(&name), child));
+                }
+            }
         }
         Ok(())
     }
@@ -1222,6 +1266,133 @@ mod tests {
             .filter(|n| n.contains("chan-copy"))
             .collect();
         assert!(leftovers.is_empty(), "no temp trees remain: {leftovers:?}");
+    }
+
+    /// Every file below `dir` with its bytes, by path relative to `dir`.
+    fn files_below(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in stdfs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, stdfs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_listing_omits_the_trash_hidden_name() {
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("dir/.chan-trash-del-1")).unwrap();
+        stdfs::write(fx.root.join("dir/.chan-trash-del-1/inner.txt"), "moving").unwrap();
+        stdfs::write(fx.root.join("dir/.chan-trash-del-2"), "moving").unwrap();
+        stdfs::write(fx.root.join("dir/.chan-trash-delx"), "user").unwrap();
+        stdfs::write(fx.root.join("dir/chan-trash-del-1"), "user").unwrap();
+        let mut names: Vec<String> = fx
+            .mini
+            .list("dir")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, [".chan-trash-delx", "chan-trash-del-1"]);
+    }
+
+    /// A plain copy leaves out both reserved prefixes, the trash's hidden
+    /// name as a folder and as a file and a write temporary alike.
+    #[test]
+    fn plain_directory_copy_omits_the_trash_hidden_name() {
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("source/.chan-trash-del-1")).unwrap();
+        stdfs::write(fx.root.join("source/.chan-trash-del-1/inner.txt"), "moving").unwrap();
+        stdfs::write(fx.root.join("source/.chan-trash-del-2"), "moving").unwrap();
+        stdfs::write(fx.root.join("source/.chan-write-leftover"), "half").unwrap();
+        stdfs::write(fx.root.join("source/.chan-trash-delx"), "user").unwrap();
+
+        fx.mini.copy_plain("source", "target").unwrap();
+
+        assert_eq!(
+            files_below(&fx.root.join("target")),
+            [(".chan-trash-delx".to_string(), b"user".to_vec())]
+        );
+        assert_eq!(stdfs::read_dir(fx.root.join("target")).unwrap().count(), 1);
+    }
+
+    /// The cross-device fallback copies without reserved names and then
+    /// removes the source tree, so a tree holding a folder or file a
+    /// workspace is moving to the trash is refused, naming that entry,
+    /// before anything is copied: every byte of the source stays, the
+    /// hidden entry included, and nothing is made beside the destination.
+    #[test]
+    fn cross_device_move_refuses_a_tree_holding_the_trash_hidden_name() {
+        for (hidden, is_dir) in [
+            ("src/.chan-trash-del-1", true),
+            ("src/sub/deeper/.chan-trash-del-2", false),
+            ("src/.chan-write-stage/.chan-trash-del-3", true),
+        ] {
+            let fx = fixture();
+            stdfs::create_dir_all(fx.root.join("src/sub/deeper")).unwrap();
+            stdfs::write(fx.root.join("src/one.txt"), "1").unwrap();
+            stdfs::write(fx.root.join("src/sub/two.txt"), "2").unwrap();
+            let hidden_path = fx.root.join(hidden);
+            if is_dir {
+                stdfs::create_dir_all(&hidden_path).unwrap();
+                stdfs::write(hidden_path.join("payload.txt"), "only copy").unwrap();
+            } else {
+                stdfs::create_dir_all(hidden_path.parent().unwrap()).unwrap();
+                stdfs::write(&hidden_path, "only copy").unwrap();
+            }
+            let before = files_below(&fx.root.join("src"));
+            let root_names = || {
+                let mut names: Vec<_> = stdfs::read_dir(&fx.root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let root_before = root_names();
+
+            let result = fx.mini.move_across_devices("src", "dst");
+
+            assert!(
+                matches!(&result, Err(ChanError::ProtectedPath(path)) if path == hidden),
+                "{hidden}: {result:?}"
+            );
+            assert_eq!(files_below(&fx.root.join("src")), before, "{hidden}");
+            assert_eq!(root_names(), root_before, "{hidden}: nothing made");
+        }
+    }
+
+    /// Write temporaries in a moved tree are still left out of the copy and
+    /// go with the source, as before.
+    #[test]
+    fn cross_device_move_still_drops_write_temporaries() {
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("src/.chan-write-stage")).unwrap();
+        stdfs::write(fx.root.join("src/.chan-write-stage/partial.bin"), "half").unwrap();
+        stdfs::write(fx.root.join("src/.chan-write-leftover"), "half").unwrap();
+        stdfs::write(fx.root.join("src/one.txt"), "1").unwrap();
+
+        fx.mini.move_across_devices("src", "dst").unwrap();
+
+        assert!(!fx.root.join("src").exists(), "source removed");
+        assert_eq!(
+            files_below(&fx.root.join("dst")),
+            [("one.txt".to_string(), b"1".to_vec())]
+        );
     }
 
     #[test]

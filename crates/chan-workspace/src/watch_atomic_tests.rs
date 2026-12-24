@@ -354,3 +354,52 @@ fn normalized_destination_keeps_its_root_prefix_and_sampled_generation() {
     trace.rename(RenameMode::To, &["target.md"], 22);
     trace.assert_events(&[trace.file(WatchKind::Modified, "mounted/target.md")]);
 }
+
+/// A folder renamed to the trash's hidden name, as a removal does before it
+/// moves the folder into the trash, leaves its path as a folder moved out of
+/// the root does: one departure of the folder, its registration dropped, no
+/// event naming the hidden name and no registration of it. The folder's
+/// return from the hidden name to a visible name arrives as that name, a
+/// folder, registered for its catch-up.
+#[test]
+fn a_folder_under_the_trash_hidden_name_departs_and_its_return_arrives() {
+    let mut trace = Trace::new();
+    let folder = trace.root.path().join("a");
+    let hidden = trace.root.path().join(".chan-trash-del-1");
+    trace.registered.write().unwrap().insert(folder.clone());
+    std::fs::create_dir(&hidden).unwrap();
+    trace.rename(RenameMode::From, &["a"], 41);
+    trace.rename(RenameMode::To, &[".chan-trash-del-1"], 41);
+    trace.rename(RenameMode::Both, &["a", ".chan-trash-del-1"], 41);
+    let generation = trace.policy.read().unwrap().generation();
+    let departure = WatchEvent::rename(Some("a".into()), None, true, Some(41), generation);
+    trace.assert_events(std::slice::from_ref(&departure));
+    assert!(!trace.registered.read().unwrap().contains(&folder));
+    assert!(matches!(
+        trace.received_commands.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    let visible = trace.root.path().join("a copy");
+    std::fs::rename(&hidden, &visible).unwrap();
+    trace.rename(RenameMode::From, &[".chan-trash-del-1"], 42);
+    trace.rename(RenameMode::To, &["a copy"], 42);
+    trace.rename(RenameMode::Both, &[".chan-trash-del-1", "a copy"], 42);
+    trace.assert_events(&[
+        departure,
+        WatchEvent::rename(None, Some("a copy".into()), true, Some(42), generation),
+    ]);
+    let registered: Vec<PathBuf> = trace
+        .received_commands
+        .try_iter()
+        .map(|command| match command {
+            WatchCommand::Register(registration) => registration.abs,
+            _ => panic!("only registrations are queued"),
+        })
+        .collect();
+    assert!(!registered.is_empty(), "the return was not registered");
+    assert!(
+        registered.iter().all(|abs| *abs == visible),
+        "{registered:?}"
+    );
+}

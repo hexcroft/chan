@@ -20,10 +20,35 @@
 //                            write failed, and putting it back failed
 //                            too, so this payload is the only copy.
 //                            Empty trash keeps it as well; purging it
-//                            by id is the only way to delete it.
+//                            by id is the only way to delete it. A
+//                            delete in flight writes it beside
+//                            delete-intent.json and removes it only once
+//                            meta.json has landed, so a release that
+//                            knows nothing of the intent keeps the entry
+//                            too.
+//       delete-intent.json   present while a delete is still in flight:
+//                            it names the source path, the hidden name
+//                            the source takes while it moves, the entry
+//                            id and whether the move crosses devices.
+//                            The entry belongs to that delete, or to the
+//                            replay at the next open when the process
+//                            died first, so the sweep, the listing,
+//                            empty trash, restore and purge by id all
+//                            pass it by.
 //
-// `<id>` is `unix_nanos`, with a `-N` suffix retry on the rare
-// same-nanosecond collision. Opaque to callers.
+// `<id>` is `unix_nanos`, with a `-N` suffix on the rare same-nanosecond
+// collision, taken by an exclusive `create_dir` that retries with a fresh
+// id when another removal took the name first. Opaque to callers.
+//
+// Hidden name: a folder or file being moved to the trash can take, in its
+// own folder, the name `.chan-trash-del-<id>` (`TOMBSTONE_PREFIX` plus the
+// entry id) for the moment of the move. The name is in the reserved
+// namespace `fs_ops::is_atomic_write_temp_name` answers for, so listings,
+// recursive walks, indexing, watch events and copies pass it by.
+//
+// Replay: `Workspace::open` calls `replay_intents` right after it takes the
+// writer lock, before anything else reads the trash, to finish or undo each
+// delete whose intent is still in its entry.
 //
 // A trash root contains ONLY entry dirs. Never nest another store (or
 // any non-entry file) inside a swept root: the sweep classifies any
@@ -43,16 +68,165 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ChanError, Result};
 use crate::fs_ops;
+use crate::rooted_fs::{move_to_free_name, FreeName, RootedFs};
 
 /// Retention period for ordinary trash entries: 30 days.
 pub const TRASH_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Prefix of the hidden name a folder or file takes, in its own folder, for
+/// the moment it is being moved to the trash: `.chan-trash-del-<id>`, the
+/// id of the entry it moves into. The name is part of the reserved
+/// namespace (see `fs_ops::is_atomic_write_temp_name`), so nothing that
+/// lists, walks, indexes, watches or copies the tree reports it.
+pub(crate) const TOMBSTONE_PREFIX: &str = ".chan-trash-del-";
+
+/// File in an entry naming a delete still in flight (see [`DeleteIntent`]).
+/// While it is present the entry belongs to that delete, or to the replay
+/// at the next open, and every trash operation passes the entry by.
+pub(crate) const INTENT_FILE: &str = "delete-intent.json";
+
+/// The one [`DeleteIntent`] layout this build reads and writes.
+pub(crate) const INTENT_VERSION: u32 = 1;
+
+/// How many fresh ids [`reserve_entry`] tries before it gives up.
+const RESERVE_ATTEMPTS: usize = 128;
+
+/// The name a delete's source takes inside its entry.
+pub(crate) const PAYLOAD: &str = "payload";
+
+/// The name a delete's device probe takes inside its entry, for the moment
+/// between its rename into the entry and its removal there.
+pub(crate) const PROBE: &str = "probe";
+
+/// Held by a delete from the `create_dir` of its entry until its intent and
+/// marker have landed, and by a sweep or an empty trash while it looks again
+/// at, and removes, an entry whose `meta.json` does not read. Until its
+/// intent lands, an entry being reserved looks exactly like a crash leftover
+/// (a folder with no `meta.json`), which the sweep and an empty trash
+/// reclaim; under this lock they see it either before it exists or with its
+/// intent. One lock for every trash folder of the process: births are rare
+/// and short, and an entry with a readable `meta.json` never takes it.
+static ENTRY_BIRTHS: Mutex<()> = Mutex::new(());
+
+/// Take [`ENTRY_BIRTHS`] for an entry of `trash_dir`, waiting while another
+/// thread holds it. A poisoned lock guards no data and is taken.
+pub(crate) fn hold_entry_births(trash_dir: &Path) -> MutexGuard<'static, ()> {
+    match ENTRY_BIRTHS.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            birth_waits::waited(trash_dir);
+            #[cfg(not(test))]
+            let _ = trash_dir;
+            ENTRY_BIRTHS.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
+
+/// Tells a test that a thread working on a given trash folder found
+/// [`ENTRY_BIRTHS`] held and is about to wait for it, so the test can order
+/// a sweep or a reservation against its own hold of the lock without
+/// sleeping.
+#[cfg(test)]
+pub(crate) mod birth_waits {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Listener = Box<dyn Fn() + Send>;
+    static LISTENERS: LazyLock<Mutex<HashMap<PathBuf, Listener>>> = LazyLock::new(Default::default);
+
+    /// Stops its listener when dropped.
+    pub(crate) struct Listening(PathBuf);
+
+    impl Drop for Listening {
+        fn drop(&mut self) {
+            LISTENERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Call `on_wait` each time a thread working on `trash_dir` is about to
+    /// wait for the lock.
+    pub(crate) fn listen(trash_dir: &Path, on_wait: impl Fn() + Send + 'static) -> Listening {
+        LISTENERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(trash_dir.to_path_buf(), Box::new(on_wait));
+        Listening(trash_dir.to_path_buf())
+    }
+
+    pub(super) fn waited(trash_dir: &Path) {
+        if let Some(listener) = LISTENERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(trash_dir)
+        {
+            listener();
+        }
+    }
+}
+
+/// The record of a delete in flight, kept in `INTENT_FILE` from the moment
+/// the entry is made until the delete has finished, so the replay at the
+/// next open can finish or undo a delete the process did not live through.
+/// On disk it is pretty JSON:
+/// `{"version":1,"source_path":"a/b","tombstone":".chan-trash-del-<id>",
+/// "trash_id":"<id>","mode":"same_device","created_at":<unix secs>}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteIntent {
+    /// Always [`INTENT_VERSION`] when written; another value is refused on
+    /// read.
+    pub(crate) version: u32,
+    /// The workspace-relative path being deleted, in the
+    /// `fs_ops::rel_path_text` spelling.
+    pub(crate) source_path: String,
+    /// The hidden name the source takes in its own folder while it moves:
+    /// `TOMBSTONE_PREFIX` plus `trash_id`.
+    pub(crate) tombstone: String,
+    /// The id of the entry this file sits in.
+    pub(crate) trash_id: String,
+    /// Whether the move stays on one device or crosses devices.
+    pub(crate) mode: IntentMode,
+    /// Unix seconds when the intent was first written.
+    pub(crate) created_at: i64,
+}
+
+impl DeleteIntent {
+    /// The intent of a delete of `source_path` into the entry `trash_id`,
+    /// moving as `mode` says, stamped now.
+    pub(crate) fn new(trash_id: &str, source_path: &str, mode: IntentMode) -> Self {
+        Self {
+            version: INTENT_VERSION,
+            source_path: source_path.to_string(),
+            tombstone: format!("{TOMBSTONE_PREFIX}{trash_id}"),
+            trash_id: trash_id.to_string(),
+            mode,
+            created_at: now_secs(),
+        }
+    }
+}
+
+/// How a delete in flight moves its source into the trash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntentMode {
+    /// One rename takes the source into the entry.
+    SameDevice,
+    /// The source is copied into the trash and then removed.
+    CrossDevice,
+}
 
 /// Marker file naming an entry that holds the only copy of a user's
 /// content and has no meta.json. Written when the same-fs move already
@@ -94,10 +268,7 @@ pub struct TrashEntry {
 /// meta, then remove the source (so a failure to delete the source
 /// leaves a complete trash entry the user can purge or restore from).
 pub fn move_into(trash_dir: &Path, src_abs: &Path, original_rel: &str, is_dir: bool) -> Result<()> {
-    fs::create_dir_all(trash_dir)?;
-    let id = allocate_id(trash_dir)?;
-    let entry_dir = trash_dir.join(&id);
-    fs::create_dir(&entry_dir)?;
+    let (_, entry_dir) = reserve_entry(trash_dir)?;
     let payload = entry_dir.join("payload");
 
     let size = if is_dir {
@@ -164,6 +335,11 @@ pub fn list(trash_dir: &Path) -> Result<Vec<TrashEntry>> {
         Err(e) => return Err(e.into()),
     };
     for entry in rd.flatten() {
+        // A delete in flight may already have its meta.json; it is not an
+        // entry to show until the delete is done.
+        if is_in_flight(&entry.path()) {
+            continue;
+        }
         let id = entry.file_name().to_string_lossy().into_owned();
         let meta_path = entry.path().join("meta.json");
         // Half-written or corrupt entries are silently skipped here;
@@ -200,6 +376,9 @@ pub struct RestoredEntry {
     pub is_dir: bool,
 }
 
+/// Move the entry `id` back to the path it came from. An entry whose delete
+/// is still in flight is `TrashEntryNotFound`, as a missing one is, and is
+/// left as it was.
 pub fn restore(
     trash_dir: &Path,
     workspace_root: &Path,
@@ -207,6 +386,9 @@ pub fn restore(
     id: &str,
 ) -> Result<RestoredEntry> {
     let entry_dir = trash_dir.join(id);
+    if is_in_flight(&entry_dir) {
+        return Err(ChanError::TrashEntryNotFound(id.to_string()));
+    }
     let meta_path = entry_dir.join("meta.json");
     let raw = match fs::read(&meta_path) {
         Ok(b) => b,
@@ -273,8 +455,14 @@ pub fn restore(
     })
 }
 
+/// Permanently delete the entry `id`, an entry marked for recovery
+/// included. An entry whose delete is still in flight is
+/// `TrashEntryNotFound`, as a missing one is, and is left as it was.
 pub fn purge_one(trash_dir: &Path, id: &str) -> Result<()> {
     let entry_dir = trash_dir.join(id);
+    if is_in_flight(&entry_dir) {
+        return Err(ChanError::TrashEntryNotFound(id.to_string()));
+    }
     match fs::symlink_metadata(&entry_dir) {
         Ok(_) => {
             fs::remove_dir_all(&entry_dir)?;
@@ -303,7 +491,9 @@ pub struct TrashEmptyReport {
 
 /// Permanently delete every trash entry except the ones marked for
 /// recovery, which an "empty trash" must not reach (see
-/// `RECOVERY_MARKER`).
+/// `RECOVERY_MARKER`), and the ones whose delete is still in flight (see
+/// `INTENT_FILE`), which belong to that delete. An entry in flight is left
+/// as it was and counted in neither field; it is not a failure either.
 ///
 /// Errs when nothing was removed and at least one entry refused, so a
 /// fully failed empty cannot read as a successful one. A partial failure
@@ -320,9 +510,29 @@ pub fn purge_all(trash_dir: &Path) -> Result<TrashEmptyReport> {
     let mut failed = 0usize;
     let mut last_err: Option<std::io::Error> = None;
     for entry in rd.flatten() {
+        // Checked before the marker: a delete in flight carries both, and
+        // it is not an entry kept for recovery.
+        if is_in_flight(&entry.path()) {
+            continue;
+        }
         if is_marked_for_recovery(&entry.path()) {
             kept_for_recovery += 1;
             continue;
+        }
+        // An entry with no readable meta.json may be a delete's entry being
+        // born: it goes only under the lock those births hold, after a second
+        // look finds it is still no delete in flight and not marked.
+        let births = read_meta(&entry.path())
+            .is_none()
+            .then(|| hold_entry_births(trash_dir));
+        if births.is_some() {
+            if is_in_flight(&entry.path()) {
+                continue;
+            }
+            if is_marked_for_recovery(&entry.path()) {
+                kept_for_recovery += 1;
+                continue;
+            }
         }
         match fs::remove_dir_all(entry.path()) {
             Ok(()) => removed += 1,
@@ -349,7 +559,9 @@ pub fn purge_all(trash_dir: &Path) -> Result<TrashEmptyReport> {
 
 /// Best-effort sweep: drop entries whose `deleted_at + retention_secs`
 /// is in the past, plus any entry whose meta is missing or corrupt
-/// (those are crash leftovers, not user content).
+/// (those are crash leftovers, not user content). Entries marked for
+/// recovery and entries whose delete is still in flight are never dropped,
+/// however old or meta-less they are.
 pub fn sweep_expired(trash_dir: &Path, retention_secs: i64) -> Result<()> {
     let rd = match fs::read_dir(trash_dir) {
         Ok(rd) => rd,
@@ -364,21 +576,38 @@ pub fn sweep_expired(trash_dir: &Path, retention_secs: i64) -> Result<()> {
         if is_marked_for_recovery(&entry_dir) {
             continue;
         }
-        let meta_path = entry_dir.join("meta.json");
-        let expired = match fs::read(&meta_path) {
-            Ok(b) => match serde_json::from_slice::<Meta>(&b) {
-                Ok(m) => m.deleted_at <= cutoff,
-                // Corrupt meta -> treat as junk and reclaim.
-                Err(_) => true,
-            },
-            // Missing meta -> half-written entry. Reclaim.
-            Err(_) => true,
-        };
-        if expired {
-            let _ = fs::remove_dir_all(&entry_dir);
+        // A delete in flight has no meta.json until its payload is in
+        // place; its delete, or the replay at the next open, owns it.
+        if is_in_flight(&entry_dir) {
+            continue;
+        }
+        match read_meta(&entry_dir) {
+            Some(meta) => {
+                if meta.deleted_at <= cutoff {
+                    let _ = fs::remove_dir_all(&entry_dir);
+                }
+            }
+            // Missing or corrupt meta: a half-written entry, reclaimed, unless
+            // a second look under the lock a delete holds while its entry is
+            // born finds that entry's intent, a marker, or a meta.json by then.
+            None => {
+                let _births = hold_entry_births(trash_dir);
+                if !is_in_flight(&entry_dir)
+                    && !is_marked_for_recovery(&entry_dir)
+                    && read_meta(&entry_dir).is_none()
+                {
+                    let _ = fs::remove_dir_all(&entry_dir);
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// The entry's `meta.json`, when it reads and parses.
+fn read_meta(entry_dir: &Path) -> Option<Meta> {
+    let raw = fs::read(entry_dir.join("meta.json")).ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 /// Hoist complete entries out of a nested bucket (`trash_dir/<bucket>/<id>`)
@@ -427,6 +656,347 @@ pub(crate) fn hoist_nested_entries(trash_dir: &Path, bucket: &str) -> Result<()>
     Ok(())
 }
 
+/// Folder of a workspace's metadata root, `trash-staging/`, that holds a
+/// cross-device delete's copy under `<id>/` while it is made: beside the
+/// trash rather than in it, so no sweep reads it as an entry.
+pub(crate) const STAGING_DIR: &str = "trash-staging";
+
+/// The staging folder ([`STAGING_DIR`]) of the workspace whose metadata root
+/// is `metadata_root`.
+pub(crate) fn staging_root(metadata_root: &Path) -> PathBuf {
+    metadata_root.join(STAGING_DIR)
+}
+
+/// What [`replay_intents`] did with one entry whose delete was in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplayOutcome {
+    /// Nothing of the source had moved: the entry and its staging folder
+    /// are removed.
+    Discarded { id: String },
+    /// An empty folder under the hidden name beside a source still at its
+    /// name, a device probe the process did not live to remove, is removed,
+    /// then the entry and its staging folder.
+    ProbeRemoved { id: String },
+    /// The source was under the hidden name: it is back at `path`, its own
+    /// path or the first free name beside it, and the entry and its staging
+    /// folder are removed.
+    Returned { id: String, path: String },
+    /// The source was in the entry: the entry is an ordinary trash entry now.
+    Finished { id: String },
+    /// Left as it was, for the reason given, which is logged.
+    Left { id: String, reason: String },
+}
+
+/// Finish or undo, at open, every delete the process did not live through:
+/// each entry of `trash_dir` that still holds its `INTENT_FILE`. Called with
+/// the workspace's writer lock held and before anything else reads the
+/// trash. User-tree entries move only through `root`, the workspace root's
+/// capability, in the folder that holds the source's name; `staging_root`
+/// is the workspace's [`staging_root`].
+///
+/// With P the entry's `payload`, M its `meta.json` and T an entry under the
+/// hidden name beside the source, the tests run in this order:
+///
+/// - An intent that cannot be read, names another entry, or names a path
+///   that is not a workspace path: the entry is left, logged.
+/// - P, looked at in the entry alone: the source moved into the entry. When
+///   M is missing or does not parse, it is written again from the intent's
+///   path and the payload, `is_dir` from its `lstat` and `size` from
+///   [`dir_size`] or its length (this walk of a payload runs only here, at
+///   open, for a delete that was interrupted); one that cannot be written
+///   leaves the entry, logged. Then the marker goes; one that cannot leaves
+///   the intent too, so the next open sees the entry again. Then any T gets a
+///   visible name, the source's own or the first free one beside it
+///   ([`settle_hidden`]), and the intent goes. For a delete on one device
+///   none of this needs the source's folder: where that folder or T cannot
+///   be reached, it is logged and the intent goes all the same. For a
+///   cross-device delete T is its original, which is not checked against
+///   its copy here and is never deleted: where it cannot be given a visible
+///   name, the entry is left with its intent, logged.
+/// - No P: nothing of the source is in the entry, whatever M says. A root
+///   that is not available, or a source whose folder cannot be opened,
+///   leaves the entry, logged.
+///   - No T: nothing moved; the entry is discarded.
+///   - T an empty folder and the source's name taken: the device probe of a
+///     planned delete, removed by a nonrecursive `rmdir`; then the entry is
+///     discarded.
+///   - T otherwise: T goes back to the source's name by a rename that refuses
+///     an existing one, else to the first free name beside it
+///     ([`move_to_free_name`]); then the entry is discarded. Neither works:
+///     everything is left, logged.
+///
+/// An entry is discarded, with its folder under `staging_root`, only while
+/// it holds nothing but its intent, its marker and an empty `probe` folder
+/// ([`is_reservation_only`]); anything else in it (a `payload`, a `meta.json`
+/// with no payload, a private name the no-replace fallback left) is kept with
+/// the intent, and the entry is left, logged.
+///
+/// Then each folder of `staging_root` whose entry holds no intent is
+/// removed. Nothing here fails an open: every refusal is logged and named
+/// in the answer, one outcome per entry with an intent.
+pub(crate) fn replay_intents(
+    trash_dir: &Path,
+    staging_root: &Path,
+    root: &RootedFs,
+) -> Vec<ReplayOutcome> {
+    let mut outcomes = Vec::new();
+    if let Ok(entries) = fs::read_dir(trash_dir) {
+        for entry in entries.flatten() {
+            let entry_dir = entry.path();
+            if !is_in_flight(&entry_dir) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let outcome = replay_one(&entry_dir, &id, staging_root, root);
+            match &outcome {
+                ReplayOutcome::Left { id, reason } => {
+                    tracing::warn!(%id, %reason, "trash: an interrupted delete was left as it was");
+                }
+                outcome => tracing::info!(?outcome, "trash: replayed an interrupted delete"),
+            }
+            outcomes.push(outcome);
+        }
+    }
+    if let Ok(staged) = fs::read_dir(staging_root) {
+        for stage in staged.flatten() {
+            let intent = trash_dir.join(stage.file_name()).join(INTENT_FILE);
+            if fs::symlink_metadata(&intent).is_ok() {
+                continue;
+            }
+            if let Err(error) = fs::remove_dir_all(stage.path()) {
+                tracing::warn!(
+                    stage = %stage.path().display(),
+                    %error,
+                    "trash: could not remove a staging folder with no delete in flight"
+                );
+            }
+        }
+    }
+    outcomes
+}
+
+/// [`replay_intents`] for the entry `entry_dir`, whose id is `id`.
+fn replay_one(entry_dir: &Path, id: &str, staging_root: &Path, root: &RootedFs) -> ReplayOutcome {
+    let left = |reason: String| ReplayOutcome::Left {
+        id: id.to_string(),
+        reason,
+    };
+    let intent = match read_intent(entry_dir) {
+        Ok(Some(intent)) => intent,
+        Ok(None) => return left("its delete intent is gone".into()),
+        Err(error) => return left(format!("its delete intent cannot be read: {error}")),
+    };
+    // The hidden name is only ever this entry's own: an intent that names
+    // any other is not acted on.
+    if intent.trash_id != id || intent.tombstone != format!("{TOMBSTONE_PREFIX}{id}") {
+        return left("its delete intent names another entry".into());
+    }
+    let rel_path = match root.rel(&intent.source_path) {
+        Ok(rel_path) => rel_path,
+        Err(error) => return left(format!("its source is not a workspace path: {error}")),
+    };
+    let tombstone = Path::new(&intent.tombstone);
+    match is_present(fs::symlink_metadata(entry_dir.join(PAYLOAD)).map(drop)) {
+        Ok(true) => return finish_moved(entry_dir, id, &intent, root, &rel_path),
+        Ok(false) => {}
+        Err(error) => return left(format!("its payload cannot be looked at: {error}")),
+    }
+
+    if let Err(error) = root.ensure_root_available() {
+        return left(format!("the workspace root is not available: {error}"));
+    }
+    let (parent, leaf) = match root.removal_parent(&rel_path) {
+        Ok(found) => found,
+        Err(error) => return left(format!("the source's folder cannot be opened: {error}")),
+    };
+    let has_tombstone = match is_present(parent.symlink_metadata(tombstone).map(drop)) {
+        Ok(has_tombstone) => has_tombstone,
+        Err(error) => return left(format!("its hidden name cannot be looked at: {error}")),
+    };
+    let discard = |outcome: ReplayOutcome| match discard_entry(entry_dir, staging_root, id) {
+        Ok(true) => outcome,
+        Ok(false) => left(format!(
+            "the entry holds more than its reservation, kept after: {outcome:?}"
+        )),
+        Err(error) => left(format!("the entry cannot be removed: {error}")),
+    };
+    if !has_tombstone {
+        return discard(ReplayOutcome::Discarded { id: id.to_string() });
+    }
+    if parent.symlink_metadata(leaf).is_ok() && parent.remove_dir(tombstone).is_ok() {
+        return discard(ReplayOutcome::ProbeRemoved { id: id.to_string() });
+    }
+    match move_to_free_name(&parent, tombstone, &parent, leaf) {
+        Ok(placed) => {
+            let path = placed_path(&rel_path, &placed);
+            discard(ReplayOutcome::Returned {
+                id: id.to_string(),
+                path,
+            })
+        }
+        Err(error) => left(format!("its source cannot leave the hidden name: {error}")),
+    }
+}
+
+/// The part of [`replay_one`] for an entry the source moved into: its
+/// `meta.json` written again when missing or unreadable, the marker removed,
+/// any entry left under the hidden name given a visible name, and the intent
+/// removed last.
+fn finish_moved(
+    entry_dir: &Path,
+    id: &str,
+    intent: &DeleteIntent,
+    root: &RootedFs,
+    rel_path: &Path,
+) -> ReplayOutcome {
+    let left = |reason: String| ReplayOutcome::Left {
+        id: id.to_string(),
+        reason,
+    };
+    if read_meta(entry_dir).is_none() {
+        let payload = entry_dir.join(PAYLOAD);
+        let (is_dir, size) = match fs::symlink_metadata(&payload) {
+            Ok(meta) if meta.is_dir() => (true, dir_size(&payload).unwrap_or(0)),
+            Ok(meta) => (false, meta.len()),
+            Err(error) => return left(format!("its payload cannot be read: {error}")),
+        };
+        if let Err(error) = write_meta(entry_dir, &intent.source_path, size, is_dir) {
+            return left(format!("its meta.json cannot be written: {error}"));
+        }
+    }
+    // The marker goes before the intent: an entry that keeps its marker keeps
+    // its intent too, so the next open comes back to it.
+    if let Err(error) = clear_marker(entry_dir) {
+        return left(format!("its marker cannot be removed: {error}"));
+    }
+    let settled = settle_hidden(root, rel_path, Path::new(&intent.tombstone));
+    if intent.mode == IntentMode::CrossDevice {
+        if let Err(error) = settled {
+            return left(format!(
+                "its original cannot leave the hidden name: {error}"
+            ));
+        }
+    } else if let Err(error) = settled {
+        tracing::warn!(
+            %id,
+            %error,
+            "trash: an entry under the hidden name beside a finished delete was left there"
+        );
+    }
+    match clear_intent(entry_dir) {
+        Ok(()) => ReplayOutcome::Finished { id: id.to_string() },
+        Err(error) => left(format!("its delete intent cannot be removed: {error}")),
+    }
+}
+
+/// Give whatever is under the hidden name `tombstone` beside the source at
+/// `rel_path` a visible name, the source's own or the first free one beside
+/// it, so nothing of the user's stays hidden; nothing under it is answered
+/// `Ok` as well. Nothing is compared or removed. For a cross-device delete
+/// that is its original; for a delete on one device, which moved its source
+/// whole, it is an entry something else put there.
+fn settle_hidden(root: &RootedFs, rel_path: &Path, tombstone: &Path) -> Result<()> {
+    root.ensure_root_available()?;
+    let (parent, leaf) = root.removal_parent(rel_path)?;
+    match parent.symlink_metadata(tombstone) {
+        Ok(_) => move_to_free_name(&parent, tombstone, &parent, leaf)
+            .map(drop)
+            .map_err(|error| ChanError::Io(error.to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ChanError::Io(error.to_string())),
+    }
+}
+
+/// Whether a look found its entry: `NotFound` is `false`, and any other
+/// error is answered.
+fn is_present(looked: io::Result<()>) -> io::Result<bool> {
+    match looked {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The workspace path `placed` names for the source at `rel_path`.
+fn placed_path(rel_path: &Path, placed: &FreeName) -> String {
+    match placed {
+        FreeName::AtName => fs_ops::rel_path_text(rel_path),
+        FreeName::Beside(leaf) => fs_ops::rel_path_text(&rel_path.with_file_name(leaf)),
+    }
+}
+
+/// Discard the entry `entry_dir` of a delete whose source never moved into
+/// it, and its folder `staging_root/<id>`, only while the entry holds
+/// nothing but what its reservation put there ([`is_reservation_only`]):
+/// `Ok(false)`, with nothing removed, when it holds anything else.
+fn discard_entry(entry_dir: &Path, staging_root: &Path, id: &str) -> io::Result<bool> {
+    if !is_reservation_only(entry_dir)? {
+        return Ok(false);
+    }
+    match fs::remove_dir_all(staging_root.join(id)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    remove_reservation(entry_dir)?;
+    Ok(true)
+}
+
+/// Discard the entry `entry_dir` of a delete whose source never moved into
+/// it, only while it holds nothing but what its reservation put there
+/// ([`is_reservation_only`]): `Ok(false)`, with nothing removed, when it
+/// holds anything else. An entry already gone is `Ok(true)`.
+pub(crate) fn discard_reservation(entry_dir: &Path) -> io::Result<bool> {
+    if !is_reservation_only(entry_dir)? {
+        return Ok(false);
+    }
+    remove_reservation(entry_dir)?;
+    Ok(true)
+}
+
+/// Whether the entry `entry_dir` holds nothing but what a delete's
+/// reservation puts there before anything of its source moves: its
+/// `INTENT_FILE` and `RECOVERY_MARKER`, each a regular file, and an empty
+/// [`PROBE`] folder. A `payload`, a `meta.json`, or any other name, such as a
+/// private one the no-replace fallback leaves when it cannot finish putting a
+/// moved file back, may be the only copy of a user's file. An entry already
+/// gone holds nothing.
+fn is_reservation_only(entry_dir: &Path) -> io::Result<bool> {
+    let children = match fs::read_dir(entry_dir) {
+        Ok(children) => children,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    for child in children {
+        let child = child?;
+        let kind = child.file_type()?;
+        let ours = match child.file_name().to_str() {
+            Some(INTENT_FILE | RECOVERY_MARKER) => kind.is_file(),
+            Some(PROBE) => kind.is_dir() && fs::read_dir(child.path())?.next().is_none(),
+            _ => false,
+        };
+        if !ours {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Remove what [`is_reservation_only`] allows, each by its own name, and
+/// then the entry by `rmdir`, so anything put there since the look stays,
+/// in the entry, and fails the `rmdir`.
+fn remove_reservation(entry_dir: &Path) -> io::Result<()> {
+    match fs::remove_dir(entry_dir.join(PROBE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    remove_if_present(&entry_dir.join(INTENT_FILE))?;
+    remove_if_present(&entry_dir.join(RECOVERY_MARKER))?;
+    match fs::remove_dir(entry_dir) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// True for an entry whose payload is the only surviving copy of a file.
 /// Neither the sweep nor an "empty trash" may delete it; see
 /// `RECOVERY_MARKER`.
@@ -454,9 +1024,106 @@ fn mark_for_recovery(entry_dir: &Path, src_abs: &Path) {
     }
 }
 
-fn write_meta(entry_dir: &Path, original_rel: &str, size: u64, is_dir: bool) -> Result<()> {
+/// True for an entry whose delete is still in flight: its `INTENT_FILE`
+/// exists (looked at without following a link). Only a successful look
+/// counts; an entry whose intent cannot be looked at is treated as an
+/// ordinary entry, whose own reads then fail the same way.
+fn is_in_flight(entry_dir: &Path) -> bool {
+    fs::symlink_metadata(entry_dir.join(INTENT_FILE)).is_ok()
+}
+
+/// Write `intent` to `entry_dir`'s `INTENT_FILE` as pretty JSON, through
+/// `fs_ops::atomic_write`: a synced temporary renamed over any earlier
+/// intent, then, on Unix, the entry folder synced, so a reader sees the old
+/// record or the new one, never part of either.
+pub(crate) fn write_intent(entry_dir: &Path, intent: &DeleteIntent) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(intent).map_err(|e| ChanError::Io(e.to_string()))?;
+    fs_ops::atomic_write(&entry_dir.join(INTENT_FILE), &bytes)
+}
+
+/// Read `entry_dir`'s `INTENT_FILE`: `None` when there is none. An intent
+/// that is present but cannot be read, does not parse, or carries a
+/// `version` other than [`INTENT_VERSION`] is an error (`TrashCorrupt`
+/// naming the entry for the last two), for the caller to log and leave the
+/// entry alone: it is never a reason to delete anything.
+pub(crate) fn read_intent(entry_dir: &Path) -> Result<Option<DeleteIntent>> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let raw = match fs::read(entry_dir.join(INTENT_FILE)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let corrupt = |message: String| ChanError::TrashCorrupt {
+        id: entry_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        message,
+    };
+    // The version is read on its own first, so a layout this build does
+    // not know is refused by its number rather than by whichever field it
+    // happens to lack.
+    let version = serde_json::from_slice::<Version>(&raw)
+        .map_err(|e| corrupt(format!("delete intent decode: {e}")))?
+        .version;
+    if version != INTENT_VERSION {
+        return Err(corrupt(format!("unknown delete intent version {version}")));
+    }
+    serde_json::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| corrupt(format!("delete intent decode: {e}")))
+}
+
+/// Write `RECOVERY_MARKER` into the entry of a delete in flight, saying
+/// that chan was moving `source_rel` to the trash and that the `payload`
+/// beside it, when there is one, may be the only copy. The marker keeps the
+/// entry from any sweep or empty that does not know the intent, so it is
+/// written durably, as the intent is, and a failure is returned rather than
+/// logged: the caller refuses the delete instead of going on with an entry
+/// nothing protects.
+pub(crate) fn mark_in_flight(entry_dir: &Path, source_rel: &str) -> Result<()> {
+    let body = format!(
+        "chan was moving this path to the trash.\nThe `payload` next to this \
+         file, when there is one, may be the only copy.\nIt came from: \
+         {source_rel}\n"
+    );
+    fs_ops::atomic_write(&entry_dir.join(RECOVERY_MARKER), body.as_bytes())
+}
+
+/// Remove `entry_dir`'s `RECOVERY_MARKER`; one already gone is fine.
+pub(crate) fn clear_marker(entry_dir: &Path) -> io::Result<()> {
+    remove_if_present(&entry_dir.join(RECOVERY_MARKER))
+}
+
+/// Remove `entry_dir`'s `INTENT_FILE`, handing the entry back to the
+/// ordinary trash operations; one already gone is fine.
+pub(crate) fn clear_intent(entry_dir: &Path) -> io::Result<()> {
+    remove_if_present(&entry_dir.join(INTENT_FILE))
+}
+
+/// Remove `entry_dir`'s `meta.json`; one already gone is fine.
+pub(crate) fn clear_meta(entry_dir: &Path) -> io::Result<()> {
+    remove_if_present(&entry_dir.join("meta.json"))
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+pub(crate) fn write_meta(
+    entry_dir: &Path,
+    original_rel: &str,
+    size: u64,
+    is_dir: bool,
+) -> Result<()> {
     #[cfg(test)]
-    record_test_meta_write(entry_dir)?;
+    let fail_after = record_test_meta_write(entry_dir)?;
     let meta = Meta {
         original_path: original_rel.to_string(),
         deleted_at: now_secs(),
@@ -464,7 +1131,14 @@ fn write_meta(entry_dir: &Path, original_rel: &str, size: u64, is_dir: bool) -> 
         size,
     };
     let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| ChanError::Io(e.to_string()))?;
-    fs_ops::atomic_write(&entry_dir.join("meta.json"), &bytes)
+    fs_ops::atomic_write(&entry_dir.join("meta.json"), &bytes)?;
+    #[cfg(test)]
+    if fail_after {
+        return Err(ChanError::Io(
+            "injected failure after meta.json landed".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn allocate_id(trash_dir: &Path) -> Result<String> {
@@ -485,6 +1159,73 @@ fn allocate_id(trash_dir: &Path) -> Result<String> {
     Ok(id)
 }
 
+/// Make a new, empty entry directory under `trash_dir` (created first if
+/// missing) and answer its id and path. The id comes from `allocate_id`,
+/// and the directory is taken by an exclusive `create_dir`: when another
+/// removal took the same name between the two, as two removals in the same
+/// nanosecond can, a fresh id is tried, up to `RESERVE_ATTEMPTS` times, and
+/// the last `AlreadyExists` is the answer after that. Any other failure to
+/// make the directory is answered at once.
+pub(crate) fn reserve_entry(trash_dir: &Path) -> Result<(String, PathBuf)> {
+    fs::create_dir_all(trash_dir)?;
+    let mut taken = None;
+    for _ in 0..RESERVE_ATTEMPTS {
+        let id = allocate_id(trash_dir)?;
+        let entry_dir = trash_dir.join(&id);
+        #[cfg(test)]
+        reserve_collisions::before_create(trash_dir, &entry_dir);
+        match fs::create_dir(&entry_dir) {
+            Ok(()) => return Ok((id, entry_dir)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = Some(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(taken
+        .expect("every failed attempt records its AlreadyExists")
+        .into())
+}
+
+/// Collisions forced between `allocate_id` and the `create_dir` that takes
+/// the id, the window another removal can win. Keyed by trash dir so
+/// parallel tests do not see each other's; each forced collision makes the
+/// chosen entry directory, with a file in it, just before
+/// [`reserve_entry`] makes it.
+#[cfg(test)]
+pub(crate) mod reserve_collisions {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static PENDING: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+    }
+
+    /// Make the next `count` ids [`super::reserve_entry`] picks under
+    /// `trash_dir` already taken when it tries to make them.
+    pub(crate) fn force(trash_dir: &Path, count: usize) {
+        PENDING.with(|pending| {
+            pending.borrow_mut().insert(trash_dir.to_path_buf(), count);
+        });
+    }
+
+    pub(super) fn before_create(trash_dir: &Path, entry_dir: &Path) {
+        let collide = PENDING.with(|pending| {
+            let mut pending = pending.borrow_mut();
+            match pending.get_mut(trash_dir) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        });
+        if collide {
+            std::fs::create_dir(entry_dir).unwrap();
+            std::fs::write(entry_dir.join("theirs"), b"another removal").unwrap();
+        }
+    }
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -493,6 +1234,8 @@ fn now_secs() -> i64 {
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(test)]
+    tree_walks::record(src);
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -513,6 +1256,8 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn dir_size(path: &Path) -> Result<u64> {
+    #[cfg(test)]
+    tree_walks::record(path);
     let mut total = 0u64;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -538,6 +1283,37 @@ fn dir_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Counts of the trash's own tree walks, [`dir_size`] and [`copy_dir`], by
+/// the folder each call starts from, recursive calls included, so a test can
+/// show that an operation walked no tree of its workspace or its trash.
+#[cfg(test)]
+pub(crate) mod tree_walks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    static WALKS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn record(start: &Path) {
+        *WALKS
+            .lock()
+            .unwrap()
+            .entry(start.to_path_buf())
+            .or_default() += 1;
+    }
+
+    /// How many walks started at `dir` or under it.
+    pub(crate) fn under(dir: &Path) -> usize {
+        WALKS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(start, _)| start.starts_with(dir))
+            .map(|(_, count)| count)
+            .sum()
+    }
+}
+
 /// Fault injection for the one step of the rename lane that can fail
 /// after the user's content has already left the workspace. Keyed by
 /// trash dir so parallel tests do not see each other's injections; the
@@ -550,6 +1326,9 @@ struct TestMetaProbe {
     /// non-empty directory, so the undo rename cannot put the payload
     /// back and the recovery marker lane runs instead.
     block_undo_at: Option<std::path::PathBuf>,
+    /// When set, the write lands first and the failure is answered after
+    /// it, as a write whose closing directory sync fails would answer.
+    after_landing: bool,
 }
 
 #[cfg(test)]
@@ -559,23 +1338,28 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// The injected failure for this meta.json write, if one is due: an error
+/// before the write, or `Ok(true)` for one the write answers after landing.
 #[cfg(test)]
-fn record_test_meta_write(entry_dir: &Path) -> Result<()> {
+fn record_test_meta_write(entry_dir: &Path) -> Result<bool> {
     let trash_dir = entry_dir.parent().unwrap_or(entry_dir).to_path_buf();
-    let blocker = TEST_META_PROBES.with(|probes| {
+    let due = TEST_META_PROBES.with(|probes| {
         let mut probes = probes.borrow_mut();
         let probe = probes.get_mut(&trash_dir)?;
         if !probe.fail_next {
             return None;
         }
         probe.fail_next = false;
-        Some(probe.block_undo_at.take())
+        Some((probe.block_undo_at.take(), probe.after_landing))
     });
-    let Some(blocker) = blocker else {
-        return Ok(());
+    let Some((blocker, after_landing)) = due else {
+        return Ok(false);
     };
     if let Some(path) = blocker {
         fs::create_dir_all(path.join("occupied")).unwrap();
+    }
+    if after_landing {
+        return Ok(true);
     }
     Err(ChanError::Io("injected meta.json write failure".into()))
 }
@@ -588,6 +1372,26 @@ pub(crate) fn inject_test_meta_write_failure(trash_dir: &Path, block_undo_at: Op
             TestMetaProbe {
                 fail_next: true,
                 block_undo_at: block_undo_at.map(Path::to_path_buf),
+                after_landing: false,
+            },
+        );
+    });
+}
+
+/// [`inject_test_meta_write_failure`] for a write that lands its meta.json
+/// and then answers the failure.
+#[cfg(all(test, unix))]
+pub(crate) fn inject_test_meta_failure_after_landing(
+    trash_dir: &Path,
+    block_undo_at: Option<&Path>,
+) {
+    TEST_META_PROBES.with(|probes| {
+        probes.borrow_mut().insert(
+            trash_dir.to_path_buf(),
+            TestMetaProbe {
+                fail_next: true,
+                block_undo_at: block_undo_at.map(Path::to_path_buf),
+                after_landing: true,
             },
         );
     });
@@ -1017,5 +1821,494 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ChanError::TrashEntryNotFound(_)));
+    }
+
+    /// Every file below `dir` with its bytes, by path relative to `dir`, so
+    /// a test can tell an entry was left exactly as it was.
+    fn files_below(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let rel = path
+                        .strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn intent_for(trash_id: &str, source_path: &str, mode: IntentMode) -> DeleteIntent {
+        DeleteIntent {
+            version: INTENT_VERSION,
+            source_path: source_path.to_string(),
+            tombstone: format!("{TOMBSTONE_PREFIX}{trash_id}"),
+            trash_id: trash_id.to_string(),
+            mode,
+            created_at: now_secs(),
+        }
+    }
+
+    /// What an in-flight entry holds besides its intent.
+    struct InFlight {
+        marker: bool,
+        payload: bool,
+        meta_deleted_at: Option<i64>,
+    }
+
+    /// An entry whose delete is in flight for `source_rel`: an intent, plus
+    /// what `with` asks for. Without the marker, nothing but the intent
+    /// keeps the entry from the operations that reclaim or show it.
+    fn in_flight_entry(trash: &Path, source_rel: &str, with: InFlight) -> (String, PathBuf) {
+        let (id, entry_dir) = reserve_entry(trash).unwrap();
+        let mut intent = intent_for(&id, source_rel, IntentMode::SameDevice);
+        intent.created_at = now_secs() - TRASH_RETENTION_SECS - 1;
+        write_intent(&entry_dir, &intent).unwrap();
+        if with.marker {
+            mark_in_flight(&entry_dir, source_rel).unwrap();
+        }
+        if with.payload {
+            std::fs::write(entry_dir.join("payload"), b"in flight").unwrap();
+        }
+        if let Some(deleted_at) = with.meta_deleted_at {
+            let meta = Meta {
+                original_path: source_rel.to_string(),
+                deleted_at,
+                is_dir: false,
+                size: 9,
+            };
+            std::fs::write(
+                entry_dir.join("meta.json"),
+                serde_json::to_vec_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+        (id, entry_dir)
+    }
+
+    fn ordinary_entry(workspace: &Path, trash: &Path, name: &str) -> String {
+        let src = workspace.join(name);
+        std::fs::write(&src, b"ordinary").unwrap();
+        move_into(trash, &src, name, false).unwrap();
+        list(trash)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.original_path == name)
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn reserve_entry_takes_a_fresh_id_when_another_removal_took_its_first() {
+        let (_t, trash) = ts();
+        std::fs::create_dir_all(&trash).unwrap();
+        reserve_collisions::force(&trash, 3);
+
+        let (id, entry_dir) = reserve_entry(&trash).unwrap();
+
+        assert_eq!(entry_dir, trash.join(&id));
+        assert_eq!(
+            std::fs::read_dir(&entry_dir).unwrap().count(),
+            0,
+            "a fresh, empty entry"
+        );
+        let taken: Vec<_> = entry_dirs(&trash)
+            .into_iter()
+            .filter(|dir| *dir != entry_dir)
+            .collect();
+        assert_eq!(taken.len(), 3, "trash holds {:?}", entry_dirs(&trash));
+        for dir in taken {
+            assert_eq!(
+                std::fs::read(dir.join("theirs")).unwrap(),
+                b"another removal",
+                "another removal's entry left alone"
+            );
+        }
+    }
+
+    #[test]
+    fn reserve_entry_answers_already_exists_once_every_attempt_is_taken() {
+        let (_t, trash) = ts();
+        std::fs::create_dir_all(&trash).unwrap();
+        reserve_collisions::force(&trash, RESERVE_ATTEMPTS);
+
+        let error = reserve_entry(&trash).unwrap_err();
+
+        assert!(matches!(error, ChanError::Io(_)), "{error:?}");
+        assert_eq!(entry_dirs(&trash).len(), RESERVE_ATTEMPTS);
+    }
+
+    #[test]
+    fn move_into_round_trips_through_an_entry_taken_after_a_collision() {
+        let workspace = TempDir::new().unwrap();
+        let src = workspace.path().join("a.md");
+        std::fs::write(&src, b"hello").unwrap();
+        let (_t, trash) = ts();
+        std::fs::create_dir_all(&trash).unwrap();
+        reserve_collisions::force(&trash, 1);
+
+        move_into(&trash, &src, "a.md", false).unwrap();
+
+        let entries = list(&trash).unwrap();
+        assert_eq!(entries.len(), 1);
+        restore(
+            &trash,
+            workspace.path(),
+            &workspace.path().canonicalize().unwrap(),
+            &entries[0].id,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_delete_intent_round_trips_with_its_exact_keys() {
+        let (_t, trash) = ts();
+        let (id, entry_dir) = reserve_entry(&trash).unwrap();
+        assert_eq!(read_intent(&entry_dir).unwrap(), None, "no intent yet");
+        for (mode, spelled) in [
+            (IntentMode::SameDevice, "same_device"),
+            (IntentMode::CrossDevice, "cross_device"),
+        ] {
+            let intent = intent_for(&id, "notes/a b", mode);
+            write_intent(&entry_dir, &intent).unwrap();
+
+            let raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(entry_dir.join(INTENT_FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                raw,
+                serde_json::json!({
+                    "version": 1,
+                    "source_path": "notes/a b",
+                    "tombstone": format!(".chan-trash-del-{id}"),
+                    "trash_id": id,
+                    "mode": spelled,
+                    "created_at": intent.created_at,
+                })
+            );
+            assert_eq!(read_intent(&entry_dir).unwrap(), Some(intent));
+        }
+    }
+
+    #[test]
+    fn an_intent_that_is_not_version_one_reads_as_an_error() {
+        let (_t, trash) = ts();
+        let (id, entry_dir) = reserve_entry(&trash).unwrap();
+        let mut future =
+            serde_json::to_value(intent_for(&id, "a", IntentMode::SameDevice)).unwrap();
+        future["version"] = 2.into();
+        for raw in [
+            serde_json::to_vec(&future).unwrap(),
+            br#"{"version":2}"#.to_vec(),
+            b"{\"version\":1,".to_vec(),
+            br#"{"version":1,"source_path":"a"}"#.to_vec(),
+        ] {
+            std::fs::write(entry_dir.join(INTENT_FILE), &raw).unwrap();
+            let error = read_intent(&entry_dir).unwrap_err();
+            assert!(
+                matches!(&error, ChanError::TrashCorrupt { id: named, .. } if *named == id),
+                "{error:?} for {}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+        std::fs::write(
+            entry_dir.join(INTENT_FILE),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_intent(&entry_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown delete intent version 2"),
+            "refused by its number"
+        );
+        // Nothing read it as a reason to remove anything.
+        assert!(entry_dir.join(INTENT_FILE).exists());
+    }
+
+    #[test]
+    fn mark_in_flight_writes_the_marker_and_clearing_twice_is_fine() {
+        let (_t, trash) = ts();
+        let (_, entry_dir) = reserve_entry(&trash).unwrap();
+        write_intent(
+            &entry_dir,
+            &intent_for("x", "notes/a.md", IntentMode::SameDevice),
+        )
+        .unwrap();
+
+        mark_in_flight(&entry_dir, "notes/a.md").unwrap();
+
+        assert!(is_marked_for_recovery(&entry_dir));
+        let body = std::fs::read_to_string(entry_dir.join(RECOVERY_MARKER)).unwrap();
+        assert!(body.contains("moving this path to the trash"), "{body}");
+        assert!(body.contains("may be the only copy"), "{body}");
+        assert!(body.contains("It came from: notes/a.md"), "{body}");
+        for _ in 0..2 {
+            clear_marker(&entry_dir).unwrap();
+            clear_intent(&entry_dir).unwrap();
+        }
+        assert!(!is_marked_for_recovery(&entry_dir));
+        assert!(!is_in_flight(&entry_dir));
+        assert_eq!(std::fs::read_dir(&entry_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn mark_in_flight_returns_its_write_error() {
+        let tmp = TempDir::new().unwrap();
+        // A regular file where the entry's folder should be: no write under
+        // it can succeed, whoever runs the test.
+        let file = tmp.path().join("not-a-folder");
+        std::fs::write(&file, b"file").unwrap();
+        let entry_dir = file.join("entry");
+
+        assert!(mark_in_flight(&entry_dir, "a.md").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"file");
+    }
+
+    #[test]
+    fn the_sweep_keeps_an_entry_whose_delete_is_in_flight() {
+        let (_t, trash) = ts();
+        let expired = Some(now_secs() - TRASH_RETENTION_SECS - 1);
+        let (_, meta_less) = in_flight_entry(
+            &trash,
+            "a.md",
+            InFlight {
+                marker: false,
+                payload: true,
+                meta_deleted_at: None,
+            },
+        );
+        let (_, old_meta) = in_flight_entry(
+            &trash,
+            "b.md",
+            InFlight {
+                marker: false,
+                payload: true,
+                meta_deleted_at: expired,
+            },
+        );
+        let before = [files_below(&meta_less), files_below(&old_meta)];
+
+        sweep_expired(&trash, TRASH_RETENTION_SECS).unwrap();
+
+        assert_eq!(
+            [files_below(&meta_less), files_below(&old_meta)],
+            before,
+            "the sweep reached a delete in flight"
+        );
+    }
+
+    #[test]
+    fn the_listing_passes_by_an_entry_whose_delete_is_in_flight() {
+        let workspace = TempDir::new().unwrap();
+        let (_t, trash) = ts();
+        let ordinary = ordinary_entry(workspace.path(), &trash, "ordinary.md");
+        in_flight_entry(
+            &trash,
+            "flying.md",
+            InFlight {
+                marker: true,
+                payload: true,
+                meta_deleted_at: Some(now_secs()),
+            },
+        );
+
+        let ids: Vec<String> = list(&trash).unwrap().into_iter().map(|e| e.id).collect();
+
+        assert_eq!(ids, [ordinary]);
+    }
+
+    #[test]
+    fn restore_refuses_an_entry_whose_delete_is_in_flight() {
+        let workspace = TempDir::new().unwrap();
+        let (_t, trash) = ts();
+        let (id, entry_dir) = in_flight_entry(
+            &trash,
+            "flying.md",
+            InFlight {
+                marker: true,
+                payload: true,
+                meta_deleted_at: Some(now_secs()),
+            },
+        );
+        let before = files_below(&entry_dir);
+
+        let error = restore(
+            &trash,
+            workspace.path(),
+            &workspace.path().canonicalize().unwrap(),
+            &id,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, ChanError::TrashEntryNotFound(named) if *named == id),
+            "{error:?}"
+        );
+        assert_eq!(files_below(&entry_dir), before, "payload untouched");
+        assert!(!workspace.path().join("flying.md").exists());
+    }
+
+    #[test]
+    fn purge_one_refuses_an_entry_whose_delete_is_in_flight() {
+        let (_t, trash) = ts();
+        let (id, entry_dir) = in_flight_entry(
+            &trash,
+            "flying.md",
+            InFlight {
+                marker: true,
+                payload: true,
+                meta_deleted_at: None,
+            },
+        );
+        let before = files_below(&entry_dir);
+
+        let error = purge_one(&trash, &id).unwrap_err();
+
+        assert!(
+            matches!(&error, ChanError::TrashEntryNotFound(named) if *named == id),
+            "{error:?}"
+        );
+        assert_eq!(files_below(&entry_dir), before, "entry untouched");
+    }
+
+    #[test]
+    fn purge_all_passes_by_an_entry_whose_delete_is_in_flight() {
+        let workspace = TempDir::new().unwrap();
+        let (_t, trash) = ts();
+        let ordinary = ordinary_entry(workspace.path(), &trash, "ordinary.md");
+        // One carries the marker it is written with, one has lost it: the
+        // intent alone keeps either, and neither counts as kept for
+        // recovery.
+        let flying: Vec<PathBuf> = [true, false]
+            .into_iter()
+            .map(|marker| {
+                in_flight_entry(
+                    &trash,
+                    "flying.md",
+                    InFlight {
+                        marker,
+                        payload: true,
+                        meta_deleted_at: None,
+                    },
+                )
+                .1
+            })
+            .collect();
+        let before: Vec<_> = flying.iter().map(|dir| files_below(dir)).collect();
+
+        let report = purge_all(&trash).unwrap();
+
+        assert_eq!(
+            report,
+            TrashEmptyReport {
+                removed: 1,
+                kept_for_recovery: 0
+            }
+        );
+        assert!(!trash.join(&ordinary).exists(), "ordinary entry removed");
+        let after: Vec<_> = flying.iter().map(|dir| files_below(dir)).collect();
+        assert_eq!(after, before, "a delete in flight was reached");
+        // Nothing left to remove is not a failure either.
+        assert_eq!(purge_all(&trash).unwrap(), TrashEmptyReport::default());
+    }
+
+    /// A bare entry made while the test holds the lock of entry births, as a
+    /// reservation makes its entry, is still there after a sweep and an
+    /// empty trash that reach it from another thread meanwhile: each waits
+    /// for the lock, and looks again once the entry has its intent and
+    /// marker.
+    #[test]
+    fn an_entry_being_born_outlives_a_concurrent_sweep_and_empty() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for empty in [false, true] {
+            let (_t, trash) = ts();
+            std::fs::create_dir_all(&trash).unwrap();
+            let (events, event) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let births = hold_entry_births(&trash);
+                let _listening = birth_waits::listen(&trash, {
+                    let events = events.clone();
+                    move || {
+                        let _ = events.send("waited");
+                    }
+                });
+                let (_, entry_dir) = reserve_entry(&trash).unwrap();
+                std::fs::write(entry_dir.join(".chan-write-intent"), b"half").unwrap();
+                let events = events.clone();
+                let trash = &trash;
+                scope.spawn(move || {
+                    if empty {
+                        purge_all(trash).unwrap();
+                    } else {
+                        sweep_expired(trash, 0).unwrap();
+                    }
+                    let _ = events.send("done");
+                });
+
+                let first = event.recv_timeout(Duration::from_secs(30)).unwrap();
+                assert!(
+                    entry_dir.is_dir(),
+                    "empty {empty}: the bare entry was reclaimed"
+                );
+                assert_eq!(first, "waited", "empty {empty}");
+                write_intent(&entry_dir, &intent_for("x", "a.md", IntentMode::SameDevice)).unwrap();
+                mark_in_flight(&entry_dir, "a.md").unwrap();
+                drop(births);
+                assert_eq!(event.recv_timeout(Duration::from_secs(30)).unwrap(), "done");
+                assert!(is_in_flight(&entry_dir), "empty {empty}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_legacy_entry_without_an_intent_reads_as_before() {
+        let workspace = TempDir::new().unwrap();
+        let (_t, trash) = ts();
+        let kept = ordinary_entry(workspace.path(), &trash, "kept.md");
+        let expired = ordinary_entry(workspace.path(), &trash, "expired.md");
+        let meta_path = trash.join(&expired).join("meta.json");
+        let mut meta: Meta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta.deleted_at = now_secs() - TRASH_RETENTION_SECS - 1;
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        std::fs::create_dir_all(trash.join("half-written")).unwrap();
+        std::fs::write(trash.join("half-written/payload"), b"junk").unwrap();
+
+        let mut listed: Vec<String> = list(&trash).unwrap().into_iter().map(|e| e.id).collect();
+        listed.sort();
+        let mut both = vec![kept.clone(), expired.clone()];
+        both.sort();
+        assert_eq!(listed, both);
+
+        sweep_expired(&trash, TRASH_RETENTION_SECS).unwrap();
+
+        assert!(!trash.join(&expired).exists(), "expired entry swept");
+        assert!(
+            !trash.join("half-written").exists(),
+            "meta-less entry reclaimed"
+        );
+        restore(
+            &trash,
+            workspace.path(),
+            &workspace.path().canonicalize().unwrap(),
+            &kept,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(workspace.path().join("kept.md")).unwrap(),
+            b"ordinary"
+        );
     }
 }

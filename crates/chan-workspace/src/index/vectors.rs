@@ -236,14 +236,38 @@ impl VectorStore {
     }
 
     pub fn delete_file(&self, rel_path: &str) -> Result<(), VectorError> {
-        let path = file_for(&self.embeddings_dir, rel_path);
-        match unlink_shard(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        self.unlink_file(rel_path)?;
         self.entries.write().unwrap().remove(rel_path);
         Ok(())
+    }
+
+    /// [`delete_file`](Self::delete_file) that waits for the in-memory
+    /// entries only until `deadline` (see `paced_lock::write_until`), and
+    /// takes them before it unlinks the shard: `Ok(false)` once the
+    /// deadline has passed with them still held elsewhere, the shard and
+    /// its entry both left as they were, so a wait that gives up never
+    /// leaves search a hit whose shard is gone. `Ok(true)` once both are
+    /// gone.
+    pub(crate) fn delete_file_until(
+        &self,
+        rel_path: &str,
+        deadline: std::time::Instant,
+    ) -> Result<bool, VectorError> {
+        let Some(mut entries) = crate::paced_lock::write_until(&self.entries, deadline) else {
+            return Ok(false);
+        };
+        self.unlink_file(rel_path)?;
+        entries.remove(rel_path);
+        Ok(true)
+    }
+
+    /// Unlink `rel_path`'s shard; one already gone is fine.
+    fn unlink_file(&self, rel_path: &str) -> Result<(), VectorError> {
+        match unlink_shard(&file_for(&self.embeddings_dir, rel_path)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     #[cfg(test)]

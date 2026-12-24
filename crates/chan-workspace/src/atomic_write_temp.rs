@@ -416,6 +416,33 @@ mod tests {
         }
     }
 
+    /// The watcher's rename cookie keys on the atomic writer's own prefix
+    /// only: the trash's hidden name, reserved as it is, is not a write
+    /// temporary of either destination.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_write_cookie_ignores_the_trash_hidden_name() {
+        for name in [
+            ".chan-trash-del-1",
+            ".chan-trash-del-new-1",
+            ".chan-trash-del-",
+        ] {
+            assert!(fs_ops::is_atomic_write_temp_name(name), "reserved {name}");
+            assert!(
+                AtomicWriteDestination::from_temp_name(name).is_none(),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            AtomicWriteDestination::from_temp_name(".chan-write-new-1"),
+            Some(AtomicWriteDestination::Create)
+        ));
+        assert!(matches!(
+            AtomicWriteDestination::from_temp_name(".chan-write-1"),
+            Some(AtomicWriteDestination::Replace)
+        ));
+    }
+
     #[test]
     fn reserved_orphans_and_stage_subtrees_are_hard_excluded_despite_negation() {
         let (root, dir) = fixture();

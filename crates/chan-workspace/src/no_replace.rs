@@ -381,6 +381,26 @@ pub(crate) enum Refusal {
     Special,
 }
 
+impl Refusal {
+    /// The refusal as one `io::Error`: the error itself, else
+    /// `ErrorKind::Unsupported` for a filesystem with neither arm, or
+    /// `ErrorKind::InvalidInput` for a source that is not a regular file or a
+    /// directory.
+    pub(crate) fn into_io(self) -> io::Error {
+        match self {
+            Self::Io(error) => error,
+            Self::Unsupported => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this filesystem has neither a no-replace rename nor hard links",
+            ),
+            Self::Special => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the source is not a regular file or a directory",
+            ),
+        }
+    }
+}
+
 /// A move that did not complete.
 #[derive(Debug)]
 pub(crate) struct MoveError {
@@ -405,12 +425,28 @@ impl MoveError {
 /// `to` that exists. The entry itself is moved: a file another program has
 /// open keeps being that program's file under the new name.
 pub(crate) fn move_entry(dir: &Dir, from: &Path, to: &Path) -> Result<(), MoveError> {
-    let (from_parent, from_leaf) = split(dir, from).map_err(MoveError::untouched)?;
-    let (to_parent, to_leaf) = split(dir, to).map_err(MoveError::untouched)?;
+    move_between(dir, from, dir, to)
+}
+
+/// [`move_entry`] between two directory handles: the live entry `from`,
+/// relative to `from_dir`, renamed to `to`, relative to `to_dir`, refusing a
+/// `to` that exists, by the same arms. Both handles must be on one
+/// filesystem: otherwise the native call, and the fallback's link probe for
+/// a file or its rename for a directory, answer `ErrorKind::CrossesDevices`
+/// with the source untouched. A file the fallback left under a private name
+/// is named in [`MoveError::detached`] relative to `from_dir`.
+pub(crate) fn move_between(
+    from_dir: &Dir,
+    from: &Path,
+    to_dir: &Dir,
+    to: &Path,
+) -> Result<(), MoveError> {
+    let (from_parent, from_leaf) = split(from_dir, from).map_err(MoveError::untouched)?;
+    let (to_parent, to_leaf) = split(to_dir, to).map_err(MoveError::untouched)?;
     let ends = Ends {
-        from_dir: from_parent.as_ref().unwrap_or(dir),
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
         from_leaf,
-        to_dir: to_parent.as_ref().unwrap_or(dir),
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
         to_leaf,
     };
     match native_arm(&ends) {

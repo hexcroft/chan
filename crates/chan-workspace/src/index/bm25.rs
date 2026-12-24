@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tantivy::collector::TopDocs;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -123,8 +124,33 @@ impl Bm25Index {
     /// Erase every document for `rel_path`. Idempotent.
     pub fn delete_file(&self, rel_path: &str) -> Result<(), Bm25Error> {
         let writer = self.writer.lock().unwrap();
-        writer.delete_term(Term::from_field_text(self.fields.path, rel_path));
+        self.delete_with(&writer, rel_path);
         Ok(())
+    }
+
+    /// [`delete_file`](Self::delete_file) that waits for the writer only
+    /// until `deadline` (see `paced_lock::mutex_until`): `false`, with
+    /// nothing queued, once the deadline has passed with the writer still
+    /// held elsewhere.
+    pub(crate) fn delete_file_until(&self, rel_path: &str, deadline: Instant) -> bool {
+        let Some(writer) = crate::paced_lock::mutex_until(&self.writer, deadline) else {
+            return false;
+        };
+        self.delete_with(&writer, rel_path);
+        true
+    }
+
+    fn delete_with(&self, writer: &IndexWriter, rel_path: &str) {
+        writer.delete_term(Term::from_field_text(self.fields.path, rel_path));
+    }
+
+    /// Hold the writer until the guard is dropped, so a test can stand in
+    /// for a long write and watch a bounded wait give up.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn hold_writer_for_test(&self) -> std::sync::MutexGuard<'_, IndexWriter> {
+        self.writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Re-index a single file from its text. Deletes its previous chunks
@@ -179,6 +205,23 @@ impl Bm25Index {
     /// policy is async, which is wrong for our caller's expectations.
     pub fn commit(&self) -> Result<(), Bm25Error> {
         let mut writer = self.writer.lock().unwrap();
+        self.commit_with(&mut writer)
+    }
+
+    /// [`commit`](Self::commit) that waits for the writer only until
+    /// `deadline` (see `paced_lock::mutex_until`): `Ok(false)`, with nothing
+    /// committed, once the deadline has passed with the writer still held
+    /// elsewhere. Deletes already queued then land with the writer's next
+    /// commit, whoever makes it.
+    pub(crate) fn commit_until(&self, deadline: Instant) -> Result<bool, Bm25Error> {
+        let Some(mut writer) = crate::paced_lock::mutex_until(&self.writer, deadline) else {
+            return Ok(false);
+        };
+        self.commit_with(&mut writer)?;
+        Ok(true)
+    }
+
+    fn commit_with(&self, writer: &mut IndexWriter) -> Result<(), Bm25Error> {
         writer.commit()?;
         self.reader.reload()?;
         Ok(())

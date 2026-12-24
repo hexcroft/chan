@@ -42,6 +42,15 @@ pub use crate::rooted_fs::RenameDestination;
 mod listed_files;
 pub use listed_files::ListedFiles;
 
+#[path = "workspace_removal.rs"]
+mod removal;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use removal::removal_hooks;
+pub use removal::{
+    ForgetRemoved, Forgot, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan,
+    RemovalReservation,
+};
+
 /// Canonical editable-content threshold. It caps new `write_text` content,
 /// buffered editor opens, and incremental indexing; the server reports this
 /// same value as `max_editable_bytes` so those paths cannot disagree.
@@ -1828,6 +1837,11 @@ impl Workspace {
         let paths = ensure_workspace_metadata_dirs_in(chan_home, &entry.metadata_key)
             .map_err(|e| ChanError::io_with_context(e, "ensure workspace metadata dirs"))?;
         let lock = WorkspaceLock::acquire(&paths.lock, &fs.canonical_root())?;
+        // Finish or undo the deletes a previous process did not live
+        // through, before the hoist and the sweep below read the trash and
+        // before any watcher or index sees the tree. It logs what it cannot
+        // do and never fails the open.
+        let _ = trash::replay_intents(&paths.trash, &trash::staging_root(&paths.root), &fs);
         // Rescue draft discards an older release nested under a
         // `drafts/` bucket before the sweep below reads that bucket as
         // one meta-less junk entry and reclaims it wholesale. Must run
@@ -7728,6 +7742,10 @@ mod rebuild_skip_tests;
 mod listing_cap_tests;
 
 #[cfg(test)]
+#[path = "workspace_removal_tests.rs"]
+mod removal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::Library;
@@ -7741,6 +7759,63 @@ mod tests {
         lib.register_workspace(workspace_dir.path()).unwrap();
         let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
         (cfg, workspace_dir, workspace)
+    }
+
+    /// A folder being moved to the trash, under the trash's hidden name with
+    /// a file in it, and a file under that name are absent from the
+    /// workspace listing and from a copy of the folder holding them, whose
+    /// preflight does not read them as sources (on Unix, a link inside the
+    /// hidden folder is not refused); names beside the prefix are listed
+    /// and copied.
+    #[test]
+    fn the_trash_hidden_name_is_left_out_of_listing_and_copy() {
+        let (_cfg, root, workspace) = fixture();
+        let root = root.path();
+        std::fs::create_dir_all(root.join("notes/.chan-trash-del-1")).unwrap();
+        std::fs::write(root.join("notes/.chan-trash-del-1/inner.md"), "moving").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("inner.md", root.join("notes/.chan-trash-del-1/link.md"))
+            .unwrap();
+        std::fs::write(root.join("notes/.chan-trash-del-2"), "moving").unwrap();
+        std::fs::write(root.join("notes/.chan-trash-delx"), "user").unwrap();
+        std::fs::write(root.join("notes/chan-trash-del-1"), "user").unwrap();
+        std::fs::write(root.join(".chan-trash-del-3"), "moving").unwrap();
+
+        let mut listed: Vec<String> = workspace
+            .list("notes")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [".chan-trash-delx", "chan-trash-del-1"]);
+        assert!(
+            !workspace
+                .list("")
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name.starts_with(".chan-trash-del-")),
+            "the root listing shows the hidden name"
+        );
+
+        let copied = workspace.copy("notes", "copied").unwrap();
+
+        let mut created = copied.created;
+        created.sort();
+        assert_eq!(
+            created,
+            ["copied/.chan-trash-delx", "copied/chan-trash-del-1"]
+        );
+        let mut on_disk: Vec<String> = std::fs::read_dir(root.join("copied"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        on_disk.sort();
+        assert_eq!(on_disk, [".chan-trash-delx", "chan-trash-del-1"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes/.chan-trash-del-1/inner.md")).unwrap(),
+            "moving"
+        );
     }
 
     /// The editor's recovery store proves its root up to the chan home when

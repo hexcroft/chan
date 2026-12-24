@@ -371,6 +371,18 @@ impl Index {
         self.bm25.reader_generation()
     }
 
+    /// Visit each workspace-relative path the committed full-text index
+    /// holds, read from its reader with no writer lock taken, a path in
+    /// several segments once per segment: `Ok(false)` as soon as `cancelled`
+    /// answers yes, asked before each term.
+    pub(crate) fn visit_paths(
+        &self,
+        cancelled: impl Fn() -> bool,
+        visit: impl FnMut(&str),
+    ) -> Result<bool, IndexError> {
+        Ok(self.bm25.visit_paths(cancelled, visit)?)
+    }
+
     pub(crate) fn indexed_path_set(
         &self,
         cancelled: impl Fn() -> bool,
@@ -1231,6 +1243,56 @@ impl Index {
             self.bm25.commit()?;
         }
         Ok(())
+    }
+
+    /// [`forget_many`](Self::forget_many) whose every lock wait ends at
+    /// `deadline`: the vector entries, then the BM25 writer for each path,
+    /// in `forget_many`'s order, and the BM25 writer once more for the one
+    /// commit, each tried every 10 ms (see `paced_lock`) while another
+    /// thread, a reindex say, holds it. `Ok(false)` as soon as one wait
+    /// reaches the deadline, or, between two paths, once the deadline has
+    /// passed, so a long list does not run on past it. What was done by
+    /// then stays done: the paths already dropped from the vectors stay
+    /// dropped, and BM25 deletes already queued land with the writer's next
+    /// commit, whoever makes it; the rest wait for the next reindex.
+    /// `Ok(true)` once every path is dropped and the deletes are committed
+    /// (no commit for no paths).
+    pub(crate) fn forget_many_until<I, S>(
+        &self,
+        paths: I,
+        deadline: std::time::Instant,
+    ) -> Result<bool, IndexError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut any = false;
+        for p in paths {
+            if any && std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let p = p.as_ref();
+            if !self.vectors.delete_file_until(p, deadline)? {
+                return Ok(false);
+            }
+            if !self.bm25.delete_file_until(p, deadline) {
+                return Ok(false);
+            }
+            any = true;
+        }
+        if any && !self.bm25.commit_until(deadline)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Hold the BM25 writer until the guard is dropped, so a test can stand
+    /// in for a long write and watch a bounded wait give up.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn hold_bm25_writer_for_test(
+        &self,
+    ) -> std::sync::MutexGuard<'_, tantivy::IndexWriter> {
+        self.bm25.hold_writer_for_test()
     }
 
     /// Run a query.
@@ -2239,6 +2301,81 @@ mod tests {
             .unwrap()
             .hits
             .is_empty());
+    }
+
+    /// While another thread holds the BM25 writer (for 10 s at most, released
+    /// once the forget answers), a forget bounded by a 1 s deadline gives up
+    /// at the deadline, real wall clock, well before the holder would let
+    /// go, and the paths stay indexed; with the writer free the same forget
+    /// drops them and keeps the rest.
+    #[test]
+    fn forget_many_until_gives_up_at_its_deadline_while_the_bm25_writer_is_held() {
+        use std::time::{Duration, Instant};
+        let tmp = make_workspace();
+        std::fs::create_dir(tmp.path().join("gone")).unwrap();
+        for name in ["gone/a.md", "gone/b.md", "kept.md"] {
+            std::fs::write(tmp.path().join(name), format!("# {name}\nbody\n")).unwrap();
+        }
+        let idx = Index::open(tmp.path(), &idx_dir(&tmp)).unwrap();
+        idx.build_all(no_vectors(), &crate::progress::NoProgress, None)
+            .unwrap();
+        let before = idx.known_paths().unwrap();
+        assert_eq!(before, ["gone/a.md", "gone/b.md", "kept.md"]);
+        let gone = ["gone/a.md", "gone/b.md"];
+
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let released = released;
+                let guard = idx.hold_bm25_writer_for_test();
+                held_tx.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(10));
+                drop(guard);
+            });
+            held.recv().unwrap();
+            let start = Instant::now();
+            let forgot = idx
+                .forget_many_until(gone, start + Duration::from_secs(1))
+                .unwrap();
+            let waited = start.elapsed();
+            drop(release);
+            assert!(!forgot, "forgot while the writer was held");
+            assert!(
+                waited >= Duration::from_secs(1) && waited < Duration::from_secs(5),
+                "gave up after {waited:?}"
+            );
+            assert_eq!(idx.known_paths().unwrap(), before);
+        });
+
+        assert!(idx
+            .forget_many_until(gone, Instant::now() + Duration::from_secs(1))
+            .unwrap());
+        assert_eq!(idx.known_paths().unwrap(), ["kept.md"]);
+        assert!(idx
+            .forget_many_until(Vec::<String>::new(), Instant::now())
+            .unwrap());
+    }
+
+    /// With every lock free, a forget whose deadline has already passed drops
+    /// its first path, whose locks it takes at the first try, and gives up
+    /// before the next one, keeping what it did.
+    #[test]
+    fn forget_many_until_gives_up_between_paths_once_its_deadline_has_passed() {
+        use std::time::Instant;
+        let tmp = make_workspace();
+        for name in ["a.md", "b.md", "kept.md"] {
+            std::fs::write(tmp.path().join(name), format!("# {name}\nbody\n")).unwrap();
+        }
+        let idx = Index::open(tmp.path(), &idx_dir(&tmp)).unwrap();
+        idx.build_all(no_vectors(), &crate::progress::NoProgress, None)
+            .unwrap();
+        let deadline = Instant::now();
+
+        assert!(!idx.forget_many_until(["a.md", "b.md"], deadline).unwrap());
+
+        idx.bm25.commit().unwrap();
+        assert_eq!(idx.known_paths().unwrap(), ["b.md", "kept.md"]);
     }
 
     #[test]

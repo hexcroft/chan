@@ -3337,6 +3337,68 @@ impl RootedFs {
         .map_err(|error| map_cap_err(error, from_rel))
     }
 
+    /// The look a removal of `rel_path` plans from ([`RemovalLook`]), and the
+    /// folder that holds the source's name, opened as
+    /// [`removal_parent`](Self::removal_parent) opens it. The name is looked
+    /// at in that folder without following it: nothing there is `NotFound`
+    /// (`not found: <path>`), a symlink or a special file `SpecialFile`, and
+    /// another kind of entry taking the name between the look and the read of
+    /// its identity the write conflict with no time. The source is recorded
+    /// as [`copy_source`](Self::copy_source) records one, the folder by its
+    /// identity. Nothing is made.
+    pub(crate) fn look_removal(
+        &self,
+        rel_path: &std::path::Path,
+    ) -> Result<(RemovalLook, cap_std::fs::Dir)> {
+        use crate::file_identity::{dir_at, dir_node, file_at};
+
+        let (parent, leaf) = self.removal_parent(rel_path)?;
+        let meta = match parent.symlink_metadata(leaf) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ChanError::NotFound(format!(
+                    "not found: {}",
+                    fs_ops::rel_path_text(rel_path)
+                )));
+            }
+            Err(error) => return Err(map_cap_err(error, rel_path)),
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || !(file_type.is_dir() || file_type.is_file()) {
+            return Err(ChanError::SpecialFile {
+                kind: describe_cap_file_kind(&file_type).to_string(),
+                path: self.root_path.join(rel_path),
+            });
+        }
+        let source = if file_type.is_file() {
+            file_at(&parent, leaf).map(|file| file.map(SourceEntry::File))
+        } else {
+            dir_at(&parent, leaf).map(|node| node.map(SourceEntry::Folder))
+        }
+        .map_err(|error| map_cap_err(error, rel_path))?
+        .ok_or_else(copy_changed)?;
+        let folder = dir_node(&parent).map_err(|error| map_cap_err(error, rel_path))?;
+        Ok((
+            RemovalLook {
+                source,
+                parent: folder,
+            },
+            parent,
+        ))
+    }
+
+    /// The folder that holds the last name of `rel_path`, opened as
+    /// [`existing_folder`] opens a path's folder (the root for a top-level
+    /// name, a symlink inside the root to a directory followed, a folder
+    /// missing on the way `NotFound` naming it, nothing made), and that name.
+    pub(crate) fn removal_parent<'a>(
+        &self,
+        rel_path: &'a std::path::Path,
+    ) -> Result<(cap_std::fs::Dir, &'a std::ffi::OsStr)> {
+        let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
+        Ok((existing_folder(&self.dir(), rel_path)?, leaf))
+    }
+
     /// The commit of a checked rename once its checks are done, which
     /// [`rename_checked`](Self::rename_checked) and
     /// [`rename_planned`](Self::rename_planned) share. A destination found
@@ -4438,6 +4500,82 @@ pub(crate) fn beside_leaf(leaf: &std::ffi::OsStr, n: u32) -> std::ffi::OsString 
 /// that name in the instant before each try can exhaust them.
 const PUT_BACK_ATTEMPTS: usize = 16;
 
+/// How many names past the asked one [`move_to_free_name`] tries, as many as
+/// [`RootedFs::resolve_free_name`] looks at.
+const FREE_NAME_ATTEMPTS: u32 = 10_000;
+
+/// Where [`move_to_free_name`] put an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FreeName {
+    /// Under the name it was asked to take.
+    AtName,
+    /// Beside that name, which another entry had, under this leaf.
+    Beside(std::ffi::OsString),
+}
+
+/// Move the live entry `from`, relative to `from_dir`, to the name `leaf` in
+/// the folder `parent`, or, where another entry has that name, to the first
+/// free name beside it, named as [`RootedFs::resolve_free_name`] names one
+/// (`<stem> copy<ext>`, then `<stem> copy 2<ext>`, ...). Each name is tried
+/// by [`crate::no_replace::move_between`] itself rather than looked at first,
+/// so nothing at any name is replaced, a name taken in between is passed by,
+/// and a folder moves whole; after 10 000 taken names the answer is
+/// `ErrorKind::AlreadyExists`. Both handles must be on one filesystem. On an
+/// error the entry is still at `from`, except where the fallback took a file
+/// to a private name and could not give it `from` back, which is logged with
+/// that name and answered.
+pub(crate) fn move_to_free_name(
+    from_dir: &cap_std::fs::Dir,
+    from: &std::path::Path,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<FreeName> {
+    use std::io::{Error, ErrorKind};
+
+    for n in 0..=FREE_NAME_ATTEMPTS {
+        let name = if n == 0 {
+            leaf.to_os_string()
+        } else {
+            beside_leaf(leaf, n)
+        };
+        let crate::no_replace::MoveError { refusal, detached } =
+            match crate::no_replace::move_between(
+                from_dir,
+                from,
+                parent,
+                std::path::Path::new(&name),
+            ) {
+                Ok(()) if n == 0 => return Ok(FreeName::AtName),
+                Ok(()) => return Ok(FreeName::Beside(name)),
+                Err(error) => error,
+            };
+        let error = refusal.into_io();
+        if let Some(hidden) = detached {
+            if let Err(back) = crate::no_replace::publish_inode(from_dir, &hidden, from) {
+                tracing::error!(
+                    from = %from.display(),
+                    hidden = %hidden.display(),
+                    %error,
+                    %back,
+                    "an entry being given a free name was left under a private name"
+                );
+                return Err(Error::other(format!(
+                    "{} was left under the private name {} ({back})",
+                    from.display(),
+                    hidden.display()
+                )));
+            }
+        }
+        if error.kind() != ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "every name tried beside it was taken",
+    ))
+}
+
 /// Where [`RootedFs::put_back`] put an entry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PutBack {
@@ -4521,6 +4659,65 @@ impl RenameLook {
     /// Whether the two paths are the same path, which no rename moves.
     pub(crate) fn is_noop(&self) -> bool {
         self.same_path
+    }
+}
+
+/// What [`RootedFs::look_removal`] recorded of a removal's source: the
+/// source by its identity (a regular file with the marks a write moves, or a
+/// folder) and the folder that holds its name by its identity. It holds no
+/// handle.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemovalLook {
+    source: SourceEntry,
+    parent: crate::file_identity::NodeId,
+}
+
+impl RemovalLook {
+    /// Whether the source is a folder; it is a regular file otherwise.
+    pub(crate) fn is_folder(&self) -> bool {
+        matches!(self.source, SourceEntry::Folder(_))
+    }
+
+    /// The length of a regular file source as the look read it; 0 for a
+    /// folder.
+    pub(crate) fn file_len(&self) -> u64 {
+        match self.source {
+            SourceEntry::File(file) => file.len(),
+            SourceEntry::Folder(_) => 0,
+        }
+    }
+
+    /// The folder that holds the source's name.
+    pub(crate) fn parent(&self) -> crate::file_identity::NodeId {
+        self.parent
+    }
+
+    /// The source's own entry, which a write to a file does not change.
+    pub(crate) fn node(&self) -> crate::file_identity::NodeId {
+        match self.source {
+            SourceEntry::File(file) => file.node(),
+            SourceEntry::Folder(node) => node,
+        }
+    }
+
+    /// Whether `leaf` in `parent` still holds the source, by one look that
+    /// follows no final link: a folder the same folder, a file the same file
+    /// and still a regular file, whatever was written to it since. A name
+    /// that holds nothing or another entry does not.
+    pub(crate) fn holds(
+        &self,
+        parent: &cap_std::fs::Dir,
+        leaf: &std::ffi::OsStr,
+    ) -> std::io::Result<bool> {
+        use crate::file_identity::{dir_at, file_at};
+
+        match self.source {
+            SourceEntry::File(file) => present(file_at(parent, leaf))
+                .map(|now| now.flatten().is_some_and(|now| now.node() == file.node())),
+            SourceEntry::Folder(node) => {
+                present(dir_at(parent, leaf)).map(|now| now.flatten() == Some(node))
+            }
+        }
     }
 }
 
@@ -6991,6 +7188,48 @@ mod mutation_tests {
         );
     }
 
+    /// A copy of a folder holding the trash's hidden name, as a folder with
+    /// a file and as a file, leaves both out and copies the names beside
+    /// the prefix; on Unix the preflight does not read a link inside the
+    /// hidden folder as a copy source either.
+    #[test]
+    fn directory_copy_omits_the_trash_hidden_name() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1 << 20).unwrap();
+        fs::create_dir_all(root.path().join("source/.chan-trash-del-1/deeper")).unwrap();
+        fs::write(
+            root.path().join("source/.chan-trash-del-1/deeper/inner.md"),
+            b"moving",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("absent", root.path().join("source/.chan-trash-del-1/link"))
+            .unwrap();
+        fs::write(root.path().join("source/.chan-trash-del-2"), b"moving").unwrap();
+        for name in [".chan-trash-delx", "chan-trash-del-1"] {
+            fs::write(root.path().join("source").join(name), b"user").unwrap();
+        }
+        for skip_control_dirs in [false, true] {
+            rooted
+                .preflight_tree("source", skip_control_dirs)
+                .expect("a hidden folder is not a copy source");
+        }
+
+        let copied = rooted.copy("source", "target").unwrap();
+
+        let mut paths = copied.created;
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["target/.chan-trash-delx", "target/chan-trash-del-1"]
+        );
+        assert_eq!(fs::read_dir(root.path().join("target")).unwrap().count(), 2);
+        assert_eq!(
+            fs::read(root.path().join("source/.chan-trash-del-1/deeper/inner.md")).unwrap(),
+            b"moving"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn directory_copy_preflight_ignores_atomic_write_temporaries() {
@@ -9262,6 +9501,26 @@ mod listing_tests {
             names(&rooted, "sub", WORKSPACE),
             [".chan-note", ".chan-writer", "upload.bin"]
         );
+    }
+
+    /// A folder with the trash's hidden name (a folder being moved to the
+    /// trash) and a file with it are left out under both owners' policies;
+    /// names beside the prefix stay listed.
+    #[test]
+    fn a_listing_omits_the_trash_hidden_name() {
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1 << 20).unwrap();
+        fs::create_dir_all(root.path().join("sub/.chan-trash-del-1")).unwrap();
+        fs::write(root.path().join("sub/.chan-trash-del-1/inner.md"), "user").unwrap();
+        fs::write(root.path().join("sub/.chan-trash-del-2"), "user").unwrap();
+        fs::write(root.path().join("sub/.chan-trash-delx"), "user").unwrap();
+        fs::write(root.path().join("sub/chan-trash-del-1"), "user").unwrap();
+        for policy in [WORKSPACE, STANDALONE] {
+            assert_eq!(
+                names(&rooted, "sub", policy),
+                [".chan-trash-delx", "chan-trash-del-1"]
+            );
+        }
     }
 }
 
