@@ -96,12 +96,46 @@ pub(crate) struct DraftScan {
     primary: PathBuf,
     entries: Vec<DraftEntry>,
     private_marker: bool,
+    /// The lifetime ID the scan read from a workspace draft's marker.
+    id: Option<String>,
     /// Where a promotion retires the source before removing it; `None`
     /// removes it in place.
     retire_into: Option<PathBuf>,
 }
 
 impl DraftScan {
+    pub(crate) fn inspection(&self) -> &DraftInspection {
+        &self.inspection
+    }
+
+    /// The draft's directory.
+    pub(crate) fn src(&self) -> &Path {
+        &self.src
+    }
+
+    /// The primary file, relative to the draft's directory.
+    pub(crate) fn primary(&self) -> &Path {
+        &self.primary
+    }
+
+    /// The lifetime ID in the draft's marker when it was scanned; `None`
+    /// for a standalone draft, which has no marker.
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// The names of the draft's top-level entries, sorted.
+    pub(crate) fn top_names(&self) -> Vec<OsString> {
+        let mut names: Vec<OsString> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.rel.parent() == Some(Path::new("")))
+            .map(|entry| entry.rel.as_os_str().to_os_string())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Retire the source into `staging_root` by one rename before removing
     /// it, so a reader of the drafts directory sees the draft whole until it
     /// is gone.
@@ -352,7 +386,7 @@ pub struct PromotionTarget {
     abs: PathBuf,
     parent: Dir,
     leaf: OsString,
-    reopen: Box<dyn Fn() -> std::io::Result<Dir> + Send>,
+    reopen: Box<dyn Fn() -> std::io::Result<Dir> + Send + Sync>,
 }
 
 impl PromotionTarget {
@@ -370,8 +404,40 @@ impl PromotionTarget {
     pub(crate) fn resolve(
         abs: PathBuf,
         rel: &Path,
-        open: impl Fn(&Path) -> std::io::Result<Dir> + Send + 'static,
+        open: impl Fn(&Path) -> std::io::Result<Dir> + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::open(&abs, rel, open)?.map_err(|error| {
+            let parent_abs = abs.parent().unwrap_or(&abs);
+            match error.kind() {
+                std::io::ErrorKind::NotFound => ChanError::NotFound(format!(
+                    "not found: target parent {}",
+                    parent_abs.display()
+                )),
+                std::io::ErrorKind::NotADirectory => ChanError::Io(format!(
+                    "target parent {} is not a directory",
+                    parent_abs.display()
+                )),
+                _ if no_replace::was_moved(&error) => ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                },
+                _ => ChanError::io_with_context(
+                    error,
+                    format!("failed to open target parent {}", parent_abs.display()),
+                ),
+            }
+        })
+    }
+
+    /// [`resolve`](Self::resolve) with the failed open of the parent as the
+    /// inner error, as it was answered, for a caller that reads it its own
+    /// way: one that opens a parent it resolved before takes a parent gone,
+    /// replaced by something else or behind a moved root as a change since
+    /// then.
+    pub(crate) fn open(
+        abs: &Path,
+        rel: &Path,
+        open: impl Fn(&Path) -> std::io::Result<Dir> + Send + Sync + 'static,
+    ) -> Result<std::io::Result<Self>> {
         let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
         // The directory that holds the parent, and the parent's name in it;
         // no name for a parent that is the root.
@@ -393,37 +459,37 @@ impl PromotionTarget {
                 None => Ok(outer),
             }
         };
-        let parent = reopen().map_err(|error| {
-            let parent_abs = abs.parent().unwrap_or(&abs);
-            match error.kind() {
-                std::io::ErrorKind::NotFound => ChanError::NotFound(format!(
-                    "not found: target parent {}",
-                    parent_abs.display()
-                )),
-                std::io::ErrorKind::NotADirectory => ChanError::Io(format!(
-                    "target parent {} is not a directory",
-                    parent_abs.display()
-                )),
-                _ if no_replace::was_moved(&error) => ChanError::WriteConflict {
-                    current_mtime_ns: None,
-                },
-                _ => ChanError::io_with_context(
-                    error,
-                    format!("failed to open target parent {}", parent_abs.display()),
-                ),
-            }
-        })?;
-        Ok(Self {
-            abs,
+        Ok(reopen().map(|parent| Self {
+            abs: abs.to_path_buf(),
             parent,
             leaf,
             reopen: Box::new(reopen),
-        })
+        }))
     }
 
-    #[cfg(test)]
+    /// The target's absolute path, for messages; never opened.
     pub(crate) fn abs(&self) -> &Path {
         &self.abs
+    }
+
+    /// The absolute path of the target's parent, for messages; never opened.
+    pub(crate) fn parent_abs(&self) -> &Path {
+        self.abs.parent().unwrap_or(&self.abs)
+    }
+
+    /// The target's parent, as it was opened.
+    pub(crate) fn parent_dir(&self) -> &Dir {
+        &self.parent
+    }
+
+    /// The target's name in its parent.
+    pub(crate) fn leaf(&self) -> &OsStr {
+        &self.leaf
+    }
+
+    /// Open the parent's path again, as it was opened.
+    pub(crate) fn reopen(&self) -> std::io::Result<Dir> {
+        (self.reopen)()
     }
 }
 
@@ -484,7 +550,7 @@ pub(crate) fn promote_scanned(
     }
 }
 
-fn refuse_target_inside(source: &Path, target: &Path, target_rel: &str) -> Result<()> {
+pub(crate) fn refuse_target_inside(source: &Path, target: &Path, target_rel: &str) -> Result<()> {
     let source = source.canonicalize()?;
     // The leaf may be new. Resolve its deepest existing ancestor so aliases
     // of either the drafts root or the target parent cannot hide containment.
@@ -526,9 +592,11 @@ fn scan_draft_inner(drafts_dir: &Path, name: &str, private_marker: bool) -> Resu
         return Err(broken(name, "draft root is not a directory"));
     }
 
-    if private_marker {
-        workspace_id(drafts_dir, name)?;
-    }
+    let id = if private_marker {
+        Some(workspace_id(drafts_dir, name)?)
+    } else {
+        None
+    };
 
     let mut acc = DraftScanAccum::default();
     scan_entries(name, &src, Path::new(""), &mut acc, private_marker)?;
@@ -551,6 +619,7 @@ fn scan_draft_inner(drafts_dir: &Path, name: &str, private_marker: bool) -> Resu
         primary,
         entries: acc.entries,
         private_marker,
+        id,
         retire_into: None,
     })
 }
@@ -583,6 +652,39 @@ pub(crate) fn workspace_id(drafts_dir: &Path, name: &str) -> Result<String> {
     let id = fs::read_to_string(&marker)
         .map_err(|e| broken(name, format!("failed to read draft identity: {e}")))?;
     parse_workspace_id(name, &id)
+}
+
+/// The lifetime ID the draft's marker holds now, read as [`workspace_id`]
+/// reads it, for a caller that holds an ID and asks whether the draft is
+/// still that lifetime: `None` is a draft, or a marker, that is gone.
+fn current_workspace_id(drafts_dir: &Path, name: &str) -> Result<Option<String>> {
+    validate_name(name)?;
+    let marker = drafts_dir.join(name).join(WORKSPACE_ID_FILE);
+    match fs::symlink_metadata(&marker) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        _ => workspace_id(drafts_dir, name).map(Some),
+    }
+}
+
+/// Whether the draft `name` is still the lifetime `id`: its marker, read
+/// now, holds that ID. A draft or a marker that is gone, a marker that holds
+/// another ID and one that no longer reads as an ID are all another
+/// lifetime, `StaleDraft`.
+pub(crate) fn ensure_lifetime(drafts_dir: &Path, name: &str, id: &str) -> Result<()> {
+    match current_workspace_id(drafts_dir, name) {
+        Ok(Some(current)) if current == id => Ok(()),
+        Ok(_) | Err(ChanError::DraftBroken { .. } | ChanError::NotFound(_)) => {
+            Err(crate::draft_files::stale_draft(name))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn parse_workspace_id(name: &str, id: &str) -> Result<String> {
@@ -697,7 +799,7 @@ fn scan_entries(
 /// it. The stage directory is the private name, claimed by an exclusive
 /// `mkdir`; the tree inside it is what gets published, so whatever a failure
 /// leaves behind is one directory for the stage's guard to remove.
-const STAGED_TREE: &str = "draft";
+pub(crate) const STAGED_TREE: &str = "draft";
 
 /// A promotion target seen from its parent directory: the handle the facade
 /// resolved, which every step of the promotion works under, the target's
@@ -709,7 +811,7 @@ struct TargetParent<'a> {
     target_abs: &'a Path,
     dir: &'a Dir,
     leaf: &'a OsStr,
-    reopen: &'a (dyn Fn() -> std::io::Result<Dir> + Send),
+    reopen: &'a (dyn Fn() -> std::io::Result<Dir> + Send + Sync),
 }
 
 impl<'a> TargetParent<'a> {
@@ -746,33 +848,49 @@ struct StagedDraft {
 /// through the handles of the directories made below it, which are all
 /// closed before this returns.
 fn stage_draft(scan: &DraftScan, parent: &TargetParent<'_>) -> Result<StagedDraft> {
-    let staging = |error| {
-        ChanError::io_with_context(
-            error,
-            format!("failed to stage draft in {}", parent.abs.display()),
-        )
-    };
-    let stage = fs_ops::AtomicWriteStage::new(parent.dir).map_err(staging)?;
-    let mut names = {
-        let stage_dir = open_real_dir(parent.dir, OsStr::new(stage.name())).map_err(staging)?;
-        let tree_dir = copy_dir_checked(
-            &scan.src,
-            &stage_dir,
-            OsStr::new(STAGED_TREE),
-            &scan.inspection.name,
-            scan.private_marker,
-        )?;
-        tree_dir
-            .entries()?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?
-    };
+    let (stage, tree_dir) = stage_tree(scan, parent.dir, parent.abs, &|| false)?;
+    let mut names = tree_dir
+        .entries()?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     names.sort();
     Ok(StagedDraft {
         tree: Path::new(stage.name()).join(STAGED_TREE),
         names,
         _stage: stage,
     })
+}
+
+/// Make a private stage in `parent`, the target's parent at `parent_abs`,
+/// and copy the draft into the tree [`STAGED_TREE`] inside it, each file
+/// synced, asking `cancelled` before each entry: `true` stops the copy as
+/// [`ChanError::Cancelled`]. Answers the stage's guard, which removes the
+/// stage when it drops, also on every failure here, and the handle of the
+/// staged tree, which the caller closes before it publishes anything from
+/// the stage.
+pub(crate) fn stage_tree(
+    scan: &DraftScan,
+    parent: &Dir,
+    parent_abs: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(fs_ops::AtomicWriteStage, Dir)> {
+    let staging = |error| {
+        ChanError::io_with_context(
+            error,
+            format!("failed to stage draft in {}", parent_abs.display()),
+        )
+    };
+    let stage = fs_ops::AtomicWriteStage::new(parent).map_err(staging)?;
+    let stage_dir = open_real_dir(parent, OsStr::new(stage.name())).map_err(staging)?;
+    let tree_dir = copy_dir_checked(
+        &scan.src,
+        &stage_dir,
+        OsStr::new(STAGED_TREE),
+        &scan.inspection.name,
+        scan.private_marker,
+        cancelled,
+    )?;
+    Ok((stage, tree_dir))
 }
 
 /// The workspace-relative name a refused publication found taken: `rel`
@@ -795,7 +913,7 @@ fn taken_rel(error: &std::io::Error, published: &Path, rel: &str) -> String {
 /// another writer changed the destination while the promotion wrote it; and
 /// anything else says what could not be installed. Either way nothing was
 /// replaced and the draft stays.
-fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanError {
+pub(crate) fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanError {
     if error.kind() == std::io::ErrorKind::AlreadyExists {
         return ChanError::PathAlreadyExists(taken_rel(&error, published, rel));
     }
@@ -830,6 +948,39 @@ fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanErro
 /// on the filesystem's own journaling.
 fn finish_promotion(
     scan: &DraftScan,
+    target_rel: &str,
+    parent: &TargetParent<'_>,
+    base: &Dir,
+    placed: Vec<Placed>,
+    target: Option<file_identity::NodeId>,
+) -> Result<()> {
+    settle_placed(target_rel, parent, base, placed, target)?;
+    remove_promoted_source(scan, target_rel)
+}
+
+/// [`finish_promotion`] up to the draft's retirement, for a promotion that
+/// retires its draft in a later call: what `placed` holds is settled,
+/// synced and confirmed through `base`, the handle it was published under
+/// (`None` is the target's parent, `Some` a merge's target, the directory
+/// `merged_into`), and taken back when any of it fails.
+pub(crate) fn settle_published(
+    target_rel: &str,
+    target: &PromotionTarget,
+    base: Option<&Dir>,
+    placed: Vec<Placed>,
+    merged_into: Option<file_identity::NodeId>,
+) -> Result<()> {
+    let parent = TargetParent::of(target)?;
+    settle_placed(
+        target_rel,
+        &parent,
+        base.unwrap_or(parent.dir),
+        placed,
+        merged_into,
+    )
+}
+
+fn settle_placed(
     target_rel: &str,
     parent: &TargetParent<'_>,
     base: &Dir,
@@ -875,7 +1026,7 @@ fn finish_promotion(
             format!("failed to make {target_rel} durable"),
         ));
     }
-    remove_promoted_source(scan, target_rel)
+    Ok(())
 }
 
 fn promote_single_file(
@@ -901,18 +1052,32 @@ fn promote_single_file(
 /// target, and publish it under the target's name without replacing
 /// anything there.
 fn publish_file_copy(src: &Path, parent: &TargetParent<'_>, target_rel: &str) -> Result<Placed> {
+    stage_file_copy(src, parent.dir, parent.target_abs)?
+        .publish_new_tracked(parent.leaf)
+        .map_err(|error| install_error(error, Path::new(parent.leaf), target_rel))
+}
+
+/// Copy the draft file `src` into a temporary this call creates in
+/// `parent`, the parent of the target at `target_abs`, with the draft
+/// file's permission bits, and sync it. The temporary is removed when it
+/// drops unpublished, also on every failure here.
+pub(crate) fn stage_file_copy<P: std::ops::Deref<Target = Dir>>(
+    src: &Path,
+    parent: P,
+    target_abs: &Path,
+) -> Result<fs_ops::AtomicWriteTemp<P>> {
     let copy_error = |error: std::io::Error| {
         ChanError::io_with_context(
             error,
             format!(
                 "failed to copy draft file {} to {}",
                 src.display(),
-                parent.target_abs.display()
+                target_abs.display()
             ),
         )
     };
     let mut source = fs::File::open(src).map_err(copy_error)?;
-    let mut tmp = fs_ops::AtomicWriteTemp::new(parent.dir, fs_ops::AtomicWriteDestination::Create)
+    let mut tmp = fs_ops::AtomicWriteTemp::new(parent, fs_ops::AtomicWriteDestination::Create)
         .map_err(copy_error)?;
     std::io::copy(&mut source, tmp.as_file_mut()).map_err(copy_error)?;
     // The draft file's permission bits, which a plain copy would carry.
@@ -921,8 +1086,7 @@ fn publish_file_copy(src: &Path, parent: &TargetParent<'_>, target_rel: &str) ->
         .set_permissions(cap_std::fs::Permissions::from_std(permissions))
         .map_err(copy_error)?;
     tmp.as_file().sync_all().map_err(copy_error)?;
-    tmp.publish_new_tracked(parent.leaf)
-        .map_err(|error| install_error(error, Path::new(parent.leaf), target_rel))
+    Ok(tmp)
 }
 
 fn promote_draft(
@@ -947,7 +1111,11 @@ fn promote_draft(
     }
 }
 
-fn preflight_draft_merge(scan: &DraftScan, target: &Dir, target_rel: &str) -> Result<()> {
+pub(crate) fn preflight_draft_merge(
+    scan: &DraftScan,
+    target: &Dir,
+    target_rel: &str,
+) -> Result<()> {
     for entry in &scan.entries {
         if target.symlink_metadata(&entry.rel).is_ok() {
             let rel = format!("{target_rel}/{}", fs_ops::rel_path_text(&entry.rel));
@@ -1045,6 +1213,136 @@ fn copy_draft_into_existing_dir(
     })
 }
 
+/// One entry of a draft tree as one look saw it: a file with the marks a
+/// write, a replacement or a rename moves, or a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryIdentity {
+    File(file_identity::FileId),
+    Dir(file_identity::NodeId),
+}
+
+impl EntryIdentity {
+    /// Whether `other` is an entry of the same kind and, for a file, the
+    /// same length: what a copy of this entry is.
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(file), Self::File(other)) => file.len() == other.len(),
+            (Self::Dir(_), Self::Dir(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What [`tree_identities`] reads of a tree.
+pub(crate) type TreeIdentities = Vec<(PathBuf, EntryIdentity)>;
+
+/// Every entry below `dir`, by its path relative to `dir`, each with the
+/// identity one look read: the names of each directory in sorted order, a
+/// directory before what it holds. Each directory is opened from its
+/// parent's handle without following a link and must be the directory the
+/// look saw. `skip_marker` leaves out a top-level lifetime marker. An entry
+/// that is neither a regular file nor a directory is
+/// `ErrorKind::InvalidInput`. Two walks of a tree are equal only while no
+/// entry was added, removed, replaced, renamed or written in between.
+pub(crate) fn tree_identities(dir: &Dir, skip_marker: bool) -> std::io::Result<TreeIdentities> {
+    let mut out = Vec::new();
+    walk_identities(dir, Path::new(""), skip_marker, &mut out)?;
+    Ok(out)
+}
+
+fn walk_identities(
+    dir: &Dir,
+    rel_dir: &Path,
+    skip_marker: bool,
+    out: &mut TreeIdentities,
+) -> std::io::Result<()> {
+    let mut names = dir
+        .entries()?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    for name in names {
+        if skip_marker && name == OsStr::new(WORKSPACE_ID_FILE) {
+            continue;
+        }
+        let rel = rel_dir.join(&name);
+        if let Some(file) = file_identity::file_at(dir, &name)? {
+            out.push((rel, EntryIdentity::File(file)));
+        } else if let Some(node) = file_identity::dir_at(dir, &name)? {
+            let below = file_identity::open_dir_at(dir, &name, node)?.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "directory was replaced while it was read: {}",
+                        rel.display()
+                    ),
+                )
+            })?;
+            out.push((rel.clone(), EntryIdentity::Dir(node)));
+            walk_identities(&below, &rel, false, out)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("neither a file nor a directory: {}", rel.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The identity of every entry of the scanned draft, read now
+/// ([`tree_identities`]), the draft's own directory opened without following
+/// a link. A draft that no longer holds exactly the entries the scan listed,
+/// or that is gone, changed since the scan: `WriteConflict`.
+pub(crate) fn draft_identities(scan: &DraftScan) -> Result<TreeIdentities> {
+    let changed = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    let name = &scan.inspection.name;
+    let read = (|| {
+        let drafts_dir = scan.src.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "draft has no parent")
+        })?;
+        let drafts = Dir::open_ambient_dir(drafts_dir, cap_std::ambient_authority())?;
+        let draft = open_real_dir(&drafts, OsStr::new(name))?;
+        tree_identities(&draft, scan.private_marker)
+    })();
+    let identities = match read {
+        Ok(identities) => identities,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Err(changed())
+        }
+        Err(error) => {
+            return Err(ChanError::io_with_context(
+                error,
+                format!("failed to read draft `{name}`"),
+            ))
+        }
+    };
+    let mut scanned: Vec<(&Path, bool)> = scan
+        .entries
+        .iter()
+        .map(|entry| (entry.rel.as_path(), entry.is_dir))
+        .collect();
+    let mut read: Vec<(&Path, bool)> = identities
+        .iter()
+        .map(|(rel, identity)| (rel.as_path(), matches!(identity, EntryIdentity::Dir(_))))
+        .collect();
+    scanned.sort();
+    read.sort();
+    if scanned != read {
+        return Err(changed());
+    }
+    Ok(identities)
+}
+
 /// Open the directory `leaf` in `parent` without following a link, and only
 /// while it is a directory. A link or anything else at the name is
 /// `ErrorKind::NotADirectory`; an absent name is `ErrorKind::NotFound`.
@@ -1102,13 +1400,16 @@ pub(crate) fn open_lookup_base(root: &Dir, rel: &Path) -> std::io::Result<Dir> {
 /// into it, refusing a symlink or a special file in the draft. What is
 /// written goes through `parent` and the handles of the directories made
 /// below it, each opened without following a link; no path to the stage is
-/// ever opened. Answers the handle of the directory made.
+/// ever opened. `cancelled` is asked before each entry copied, and `true` stops
+/// the copy as [`ChanError::Cancelled`] with what was copied left for the
+/// stage's owner to remove. Answers the handle of the directory made.
 fn copy_dir_checked(
     src: &Path,
     parent: &Dir,
     leaf: &OsStr,
     name: &str,
     private_marker: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Dir> {
     parent.create_dir(leaf)?;
     let dst = open_real_dir(parent, leaf)?;
@@ -1121,6 +1422,11 @@ fn copy_dir_checked(
         let entry_name = entry.file_name();
         if private_marker && entry_name == OsStr::new(WORKSPACE_ID_FILE) {
             continue;
+        }
+        // Asked once per entry that is copied, whatever order the directory
+        // lists the marker in.
+        if cancelled() {
+            return Err(ChanError::Cancelled);
         }
         let meta = fs::symlink_metadata(&src_path).map_err(|e| {
             broken(
@@ -1136,7 +1442,7 @@ fn copy_dir_checked(
             ));
         }
         if ft.is_dir() {
-            copy_dir_checked(&src_path, &dst, &entry_name, name, false)?;
+            copy_dir_checked(&src_path, &dst, &entry_name, name, false, cancelled)?;
         } else if ft.is_file() {
             copy_file_into(&src_path, &dst, &entry_name).map_err(|e| {
                 ChanError::io_with_context(
@@ -1179,7 +1485,7 @@ fn copy_file_into(src: &Path, dir: &Dir, leaf: &OsStr) -> std::io::Result<()> {
 /// copy that cannot be removed is left, with a warning, for the sweep of a
 /// later open. A standalone draft is removed in place; its reader lists a
 /// directory, never a broken draft.
-fn remove_promoted_source(scan: &DraftScan, target_rel: &str) -> Result<()> {
+pub(crate) fn remove_promoted_source(scan: &DraftScan, target_rel: &str) -> Result<()> {
     let unfinished = |error: std::io::Error| {
         broken(
             &scan.inspection.name,

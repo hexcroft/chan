@@ -42,6 +42,15 @@ pub use crate::rooted_fs::RenameDestination;
 mod listed_files;
 pub use listed_files::ListedFiles;
 
+#[path = "workspace_promotion.rs"]
+mod promotion;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use promotion::promotion_hooks;
+pub use promotion::{
+    PromotionMode, PromotionPlan, PromotionRefusal, PublishArm, PublishedPromotion,
+    SettledPromotion, StagedPromotion,
+};
+
 #[path = "workspace_removal.rs"]
 mod removal;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -4093,59 +4102,53 @@ impl Workspace {
     /// Promote a draft into the workspace root with no-clobber semantics.
     /// The caller chooses a file path. A lone primary becomes that file;
     /// a draft with companions moves into a directory named after the
-    /// chosen file's stem, preserving its internal relative links. The
-    /// target's parent is opened from the workspace's root handle, so a
-    /// link that leaves the root is refused as every workspace operation
-    /// refuses one, and the promotion works only through that handle; it is
-    /// opened from the root handle again before the draft is retired. Each
-    /// opening first looks that the root path still names that handle, so
-    /// a root moved or replaced meanwhile keeps the draft and takes back
-    /// what was placed. A promotion that fails answers the root's loss
-    /// first, as a write does; with the root in place, a root path that
-    /// names another directory than the handle is the write conflict.
+    /// chosen file's stem, preserving its internal relative links.
+    ///
+    /// This is the calls of a promotion in order on the caller's thread:
+    /// [`plan_promotion`](Self::plan_promotion) for the lifetime the draft
+    /// has now, [`stage_promotion`](Self::stage_promotion),
+    /// [`publish_promotion`](Self::publish_promotion) with the fallback
+    /// allowed ([`PublishArm::AllowFallback`]),
+    /// [`settle_promotion`](Self::settle_promotion) and
+    /// [`retire_promoted_draft`](Self::retire_promoted_draft). The draft
+    /// store's serial is held while the draft is scanned and while it is
+    /// retired, and not while its bytes are copied, so nothing here keeps
+    /// another promotion, a discard or a writer of the same draft out in
+    /// between: that is the caller's draft lifecycle
+    /// ([`begin_draft_lifecycle`](Self::begin_draft_lifecycle)), held
+    /// across this call. Without it the calls still refuse what they find
+    /// changed (a draft written while it was copied, a marker that holds
+    /// another lifetime at the publication or at the retirement), and two
+    /// promotions of one draft can both publish. The target's parent is
+    /// opened from the workspace's root handle, so a link that leaves the
+    /// root is refused as every workspace operation refuses one, and the
+    /// promotion works only through that handle; the parent's path is
+    /// opened from the root handle again before anything is placed and
+    /// before the draft is retired. Each opening first looks that the root
+    /// path still names that handle, so a root moved or replaced meanwhile
+    /// keeps the draft and takes back what was placed. A promotion that
+    /// fails answers the root's loss first, as a write does; with the root
+    /// in place, a root path that names another directory than the handle
+    /// is the write conflict.
     pub fn promote_draft(
         &self,
         name: &str,
         target_rel: &str,
     ) -> Result<drafts::DraftPromoteReport> {
-        let (chosen_rel, _) = self.resolve_write_target(target_rel)?;
-        let inspection = self.draft_store()?.inspect(name)?;
-        let effective_rel = if inspection.has_attachments {
-            if !fs_ops::is_editable_text(&chosen_rel) {
-                return Err(ChanError::NotEditableText(chosen_rel));
+        let plan = self.plan_promotion_of(name, None, target_rel)?;
+        let staged = self.stage_promotion(plan, &|| false)?;
+        let published = match self.publish_promotion(staged, PublishArm::AllowFallback) {
+            Ok(published) => published,
+            // The stage is removed here, as its guard drops.
+            Err(PromotionRefusal::Failed { error, staged: _ }) => return Err(error),
+            Err(PromotionRefusal::NeedsShared(staged)) => {
+                return Err(ChanError::NoReplaceUnsupported {
+                    path: self.root().join(staged.plan().target_path()),
+                })
             }
-            if !matches!(
-                self.classify_workspace_path(&chosen_rel)?,
-                WorkspacePath::Missing
-            ) {
-                return Err(ChanError::PathAlreadyExists(chosen_rel));
-            }
-            let chosen = std::path::Path::new(&chosen_rel);
-            let stem = chosen
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .ok_or(ChanError::PathEmpty)?;
-            let parent = chosen.parent().ok_or(ChanError::PathEmpty)?;
-            fs_ops::rel_path_text(&parent.join(stem))
-        } else {
-            chosen_rel
         };
-        let (effective_rel, effective_abs) = self.resolve_write_target(&effective_rel)?;
-        let (root, rel_path) = self.fs.resolve_io(&effective_rel)?;
-        let root_path = self.root().to_path_buf();
-        drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
-            RootedFs::ensure_path_names_root(&root_path, &root)?;
-            root.open_dir(rel)
-        })
-        .and_then(|target| {
-            self.draft_store()?
-                .promote_to(name, &target, &effective_rel)
-        })
-        .map_err(|error| match self.ensure_root_available() {
-            Err(lost) => lost,
-            Ok(()) => error,
-        })
+        let settled = self.settle_promotion(published)?;
+        self.retire_promoted_draft(settled)
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts
@@ -7854,6 +7857,10 @@ mod rebuild_skip_tests;
 #[cfg(test)]
 #[path = "workspace_listing_cap_tests.rs"]
 mod listing_cap_tests;
+
+#[cfg(test)]
+#[path = "workspace_promotion_tests.rs"]
+mod promotion_tests;
 
 #[cfg(test)]
 #[path = "workspace_removal_tests.rs"]
@@ -12667,10 +12674,11 @@ mod tests {
 
     /// `notes/` is renamed and a symbolic link to a directory outside the
     /// root takes its name after the facade resolved the target and before
-    /// the promotion stages anything. The promotion works in the directory
-    /// the facade resolved, so nothing reaches the outside directory at any
-    /// point, and the facade's last resolution of the parent leaves the
-    /// root: the promotion is refused and the draft is kept.
+    /// the promotion stages anything. The promotion stages in the directory
+    /// the facade resolved, so nothing reaches the outside directory, and
+    /// the facade's resolution of the parent before anything is placed
+    /// leaves the root: the promotion is refused with no publication tried,
+    /// and the draft is kept.
     #[cfg(unix)]
     #[test]
     fn draft_promotion_writes_nothing_outside_the_root_when_an_ancestor_becomes_an_outbound_link_before_staging(
@@ -12683,6 +12691,8 @@ mod tests {
         let outside = TempDir::new().unwrap();
         std::fs::create_dir(outside.path().join("sub")).unwrap();
         let draft = draft_with_companion(&workspace);
+        // Drops the hooks no publication reached when the test ends.
+        let _hooks = crate::no_replace::hooks::force(crate::no_replace::hooks::Arm::Native);
         let swapped = Rc::new(Cell::new(false));
         drafts::steps::at(drafts::steps::Step::Resolved, {
             let (notes, old) = (root.path().join("notes"), root.path().join("notes-old"));
@@ -12710,8 +12720,8 @@ mod tests {
         assert!(swapped.get(), "the other writer never acted");
         let seen = seen.borrow();
         assert!(
-            seen.len() == 2 && seen.iter().all(|names| names == &["sub"]),
-            "the outside directory held {seen:?}"
+            seen.is_empty(),
+            "a publication was tried with the parent replaced, the outside directory holding {seen:?}"
         );
         assert_eq!(names_below(outside.path()), ["sub"]);
         assert!(draft.abs.is_dir(), "the draft was retired");

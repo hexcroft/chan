@@ -64,10 +64,13 @@
 //! Draft content under `Drafts/` is served over the standalone capability
 //! root in Files or a separate draft root in a workspace. This store owns
 //! lifecycle only: create, list, inspect, discard into its trash, and
-//! promote to a facade-resolved destination. A promotion target is a
-//! [`drafts::PromotionTarget`] a facade made (`MiniWorkspace::resolve_write_target`,
-//! `Workspace::promote_draft`), with the target's parent opened through the
-//! facade's capability; this store never resolves target paths.
+//! promote to a facade-resolved destination. A standalone store promotes
+//! to a [`drafts::PromotionTarget`] its facade made
+//! (`MiniWorkspace::resolve_write_target`), with the target's parent opened
+//! through the facade's capability. A registered workspace promotes through
+//! its own calls (`Workspace::plan_promotion` and the calls after it), for
+//! which this store scans the draft and retires it. Either way this store
+//! never resolves target paths.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -856,11 +859,14 @@ impl DraftStore {
     }
 
     /// Promote a draft to a facade-resolved destination. `target` and
-    /// `target_rel` come from `MiniWorkspace::resolve_write_target` (or
-    /// `Workspace::promote_draft`), which opened the target's parent through
-    /// the facade's capability: this store applies the shared promotion
-    /// semantics (no-clobber, merge preflight, atomic staging) through that
-    /// handle and deliberately does no path resolution of its own.
+    /// `target_rel` come from `MiniWorkspace::resolve_write_target`, which
+    /// opened the target's parent through the facade's capability: this
+    /// store applies the shared promotion semantics (no-clobber, merge
+    /// preflight, atomic staging) through that handle and deliberately does
+    /// no path resolution of its own. The whole promotion runs under this
+    /// store's serial. A registered workspace promotes in separate calls
+    /// instead (`Workspace::plan_promotion` and the calls after it), and
+    /// takes the serial only to scan and to retire the draft.
     pub fn promote_to(
         &self,
         name: &str,
@@ -874,6 +880,46 @@ impl DraftStore {
             drafts::scan_draft(&self.drafts_dir, name)?
         };
         drafts::promote_scanned(scan, target, target_rel)
+    }
+
+    /// Scan a workspace draft for a promotion that works in separate calls,
+    /// under this store's serial for the scan alone: the draft as a
+    /// promotion scans it, set to retire into this store's staging, and the
+    /// identity of each of its entries, which the promotion compares once
+    /// it has copied them. With `lifetime_id` the draft must still be that
+    /// lifetime, or it is `StaleDraft`.
+    pub(crate) fn scan_for_promotion(
+        &self,
+        name: &str,
+        lifetime_id: Option<&str>,
+    ) -> Result<(drafts::DraftScan, drafts::TreeIdentities)> {
+        let _serial = self.serial();
+        if let Some(id) = lifetime_id {
+            drafts::ensure_lifetime(&self.drafts_dir, name, id)?;
+        }
+        let scan =
+            drafts::scan_workspace_draft(&self.drafts_dir, name)?.retiring_into(&self.staging_dir);
+        let identities = drafts::draft_identities(&scan)?;
+        Ok((scan, identities))
+    }
+
+    /// Retire the draft a promotion scanned ([`Self::scan_for_promotion`])
+    /// and published at `target_rel`, under this store's serial: into
+    /// staging by one rename, then removed there. The draft's name must
+    /// still hold the lifetime `lifetime_id`, the one the promotion planned
+    /// with: the serial was free since the scan, and a draft discarded
+    /// meanwhile leaves its name to another, which is not this promotion's
+    /// to remove. Anything else at the name is left untouched and answered
+    /// `StaleDraft`.
+    pub(crate) fn retire_promoted(
+        &self,
+        scan: &drafts::DraftScan,
+        lifetime_id: &str,
+        target_rel: &str,
+    ) -> Result<()> {
+        let _serial = self.serial();
+        drafts::ensure_lifetime(&self.drafts_dir, &scan.inspection().name, lifetime_id)?;
+        drafts::remove_promoted_source(scan, target_rel)
     }
 
     /// List trash entries, newest first, after a lazy sweep.

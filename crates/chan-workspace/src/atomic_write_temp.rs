@@ -228,6 +228,61 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(placed)
     }
 
+    /// Close the temporary's handle, so this process writes it no more, and
+    /// answer the file its name holds now, every mark included, while that
+    /// is still the file this temporary made: `None` is a name another entry
+    /// took, or a temporary already published. The temporary keeps its name
+    /// and is still removed as it drops. The marks are read after the close
+    /// because a platform may stamp a written file when its handle closes;
+    /// a caller that keeps the answer can ask again later and compare, to
+    /// learn whether anything touched the temporary in between.
+    pub(crate) fn seal(&mut self) -> io::Result<Option<file_identity::FileId>> {
+        drop(self.file.take());
+        let Some(name) = self.name.as_deref() else {
+            return Ok(None);
+        };
+        match file_identity::file_at(&self.parent, OsStr::new(name)) {
+            Ok(now) => Ok(now.filter(|now| now.node() == self.made)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// [`publish_new_tracked`](Self::publish_new_tracked) for a temporary
+    /// that outlives a refusal: `sealed` is what [`seal`](Self::seal)
+    /// answered, and a name that no longer holds exactly that file is
+    /// refused. Only a publication that placed the file takes the name from
+    /// the temporary; after a refusal, or the answer that the native call is
+    /// unavailable under `native_only`
+    /// ([`crate::no_replace::publish_sealed`]), the temporary still owns its
+    /// name, can be published again, and is removed as it drops.
+    pub(crate) fn publish_new_sealed(
+        &mut self,
+        leaf: &OsStr,
+        sealed: file_identity::FileId,
+        native_only: bool,
+    ) -> io::Result<crate::no_replace::SealedPublication> {
+        drop(self.file.take());
+        let name = self.name.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "atomic write temporary was already published",
+            )
+        })?;
+        let published = crate::no_replace::publish_sealed(
+            &self.parent,
+            Path::new(name),
+            crate::no_replace::Seal::File(sealed),
+            &self.parent,
+            Path::new(leaf),
+            native_only,
+        )?;
+        if matches!(published, crate::no_replace::SealedPublication::Placed(_)) {
+            self.name = None;
+        }
+        Ok(published)
+    }
+
     pub(crate) fn close(mut self) -> io::Result<()> {
         drop(self.file.take());
         let name = self.name.take().expect("temporary owns its name");

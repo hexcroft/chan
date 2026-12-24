@@ -145,17 +145,21 @@ pub use vcs::{detect_parent_vcs, detect_workspace_vcs, is_vcs_control_path, VcsK
 pub use watch::{WatchCallback, WatchEvent, WatchHandle, WatchHealth, WatchHealthState, WatchKind};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
+pub use workspace::promotion_hooks;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
 pub use workspace::removal_hooks;
 pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
     DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot, ListedFiles,
-    Published, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus,
-    RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan,
-    RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan, ResolvedLink,
-    RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, StagedRemoval, TextReadEvent,
-    TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
-    WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
+    PromotionMode, PromotionPlan, PromotionRefusal, PublishArm, Published, PublishedPromotion,
+    RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RemovalCheck,
+    RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan, RemovalProgress,
+    RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan, ResolvedLink, RewriteCandidates,
+    RewritePlan, RewriteStep, SearchOpts, SettledPromotion, StagedPromotion, StagedRemoval,
+    TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness,
+    WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

@@ -99,7 +99,7 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 
 use crate::file_identity;
-use crate::file_identity::NodeId;
+use crate::file_identity::{FileId, NodeId};
 
 /// Run the test hook registered at a point of an operation, if any. Expands
 /// to `Ok(())` outside tests.
@@ -132,6 +132,10 @@ pub(crate) struct PrivateStage<'a> {
     /// The file the stage's maker holds, when it still had the handle: a
     /// stage name that is no longer that file is refused.
     made: Option<NodeId>,
+    /// The file as its maker last read it, every mark included, when the
+    /// maker sealed the stage ahead of its publication: a stage file changed
+    /// in any mark since is refused.
+    sealed: Option<FileId>,
     known_file: bool,
 }
 
@@ -141,6 +145,7 @@ impl<'a> PrivateStage<'a> {
         Self {
             rel,
             made: None,
+            sealed: None,
             known_file: false,
         }
     }
@@ -151,8 +156,19 @@ impl<'a> PrivateStage<'a> {
         Ok(Self {
             rel,
             made: Some(file_identity::node_of(file)?),
+            sealed: None,
             known_file: true,
         })
+    }
+
+    /// The stage file at `rel` that its maker sealed as `file`.
+    fn sealed_as(rel: &'a Path, file: FileId) -> Self {
+        Self {
+            rel,
+            made: Some(file.node()),
+            sealed: Some(file),
+            known_file: true,
+        }
     }
 }
 
@@ -184,6 +200,8 @@ enum FileArms {
     All,
     /// The native call and the hard link, which show the whole file at once.
     Whole,
+    /// The native call alone: one rename, or nothing.
+    Native,
 }
 
 /// [`publish`], answering what it exposed so that a caller publishing several
@@ -265,7 +283,9 @@ fn publish_file(
     };
     let staged =
         file_identity::file_at(ends.from_dir, ends.from_leaf)?.ok_or_else(not_the_stage)?;
-    if stage.made.is_some_and(|made| made != staged.node()) {
+    if stage.made.is_some_and(|made| made != staged.node())
+        || stage.sealed.is_some_and(|sealed| sealed != staged)
+    {
         return Err(not_the_stage());
     }
     hook!(Publish)?;
@@ -274,6 +294,9 @@ fn publish_file(
     match native_arm(ends) {
         Native::Done(result) => result?,
         Native::Unsupported => {
+            if arms == FileArms::Native {
+                return Err(no_native_arm(ends.to_leaf));
+            }
             #[cfg(unix)]
             {
                 if arms == FileArms::Whole {
@@ -335,6 +358,110 @@ fn publish_dir(
             {
                 let _ = (stage_dir, stage, manifest, to_base);
                 Err(no_arm())
+            }
+        }
+    }
+}
+
+/// A private stage as its maker read it once, ahead of its publication: a
+/// file with every mark it had, or a directory with everything below it
+/// ([`scan`]). A publication from a seal reads the stage no further than its
+/// own top, so a directory published by the native call costs the same
+/// whatever it holds, and what it placed is still checked entry by entry
+/// against the seal when its receipt is settled.
+#[derive(Debug)]
+pub(crate) enum Seal {
+    File(FileId),
+    Dir(Manifest),
+}
+
+/// Seal the private stage `leaf` of `parent`, a regular file or a directory
+/// of regular files and directories.
+pub(crate) fn seal(parent: &Dir, leaf: &OsStr) -> io::Result<Seal> {
+    match file_identity::file_at(parent, leaf)? {
+        Some(file) => Ok(Seal::File(file)),
+        None => install::scan(parent, leaf).map(Seal::Dir),
+    }
+}
+
+/// What [`publish_sealed`] did.
+#[derive(Debug)]
+pub(crate) enum SealedPublication {
+    /// The stage has its name, and this is what was exposed.
+    Placed(Placed),
+    /// The platform or the filesystem has no no-replace rename, and the
+    /// publication was asked for nothing else: nothing was made at the
+    /// destination, the stage is as it was, and its seal comes back.
+    NoNativeArm(Seal),
+}
+
+/// [`publish_tracked_into`] for a stage sealed ahead of the publication:
+/// `stage` is relative to `stage_dir`, `to` and the receipt to `to_base`,
+/// and `seal` is what [`seal`] read of the stage. A sealed file that changed
+/// in any mark since is refused before anything is exposed. With
+/// `native_only` the publication is the native call or nothing
+/// ([`SealedPublication::NoNativeArm`]), so it never grows with the stage;
+/// without it a missing native call takes the fallback, as
+/// [`publish_tracked_into`] does. On an error the seal is gone with it: a
+/// stage whose publication failed may have lost entries and is only good for
+/// its owner to remove.
+pub(crate) fn publish_sealed(
+    stage_dir: &Dir,
+    stage: &Path,
+    seal: Seal,
+    to_base: &Dir,
+    to: &Path,
+    native_only: bool,
+) -> io::Result<SealedPublication> {
+    let (from_parent, from_leaf) = split(stage_dir, stage)?;
+    let (to_parent, to_leaf) = split(to_base, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(stage_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_base),
+        to_leaf,
+    };
+    match seal {
+        Seal::File(file) => {
+            let arms = if native_only {
+                FileArms::Native
+            } else {
+                FileArms::All
+            };
+            match publish_file(&ends, &PrivateStage::sealed_as(stage, file), to, true, arms) {
+                Ok(placed) => Ok(SealedPublication::Placed(placed)),
+                Err(error) if has_no_native_arm(&error) => {
+                    Ok(SealedPublication::NoNativeArm(Seal::File(file)))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Seal::Dir(manifest) => {
+            hook!(Publish)?;
+            match native_arm(&ends) {
+                Native::Done(result) => {
+                    result?;
+                    Ok(SealedPublication::Placed(manifest.placed_whole(
+                        ends.to_dir,
+                        ends.to_leaf,
+                        to,
+                    )))
+                }
+                Native::Unsupported if native_only => {
+                    Ok(SealedPublication::NoNativeArm(Seal::Dir(manifest)))
+                }
+                Native::Unsupported => {
+                    #[cfg(unix)]
+                    {
+                        install::install(stage_dir, &ends, stage, &manifest, to_base, to)
+                            .map(SealedPublication::Placed)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = manifest;
+                        Err(no_arm())
+                    }
+                }
             }
         }
     }
@@ -738,6 +865,37 @@ pub(crate) fn has_no_whole_arm(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<NoWholeArm>())
 }
 
+/// The error payload of [`no_native_arm`].
+#[derive(Debug)]
+struct NoNativeArm(PathBuf);
+
+impl std::fmt::Display for NoNativeArm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this platform or filesystem has no no-replace rename, so {} was not published by \
+             one; nothing was made at the name",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for NoNativeArm {}
+
+/// The error for a file a native-only publication could not place at
+/// `leaf`: the native call is unavailable, and nothing was made at the
+/// name. Its kind is `ErrorKind::Unsupported`.
+fn no_native_arm(leaf: &OsStr) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, NoNativeArm(PathBuf::from(leaf)))
+}
+
+/// Whether `error` is a [`no_native_arm`] one.
+fn has_no_native_arm(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NoNativeArm>())
+}
+
 /// The child a directory publication found taken, when it was not the
 /// destination itself: `error` is then `ErrorKind::AlreadyExists` for a name
 /// inside the directory being installed.
@@ -786,7 +944,7 @@ fn native_arm(ends: &Ends<'_>) -> Native {
         return Native::Unsupported;
     }
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    if copy_arm_faults::active() {
+    if copy_arm_faults::active() || native_off::active() {
         return Native::Unsupported;
     }
     let native = native(ends);
@@ -1028,6 +1186,40 @@ pub mod copy_arm_faults {
             Some(Interference::Removed) => dir.remove_file(leaf),
             None => Ok(()),
         }
+    }
+}
+
+/// A test's stand-in for a filesystem without the native call, for tests
+/// outside this crate, which cannot reach the per-thread `hooks`: while the
+/// guard [`scope`] answers lives, every operation on its thread takes the
+/// fallback. Per thread, so it reaches only the operation that opened it.
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`, on Unix, the only family with a fallback to take.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+pub(crate) mod native_off {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Ends the scope when it drops.
+    pub(crate) struct Scope(());
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            OFF.with(|off| off.set(false));
+        }
+    }
+
+    #[must_use = "the native call is off until the guard drops"]
+    pub(crate) fn scope() -> Scope {
+        OFF.with(|off| off.set(true));
+        Scope(())
+    }
+
+    pub(super) fn active() -> bool {
+        OFF.with(Cell::get)
     }
 }
 
