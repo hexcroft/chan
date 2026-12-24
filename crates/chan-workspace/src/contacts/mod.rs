@@ -91,6 +91,76 @@ pub struct ImportOpts {
     pub overwrite: bool,
 }
 
+/// An import worked out before any of it is written
+/// ([`Workspace::plan_contacts_import`](crate::Workspace::plan_contacts_import)):
+/// the folder and one [`PlannedContact`] per input contact, in input order,
+/// each applied on its own by
+/// [`Workspace::apply_contact`](crate::Workspace::apply_contact). Its paths
+/// are spelled as [`crate::fs_ops::rel_path_text`] spells them, the keys the
+/// index and a caller's path locks use.
+#[derive(Debug, Clone)]
+pub struct ContactsPlan {
+    dir: String,
+    overwrite: bool,
+    notes: Vec<PlannedContact>,
+}
+
+impl ContactsPlan {
+    /// The folder the notes go in, workspace-relative; `""` for the root.
+    pub fn dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// The notes, one per input contact, in input order.
+    pub fn notes(&self) -> &[PlannedContact] {
+        &self.notes
+    }
+}
+
+/// One note of a [`ContactsPlan`].
+#[derive(Debug, Clone)]
+pub struct PlannedContact {
+    path: String,
+    display_name: String,
+    natural: bool,
+    replaces: bool,
+    body: String,
+}
+
+impl PlannedContact {
+    /// The note's workspace-relative path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The contact's display name as the input carries it, possibly empty;
+    /// a failed note's outcome names the contact by it.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// True when the path is the contact's own name, whatever has it: the
+    /// overwrite choice decides that name. False for a `" (N)"` suffix,
+    /// chosen because nothing had it when the plan looked, which is only
+    /// ever created.
+    pub fn natural(&self) -> bool {
+        self.natural
+    }
+
+    /// True when the path is the contact's own name, something had it when
+    /// the plan looked, and the import may overwrite: the note replaces what
+    /// is there. A look at one moment; the apply looks again.
+    pub fn replaces(&self) -> bool {
+        self.replaces
+    }
+
+    /// The note's markdown, with one `imported_at` for every note of the
+    /// plan.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
 /// Per-contact result of an import run.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]

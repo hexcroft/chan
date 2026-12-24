@@ -78,8 +78,8 @@ pub use chan_report::{
 };
 
 pub use contacts::{
-    Contact, EmailAddress, ImportCounts, ImportOpts, ImportOutcome, ImportSummary, Organization,
-    PhoneNumber, ProviderKind,
+    Contact, ContactsPlan, EmailAddress, ImportCounts, ImportOpts, ImportOutcome, ImportSummary,
+    Organization, PhoneNumber, PlannedContact, ProviderKind,
 };
 pub use dashboard::{DashboardConfig, ScreensaverTheme};
 pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};

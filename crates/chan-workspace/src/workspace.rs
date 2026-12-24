@@ -4231,13 +4231,17 @@ impl Workspace {
     /// separate index. Path collisions are handled per `opts`:
     /// either skipped or overwritten.
     ///
-    /// A note that is absent when it is looked for is created through
-    /// `create_file`, so a file that takes its name before the create is
-    /// kept and the contact is skipped; an existing note is overwritten
-    /// through `write_text`. Both apply the path sandbox, the
-    /// editable-text gate and the atomic-rename rules per file.
-    /// One bad contact does not abort the batch; per-file errors
-    /// land in the returned `ImportSummary` as `Failed`.
+    /// The import is [`plan_contacts_import`](Self::plan_contacts_import),
+    /// then [`create_dir`](Self::create_dir) of the plan's folder, which
+    /// makes its missing ancestors too, then
+    /// [`apply_contact`](Self::apply_contact) of each note in input order.
+    /// A folder name the sandbox refuses, or a folder that cannot be made,
+    /// is the import's error, before any note is written. Result paths are
+    /// spelled as the plan spells them, so a folder given as `./Contacts`
+    /// or `a//b` answers `Contacts/...` or `a/b/...`. One bad contact does
+    /// not abort the batch; per-file errors land in the returned
+    /// `ImportSummary` as `Failed`, among them every note left once another
+    /// program removes the folder the import made.
     pub fn import_contacts(
         &self,
         dir: &str,
@@ -4248,11 +4252,12 @@ impl Workspace {
     }
 
     /// `import_contacts` plus a `ProgressCallback`. Fires one
-    /// `ProgressStage::Import` event per contact processed (wrote /
-    /// overwrote / skipped / failed), with `current` / `total`
-    /// counting through the input vec. The CLI's `chan workspace contacts
-    /// import` uses this to show live status; the no-arg version is
-    /// fine for scripted callers that just want the summary.
+    /// `ProgressStage::Import` event per contact once the folder is made,
+    /// just before that contact's note is looked at and written, so the
+    /// event carries no outcome: `current` counts from 0 through the input
+    /// vec, `total` is its length, and the label is the contact's display
+    /// name, or its note's path where the name is empty. No event follows
+    /// the last contact.
     pub fn import_contacts_with(
         &self,
         dir: &str,
@@ -4261,6 +4266,56 @@ impl Workspace {
         progress: &dyn crate::progress::ProgressCallback,
     ) -> Result<crate::contacts::ImportSummary> {
         crate::contacts::import::run(self, dir, contacts, opts, progress)
+    }
+
+    /// Work out an import of `contacts` into `dir` with nothing made and
+    /// nothing held, for a caller that applies each note on its own
+    /// ([`apply_contact`](Self::apply_contact)) under its own admission.
+    ///
+    /// The folder is validated as any workspace path is and spelled as
+    /// [`fs_ops::rel_path_text`] spells it, `""` for the root (an empty or
+    /// all-`/` `dir`); a name the sandbox refuses is the error, and nothing
+    /// else is. Each note, in input order, has its path from the slug
+    /// allocator: the contact's own name whatever has it, or for a second
+    /// contact of one name a `" (N)"` suffix that nothing had in the batch
+    /// or on disk when the plan looked. Its body is rendered with one
+    /// `imported_at` for the whole plan.
+    /// [`PlannedContact::replaces`](crate::contacts::PlannedContact::replaces) says
+    /// whether something had the contact's own name when the plan looked
+    /// and the import may overwrite. The looks are `stat`s: an entry of
+    /// any kind has a name, and a link is not followed.
+    pub fn plan_contacts_import(
+        &self,
+        dir: &str,
+        contacts: Vec<crate::contacts::Contact>,
+        opts: crate::contacts::ImportOpts,
+    ) -> Result<crate::contacts::ContactsPlan> {
+        crate::contacts::import::plan(self, dir, contacts, opts)
+    }
+
+    /// Apply note `index` of `plan`: one look at its name and one write,
+    /// reporting no progress. A create makes no folder.
+    ///
+    /// - A contact's own name that something has now: `Skipped` with
+    ///   reason `"exists"` when the plan's import may not overwrite;
+    ///   otherwise [`write_text`](Self::write_text) over it, `Overwrote`.
+    ///   A replacement writes through `write_text`, which makes the folders
+    ///   above its path, so a folder another program removes between the
+    ///   look and the write is made again for it.
+    /// - Any other note (a free name, or a suffix, whatever has it now):
+    ///   [`create_file_in_existing`](Self::create_file_in_existing),
+    ///   `Wrote`. An entry that has the name by the create is kept and the
+    ///   note is `Skipped` with reason `"exists"`; a folder missing by then
+    ///   is that note's `Failed`, with nothing made.
+    /// - Any other error of the write is `Failed`, naming the contact by
+    ///   its display name. An `index` past the plan's notes is `Failed`
+    ///   with an empty name.
+    pub fn apply_contact(
+        &self,
+        plan: &crate::contacts::ContactsPlan,
+        index: usize,
+    ) -> crate::contacts::ImportOutcome {
+        crate::contacts::import::apply(self, plan, index)
     }
 
     /// Rename one path inside the sandbox, rewriting no links (see
