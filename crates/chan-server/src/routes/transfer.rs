@@ -1030,13 +1030,149 @@ pub async fn api_terminal_upload_file(
     filesystem_upload_response(state, headers, multipart, false).await
 }
 
+/// Where a workspace tenant's filesystem upload lands, by the directory it
+/// names as the filesystem resolves it.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum FilesystemLocation {
+    /// In no registered workspace.
+    Outside,
+    /// In a registered workspace other than the serving tenant's, whether a
+    /// tenant serves it or not.
+    OtherRoot,
+    /// In the serving tenant's workspace. `rel` is the upload's path there,
+    /// leaf included, in the one spelling the workspace's sessions and path
+    /// locks key on ([`super::files::session_path`]): the path a caller
+    /// gives the workspace's own writers.
+    Inside {
+        // The filesystem lane reads no path: every location it classifies
+        // takes the external writer.
+        #[allow(dead_code)]
+        rel: String,
+    },
+}
+
+/// A filesystem upload's destination as [`classify_filesystem_upload`]
+/// resolved it: what the external writer needs to write where the directory
+/// first resolved while it answers in the request's spelling.
+#[derive(Debug)]
+pub(crate) struct FilesystemUpload {
+    /// The directory as the request spelled it. The answer and every refusal
+    /// name it, and the writer resolves it again to see a change.
+    requested_dir: PathBuf,
+    /// Where `requested_dir` resolved at the first look. The temporary and
+    /// the publication go here, so a link retargeted since moves neither.
+    resolved_dir: PathBuf,
+    /// The uploaded name's leaf, validated.
+    leaf: String,
+}
+
+/// Resolve the directory a workspace tenant's filesystem upload names, and
+/// say where the upload lands: in the serving tenant's workspace, in another
+/// registered one, or in neither.
+///
+/// `dir` is the absolute directory as the request spelled it and `filename`
+/// the uploaded part's name. The directory is resolved once, on the blocking
+/// pool, and judged by where it resolves: a link into the workspace is
+/// inside it and a link out of it is not. The serving tenant's canonical
+/// root is tried first and the library's cached rows are asked only about a
+/// directory outside it, so a workspace registered inside or around this one
+/// never hides it, and no other workspace's root is asked anything.
+///
+/// The first look refuses as the terminal tenant's does, in its order: a
+/// missing directory, a destination that is not a directory, then an
+/// uploaded name with no leaf. A directory inside the workspace whose path
+/// there is not UTF-8 has no lossless spelling and is refused as
+/// [`chan_workspace::ChanError::PathEscape`], since a lossy spelling could
+/// name another entry of the workspace.
+///
+/// `Err` is the response to send. On `Ok` the location says which writer
+/// owns the upload, [`FilesystemLocation::Inside`] with the path the
+/// workspace's writers take, and the [`FilesystemUpload`] is what the
+/// external writer takes.
+pub(crate) async fn classify_filesystem_upload(
+    state: &AppState,
+    dir: &str,
+    filename: &str,
+) -> Result<(FilesystemLocation, FilesystemUpload), Response> {
+    let root = state
+        .try_workspace()
+        .map_err(|error| crate::error::err_state(&error))?
+        .canonical_root();
+    let library = state.library.clone();
+    let requested_dir = abs_from_terminal_path(dir);
+    let filename = filename.to_owned();
+    super::run_blocking("resolve upload directory", move || {
+        resolve_filesystem_upload(&root, &library, requested_dir, &filename)
+    })
+    .await
+    .map_err(IntoResponse::into_response)?
+    .map_err(|error| err_from(&error))
+}
+
+/// The blocking half of [`classify_filesystem_upload`]: `root` is the
+/// serving tenant's canonical root.
+fn resolve_filesystem_upload(
+    root: &Path,
+    library: &chan_workspace::Library,
+    requested_dir: PathBuf,
+    filename: &str,
+) -> chan_workspace::Result<(FilesystemLocation, FilesystemUpload)> {
+    let leaf = upload_directory_leaf(&requested_dir, filename)?;
+    let resolved_dir = requested_dir
+        .canonicalize()
+        .map_err(chan_workspace::ChanError::from)?;
+    let location = match resolved_dir.strip_prefix(root) {
+        Ok(parent) => {
+            // The session spelling is text. A lossy conversion would spell a
+            // name that is not UTF-8 as another name, which the workspace
+            // may hold, so such a path is refused rather than respelled.
+            let rel = parent.join(&leaf);
+            let rel = rel.to_str().ok_or(chan_workspace::ChanError::PathEscape)?;
+            FilesystemLocation::Inside {
+                rel: super::files::session_path(rel)?,
+            }
+        }
+        Err(_) if in_registered_root(library, &resolved_dir) => FilesystemLocation::OtherRoot,
+        Err(_) => FilesystemLocation::Outside,
+    };
+    Ok((
+        location,
+        FilesystemUpload {
+            requested_dir,
+            resolved_dir,
+            leaf,
+        },
+    ))
+}
+
+/// Whether `resolved_dir` is in a workspace the library has registered, by
+/// the canonical path each row last resolved to. No row's root is resolved
+/// again, so a root that does not answer cannot hold an upload.
+fn in_registered_root(library: &chan_workspace::Library, resolved_dir: &Path) -> bool {
+    // The registry keeps its roots without the Windows verbatim prefix that
+    // a resolved path carries there.
+    let plain = chan_workspace::paths::strip_verbatim_prefix(resolved_dir);
+    library
+        .list_workspaces()
+        .iter()
+        .any(|row| plain.starts_with(row.cached_canonical_path()))
+}
+
 /// Stream one upload into an absolute directory of this uid's filesystem
-/// through the terminal writer, under the library's transfer ceiling.
+/// through the external no-clobber writer, under the library's transfer
+/// ceiling.
+///
+/// `workspace_tenant` says a workspace's router serves the request. Its
+/// upload may carry no identity part, and its directory is resolved and
+/// classified against the tenant's root before the upload is admitted
+/// ([`classify_filesystem_upload`]); the writer then holds the upload to
+/// that resolution ([`write_filesystem_upload`]). The terminal tenant has
+/// no workspace to classify against and writes where its path leads.
 pub(crate) async fn filesystem_upload_response(
     state: std::sync::Arc<crate::state::AppState>,
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
-    refuse_identity_parts: bool,
+    workspace_tenant: bool,
 ) -> Response {
     let (tracking, _registration) = match TransferTracking::upload(&headers, &state) {
         Ok(registration) => registration,
@@ -1048,10 +1184,34 @@ pub(crate) async fn filesystem_upload_response(
     with_upload_destination_checked(
         &mut multipart,
         UploadDestinationParts::DirOnly,
-        refuse_identity_parts,
+        workspace_tenant,
         &state.bulk_transfer.stall_signal(),
         control.as_deref(),
         async |destination, field| {
+            if workspace_tenant {
+                // Every location takes the external writer. The
+                // classification refuses a workspace path with no lossless
+                // spelling and pins the directory the writer is held to.
+                let (_location, upload) = match classify_filesystem_upload(
+                    &state,
+                    &destination.dir,
+                    &destination.filename,
+                )
+                .await
+                {
+                    Ok(classified) => classified,
+                    Err(response) => return response,
+                };
+                return stream_resolved_upload(
+                    &state.bulk_transfer,
+                    Some(state.events_tx.clone()),
+                    tracking,
+                    upload,
+                    state.library.transfer_max_bytes(),
+                    field,
+                )
+                .await;
+            }
             stream_terminal_upload(
                 &state.bulk_transfer,
                 Some(state.events_tx.clone()),
@@ -1096,6 +1256,66 @@ async fn stream_terminal_upload(
     .await
 }
 
+/// The workspace tenant's lane on the shared upload job: the external
+/// writer, held to the directory `upload` resolved
+/// ([`write_filesystem_upload`]). A directory that resolves elsewhere by
+/// then answers [`path_changed_response`]; every other refusal answers as
+/// the terminal lane's does.
+async fn stream_resolved_upload(
+    bulk: &BulkTransferTenant,
+    events: Option<tokio::sync::broadcast::Sender<String>>,
+    tracking: Option<TransferTracking>,
+    upload: FilesystemUpload,
+    limit: u64,
+    field: Field<'_>,
+) -> Response {
+    let requested = upload
+        .requested_dir
+        .join(&upload.leaf)
+        .display()
+        .to_string();
+    stream_upload_tracked(
+        bulk,
+        events,
+        tracking,
+        field,
+        requested.clone(),
+        move |cancel, rx| {
+            write_filesystem_upload(
+                &upload.requested_dir,
+                &upload.leaf,
+                Some(upload.resolved_dir.as_path()),
+                rx,
+                limit,
+                cancel,
+            )
+        },
+        // The writer's look at its directory is this lane's only source of
+        // a write conflict: nothing else the writer calls judges a file.
+        |error| match error {
+            chan_workspace::ChanError::WriteConflict { .. } => path_changed_response(&requested),
+            _ => err_from(error),
+        },
+    )
+    .await
+}
+
+/// The answer to a workspace tenant's filesystem upload whose directory no
+/// longer resolves where it did when the upload was classified, or does not
+/// resolve: 409 with the code `path_changed` and the upload's path as the
+/// request spelled it. Nothing was published. It carries no `Retry-After`:
+/// the same request is classified afresh and may land elsewhere, which is
+/// the sender's decision to make. `requested` is text, since a path with a
+/// name that is not UTF-8 does not serialize.
+fn path_changed_response(requested: &str) -> Response {
+    crate::error::err_code(
+        StatusCode::CONFLICT,
+        format!("the directory of {requested} changed during the upload; nothing was written"),
+        "path_changed",
+        serde_json::json!({ "paths": [requested] }),
+    )
+}
+
 /// Directory that a staged post-commit sync failure applies to.
 ///
 /// Scoped to one directory rather than flipped globally: the upload tests run
@@ -1122,13 +1342,10 @@ fn post_commit_sync_dir(abs_dir: &Path) -> chan_workspace::Result<()> {
     chan_workspace::fs_ops::sync_dir(abs_dir)
 }
 
-fn terminal_upload_stream_sync(
-    abs_dir: &Path,
-    original_name: &str,
-    mut rx: mpsc::Receiver<RequestBodyMessage>,
-    limit: u64,
-    cancel: &BulkCancel,
-) -> chan_workspace::Result<TerminalUploadResponse> {
+/// The first look a filesystem upload takes at its destination, in the
+/// order its refusals answer: the directory exists, it is a directory, and
+/// the uploaded name has a leaf. Both tenants take it, so they refuse alike.
+fn upload_directory_leaf(abs_dir: &Path, original_name: &str) -> chan_workspace::Result<String> {
     let metadata = std::fs::metadata(abs_dir).map_err(chan_workspace::ChanError::from)?;
     if !metadata.is_dir() {
         return Err(chan_workspace::ChanError::Io(format!(
@@ -1136,11 +1353,58 @@ fn terminal_upload_stream_sync(
             abs_dir.display()
         )));
     }
-    let leaf = upload_leaf_filename(original_name)?;
-    let target = abs_dir.join(&leaf);
+    upload_leaf_filename(original_name)
+}
+
+fn terminal_upload_stream_sync(
+    abs_dir: &Path,
+    original_name: &str,
+    rx: mpsc::Receiver<RequestBodyMessage>,
+    limit: u64,
+    cancel: &BulkCancel,
+) -> chan_workspace::Result<TerminalUploadResponse> {
+    let leaf = upload_directory_leaf(abs_dir, original_name)?;
+    write_filesystem_upload(abs_dir, &leaf, None, rx, limit, cancel)
+}
+
+/// The external no-clobber writer both filesystem lanes share: `leaf` is
+/// created in a directory of this uid's filesystem, never replaced.
+///
+/// `requested_dir` is the directory as the caller spelled it, which the
+/// answer and every refusal name. With no `resolved_dir` the writer works
+/// through that spelling, as the terminal tenant does. A workspace tenant
+/// passes the directory the spelling first resolved to: the temporary and
+/// the publication go there, and the spelling is resolved again when the
+/// job starts, after its wait in the lane's queue, and at the last look
+/// before the publication. A spelling that resolves elsewhere by then, or
+/// not at all, ends the upload as [`chan_workspace::ChanError::WriteConflict`]
+/// with nothing published, since where the directory is decides which
+/// writer owns the upload. Nothing else here returns that error.
+fn write_filesystem_upload(
+    requested_dir: &Path,
+    leaf: &str,
+    resolved_dir: Option<&Path>,
+    mut rx: mpsc::Receiver<RequestBodyMessage>,
+    limit: u64,
+    cancel: &BulkCancel,
+) -> chan_workspace::Result<TerminalUploadResponse> {
+    let still_resolved = || match resolved_dir {
+        Some(first) if !requested_dir.canonicalize().is_ok_and(|now| now == first) => {
+            Err(chan_workspace::ChanError::WriteConflict {
+                current_mtime_ns: None,
+            })
+        }
+        _ => Ok(()),
+    };
+    // The job may have waited in the lane's queue since the directory was
+    // resolved, so it is looked at again before anything is made in it.
+    still_resolved()?;
+    let abs_dir = resolved_dir.unwrap_or(requested_dir);
+    let target = requested_dir.join(leaf);
+    let publication = abs_dir.join(leaf);
     // `exists` follows a symlink, so a dangling one reads as free; the
     // link's own metadata says the name is taken before any body is read.
-    if target.exists() || target.symlink_metadata().is_ok() {
+    if publication.exists() || publication.symlink_metadata().is_ok() {
         return Err(chan_workspace::ChanError::PathAlreadyExists(
             target.display().to_string(),
         ));
@@ -1177,10 +1441,16 @@ fn terminal_upload_stream_sync(
         .map_err(|error| chan_workspace::ChanError::io_with_context(error, "fsync tmp"))?;
     #[cfg(test)]
     tests::before_persist(&target);
-    // The look above is an early refusal only. The rename refuses a name
-    // another writer took since, which keeps that entry and answers the
-    // taken name, as the look does; the temporary goes with the error.
-    temp.persist_noclobber(&target).map_err(|error| {
+    // The last look at the directory: whatever its spelling names after
+    // this, the publication goes where it first resolved.
+    still_resolved()?;
+    #[cfg(test)]
+    tests::after_last_look(&target);
+    // The look at the name above is an early refusal only. The rename
+    // refuses a name another writer took since, which keeps that entry and
+    // answers the taken name, as the look does; the temporary goes with the
+    // error.
+    temp.persist_noclobber(&publication).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             chan_workspace::ChanError::PathAlreadyExists(target.display().to_string())
         } else {
@@ -2930,8 +3200,9 @@ mod tests {
 
     static BEFORE_PERSIST: Mutex<Vec<(PathBuf, PersistStep)>> = Mutex::new(Vec::new());
 
-    /// Run `step` once, in the next terminal upload of `target`, after the
-    /// upload's look at the name and just before its rename.
+    /// Run `step` once, in the next filesystem upload of `target`, after
+    /// the upload's look at the name and before its last look at its
+    /// directory, which its rename follows.
     fn at_persist(target: &Path, step: impl FnOnce() + Send + 'static) {
         BEFORE_PERSIST
             .lock()
@@ -2942,6 +3213,33 @@ mod tests {
     pub(super) fn before_persist(target: &Path) {
         let step = {
             let mut pending = BEFORE_PERSIST
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending
+                .iter()
+                .position(|(path, _)| path == target)
+                .map(|index| pending.swap_remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    static AFTER_LAST_LOOK: Mutex<Vec<(PathBuf, PersistStep)>> = Mutex::new(Vec::new());
+
+    /// Run `step` once, in the next filesystem upload of `target`, after the
+    /// upload's last look at its directory and just before its rename.
+    #[cfg(unix)]
+    fn at_last_look(target: &Path, step: impl FnOnce() + Send + 'static) {
+        AFTER_LAST_LOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((target.to_path_buf(), Box::new(step)));
+    }
+
+    pub(super) fn after_last_look(target: &Path) {
+        let step = {
+            let mut pending = AFTER_LAST_LOOK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             pending
@@ -3003,6 +3301,66 @@ mod tests {
             fired.store(true, std::sync::atomic::Ordering::SeqCst);
             std::fs::write(path, bytes).unwrap();
         }
+    }
+
+    /// Post one upload of `name`, holding `mine`, into `dir` on a workspace
+    /// tenant's `?root=filesystem` lane, through the tenant's real router.
+    async fn post_filesystem_upload(state: &Arc<AppState>, dir: &Path, name: &str) -> Response {
+        use tower::ServiceExt;
+
+        let boundary = "filesystem-upload";
+        let body = dir_and_file_body(boundary, dir.to_str().unwrap(), name, "mine");
+        crate::router(Arc::clone(state))
+            .oneshot(upload_request(
+                "/api/fs/upload?root=filesystem",
+                boundary,
+                body,
+            ))
+            .await
+            .unwrap()
+    }
+
+    /// A response's status and its JSON body.
+    async fn status_and_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// A step that points the link `link` at `to`.
+    #[cfg(unix)]
+    fn retarget(link: &Path, to: &Path) -> impl FnOnce() + Send + 'static {
+        let link = link.to_path_buf();
+        let to = to.to_path_buf();
+        move || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+    }
+
+    /// A refusal as a test compares it: the status, the JSON body, and
+    /// whether it carries `Retry-After`.
+    #[cfg(unix)]
+    async fn refusal(response: Response) -> (StatusCode, serde_json::Value, bool) {
+        let retry_after = response.headers().contains_key(header::RETRY_AFTER);
+        let (status, body) = status_and_json(response).await;
+        (status, body, retry_after)
+    }
+
+    /// The `path_changed` refusal of the upload asked for at `target`.
+    #[cfg(unix)]
+    fn path_changed(target: &Path) -> (StatusCode, serde_json::Value, bool) {
+        let target = target.display().to_string();
+        let body = serde_json::json!({
+            "error": format!(
+                "the directory of {target} changed during the upload; nothing was written"
+            ),
+            "code": "path_changed",
+            "paths": [target],
+        });
+        (StatusCode::CONFLICT, body, false)
     }
 
     /// An upload into a directory of this uid's filesystem whose name
@@ -3169,6 +3527,500 @@ mod tests {
             ),
             "(refused as the taken name within the bound, its status, the names in the \
              directory then, the link)"
+        );
+    }
+
+    /// A workspace tenant's filesystem upload takes the external writer
+    /// wherever its directory is: in the served workspace, in another
+    /// registered workspace, in none, and through a link into the served
+    /// one. Each answers the path as asked beside the size, and the file is
+    /// where the directory resolves.
+    #[tokio::test]
+    async fn filesystem_upload_takes_the_external_writer_from_every_location() {
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        state.library.register_workspace(other.path()).unwrap();
+        let folder = root.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut places = vec![
+            (folder.clone(), folder),
+            (outside.path().to_path_buf(), outside.path().to_path_buf()),
+            (other.path().to_path_buf(), other.path().to_path_buf()),
+        ];
+        #[cfg(unix)]
+        {
+            let linked = root.path().join("linked");
+            let alias = outside.path().join("alias");
+            std::fs::create_dir(&linked).unwrap();
+            std::os::unix::fs::symlink(&linked, &alias).unwrap();
+            places.push((alias, linked));
+        }
+        for (dir, lands_in) in places {
+            let target = dir.join("note.bin");
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            at_persist(&target, {
+                let ran = Arc::clone(&ran);
+                move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            });
+            let response = post_filesystem_upload(&state, &dir, "note.bin").await;
+            let (status, body) = status_and_json(response).await;
+            let asked = target.display().to_string();
+            assert_eq!(
+                (
+                    ran.load(std::sync::atomic::Ordering::SeqCst),
+                    status,
+                    body,
+                    std::fs::read(lands_in.join("note.bin")).ok(),
+                ),
+                (
+                    true,
+                    StatusCode::OK,
+                    serde_json::json!({"path": asked, "size": 4}),
+                    Some(b"mine".to_vec()),
+                ),
+                "{}: (the external writer ran, the status, the answer, the file)",
+                dir.display()
+            );
+        }
+    }
+
+    /// The terminal tenant's lane classifies nothing, having no workspace:
+    /// an upload through a link answers the path as asked, with the file
+    /// where the link leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_upload_through_a_link_answers_the_path_as_asked() {
+        let outside = tempfile::tempdir().unwrap();
+        let folder = outside.path().join("folder");
+        let alias = outside.path().join("alias");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        let boundary = "terminal-through-a-link";
+        let body = dir_and_file_body(boundary, alias.to_str().unwrap(), "note.bin", "mine");
+        let (status, body) = status_and_json(post_terminal_upload(boundary, body).await).await;
+        let asked = alias.join("note.bin").display().to_string();
+        assert_eq!(
+            (
+                status,
+                body,
+                std::fs::read(folder.join("note.bin")).ok(),
+                names_in(&folder),
+            ),
+            (
+                StatusCode::OK,
+                serde_json::json!({"path": asked, "size": 4}),
+                Some(b"mine".to_vec()),
+                vec!["note.bin".to_string()],
+            ),
+            "(the status, the answer, the file, the names where the link leads)"
+        );
+    }
+
+    /// The first look at an upload's directory answers on a workspace's
+    /// `?root=filesystem` lane as it does on the terminal tenant's: a
+    /// missing directory, a file named as the directory, and an uploaded
+    /// name with no leaf, the directory's refusal ahead of the name's.
+    #[tokio::test]
+    async fn filesystem_upload_first_look_answers_as_the_terminal_lane_does() {
+        let (_cfg, _root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let missing = outside.path().join("missing");
+        let file = outside.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let not_found =
+            chan_workspace::ChanError::from(std::fs::metadata(&missing).unwrap_err()).to_string();
+        let existing = outside.path().to_path_buf();
+        let cases = [
+            (
+                &missing,
+                "note.bin",
+                StatusCode::NOT_FOUND,
+                not_found.clone(),
+            ),
+            (&missing, "..", StatusCode::NOT_FOUND, not_found),
+            (
+                &file,
+                "note.bin",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "io error: destination is not a directory: {}",
+                    file.display()
+                ),
+            ),
+            (
+                &existing,
+                "..",
+                StatusCode::BAD_REQUEST,
+                "path escapes workspace root".to_string(),
+            ),
+        ];
+        for (dir, name, status, error) in cases {
+            let boundary = "first-look";
+            let body = dir_and_file_body(boundary, dir.to_str().unwrap(), name, "mine");
+            let terminal = status_and_json(post_terminal_upload(boundary, body).await).await;
+            let workspace = status_and_json(post_filesystem_upload(&state, dir, name).await).await;
+            let expected = (status, serde_json::json!({ "error": error }));
+            assert_eq!(
+                (&terminal, &workspace),
+                (&expected, &expected),
+                "{} {name}: (the terminal lane's answer, the workspace lane's)",
+                dir.display()
+            );
+        }
+        assert_eq!(names_in(outside.path()), ["file"]);
+    }
+
+    /// A taken name answers the refusal it always did on a workspace's
+    /// `?root=filesystem` lane, in the spelling asked and with no code,
+    /// whether the directory was named directly or through a link: it is
+    /// not the refusal of a directory that changed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_upload_onto_a_taken_name_answers_the_name_as_asked() {
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        let alias = outside.path().join("alias");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("note.bin"), b"theirs").unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        for dir in [&folder, &alias] {
+            let response = post_filesystem_upload(&state, dir, "note.bin").await;
+            let taken = format!("path already exists: {}", dir.join("note.bin").display());
+            assert_eq!(
+                status_and_json(response).await,
+                (StatusCode::CONFLICT, serde_json::json!({ "error": taken })),
+                "{}",
+                dir.display()
+            );
+        }
+        assert_eq!(std::fs::read(folder.join("note.bin")).unwrap(), b"theirs");
+        assert_eq!(names_in(&folder), ["note.bin"]);
+    }
+
+    /// A link that led outside the workspace when the upload was classified
+    /// and leads into it by the publication: the upload answers 409
+    /// `path_changed` naming the path as asked, with no file where the link
+    /// led, none where it leads, and no temporary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_upload_refuses_a_link_retargeted_into_the_workspace() {
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let first = outside.path().join("first");
+        let alias = outside.path().join("alias");
+        std::fs::create_dir(&first).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let target = alias.join("note.bin");
+        let in_root = names_in(root.path());
+        at_persist(&target, retarget(&alias, root.path()));
+        let response = post_filesystem_upload(&state, &alias, "note.bin").await;
+        assert_eq!(
+            (
+                std::fs::read_link(&alias).ok(),
+                refusal(response).await,
+                names_in(&first),
+                names_in(root.path()),
+            ),
+            (
+                Some(root.path().to_path_buf()),
+                path_changed(&target),
+                Vec::new(),
+                in_root,
+            ),
+            "(where the link leads, the refusal, the names where it led, the names in the \
+             workspace)"
+        );
+    }
+
+    /// A directory removed between the upload's classification and its
+    /// publication no longer resolves: the upload answers 409
+    /// `path_changed` naming the path as asked, and nothing is left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_upload_refuses_a_directory_removed_before_publication() {
+        let (_cfg, _root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = outside.path().join("gone");
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("note.bin");
+        at_persist(&target, {
+            let dir = dir.clone();
+            move || std::fs::remove_dir_all(dir).unwrap()
+        });
+        let response = post_filesystem_upload(&state, &dir, "note.bin").await;
+        assert_eq!(
+            (refusal(response).await, names_in(outside.path())),
+            (path_changed(&target), Vec::new()),
+            "(the refusal, the names beside the removed directory)"
+        );
+    }
+
+    /// A directory of the workspace whose path there is not UTF-8 has no
+    /// lossless workspace spelling. Reached through a link, its upload is
+    /// refused as a path the workspace cannot address, and neither that
+    /// directory nor the one a lossy spelling would name gains an entry.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn filesystem_upload_refuses_a_workspace_path_with_no_text_spelling() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let raw = root.path().join(std::ffi::OsStr::from_bytes(&[0xff]));
+        let lossy = root.path().join(char::REPLACEMENT_CHARACTER.to_string());
+        let alias = outside.path().join("alias");
+        std::fs::create_dir(&raw).unwrap();
+        std::fs::create_dir(&lossy).unwrap();
+        std::os::unix::fs::symlink(&raw, &alias).unwrap();
+        let response = post_filesystem_upload(&state, &alias, "note.bin").await;
+        assert_eq!(
+            (
+                status_and_json(response).await,
+                names_in(&raw),
+                names_in(&lossy),
+            ),
+            (
+                (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "path escapes workspace root"}),
+                ),
+                Vec::new(),
+                Vec::new(),
+            ),
+            "(the refusal, the names in the directory, the names in the one a lossy spelling \
+             names)"
+        );
+    }
+
+    /// What a classification answered, as a test compares it: the location,
+    /// the directory as asked, the directory as resolved, and the leaf.
+    type Classified = (FilesystemLocation, PathBuf, PathBuf, String);
+
+    async fn classified(state: &Arc<AppState>, dir: &Path, filename: &str) -> Classified {
+        let (location, upload) = classify_filesystem_upload(state, dir.to_str().unwrap(), filename)
+            .await
+            .unwrap();
+        (
+            location,
+            upload.requested_dir,
+            upload.resolved_dir,
+            upload.leaf,
+        )
+    }
+
+    fn inside(rel: &str) -> FilesystemLocation {
+        FilesystemLocation::Inside { rel: rel.into() }
+    }
+
+    /// The served workspace's own directories classify as inside it, in the
+    /// spelling the workspace keys on: its root, a folder of it, and a
+    /// folder that is registered as a workspace of its own, since the
+    /// serving tenant is ruled out before the registry is asked. The leaf
+    /// is the uploaded name's last segment.
+    #[tokio::test]
+    async fn filesystem_upload_classifies_the_workspace_and_its_folders_as_inside() {
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let folder = root.path().join("folder");
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        state.library.register_workspace(&nested).unwrap();
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (dir, rel) in [
+            (root.path(), "leaf.bin"),
+            (folder.as_path(), "folder/leaf.bin"),
+            (nested.as_path(), "nested/leaf.bin"),
+        ] {
+            answers.push(classified(&state, dir, "sent/leaf.bin").await);
+            expected.push((
+                inside(rel),
+                dir.to_path_buf(),
+                dir.canonicalize().unwrap(),
+                "leaf.bin".to_string(),
+            ));
+        }
+        assert_eq!(answers, expected);
+    }
+
+    /// A link classifies by where it resolves, in both directions: one
+    /// outside the workspace that leads into it is inside, at the path the
+    /// workspace has for the directory, and one inside the workspace that
+    /// leads out of it is outside. Each keeps the directory as asked beside
+    /// the directory as resolved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_upload_classifies_a_link_by_where_it_resolves() {
+        use std::os::unix::fs::symlink;
+
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        let into = outside.path().join("into");
+        let out = root.path().join("out");
+        std::fs::create_dir(&folder).unwrap();
+        symlink(&folder, &into).unwrap();
+        symlink(outside.path(), &out).unwrap();
+        assert_eq!(
+            [
+                classified(&state, &into, "x").await,
+                classified(&state, &out, "x").await,
+            ],
+            [
+                (
+                    inside("folder/x"),
+                    into.clone(),
+                    folder.canonicalize().unwrap(),
+                    "x".to_string(),
+                ),
+                (
+                    FilesystemLocation::Outside,
+                    out.clone(),
+                    outside.path().canonicalize().unwrap(),
+                    "x".to_string(),
+                ),
+            ]
+        );
+    }
+
+    /// A directory outside the served workspace is in another registered
+    /// workspace when the library has a row for a root above it or at it,
+    /// and outside every workspace otherwise.
+    #[tokio::test]
+    async fn filesystem_upload_classifies_another_registered_workspace_apart_from_outside() {
+        let (_cfg, _root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        state.library.register_workspace(other.path()).unwrap();
+        let folder = other.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let mut answers = Vec::new();
+        for dir in [outside.path(), other.path(), folder.as_path()] {
+            answers.push(classified(&state, dir, "x").await.0);
+        }
+        assert_eq!(
+            answers,
+            [
+                FilesystemLocation::Outside,
+                FilesystemLocation::OtherRoot,
+                FilesystemLocation::OtherRoot,
+            ],
+            "(outside every workspace, another workspace's root, a folder of it)"
+        );
+    }
+
+    /// The classification resolves its directory on the blocking pool, not
+    /// on the runtime thread that serves the request.
+    #[test]
+    fn filesystem_upload_resolves_its_directory_on_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_cfg, root, state) = crate::routes::tests::served_state();
+            let (location, _upload) = crate::state::test_support::assert_uses_blocking_pool(
+                classify_filesystem_upload(&state, root.path().to_str().unwrap(), "x"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(location, inside("x"));
+        });
+    }
+
+    /// The writer looks at its directory again before anything else. A
+    /// spelling that resolves elsewhere than it first did, or not at all,
+    /// ends the upload as a write conflict with no temporary made and none
+    /// of the body read; one that still resolves there goes on to read the
+    /// body, which here fails as soon as it is read.
+    #[test]
+    fn filesystem_upload_looks_at_its_directory_again_before_the_body() {
+        let outside = tempfile::tempdir().unwrap();
+        let first = outside.path().join("first");
+        let second = outside.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let missing = outside.path().join("missing");
+        let resolved = first.canonicalize().unwrap();
+        let mut answers = Vec::new();
+        for requested in [&first, &second, &missing] {
+            let (body, rx) = mpsc::channel(1);
+            body.try_send(RequestBodyMessage::Failed("the body was read".into()))
+                .unwrap();
+            let error = write_filesystem_upload(
+                requested,
+                "note.bin",
+                Some(resolved.as_path()),
+                rx,
+                8192,
+                &crate::bulk_transfer::test_support::uncancelled(),
+            )
+            .unwrap_err();
+            answers.push(match error {
+                chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                } => "directory changed".to_string(),
+                other => other.to_string(),
+            });
+        }
+        assert_eq!(
+            (answers, names_in(&first), names_in(&second)),
+            (
+                vec![
+                    "request body read failed: the body was read".to_string(),
+                    "directory changed".to_string(),
+                    "directory changed".to_string(),
+                ],
+                Vec::new(),
+                Vec::new(),
+            ),
+            "(the answers for the same directory, another and a missing one, the names in \
+             each directory)"
+        );
+    }
+
+    /// The publication goes where the directory first resolved. A link
+    /// retargeted into the workspace after the upload's last look at its
+    /// directory moves nothing: the file lands where the link led when the
+    /// upload was classified, and the workspace gains no entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn filesystem_upload_publishes_where_its_directory_first_resolved() {
+        let (_cfg, root, state) = crate::routes::tests::served_state();
+        let outside = tempfile::tempdir().unwrap();
+        let first = outside.path().join("first");
+        let alias = outside.path().join("alias");
+        std::fs::create_dir(&first).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let target = alias.join("note.bin");
+        let in_root = names_in(root.path());
+        at_last_look(&target, retarget(&alias, root.path()));
+        let response = post_filesystem_upload(&state, &alias, "note.bin").await;
+        let asked = target.display().to_string();
+        assert_eq!(
+            (
+                std::fs::read_link(&alias).ok(),
+                status_and_json(response).await,
+                std::fs::read(first.join("note.bin")).ok(),
+                names_in(&first),
+                names_in(root.path()),
+            ),
+            (
+                Some(root.path().to_path_buf()),
+                (
+                    StatusCode::OK,
+                    serde_json::json!({"path": asked, "size": 4}),
+                ),
+                Some(b"mine".to_vec()),
+                vec!["note.bin".to_string()],
+                in_root,
+            ),
+            "(where the link leads, the answer, the file where it led, the names there, the \
+             names in the workspace)"
         );
     }
 }
