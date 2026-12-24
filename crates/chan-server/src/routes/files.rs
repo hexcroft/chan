@@ -4582,7 +4582,7 @@ fn judged_again(state: &AppState) -> Result<Arc<chan_workspace::Workspace>, Box<
 /// Whether a close of the tenant's editors is under way: either registry's
 /// editors are frozen (a removal's or a turn-off's hold, a reset, an
 /// import) or the tenant is stopping. No classic write lands then.
-fn editors_closing(state: &AppState) -> bool {
+pub(crate) fn editors_closing(state: &AppState) -> bool {
     *state.shutdown_rx.borrow()
         || state.doc_sessions.freezes().held()
         || state.scene_sessions.freezes().held()
@@ -4815,7 +4815,7 @@ fn session_replace_response(
 /// `Retry-After`, nothing applied. The page keeps its text unsaved and sends
 /// it again; once the workspace is open again the write is judged as any
 /// other, and after a removal or a turn-off the workspace is gone.
-fn editors_frozen_response(what: &str) -> Response {
+pub(crate) fn editors_frozen_response(what: &str) -> Response {
     let mut response = err(
         StatusCode::SERVICE_UNAVAILABLE,
         format!(
@@ -5360,7 +5360,7 @@ pub async fn api_create_file(
 /// first one's deadline, so a create waits at most one admission wait
 /// before its work starts. A look that fails is the answer, with nothing
 /// held.
-async fn admit_create(
+pub(crate) async fn admit_create(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
@@ -5407,7 +5407,7 @@ const CREATE_LOOK: &str = "look at a create's folders";
 /// The folders above `path` ([`chan_workspace::Workspace::missing_folders`]),
 /// looked at on the blocking pool by a job named `label`. A look that fails
 /// is the answer.
-async fn look_at_folders(
+pub(crate) async fn look_at_folders(
     label: &'static str,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
@@ -5427,7 +5427,7 @@ async fn look_at_folders(
 /// The exact keys a create holds beside its claim: the folder it creates
 /// in, whose key is the root's ([`crate::path_gate::ROOT_KEY`]) where that
 /// is the root, and each folder it must make.
-fn create_folder_keys(folders: &chan_workspace::MissingFolders) -> Vec<String> {
+pub(crate) fn create_folder_keys(folders: &chan_workspace::MissingFolders) -> Vec<String> {
     let parent = match folders.existing.as_str() {
         "" => crate::path_gate::ROOT_KEY,
         existing => existing,
@@ -5464,7 +5464,7 @@ fn create_with_folders(
     let result = make_folders(workspace, missing, &mut made)
         .and_then(|()| create_file_sync(workspace, body));
     if result.is_err() {
-        take_back_folders(workspace, &made);
+        take_back_folders(workspace, &made, "create");
     }
     result
 }
@@ -5473,7 +5473,7 @@ fn create_with_folders(
 /// ([`chan_workspace::Workspace::make_folder`]), and keep in `made` the
 /// token of each folder that mkdir made. A folder already there confers
 /// nothing and is no error: another program made it since the look.
-fn make_folders(
+pub(crate) fn make_folders(
     workspace: &chan_workspace::Workspace,
     missing: &[String],
     made: &mut Vec<chan_workspace::OwnedFolder>,
@@ -5486,13 +5486,17 @@ fn make_folders(
     Ok(())
 }
 
-/// Take back the folders a failed create made (`made`, shallowest first),
+/// Take back the folders a failed `what` made (`made`, shallowest first),
 /// deepest first ([`take_back_folder`]), and stop at the first one kept: the
 /// folders above a kept one hold it, or held it until another program moved
 /// it, and are left as they are.
-fn take_back_folders(workspace: &chan_workspace::Workspace, made: &[chan_workspace::OwnedFolder]) {
+pub(crate) fn take_back_folders(
+    workspace: &chan_workspace::Workspace,
+    made: &[chan_workspace::OwnedFolder],
+    what: &str,
+) {
     for owned in made.iter().rev() {
-        if !take_back_folder(workspace, owned, "create") {
+        if !take_back_folder(workspace, owned, what) {
             break;
         }
     }
