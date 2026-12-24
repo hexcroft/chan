@@ -2369,8 +2369,9 @@ struct TeamRequest {
 /// config.toml text, stamps `created_at` when omitted, validates, then
 /// either emits the paste-and-run bootstrap script (`--script`) or writes
 /// `config.toml` + the regenerated `bootstrap.md` + the dir tree through
-/// the Workspace sandbox AND brings the team up server-side via the
-/// terminal registry (lead first). `load` reads + validates
+/// the Workspace sandbox, as one operation of the tenant's path gate
+/// (`routes::team_config::write_team`), AND brings the team up server-side
+/// via the terminal registry (lead first). `load` reads + validates
 /// `{dir}/config.toml`, then emits the script (`--script`) or a one-line
 /// summary. All the config logic lives in `routes::team_config` so the CLI
 /// path and the HTTP route share one source of truth (the bootstrap is
@@ -2381,7 +2382,7 @@ struct TeamRequest {
 async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlResponse {
     use crate::routes::team_config::{
         ensure_created_at, generate_bootstrap_script, read_team_config, team_grid_shape,
-        validate_team_config, write_team_config,
+        validate_team_config, write_team, TeamWrite,
     };
 
     let TeamRequest {
@@ -2468,11 +2469,32 @@ async fn handle_team(req: TeamRequest, ctx: &ControlSocketCtx) -> ControlRespons
                     }
                 }
             }
-            if let Err(message) =
-                write_team_config(&workspace, dir, &config, brief_content.as_deref())
-            {
-                return ControlResponse::Error { message };
-            }
+            // The write is admitted by the tenant's path gate, which only a
+            // live tenant has: unset before recovery or gone at a close,
+            // nothing is written.
+            let Some(state) = ctx.app_state.get().and_then(std::sync::Weak::upgrade) else {
+                return ControlResponse::Error {
+                    message: crate::error::WORKSPACE_BUSY.to_string(),
+                };
+            };
+            let write = TeamWrite {
+                dir: dir.to_owned(),
+                config: config.clone(),
+                brief: brief_content,
+                keep_config: false,
+                keep_bootstrap: false,
+            };
+            let written = write_team(state, Arc::clone(&workspace), write, window_id.clone()).await;
+            let written = match written {
+                Ok(written) => written,
+                Err(refusal) => {
+                    return ControlResponse::Error {
+                        message: refusal.into_message(),
+                    }
+                }
+            };
+            // The reply and the spawn name the directory as the write did.
+            let dir = written.as_str();
             // The config + bootstrap.md + tree are on disk. Without a
             // terminal registry (a server with terminals disabled) there is
             // nothing to spawn into, so report the write and stop.
@@ -7067,15 +7089,16 @@ mod tests {
             (TeamOp::Load, true),
             (TeamOp::Load, false),
         ] {
-            let (_cfg, _root, cell) = bound_cell_with_shell_team("saved-team");
+            let (cfg, root, cell) = bound_cell_with_shell_team("saved-team");
             let (_terminal_root, registry) = empty_registry();
             let ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &ctx);
             ctx.terminal_registry
                 .set(Arc::new(registry))
                 .expect("terminal registry");
             let _guard = ctx.session_registry.join("w-focus", true, None).guard;
             let mut frames = ctx.events_tx.subscribe();
-            let response = handle_request(
+            let response = crate::path_gate::top_level(handle_request(
                 ControlRequest::TerminalTeam {
                     focus,
                     dir: if op == TeamOp::New {
@@ -7093,7 +7116,7 @@ mod tests {
                     tabs: true,
                 },
                 &ctx,
-            )
+            ))
             .await;
             assert!(
                 matches!(response, ControlResponse::Ok { .. }),
@@ -17082,7 +17105,7 @@ position = { row = 0, col = 1 }
         tempfile::TempDir,
         Arc<RwLock<Option<WorkspaceCell>>>,
     ) {
-        use crate::routes::team_config::write_team_config;
+        use crate::routes::team_config::write_team_fixture;
         let (cfg, root, cell) = bound_empty_cell();
         let workspace = cell
             .try_read()
@@ -17092,8 +17115,219 @@ position = { row = 0, col = 1 }
             .workspace
             .clone();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
-        write_team_config(&workspace, dir, &config, None).expect("write team");
+        write_team_fixture(&workspace, dir, &config, None).expect("write team");
         (cfg, root, cell)
+    }
+
+    /// A tenant over `ctx`'s workspace cell, installed as the control
+    /// socket's state the way a served tenant installs its own, for the
+    /// `handle_team` tests whose `new` writes the team: the tenant's path
+    /// gate admits that write. Its self-write notes outlive a slow run. The
+    /// caller keeps it for as long as the test wants a live tenant.
+    fn team_tenant(
+        cfg: &tempfile::TempDir,
+        root: &tempfile::TempDir,
+        ctx: &ControlSocketCtx,
+    ) -> Arc<AppState> {
+        let library =
+            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let state = Arc::new(AppState {
+            workspace_cell: Arc::clone(&ctx.workspace_cell),
+            self_writes: Arc::new(crate::self_writes::SelfWrites::with_window(
+                std::time::Duration::from_secs(600),
+            )),
+            ..crate::state::test_support::base_app_state(library, root.path().to_path_buf())
+        });
+        ctx.app_state
+            .set(Arc::downgrade(&state))
+            .expect("fresh state cell");
+        state
+    }
+
+    /// `cs terminal team new` for `dir` with SHELL_TEAM_TOML, on a server
+    /// with no terminal registry: the write alone.
+    fn new_shell_team(dir: &str, window_id: Option<&str>) -> TeamRequest {
+        TeamRequest {
+            focus: false,
+            dir: dir.to_string(),
+            op: TeamOp::New,
+            config_toml: Some(SHELL_TEAM_TOML.to_string()),
+            brief_content: None,
+            script: false,
+            window_id: window_id.map(str::to_string),
+            destination: None,
+            tabs: false,
+        }
+    }
+
+    /// The write needs the tenant, whose path gate admits it: before one is
+    /// installed, and once it is gone, `new` answers that the workspace is
+    /// busy and writes nothing.
+    #[tokio::test]
+    async fn handle_team_new_writes_nothing_without_a_live_tenant() {
+        for gone in [false, true] {
+            let (cfg, root, cell) = bound_empty_cell();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            if gone {
+                drop(team_tenant(&cfg, &root, &ctx));
+            }
+            assert_eq!(
+                ctx.app_state.get().map(|state| state.upgrade().is_some()),
+                gone.then_some(false),
+                "fixture: no tenant installed, or one that is gone"
+            );
+            let response =
+                crate::path_gate::top_level(handle_team(new_shell_team("agents", None), &ctx))
+                    .await;
+            assert!(
+                matches!(
+                    response,
+                    ControlResponse::Error { ref message }
+                        if message == crate::error::WORKSPACE_BUSY
+                ),
+                "tenant gone {gone}: {response:?}"
+            );
+            assert!(
+                !root.path().join("agents").exists(),
+                "tenant gone {gone}: nothing is written"
+            );
+        }
+    }
+
+    /// The two files `new` writes are noted as the requesting window's
+    /// writes, so their watcher events carry `$CHAN_WINDOW_ID`.
+    #[tokio::test]
+    async fn handle_team_new_notes_its_files_for_the_requesting_window() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let state = team_tenant(&cfg, &root, &ctx);
+        let response = crate::path_gate::top_level(handle_team(
+            new_shell_team("agents", Some("win-team")),
+            &ctx,
+        ))
+        .await;
+        assert!(
+            matches!(response, ControlResponse::Ok { .. }),
+            "unexpected response: {response:?}"
+        );
+        let window = SelfWriteOrigin::Window("win-team".to_string());
+        assert_eq!(
+            (
+                state.self_writes.origin("agents/config.toml"),
+                state.self_writes.origin("agents/bootstrap.md"),
+            ),
+            (window.clone(), window),
+            "(config.toml's note, bootstrap.md's)"
+        );
+    }
+
+    /// A refused write is reported in the sentence the route answers, which
+    /// names the file and the config that landed before it.
+    #[tokio::test]
+    async fn handle_team_new_reports_a_refused_write_in_the_routes_sentence() {
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+        workspace
+            .create_dir("agents/bootstrap.md")
+            .expect("a directory at bootstrap.md");
+        let refused = workspace
+            .write_text("agents/bootstrap.md", "text")
+            .expect_err("the facade refuses to write over a directory");
+        let response =
+            crate::path_gate::top_level(handle_team(new_shell_team("agents", None), &ctx)).await;
+        let ControlResponse::Error { message } = response else {
+            panic!("unexpected non-error response: {response:?}");
+        };
+        assert_eq!(
+            message,
+            format!("cannot write agents/bootstrap.md: {refused} (agents/config.toml was written)")
+        );
+        assert!(
+            root.path().join("agents/config.toml").is_file(),
+            "the config that landed stays"
+        );
+    }
+
+    /// A directory spelled `./agents/` is written and reported as `agents`,
+    /// the one spelling the write keys and names it by, which the spawn is
+    /// given too.
+    #[tokio::test]
+    async fn handle_team_new_reports_the_directory_in_the_spelling_it_wrote() {
+        let (cfg, root, cell) = bound_empty_cell();
+        let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
+        let response =
+            crate::path_gate::top_level(handle_team(new_shell_team("./agents/", None), &ctx)).await;
+        let ControlResponse::Ok { message } = response else {
+            panic!("unexpected non-ok response: {response:?}");
+        };
+        assert!(
+            message.contains(" written to agents ("),
+            "the reply names the directory as written: {message}"
+        );
+        assert!(
+            root.path().join("agents/config.toml").is_file(),
+            "the team is written at agents"
+        );
+    }
+
+    /// `new` makes the team's folders and writes its files on the blocking
+    /// pool: with the pool held the request does not end, and the team
+    /// directory's mkdir and the two files' writes each run off the
+    /// runtime's thread.
+    #[test]
+    fn handle_team_new_makes_and_writes_on_the_blocking_pool() {
+        use crate::collab_sessions::worked_on;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (cfg, root, cell) = bound_empty_cell();
+            let ctx = test_ctx(cell, ControlTenant::Workspace);
+            let _tenant = team_tenant(&cfg, &root, &ctx);
+            let workspace = workspace_from_cell(&ctx.workspace_cell).expect("bound cell");
+            let (tx, made) = std::sync::mpsc::channel();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &workspace.root().join("pool-control"),
+                move || {
+                    let _ = tx.send(std::thread::current().id());
+                },
+            );
+            let config = worked_on::watch("pool-control/config.toml");
+            let bootstrap = worked_on::watch("pool-control/bootstrap.md");
+            let response =
+                crate::state::test_support::assert_uses_blocking_pool(crate::path_gate::top_level(
+                    handle_team(new_shell_team("pool-control", None), &ctx),
+                ))
+                .await;
+            assert!(
+                matches!(response, ControlResponse::Ok { .. }),
+                "unexpected response: {response:?}"
+            );
+            let here = std::thread::current().id();
+            let off_runtime = |seen: &std::sync::mpsc::Receiver<std::thread::ThreadId>| {
+                seen.try_iter()
+                    .map(|thread| thread != here)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                (
+                    off_runtime(&made),
+                    off_runtime(&config),
+                    off_runtime(&bootstrap)
+                ),
+                (vec![true], vec![true], vec![true]),
+                "whether each ran off the runtime's thread: the directory's mkdir, \
+                 config.toml's write, bootstrap.md's"
+            );
+        });
     }
 
     #[tokio::test]
@@ -17216,7 +17450,7 @@ position = { row = 0, col = 1 }
     #[tokio::test]
     async fn a_team_load_script_keeps_an_existing_bootstrap_and_writes_a_missing_one() {
         use crate::routes::team_config::{
-            generate_bootstrap_md, read_team_config, write_team_config,
+            generate_bootstrap_md, read_team_config, write_team_fixture,
         };
         let (_cfg, root, cell) = bound_empty_cell();
         let workspace = cell
@@ -17227,8 +17461,9 @@ position = { row = 0, col = 1 }
             .workspace
             .clone();
         let config: TeamConfig = toml::from_str(SHELL_TEAM_TOML).expect("valid shell team");
-        write_team_config(&workspace, "saved", &config, Some("Custom brief.")).expect("saved team");
-        write_team_config(&workspace, "fresh", &config, None).expect("fresh team");
+        write_team_fixture(&workspace, "saved", &config, Some("Custom brief."))
+            .expect("saved team");
+        write_team_fixture(&workspace, "fresh", &config, None).expect("fresh team");
         std::fs::remove_file(root.path().join("fresh").join("bootstrap.md"))
             .expect("drop the fresh team's bootstrap.md");
         let saved = root.path().join("saved").join("bootstrap.md");
@@ -17413,18 +17648,20 @@ position = { row = 0, col = 1 }
     async fn handle_team_new_grid_refuses_a_multi_pane_window_untouched() {
         // The single-pane precondition runs BEFORE the write and the spawn: a
         // refusal leaves no config.toml on disk and no PTY in the registry,
-        // and the message names every way out.
-        let (_cfg, root, cell) = bound_empty_cell();
+        // and the message names every way out. A live tenant is installed,
+        // so the write would have run had the check let it.
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let team = handle_team(
+        let team = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17437,7 +17674,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        );
+        ));
         let reply = answer_pane_query(&mut events_rx, &ctx.window_bus, "win-grid", 2);
         let (response, ()) = tokio::join!(team, reply);
         match response {
@@ -17464,17 +17701,18 @@ position = { row = 0, col = 1 }
         // One pane in the window: the precondition passes, the team comes up,
         // and the surfacing push carries each member's grid coordinate for
         // the SPA to carve by.
-        let (_cfg, root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let team = handle_team(
+        let team = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17487,7 +17725,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        );
+        ));
         let reply = answer_pane_query(&mut events_rx, &ctx.window_bus, "win-grid", 1);
         let (response, ()) = tokio::join!(team, reply);
         match response {
@@ -17520,17 +17758,18 @@ position = { row = 0, col = 1 }
         // `--tabs` opts out of the grid: no pane_query round-trip (the spawn
         // would deadlock on one here, since nothing answers the bus) and the
         // push carries no positions, so the SPA takes its stacking path.
-        let (_cfg, _root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let response = handle_team(
+        let response = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17543,7 +17782,7 @@ position = { row = 0, col = 1 }
                 tabs: true,
             },
             &ctx,
-        )
+        ))
         .await;
         assert!(
             matches!(response, ControlResponse::Ok { .. }),
@@ -17565,17 +17804,18 @@ position = { row = 0, col = 1 }
         // `--pane` names the seed to carve, replacing the single-pane
         // precondition: no pane_query round-trip, and the push keeps both the
         // destination and the grid coordinates.
-        let (_cfg, _root, cell) = bound_empty_cell();
+        let (cfg, root, cell) = bound_empty_cell();
         let (_rroot, registry) = empty_registry();
         let registry = Arc::new(registry);
         let ctx = test_ctx(cell, ControlTenant::Workspace);
+        let _tenant = team_tenant(&cfg, &root, &ctx);
         let mut events_rx = ctx.events_tx.subscribe();
         let _window = ctx.session_registry.join("win-grid", true, None).guard;
         assert!(
             ctx.terminal_registry.set(registry.clone()).is_ok(),
             "fresh registry cell"
         );
-        let response = handle_team(
+        let response = crate::path_gate::top_level(handle_team(
             TeamRequest {
                 focus: false,
                 dir: "grid-team".to_string(),
@@ -17591,7 +17831,7 @@ position = { row = 0, col = 1 }
                 tabs: false,
             },
             &ctx,
-        )
+        ))
         .await;
         assert!(
             matches!(response, ControlResponse::Ok { .. }),
