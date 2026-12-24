@@ -11,7 +11,8 @@
 //! editable/sniffed text -> editor tab, missing -> create empty and open,
 //! binary -> file browser reveal. Local and graph commands ride `/ws` back to
 //! the submitting window. The HTTP reply carries the queued acknowledgment,
-//! plus `window` for a routed open, or a refusal (400 `{error}`).
+//! plus `window` for a routed open, or a refusal. A missing file is created
+//! under the same path admission as a file created through the file routes.
 //!
 //! `must_exist` is the terminal link menu's mode: a path that does not exist
 //! answers 404 `{error}` before anything is routed, both openers are told to
@@ -60,7 +61,8 @@ pub struct OpenRequest {
 
 /// `POST /api/open` - queue an open locally or route it through the host.
 /// A 200 carries `message`, plus `window` when routed. A refusal answers 400,
-/// a missing path under `must_exist` 404; a failed blocking task answers 500.
+/// a missing path under `must_exist` 404. A create can also return a path
+/// admission or editor refusal. A failed blocking task answers 500.
 pub async fn api_open(
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenRequest>,
@@ -178,29 +180,21 @@ pub async fn api_open(
             return err(status, error.to_string());
         }
     }
-    // open_path stats, canonicalizes, and may create the file: blocking fs
-    // work, so run it off the async worker like the files routes do.
-    let self_writes = Arc::clone(&state.self_writes);
-    let session_registry = Arc::clone(&state.session_registry);
-    let events_tx = state.events_tx.clone();
-    let result = run_blocking("open", move || {
-        crate::control_socket::open_path(
-            &workspace,
-            &self_writes,
-            &window_id,
-            &requested,
-            None,
-            true,
-            missing,
-            &session_registry,
-            &events_tx,
-        )
-    })
-    .await;
-    match result {
-        Ok(Ok(message)) => ok_message(message),
-        Ok(Err(error)) => err(StatusCode::BAD_REQUEST, error),
-        Err(failed) => failed.into_response(),
+    match crate::control_socket::open_path(
+        &workspace,
+        || Some(Arc::clone(&state)),
+        &window_id,
+        &requested,
+        None,
+        true,
+        missing,
+        &state.session_registry,
+        &state.events_tx,
+    )
+    .await
+    {
+        Ok(message) => ok_message(message),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -241,6 +235,17 @@ mod tests {
         axum::Router,
         crate::session_presence::SessionGuard,
     ) {
+        let (cfg, root, rx, state, guard) = test_state();
+        (cfg, root, rx, crate::router(state), guard)
+    }
+
+    fn test_state() -> (
+        TempDir,
+        TempDir,
+        broadcast::Receiver<String>,
+        Arc<AppState>,
+        crate::session_presence::SessionGuard,
+    ) {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -253,7 +258,7 @@ mod tests {
         });
         let events_rx = state.events_tx.subscribe();
         let session_guard = state.session_registry.join("w-1", true, None).guard;
-        (cfg, root, events_rx, crate::router(state), session_guard)
+        (cfg, root, events_rx, state, session_guard)
     }
 
     async fn post_open(router: axum::Router, target: &str) -> (StatusCode, serde_json::Value) {
@@ -288,7 +293,14 @@ mod tests {
         router: axum::Router,
         body: serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let resp = router
+        let resp = post_open_response(router, body).await;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn post_open_response(router: axum::Router, body: serde_json::Value) -> Response {
+        router
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -299,10 +311,7 @@ mod tests {
                     .unwrap(),
             )
             .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
+            .unwrap()
     }
 
     fn next_frame(rx: &mut broadcast::Receiver<String>) -> serde_json::Value {
@@ -403,6 +412,191 @@ mod tests {
         let created = root.path().join("fresh.md");
         assert!(created.is_file(), "created empty on disk");
         assert_eq!(std::fs::read_to_string(created).unwrap(), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_creation_alone_waits_for_the_parent_and_leaf() {
+        let (_cfg, root, mut rx, state, _guard) = test_state();
+        let workspace = state.try_workspace().unwrap();
+        let router = crate::router(Arc::clone(&state));
+        workspace.write_text("notes/old.md", "original").unwrap();
+        let path = "notes/new.md";
+        let parent = state.gate.test_hold_key("notes").await;
+        let attempts = state.gate.test_attempts();
+        let (status, body) = post_open_existing(router.clone(), path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(rx.try_recv().is_err());
+        for existing in [
+            post_open(router.clone(), "notes/old.md").await,
+            post_open_existing(router.clone(), "notes/old.md").await,
+        ] {
+            assert_eq!(existing.0, StatusCode::OK, "{}", existing.1);
+            assert_eq!(next_frame(&mut rx)["path"], "notes/old.md");
+        }
+        assert_eq!(state.gate.test_attempts(), attempts);
+        drop(parent);
+
+        for key in ["notes", path] {
+            let held = state.gate.test_hold_key(key).await;
+            let response = post_open_response(
+                router.clone(),
+                serde_json::json!({"window_id":"w-1","target":"./notes//new.md"}),
+            )
+            .await;
+            drop(held);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{key}");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "path_busy");
+            assert!(!root.path().join(path).exists());
+            assert!(rx.try_recv().is_err());
+            assert!(!state.self_writes.should_suppress(path));
+            assert!(state.gate.fences().is_empty());
+            assert_eq!(state.gate.test_keys_in_use(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn open_creation_never_makes_a_parent_lost_before_admission() {
+        let (_cfg, root, mut rx, state, _guard) = test_state();
+        let parent = root.path().join("notes");
+        let workspace = state.try_workspace().unwrap();
+        let path = "notes/new.md";
+        workspace.write_text(path, "old").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        let id =
+            crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"old", stat.mtime_ns, 7);
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.remove(path).unwrap();
+        crate::routes::files::create_plan_hold::set(
+            root.path(),
+            path,
+            Box::new(move || std::fs::remove_dir(parent).unwrap()),
+        );
+        let (status, body) = post_open(crate::router(Arc::clone(&state)), path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not found: notes")),
+            "{body}"
+        );
+        assert!(!root.path().join("notes").exists());
+        assert_eq!(
+            crate::doc_sessions::cold_authority(&workspace, path, "old", &stat),
+            Some((id, 7)),
+            "the missing parent must stop creation before history retirement"
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!state.self_writes.should_suppress(path));
+    }
+
+    #[tokio::test]
+    async fn open_creation_opens_a_directory_that_wins_before_preparation() {
+        let (_cfg, root, mut rx, state, _guard) = test_state();
+        let path = "new.md";
+        let winner = root.path().join(path);
+        crate::routes::files::create_plan_hold::set(
+            root.path(),
+            path,
+            Box::new(move || std::fs::create_dir(winner).unwrap()),
+        );
+        let (status, body) = post_open(crate::router(Arc::clone(&state)), path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let command = next_frame(&mut rx);
+        assert_eq!(command["command"], "open_browser");
+        assert_eq!(command["path"], path);
+        assert_eq!(command["enter"], true);
+        assert!(root.path().join(path).is_dir());
+        assert!(!state.self_writes.should_suppress(path));
+    }
+
+    #[tokio::test]
+    async fn open_creation_preserves_a_deleted_documents_unwritten_edit() {
+        let (_cfg, root, mut rx, state, _guard) = test_state();
+        let workspace = state.try_workspace().unwrap();
+        let path = "dirty.md";
+        workspace.write_text(path, "base").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, path, "w-1", None)
+            .await
+            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c".into(),
+                changes: serde_json::from_value(serde_json::json!([4, [0, "!"]])).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.session().authority_view().0, "base!");
+        assert_eq!(workspace.read_text(path).unwrap(), "base");
+        workspace.remove(path).unwrap();
+
+        let (status, body) = post_open(crate::router(Arc::clone(&state)), path).await;
+        assert!(!status.is_success(), "{body}");
+        assert_eq!(
+            page.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert_eq!(page.session().authority_view().0, "base!");
+        assert!(!root.path().join(path).exists());
+        assert!(rx.try_recv().is_err());
+        assert!(!state.self_writes.should_suppress(path));
+    }
+
+    #[tokio::test]
+    async fn open_creation_retires_a_gone_history_and_notes_the_window_only_after_thaw() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (_cfg, _root, mut rx, state, _guard) = test_state();
+        let router = crate::router(Arc::clone(&state));
+        let workspace = state.try_workspace().unwrap();
+        let path = "notes/n.md";
+        workspace.write_text(path, "").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        let id = crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"", stat.mtime_ns, 7);
+        let history = || crate::doc_sessions::cold_authority(&workspace, path, "", &stat);
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.remove(path).unwrap();
+        let frozen = state.doc_sessions.freeze();
+        let (status, body) = post_open(router.clone(), path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(history(), Some((id, 7)));
+        assert!(!workspace.exists(path));
+        assert!(rx.try_recv().is_err());
+        assert!(!state.self_writes.should_suppress(path));
+        drop(frozen);
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let _hook = chan_workspace::judged_publish_hooks::set(&workspace.root().join(path), {
+            let state = Arc::clone(&state);
+            let seen = Arc::clone(&seen);
+            move || {
+                let keys = ["notes", path];
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| state.gate.test_users(key)),
+                    keys.map(|key| state.gate.fences().covers(key)),
+                    state.self_writes.origin(path),
+                ));
+            }
+        });
+        let (status, body) = post_open(router, "./notes//n.md").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(next_frame(&mut rx)["path"], path);
+        assert_eq!(workspace.read_text(path).unwrap(), "");
+        assert_eq!(history(), None);
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some(([1, 1], [false, true], SelfWriteOrigin::Window("w-1".into())))
+        );
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
     }
 
     #[tokio::test]

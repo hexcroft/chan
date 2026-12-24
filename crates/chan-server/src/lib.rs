@@ -1154,6 +1154,9 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             chan_library::UnserveScope::Unsupported
         }
     };
+    // The socket must start before the terminal registry can name it.
+    // Only its workspace creates need the state built from that registry.
+    let control_state = Arc::new(std::sync::OnceLock::new());
     let (control_socket_env, control_socket) = start_control_socket(
         control_identity.as_deref(),
         &config.prefix,
@@ -1161,7 +1164,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
             library_id: control_identity.clone(),
             workspace_cell: workspace_cell.clone(),
             events_tx: events_tx.clone(),
-            self_writes: self_writes.clone(),
+            app_state: Arc::clone(&control_state),
             terminal_registry: terminal_registry_cell.clone(),
             survey_bus: survey_bus.clone(),
             window_bus: window_bus.clone(),
@@ -1334,6 +1337,7 @@ async fn build_tenant_app(build: TenantBuild, config: &ServeConfig) -> Result<Ap
     // the flushers and reconcilers start and before the first request.
     state.gate.enable();
     if matches!(tenant, TenantKind::Workspace { .. }) {
+        let _ = control_state.set(Arc::downgrade(&state));
         // The shutdown's first step, shared by both flushers: the records
         // of both kinds before either kind's files.
         let records_first = Arc::new(collab_sessions::RecordsFirst::new(
@@ -3557,6 +3561,31 @@ mod tenant_builder_tests {
                 }
                 other => panic!("{kind}: open_path probe was not refused: {other:?}"),
             }
+        }
+        // A create over the socket is admitted through the tenant state,
+        // which only the built tenant hands its socket.
+        {
+            let state = &workspace_app.state;
+            let _window = state
+                .session_registry
+                .join("builder-open", true, None)
+                .guard;
+            let _frames = state.events_tx.subscribe();
+            let create = serde_json::json!({
+                "type": "open_path",
+                "window_id": "builder-open",
+                "path": opened,
+            })
+            .to_string();
+            assert!(!opened.exists());
+            match control_round_trip(&socket(&workspace_app), &create).await {
+                ControlResponse::Ok { message } => {
+                    assert_eq!(message, "open request queued for builder-proof.md")
+                }
+                other => panic!("workspace: open_path did not create: {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&opened).unwrap(), "");
+            std::fs::remove_file(&opened).unwrap();
         }
         assert!(workspace_app.mcp_bridge.is_some());
         assert!(terminal_app.mcp_bridge.is_none());
