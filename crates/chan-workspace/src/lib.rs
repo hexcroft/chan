@@ -151,11 +151,11 @@ pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
     DirEntry, EmptyRemoval, FileStat, ForgetRemoved, ForgetSubtreeOutcome, Forgot, ListedFiles,
     Published, RecoveryAction, RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus,
-    RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan, RemovalReservation,
-    RenameOutcome, RenamePlan, ResolvedLink, RewriteCandidates, RewritePlan, RewriteStep,
-    SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath,
-    WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
-    TEXT_WRITE_LIMIT,
+    RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan,
+    RemovalProgress, RemovalRelease, RemovalReservation, RenameOutcome, RenamePlan, ResolvedLink,
+    RewriteCandidates, RewritePlan, RewriteStep, SearchOpts, StagedRemoval, TextReadEvent,
+    TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath, WorkspaceReadiness, WritableFile,
+    WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE, TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
     EffectiveSearchMode, EffectiveWorkspaceTraversal, WorkspaceContentHit, WorkspaceEntityMatch,

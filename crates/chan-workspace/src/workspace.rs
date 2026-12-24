@@ -46,9 +46,10 @@ pub use listed_files::ListedFiles;
 mod removal;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use removal::removal_hooks;
+pub(crate) use removal::{replay_staged, staged_meta};
 pub use removal::{
-    ForgetRemoved, Forgot, RemovalContent, RemovalFailure, RemovalIssued, RemovalMode, RemovalPlan,
-    RemovalReservation,
+    ForgetRemoved, Forgot, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued,
+    RemovalMode, RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, StagedRemoval,
 };
 
 /// Canonical editable-content threshold. It caps new `write_text` content,

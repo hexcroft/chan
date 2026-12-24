@@ -355,6 +355,41 @@ fn normalized_destination_keeps_its_root_prefix_and_sampled_generation() {
     trace.assert_events(&[trace.file(WatchKind::Modified, "mounted/target.md")]);
 }
 
+/// A file renamed to the trash's hidden name, as a cross-device removal of
+/// one file does before it checks the file against its copy, leaves its
+/// path as a file moved out of the root does: one departure, no event
+/// naming the hidden name and nothing registered. What is left of it under
+/// that name, renamed to a visible name beside its own, arrives as that
+/// name.
+#[test]
+fn a_file_under_the_trash_hidden_name_departs_and_its_leftover_arrives() {
+    let mut trace = Trace::new();
+    trace.rename(RenameMode::From, &["notes/a.md"], 51);
+    trace.rename(RenameMode::To, &["notes/.chan-trash-del-2"], 51);
+    trace.rename(
+        RenameMode::Both,
+        &["notes/a.md", "notes/.chan-trash-del-2"],
+        51,
+    );
+    let generation = trace.policy.read().unwrap().generation();
+    let departure =
+        WatchEvent::rename(Some("notes/a.md".into()), None, false, Some(51), generation);
+    trace.assert_events(std::slice::from_ref(&departure));
+
+    trace.rename(RenameMode::From, &["notes/.chan-trash-del-2"], 52);
+    trace.rename(RenameMode::To, &["notes/a copy.md"], 52);
+    trace.rename(
+        RenameMode::Both,
+        &["notes/.chan-trash-del-2", "notes/a copy.md"],
+        52,
+    );
+    trace.assert_events(&[departure, trace.arrival("notes/a copy.md", 52)]);
+    assert!(matches!(
+        trace.received_commands.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
+
 /// A folder renamed to the trash's hidden name, as a removal does before it
 /// moves the folder into the trash, leaves its path as a folder moved out of
 /// the root does: one departure of the folder, its registration dropped, no

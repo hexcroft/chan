@@ -18,6 +18,14 @@ use crate::no_replace::{self, MoveError, Refusal};
 use crate::rooted_fs::{describe_cap_file_kind, move_to_free_name, FreeName, RemovalLook};
 use crate::trash::{self, DeleteIntent, IntentMode, PAYLOAD, PROBE, TRASH_RETENTION_SECS};
 
+#[path = "workspace_removal_staged.rs"]
+mod staged;
+#[cfg(test)]
+#[path = "workspace_removal_staged_tests.rs"]
+mod staged_tests;
+pub(crate) use staged::{replay_staged, staged_meta};
+pub use staged::{RemovalCheck, RemovalProgress, RemovalRelease, StagedRemoval};
+
 /// How a removal moves its source into the trash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalMode {
@@ -28,7 +36,8 @@ pub enum RemovalMode {
     SameDevice,
     /// The source's folder is on another device than the trash, or a rename
     /// between them was refused as crossing devices: the source has to be
-    /// copied, which [`Workspace::remove_planned`] does not do.
+    /// copied, which [`Workspace::remove_planned`] does not do and
+    /// [`Workspace::stage_removal`] does.
     CrossDevice,
 }
 
@@ -36,8 +45,9 @@ pub enum RemovalMode {
 /// and marked as a delete in flight, the hidden name its source takes while
 /// it moves, and how it moves. It holds no handle and does nothing when
 /// dropped: a reservation dropped without
-/// [`discard_removal`](Workspace::discard_removal) or
-/// [`remove_planned`](Workspace::remove_planned) leaves its entry for the
+/// [`discard_removal`](Workspace::discard_removal),
+/// [`remove_planned`](Workspace::remove_planned) or
+/// [`stage_removal`](Workspace::stage_removal) leaves its entry for the
 /// replay at the workspace's next open, which removes it.
 #[derive(Debug)]
 pub struct RemovalReservation {
@@ -129,8 +139,13 @@ impl RemovalPlan {
     }
 }
 
-/// A removal [`Workspace::remove_planned`] issued: the source is in its trash
-/// entry.
+/// A removal [`Workspace::remove_planned`] or [`Workspace::remove_staged`]
+/// issued: the source, or its copy, is in its trash entry. One that crossed
+/// devices also carries what the rest of it needs: the copy's manifest, the
+/// verdict of each entry's last check and the files copied again. It holds
+/// no handle and does nothing when dropped: one dropped before
+/// [`release_leftovers`](Workspace::release_leftovers) leaves its intent
+/// for the replay at the next open, which finishes it.
 #[derive(Debug)]
 pub struct RemovalIssued {
     trash_id: String,
@@ -138,6 +153,7 @@ pub struct RemovalIssued {
     path: String,
     is_folder: bool,
     complete: bool,
+    staged: Option<Box<staged::Published>>,
 }
 
 impl RemovalIssued {
@@ -166,14 +182,17 @@ impl RemovalIssued {
     /// Whether the trash entry is final: listed, restorable, and owing the
     /// removal no more work. A same-device removal is complete once it
     /// answers, even where unlinking its marker or its intent failed, which
-    /// is logged and left to the replay at the next open.
+    /// is logged and left to the replay at the next open. A cross-device
+    /// removal never is: its original waits under the hidden name until
+    /// [`release_leftovers`](Workspace::release_leftovers) consumes it.
     pub fn is_complete(&self) -> bool {
         self.complete
     }
 }
 
-/// A removal [`Workspace::remove_planned`] refused, with where the content
-/// is now. Every refusal is final: the reservation is spent.
+/// A removal [`Workspace::remove_planned`] or [`Workspace::remove_staged`]
+/// refused, with where the content is now. Every refusal is final: the
+/// reservation, or the stage, is spent.
 #[derive(Debug)]
 pub struct RemovalFailure {
     /// Why the removal was refused. A source that is no longer what the plan
@@ -219,7 +238,10 @@ pub enum RemovalContent {
     AtTombstone,
     /// In the trash entry, from where nothing could move it back. The entry
     /// keeps its intent, and the replay at the next open makes it an
-    /// ordinary, restorable trash entry.
+    /// ordinary, restorable trash entry. For
+    /// [`Workspace::remove_staged`] that is the copy, and the original waits
+    /// under the hidden name until that replay checks it against the copy,
+    /// removes what checks out and gives the rest a visible name.
     InTrashForReplay,
 }
 
@@ -261,7 +283,10 @@ impl Workspace {
     ///   that is neither a regular file nor a folder `SpecialFile`, with no
     ///   trash entry made;
     /// - expired trash entries are swept ([`trash::sweep_expired`], its
-    ///   errors ignored), the only sweep of any removal call;
+    ///   errors ignored), the only sweep of any removal call, and the stages
+    ///   of cross-device removals whose entry holds no intent (refused or
+    ///   given up) are removed (`trash::reclaim_stages`), with no lock of
+    ///   the caller's held;
     /// - a trash entry is made by an exclusive `create_dir`, retried with a
     ///   fresh id when another removal took the name;
     /// - the device of the folder that holds the source is compared with the
@@ -279,8 +304,8 @@ impl Workspace {
     /// empty trash takes before it removes an entry with no readable
     /// `meta.json`, so neither reclaims the entry while it is still bare. A
     /// failure once the entry exists removes it before answering. Its cost
-    /// is the sweep, a handful of syscalls and two synced writes in the
-    /// trash.
+    /// is the sweep, the reclaim, a handful of syscalls and two synced
+    /// writes in the trash.
     pub fn reserve_removal(&self, rel: &str) -> Result<RemovalReservation> {
         let rel_path = self.rel(rel)?;
         let source = fs_ops::rel_path_text(&rel_path);
@@ -305,6 +330,7 @@ impl Workspace {
             });
         }
         let _ = trash::sweep_expired(&self.paths.trash, TRASH_RETENTION_SECS);
+        trash::reclaim_stages(&self.paths.trash, &trash::staging_root(&self.paths.root));
         let _births = trash::hold_entry_births(&self.paths.trash);
         let (id, entry) = trash::reserve_entry(&self.paths.trash)?;
         let intent = DeleteIntent::new(&id, &source, IntentMode::SameDevice);
@@ -356,11 +382,11 @@ impl Workspace {
     /// left under its hidden name beside the source (a device probe) is
     /// removed by a nonrecursive `rmdir`, and then the trash entry with its
     /// intent and marker. An entry that holds anything besides its intent,
-    /// its marker and an empty `probe` folder (a moved source, or a private
-    /// name the no-replace fallback left in it) is kept and logged, and the
-    /// answer is still `Ok`: the replay at the next open owns it. An error is
-    /// the failure to remove the entry, which the replay at the next open
-    /// then removes.
+    /// its marker, a staged copy's `staged.json` and an empty `probe` folder
+    /// (a moved source, or a private name the no-replace fallback left in
+    /// it) is kept and logged, and the answer is still `Ok`: the replay at
+    /// the next open owns it. An error is the failure to remove the entry,
+    /// which the replay at the next open then removes.
     pub fn discard_removal(&self, reservation: RemovalReservation) -> Result<()> {
         if let Ok(rel_path) = self.rel(&reservation.intent.source_path) {
             if let Ok((parent, _)) = self.fs.removal_parent(&rel_path) {
@@ -619,6 +645,7 @@ impl Workspace {
             path: plan.path.clone(),
             is_folder: plan.is_folder(),
             complete: true,
+            staged: None,
         })
     }
 
@@ -963,9 +990,10 @@ fn entry_error(entry: &Path, error: std::io::Error) -> ChanError {
 }
 
 /// Remove the trash entry `entry` while it holds nothing but its intent, its
-/// marker and an empty `probe` folder ([`trash::discard_reservation`]);
-/// anything else in it may be the source, and the entry is kept for the
-/// replay at the next open (logged). An entry already gone is fine.
+/// marker, its `staged.json` and an empty `probe` folder
+/// ([`trash::discard_reservation`]); anything else in it may be the source,
+/// and the entry is kept for the replay at the next open (logged). An entry
+/// already gone is fine.
 fn discard_entry(entry: &Path) -> Result<()> {
     match trash::discard_reservation(entry) {
         Ok(true) => Ok(()),
@@ -1044,17 +1072,35 @@ pub mod removal_hooks {
         /// In [`Workspace::plan_removal`], after the device probe, whatever
         /// it answered, before its answer is acted on.
         Probed,
-        /// In [`Workspace::remove_planned`], after every check, before the
+        /// In [`Workspace::remove_planned`] and
+        /// [`Workspace::remove_staged`], after every check, before the
         /// first rename.
         Checked,
-        /// After a folder took its hidden name, before it is judged.
+        /// After the source took its hidden name (a folder in
+        /// [`Workspace::remove_planned`], a folder or a file in
+        /// [`Workspace::remove_staged`]), before it is judged.
         Tombstoned,
-        /// After the source was renamed into its trash entry, before
-        /// `meta.json` is written (and, for a file, before it is judged).
+        /// After the source, or a staged copy, was renamed into its trash
+        /// entry, before `meta.json` is written (and, for a file
+        /// [`Workspace::remove_planned`] moves, before it is judged).
         PayloadPlaced,
-        /// After `meta.json` landed, before the marker and the intent are
-        /// unlinked.
+        /// After `meta.json` landed: on one device before the marker and
+        /// the intent are unlinked, across devices before the emptied stage
+        /// is removed.
         MetaPublished,
+        /// In [`Workspace::stage_removal`], after `staged.json` landed,
+        /// before the call answers.
+        Staged,
+        /// In [`Workspace::verify_removal`], once per call, before the first
+        /// entry is checked.
+        Verifying,
+        /// In [`Workspace::recopy_drifted`], for each file copied again,
+        /// after the file under the hidden name is opened and its marks are
+        /// read, before its first byte is copied.
+        Recopying,
+        /// In [`Workspace::remove_verified`], after a call that removed at
+        /// least one entry, before it answers.
+        BatchRemoved,
     }
 
     type Key = (PathBuf, Step);

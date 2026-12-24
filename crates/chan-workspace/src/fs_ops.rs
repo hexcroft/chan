@@ -1984,6 +1984,16 @@ pub mod durability_hooks {
         meet(Op::SyncFile(node_of(&file.metadata()?)))
     }
 
+    /// [`sync_file`] for a `std` handle.
+    pub(crate) fn sync_std_file(file: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        meet(Op::SyncFile(Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+
     /// Meet the publication call that names `leaf` in `dir`.
     pub(crate) fn publish(dir: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> io::Result<()> {
         meet(Op::Publish {
@@ -2100,6 +2110,14 @@ pub(crate) fn sync_dir_observed(dir: &cap_std::fs::Dir) -> Result<()> {
     durability_hooks::sync_dir(dir)
         .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
     sync_dir_handle(dir)
+}
+
+/// Sync the open file `file`, data and metadata, meeting the durability seam
+/// first.
+pub(crate) fn sync_file_observed(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_std_file(file)?;
+    file.sync_all()
 }
 
 /// How far a publication proves the place of the file it named.

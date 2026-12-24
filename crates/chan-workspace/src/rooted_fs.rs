@@ -4530,9 +4530,41 @@ pub(crate) fn move_to_free_name(
     parent: &cap_std::fs::Dir,
     leaf: &std::ffi::OsStr,
 ) -> std::io::Result<FreeName> {
+    move_to_first_free(from_dir, from, parent, leaf, 0).map(|(n, name)| {
+        if n == 0 {
+            FreeName::AtName
+        } else {
+            FreeName::Beside(name)
+        }
+    })
+}
+
+/// [`move_to_free_name`] that never takes `leaf` itself: the entry goes to
+/// the first free name beside it (`<stem> copy<ext>`, then `<stem> copy
+/// 2<ext>`, ...), which is answered, so what it holds is never read as the
+/// entry that had `leaf`.
+pub(crate) fn move_to_free_sibling(
+    from_dir: &cap_std::fs::Dir,
+    from: &std::path::Path,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<std::ffi::OsString> {
+    move_to_first_free(from_dir, from, parent, leaf, 1).map(|(_, name)| name)
+}
+
+/// The moves of [`move_to_free_name`] and [`move_to_free_sibling`], from
+/// the `first`th name on (0 is `leaf` itself), answering which name took
+/// the entry.
+fn move_to_first_free(
+    from_dir: &cap_std::fs::Dir,
+    from: &std::path::Path,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    first: u32,
+) -> std::io::Result<(u32, std::ffi::OsString)> {
     use std::io::{Error, ErrorKind};
 
-    for n in 0..=FREE_NAME_ATTEMPTS {
+    for n in first..=FREE_NAME_ATTEMPTS {
         let name = if n == 0 {
             leaf.to_os_string()
         } else {
@@ -4545,8 +4577,7 @@ pub(crate) fn move_to_free_name(
                 parent,
                 std::path::Path::new(&name),
             ) {
-                Ok(()) if n == 0 => return Ok(FreeName::AtName),
-                Ok(()) => return Ok(FreeName::Beside(name)),
+                Ok(()) => return Ok((n, name)),
                 Err(error) => error,
             };
         let error = refusal.into_io();

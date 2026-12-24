@@ -962,8 +962,9 @@ fn the_replay_gives_a_source_under_the_hidden_name_the_first_free_name() {
 
 /// A cross-device delete interrupted with its copy in the entry and its
 /// original still under the hidden name reopens to an ordinary entry and the
-/// original under a visible name; a staging folder with no delete in flight
-/// is removed and one with a delete in flight kept.
+/// original under the first free name beside the source's, never the
+/// source's own; a staging folder with no delete in flight is removed and
+/// one with a delete in flight kept.
 #[test]
 fn the_replay_of_a_cross_device_delete_leaves_nothing_hidden() {
     let f = Fixture::new();
@@ -991,7 +992,8 @@ fn the_replay_of_a_cross_device_delete_leaves_nothing_hidden() {
 
     let f = f.reopen();
     assert!(hidden_names(&f.abs("dir")).is_empty());
-    assert_eq!(files_below(&f.abs("dir/notes")), before);
+    assert_eq!(files_below(&f.abs("dir/notes copy")), before);
+    assert!(!f.abs("dir/notes").exists());
     assert!(!entry.join("delete-intent.json").exists());
     let listed = f.ws().trash_list().unwrap();
     assert_eq!(listed.len(), 1);
@@ -1139,6 +1141,7 @@ fn the_removal_types_are_send_and_static() {
     assert_send_static::<RemovalPlan>();
     assert_send_static::<RemovalIssued>();
     assert_send_static::<RemovalFailure>();
+    assert_send_static::<StagedRemoval>();
     assert_send_static::<removal_hooks::IndexLockHold>();
 }
 
@@ -1163,8 +1166,8 @@ fn a_removal_failure_reads_and_converts_as_its_error() {
 /// A delete whose source is in its entry, with no meta.json, reopens to one
 /// restorable entry even when the source's folder is gone by then: nothing
 /// of that folder is needed to finish it. A cross-device delete in the same
-/// state keeps its intent, since its original under the hidden name cannot
-/// be reached to give it a visible name.
+/// state finishes too, its copy restorable, while its original stays under
+/// the hidden name in the folder that moved.
 #[test]
 fn a_placed_payload_whose_folder_is_gone_reopens_to_one_restorable_entry() {
     let f = Fixture::new();
@@ -1187,9 +1190,13 @@ fn a_placed_payload_whose_folder_is_gone_reopens_to_one_restorable_entry() {
     std::fs::rename(f.abs("other"), f.abs("other-moved")).unwrap();
     let f = f.reopen();
 
-    assert_eq!(intents(&f.trash()), [crossing_entry]);
-    let listed = f.ws().trash_list().unwrap();
-    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(intents(&f.trash()).is_empty());
+    assert_eq!(hidden_names(&f.abs("other-moved")).len(), 1);
+    let mut listed = f.ws().trash_list().unwrap();
+    listed.sort_by(|a, b| a.original_path.cmp(&b.original_path));
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(f.trash().join(&listed[1].id), crossing_entry);
+    assert_eq!(listed[1].original_path, "other/notes");
     assert_eq!(listed[0].id, id);
     assert_eq!(listed[0].original_path, "dir/notes");
     assert!(listed[0].is_dir);

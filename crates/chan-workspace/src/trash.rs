@@ -23,9 +23,9 @@
 //                            by id is the only way to delete it. A
 //                            delete in flight writes it beside
 //                            delete-intent.json and removes it only once
-//                            meta.json has landed, so a release that
-//                            knows nothing of the intent keeps the entry
-//                            too.
+//                            meta.json has landed, or, across devices,
+//                            with the intent, so a release that knows
+//                            nothing of the intent keeps the entry too.
 //       delete-intent.json   present while a delete is still in flight:
 //                            it names the source path, the hidden name
 //                            the source takes while it moves, the entry
@@ -35,6 +35,11 @@
 //                            died first, so the sweep, the listing,
 //                            empty trash, restore and purge by id all
 //                            pass it by.
+//       staged.json          a cross-device delete's description of its
+//                            copy: each entry it took, each file with its
+//                            identity and SHA-256, which the original
+//                            left under the hidden name is checked
+//                            against before any of it is removed.
 //
 // `<id>` is `unix_nanos`, with a `-N` suffix on the rare same-nanosecond
 // collision, taken by an exclusive `create_dir` that retries with a fresh
@@ -105,6 +110,11 @@ pub(crate) const PAYLOAD: &str = "payload";
 /// The name a delete's device probe takes inside its entry, for the moment
 /// between its rename into the entry and its removal there.
 pub(crate) const PROBE: &str = "probe";
+
+/// File in the entry of a cross-device delete describing its copy: every
+/// entry it took, each file with its identity and its SHA-256, written once
+/// the copy is made and never rewritten. It holds no user content.
+pub(crate) const STAGED_FILE: &str = "staged.json";
 
 /// Held by a delete from the `create_dir` of its entry until its intent and
 /// marker have landed, and by a sweep or an empty trash while it looks again
@@ -701,18 +711,31 @@ pub(crate) enum ReplayOutcome {
 ///   that is not a workspace path: the entry is left, logged.
 /// - P, looked at in the entry alone: the source moved into the entry. When
 ///   M is missing or does not parse, it is written again from the intent's
-///   path and the payload, `is_dir` from its `lstat` and `size` from
-///   [`dir_size`] or its length (this walk of a payload runs only here, at
-///   open, for a delete that was interrupted); one that cannot be written
-///   leaves the entry, logged. Then the marker goes; one that cannot leaves
-///   the intent too, so the next open sees the entry again. Then any T gets a
-///   visible name, the source's own or the first free one beside it
-///   ([`settle_hidden`]), and the intent goes. For a delete on one device
-///   none of this needs the source's folder: where that folder or T cannot
-///   be reached, it is logged and the intent goes all the same. For a
-///   cross-device delete T is its original, which is not checked against
-///   its copy here and is never deleted: where it cannot be given a visible
-///   name, the entry is left with its intent, logged.
+///   path and, for a cross-device delete whose [`STAGED_FILE`] reads, the
+///   `is_dir` and `size` it records; otherwise from the payload, `is_dir`
+///   from its `lstat` and `size` from [`dir_size`] or its length (this walk
+///   of a payload runs only here, at open, for a delete that was
+///   interrupted). One that cannot be written leaves the entry, logged.
+///   - On one device the marker goes; one that cannot leaves the intent
+///     too, so the next open sees the entry again. Then any T gets a visible
+///     name, the source's own or the first free one beside it
+///     ([`settle_hidden`]), and the intent goes. None of this needs the
+///     source's folder: where that folder or T cannot be reached, it is
+///     logged and the intent goes all the same.
+///   - Across devices T is the original
+///     ([`crate::workspace::replay_staged`]): the temporaries a copy again
+///     left beside the copies go first; where the staged file reads, T is
+///     checked against it and the copy by the identities and both SHA-256
+///     digests, with no second copy taken, and what checks out is removed
+///     bottom-up under the identity checks a live removal makes; what
+///     remains of T, all of it where the staged file does not read, gets
+///     the first free name beside the source's, never the source's own.
+///     Then the marker goes, and the intent. A source's folder that is
+///     gone, or is no longer a folder, ends the same way, the copy
+///     restorable and the hidden name's last path logged, since the
+///     original went wherever its folder did. Where the source's folder
+///     cannot be opened for another reason or T cannot be given a visible
+///     name, everything is left, logged.
 /// - No P: nothing of the source is in the entry, whatever M says. A root
 ///   that is not available, or a source whose folder cannot be opened,
 ///   leaves the entry, logged.
@@ -726,14 +749,15 @@ pub(crate) enum ReplayOutcome {
 ///     everything is left, logged.
 ///
 /// An entry is discarded, with its folder under `staging_root`, only while
-/// it holds nothing but its intent, its marker and an empty `probe` folder
-/// ([`is_reservation_only`]); anything else in it (a `payload`, a `meta.json`
-/// with no payload, a private name the no-replace fallback left) is kept with
-/// the intent, and the entry is left, logged.
+/// it holds nothing but its intent, its marker, its staged file and an empty
+/// `probe` folder ([`is_reservation_only`]); anything else in it (a
+/// `payload`, a `meta.json` with no payload, a private name the no-replace
+/// fallback left) is kept with the intent, and the entry is left, logged.
 ///
 /// Then each folder of `staging_root` whose entry holds no intent is
-/// removed. Nothing here fails an open: every refusal is logged and named
-/// in the answer, one outcome per entry with an intent.
+/// removed ([`reclaim_stages`]). Nothing here fails an open: every refusal
+/// is logged and named in the answer, one outcome per entry with an
+/// intent.
 pub(crate) fn replay_intents(
     trash_dir: &Path,
     staging_root: &Path,
@@ -757,22 +781,85 @@ pub(crate) fn replay_intents(
             outcomes.push(outcome);
         }
     }
-    if let Ok(staged) = fs::read_dir(staging_root) {
-        for stage in staged.flatten() {
-            let intent = trash_dir.join(stage.file_name()).join(INTENT_FILE);
-            if fs::symlink_metadata(&intent).is_ok() {
-                continue;
-            }
-            if let Err(error) = fs::remove_dir_all(stage.path()) {
-                tracing::warn!(
-                    stage = %stage.path().display(),
-                    %error,
-                    "trash: could not remove a staging folder with no delete in flight"
-                );
-            }
+    reclaim_stages(trash_dir, staging_root);
+    outcomes
+}
+
+/// Remove each folder of `staging_root` whose entry in `trash_dir` holds no
+/// delete intent: the stage of a delete refused or given up, which nothing
+/// will read again. A delete makes its stage only after its intent has
+/// landed, so a stage being made is never taken. A folder that cannot be
+/// removed is logged and left for the next call.
+pub(crate) fn reclaim_stages(trash_dir: &Path, staging_root: &Path) {
+    let Ok(staged) = fs::read_dir(staging_root) else {
+        return;
+    };
+    for stage in staged.flatten() {
+        let intent = trash_dir.join(stage.file_name()).join(INTENT_FILE);
+        if fs::symlink_metadata(&intent).is_ok() {
+            continue;
+        }
+        if let Err(error) = remove_stage_tree(&stage.path()) {
+            tracing::warn!(
+                stage = %stage.path().display(),
+                %error,
+                "trash: could not remove a staging folder with no delete in flight"
+            );
         }
     }
-    outcomes
+}
+
+/// Remove the stage `stage` whole; one already gone is fine. A stage keeps
+/// the modes of the folders it copied, so where a read-only folder refuses
+/// the removal of what it holds, every folder of the stage is given its
+/// owner's write bit (the stage is chan's own) and the removal is tried
+/// once more.
+pub(crate) fn remove_stage_tree(stage: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tree_walks::record(stage);
+    match fs::remove_dir_all(stage) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => remove_writable(stage, error),
+        _ => Ok(()),
+    }
+}
+
+/// The second try of [`remove_stage_tree`], after `refused`: every folder of
+/// `stage` made writable by its owner, then the stage removed whole.
+#[cfg(unix)]
+fn remove_writable(stage: &Path, refused: io::Error) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut folders = vec![stage.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let meta = match fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => meta,
+            _ => continue,
+        };
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        if let Ok(children) = fs::read_dir(&folder) {
+            folders.extend(
+                children
+                    .flatten()
+                    .filter(|child| child.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|child| child.path()),
+            );
+        }
+    }
+    match fs::remove_dir_all(stage) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            tracing::debug!(%refused, "trash: a stage refused its first removal");
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Off Unix a stage keeps no modes of its own: `refused` is the answer.
+#[cfg(not(unix))]
+fn remove_writable(_stage: &Path, refused: io::Error) -> io::Result<()> {
+    Err(refused)
 }
 
 /// [`replay_intents`] for the entry `entry_dir`, whose id is `id`.
@@ -839,9 +926,11 @@ fn replay_one(entry_dir: &Path, id: &str, staging_root: &Path, root: &RootedFs) 
 }
 
 /// The part of [`replay_one`] for an entry the source moved into: its
-/// `meta.json` written again when missing or unreadable, the marker removed,
-/// any entry left under the hidden name given a visible name, and the intent
-/// removed last.
+/// `meta.json` written again when missing or unreadable, then, for a delete
+/// on one device, the marker removed and any entry left under the hidden
+/// name given a visible name, and for a cross-device delete its original
+/// settled ([`crate::workspace::replay_staged`]) before the marker goes; the
+/// intent removed last.
 fn finish_moved(
     entry_dir: &Path,
     id: &str,
@@ -853,35 +942,50 @@ fn finish_moved(
         id: id.to_string(),
         reason,
     };
+    let crossed = intent.mode == IntentMode::CrossDevice;
     if read_meta(entry_dir).is_none() {
+        // A cross-device copy says what it holds in its staged.json, so its
+        // payload is walked only where that does not read.
+        let staged = crossed
+            .then(|| crate::workspace::staged_meta(entry_dir))
+            .flatten();
         let payload = entry_dir.join(PAYLOAD);
-        let (is_dir, size) = match fs::symlink_metadata(&payload) {
-            Ok(meta) if meta.is_dir() => (true, dir_size(&payload).unwrap_or(0)),
-            Ok(meta) => (false, meta.len()),
-            Err(error) => return left(format!("its payload cannot be read: {error}")),
+        let (is_dir, size) = match (staged, fs::symlink_metadata(&payload)) {
+            (Some(staged), Ok(_)) => staged,
+            (None, Ok(meta)) if meta.is_dir() => (true, dir_size(&payload).unwrap_or(0)),
+            (None, Ok(meta)) => (false, meta.len()),
+            (_, Err(error)) => return left(format!("its payload cannot be read: {error}")),
         };
         if let Err(error) = write_meta(entry_dir, &intent.source_path, size, is_dir) {
             return left(format!("its meta.json cannot be written: {error}"));
         }
     }
-    // The marker goes before the intent: an entry that keeps its marker keeps
-    // its intent too, so the next open comes back to it.
-    if let Err(error) = clear_marker(entry_dir) {
-        return left(format!("its marker cannot be removed: {error}"));
-    }
-    let settled = settle_hidden(root, rel_path, Path::new(&intent.tombstone));
-    if intent.mode == IntentMode::CrossDevice {
-        if let Err(error) = settled {
+    if crossed {
+        // Everything stays, the marker included, until the original has left
+        // the hidden name: the next open comes back to it.
+        if let Err(error) =
+            crate::workspace::replay_staged(root, rel_path, Path::new(&intent.tombstone), entry_dir)
+        {
             return left(format!(
                 "its original cannot leave the hidden name: {error}"
             ));
         }
-    } else if let Err(error) = settled {
-        tracing::warn!(
-            %id,
-            %error,
-            "trash: an entry under the hidden name beside a finished delete was left there"
-        );
+        if let Err(error) = clear_marker(entry_dir) {
+            return left(format!("its marker cannot be removed: {error}"));
+        }
+    } else {
+        // The marker goes before the intent: an entry that keeps its marker
+        // keeps its intent too, so the next open comes back to it.
+        if let Err(error) = clear_marker(entry_dir) {
+            return left(format!("its marker cannot be removed: {error}"));
+        }
+        if let Err(error) = settle_hidden(root, rel_path, Path::new(&intent.tombstone)) {
+            tracing::warn!(
+                %id,
+                %error,
+                "trash: an entry under the hidden name beside a finished delete was left there"
+            );
+        }
     }
     match clear_intent(entry_dir) {
         Ok(()) => ReplayOutcome::Finished { id: id.to_string() },
@@ -892,9 +996,9 @@ fn finish_moved(
 /// Give whatever is under the hidden name `tombstone` beside the source at
 /// `rel_path` a visible name, the source's own or the first free one beside
 /// it, so nothing of the user's stays hidden; nothing under it is answered
-/// `Ok` as well. Nothing is compared or removed. For a cross-device delete
-/// that is its original; for a delete on one device, which moved its source
-/// whole, it is an entry something else put there.
+/// `Ok` as well. Nothing is compared or removed. It serves a delete on one
+/// device, which moved its source whole, so what is there is an entry
+/// something else put there.
 fn settle_hidden(root: &RootedFs, rel_path: &Path, tombstone: &Path) -> Result<()> {
     root.ensure_root_available()?;
     let (parent, leaf) = root.removal_parent(rel_path)?;
@@ -933,10 +1037,7 @@ fn discard_entry(entry_dir: &Path, staging_root: &Path, id: &str) -> io::Result<
     if !is_reservation_only(entry_dir)? {
         return Ok(false);
     }
-    match fs::remove_dir_all(staging_root.join(id)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
+    remove_stage_tree(&staging_root.join(id))?;
     remove_reservation(entry_dir)?;
     Ok(true)
 }
@@ -955,11 +1056,11 @@ pub(crate) fn discard_reservation(entry_dir: &Path) -> io::Result<bool> {
 
 /// Whether the entry `entry_dir` holds nothing but what a delete's
 /// reservation puts there before anything of its source moves: its
-/// `INTENT_FILE` and `RECOVERY_MARKER`, each a regular file, and an empty
-/// [`PROBE`] folder. A `payload`, a `meta.json`, or any other name, such as a
-/// private one the no-replace fallback leaves when it cannot finish putting a
-/// moved file back, may be the only copy of a user's file. An entry already
-/// gone holds nothing.
+/// `INTENT_FILE`, `RECOVERY_MARKER` and [`STAGED_FILE`], each a regular
+/// file, and an empty [`PROBE`] folder. A `payload`, a `meta.json`, or any
+/// other name, such as a private one the no-replace fallback leaves when it
+/// cannot finish putting a moved file back, may be the only copy of a user's
+/// file. An entry already gone holds nothing.
 fn is_reservation_only(entry_dir: &Path) -> io::Result<bool> {
     let children = match fs::read_dir(entry_dir) {
         Ok(children) => children,
@@ -970,7 +1071,7 @@ fn is_reservation_only(entry_dir: &Path) -> io::Result<bool> {
         let child = child?;
         let kind = child.file_type()?;
         let ours = match child.file_name().to_str() {
-            Some(INTENT_FILE | RECOVERY_MARKER) => kind.is_file(),
+            Some(INTENT_FILE | RECOVERY_MARKER | STAGED_FILE) => kind.is_file(),
             Some(PROBE) => kind.is_dir() && fs::read_dir(child.path())?.next().is_none(),
             _ => false,
         };
@@ -989,6 +1090,7 @@ fn remove_reservation(entry_dir: &Path) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
+    remove_if_present(&entry_dir.join(STAGED_FILE))?;
     remove_if_present(&entry_dir.join(INTENT_FILE))?;
     remove_if_present(&entry_dir.join(RECOVERY_MARKER))?;
     match fs::remove_dir(entry_dir) {
@@ -1122,11 +1224,23 @@ pub(crate) fn write_meta(
     size: u64,
     is_dir: bool,
 ) -> Result<()> {
+    write_meta_at(entry_dir, original_rel, size, is_dir, now_secs())
+}
+
+/// [`write_meta`] with the deletion time given, in Unix seconds, for an
+/// entry whose `meta.json` is written again and keeps the time it had.
+pub(crate) fn write_meta_at(
+    entry_dir: &Path,
+    original_rel: &str,
+    size: u64,
+    is_dir: bool,
+    deleted_at: i64,
+) -> Result<()> {
     #[cfg(test)]
     let fail_after = record_test_meta_write(entry_dir)?;
     let meta = Meta {
         original_path: original_rel.to_string(),
-        deleted_at: now_secs(),
+        deleted_at,
         is_dir,
         size,
     };
@@ -1226,7 +1340,7 @@ pub(crate) mod reserve_collisions {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
