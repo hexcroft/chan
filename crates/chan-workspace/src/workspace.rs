@@ -3964,6 +3964,12 @@ impl Workspace {
     }
 
     /// Pin a named draft and this Workspace for one read or mutation.
+    ///
+    /// A draft whose lifecycle is closing and can still reopen (a promotion,
+    /// a discard, a recovery's keep) is [`ChanError::BusyDraft`]: the same
+    /// request can be retried. A retired lifetime, a missing or replaced
+    /// marker, or a name held by another lifetime is
+    /// [`ChanError::StaleDraft`]: the draft has to be fetched again.
     pub fn pin_draft(self: &std::sync::Arc<Self>, name: &str, id: &str) -> Result<crate::DraftPin> {
         let actual = match self.draft_id(name) {
             Ok(actual) => actual,
@@ -3978,6 +3984,12 @@ impl Workspace {
 
     /// Exclude new writers and drain existing ones before a lifecycle move.
     /// The server settles live authority while it owns the returned guard.
+    ///
+    /// Pins get five seconds to end; past that the draft reopens and the
+    /// answer is [`ChanError::BusyDraft`], as it is at once while another
+    /// lifecycle of the same lifetime is closing. A retired lifetime, a
+    /// missing or replaced marker, or a name held by another lifetime is
+    /// [`ChanError::StaleDraft`].
     pub fn begin_draft_lifecycle(
         self: &std::sync::Arc<Self>,
         name: &str,
@@ -3992,6 +4004,26 @@ impl Workspace {
             return Err(crate::draft_files::stale_draft(name));
         }
         self.draft_operations.begin(self.clone(), name, id)
+    }
+
+    /// [`begin_draft_lifecycle`](Self::begin_draft_lifecycle) for a step
+    /// that holds other locks, so it can neither wait nor touch a file: it
+    /// answers from this Workspace's memory alone. The marker is the
+    /// caller's to look at, before ([`draft_id`](Self::draft_id)) and again
+    /// where the draft is published or removed.
+    ///
+    /// `Ok(None)` while a pin is live or another lifecycle of this lifetime
+    /// is closing, with nothing changed, so the caller can let its locks go
+    /// and try again. [`ChanError::StaleDraft`] when this lifetime is
+    /// retired, or when another lifetime that is pinned or closing holds
+    /// the name. Otherwise the draft takes no new pin until the returned
+    /// guard is retired or dropped.
+    pub fn try_begin_draft_lifecycle(
+        self: &std::sync::Arc<Self>,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<crate::DraftLifecycle>> {
+        self.draft_operations.try_begin(self.clone(), name, id)
     }
 
     /// Create the draft `name` whole in the sidecar, its primary file
@@ -12232,7 +12264,7 @@ mod tests {
         loop {
             if matches!(
                 workspace.pin_draft("untitled", &old_id),
-                Err(ChanError::StaleDraft { .. })
+                Err(ChanError::BusyDraft { .. })
             ) {
                 break;
             }

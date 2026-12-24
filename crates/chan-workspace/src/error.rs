@@ -63,11 +63,9 @@ pub enum ChanError {
     DestinationInsideSource(String),
     #[error("draft `{name}` is broken: {message}")]
     DraftBroken { name: String, message: String },
-    #[error(
-        "draft `{name}` session closed, is closing, or its name was reused; refetch its identity"
-    )]
+    #[error("draft `{name}` closed or its name was reused; refetch its identity")]
     StaleDraft { name: String },
-    #[error("draft `{name}` is busy; retry the same lifecycle request")]
+    #[error("draft `{name}` is closing or busy; retry the same lifecycle request")]
     BusyDraft { name: String },
     #[error("write too large: {size} bytes exceeds {limit} byte cap for {kind}")]
     WriteTooLarge {

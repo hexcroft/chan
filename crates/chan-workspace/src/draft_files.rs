@@ -41,6 +41,23 @@ struct DraftGateState {
     retired: bool,
 }
 
+impl DraftGateState {
+    /// Whether a new pin or lifecycle of this gate's own lifetime may start.
+    /// A retired lifetime never comes back, so its holder refetches the
+    /// draft; a closing one reopens if its lifecycle is dropped unfinished,
+    /// so its holder retries. `retire` leaves `closing` set, which is why
+    /// `retired` is looked at first.
+    fn admit(&self, name: &str) -> Result<()> {
+        if self.retired {
+            Err(stale_draft(name))
+        } else if self.closing {
+            Err(busy_draft(name))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Keeps both the draft lifetime and its owning Workspace live through an
 /// HTTP request, a WebSocket push or a background writer.
 pub struct DraftPin {
@@ -119,6 +136,10 @@ impl Drop for DraftLifecycle {
 }
 
 impl DraftOperations {
+    /// The gate of `name` for the lifetime `id`. Another lifetime's gate that
+    /// is pinned or closing refuses `id` as stale: the two cannot both be the
+    /// draft at that name. One that is idle or retired is an earlier draft of
+    /// a reused name and gives way to a new gate.
     fn gate(&self, name: &str, id: &str) -> Result<Arc<DraftGate>> {
         let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = gates.get(name) {
@@ -143,9 +164,7 @@ impl DraftOperations {
         let gate = self.gate(name, id)?;
         {
             let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closing || state.retired {
-                return Err(stale_draft(name));
-            }
+            state.admit(name)?;
             state.active += 1;
         }
         Ok(DraftPin {
@@ -158,6 +177,8 @@ impl DraftOperations {
 
     /// This wait runs on the server's blocking pool. A long upload gets
     /// five seconds to finish; on timeout the source remains writable.
+    /// Another lifecycle of the same lifetime is not waited for: it may
+    /// still retire the draft, so the caller hears busy at once.
     pub(crate) fn begin(
         &self,
         workspace: Arc<Workspace>,
@@ -167,18 +188,14 @@ impl DraftOperations {
         let gate = self.gate(name, id)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closing || state.retired {
-            return Err(stale_draft(name));
-        }
+        state.admit(name)?;
         state.closing = true;
         while state.active > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 state.closing = false;
                 gate.drained.notify_all();
-                return Err(ChanError::BusyDraft {
-                    name: name.to_string(),
-                });
+                return Err(busy_draft(name));
             }
             let (next, _) = gate
                 .drained
@@ -195,10 +212,46 @@ impl DraftOperations {
             finished: false,
         })
     }
+
+    /// [`begin`](Self::begin) for a caller that holds other locks: it looks
+    /// at no file and never waits. `None` while a pin is live or another
+    /// lifecycle of this lifetime is closing, with the draft left as it was,
+    /// so the caller can let its locks go and try again.
+    pub(crate) fn try_begin(
+        &self,
+        workspace: Arc<Workspace>,
+        name: &str,
+        id: &str,
+    ) -> Result<Option<DraftLifecycle>> {
+        let gate = self.gate(name, id)?;
+        {
+            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.retired {
+                return Err(stale_draft(name));
+            }
+            if state.closing || state.active > 0 {
+                return Ok(None);
+            }
+            state.closing = true;
+        }
+        Ok(Some(DraftLifecycle {
+            workspace,
+            gate,
+            name: name.to_string(),
+            id: id.to_string(),
+            finished: false,
+        }))
+    }
 }
 
 pub(crate) fn stale_draft(name: &str) -> ChanError {
     ChanError::StaleDraft {
+        name: name.to_string(),
+    }
+}
+
+fn busy_draft(name: &str) -> ChanError {
+    ChanError::BusyDraft {
         name: name.to_string(),
     }
 }
@@ -506,6 +559,285 @@ mod tests {
         assert!(result.err().unwrap().to_string().contains("busy"));
         drop(held);
         assert!(operations.pin(workspace, "a", &id).is_ok());
+    }
+
+    /// A registered workspace holding the draft `a`, and that draft's
+    /// lifetime ID.
+    fn one_draft() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>, String) {
+        let config = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = Library::open_at(config.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        workspace.create_draft_dir("a").unwrap();
+        let id = workspace.draft_id("a").unwrap();
+        (config, root, workspace, id)
+    }
+
+    /// What a try answered, for an assertion's message.
+    fn told(tried: &Result<Option<DraftLifecycle>>) -> String {
+        match tried {
+            Ok(Some(_)) => "a lifecycle".to_string(),
+            Ok(None) => "none".to_string(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    /// A try while a pin is live answers `None` and leaves the draft open:
+    /// another pin is taken, and once every pin is gone the try takes the
+    /// lifecycle.
+    #[test]
+    fn a_draft_lifecycle_try_is_none_while_a_pin_is_live_and_leaves_the_draft_open() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let held = operations.pin(workspace.clone(), "a", &id).unwrap();
+
+        let tried = operations.try_begin(workspace.clone(), "a", &id);
+        assert!(matches!(tried, Ok(None)), "while pinned: {}", told(&tried));
+        let second = operations.pin(workspace.clone(), "a", &id);
+        assert!(
+            second.is_ok(),
+            "a pin after the refused try: {:?}",
+            second.err()
+        );
+        drop(second);
+        drop(held);
+        let tried = operations.try_begin(workspace, "a", &id);
+        assert!(
+            matches!(tried, Ok(Some(_))),
+            "once unpinned: {}",
+            told(&tried)
+        );
+    }
+
+    /// A try while a lifecycle of the same lifetime is closing, begun or
+    /// taken by an earlier try, answers `None`.
+    #[test]
+    fn a_draft_lifecycle_try_is_none_while_its_own_lifecycle_is_closing() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let begun = operations.begin(workspace.clone(), "a", &id).unwrap();
+        let tried = operations.try_begin(workspace.clone(), "a", &id);
+        assert!(matches!(tried, Ok(None)), "while begun: {}", told(&tried));
+        drop(begun);
+        let first = operations.try_begin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(first, Ok(Some(_))),
+            "once reopened: {}",
+            told(&first)
+        );
+        let tried = operations.try_begin(workspace, "a", &id);
+        assert!(matches!(tried, Ok(None)), "while tried: {}", told(&tried));
+    }
+
+    /// Once a lifecycle retires the lifetime, a pin, a lifecycle and a try
+    /// of it are stale: the draft it named is gone for good.
+    #[test]
+    fn a_retired_draft_lifetime_refuses_a_pin_a_lifecycle_and_a_try_as_stale() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let mut lifecycle = operations.begin(workspace.clone(), "a", &id).unwrap();
+        lifecycle.retire();
+        drop(lifecycle);
+
+        let pinned = operations.pin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(pinned, Err(ChanError::StaleDraft { .. })),
+            "pin: {:?}",
+            pinned.err()
+        );
+        let begun = operations.begin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(begun, Err(ChanError::StaleDraft { .. })),
+            "begin: {:?}",
+            begun.err()
+        );
+        let tried = operations.try_begin(workspace, "a", &id);
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "try: {}",
+            told(&tried)
+        );
+    }
+
+    /// A try for another lifetime of the name, while the lifetime that holds
+    /// the name is pinned or closing, is stale and never busy: the two
+    /// cannot both be the draft at that name.
+    #[test]
+    fn a_draft_lifecycle_try_for_another_lifetime_is_stale_while_the_name_is_pinned_or_closing() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let held = operations.pin(workspace.clone(), "a", &id).unwrap();
+        let tried = operations.try_begin(workspace.clone(), "a", "another");
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "while pinned: {}",
+            told(&tried)
+        );
+        drop(held);
+
+        let begun = operations.begin(workspace.clone(), "a", &id).unwrap();
+        let tried = operations.try_begin(workspace, "a", "another");
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "while closing: {}",
+            told(&tried)
+        );
+        drop(begun);
+    }
+
+    /// The lifecycle a try takes closes the draft: a pin and a lifecycle of
+    /// the same lifetime are busy while it is held, and once it is dropped
+    /// unfinished the draft reopens to a pin.
+    #[test]
+    fn a_draft_lifecycle_taken_by_a_try_keeps_pins_out_as_busy_and_reopens_when_dropped() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let tried = operations.try_begin(workspace.clone(), "a", &id);
+        assert!(matches!(tried, Ok(Some(_))), "{}", told(&tried));
+
+        let pinned = operations.pin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(pinned, Err(ChanError::BusyDraft { .. })),
+            "pin: {:?}",
+            pinned.err()
+        );
+        let begun = operations.begin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(begun, Err(ChanError::BusyDraft { .. })),
+            "begin: {:?}",
+            begun.err()
+        );
+        drop(tried);
+        let pinned = operations.pin(workspace, "a", &id);
+        assert!(
+            pinned.is_ok(),
+            "a pin once the lifecycle is dropped: {:?}",
+            pinned.err()
+        );
+    }
+
+    /// A try answers at once while a pin is held on another thread: it never
+    /// waits for the pin to end, which a step holding other locks cannot
+    /// afford.
+    #[test]
+    fn a_draft_lifecycle_try_answers_at_once_while_a_pin_is_held_on_another_thread() {
+        let (_config, _root, workspace, id) = one_draft();
+        let held = workspace.pin_draft("a", &id).unwrap();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let trying = {
+            let (workspace, id) = (Arc::clone(&workspace), id.clone());
+            std::thread::spawn(move || {
+                let tried = workspace.try_begin_draft_lifecycle("a", &id);
+                let _ = answer_tx.send(told(&tried));
+            })
+        };
+        let answer = answer_rx.recv_timeout(Duration::from_secs(2));
+        assert_eq!(
+            answer,
+            Ok("none".to_string()),
+            "the try's answer within two seconds"
+        );
+        drop(held);
+        trying.join().unwrap();
+    }
+
+    /// While a lifecycle that can still reopen the draft is held (a
+    /// promotion, a discard or a recovery's keep before it retires), a pin
+    /// and a second lifecycle of the same lifetime are busy, to be retried,
+    /// not stale.
+    #[test]
+    fn a_draft_pin_or_lifecycle_while_its_lifecycle_can_still_reopen_is_busy() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let begun = operations.begin(workspace.clone(), "a", &id).unwrap();
+
+        let pinned = operations.pin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(pinned, Err(ChanError::BusyDraft { .. })),
+            "pin: {:?}",
+            pinned.err()
+        );
+        let second = operations.begin(workspace, "a", &id);
+        assert!(
+            matches!(second, Err(ChanError::BusyDraft { .. })),
+            "begin: {:?}",
+            second.err()
+        );
+        drop(begun);
+    }
+
+    /// A pin or a lifecycle for another lifetime of the name, while the
+    /// lifetime that holds it is closing, is stale and never busy: retrying
+    /// it cannot help.
+    #[test]
+    fn a_draft_pin_or_lifecycle_for_another_lifetime_while_the_name_is_closing_is_stale() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let begun = operations.begin(workspace.clone(), "a", &id).unwrap();
+
+        let pinned = operations.pin(workspace.clone(), "a", "another");
+        assert!(
+            matches!(pinned, Err(ChanError::StaleDraft { .. })),
+            "pin: {:?}",
+            pinned.err()
+        );
+        let second = operations.begin(workspace, "a", "another");
+        assert!(
+            matches!(second, Err(ChanError::StaleDraft { .. })),
+            "begin: {:?}",
+            second.err()
+        );
+        drop(begun);
+    }
+
+    /// Once the lifetime that held a name is retired, a try for the lifetime
+    /// of a new draft at that name takes its lifecycle: the retired gate
+    /// gives way, as it does to a pin.
+    #[test]
+    fn a_draft_lifecycle_try_takes_a_reused_name_once_its_old_lifetime_retired() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let mut lifecycle = operations.begin(workspace.clone(), "a", &id).unwrap();
+        lifecycle.retire();
+
+        let tried = operations.try_begin(workspace, "a", "another");
+        assert!(matches!(tried, Ok(Some(_))), "{}", told(&tried));
+    }
+
+    /// A try answers from memory alone: with the draft's marker gone it
+    /// still answers by its pins, `None` while one is live and a lifecycle
+    /// once none is. The marker is its caller's to look at.
+    #[test]
+    fn a_draft_lifecycle_try_answers_from_memory_with_the_marker_gone() {
+        let (_config, _root, workspace, id) = one_draft();
+        let held = workspace.pin_draft("a", &id).unwrap();
+        std::fs::remove_file(workspace.drafts_dir().join("a").join(WORKSPACE_ID_FILE)).unwrap();
+
+        let tried = workspace.try_begin_draft_lifecycle("a", &id);
+        assert!(matches!(tried, Ok(None)), "while pinned: {}", told(&tried));
+        drop(held);
+        let tried = workspace.try_begin_draft_lifecycle("a", &id);
+        assert!(
+            matches!(tried, Ok(Some(_))),
+            "once unpinned: {}",
+            told(&tried)
+        );
+    }
+
+    /// A stale draft's refusal tells its holder to refetch the draft's
+    /// identity and a busy one's to retry the same request; the server's
+    /// answers carry these words.
+    #[test]
+    fn a_stale_draft_says_refetch_its_identity_and_a_busy_one_says_retry() {
+        assert_eq!(
+            stale_draft("untitled").to_string(),
+            "draft `untitled` closed or its name was reused; refetch its identity"
+        );
+        assert_eq!(
+            busy_draft("untitled").to_string(),
+            "draft `untitled` is closing or busy; retry the same lifecycle request"
+        );
     }
 
     #[cfg(unix)]
