@@ -988,7 +988,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let preserved = capture_metadata(path);
     let mut tmp = tempfile::Builder::new()
         .prefix(atomic_write_temp::PREFIX)
-        .rand_bytes(16)
+        .rand_bytes(ATOMIC_WRITE_RANDOM)
         .tempfile_in(dir)?;
     use std::io::Write;
     tmp.write_all(bytes)?;
@@ -997,6 +997,24 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     apply_metadata(path, preserved);
     sync_dir(dir)?;
     Ok(())
+}
+
+/// How many random characters follow the reserved prefix in the name of an
+/// [`atomic_write`] temporary.
+const ATOMIC_WRITE_RANDOM: usize = 16;
+
+/// Whether `name` has the exact shape of the temporary [`atomic_write`]
+/// makes, and leaves behind when the process dies inside the write: the
+/// reserved prefix `.chan-write-` and then sixteen ASCII letters or digits,
+/// nothing after. Narrower than the reserved namespace, which is the prefix
+/// alone, and disjoint from the names `RootedFs`'s writer and the no-replace
+/// fallback give their temporaries, which hold a `-` after the prefix.
+pub(crate) fn is_atomic_write_leftover(name: &str) -> bool {
+    name.strip_prefix(atomic_write_temp::PREFIX)
+        .is_some_and(|random| {
+            random.len() == ATOMIC_WRITE_RANDOM
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
 }
 
 /// Close `tmp`, clear Windows' temporary attribute, and rename it over `target`
@@ -1191,8 +1209,9 @@ pub(crate) fn sync_file(_path: &Path) -> Result<()> {
 /// Recursively fsync every regular file under `root`, then fsync
 /// `root` itself. Used after a recursive copy (trash move / restore
 /// across filesystems) so the whole subtree is durable before we
-/// commit a "this is moved" marker. Symlinks/special files inside
-/// the tree are skipped; chan-workspace never creates them.
+/// commit a "this is moved" marker. Symlinks and special files inside
+/// the tree are skipped: a symlink a restore made again holds nothing
+/// of its own to sync, and its name is synced with its folder.
 ///
 /// Best-effort: per-entry walkdir or fsync errors are logged at
 /// warn and the walk continues. The caller already wrote the

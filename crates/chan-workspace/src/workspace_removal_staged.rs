@@ -19,15 +19,15 @@ use sha2::{Digest as _, Sha256};
 #[cfg(any(test, feature = "test-hooks"))]
 use super::removal_hooks::{self, Step};
 use super::{
-    drifted, entry_error, open_entry, Removal, RemovalContent, RemovalFailure, RemovalIssued,
-    RemovalMode, RemovalPlan, RemovalReservation, Workspace,
+    discard_refused, drifted, entry_error, open_entry, Removal, RemovalContent, RemovalFailure,
+    RemovalIssued, RemovalMode, RemovalPlan, RemovalReservation, Workspace,
 };
 use crate::error::{ChanError, Result};
 use crate::file_identity::{
     dir_at, dir_node, file_at, file_of_handle, pass_dir_at, FileId, FileStamp, NodeId, NodeStamp,
 };
 use crate::fs_ops;
-use crate::no_replace::{self, MoveError};
+use crate::no_replace;
 use crate::rooted_fs::{move_to_free_name, move_to_free_sibling, RootedFs};
 use crate::trash::{self, PAYLOAD, STAGED_FILE};
 use crate::workspace::BINARY_STREAM_CHUNK_SIZE;
@@ -59,6 +59,9 @@ const RACY_STAMP: Duration = Duration::from_secs(2);
 pub struct StagedRemoval {
     reservation: RemovalReservation,
     stage: PathBuf,
+    /// The stage's `payload` as the copy made it, by identity: what
+    /// [`Workspace::remove_staged`] requires the name to hold still.
+    payload: NodeId,
     manifest: Manifest,
     left_behind: Vec<String>,
 }
@@ -109,18 +112,22 @@ impl StagedRemoval {
 pub struct RemovalCheck {
     /// Entries the original holds as the copy has them, by identity and, for
     /// a file, by both SHA-256 digests; with the entries gone from the
-    /// original, which leave nothing to remove.
+    /// original, which leave nothing to remove, the ones this removal
+    /// removed included.
     pub verified: usize,
     /// Files whose original or copy differs from what was copied, not yet
     /// copied again ([`Workspace::recopy_drifted`]).
     pub drifted: usize,
     /// Entries no check can show equal to their copy: a file that differs
     /// after its one copy again, or that changed while it was copied again,
-    /// a folder or a symlink that is not the one copied, an entry the check
-    /// cannot read, or one with no digest to compare. Never removed.
+    /// another file, or anything else, at a copied file's name, a folder or
+    /// a symlink that is not the one copied or whose copy the payload does
+    /// not hold as staged, an entry the check cannot read, or one with no
+    /// digest to compare. Never removed, and never copied again.
     pub uncertain: usize,
     /// Entries of the original the manifest does not have: made since the
-    /// copy, or left behind by it. Never removed.
+    /// copy, left behind by it, or put at the name of an entry this removal
+    /// already removed. Never removed.
     pub extra: usize,
 }
 
@@ -139,7 +146,9 @@ impl RemovalCheck {
 pub struct RemovalProgress {
     /// Entries of the original this call removed.
     pub removed: usize,
-    /// Verified entries no call has tried yet; 0 ends the batches.
+    /// Entries no call has tried yet, counted as entries whatever each
+    /// costs: the verified ones, and the ones the last check found under
+    /// their private names, which a call settles; 0 ends the batches.
     pub remaining: usize,
 }
 
@@ -197,7 +206,8 @@ struct Manifest {
     order: Vec<usize>,
     /// The next position in `order` a removal looks at.
     cursor: usize,
-    /// Verified entries no removal has tried since the last check.
+    /// Entries no removal has tried since the last check: the verified
+    /// ones, and the ones to settle under their private names.
     removable: usize,
     /// Extra entries the last check found.
     extra: usize,
@@ -216,6 +226,9 @@ struct Tracked {
     look: Option<FileId>,
     recopy: Recopy,
     attempt: Attempt,
+    /// What is under the entry's private name, as the last check found it
+    /// or as a removal that could not give it its name back left it.
+    aside: Aside,
 }
 
 #[derive(Clone, Debug)]
@@ -229,8 +242,10 @@ enum Kind {
         drifted: bool,
         copied: u64,
     },
-    /// A folder, by its identity.
-    Folder { node: NodeId },
+    /// A folder, by its identity, and its copy's: the folder the stage made
+    /// for it, which the payload must hold at its path for the original to
+    /// be removed.
+    Folder { node: NodeId, copy: NodeId },
     /// A symlink, by what it points to.
     Symlink { target: String },
 }
@@ -260,6 +275,21 @@ enum Recopy {
     },
     /// Begun and not finished; nothing of it can be compared.
     Spent,
+}
+
+/// What an entry's private name ([`aside_name`]) holds: what a removal that
+/// stopped between its move aside and its unlink left there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aside {
+    /// Nothing.
+    None,
+    /// The file the copy was made of, proven there by the last check, with
+    /// the marks its handle had under that name.
+    File(FileId),
+    /// The symlink copied, proven there by the last check, by identity.
+    Link(NodeId),
+    /// Any other entry, or one no check has looked at there.
+    Other,
 }
 
 /// What removals did with a verified entry since the last check.
@@ -294,11 +324,47 @@ impl Tracked {
             look: None,
             recopy: Recopy::Due,
             attempt: Attempt::Untried,
+            aside: Aside::None,
         }
     }
 
     fn removable(&self) -> bool {
         self.verdict == Verdict::Verified && self.attempt == Attempt::Untried
+    }
+
+    /// Whether the entry waits under its private name for a removal to
+    /// settle it, untried since the last check.
+    fn settles(&self) -> bool {
+        self.aside != Aside::None && self.attempt == Attempt::Untried
+    }
+
+    /// Whether a removal has yet to try the entry: to remove it, or to
+    /// settle it.
+    fn pending(&self) -> bool {
+        self.removable() || self.settles()
+    }
+
+    /// Whether a copy again may replace this file's copy: it is drifted,
+    /// and no removal took its original, whose copy is the only one by then.
+    fn recopies(&self) -> bool {
+        self.verdict == Verdict::Drifted && self.attempt != Attempt::Removed
+    }
+
+    /// The namespace operations its removal makes: the move aside and the
+    /// unlink of a file or a symlink, the `rmdir` of a folder.
+    fn removal_cost(&self) -> usize {
+        match self.kind {
+            Kind::Folder { .. } => 1,
+            Kind::File { .. } | Kind::Symlink { .. } => 2,
+        }
+    }
+
+    /// The file the stage copied, by identity; `None` for another kind.
+    fn staged_node(&self) -> Option<NodeId> {
+        match &self.kind {
+            Kind::File { stamp, .. } => Some(stamp.node()),
+            _ => None,
+        }
     }
 
     /// What a check of this file compares. A file copied again is compared
@@ -353,6 +419,7 @@ impl Tracked {
             kind: KindRecord::Dir,
             stamp: None,
             node: None,
+            copy: None,
             sha256: None,
             target: None,
             drifted: false,
@@ -369,7 +436,10 @@ impl Tracked {
                 record.sha256 = sha256.map(|digest| hex(&digest));
                 record.drifted = *drifted;
             }
-            Kind::Folder { node } => record.node = Some((*node).into()),
+            Kind::Folder { node, copy } => {
+                record.node = Some((*node).into());
+                record.copy = Some((*copy).into());
+            }
             Kind::Symlink { target } => {
                 record.kind = KindRecord::Symlink;
                 record.target = Some(target.clone());
@@ -403,7 +473,7 @@ impl Manifest {
     /// The folder at `path` by its identity, when the manifest has one there.
     fn folder_node(&self, path: &str) -> Option<NodeId> {
         match self.entries[*self.index.get(path)?].kind {
-            Kind::Folder { node } => Some(node),
+            Kind::Folder { node, .. } => Some(node),
             _ => None,
         }
     }
@@ -412,7 +482,7 @@ impl Manifest {
     /// the same entry.
     fn is_of(&self, plan: &RemovalPlan) -> bool {
         match self.entries.first().map(|tracked| &tracked.kind) {
-            Some(Kind::Folder { node }) => plan.is_folder() && *node == plan.look.node(),
+            Some(Kind::Folder { node, .. }) => plan.is_folder() && *node == plan.look.node(),
             Some(Kind::File { stamp, .. }) => !plan.is_folder() && stamp.node() == plan.look.node(),
             _ => false,
         }
@@ -429,6 +499,14 @@ impl Manifest {
                 _ => size,
             }
         })
+    }
+
+    /// The entries a removal has yet to try.
+    fn count_pending(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|tracked| tracked.pending())
+            .count()
     }
 
     fn counts(&self) -> RemovalCheck {
@@ -466,7 +544,8 @@ impl Manifest {
     /// copy this build can check: its version, the source first and of the
     /// kind it says, every other path of plain names below a folder listed
     /// before it, no path twice, a file with its marks and a folder with its
-    /// identity. Anything else is `None`, which removes nothing.
+    /// identity and its copy's. Anything else is `None`, which removes
+    /// nothing.
     fn read(entry_dir: &Path) -> Option<Self> {
         let raw = std::fs::read(entry_dir.join(STAGED_FILE)).ok()?;
         let record: StagedRecord = serde_json::from_slice(&raw).ok()?;
@@ -501,6 +580,7 @@ impl Manifest {
                     folders.insert(entry.path.clone());
                     Kind::Folder {
                         node: entry.node?.into(),
+                        copy: entry.copy?.into(),
                     }
                 }
                 KindRecord::Symlink => Kind::Symlink {
@@ -537,8 +617,9 @@ struct StagedRecord {
 
 /// One entry of `staged.json`: `{"path":"sub/x.md","kind":"file","stamp":
 /// {...},"sha256":"<hex>"}` for a file (with `"drifted":true` when its marks
-/// moved while it was copied), `{"path":"sub","kind":"dir","node":{...}}` for
-/// a folder, `{"path":"l","kind":"symlink","target":"..."}` for a symlink.
+/// moved while it was copied), `{"path":"sub","kind":"dir","node":{...},
+/// "copy":{...}}` for a folder (its identity and its copy's), `{"path":"l",
+/// "kind":"symlink","target":"..."}` for a symlink.
 #[derive(Serialize, Deserialize)]
 struct EntryRecord {
     path: String,
@@ -547,6 +628,8 @@ struct EntryRecord {
     stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<NodeStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<NodeStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -592,17 +675,22 @@ impl Workspace {
     ///   back whole against that digest (`Io` on a mismatch); each file's
     ///   identity and marks are read from its handle before its first byte
     ///   and again after its last, and a change marks the file drifted in
-    ///   the manifest, which is no failure;
+    ///   the manifest, which is no failure. No more is read of a file than
+    ///   the length its handle had before its first byte, so a file that
+    ///   grows while it is copied ends its copy there, drifted, rather than
+    ///   hold the stage for as long as it grows;
     /// - symlinks made again as symlinks with their target on Unix;
     /// - everything else left out and named in
     ///   [`left_behind`](StagedRemoval::left_behind).
     ///
-    /// `cancelled` is asked before each entry and each chunk (`Cancelled`).
-    /// Then the manifest is written once as the entry's `staged.json`,
-    /// synced: its `version`, `is_dir`, `size` and `entries`, each with its
-    /// `path`, `kind`, and a file's `stamp` and `sha256`, a folder's `node`
-    /// or a symlink's `target`. A failure, or a cancel, removes the stage
-    /// and the entry before answering.
+    /// `cancelled` is asked before each entry and each chunk, of a copy and
+    /// of its read back (`Cancelled`). Then the manifest is written once as
+    /// the entry's `staged.json`, synced: its `version`, `is_dir`, `size`
+    /// and `entries`, each with its `path`, `kind`, and a file's `stamp` and
+    /// `sha256`, a folder's `node` and its copy's (`copy`) or a symlink's
+    /// `target`. The stage's payload is recorded by its identity, which
+    /// [`remove_staged`](Self::remove_staged) checks. A failure, or a
+    /// cancel, removes the stage and the entry before answering.
     pub fn stage_removal(
         &self,
         plan: &RemovalPlan,
@@ -624,13 +712,13 @@ impl Workspace {
             ));
         }
         let stage = trash::staging_root(&self.paths.root).join(reservation.id());
-        let copied =
-            self.copy_to_stage(plan, &stage, cancelled)
-                .and_then(|(manifest, left_behind)| {
-                    manifest.write(&reservation.entry)?;
-                    Ok((manifest, left_behind))
-                });
-        let (manifest, left_behind) = match copied {
+        let copied = self.copy_to_stage(plan, &stage, cancelled).and_then(
+            |(manifest, left_behind, payload)| {
+                manifest.write(&reservation.entry)?;
+                Ok((manifest, left_behind, payload))
+            },
+        );
+        let (manifest, left_behind, payload) = match copied {
             Ok(copied) => copied,
             Err(error) => return Err(self.refuse_stage(reservation, Some(&stage), error)),
         };
@@ -641,19 +729,20 @@ impl Workspace {
         Ok(StagedRemoval {
             reservation,
             stage,
+            payload,
             manifest,
             left_behind,
         })
     }
 
     /// The copy of [`stage_removal`](Self::stage_removal), answering its
-    /// manifest and what it left out.
+    /// manifest, what it left out, and the stage's payload by its identity.
     fn copy_to_stage(
         &self,
         plan: &RemovalPlan,
         stage: &Path,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(Manifest, Vec<String>)> {
+    ) -> Result<(Manifest, Vec<String>, NodeId)> {
         let rel_path = self.rel(&plan.path)?;
         let (parent, leaf) = self.fs.removal_parent(&rel_path)?;
         let mapped = |error| fs_ops::map_cap_err(error, &rel_path);
@@ -693,9 +782,19 @@ impl Workspace {
             copy.file(file, before, "", &payload)?;
         }
         sync_folder(stage)?;
+        let sealed = open_entry(stage)
+            .and_then(|stage_dir| payload_node(&stage_dir, plan.is_folder()))
+            .map_err(|error| stage_error(stage, error))?
+            .ok_or_else(|| {
+                ChanError::Io(format!(
+                    "trash staging {}: the copy is not where it was made",
+                    stage.display()
+                ))
+            })?;
         Ok((
             Manifest::new(plan.is_folder(), copy.size, copy.entries),
             copy.left_behind,
+            sealed,
         ))
     }
 
@@ -742,14 +841,22 @@ impl Workspace {
     /// [`InPlace`](RemovalContent::InPlace), the entry discarded). Then the
     /// checks of [`remove_planned`](Self::remove_planned)
     /// (the root, the folder that holds the source, the source itself, a file
-    /// by its entry and still a regular file), and then, through the handle
-    /// of the checked folder:
+    /// by its entry and still a regular file), and the stage's own: its
+    /// `payload` must be the folder or the file the copy made, by identity,
+    /// so nothing put in its place is published (else the write conflict
+    /// with no time, `InPlace`, the entry discarded and the stage left as
+    /// every refusal leaves it). Then, through the handle of the checked
+    /// folder:
     ///
     /// - the source, folder or file, is renamed to its hidden name by a
     ///   rename that refuses an existing name, and judged there by its
     ///   identity (another entry goes back, `WriteConflict`);
     /// - the stage's payload is renamed into the trash entry, one filesystem
-    ///   under the chan home, by a rename that refuses an existing payload;
+    ///   under the chan home, by a rename that refuses an existing payload,
+    ///   and judged there by the copy's identity once more, since the rename
+    ///   takes whatever has the stage's name at that instant (another entry
+    ///   goes back into the stage and the source back to its name,
+    ///   `WriteConflict`);
     /// - `meta.json` is written with the manifest's kind and size;
     /// - the emptied stage is removed, a failure logged.
     ///
@@ -769,7 +876,8 @@ impl Workspace {
     /// discarded; where neither works the content is
     /// [`AtTombstone`](RemovalContent::AtTombstone), the intent and the
     /// marker kept for the replay. A refused `meta.json` is unlinked, the
-    /// payload goes back into the stage and the hidden name back as above;
+    /// payload goes back into the stage, by a rename to a name only this
+    /// removal owns, and the hidden name back as above;
     /// a payload that cannot leave the entry is
     /// [`InTrashForReplay`](RemovalContent::InTrashForReplay) with the
     /// original under its hidden name, and a hidden name with no free name
@@ -777,9 +885,10 @@ impl Workspace {
     /// the intent and the marker kept, which the replay at the next open
     /// finishes. A stage whose entry was discarded is reclaimed by the next
     /// [`reserve_removal`](Self::reserve_removal), outside any lock of the
-    /// caller's; so is the stage of a `MovedTo` naming a private name in the
-    /// reserved namespace, where the no-replace fallback left the original,
-    /// which then stays only there.
+    /// caller's. The rename to the hidden name and the payload's rename into
+    /// the entry each take a name only this removal owns
+    /// (`no_replace::move_owned`), so neither leaves the source or the copy
+    /// under a private name nothing records.
     #[allow(
         clippy::result_large_err,
         reason = "a refusal carries its error and where the content is, once per removal; \
@@ -793,6 +902,7 @@ impl Workspace {
         let StagedRemoval {
             reservation,
             stage,
+            payload: sealed,
             manifest,
             ..
         } = staged;
@@ -806,37 +916,56 @@ impl Workspace {
             Ok(checked) => checked,
             Err(error) => return Err(self.refuse(reservation, error)),
         };
-        let opened = open_entry(&reservation.entry)
-            .map_err(|error| entry_error(&reservation.entry, error))
-            .and_then(|entry| {
-                let stage_dir = open_entry(&stage).map_err(|error| stage_error(&stage, error))?;
-                Ok((entry, stage_dir))
-            });
-        let (entry, stage_dir) = match opened {
-            Ok(opened) => opened,
-            Err(error) => return Err(self.refuse(reservation, error)),
-        };
-        #[cfg(any(test, feature = "test-hooks"))]
-        removal_hooks::run(&self.root().join(&rel_path), Step::Checked);
-        let removal = Removal {
-            parent: &parent,
-            entry: &entry,
-            rel_path: &rel_path,
+        // The handles of the entry and the stage live only in this block,
+        // so the entry is discarded, and the emptied stage removed, with
+        // both closed: Windows does not remove a directory while a handle
+        // opened without delete sharing, as cap-std opens every directory,
+        // is open on it.
+        let published = {
+            let opened = open_entry(&reservation.entry)
+                .map_err(|error| entry_error(&reservation.entry, error))
+                .and_then(|entry| {
+                    let stage_dir =
+                        open_entry(&stage).map_err(|error| stage_error(&stage, error))?;
+                    Ok((entry, stage_dir))
+                });
+            let (entry, stage_dir) = match opened {
+                Ok(opened) => opened,
+                Err(error) => return Err(self.refuse(reservation, error)),
+            };
             #[cfg(any(test, feature = "test-hooks"))]
-            hook_path: self.root().join(&rel_path),
+            removal_hooks::run(&self.root().join(&rel_path), Step::Checked);
+            let removal = Removal {
+                parent: &parent,
+                entry: &entry,
+                rel_path: &rel_path,
+                #[cfg(any(test, feature = "test-hooks"))]
+                hook_path: self.root().join(&rel_path),
+            };
+            let publication = Publication {
+                removal: &removal,
+                reservation: &reservation,
+                stage_dir: &stage_dir,
+                plan,
+                sealed,
+            };
+            publication
+                .judge_stage()
+                .and_then(|()| publication.take_hidden_name())
+                .and_then(|()| publication.place_payload())
+                .and_then(|()| {
+                    let deleted_at = trash::now_secs();
+                    publication
+                        .publish_meta(&manifest, deleted_at)
+                        .map(|()| deleted_at)
+                })
         };
-        let publication = Publication {
-            removal: &removal,
-            reservation: &reservation,
-            stage_dir: &stage_dir,
-            plan,
+        let deleted_at = match published {
+            Ok(deleted_at) => deleted_at,
+            Err(failure) => return Err(discard_refused(&reservation, failure)),
         };
-        publication.take_hidden_name()?;
-        publication.place_payload()?;
-        let deleted_at = trash::now_secs();
-        publication.publish_meta(&manifest, deleted_at)?;
         #[cfg(any(test, feature = "test-hooks"))]
-        removal_hooks::run(&removal.hook_path, Step::MetaPublished);
+        removal_hooks::run(&self.root().join(&rel_path), Step::MetaPublished);
         if let Err(error) = std::fs::remove_dir(&stage) {
             tracing::warn!(
                 stage = %stage.display(),
@@ -872,9 +1001,12 @@ impl Workspace {
     /// it by the identity the copy recorded, following no link, and each
     /// entry of the manifest compared with the entry at its path:
     ///
-    /// - a folder or a symlink is verified while it is the folder the copy
-    ///   recorded, or a symlink to the same target in the original and in
-    ///   the copy, and uncertain otherwise;
+    /// - a folder is verified while it is the folder the copy recorded and
+    ///   the payload holds, at its path, the folder the stage made for it,
+    ///   by identity, and uncertain otherwise;
+    /// - a symlink is verified while it and its copy both point where the
+    ///   copy recorded, compared as the exact strings they are and never as
+    ///   paths (`x` is not `x/`), and uncertain otherwise;
     /// - a file is opened without following a link and verified while its
     ///   handle's marks, read before its bytes are hashed and again after,
     ///   are both the marks recorded (those of its copy again where it was
@@ -890,10 +1022,29 @@ impl Workspace {
     ///   verified either. A file that is not is drifted, or uncertain once
     ///   it was copied again; a file marked drifted while it was staged is
     ///   drifted until it is copied again; a file with no digest to compare
-    ///   is uncertain. A verified file's marks are kept for its removal;
+    ///   is uncertain. Another file at the name (not the one copied, by
+    ///   identity) and anything that is not a regular file are uncertain,
+    ///   never drifted, so no copy again puts their bytes over the copy of
+    ///   the file that was there. No more is hashed of the file or of its
+    ///   copy than the length recorded, and one that holds more is not
+    ///   verified. A verified file's marks are kept for its removal;
     /// - an entry absent from the original counts as verified: there is
-    ///   nothing of it to remove. An entry under a folder that is not the
-    ///   one copied is uncertain.
+    ///   nothing of it to remove. So does an entry this removal already
+    ///   removed, whose copy is the only one: whatever has its name now is
+    ///   another program's, counted as extra and left. An entry under a
+    ///   folder that is not the one copied is uncertain.
+    ///
+    /// The check writes nothing in the original: it only reads. A file or
+    /// a symlink found under the private name a removal takes it to
+    /// ([`remove_verified`](Self::remove_verified)), where a removal that
+    /// stopped between its move aside and its unlink left it, is judged
+    /// there and left there: a file as the one the copy was made of, by its
+    /// identity, length, modification time and both digests (the move aside
+    /// moved its change time), a symlink by its target and its copy's, or as
+    /// anything else. Either way its entry is still to settle: it counts in
+    /// [`remaining`](RemovalProgress::remaining), the next
+    /// [`remove_verified`](Self::remove_verified) settles it, and the name
+    /// is not counted as extra.
     ///
     /// Entries in a verified folder that the manifest does not have are
     /// counted as extra; they are never removed. `cancelled` is asked before
@@ -931,14 +1082,19 @@ impl Workspace {
     /// verdicts.
     ///
     /// Each file is opened in the original without following a link, its
-    /// marks read from its handle before its first byte; its bytes are
-    /// streamed with their SHA-256 into a temporary beside its copy, named
-    /// as the writer names its temporaries, which is given the file's
-    /// permission bits on Unix, synced and read back whole against that
-    /// digest (`Io` on a mismatch). Only when the handle's marks after its
-    /// last byte are the marks before its first is the temporary renamed
-    /// over the copy; those marks and that digest then replace the ones the
-    /// file is compared with, and the file is checked again as
+    /// marks read from its handle before its first byte. The handle must be
+    /// the file the stage copied, by identity, whatever the last check saw
+    /// at the name: another file there is uncertain and its bytes are never
+    /// put over the copy, which may be the only one of the file that was
+    /// there. Its bytes, no more than the length those marks record, are
+    /// streamed with their SHA-256 into a temporary beside its copy, under a
+    /// name of this removal's own (its hidden name, `.recopy-` and the
+    /// entry's place in the manifest), which is given the file's permission
+    /// bits on Unix, synced and read back whole against that digest (`Io`
+    /// on a mismatch). Only when the handle's marks after its last byte are
+    /// the marks before its first is the temporary renamed over the copy;
+    /// those marks and that digest then replace the ones the file is
+    /// compared with, and the file is checked again as
     /// [`verify_removal`](Self::verify_removal) checks it: verified, or
     /// uncertain. Marks that moved while it was read leave the first copy
     /// in place and the file uncertain, as does a file that cannot be
@@ -947,7 +1103,11 @@ impl Workspace {
     /// Nothing but the copy is written: `staged.json` keeps the digests of
     /// the first copy, so the replay at the next open finds such a file
     /// changed and leaves it visible. `cancelled` is asked before each file
-    /// and each chunk (`Cancelled`).
+    /// and each chunk, of the copy, of its read back and of the check that
+    /// follows (`Cancelled`): a cancel is never read as a file that differs.
+    /// A file whose copy again was cancelled is still drifted and is copied
+    /// by the next call; one cancelled in the check after its copy took the
+    /// copy's place waits for the next check.
     pub fn recopy_drifted(
         &self,
         issued: &mut RemovalIssued,
@@ -968,12 +1128,15 @@ impl Workspace {
         Ok(published.manifest.counts())
     }
 
-    /// Remove at most `batch` verified entries of the cross-device removal
-    /// `issued`'s original (one when `batch` is 0), deepest first, so each
-    /// folder comes after what it holds and the hidden name itself last
-    /// ([`RemovalProgress`]). The caller holds the tree shared for each call;
-    /// no handle is kept between calls. A removal on one device has nothing
-    /// to remove.
+    /// Remove verified entries of the cross-device removal `issued`'s
+    /// original, deepest first, so each folder comes after what it holds and
+    /// the hidden name itself last ([`RemovalProgress`]), spending at most
+    /// `batch` namespace operations: two for a file or a symlink, its move
+    /// aside and its unlink, and one for a folder, its `rmdir`. A call
+    /// always tries one entry, whatever `batch` is, and stops before an
+    /// entry the rest of `batch` does not cover. The caller holds the tree
+    /// shared for each call; no handle is kept between calls. A removal on
+    /// one device has nothing to remove.
     ///
     /// Each entry is looked at again through the handle of its folder,
     /// opened from the hidden name by the identities the copy recorded, and
@@ -986,9 +1149,24 @@ impl Workspace {
     ///   with that length and modification time (the move itself moves the
     ///   change time), so a file renamed onto the name between the look and
     ///   the unlink goes back to the name, or beside it, and is left;
-    /// - a symlink while it points where its copy does;
+    /// - a symlink while it points, byte for byte, where its copy does; it
+    ///   is taken to its private name as a file is, and unlinked there only
+    ///   while it is that same symlink with that target, so a file or
+    ///   another link put at the name in between goes back and is left;
     /// - a folder by one `rmdir`, which removes no folder that holds
-    ///   anything, while it is the folder the copy recorded.
+    ///   anything, while it is the folder the copy recorded and the payload
+    ///   still holds the folder the stage made for it.
+    ///
+    /// The private name is the removal's hidden name, `.aside-` and the
+    /// entry's place in the manifest, in the entry's own folder, taken by a
+    /// rename that refuses an existing name: a process that dies between
+    /// the move and the unlink leaves the entry under a name the next check,
+    /// or the replay at the next open, finds. An entry the last check found
+    /// there, or one a call could not give its name back, is settled by this
+    /// call when its turn comes, for one operation of `batch`: unlinked
+    /// where the check proved it the entry copied and it is still what the
+    /// check saw there, else given its name back, or the first free name
+    /// beside it, where the next check judges it.
     ///
     /// Anything else is left, never tried again before the next check, and
     /// no longer counted in [`remaining`](RemovalProgress::remaining). An
@@ -1007,7 +1185,7 @@ impl Workspace {
         };
         let (parent, rel_path) = self.published_parent(&issued.path, published.parent)?;
         let tomb = Tombstone::new(&parent, &published.tombstone, &published.entry, &rel_path);
-        let removed = remove_batch(&tomb, &mut published.manifest, batch.max(1))?;
+        let removed = remove_batch(&tomb, &mut published.manifest, batch)?;
         #[cfg(any(test, feature = "test-hooks"))]
         if removed > 0 {
             removal_hooks::run(&self.root().join(&rel_path), Step::BatchRemoved);
@@ -1022,6 +1200,14 @@ impl Workspace {
     /// [`remove_verified`](Self::remove_verified) calls, none included, and
     /// after one that failed ([`RemovalRelease`]). The caller holds the tree
     /// shared. A removal on one device is already complete.
+    ///
+    /// First, every entry known to be under its private name is settled as
+    /// [`remove_verified`](Self::remove_verified) settles one: the ones the
+    /// last check found there, the ones a call could not give their names
+    /// back, and, for a file removed alone, whatever a look finds under its
+    /// private name beside the hidden one, which no check may have seen. So
+    /// the answer is never complete while the source waits under a private
+    /// name, and nothing kept keeps one. A settling refused is the answer.
     ///
     /// With nothing left under the hidden name, the removal is
     /// [`Complete`](RemovalRelease::Complete). Otherwise what is left there,
@@ -1039,10 +1225,12 @@ impl Workspace {
     /// that fails is logged, its marker keeping the intent for that replay.
     pub fn release_leftovers(&self, issued: RemovalIssued) -> Result<RemovalRelease> {
         let RemovalIssued { path, staged, .. } = issued;
-        let Some(published) = staged else {
+        let Some(mut published) = staged else {
             return Ok(RemovalRelease::Complete);
         };
         let (parent, rel_path) = self.published_parent(&path, published.parent)?;
+        let tomb = Tombstone::new(&parent, &published.tombstone, &published.entry, &rel_path);
+        settle_left(&tomb, &mut published.manifest)?;
         let tombstone = Path::new(&published.tombstone);
         let release = match parent.symlink_metadata(tombstone) {
             Err(error) if error.kind() == ErrorKind::NotFound => RemovalRelease::Complete,
@@ -1120,11 +1308,27 @@ struct Publication<'a> {
     reservation: &'a RemovalReservation,
     stage_dir: &'a Dir,
     plan: &'a RemovalPlan,
+    /// The stage's payload as the copy made it.
+    sealed: NodeId,
 }
 
 impl Publication<'_> {
     fn tombstone(&self) -> &Path {
         Path::new(self.reservation.tombstone_leaf())
+    }
+
+    /// Refuse a stage whose `payload` is not the entry the copy made: the
+    /// rename into the trash entry would publish whatever took its place.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal carries its error and where the content is, once per removal; \
+                  Windows paths put it past the lint's bound"
+    )]
+    fn judge_stage(&self) -> std::result::Result<(), RemovalFailure> {
+        match payload_node(self.stage_dir, self.plan.is_folder()) {
+            Ok(Some(found)) if found == self.sealed => Ok(()),
+            _ => Err(self.failed(drifted(), RemovalContent::InPlace)),
+        }
     }
 
     /// Rename the source to its hidden name and judge it there.
@@ -1135,11 +1339,13 @@ impl Publication<'_> {
     )]
     fn take_hidden_name(&self) -> std::result::Result<(), RemovalFailure> {
         let removal = self.removal;
-        if let Err(MoveError { refusal, detached }) =
-            no_replace::move_entry(removal.parent, Path::new(removal.leaf()), self.tombstone())
-        {
-            let content = removal.detached_back(detached);
-            return Err(self.failed(removal.refused(refusal), content));
+        if let Err(error) = no_replace::move_owned(
+            removal.parent,
+            Path::new(removal.leaf()),
+            removal.parent,
+            self.tombstone(),
+        ) {
+            return Err(self.failed(removal.refused(error), RemovalContent::InPlace));
         }
         #[cfg(any(test, feature = "test-hooks"))]
         removal_hooks::run(&removal.hook_path, Step::Tombstoned);
@@ -1169,13 +1375,13 @@ impl Publication<'_> {
     )]
     fn place_payload(&self) -> std::result::Result<(), RemovalFailure> {
         let removal = self.removal;
-        if let Err(error) = no_replace::move_between(
+        if let Err(error) = no_replace::move_owned(
             self.stage_dir,
             Path::new(PAYLOAD),
             removal.entry,
             Path::new(PAYLOAD),
         ) {
-            let error = entry_error(&self.reservation.entry, error.refusal.into_io());
+            let error = entry_error(&self.reservation.entry, error);
             let content = removal.back(
                 removal.parent,
                 self.tombstone(),
@@ -1183,9 +1389,44 @@ impl Publication<'_> {
             );
             return Err(self.failed(error, content));
         }
+        // The rename took whatever had the stage's name at that instant:
+        // an entry put there since the stage was judged is not the copy,
+        // and goes back before anything says it is.
+        let placed = payload_node(removal.entry, self.plan.is_folder());
+        if !matches!(placed, Ok(Some(found)) if found == self.sealed) {
+            return Err(self.failed(drifted(), self.unplace()));
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         removal_hooks::run(&removal.hook_path, Step::PayloadPlaced);
         Ok(())
+    }
+
+    /// Take a publication back once its payload is in the entry: the
+    /// payload into its stage, by a rename to a name only this removal owns,
+    /// which passes under no private name, and then the hidden name to the
+    /// source's name, or beside it. Answers where the content is.
+    fn unplace(&self) -> RemovalContent {
+        let removal = self.removal;
+        match no_replace::move_owned(
+            removal.entry,
+            Path::new(PAYLOAD),
+            self.stage_dir,
+            Path::new(PAYLOAD),
+        ) {
+            Ok(()) => removal.back(
+                removal.parent,
+                self.tombstone(),
+                RemovalContent::AtTombstone,
+            ),
+            Err(error) => {
+                tracing::error!(
+                    payload = %self.reservation.entry.join(PAYLOAD).display(),
+                    %error,
+                    "remove: a published copy could not leave its trash entry, kept for the replay"
+                );
+                RemovalContent::InTrashForReplay
+            }
+        }
     }
 
     /// Write the entry's `meta.json`, or take the publication back.
@@ -1218,37 +1459,17 @@ impl Publication<'_> {
                 "remove: the meta.json of a refused publication could not be unlinked",
             );
         }
-        let removal = self.removal;
-        let content = match no_replace::move_between(
-            removal.entry,
-            Path::new(PAYLOAD),
-            self.stage_dir,
-            Path::new(PAYLOAD),
-        ) {
-            Ok(()) => removal.back(
-                removal.parent,
-                self.tombstone(),
-                RemovalContent::AtTombstone,
-            ),
-            Err(back) => {
-                tracing::error!(
-                    payload = %entry.join(PAYLOAD).display(),
-                    error = %back.refusal.into_io(),
-                    "remove: a published copy could not leave its trash entry, kept for the replay"
-                );
-                RemovalContent::InTrashForReplay
-            }
-        };
-        Err(self.failed(error, content))
+        Err(self.failed(error, self.unplace()))
     }
 
-    /// The refusal `error` with the content where `content` says: the entry
-    /// is discarded unless the content is left to the replay. The stage is
+    /// The refusal `error` with the content where `content` says, which
+    /// [`Workspace::remove_staged`] answers once the handles are closed, the
+    /// entry discarded unless the content is left to the replay. The stage is
     /// left either way, for the replay or, its entry holding no intent, the
     /// next reservation to reclaim, so a refusal walks no tree under the
     /// caller's lock.
     fn failed(&self, error: ChanError, content: RemovalContent) -> RemovalFailure {
-        self.removal.failed(self.reservation, error, content)
+        RemovalFailure { error, content }
     }
 }
 
@@ -1398,7 +1619,11 @@ impl StageCopy<'_> {
         self.cancel_point()?;
         let dst = below(payload, at);
         std::fs::create_dir(&dst).map_err(|error| stage_error(&dst, error))?;
-        self.entries.push(Tracked::new(at, Kind::Folder { node }));
+        let copy = open_entry(&dst)
+            .and_then(|made| dir_node(&made))
+            .map_err(|error| stage_error(&dst, error))?;
+        self.entries
+            .push(Tracked::new(at, Kind::Folder { node, copy }));
         pending.push(Pending::Finish {
             below: at.to_owned(),
             mode: folder_mode(src),
@@ -1463,7 +1688,8 @@ impl StageCopy<'_> {
     /// the marks `before` its handle had, into `target` with its SHA-256,
     /// give it the source's permission bits, sync it, read it back against
     /// that digest, and record it, drifted when its handle's marks moved
-    /// before its last byte.
+    /// before its last byte. At most the length `before` records is read:
+    /// what a file gains meanwhile moves its marks, and is not copied.
     fn file(
         &mut self,
         mut file: std::fs::File,
@@ -1479,26 +1705,17 @@ impl StageCopy<'_> {
         #[cfg(test)]
         seams::run(&self.seam_key(below), seams::Point::Reading, target);
         let mut hasher = Sha256::new();
-        let mut copied = 0u64;
-        let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
-        loop {
-            self.cancel_point()?;
-            let count = match file.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    return Err(ChanError::Io(format!(
-                        "reading {}/{below}: {error}",
-                        self.source
-                    )))
-                }
-            };
-            hasher.update(&chunk[..count]);
-            out.write_all(&chunk[..count])
-                .map_err(|error| stage_error(target, error))?;
-            copied += count as u64;
-        }
+        let copied = copy_bounded(
+            &mut file,
+            before.len(),
+            self.cancelled,
+            |bytes| {
+                hasher.update(bytes);
+                out.write_all(bytes)
+                    .map_err(|error| stage_error(target, error))
+            },
+            |error| ChanError::Io(format!("reading {}/{below}: {error}", self.source)),
+        )?;
         let after = file_of_handle(&file).map_err(ChanError::from)?;
         set_mode_of(&out, &file).map_err(|error| stage_error(target, error))?;
         fs_ops::sync_file_observed(&out).map_err(|error| stage_error(target, error))?;
@@ -1506,7 +1723,7 @@ impl StageCopy<'_> {
         let sha256: [u8; 32] = hasher.finalize().into();
         #[cfg(test)]
         seams::run(&self.seam_key(below), seams::Point::Readback, target);
-        read_back(target, &sha256)?;
+        read_back(target, &sha256, copied, self.cancelled)?;
         self.size = self.size.saturating_add(copied);
         self.entries.push(Tracked::new(
             below,
@@ -1630,7 +1847,10 @@ fn sync_folder(path: &Path) -> Result<()> {
 /// the trash entry it is checked against.
 struct Tombstone<'a> {
     parent: &'a Dir,
+    name: &'a str,
     leaf: &'a OsStr,
+    /// The source's own last name, which what is left of it is named beside.
+    source: OsString,
     rel: PathBuf,
     payload: PathBuf,
 }
@@ -1639,7 +1859,9 @@ impl<'a> Tombstone<'a> {
     fn new(parent: &'a Dir, leaf: &'a str, entry: &Path, rel_path: &Path) -> Self {
         Self {
             parent,
+            name: leaf,
             leaf: OsStr::new(leaf),
+            source: rel_path.file_name().unwrap_or_default().to_os_string(),
             rel: rel_path.with_file_name(leaf),
             payload: entry.join(PAYLOAD),
         }
@@ -1654,6 +1876,61 @@ impl<'a> Tombstone<'a> {
     fn rel_of(&self, path: &str) -> PathBuf {
         below(&self.rel, path)
     }
+
+    /// Where the entry at `path` below the source goes when its own name is
+    /// taken on its way back from its private name: `None` for an entry of
+    /// a folder, which takes the first free name beside its own, and the
+    /// source's name for the source itself, a file removed alone. Its own
+    /// name is the hidden one, and a name beside that would be hidden too
+    /// and recorded nowhere, so it goes beside the source's name instead,
+    /// where it is seen.
+    fn beside(&self, path: &str) -> Option<&OsStr> {
+        path.is_empty().then_some(self.source.as_os_str())
+    }
+
+    /// The private name the entry at `position` of the manifest takes in
+    /// its own folder between its move aside and its unlink
+    /// ([`aside_name`]).
+    fn aside_of(&self, position: usize) -> OsString {
+        aside_name(self.name, position).into()
+    }
+
+    /// Whether the payload holds, at `path` below the source, the folder
+    /// `copy` the stage made there, looked at without following a link.
+    fn holds_copy(&self, path: &str, copy: NodeId) -> bool {
+        let at = self.payload_of(path);
+        let (Some(folder), Some(leaf)) = (at.parent(), at.file_name()) else {
+            return false;
+        };
+        open_entry(folder)
+            .and_then(|folder| dir_at(&folder, leaf))
+            .is_ok_and(|found| found == Some(copy))
+    }
+}
+
+/// The private name the entry at `position` of a removal's manifest takes
+/// in its own folder for the moment between its move aside and its unlink:
+/// the removal's hidden name `tombstone`, `.aside-` and the position. It is
+/// in the reserved namespace, as the hidden name is, no other removal makes
+/// it, and the replay finds an entry a dead process left under it by the
+/// manifest alone.
+fn aside_name(tombstone: &str, position: usize) -> String {
+    format!("{}{position}", aside_prefix(tombstone))
+}
+
+/// What begins every [`aside_name`] of the removal whose hidden name is
+/// `tombstone`.
+fn aside_prefix(tombstone: &str) -> String {
+    format!("{tombstone}.aside-")
+}
+
+/// What begins the name of every temporary a copy again of the removal
+/// whose hidden name is `tombstone` writes beside a copy, before the
+/// entry's position in the manifest. The atomic writer's prefix is not
+/// used: a source can hold files of that shape, which are copied and listed
+/// like any other and must never read as a temporary of this removal.
+fn recopy_prefix(tombstone: &str) -> String {
+    format!("{tombstone}.recopy-")
 }
 
 /// A folder of the original, as one call found it.
@@ -1729,6 +2006,15 @@ impl<'t> Folders<'t> {
         }
     }
 
+    /// Whether anything has the name of the entry at `path` now, looked at
+    /// without following it.
+    fn holds(&mut self, manifest: &Manifest, path: &str) -> bool {
+        match self.place(manifest, path) {
+            Place::At(folder, leaf) => folder.symlink_metadata(leaf).is_ok(),
+            Place::Missing | Place::Foreign => false,
+        }
+    }
+
     /// Close the folder at `path` and every folder below it, so none is
     /// held open while it is removed (Windows refuses to remove a folder
     /// with an open handle).
@@ -1739,8 +2025,10 @@ impl<'t> Folders<'t> {
     }
 
     /// The entries of the verified folder at `path` the manifest does not
-    /// have; 0 where it cannot be listed.
+    /// have; 0 where it cannot be listed. A name under which this removal
+    /// takes an entry aside is not one: its entry's own check settles it.
     fn extra_in(&mut self, manifest: &Manifest, path: &str) -> usize {
+        let aside = aside_prefix(self.tomb.name);
         let Folder::Open(dir) = self.folder(manifest, path) else {
             return 0;
         };
@@ -1750,7 +2038,9 @@ impl<'t> Folders<'t> {
         entries
             .flatten()
             .filter(|entry| match entry.file_name().to_str() {
-                Some(name) => !manifest.index.contains_key(&join(path, name)),
+                Some(name) => {
+                    !manifest.index.contains_key(&join(path, name)) && !name.starts_with(&aside)
+                }
                 None => true,
             })
             .count()
@@ -1793,11 +2083,7 @@ fn verify(
     let checked = check_all(&mut folders, manifest, cancelled);
     // A cancel or an error keeps the verdicts given before it, and the
     // entries they verified are removable all the same.
-    manifest.removable = manifest
-        .entries
-        .iter()
-        .filter(|tracked| tracked.removable())
-        .count();
+    manifest.removable = manifest.count_pending();
     checked
 }
 
@@ -1812,15 +2098,167 @@ fn check_all(
         if cancelled() {
             return Err(ChanError::Cancelled);
         }
-        let (verdict, look) = check_entry(folders, manifest, position, cancelled)?;
         let tracked = &manifest.entries[position];
-        if verdict == Verdict::Verified && matches!(tracked.kind, Kind::Folder { .. }) {
-            let extra = folders.extra_in(manifest, &tracked.path);
-            manifest.extra += extra;
-        }
+        let (verdict, look, extra, aside) = if tracked.attempt == Attempt::Removed {
+            // This removal took the entry, and its copy is the only one
+            // now. Whatever has the name is another program's: it is never
+            // compared with the copy, so never copied over it, and it stays.
+            let taken = folders.holds(manifest, &tracked.path);
+            (Verdict::Gone, None, usize::from(taken), Aside::None)
+        } else {
+            let aside = look_aside(folders, manifest, position, cancelled)?;
+            let (verdict, look) = check_entry(folders, manifest, position, cancelled)?;
+            let listed =
+                if verdict == Verdict::Verified && matches!(tracked.kind, Kind::Folder { .. }) {
+                    folders.extra_in(manifest, &tracked.path)
+                } else {
+                    0
+                };
+            (verdict, look, listed, aside)
+        };
+        manifest.extra += extra;
         let tracked = &mut manifest.entries[position];
         tracked.verdict = verdict;
         tracked.look = look;
+        tracked.aside = aside;
+    }
+    Ok(())
+}
+
+/// What the private name of the file or symlink at `position` holds
+/// ([`aside_name`]), where a removal that stopped between its move aside and
+/// its unlink left the entry. It is only read: a check writes nothing in
+/// the original. A file is proven there as a check proves one, but without
+/// its change time, which the move aside moved; a symlink by its target and
+/// its copy's.
+fn look_aside(
+    folders: &mut Folders<'_>,
+    manifest: &Manifest,
+    position: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Aside> {
+    let tracked = &manifest.entries[position];
+    if matches!(tracked.kind, Kind::Folder { .. }) {
+        return Ok(Aside::None);
+    }
+    let tomb = folders.tomb;
+    let aside = tomb.aside_of(position);
+    #[cfg(test)]
+    let rel = tomb.rel_of(&tracked.path);
+    let payload = tomb.payload_of(&tracked.path);
+    let Place::At(folder, _) = folders.place(manifest, &tracked.path) else {
+        return Ok(Aside::None);
+    };
+    if folder.symlink_metadata(&aside).is_err() {
+        return Ok(Aside::None);
+    }
+    Ok(match &tracked.kind {
+        Kind::File { .. } => match tracked.expected() {
+            Expected::Compare { stamp, sha256, .. } => {
+                let found = FileCheck {
+                    tracked,
+                    stamp,
+                    sha256,
+                    moved: true,
+                    payload: &payload,
+                    #[cfg(test)]
+                    rel: &rel,
+                }
+                .run(folder, &aside, cancelled)?;
+                match found {
+                    Found::Same(look) => Aside::File(look),
+                    _ => Aside::Other,
+                }
+            }
+            Expected::Verdict(_) => Aside::Other,
+        },
+        Kind::Symlink { target } => match link_at(folder, &aside, target) {
+            Some(link) if copy_points_to(&payload, target) => Aside::Link(link),
+            _ => Aside::Other,
+        },
+        Kind::Folder { .. } => Aside::None,
+    })
+}
+
+/// Settle the entry at `position`, which waits under its private name, by
+/// what `left` says of it: one the last check proved there to be the entry
+/// copied, and that is still what the check saw, is unlinked, as the removal
+/// that left it was about to; anything else is given the entry's name back,
+/// or the first free name beside it, where the next check judges it. One
+/// namespace operation, made by a removal or a release, never by a check.
+/// A move back that is refused leaves the entry under the private name
+/// ([`Tried::Aside`]).
+fn settle_aside(
+    folders: &mut Folders<'_>,
+    manifest: &Manifest,
+    position: usize,
+    left: Aside,
+) -> Result<Tried> {
+    let tracked = &manifest.entries[position];
+    let tomb = folders.tomb;
+    let aside = tomb.aside_of(position);
+    let rel = tomb.rel_of(&tracked.path);
+    let Place::At(folder, leaf) = folders.place(manifest, &tracked.path) else {
+        return Ok(Tried::Kept);
+    };
+    let proven = match (left, &tracked.kind) {
+        (Aside::File(look), Kind::File { .. }) => handle_look(folder, &aside) == Some(look),
+        (Aside::Link(link), Kind::Symlink { target }) => {
+            link_at(folder, &aside, target) == Some(link)
+        }
+        _ => false,
+    };
+    if proven {
+        return match unlink(folder, &aside) {
+            Ok(true) => Ok(Tried::Removed),
+            Ok(false) => Ok(Tried::Kept),
+            Err(error) => Err(fs_ops::map_cap_err(error, &rel)),
+        };
+    }
+    match folder.symlink_metadata(&aside) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Tried::Kept),
+        _ => {}
+    }
+    let beside = tomb.beside(&tracked.path);
+    Ok(
+        match put_back(folder, Path::new(&aside), leaf, beside, &rel) {
+            Ok(()) => Tried::Kept,
+            Err(error) => Tried::Aside(error),
+        },
+    )
+}
+
+/// Settle every entry known to be under its private name
+/// ([`Workspace::release_leftovers`]): the ones the last check found there,
+/// the ones a removal could not give their names back, and, for a file
+/// removed alone, whatever a look finds under its private name beside the
+/// hidden one, where a removal that never came back to say so left it. The
+/// first settling refused is the answer.
+fn settle_left(tomb: &Tombstone<'_>, manifest: &mut Manifest) -> Result<()> {
+    if let Some(source) = manifest.entries.first_mut() {
+        if source.aside == Aside::None
+            && matches!(source.kind, Kind::File { .. })
+            && tomb.parent.symlink_metadata(tomb.aside_of(0)).is_ok()
+        {
+            source.aside = Aside::Other;
+        }
+    }
+    let mut folders = Folders::new(tomb);
+    for position in 0..manifest.entries.len() {
+        let left = manifest.entries[position].aside;
+        if left == Aside::None {
+            continue;
+        }
+        let settled = settle_aside(&mut folders, manifest, position, left)?;
+        let tracked = &mut manifest.entries[position];
+        match settled {
+            Tried::Removed => {
+                tracked.attempt = Attempt::Removed;
+                tracked.aside = Aside::None;
+            }
+            Tried::Kept => tracked.aside = Aside::None,
+            Tried::Aside(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -1835,14 +2273,21 @@ fn check_entry(
 ) -> Result<(Verdict, Option<FileId>)> {
     let tracked = &manifest.entries[position];
     match &tracked.kind {
-        Kind::Folder { .. } => Ok((
-            match folders.folder(manifest, &tracked.path) {
-                Folder::Open(_) => Verdict::Verified,
-                Folder::Missing => Verdict::Gone,
-                Folder::Foreign => Verdict::Uncertain,
-            },
-            None,
-        )),
+        Kind::Folder { copy, .. } => {
+            let tomb = folders.tomb;
+            Ok((
+                match folders.folder(manifest, &tracked.path) {
+                    // The original folder goes only where its copy is
+                    // proven to be in the payload: a copy that lost the
+                    // folder would otherwise restore without it.
+                    Folder::Open(_) if tomb.holds_copy(&tracked.path, *copy) => Verdict::Verified,
+                    Folder::Open(_) => Verdict::Uncertain,
+                    Folder::Missing => Verdict::Gone,
+                    Folder::Foreign => Verdict::Uncertain,
+                },
+                None,
+            ))
+        }
         Kind::File { .. } => check_file(folders, manifest, tracked, cancelled),
         Kind::Symlink { target } => Ok((check_symlink(folders, manifest, tracked, target), None)),
     }
@@ -1873,43 +2318,116 @@ fn check_file(
         Place::Missing => return Ok((Verdict::Gone, None)),
         Place::Foreign => return Ok((Verdict::Uncertain, None)),
     };
-    match file_at(folder, leaf) {
-        Ok(Some(looked)) if tracked.unwritten(&stamp, &looked) => {}
-        Ok(_) => return Ok((mismatch, None)),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((Verdict::Gone, None)),
-        Err(_) => return Ok((Verdict::Uncertain, None)),
-    }
-    let mut original = match open_to_read(folder, leaf) {
-        Ok(Some(file)) => file,
-        _ => return Ok((mismatch, None)),
+    let check = FileCheck {
+        tracked,
+        stamp,
+        sha256,
+        moved: false,
+        payload: &payload,
+        #[cfg(test)]
+        rel: &rel,
     };
-    let before = match file_of_handle(&original) {
-        Ok(Some(before)) if tracked.unwritten(&stamp, &before) => before,
-        _ => return Ok((mismatch, None)),
-    };
-    let hashing = SystemTime::now();
-    if !hashing
-        .checked_sub(RACY_STAMP)
-        .is_some_and(|settled| before.modified_before(settled))
-    {
-        return Ok((mismatch, None));
-    }
-    let hashed = hash_file(&mut original, cancelled)?;
+    Ok(match check.run(folder, leaf, cancelled)? {
+        Found::Same(look) => (Verdict::Verified, Some(look)),
+        Found::Changed => (mismatch, None),
+        Found::Gone => (Verdict::Gone, None),
+        Found::Other => (Verdict::Uncertain, None),
+    })
+}
+
+/// What a [`FileCheck`] found at a name.
+enum Found {
+    /// The file the copy was made of, unwritten, its bytes and its copy's
+    /// the bytes copied: its marks as its handle had them.
+    Same(FileId),
+    /// That file, written since, or a copy that no longer holds its bytes.
+    Changed,
+    /// Nothing.
+    Gone,
+    /// Another file, an entry that is not a regular file, or a name that
+    /// cannot be looked at.
+    Other,
+}
+
+/// One comparison of a file of the original with what was copied of it.
+struct FileCheck<'a> {
+    tracked: &'a Tracked,
+    /// The marks and the digest the file and its copy must have.
+    stamp: FileId,
+    sha256: [u8; 32],
+    /// Whether the file is looked at under the private name a removal took
+    /// it to: the move moved its change time, which is then left out.
+    moved: bool,
+    payload: &'a Path,
+    /// The entry's workspace path under the hidden name, which the test
+    /// seam is keyed by.
     #[cfg(test)]
-    seams::run(&rel, seams::Point::Hashed, &rel);
-    let after = file_of_handle(&original).ok().flatten();
-    drop(original);
-    let copy = match std::fs::File::open(&payload) {
-        Ok(mut file) => hash_file(&mut file, cancelled)?,
-        Err(_) => None,
-    };
-    Ok(
-        if after == Some(before) && hashed == Some(sha256) && copy == Some(sha256) {
-            (Verdict::Verified, Some(before))
+    rel: &'a Path,
+}
+
+impl FileCheck<'_> {
+    fn unwritten(&self, found: &FileId) -> bool {
+        if self.moved {
+            self.stamp.same_file_unwritten(found)
         } else {
-            (mismatch, None)
-        },
-    )
+            self.tracked.unwritten(&self.stamp, found)
+        }
+    }
+
+    /// Compare the file at `leaf` of `folder`: a look at the name, then a
+    /// handle opened there without following a link, whose marks before
+    /// its hash and after it must be the marks recorded, and both digests.
+    /// The handle, not the name, decides which file is compared: one that
+    /// is not the file the stage copied is [`Found::Other`], whatever the
+    /// look saw.
+    fn run(&self, folder: &Dir, leaf: &OsStr, cancelled: &dyn Fn() -> bool) -> Result<Found> {
+        let staged = self.tracked.staged_node();
+        match file_at(folder, leaf) {
+            Ok(Some(looked)) if Some(looked.node()) != staged => return Ok(Found::Other),
+            Ok(Some(looked)) if self.unwritten(&looked) => {}
+            Ok(Some(_)) => return Ok(Found::Changed),
+            Ok(None) => return Ok(Found::Other),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Found::Gone),
+            Err(_) => return Ok(Found::Other),
+        }
+        #[cfg(test)]
+        seams::run(self.rel, seams::Point::Looked, self.rel);
+        let mut original = match open_to_read(folder, leaf) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(Found::Other),
+            Err(_) => return Ok(Found::Changed),
+        };
+        let before = match file_of_handle(&original) {
+            Ok(Some(before)) if Some(before.node()) != staged => return Ok(Found::Other),
+            Ok(Some(before)) if self.unwritten(&before) => before,
+            Ok(Some(_)) => return Ok(Found::Changed),
+            _ => return Ok(Found::Other),
+        };
+        let hashing = SystemTime::now();
+        if !hashing
+            .checked_sub(RACY_STAMP)
+            .is_some_and(|settled| before.modified_before(settled))
+        {
+            return Ok(Found::Changed);
+        }
+        let len = self.stamp.len();
+        let hashed = hash_file(&mut original, len, cancelled)?;
+        #[cfg(test)]
+        seams::run(self.rel, seams::Point::Hashed, self.rel);
+        let after = file_of_handle(&original).ok().flatten();
+        drop(original);
+        let copy = match std::fs::File::open(self.payload) {
+            Ok(mut file) => hash_file(&mut file, len, cancelled)?,
+            Err(_) => None,
+        };
+        let same =
+            after == Some(before) && hashed == Some(self.sha256) && copy == Some(self.sha256);
+        Ok(if same {
+            Found::Same(before)
+        } else {
+            Found::Changed
+        })
+    }
 }
 
 fn check_symlink(
@@ -1929,14 +2447,38 @@ fn check_symlink(
         Ok(meta) if meta.file_type().is_symlink() => {}
         _ => return Verdict::Uncertain,
     }
-    let target = Path::new(target);
-    let original = folder.read_link_contents(leaf).ok();
-    let copy = std::fs::read_link(&payload).ok();
-    if original.as_deref() == Some(target) && copy.as_deref() == Some(target) {
+    if link_at(folder, leaf, target).is_some() && copy_points_to(&payload, target) {
         Verdict::Verified
     } else {
         Verdict::Uncertain
     }
+}
+
+/// The symlink at `leaf` of `folder`, by identity, while it points exactly
+/// where `target` says: `None` for any other entry, another target, or a
+/// name that cannot be read. The two are compared as the strings they are,
+/// never as paths: `x` and `x/` are equal paths, and only the first names a
+/// regular file.
+#[cfg(unix)]
+fn link_at(folder: &Dir, leaf: &OsStr, target: &str) -> Option<NodeId> {
+    let meta = folder.symlink_metadata(leaf).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let points_to = folder.read_link_contents(leaf).ok()?;
+    (points_to.as_os_str() == OsStr::new(target)).then(|| NodeId::from_metadata(&meta))
+}
+
+/// Off Unix no stage copies a symlink, so none is ever proven.
+#[cfg(not(unix))]
+fn link_at(_folder: &Dir, _leaf: &OsStr, _target: &str) -> Option<NodeId> {
+    None
+}
+
+/// Whether the copy at `payload` is a symlink that points exactly where
+/// `target` says, compared as [`link_at`] compares.
+fn copy_points_to(payload: &Path, target: &str) -> bool {
+    std::fs::read_link(payload).is_ok_and(|points_to| points_to.as_os_str() == OsStr::new(target))
 }
 
 /// Copy each drifted file of `manifest` again ([`Workspace::recopy_drifted`]),
@@ -1948,48 +2490,65 @@ fn recopy(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut folders = Folders::new(tomb);
-    let mut verified = false;
+    let copied = recopy_all(&mut folders, manifest, recopying, cancelled);
+    // A file verified here can sit before the place the batches reached,
+    // and a cancel or an error keeps what was verified before it.
+    let removable = manifest.count_pending();
+    if removable > manifest.removable {
+        manifest.cursor = 0;
+    }
+    manifest.removable = removable;
+    copied
+}
+
+/// The copies of [`recopy`], file by file, each verdict set as it is given.
+fn recopy_all(
+    folders: &mut Folders<'_>,
+    manifest: &mut Manifest,
+    recopying: &dyn Fn(),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     for position in 0..manifest.entries.len() {
-        if manifest.entries[position].verdict != Verdict::Drifted {
+        if !manifest.entries[position].recopies() {
             continue;
         }
         if cancelled() {
             return Err(ChanError::Cancelled);
         }
-        let copied = recopy_file(&mut folders, manifest, position, recopying, cancelled);
+        let copied = recopy_file(folders, manifest, position, recopying, cancelled);
         let tracked = &mut manifest.entries[position];
-        let placed = match copied {
+        match copied {
             Ok(Some(Recopied { stamp, sha256, len })) => {
                 tracked.recopy = Recopy::Done { stamp, sha256, len };
-                true
             }
             Ok(None) => {
                 tracked.recopy = Recopy::Spent;
-                false
+                tracked.verdict = Verdict::Uncertain;
+                tracked.look = None;
+                continue;
             }
+            // A cancel put nothing in the copy's place: the file is drifted
+            // still, and the next call copies it.
+            Err(ChanError::Cancelled) => return Err(ChanError::Cancelled),
             Err(error) => {
                 tracked.recopy = Recopy::Spent;
                 tracked.verdict = Verdict::Uncertain;
                 return Err(error);
             }
-        };
-        let (verdict, look) = if placed {
-            check_entry(&mut folders, manifest, position, cancelled)
-                .unwrap_or((Verdict::Uncertain, None))
-        } else {
-            (Verdict::Uncertain, None)
+        }
+        // The copy took its place, so the file is checked against it. A
+        // cancel here says nothing of the file: it waits, unchecked, for
+        // the next check.
+        tracked.verdict = Verdict::Unchecked;
+        tracked.look = None;
+        let (verdict, look) = match check_entry(folders, manifest, position, cancelled) {
+            Ok(checked) => checked,
+            Err(ChanError::Cancelled) => return Err(ChanError::Cancelled),
+            Err(_) => (Verdict::Uncertain, None),
         };
         let tracked = &mut manifest.entries[position];
         tracked.verdict = verdict;
         tracked.look = look;
-        if verdict == Verdict::Verified {
-            manifest.removable += 1;
-            verified = true;
-        }
-    }
-    // A file verified here can sit before the place the batches reached.
-    if verified {
-        manifest.cursor = 0;
     }
     Ok(())
 }
@@ -2006,8 +2565,13 @@ struct Recopied {
 
 /// Copy the file at `position` of `manifest` from the original over its
 /// copy ([`Recopied`]): `None`, with the copy left as it was, where the file
-/// cannot be opened as a regular file or its marks moved while it was read,
-/// since a read torn by a write is no better a copy than the first.
+/// cannot be opened as a regular file, where the handle opened at its name
+/// is not the file the stage copied, or where its marks moved while it was
+/// read, since a read torn by a write is no better a copy than the first.
+/// The handle's identity is what decides: another file at the name, put
+/// there since the check or before it, is not this entry's, and its bytes
+/// over the copy would leave the entry holding nothing of the file it was
+/// made of.
 fn recopy_file(
     folders: &mut Folders<'_>,
     manifest: &Manifest,
@@ -2017,6 +2581,7 @@ fn recopy_file(
 ) -> Result<Option<Recopied>> {
     let tracked = &manifest.entries[position];
     let payload = folders.tomb.payload_of(&tracked.path);
+    let name = format!("{}{position}", recopy_prefix(folders.tomb.name));
     let Place::At(folder, leaf) = folders.place(manifest, &tracked.path) else {
         return Ok(None);
     };
@@ -2026,8 +2591,11 @@ fn recopy_file(
     let Ok(Some(before)) = file_of_handle(&file) else {
         return Ok(None);
     };
+    if Some(before.node()) != tracked.staged_node() {
+        return Ok(None);
+    }
     recopying();
-    let temp = RecopyTemp::write(&mut file, &payload, cancelled)?;
+    let temp = RecopyTemp::write(&mut file, before.len(), &payload, &name, cancelled)?;
     if file_of_handle(&file).ok().flatten() != Some(before) {
         return Ok(None);
     }
@@ -2041,9 +2609,9 @@ fn recopy_file(
 }
 
 /// A copy again written beside the copy it is to replace, under a name of
-/// the writer's exact shape ([`fs_ops::is_made_temp_name`]), so the replay
-/// at open can tell one a crash left from anything else; removed when
-/// dropped unless it took the copy's name.
+/// its removal's own ([`recopy_prefix`]), so the replay at open can tell one
+/// a crash left from anything the payload holds; removed when dropped
+/// unless it took the copy's name.
 struct RecopyTemp {
     path: PathBuf,
     sha256: [u8; 32],
@@ -2052,52 +2620,49 @@ struct RecopyTemp {
 }
 
 impl RecopyTemp {
-    /// Stream `source` into a fresh temporary beside `copy` with its
-    /// SHA-256, give it the source's permission bits, sync it and read it
-    /// back whole against that digest.
+    /// Stream at most `len` bytes of `source` into the temporary `name`
+    /// beside `copy`, made by an exclusive create, with their SHA-256, give
+    /// it the source's permission bits, sync it and read it back whole
+    /// against that digest.
     fn write(
         source: &mut std::fs::File,
+        len: u64,
         copy: &Path,
+        name: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self> {
         let folder = copy
             .parent()
             .ok_or_else(|| ChanError::Io(format!("{} has no folder", copy.display())))?;
-        let (mut out, name) = fs_ops::with_fresh_name(|name| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(folder.join(name))
-        })
-        .map_err(|error| entry_error(folder, error))?;
+        let path = folder.join(name);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| entry_error(folder, error))?;
         let mut temp = Self {
-            path: folder.join(name),
+            path,
             sha256: [0; 32],
             len: 0,
             placed: false,
         };
         let mut hasher = Sha256::new();
-        let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
-        loop {
-            if cancelled() {
-                return Err(ChanError::Cancelled);
-            }
-            let count = match source.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(ChanError::Io(format!("copying again: {error}"))),
-            };
-            hasher.update(&chunk[..count]);
-            out.write_all(&chunk[..count])
-                .map_err(|error| entry_error(copy, error))?;
-            temp.len += count as u64;
-        }
+        temp.len = copy_bounded(
+            source,
+            len,
+            cancelled,
+            |bytes| {
+                hasher.update(bytes);
+                out.write_all(bytes)
+                    .map_err(|error| entry_error(copy, error))
+            },
+            |error| ChanError::Io(format!("copying again: {error}")),
+        )?;
         set_mode_of(&out, source).map_err(|error| entry_error(copy, error))?;
         fs_ops::sync_file_observed(&out).map_err(|error| entry_error(copy, error))?;
         drop(out);
         temp.sha256 = hasher.finalize().into();
-        read_back(&temp.path, &temp.sha256)?;
+        read_back(&temp.path, &temp.sha256, temp.len, cancelled)?;
         Ok(temp)
     }
 
@@ -2123,49 +2688,97 @@ impl Drop for RecopyTemp {
     }
 }
 
-/// Remove at most `batch` verified entries of the original
-/// ([`Workspace::remove_verified`]), answering how many went.
+/// What a removal did with the entry it tried.
+enum Tried {
+    /// It is gone from the original.
+    Removed,
+    /// It is left, at its name or beside it: not what was verified, a folder
+    /// that holds something, or an entry given its name back.
+    Kept,
+    /// It is left under its private name: the move back was refused, with
+    /// this error.
+    Aside(ChanError),
+}
+
+/// Remove verified entries of the original and settle the ones left under
+/// their private names, spending at most `batch` namespace operations and
+/// always trying one entry ([`Workspace::remove_verified`]), answering how
+/// many went.
 fn remove_batch(tomb: &Tombstone<'_>, manifest: &mut Manifest, batch: usize) -> Result<usize> {
     let mut folders = Folders::new(tomb);
-    let (mut tried, mut removed) = (0, 0);
-    while tried < batch && manifest.cursor < manifest.order.len() {
+    let (mut spent, mut removed) = (0usize, 0);
+    while manifest.cursor < manifest.order.len() {
         let position = manifest.order[manifest.cursor];
-        manifest.cursor += 1;
-        if !manifest.entries[position].removable() {
+        let tracked = &manifest.entries[position];
+        if !tracked.pending() {
+            manifest.cursor += 1;
             continue;
         }
-        tried += 1;
+        // An entry under its private name is settled, by its unlink or its
+        // move back, and is not tried for more before the next check.
+        let settles = tracked.settles();
+        let cost = if settles { 1 } else { tracked.removal_cost() };
+        if spent > 0 && spent.saturating_add(cost) > batch {
+            break;
+        }
+        manifest.cursor += 1;
+        spent = spent.saturating_add(cost);
         manifest.removable = manifest.removable.saturating_sub(1);
-        let outcome = remove_entry(&mut folders, manifest, position);
-        manifest.entries[position].attempt = match &outcome {
-            Ok(true) => {
-                removed += 1;
-                Attempt::Removed
-            }
-            Ok(false) | Err(_) => Attempt::Kept,
+        let outcome = if settles {
+            settle_aside(&mut folders, manifest, position, tracked.aside)
+        } else {
+            remove_entry(&mut folders, manifest, position)
         };
-        outcome?;
+        let tracked = &mut manifest.entries[position];
+        match outcome {
+            Ok(Tried::Removed) => {
+                removed += 1;
+                tracked.attempt = Attempt::Removed;
+                tracked.aside = Aside::None;
+            }
+            Ok(Tried::Kept) => {
+                tracked.attempt = Attempt::Kept;
+                if settles {
+                    tracked.aside = Aside::None;
+                }
+            }
+            // The entry is recorded as left there, so the release settles
+            // it though no check comes between.
+            Ok(Tried::Aside(error)) => {
+                tracked.attempt = Attempt::Kept;
+                tracked.aside = Aside::Other;
+                return Err(error);
+            }
+            Err(error) => {
+                tracked.attempt = Attempt::Kept;
+                return Err(error);
+            }
+        }
     }
     Ok(removed)
 }
 
 /// Remove the entry at `position` of `manifest` while it is still what was
-/// verified: `Ok(false)` where it is not, or a folder is not empty.
-fn remove_entry(folders: &mut Folders<'_>, manifest: &Manifest, position: usize) -> Result<bool> {
+/// verified: kept where it is not, or a folder is not empty.
+fn remove_entry(folders: &mut Folders<'_>, manifest: &Manifest, position: usize) -> Result<Tried> {
     let tracked = &manifest.entries[position];
-    let rel = folders.tomb.rel_of(&tracked.path);
+    let tomb = folders.tomb;
+    let rel = tomb.rel_of(&tracked.path);
     let mapped = |error| fs_ops::map_cap_err(error, &rel);
     match &tracked.kind {
-        Kind::Folder { node } => {
+        Kind::Folder { node, copy } => {
             folders.forget(&tracked.path);
             let Place::At(folder, leaf) = folders.place(manifest, &tracked.path) else {
-                return Ok(false);
+                return Ok(Tried::Kept);
             };
             if !matches!(dir_at(folder, leaf), Ok(Some(found)) if found == *node) {
-                return Ok(false);
+                return Ok(Tried::Kept);
+            }
+            if !tomb.holds_copy(&tracked.path, *copy) {
+                return Ok(Tried::Kept);
             }
             match folder.remove_dir(leaf) {
-                Ok(()) => Ok(true),
+                Ok(()) => Ok(Tried::Removed),
                 // POSIX lets `rmdir` refuse a folder that holds an entry with
                 // either `ENOTEMPTY` or `EEXIST`.
                 Err(error)
@@ -2176,38 +2789,43 @@ fn remove_entry(folders: &mut Folders<'_>, manifest: &Manifest, position: usize)
                             | ErrorKind::AlreadyExists
                     ) =>
                 {
-                    Ok(false)
+                    Ok(Tried::Kept)
                 }
                 Err(error) => Err(mapped(error)),
             }
         }
         Kind::File { .. } => {
             let Some(look) = tracked.look else {
-                return Ok(false);
+                return Ok(Tried::Kept);
             };
             let Place::At(folder, leaf) = folders.place(manifest, &tracked.path) else {
-                return Ok(false);
+                return Ok(Tried::Kept);
             };
             if handle_look(folder, leaf) != Some(look) {
-                return Ok(false);
+                return Ok(Tried::Kept);
             }
             #[cfg(test)]
             seams::run(&rel, seams::Point::Unlinking, &rel);
-            remove_aside(folder, leaf, &look, &rel)
+            let beside = tomb.beside(&tracked.path);
+            let aside = tomb.aside_of(position);
+            remove_aside(folder, leaf, &aside, beside, &rel, |aside| {
+                handle_look(folder, aside).is_some_and(|found| look.same_file_unwritten(&found))
+            })
         }
         Kind::Symlink { target } => {
             let Place::At(folder, leaf) = folders.place(manifest, &tracked.path) else {
-                return Ok(false);
+                return Ok(Tried::Kept);
             };
-            let is_link = folder
-                .symlink_metadata(leaf)
-                .is_ok_and(|meta| meta.file_type().is_symlink());
-            if !is_link
-                || folder.read_link_contents(leaf).ok().as_deref() != Some(Path::new(target))
-            {
-                return Ok(false);
-            }
-            unlink(folder, leaf).map_err(mapped)
+            let Some(link) = link_at(folder, leaf, target) else {
+                return Ok(Tried::Kept);
+            };
+            #[cfg(test)]
+            seams::run(&rel, seams::Point::Unlinking, &rel);
+            let beside = tomb.beside(&tracked.path);
+            let aside = tomb.aside_of(position);
+            remove_aside(folder, leaf, &aside, beside, &rel, |aside| {
+                link_at(folder, aside, target) == Some(link)
+            })
         }
     }
 }
@@ -2220,54 +2838,88 @@ fn handle_look(folder: &Dir, leaf: &OsStr) -> Option<FileId> {
     file_of_handle(&file).ok().flatten()
 }
 
-/// Remove the verified file at `leaf` of `folder`, at the workspace path
-/// `rel`, whose marks were `look` an instant ago: take it to a private name
-/// in its folder, which no other program names, and unlink it there only
-/// while it is the file `look` names, with its length and modification
-/// time (the change time is the move's own now); another file, put at the
-/// name in between, goes back to it, or beside it, and is left.
-fn remove_aside(folder: &Dir, leaf: &OsStr, look: &FileId, rel: &Path) -> Result<bool> {
-    let aside = match no_replace::move_aside(folder, Path::new(leaf)) {
-        Ok(aside) => aside,
-        Err(MoveError { refusal, detached }) => {
-            if let Some(detached) = detached {
-                put_back(folder, &detached, leaf, rel)?;
-            }
-            let error = refusal.into_io();
-            if error.kind() == ErrorKind::NotFound {
-                return Ok(false);
-            }
-            return Err(fs_ops::map_cap_err(error, rel));
+/// Remove the verified file or symlink at `leaf` of `folder`, at the
+/// workspace path `rel`, which was what its check verified an instant ago:
+/// take it to the private name `aside` in its folder, by a rename that
+/// refuses an existing name and takes it to no other name on the way, and
+/// unlink it there only while `is_verified`, asked of the private name,
+/// says it is still that entry; another, put at the name in between, goes
+/// back to it, or beside it, and is left. A process that dies between the
+/// move and the unlink leaves the entry under `aside`, which the next check
+/// finds and the next removal settles ([`settle_aside`]). It is kept where
+/// nothing is at the name, or `aside` is taken by what an earlier removal
+/// left there; and it is left under `aside` where it is not the entry
+/// verified and its move back is refused, or where it is and its unlink is
+/// ([`Tried::Aside`]), so that whoever comes next knows to settle it.
+fn remove_aside(
+    folder: &Dir,
+    leaf: &OsStr,
+    aside: &OsStr,
+    beside: Option<&OsStr>,
+    rel: &Path,
+    is_verified: impl FnOnce(&OsStr) -> bool,
+) -> Result<Tried> {
+    match no_replace::move_owned(folder, Path::new(leaf), folder, Path::new(aside)) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
+            return Ok(Tried::Kept)
         }
-    };
-    let judged = handle_look(folder, aside.as_os_str())
-        .is_some_and(|found| look.same_file_unwritten(&found));
-    if !judged {
-        put_back(folder, &aside, leaf, rel)?;
-        return Ok(false);
+        Err(error) => return Err(fs_ops::map_cap_err(error, rel)),
     }
-    unlink(folder, aside.as_os_str()).map_err(|error| fs_ops::map_cap_err(error, rel))
+    #[cfg(test)]
+    seams::run(rel, seams::Point::Aside, rel);
+    if !is_verified(aside) {
+        return Ok(
+            match put_back(folder, Path::new(aside), leaf, beside, rel) {
+                Ok(()) => Tried::Kept,
+                Err(error) => Tried::Aside(error),
+            },
+        );
+    }
+    match unlink(folder, aside) {
+        Ok(true) => Ok(Tried::Removed),
+        Ok(false) => Ok(Tried::Kept),
+        // The entry is under its private name and stays there.
+        Err(error) => Ok(Tried::Aside(fs_ops::map_cap_err(error, rel))),
+    }
 }
 
-/// Give the file a removal took to the private name `aside` in `folder` the
+/// Give the entry a removal took to the private name `aside` in `folder` the
 /// name `leaf` back, or the first free name beside it; one that keeps the
-/// private name is the answer.
-fn put_back(folder: &Dir, aside: &Path, leaf: &OsStr, rel: &Path) -> Result<()> {
-    move_to_free_name(folder, aside, folder, leaf)
-        .map(drop)
-        .map_err(|error| {
-            tracing::error!(
-                path = %rel.display(),
-                aside = %aside.display(),
-                %error,
-                "remove: a file taken aside for its removal could not be given its name back"
-            );
-            ChanError::Io(format!(
-                "{} is left under the private name {}: {error}",
-                rel.display(),
-                aside.display()
-            ))
-        })
+/// private name is the answer. With `beside`, `leaf` is a name only the
+/// removal owns, the hidden name of a file removed alone: it is taken by a
+/// rename to an owned name, and where another entry has it, the entry goes
+/// to the first free name beside `beside`, the source's own, never to one
+/// beside the hidden name.
+fn put_back(
+    folder: &Dir,
+    aside: &Path,
+    leaf: &OsStr,
+    beside: Option<&OsStr>,
+    rel: &Path,
+) -> Result<()> {
+    let moved = match beside {
+        None => move_to_free_name(folder, aside, folder, leaf).map(drop),
+        Some(source) => match no_replace::move_owned(folder, aside, folder, Path::new(leaf)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                move_to_free_sibling(folder, aside, folder, source).map(drop)
+            }
+            moved => moved,
+        },
+    };
+    moved.map_err(|error| {
+        tracing::error!(
+            path = %rel.display(),
+            aside = %aside.display(),
+            %error,
+            "remove: an entry taken aside for its removal could not be given its name back"
+        );
+        ChanError::Io(format!(
+            "{} is left under the private name {}: {error}",
+            rel.display(),
+            aside.display()
+        ))
+    })
 }
 
 /// Unlink `leaf` of `folder`: `Ok(false)` when nothing is there.
@@ -2279,28 +2931,26 @@ fn unlink(folder: &Dir, leaf: &OsStr) -> std::io::Result<bool> {
     }
 }
 
-/// The kind and size a cross-device entry's `staged.json` records, when it
-/// reads, for the replay to write a missing `meta.json` from.
-pub(crate) fn staged_meta(entry_dir: &Path) -> Option<(bool, u64)> {
-    Manifest::read(entry_dir).map(|manifest| (manifest.is_dir, manifest.size))
-}
-
 /// The replay at open of a cross-device delete whose copy is in its entry
 /// `entry_dir`, for its original under the hidden name `tombstone` beside
 /// the source at `rel_path`. Temporaries a copy again left beside the
-/// copies, where a crash stopped it, are removed first: names of the
-/// writer's exact shape ([`fs_ops::is_made_temp_name`]) at the level of the
-/// payload's files, and nothing else. Where the entry's `staged.json`
-/// reads, the original is checked against it and the copy as
+/// copies, where a crash stopped it, are removed first: regular files named
+/// as this removal names them ([`recopy_prefix`]) that its `staged.json`
+/// does not list, and nothing else. Where the entry's `staged.json` reads,
+/// the original is checked against it and the copy as
 /// [`Workspace::verify_removal`] checks it, by the identities and both
 /// SHA-256 digests, with no file copied again, and every verified entry is
-/// removed, deepest first, as [`Workspace::remove_verified`] removes one
-/// (a removal refused for another reason is logged and ends the removal);
-/// where it does not read, nothing is removed. Then what remains under the
-/// hidden name takes the first free name beside the source's, never the
-/// source's own. Nothing under the hidden name is `Ok`. So is a source's
-/// folder that is gone, or no longer a folder: the copy, complete as
-/// staged, is restorable, and the hidden name's last path is logged,
+/// removed, deepest first, a file or a symlink a removal left under its
+/// private name settled in its turn (unlinked where the check proved it
+/// the entry copied, anything else given its name back),
+/// as [`Workspace::remove_verified`] removes one (a removal refused for
+/// another reason is logged and ends the removal); where it does not read,
+/// nothing is removed, and a file removed alone that was left under its
+/// private name takes a free name beside the source's. Then what remains
+/// under the hidden name takes the first free name beside the source's,
+/// never the source's own. Nothing under the hidden name is `Ok`. So is a
+/// source's folder that is gone, or no longer a folder: the copy, complete
+/// as staged, is restorable, and the hidden name's last path is logged,
 /// wherever that folder went with the original under it; a folder that is
 /// there but holds no hidden name, another folder put at the name, is the
 /// same. An error (the root, the source's folder that cannot be opened for
@@ -2312,8 +2962,9 @@ pub(crate) fn replay_staged(
     tombstone: &Path,
     entry_dir: &Path,
 ) -> Result<()> {
+    let hidden = tombstone.to_string_lossy();
     let manifest = Manifest::read(entry_dir);
-    remove_recopy_temps(entry_dir, manifest.as_ref());
+    remove_recopy_temps(entry_dir, &hidden, manifest.as_ref());
     root.ensure_root_available()?;
     let (parent, leaf) = match root.removal_parent(rel_path) {
         Ok(found) => found,
@@ -2329,19 +2980,40 @@ pub(crate) fn replay_staged(
         }
         Err(error) => return Err(error),
     };
-    if !holds_entry(&parent, tombstone)? {
-        return Ok(());
-    }
-    if let Some(mut manifest) = manifest {
-        let hidden = tombstone.to_string_lossy();
-        let tomb = Tombstone::new(&parent, &hidden, entry_dir, rel_path);
-        verify(&tomb, &mut manifest, &|| {}, &|| false)?;
-        if let Err(error) = remove_batch(&tomb, &mut manifest, usize::MAX) {
-            tracing::warn!(
-                entry = %entry_dir.display(),
-                %error,
-                "trash: a checked original could not be removed whole; the rest stays visible",
-            );
+    match manifest {
+        // The check runs with nothing under the hidden name too: a file
+        // removed alone waits beside it, under its private name, when the
+        // process died between its move aside and its unlink.
+        Some(mut manifest) => {
+            let tomb = Tombstone::new(&parent, &hidden, entry_dir, rel_path);
+            verify(&tomb, &mut manifest, &|| {}, &|| false)?;
+            if let Err(error) = remove_batch(&tomb, &mut manifest, usize::MAX) {
+                // An entry still under its private name would stay hidden
+                // inside what is made visible, with nothing left to name
+                // it once the intent goes: the next open tries again.
+                if manifest
+                    .entries
+                    .iter()
+                    .any(|tracked| tracked.aside != Aside::None)
+                {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    entry = %entry_dir.display(),
+                    %error,
+                    "trash: a checked original could not be removed whole; the rest stays visible",
+                );
+            }
+        }
+        // Nothing says what the private name of the source itself would
+        // hold, so whatever has it becomes visible, as the rest does.
+        None => {
+            let aside = aside_name(&hidden, 0);
+            if holds_entry(&parent, Path::new(&aside))? {
+                move_to_free_sibling(&parent, Path::new(&aside), &parent, leaf)
+                    .map(drop)
+                    .map_err(|error| ChanError::Io(error.to_string()))?;
+            }
         }
     }
     if !holds_entry(&parent, tombstone)? {
@@ -2367,35 +3039,45 @@ fn folder_gone(root: &RootedFs, rel_path: &Path) -> bool {
     )
 }
 
-/// Remove the temporaries a copy again left in the entry `entry_dir`: the
-/// regular files whose names have the writer's exact shape beside the
-/// payload, and, where `manifest` reads, in each copied folder of the
-/// payload, where a copy again writes beside the copy it replaces. A
+/// Remove the temporaries a copy again of the removal whose hidden name is
+/// `tombstone` left in the entry `entry_dir`: the regular files named with
+/// its prefix ([`recopy_prefix`]) beside the payload, and, where `manifest`
+/// reads, in each copied folder of the payload, where a copy again writes
+/// beside the copy it replaces. A name the manifest lists is a copy of a
+/// file the source held, whatever its shape, and is never removed here. A
 /// removal that fails is logged.
-fn remove_recopy_temps(entry_dir: &Path, manifest: Option<&Manifest>) {
+fn remove_recopy_temps(entry_dir: &Path, tombstone: &str, manifest: Option<&Manifest>) {
+    let prefix = recopy_prefix(tombstone);
     let payload = entry_dir.join(PAYLOAD);
-    let mut levels = vec![entry_dir.to_path_buf()];
+    // The entry's own level holds no copy but the payload itself.
+    let mut levels = vec![(None, entry_dir.to_path_buf())];
     if let Some(manifest) = manifest {
         levels.extend(
             manifest
                 .entries
                 .iter()
                 .filter_map(|tracked| match tracked.kind {
-                    Kind::Folder { .. } => Some(below(&payload, &tracked.path)),
+                    Kind::Folder { .. } => {
+                        Some((Some(tracked.path.as_str()), below(&payload, &tracked.path)))
+                    }
                     _ => None,
                 }),
         );
     }
-    for level in levels {
+    for (folder, level) in levels {
         let Ok(children) = std::fs::read_dir(&level) else {
             continue;
         };
         for child in children.flatten() {
-            let made = child
-                .file_name()
-                .to_str()
-                .is_some_and(fs_ops::is_made_temp_name);
-            if !made || !child.file_type().is_ok_and(|kind| kind.is_file()) {
+            let name = child.file_name();
+            let Some(name) = name.to_str().filter(|name| name.starts_with(&prefix)) else {
+                continue;
+            };
+            let listed = match (folder, manifest) {
+                (Some(folder), Some(manifest)) => manifest.index.contains_key(&join(folder, name)),
+                _ => false,
+            };
+            if listed || !child.file_type().is_ok_and(|kind| kind.is_file()) {
                 continue;
             }
             if let Err(error) = std::fs::remove_file(child.path()) {
@@ -2448,11 +3130,12 @@ fn list_names(dir: &Dir) -> std::io::Result<Vec<OsString>> {
 }
 
 /// Read the staged file at `path` whole, through a handle of its own, and
-/// compare its SHA-256 with `sha256`, taken of the bytes as they were
-/// copied: another is an `Io` error.
-fn read_back(path: &Path, sha256: &[u8; 32]) -> Result<()> {
+/// compare its SHA-256 with `sha256`, taken of the `len` bytes as they were
+/// copied: another digest, or another length, is an `Io` error. `cancelled`
+/// is asked before each chunk (`Cancelled`).
+fn read_back(path: &Path, sha256: &[u8; 32], len: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
     let mut file = std::fs::File::open(path).map_err(|error| stage_error(path, error))?;
-    match hash_file(&mut file, &|| false)? {
+    match hash_file(&mut file, len, cancelled)? {
         Some(read) if read == *sha256 => Ok(()),
         _ => Err(ChanError::Io(format!(
             "the copy at {} does not read back as the bytes copied",
@@ -2461,23 +3144,88 @@ fn read_back(path: &Path, sha256: &[u8; 32]) -> Result<()> {
     }
 }
 
-/// The SHA-256 of what is left to read of `file`: `None` when a read fails;
+/// The SHA-256 of `file`, which is to hold `len` bytes from where it is
+/// read: `None` when a read fails, when it ends before `len` bytes, or when
+/// it holds more, which is looked for by one read past them and never
+/// hashed, so a file that grows without end ends the read all the same.
 /// `cancelled` is asked before each chunk (`Cancelled`).
-fn hash_file(file: &mut std::fs::File, cancelled: &dyn Fn() -> bool) -> Result<Option<[u8; 32]>> {
+fn hash_file(
+    file: &mut std::fs::File,
+    len: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<[u8; 32]>> {
     let mut hasher = Sha256::new();
-    let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
+    let read = copy_bounded(
+        file,
+        len,
+        cancelled,
+        |bytes| {
+            hasher.update(bytes);
+            Ok(())
+        },
+        |error| ChanError::Io(error.to_string()),
+    );
+    let read = match read {
+        Ok(read) => read,
+        Err(ChanError::Cancelled) => return Err(ChanError::Cancelled),
+        Err(_) => return Ok(None),
+    };
+    if read != len {
+        return Ok(None);
+    }
+    let mut past = [0u8; 1];
     loop {
-        if cancelled() {
-            return Err(ChanError::Cancelled);
-        }
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => hasher.update(&chunk[..count]),
+        match file.read(&mut past) {
+            Ok(0) => return Ok(Some(hasher.finalize().into())),
+            Ok(_) => return Ok(None),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(_) => return Ok(None),
         }
     }
-    Ok(Some(hasher.finalize().into()))
+}
+
+/// Read at most `len` bytes of `file`, from where it is, giving each chunk
+/// to `sink`, and answer how many were read: fewer than `len` where the
+/// file ends first. `cancelled` is asked before each chunk (`Cancelled`); a
+/// read that fails is the error `failed` makes of it.
+fn copy_bounded(
+    file: &mut std::fs::File,
+    len: u64,
+    cancelled: &dyn Fn() -> bool,
+    mut sink: impl FnMut(&[u8]) -> Result<()>,
+    failed: impl FnOnce(std::io::Error) -> ChanError,
+) -> Result<u64> {
+    let mut chunk = vec![0u8; BINARY_STREAM_CHUNK_SIZE];
+    let mut read = 0u64;
+    while read < len {
+        if cancelled() {
+            return Err(ChanError::Cancelled);
+        }
+        let want = usize::try_from(len - read).map_or(chunk.len(), |left| left.min(chunk.len()));
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(count) => {
+                sink(&chunk[..count])?;
+                read += count as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    Ok(read)
+}
+
+/// The entry a stage holds as its `payload`, by identity, looked at through
+/// the stage's handle without following a link: a folder for the copy of a
+/// folder, a regular file for the copy of a file. `Ok(None)` is an entry of
+/// the other kind, or of neither.
+fn payload_node(stage: &Dir, is_folder: bool) -> std::io::Result<Option<NodeId>> {
+    let payload = OsStr::new(PAYLOAD);
+    if is_folder {
+        dir_at(stage, payload)
+    } else {
+        Ok(file_at(stage, payload)?.map(|file| file.node()))
+    }
 }
 
 /// Open `leaf` of `parent` to read it, without following a final symlink
@@ -2581,11 +3329,14 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
 /// handle's marks are read and before its first byte is; and after its copy
 /// is written and synced in the stage, before it is read back; each keyed
 /// by the source file's absolute path and given the path of the copy in the
-/// stage. In a check of a file of the original, after its bytes are hashed
-/// and before its handle's marks are read again; and in its removal, after
-/// the look at its name and before it is taken aside; each keyed by and
-/// given its workspace path under the hidden name. Each runs once, on the
-/// thread that reaches it. The guard removes a seam nothing ran.
+/// stage. In a check of a file of the original, after the look at its name
+/// and before it is opened there, and after its bytes are hashed and before
+/// its handle's marks are read again; and in the removal of a
+/// file or a symlink, after the look at its name and before it is taken
+/// aside, and again once it is under its private name, before it is judged
+/// there; each keyed by and given its workspace path under the hidden name.
+/// Each runs once, on the thread that reaches it. The guard removes a seam
+/// nothing ran.
 #[cfg(test)]
 pub(super) mod seams {
     use std::collections::HashMap;
@@ -2596,8 +3347,10 @@ pub(super) mod seams {
     pub(crate) enum Point {
         Reading,
         Readback,
+        Looked,
         Hashed,
         Unlinking,
+        Aside,
     }
 
     type Hook = Box<dyn FnOnce(&Path) + Send>;

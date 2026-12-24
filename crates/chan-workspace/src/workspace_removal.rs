@@ -12,9 +12,9 @@ use cap_std::fs::Dir;
 
 use super::Workspace;
 use crate::error::{ChanError, Result};
-use crate::file_identity::{dir_at, dir_node, file_at};
+use crate::file_identity::{dir_at, dir_node, file_at, NodeId};
 use crate::fs_ops;
-use crate::no_replace::{self, MoveError, Refusal};
+use crate::no_replace;
 use crate::rooted_fs::{describe_cap_file_kind, move_to_free_name, FreeName, RemovalLook};
 use crate::trash::{self, DeleteIntent, IntentMode, PAYLOAD, PROBE, TRASH_RETENTION_SECS};
 
@@ -23,7 +23,7 @@ mod staged;
 #[cfg(test)]
 #[path = "workspace_removal_staged_tests.rs"]
 mod staged_tests;
-pub(crate) use staged::{replay_staged, staged_meta};
+pub(crate) use staged::replay_staged;
 pub use staged::{RemovalCheck, RemovalProgress, RemovalRelease, StagedRemoval};
 
 /// How a removal moves its source into the trash.
@@ -227,10 +227,7 @@ pub enum RemovalContent {
     /// At the source's own path, as it was; the trash entry is gone.
     InPlace,
     /// At this workspace-relative path beside the source's, because another
-    /// entry took the source's name meanwhile; the trash entry is gone. The
-    /// name can be a private hidden one in the source's folder, in the
-    /// reserved namespace, where the no-replace fallback took a file aside
-    /// and could not finish putting it back.
+    /// entry took the source's name meanwhile; the trash entry is gone.
     MovedTo(String),
     /// Under the hidden name ([`RemovalReservation::tombstone_path`]), from
     /// where nothing could move it back. The trash entry keeps its intent,
@@ -287,8 +284,12 @@ impl Workspace {
     ///   of cross-device removals whose entry holds no intent (refused or
     ///   given up) are removed (`trash::reclaim_stages`), with no lock of
     ///   the caller's held;
+    /// - the folder that holds the source is opened and its identity read;
     /// - a trash entry is made by an exclusive `create_dir`, retried with a
-    ///   fresh id when another removal took the name;
+    ///   fresh id when another removal took the name, and the trash folder
+    ///   is synced (and, where the trash folder itself had to be made, each
+    ///   folder above one made, up to one that existed), so the entry's
+    ///   name is durable before its intent counts for anything;
     /// - the device of the folder that holds the source is compared with the
     ///   entry's: another device makes the mode
     ///   [`CrossDevice`](RemovalMode::CrossDevice), final; the same device
@@ -300,12 +301,13 @@ impl Workspace {
     ///   on.
     ///
     /// From the `create_dir` until the intent and the marker have landed it
-    /// holds the process's lock of trash entry births, which a sweep or an
-    /// empty trash takes before it removes an entry with no readable
-    /// `meta.json`, so neither reclaims the entry while it is still bare. A
-    /// failure once the entry exists removes it before answering. Its cost
-    /// is the sweep, the reclaim, a handful of syscalls and two synced
-    /// writes in the trash.
+    /// holds the process's lock of trash entry births, under which the
+    /// sweep, an empty trash, a purge by id and a restore read the entries
+    /// they decide on, so none reclaims or restores the entry while it is
+    /// still bare; it does nothing in the workspace while it holds the lock.
+    /// A failure once the entry exists removes it before answering. Its cost
+    /// is the sweep, the reclaim, a handful of syscalls, a folder sync and
+    /// two synced writes in the trash.
     pub fn reserve_removal(&self, rel: &str) -> Result<RemovalReservation> {
         let rel_path = self.rel(rel)?;
         let source = fs_ops::rel_path_text(&rel_path);
@@ -331,6 +333,9 @@ impl Workspace {
         }
         let _ = trash::sweep_expired(&self.paths.trash, TRASH_RETENTION_SECS);
         trash::reclaim_stages(&self.paths.trash, &trash::staging_root(&self.paths.root));
+        // Read before the lock of entry births: a stalled workspace root
+        // would otherwise hold every workspace's reservations behind it.
+        let folder = self.source_folder(&rel_path)?;
         let _births = trash::hold_entry_births(&self.paths.trash);
         let (id, entry) = trash::reserve_entry(&self.paths.trash)?;
         let intent = DeleteIntent::new(&id, &source, IntentMode::SameDevice);
@@ -341,7 +346,7 @@ impl Workspace {
             entry,
             proven: false,
         };
-        if let Err(error) = self.mark_reserved(&mut reservation, &rel_path) {
+        if let Err(error) = mark_reserved(&mut reservation, folder) {
             if let Err(cleanup) = std::fs::remove_dir_all(&reservation.entry) {
                 tracing::warn!(
                     entry = %reservation.entry.display(),
@@ -354,28 +359,19 @@ impl Workspace {
         Ok(reservation)
     }
 
-    /// Decide `reservation`'s mode by device and write its intent and
-    /// marker ([`reserve_removal`](Self::reserve_removal)).
-    fn mark_reserved(&self, reservation: &mut RemovalReservation, rel_path: &Path) -> Result<()> {
+    /// The identity of the folder that holds the source at `rel_path`, whose
+    /// device [`reserve_removal`](Self::reserve_removal) compares with the
+    /// trash entry's; `None` where a test forced every removal of this
+    /// workspace across devices, which compares nothing.
+    fn source_folder(&self, rel_path: &Path) -> Result<Option<NodeId>> {
         #[cfg(any(test, feature = "test-hooks"))]
-        let forced = removal_hooks::forced_cross_device(&self.paths.trash);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let forced = false;
-        let cross = forced || {
-            let (parent, _) = self.fs.removal_parent(rel_path)?;
-            let folder = dir_node(&parent).map_err(|error| fs_ops::map_cap_err(error, rel_path))?;
-            let entry = open_entry(&reservation.entry)
-                .map_err(|error| entry_error(&reservation.entry, error))?;
-            !folder.same_device(
-                &dir_node(&entry).map_err(|error| entry_error(&reservation.entry, error))?,
-            )
-        };
-        if cross {
-            reservation.intent.mode = IntentMode::CrossDevice;
-            reservation.proven = true;
+        if removal_hooks::forced_cross_device(&self.paths.trash) {
+            return Ok(None);
         }
-        trash::write_intent(&reservation.entry, &reservation.intent)?;
-        trash::mark_in_flight(&reservation.entry, &reservation.intent.source_path)
+        let (parent, _) = self.fs.removal_parent(rel_path)?;
+        dir_node(&parent)
+            .map(Some)
+            .map_err(|error| fs_ops::map_cap_err(error, rel_path))
     }
 
     /// Give up `reservation` before its removal is issued: an empty folder
@@ -508,8 +504,7 @@ impl Workspace {
         if let Some(kind) = removal_hooks::probe_failure(&self.paths.trash) {
             return Err(std::io::Error::new(kind, "injected device probe failure"));
         }
-        no_replace::move_between(parent, Path::new(tombstone), entry, Path::new(PROBE))
-            .map_err(|error| error.refusal.into_io())
+        no_replace::move_owned(parent, Path::new(tombstone), entry, Path::new(PROBE))
     }
 
     /// Issue the removal `plan` planned under `reservation` ([`RemovalIssued`]),
@@ -586,44 +581,37 @@ impl Workspace {
             Ok(checked) => checked,
             Err(error) => return Err(self.refuse(reservation, error)),
         };
-        let entry = match open_entry(&reservation.entry) {
-            Ok(entry) => entry,
-            Err(error) => {
-                let error = entry_error(&reservation.entry, error);
-                return Err(self.refuse(reservation, error));
-            }
-        };
-        #[cfg(any(test, feature = "test-hooks"))]
-        removal_hooks::run(&self.root().join(&rel_path), removal_hooks::Step::Checked);
-        let removal = Removal {
-            parent: &parent,
-            entry: &entry,
-            rel_path: &rel_path,
+        // The entry's handle lives only in this block, so a refusal that
+        // discards the entry does it with the handle closed: Windows does
+        // not remove a directory while a handle opened without delete
+        // sharing, as cap-std opens every directory, is open on it.
+        let placed = {
+            let entry = match open_entry(&reservation.entry) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let error = entry_error(&reservation.entry, error);
+                    return Err(self.refuse(reservation, error));
+                }
+            };
             #[cfg(any(test, feature = "test-hooks"))]
-            hook_path: self.root().join(&rel_path),
-        };
-        let size = if plan.is_folder() {
-            removal.move_folder(plan, &reservation)?
-        } else {
-            removal.move_file(plan, &reservation)?
-        };
-        if let Err(error) =
-            trash::write_meta(&reservation.entry, &plan.path, size, plan.is_folder())
-        {
-            // A write that answers an error can have landed: a meta.json
-            // beside no payload would read as a finished delete.
-            if let Err(unlink) = trash::clear_meta(&reservation.entry) {
-                tracing::warn!(
-                    entry = %reservation.entry.display(),
-                    %unlink,
-                    "remove: the meta.json of a refused removal could not be unlinked",
-                );
+            removal_hooks::run(&self.root().join(&rel_path), removal_hooks::Step::Checked);
+            Removal {
+                parent: &parent,
+                entry: &entry,
+                rel_path: &rel_path,
+                #[cfg(any(test, feature = "test-hooks"))]
+                hook_path: self.root().join(&rel_path),
             }
-            let content = removal.payload_back(plan, &reservation);
-            return Err(removal.failed(&reservation, error, content));
+            .place(plan, &reservation)
+        };
+        if let Err(failure) = placed {
+            return Err(discard_refused(&reservation, failure));
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        removal_hooks::run(&removal.hook_path, removal_hooks::Step::MetaPublished);
+        removal_hooks::run(
+            &self.root().join(&rel_path),
+            removal_hooks::Step::MetaPublished,
+        );
         // The intent stays while the marker does, so the replay at the next
         // open comes back to an entry that kept its marker.
         if let Err(error) = trash::clear_marker(&reservation.entry) {
@@ -785,8 +773,46 @@ impl Removal<'_> {
         self.rel_path.file_name().unwrap_or_default()
     }
 
+    /// Move the source into the entry ([`move_folder`](Self::move_folder),
+    /// [`move_file`](Self::move_file)) and write its `meta.json`, taking the
+    /// payload back where that write is refused. A refusal says where the
+    /// content is and leaves the entry for the caller to discard
+    /// ([`discard_refused`]) once its handle is closed.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal carries its error and where the content is, once per removal; \
+                  Windows paths put it past the lint's bound"
+    )]
+    fn place(
+        &self,
+        plan: &RemovalPlan,
+        reservation: &RemovalReservation,
+    ) -> std::result::Result<(), RemovalFailure> {
+        let size = if plan.is_folder() {
+            self.move_folder(plan, reservation)?
+        } else {
+            self.move_file(plan)?
+        };
+        let Err(error) = trash::write_meta(&reservation.entry, &plan.path, size, plan.is_folder())
+        else {
+            return Ok(());
+        };
+        // A write that answers an error can have landed: a meta.json beside
+        // no payload would read as a finished delete.
+        if let Err(unlink) = trash::clear_meta(&reservation.entry) {
+            tracing::warn!(
+                entry = %reservation.entry.display(),
+                %unlink,
+                "remove: the meta.json of a refused removal could not be unlinked",
+            );
+        }
+        let content = self.payload_back(plan, reservation);
+        Err(RemovalFailure { error, content })
+    }
+
     /// Move a folder into the entry by way of its hidden name, judging it
-    /// there, and answer the size its `meta.json` records.
+    /// there, and answer the size its `meta.json` records. Both renames take
+    /// names only this removal owns ([`no_replace::move_owned`]).
     #[allow(
         clippy::result_large_err,
         reason = "a refusal carries its error and where the content is, once per removal; \
@@ -798,24 +824,32 @@ impl Removal<'_> {
         reservation: &RemovalReservation,
     ) -> std::result::Result<u64, RemovalFailure> {
         let tombstone = Path::new(reservation.tombstone_leaf());
-        if let Err(MoveError { refusal, detached }) =
-            no_replace::move_entry(self.parent, Path::new(self.leaf()), tombstone)
+        if let Err(error) =
+            no_replace::move_owned(self.parent, Path::new(self.leaf()), self.parent, tombstone)
         {
-            let content = self.detached_back(detached);
-            return Err(self.failed(reservation, self.refused(refusal), content));
+            return Err(RemovalFailure {
+                error: self.refused(error),
+                content: RemovalContent::InPlace,
+            });
         }
         #[cfg(any(test, feature = "test-hooks"))]
         removal_hooks::run(&self.hook_path, removal_hooks::Step::Tombstoned);
         let judged = dir_at(self.parent, tombstone.as_os_str());
         if !matches!(judged, Ok(Some(node)) if node == plan.look.node()) {
             let content = self.back(self.parent, tombstone, RemovalContent::AtTombstone);
-            return Err(self.failed(reservation, drifted(), content));
+            return Err(RemovalFailure {
+                error: drifted(),
+                content,
+            });
         }
-        if let Err(MoveError { refusal, .. }) =
-            no_replace::move_between(self.parent, tombstone, self.entry, Path::new(PAYLOAD))
+        if let Err(error) =
+            no_replace::move_owned(self.parent, tombstone, self.entry, Path::new(PAYLOAD))
         {
             let content = self.back(self.parent, tombstone, RemovalContent::AtTombstone);
-            return Err(self.failed(reservation, self.refused(refusal), content));
+            return Err(RemovalFailure {
+                error: self.refused(error),
+                content,
+            });
         }
         #[cfg(any(test, feature = "test-hooks"))]
         removal_hooks::run(&self.hook_path, removal_hooks::Step::PayloadPlaced);
@@ -823,25 +857,25 @@ impl Removal<'_> {
     }
 
     /// Move a file straight into the entry, judging it there, and answer the
-    /// size its `meta.json` records: the length the payload has.
+    /// size its `meta.json` records: the length the payload has. The rename
+    /// takes a name only this removal owns ([`no_replace::move_owned`]), so
+    /// an interrupted one leaves the file at its name or as the payload.
     #[allow(
         clippy::result_large_err,
         reason = "a refusal carries its error and where the content is, once per removal; \
                   Windows paths put it past the lint's bound"
     )]
-    fn move_file(
-        &self,
-        plan: &RemovalPlan,
-        reservation: &RemovalReservation,
-    ) -> std::result::Result<u64, RemovalFailure> {
-        if let Err(MoveError { refusal, detached }) = no_replace::move_between(
+    fn move_file(&self, plan: &RemovalPlan) -> std::result::Result<u64, RemovalFailure> {
+        if let Err(error) = no_replace::move_owned(
             self.parent,
             Path::new(self.leaf()),
             self.entry,
             Path::new(PAYLOAD),
         ) {
-            let content = self.detached_back(detached);
-            return Err(self.failed(reservation, self.refused(refusal), content));
+            return Err(RemovalFailure {
+                error: self.refused(error),
+                content: RemovalContent::InPlace,
+            });
         }
         #[cfg(any(test, feature = "test-hooks"))]
         removal_hooks::run(&self.hook_path, removal_hooks::Step::PayloadPlaced);
@@ -853,7 +887,10 @@ impl Removal<'_> {
                     Path::new(PAYLOAD),
                     RemovalContent::InTrashForReplay,
                 );
-                Err(self.failed(reservation, drifted(), content))
+                Err(RemovalFailure {
+                    error: drifted(),
+                    content,
+                })
             }
         }
     }
@@ -901,28 +938,6 @@ impl Removal<'_> {
         }
     }
 
-    /// Put back a file a refused first rename left under a private name in
-    /// the source's folder, or answer that nothing moved.
-    fn detached_back(&self, detached: Option<PathBuf>) -> RemovalContent {
-        let Some(hidden) = detached else {
-            return RemovalContent::InPlace;
-        };
-        match move_to_free_name(self.parent, &hidden, self.parent, self.leaf()) {
-            Ok(placed) => self.placed(placed),
-            Err(error) => {
-                tracing::error!(
-                    source = %self.rel_path.display(),
-                    hidden = %hidden.display(),
-                    %error,
-                    "remove: a refused removal left its source under a private name"
-                );
-                RemovalContent::MovedTo(fs_ops::rel_path_text(
-                    &self.rel_path.with_file_name(&hidden),
-                ))
-            }
-        }
-    }
-
     /// What a [`move_to_free_name`] that placed the source answers.
     fn placed(&self, placed: FreeName) -> RemovalContent {
         match placed {
@@ -933,41 +948,30 @@ impl Removal<'_> {
         }
     }
 
-    /// The refusal `error` with the content where `content` says: the trash
-    /// entry is discarded unless the content is left to the replay.
-    fn failed(
-        &self,
-        reservation: &RemovalReservation,
-        error: ChanError,
-        content: RemovalContent,
-    ) -> RemovalFailure {
-        match content {
-            RemovalContent::AtTombstone | RemovalContent::InTrashForReplay => {}
-            RemovalContent::InPlace | RemovalContent::MovedTo(_) => {
-                if let Err(discard) = discard_entry(&reservation.entry) {
-                    tracing::warn!(
-                        %discard,
-                        "remove: a refused removal's trash entry is left for the replay",
-                    );
-                }
+    /// The error of a refused move of the source.
+    fn refused(&self, error: std::io::Error) -> ChanError {
+        fs_ops::map_cap_err(error, self.rel_path)
+    }
+}
+
+/// The refusal `failure` of the removal `reservation` reserved, its trash
+/// entry discarded unless the content is left there, or under the hidden
+/// name, for the replay. The caller has closed every handle on the entry:
+/// Windows does not remove a directory while a handle opened without delete
+/// sharing, as cap-std opens every directory, is open on it.
+fn discard_refused(reservation: &RemovalReservation, failure: RemovalFailure) -> RemovalFailure {
+    match failure.content {
+        RemovalContent::AtTombstone | RemovalContent::InTrashForReplay => {}
+        RemovalContent::InPlace | RemovalContent::MovedTo(_) => {
+            if let Err(discard) = discard_entry(&reservation.entry) {
+                tracing::warn!(
+                    %discard,
+                    "remove: a refused removal's trash entry is left for the replay",
+                );
             }
         }
-        RemovalFailure { error, content }
     }
-
-    /// The error of a refused move of the source.
-    fn refused(&self, refusal: Refusal) -> ChanError {
-        match refusal {
-            Refusal::Io(error) => fs_ops::map_cap_err(error, self.rel_path),
-            Refusal::Unsupported => ChanError::NoReplaceUnsupported {
-                path: self.rel_path.to_path_buf(),
-            },
-            Refusal::Special => ChanError::SpecialFile {
-                kind: "special file".to_string(),
-                path: self.rel_path.to_path_buf(),
-            },
-        }
-    }
+    failure
 }
 
 /// The write conflict with no time that a source, or the folder that holds
@@ -976,6 +980,30 @@ fn drifted() -> ChanError {
     ChanError::WriteConflict {
         current_mtime_ns: None,
     }
+}
+
+/// Decide `reservation`'s mode by device, `folder` being the identity of the
+/// folder that holds its source (`None`: across devices, as a test forced),
+/// and write its intent and marker ([`Workspace::reserve_removal`]). It
+/// touches only the trash entry, under the caller's lock of entry births,
+/// and closes the entry's handle before it answers.
+fn mark_reserved(reservation: &mut RemovalReservation, folder: Option<NodeId>) -> Result<()> {
+    let cross = match folder {
+        None => true,
+        Some(folder) => {
+            let entry = open_entry(&reservation.entry)
+                .map_err(|error| entry_error(&reservation.entry, error))?;
+            !folder.same_device(
+                &dir_node(&entry).map_err(|error| entry_error(&reservation.entry, error))?,
+            )
+        }
+    };
+    if cross {
+        reservation.intent.mode = IntentMode::CrossDevice;
+        reservation.proven = true;
+    }
+    trash::write_intent(&reservation.entry, &reservation.intent)?;
+    trash::mark_in_flight(&reservation.entry, &reservation.intent.source_path)
 }
 
 /// Open a trash entry by its path in the chan home, outside the workspace.

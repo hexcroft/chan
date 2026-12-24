@@ -81,7 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ChanError, Result};
 use crate::fs_ops;
-use crate::rooted_fs::{move_to_free_name, FreeName, RootedFs};
+use crate::rooted_fs::{linked_free_name, move_to_free_name, FreeName, RootedFs};
 
 /// Retention period for ordinary trash entries: 30 days.
 pub const TRASH_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
@@ -117,13 +117,24 @@ pub(crate) const PROBE: &str = "probe";
 pub(crate) const STAGED_FILE: &str = "staged.json";
 
 /// Held by a delete from the `create_dir` of its entry until its intent and
-/// marker have landed, and by a sweep or an empty trash while it looks again
-/// at, and removes, an entry whose `meta.json` does not read. Until its
-/// intent lands, an entry being reserved looks exactly like a crash leftover
-/// (a folder with no `meta.json`), which the sweep and an empty trash
-/// reclaim; under this lock they see it either before it exists or with its
-/// intent. One lock for every trash folder of the process: births are rare
-/// and short, and an entry with a readable `meta.json` never takes it.
+/// marker have landed, and by the sweep, an empty trash, a purge by id and a
+/// restore while they read the entry they decide on. Until its intent lands,
+/// an entry being reserved looks exactly like a crash leftover (a folder
+/// with no `meta.json`), and a look taken without the lock can go stale the
+/// moment after: the delete's birth completes and the delete runs on to its
+/// `meta.json` while the look still reads as no delete in flight. Under the
+/// lock an entry is either not born yet or has its intent, and the reads
+/// that decide are taken there, the intent first: a delete unlinks its
+/// intent only once its `meta.json` has landed, and takes no lock to do it,
+/// so only a `meta.json` read after an intent found absent says what the
+/// entry is. Read the other way round, "no `meta.json`, then no intent" can
+/// straddle a whole delete and read its finished entry as junk. The removal
+/// or restore that follows runs once the lock is
+/// released: an entry with no intent once its birth is over never gains one,
+/// since every delete takes a fresh entry by an exclusive `create_dir`, so
+/// the decision holds without the lock and no reservation waits on a long
+/// removal. One lock for every trash folder of the process: births are rare
+/// and short.
 static ENTRY_BIRTHS: Mutex<()> = Mutex::new(());
 
 /// Take [`ENTRY_BIRTHS`] for an entry of `trash_dir`, waiting while another
@@ -145,7 +156,11 @@ pub(crate) fn hold_entry_births(trash_dir: &Path) -> MutexGuard<'static, ()> {
 /// Tells a test that a thread working on a given trash folder found
 /// [`ENTRY_BIRTHS`] held and is about to wait for it, so the test can order
 /// a sweep or a reservation against its own hold of the lock without
-/// sleeping.
+/// sleeping; lets a test pause the sweep, an empty trash or a listing
+/// between its look at an entry without the lock and what it does next, and
+/// the read of an entry under the lock between its `meta.json` and what it
+/// reads next; and lets a test pause a reservation right after it made its
+/// entry's folder.
 #[cfg(test)]
 pub(crate) mod birth_waits {
     use std::collections::HashMap;
@@ -154,6 +169,95 @@ pub(crate) mod birth_waits {
 
     type Listener = Box<dyn Fn() + Send>;
     static LISTENERS: LazyLock<Mutex<HashMap<PathBuf, Listener>>> = LazyLock::new(Default::default);
+    type Pause = Box<dyn FnOnce() + Send>;
+    static PAUSES: LazyLock<Mutex<HashMap<PathBuf, Pause>>> = LazyLock::new(Default::default);
+
+    /// Removes its pause if nothing ran it.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test pauses a trash operation")
+    )]
+    pub(crate) struct Pausing(PathBuf);
+
+    impl Drop for Pausing {
+        fn drop(&mut self) {
+            PAUSES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `pause` once, on the thread of the next sweep, empty trash or
+    /// listing of `trash_dir` that has looked at an entry without the lock
+    /// and found no delete in flight, before it reads the entry again.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test pauses a trash operation")
+    )]
+    pub(crate) fn after_look(trash_dir: &Path, pause: impl FnOnce() + Send + 'static) -> Pausing {
+        PAUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(trash_dir.to_path_buf(), Box::new(pause));
+        Pausing(trash_dir.to_path_buf())
+    }
+
+    pub(super) fn looked(trash_dir: &Path) {
+        let pause = PAUSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(trash_dir);
+        if let Some(pause) = pause {
+            pause();
+        }
+    }
+
+    static BIRTHS: LazyLock<Mutex<HashMap<PathBuf, Pause>>> = LazyLock::new(Default::default);
+
+    /// Removes its pause if no birth ran it.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test pauses a birth")
+    )]
+    pub(crate) struct Birthing(PathBuf);
+
+    impl Drop for Birthing {
+        fn drop(&mut self) {
+            BIRTHS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `pause` once, on the thread of the next reservation in
+    /// `trash_dir`, right after it made its entry's folder: the entry is
+    /// there with nothing in it, as a crash leftover is.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test pauses a birth")
+    )]
+    pub(crate) fn after_create(
+        trash_dir: &Path,
+        pause: impl FnOnce() + Send + 'static,
+    ) -> Birthing {
+        BIRTHS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(trash_dir.to_path_buf(), Box::new(pause));
+        Birthing(trash_dir.to_path_buf())
+    }
+
+    pub(super) fn created(trash_dir: &Path) {
+        let pause = BIRTHS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(trash_dir);
+        if let Some(pause) = pause {
+            pause();
+        }
+    }
 
     /// Stops its listener when dropped.
     pub(crate) struct Listening(PathBuf);
@@ -350,6 +454,8 @@ pub fn list(trash_dir: &Path) -> Result<Vec<TrashEntry>> {
         if is_in_flight(&entry.path()) {
             continue;
         }
+        #[cfg(test)]
+        birth_waits::looked(trash_dir);
         let id = entry.file_name().to_string_lossy().into_owned();
         let meta_path = entry.path().join("meta.json");
         // Half-written or corrupt entries are silently skipped here;
@@ -362,6 +468,12 @@ pub fn list(trash_dir: &Path) -> Result<Vec<TrashEntry>> {
             Ok(m) => m,
             Err(_) => continue,
         };
+        // The first look can predate the entry's intent: an entry being
+        // born has neither, and its delete can reach its meta.json before
+        // this read. An intent seen now, after the meta, is that delete.
+        if is_in_flight(&entry.path()) {
+            continue;
+        }
         out.push(TrashEntry {
             id,
             original_path: meta.original_path,
@@ -388,7 +500,20 @@ pub struct RestoredEntry {
 
 /// Move the entry `id` back to the path it came from. An entry whose delete
 /// is still in flight is `TrashEntryNotFound`, as a missing one is, and is
-/// left as it was.
+/// left as it was: its `meta.json` and then its intent are read under the
+/// lock of entry births, so an entry being born is read once its intent has
+/// landed.
+///
+/// The payload goes back by one rename. Where that is refused, as it is
+/// between two filesystems, the payload is made again at the path by a
+/// copy: folders, regular files with their permission bits,
+/// and, on Unix, symlinks as symlinks, each folder given its permission bits
+/// once what it holds is made. The copy is synced, and only then is the
+/// payload removed. An entry that cannot be made again (a FIFO, a socket or
+/// a device, a symlink off Unix, or any failure of the copy) is the answer
+/// and keeps the trash entry whole: nothing of the payload is removed. What
+/// the copy made before it stopped stays at the path, so a second restore
+/// answers `TrashOccupied` until that partial copy is moved away or removed.
 pub fn restore(
     trash_dir: &Path,
     workspace_root: &Path,
@@ -396,16 +521,20 @@ pub fn restore(
     id: &str,
 ) -> Result<RestoredEntry> {
     let entry_dir = trash_dir.join(id);
-    if is_in_flight(&entry_dir) {
-        return Err(ChanError::TrashEntryNotFound(id.to_string()));
-    }
     let meta_path = entry_dir.join("meta.json");
-    let raw = match fs::read(&meta_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    let raw = {
+        let _births = hold_entry_births(trash_dir);
+        let raw = match fs::read(&meta_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ChanError::TrashEntryNotFound(id.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if is_in_flight(&entry_dir) {
             return Err(ChanError::TrashEntryNotFound(id.to_string()));
         }
-        Err(e) => return Err(e.into()),
+        raw
     };
     let meta: Meta = serde_json::from_slice(&raw).map_err(|e| ChanError::TrashCorrupt {
         id: id.to_string(),
@@ -437,7 +566,11 @@ pub fn restore(
         fs::create_dir_all(parent)?;
     }
 
-    if fs::rename(&payload, &dest).is_err() {
+    #[cfg(test)]
+    let renamed = !restore_copies::forced(trash_dir) && fs::rename(&payload, &dest).is_ok();
+    #[cfg(not(test))]
+    let renamed = fs::rename(&payload, &dest).is_ok();
+    if !renamed {
         // Cross-fs again: copy, fsync, then drop the trash payload.
         // Without the fsync, a crash between copy and remove can
         // leave a non-durable destination plus a still-present trash
@@ -445,14 +578,18 @@ pub fn restore(
         // races a crash the trash entry survives but the destination
         // is intact (next list will show TrashOccupied if the user
         // tries to re-restore, prompting a manual purge).
-        if meta.is_dir {
-            copy_dir(&payload, &dest)?;
-            fs_ops::sync_tree(&dest)?;
-            fs::remove_dir_all(&payload)?;
-        } else {
-            fs::copy(&payload, &dest)?;
-            fs_ops::sync_file(&dest)?;
-            fs::remove_file(&payload)?;
+        match copy_payload(&payload, &dest)? {
+            Made::Folder => {
+                fs_ops::sync_tree(&dest)?;
+                // The payload keeps the modes of the folders it holds, and
+                // a read-only one refuses the removal of what is in it.
+                remove_stage_tree(&payload)?;
+            }
+            Made::File => {
+                fs_ops::sync_file(&dest)?;
+                fs::remove_file(&payload)?;
+            }
+            Made::Symlink => fs::remove_file(&payload)?,
         }
     }
 
@@ -467,22 +604,26 @@ pub fn restore(
 
 /// Permanently delete the entry `id`, an entry marked for recovery
 /// included. An entry whose delete is still in flight is
-/// `TrashEntryNotFound`, as a missing one is, and is left as it was.
+/// `TrashEntryNotFound`, as a missing one is, and is left as it was: the
+/// entry and then its intent are looked at under the lock of entry births,
+/// so an entry being born is looked at once its intent has landed.
 pub fn purge_one(trash_dir: &Path, id: &str) -> Result<()> {
     let entry_dir = trash_dir.join(id);
-    if is_in_flight(&entry_dir) {
-        return Err(ChanError::TrashEntryNotFound(id.to_string()));
-    }
-    match fs::symlink_metadata(&entry_dir) {
-        Ok(_) => {
-            fs::remove_dir_all(&entry_dir)?;
-            Ok(())
+    {
+        let _births = hold_entry_births(trash_dir);
+        match fs::symlink_metadata(&entry_dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ChanError::TrashEntryNotFound(id.to_string()))
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Err(ChanError::TrashEntryNotFound(id.to_string()))
+        if is_in_flight(&entry_dir) {
+            return Err(ChanError::TrashEntryNotFound(id.to_string()));
         }
-        Err(e) => Err(e.into()),
     }
+    fs::remove_dir_all(&entry_dir)?;
+    Ok(())
 }
 
 /// What emptying a trash did.
@@ -520,29 +661,21 @@ pub fn purge_all(trash_dir: &Path) -> Result<TrashEmptyReport> {
     let mut failed = 0usize;
     let mut last_err: Option<std::io::Error> = None;
     for entry in rd.flatten() {
-        // Checked before the marker: a delete in flight carries both, and
-        // it is not an entry kept for recovery.
+        // A delete in flight is passed by without the lock; any other look
+        // taken here may predate a birth, so the decision is taken again
+        // under the lock.
         if is_in_flight(&entry.path()) {
             continue;
         }
-        if is_marked_for_recovery(&entry.path()) {
-            kept_for_recovery += 1;
-            continue;
-        }
-        // An entry with no readable meta.json may be a delete's entry being
-        // born: it goes only under the lock those births hold, after a second
-        // look finds it is still no delete in flight and not marked.
-        let births = read_meta(&entry.path())
-            .is_none()
-            .then(|| hold_entry_births(trash_dir));
-        if births.is_some() {
-            if is_in_flight(&entry.path()) {
-                continue;
-            }
-            if is_marked_for_recovery(&entry.path()) {
+        #[cfg(test)]
+        birth_waits::looked(trash_dir);
+        match settle(trash_dir, &entry.path()) {
+            Settled::InFlight => continue,
+            Settled::Marked => {
                 kept_for_recovery += 1;
                 continue;
             }
+            Settled::Free(_) => {}
         }
         match fs::remove_dir_all(entry.path()) {
             Ok(()) => removed += 1,
@@ -579,35 +712,27 @@ pub fn sweep_expired(trash_dir: &Path, retention_secs: i64) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let cutoff = now_secs() - retention_secs;
+    let expired = |meta: &Option<Meta>| meta.as_ref().is_none_or(|meta| meta.deleted_at <= cutoff);
     for entry in rd.flatten() {
         let entry_dir = entry.path();
-        // An entry holding the only copy of a user's file is never junk,
-        // however meta-less it looks.
-        if is_marked_for_recovery(&entry_dir) {
+        // Each look without the lock only ever keeps an entry: one holding
+        // the only copy of a user's file is never junk, however meta-less it
+        // looks; a delete in flight belongs to its delete, or to the replay
+        // at the next open; an entry that has not expired stays.
+        if is_marked_for_recovery(&entry_dir) || is_in_flight(&entry_dir) {
             continue;
         }
-        // A delete in flight has no meta.json until its payload is in
-        // place; its delete, or the replay at the next open, owns it.
-        if is_in_flight(&entry_dir) {
+        if !expired(&read_meta(&entry_dir)) {
             continue;
         }
-        match read_meta(&entry_dir) {
-            Some(meta) => {
-                if meta.deleted_at <= cutoff {
-                    let _ = fs::remove_dir_all(&entry_dir);
-                }
-            }
-            // Missing or corrupt meta: a half-written entry, reclaimed, unless
-            // a second look under the lock a delete holds while its entry is
-            // born finds that entry's intent, a marker, or a meta.json by then.
-            None => {
-                let _births = hold_entry_births(trash_dir);
-                if !is_in_flight(&entry_dir)
-                    && !is_marked_for_recovery(&entry_dir)
-                    && read_meta(&entry_dir).is_none()
-                {
-                    let _ = fs::remove_dir_all(&entry_dir);
-                }
+        #[cfg(test)]
+        birth_waits::looked(trash_dir);
+        // Expired, or with a missing or corrupt meta (a half-written entry):
+        // reclaimed only once the reads under the lock agree, since the
+        // looks above may predate a delete's birth.
+        if let Settled::Free(meta) = settle(trash_dir, &entry_dir) {
+            if expired(&meta) {
+                let _ = fs::remove_dir_all(&entry_dir);
             }
         }
     }
@@ -618,6 +743,46 @@ pub fn sweep_expired(trash_dir: &Path, retention_secs: i64) -> Result<()> {
 fn read_meta(entry_dir: &Path) -> Option<Meta> {
     let raw = fs::read(entry_dir.join("meta.json")).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+/// What the trash may do with an entry, as [`settle`] read it.
+enum Settled {
+    /// A delete is in flight: the entry is its delete's, or the replay's.
+    InFlight,
+    /// The entry holds the only copy of a file and has no delete in flight.
+    Marked,
+    /// Neither: the entry is the trash's, with its `meta.json` when that
+    /// reads.
+    Free(Option<Meta>),
+}
+
+/// Read the entry `entry_dir` of `trash_dir` under the lock of entry births
+/// ([`ENTRY_BIRTHS`]): its intent, then its `meta.json`, then its intent
+/// again and its marker. An intent found by either read is a delete in
+/// flight. The first read is what makes the `meta.json` mean something: a
+/// delete writes its `meta.json` and only then unlinks its marker and its
+/// intent, with no lock, so a missing `meta.json` read before the intent
+/// could be followed by that whole tail, and the entry of a finished delete
+/// would read as one with no `meta.json`, no intent and no marker, which is
+/// what the sweep reclaims as junk. With the intent absent first, no delete
+/// owns the entry and none will (see [`ENTRY_BIRTHS`]), so the `meta.json`
+/// read after it is final; the second read of the intent leaves that to no
+/// argument. Whatever it answers holds once the lock is released.
+fn settle(trash_dir: &Path, entry_dir: &Path) -> Settled {
+    let _births = hold_entry_births(trash_dir);
+    if is_in_flight(entry_dir) {
+        return Settled::InFlight;
+    }
+    let meta = read_meta(entry_dir);
+    #[cfg(test)]
+    birth_waits::looked(trash_dir);
+    if is_in_flight(entry_dir) {
+        Settled::InFlight
+    } else if is_marked_for_recovery(entry_dir) {
+        Settled::Marked
+    } else {
+        Settled::Free(meta)
+    }
 }
 
 /// Hoist complete entries out of a nested bucket (`trash_dir/<bucket>/<id>`)
@@ -709,28 +874,45 @@ pub(crate) enum ReplayOutcome {
 ///
 /// - An intent that cannot be read, names another entry, or names a path
 ///   that is not a workspace path: the entry is left, logged.
-/// - P, looked at in the entry alone: the source moved into the entry. When
+/// - P, looked at in the entry alone: the source moved into the entry. One
+///   case comes first: a P that is a second name of a file at the source's
+///   name, or at a name beside it, is what a refused delete's way back left
+///   when the process died between its link and its unlink
+///   ([`unlink_returned_payload`]); that P is unlinked, and the entry is
+///   read on as one with no P. Otherwise, when
 ///   M is missing or does not parse, it is written again from the intent's
-///   path and, for a cross-device delete whose [`STAGED_FILE`] reads, the
-///   `is_dir` and `size` it records; otherwise from the payload, `is_dir`
-///   from its `lstat` and `size` from [`dir_size`] or its length (this walk
-///   of a payload runs only here, at open, for a delete that was
-///   interrupted). One that cannot be written leaves the entry, logged.
+///   path and the payload, `is_dir` from its `lstat` and `size` from
+///   [`dir_size`] or its length (this walk of a payload runs only here, at
+///   open, for a delete that was interrupted). One that cannot be written
+///   leaves the entry, logged.
 ///   - On one device the marker goes; one that cannot leaves the intent
 ///     too, so the next open sees the entry again. Then any T gets a visible
 ///     name, the source's own or the first free one beside it
 ///     ([`settle_hidden`]), and the intent goes. None of this needs the
 ///     source's folder: where that folder or T cannot be reached, it is
-///     logged and the intent goes all the same.
+///     logged and the intent goes all the same. A T that is there and
+///     cannot be given a visible name keeps the intent, which is all that
+///     names it, for the next open.
 ///   - Across devices T is the original
 ///     ([`crate::workspace::replay_staged`]): the temporaries a copy again
-///     left beside the copies go first; where the staged file reads, T is
-///     checked against it and the copy by the identities and both SHA-256
-///     digests, with no second copy taken, and what checks out is removed
-///     bottom-up under the identity checks a live removal makes; what
-///     remains of T, all of it where the staged file does not read, gets
-///     the first free name beside the source's, never the source's own.
-///     Then the marker goes, and the intent. A source's folder that is
+///     left beside the copies go first, by this delete's own prefix and
+///     never a name the staged file lists; where the staged file reads, T
+///     is checked against it and the copy by the identities and both
+///     SHA-256 digests, with no second copy taken, and what checks out is
+///     removed bottom-up under the identity checks a live removal makes, a
+///     file or a symlink an interrupted removal left under its private
+///     name settled in its turn (unlinked where the check proved it the
+///     entry copied, anything else given its name back; one that cannot be
+///     settled leaves everything, logged, so it is never left hidden with
+///     no intent to name it); what remains of T, all of it where the staged
+///     file does not read, gets the first free name beside the source's,
+///     never the source's own. Then the payload is measured to its last
+///     entry ([`payload_size_exact`]), and where M records another size (a
+///     copy again changed it and no release wrote it down) M is written
+///     again with that size and the deletion time it had; a payload that
+///     cannot be read whole, or an M that cannot be written, leaves
+///     everything, M as it is, logged. Then the marker goes, and the
+///     intent. A source's folder that is
 ///     gone, or is no longer a folder, ends the same way, the copy
 ///     restorable and the hidden name's last path logged, since the
 ///     original went wherever its folder did. Where the source's folder
@@ -743,16 +925,20 @@ pub(crate) enum ReplayOutcome {
 ///   - T an empty folder and the source's name taken: the device probe of a
 ///     planned delete, removed by a nonrecursive `rmdir`; then the entry is
 ///     discarded.
-///   - T otherwise: T goes back to the source's name by a rename that refuses
+///   - T otherwise: T goes back to the source's name by a move that refuses
 ///     an existing one, else to the first free name beside it
 ///     ([`move_to_free_name`]); then the entry is discarded. Neither works:
-///     everything is left, logged.
+///     everything is left, logged. A name that already holds T itself, by
+///     identity, is where a put back that died between its link and its
+///     unlink left it: T is unlinked and that name is the answer.
 ///
 /// An entry is discarded, with its folder under `staging_root`, only while
-/// it holds nothing but its intent, its marker, its staged file and an empty
-/// `probe` folder ([`is_reservation_only`]); anything else in it (a
-/// `payload`, a `meta.json` with no payload, a private name the no-replace
-/// fallback left) is kept with the intent, and the entry is left, logged.
+/// it holds nothing but its intent, its marker, its staged file, an empty
+/// `probe` folder and the temporaries an atomic write of those files left
+/// when the process died inside it ([`reservation_leftovers`]); anything
+/// else in it (a `payload`, a `meta.json` with no payload, a private name
+/// the no-replace fallback left) is kept with the intent, and the entry is
+/// left, logged.
 ///
 /// Then each folder of `staging_root` whose entry holds no intent is
 /// removed ([`reclaim_stages`]). Nothing here fails an open: every refusal
@@ -809,11 +995,12 @@ pub(crate) fn reclaim_stages(trash_dir: &Path, staging_root: &Path) {
     }
 }
 
-/// Remove the stage `stage` whole; one already gone is fine. A stage keeps
-/// the modes of the folders it copied, so where a read-only folder refuses
-/// the removal of what it holds, every folder of the stage is given its
-/// owner's write bit (the stage is chan's own) and the removal is tried
-/// once more.
+/// Remove the stage `stage`, or the folder a trash entry holds as its
+/// payload, whole; one already gone is fine. A stage keeps the modes of the
+/// folders it copied, and so does the payload it becomes, so where a
+/// read-only folder refuses the removal of what it holds, every folder of
+/// the tree is given its owner's write bit (the tree is chan's own) and the
+/// removal is tried once more.
 pub(crate) fn remove_stage_tree(stage: &Path) -> io::Result<()> {
     #[cfg(test)]
     tree_walks::record(stage);
@@ -884,7 +1071,14 @@ fn replay_one(entry_dir: &Path, id: &str, staging_root: &Path, root: &RootedFs) 
     };
     let tombstone = Path::new(&intent.tombstone);
     match is_present(fs::symlink_metadata(entry_dir.join(PAYLOAD)).map(drop)) {
-        Ok(true) => return finish_moved(entry_dir, id, &intent, root, &rel_path),
+        Ok(true) => match unlink_returned_payload(entry_dir, root, &rel_path) {
+            // The payload was one of two names of a file whose way back
+            // had reached its visible name: with the entry's name gone,
+            // nothing of the source is in the entry, as below.
+            Ok(true) => {}
+            Ok(false) => return finish_moved(entry_dir, id, &intent, root, &rel_path),
+            Err(error) => return left(format!("its payload cannot be unlinked: {error}")),
+        },
         Ok(false) => {}
         Err(error) => return left(format!("its payload cannot be looked at: {error}")),
     }
@@ -925,12 +1119,43 @@ fn replay_one(entry_dir: &Path, id: &str, staging_root: &Path, root: &RootedFs) 
     }
 }
 
+/// Whether the payload of `entry_dir` was a file on its way back to a
+/// visible name that a refused delete had already linked there, at the
+/// source's name or beside it, when the process died before the payload's
+/// own name was removed ([`linked_free_name`]): that name is removed here,
+/// which is all that was left of the move, and the file is where the refusal
+/// put it. `Ok(false)` is any other payload, and a source's folder that
+/// cannot be reached, which leaves the payload to be finished as a delete.
+/// So is the payload of an entry that holds a `meta.json`: a way back runs
+/// only before one lands or once a refused one is unlinked, so with it the
+/// delete had happened, and a second name of its payload beside the
+/// source's is a hard link the user made, not a file put back.
+fn unlink_returned_payload(entry_dir: &Path, root: &RootedFs, rel_path: &Path) -> io::Result<bool> {
+    if fs::symlink_metadata(entry_dir.join("meta.json")).is_ok() {
+        return Ok(false);
+    }
+    let Ok((parent, leaf)) = root
+        .ensure_root_available()
+        .and_then(|()| root.removal_parent(rel_path))
+    else {
+        return Ok(false);
+    };
+    let entry = cap_std::fs::Dir::open_ambient_dir(entry_dir, cap_std::ambient_authority())?;
+    if linked_free_name(&entry, Path::new(PAYLOAD), &parent, leaf).is_none() {
+        return Ok(false);
+    }
+    entry.remove_file(PAYLOAD)?;
+    Ok(true)
+}
+
 /// The part of [`replay_one`] for an entry the source moved into: its
 /// `meta.json` written again when missing or unreadable, then, for a delete
 /// on one device, the marker removed and any entry left under the hidden
 /// name given a visible name, and for a cross-device delete its original
-/// settled ([`crate::workspace::replay_staged`]) before the marker goes; the
-/// intent removed last.
+/// settled ([`crate::workspace::replay_staged`]) and its `meta.json`
+/// written once more, keeping its deletion time, where the payload's size
+/// is no longer the one it records, before the marker goes; the intent
+/// removed last.
 fn finish_moved(
     entry_dir: &Path,
     id: &str,
@@ -943,18 +1168,12 @@ fn finish_moved(
         reason,
     };
     let crossed = intent.mode == IntentMode::CrossDevice;
-    if read_meta(entry_dir).is_none() {
-        // A cross-device copy says what it holds in its staged.json, so its
-        // payload is walked only where that does not read.
-        let staged = crossed
-            .then(|| crate::workspace::staged_meta(entry_dir))
-            .flatten();
-        let payload = entry_dir.join(PAYLOAD);
-        let (is_dir, size) = match (staged, fs::symlink_metadata(&payload)) {
-            (Some(staged), Ok(_)) => staged,
-            (None, Ok(meta)) if meta.is_dir() => (true, dir_size(&payload).unwrap_or(0)),
-            (None, Ok(meta)) => (false, meta.len()),
-            (_, Err(error)) => return left(format!("its payload cannot be read: {error}")),
+    let payload = entry_dir.join(PAYLOAD);
+    let published = read_meta(entry_dir);
+    if published.is_none() {
+        let (is_dir, size) = match payload_measure(&payload) {
+            Ok(measured) => measured,
+            Err(error) => return left(format!("its payload cannot be read: {error}")),
         };
         if let Err(error) = write_meta(entry_dir, &intent.source_path, size, is_dir) {
             return left(format!("its meta.json cannot be written: {error}"));
@@ -970,6 +1189,26 @@ fn finish_moved(
                 "its original cannot leave the hidden name: {error}"
             ));
         }
+        // A copy again changes the size of the payload, and only the
+        // release of a live removal writes that down. The entry stays in
+        // flight until its meta.json says what the payload holds.
+        if let Some(meta) = published {
+            let size = match payload_size_exact(&payload) {
+                Ok(size) => size,
+                Err(error) => return left(format!("its payload cannot be measured: {error}")),
+            };
+            if size != meta.size {
+                if let Err(error) = write_meta_at(
+                    entry_dir,
+                    &meta.original_path,
+                    size,
+                    meta.is_dir,
+                    meta.deleted_at,
+                ) {
+                    return left(format!("its meta.json cannot be written again: {error}"));
+                }
+            }
+        }
         if let Err(error) = clear_marker(entry_dir) {
             return left(format!("its marker cannot be removed: {error}"));
         }
@@ -979,12 +1218,23 @@ fn finish_moved(
         if let Err(error) = clear_marker(entry_dir) {
             return left(format!("its marker cannot be removed: {error}"));
         }
-        if let Err(error) = settle_hidden(root, rel_path, Path::new(&intent.tombstone)) {
-            tracing::warn!(
+        match settle_hidden(root, rel_path, Path::new(&intent.tombstone)) {
+            Ok(()) => {}
+            Err(Unsettled::Unreached(error)) => tracing::warn!(
                 %id,
                 %error,
-                "trash: an entry under the hidden name beside a finished delete was left there"
-            );
+                "trash: the hidden name beside a finished delete could not be looked at"
+            ),
+            // The intent is all that names the hidden name: it stays while
+            // an entry sits there, and the next open tries again. Until it
+            // can, the delete stays in flight, its entry unlisted, though
+            // the payload is whole: every open says so.
+            Err(Unsettled::Refused(error)) => {
+                return left(format!(
+                    "an entry under its hidden name cannot be given a visible name, \
+                     which keeps the finished delete unlisted: {error}"
+                ))
+            }
         }
     }
     match clear_intent(entry_dir) {
@@ -993,21 +1243,78 @@ fn finish_moved(
     }
 }
 
+/// Whether the payload at `payload` is a folder, looked at without
+/// following it, and its size as `meta.json` records one: the summed
+/// lengths of the regular files under a folder ([`dir_size`]), or the
+/// length of anything else.
+fn payload_measure(payload: &Path) -> io::Result<(bool, u64)> {
+    let meta = fs::symlink_metadata(payload)?;
+    if meta.is_dir() {
+        Ok((true, dir_size(payload).unwrap_or(0)))
+    } else {
+        Ok((false, meta.len()))
+    }
+}
+
+/// The size `meta.json` records for the payload at `payload`, read to the
+/// last entry: the length of a file, or the summed lengths of every regular
+/// file under a folder, no link followed. Unlike [`dir_size`], which counts
+/// what it can for an entry that has no `meta.json` yet, any entry that
+/// cannot be read is the error: a size that is to replace one already
+/// recorded must not be a part of it.
+fn payload_size_exact(payload: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(payload)?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    #[cfg(test)]
+    tree_walks::record(payload);
+    let mut total = 0u64;
+    let mut folders = vec![payload.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let meta = entry.path().symlink_metadata()?;
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Why [`settle_hidden`] left an entry under a hidden name.
+enum Unsettled {
+    /// The root, the source's folder or the hidden name could not be
+    /// reached: nothing is known to be there.
+    Unreached(ChanError),
+    /// An entry is there and no visible name could be given to it.
+    Refused(io::Error),
+}
+
 /// Give whatever is under the hidden name `tombstone` beside the source at
 /// `rel_path` a visible name, the source's own or the first free one beside
 /// it, so nothing of the user's stays hidden; nothing under it is answered
 /// `Ok` as well. Nothing is compared or removed. It serves a delete on one
 /// device, which moved its source whole, so what is there is an entry
 /// something else put there.
-fn settle_hidden(root: &RootedFs, rel_path: &Path, tombstone: &Path) -> Result<()> {
-    root.ensure_root_available()?;
-    let (parent, leaf) = root.removal_parent(rel_path)?;
+fn settle_hidden(
+    root: &RootedFs,
+    rel_path: &Path,
+    tombstone: &Path,
+) -> std::result::Result<(), Unsettled> {
+    let (parent, leaf) = root
+        .ensure_root_available()
+        .and_then(|()| root.removal_parent(rel_path))
+        .map_err(Unsettled::Unreached)?;
     match parent.symlink_metadata(tombstone) {
         Ok(_) => move_to_free_name(&parent, tombstone, &parent, leaf)
             .map(drop)
-            .map_err(|error| ChanError::Io(error.to_string())),
+            .map_err(Unsettled::Refused),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(ChanError::Io(error.to_string())),
+        Err(error) => Err(Unsettled::Unreached(ChanError::Io(error.to_string()))),
     }
 }
 
@@ -1031,71 +1338,123 @@ fn placed_path(rel_path: &Path, placed: &FreeName) -> String {
 
 /// Discard the entry `entry_dir` of a delete whose source never moved into
 /// it, and its folder `staging_root/<id>`, only while the entry holds
-/// nothing but what its reservation put there ([`is_reservation_only`]):
+/// nothing but what its reservation put there ([`reservation_leftovers`]):
 /// `Ok(false)`, with nothing removed, when it holds anything else.
 fn discard_entry(entry_dir: &Path, staging_root: &Path, id: &str) -> io::Result<bool> {
-    if !is_reservation_only(entry_dir)? {
+    let Some(leftovers) = reservation_leftovers(entry_dir)? else {
         return Ok(false);
-    }
+    };
     remove_stage_tree(&staging_root.join(id))?;
-    remove_reservation(entry_dir)?;
+    remove_reservation(entry_dir, &leftovers)?;
     Ok(true)
 }
 
 /// Discard the entry `entry_dir` of a delete whose source never moved into
 /// it, only while it holds nothing but what its reservation put there
-/// ([`is_reservation_only`]): `Ok(false)`, with nothing removed, when it
+/// ([`reservation_leftovers`]): `Ok(false)`, with nothing removed, when it
 /// holds anything else. An entry already gone is `Ok(true)`.
 pub(crate) fn discard_reservation(entry_dir: &Path) -> io::Result<bool> {
-    if !is_reservation_only(entry_dir)? {
+    let Some(leftovers) = reservation_leftovers(entry_dir)? else {
         return Ok(false);
-    }
-    remove_reservation(entry_dir)?;
+    };
+    remove_reservation(entry_dir, &leftovers)?;
     Ok(true)
 }
 
 /// Whether the entry `entry_dir` holds nothing but what a delete's
 /// reservation puts there before anything of its source moves: its
 /// `INTENT_FILE`, `RECOVERY_MARKER` and [`STAGED_FILE`], each a regular
-/// file, and an empty [`PROBE`] folder. A `payload`, a `meta.json`, or any
-/// other name, such as a private one the no-replace fallback leaves when it
-/// cannot finish putting a moved file back, may be the only copy of a user's
-/// file. An entry already gone holds nothing.
-fn is_reservation_only(entry_dir: &Path) -> io::Result<bool> {
+/// file, an empty [`PROBE`] folder, and regular files named as a temporary
+/// `fs_ops::atomic_write` leaves when the process dies inside a write of one
+/// of those files ([`fs_ops::is_atomic_write_leftover`]), which holds bytes
+/// of chan's own and nothing of the source. Answers the names of those
+/// temporaries, or `None` where the entry holds anything else: a `payload`,
+/// a `meta.json`, or any other name, such as a private one the no-replace
+/// fallback leaves when it cannot finish putting a moved file back, may be
+/// the only copy of a user's file. An entry already gone holds nothing.
+fn reservation_leftovers(entry_dir: &Path) -> io::Result<Option<Vec<std::ffi::OsString>>> {
     let children = match fs::read_dir(entry_dir) {
         Ok(children) => children,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
         Err(error) => return Err(error),
     };
+    let mut leftovers = Vec::new();
     for child in children {
         let child = child?;
         let kind = child.file_type()?;
-        let ours = match child.file_name().to_str() {
+        let name = child.file_name();
+        let ours = match name.to_str() {
             Some(INTENT_FILE | RECOVERY_MARKER | STAGED_FILE) => kind.is_file(),
             Some(PROBE) => kind.is_dir() && fs::read_dir(child.path())?.next().is_none(),
+            Some(other) if fs_ops::is_atomic_write_leftover(other) => {
+                leftovers.push(name.clone());
+                kind.is_file()
+            }
             _ => false,
         };
         if !ours {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(leftovers))
 }
 
-/// Remove what [`is_reservation_only`] allows, each by its own name, and
-/// then the entry by `rmdir`, so anything put there since the look stays,
-/// in the entry, and fails the `rmdir`.
-fn remove_reservation(entry_dir: &Path) -> io::Result<()> {
+/// Remove what [`reservation_leftovers`] allowed, each by its own name
+/// (`leftovers` the temporaries it found), and then the entry by `rmdir`,
+/// so anything put there since the look stays, in the entry, and fails the
+/// `rmdir`. The marker goes before the intent: a process that dies between
+/// the two leaves the intent alone, which the replay at the next open
+/// discards, where the marker alone would read as an entry kept for
+/// recovery with nothing in it, which nothing but a purge by id removes.
+fn remove_reservation(entry_dir: &Path, leftovers: &[std::ffi::OsString]) -> io::Result<()> {
     match fs::remove_dir(entry_dir.join(PROBE)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     remove_if_present(&entry_dir.join(STAGED_FILE))?;
-    remove_if_present(&entry_dir.join(INTENT_FILE))?;
+    for leftover in leftovers {
+        remove_if_present(&entry_dir.join(leftover))?;
+    }
     remove_if_present(&entry_dir.join(RECOVERY_MARKER))?;
+    #[cfg(test)]
+    reservation_faults::between_unlinks(entry_dir)?;
+    remove_if_present(&entry_dir.join(INTENT_FILE))?;
     match fs::remove_dir(entry_dir) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// A failure a test injects between the two last unlinks of a discarded
+/// reservation ([`remove_reservation`]), standing in for a process that
+/// dies there. Keyed by the entry, and answered once.
+#[cfg(test)]
+pub(crate) mod reservation_faults {
+    use std::collections::HashSet;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static ARMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+    /// Fail the next discard of the reservation whose entry is `entry_dir`
+    /// between its two last unlinks.
+    pub(crate) fn arm(entry_dir: &Path) {
+        ARMED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(entry_dir.to_path_buf());
+    }
+
+    pub(super) fn between_unlinks(entry_dir: &Path) -> io::Result<()> {
+        if ARMED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(entry_dir)
+        {
+            return Err(io::Error::other("injected failure between two unlinks"));
+        }
+        Ok(())
     }
 }
 
@@ -1273,15 +1632,24 @@ fn allocate_id(trash_dir: &Path) -> Result<String> {
     Ok(id)
 }
 
-/// Make a new, empty entry directory under `trash_dir` (created first if
-/// missing) and answer its id and path. The id comes from `allocate_id`,
-/// and the directory is taken by an exclusive `create_dir`: when another
-/// removal took the same name between the two, as two removals in the same
-/// nanosecond can, a fresh id is tried, up to `RESERVE_ATTEMPTS` times, and
-/// the last `AlreadyExists` is the answer after that. Any other failure to
-/// make the directory is answered at once.
+/// Make a new, empty entry directory under `trash_dir` and answer its id and
+/// path. The id comes from `allocate_id`, and the directory is taken by an
+/// exclusive `create_dir`: when another removal took the same name between
+/// the two, as two removals in the same nanosecond can, a fresh id is tried,
+/// up to `RESERVE_ATTEMPTS` times, and the last `AlreadyExists` is the
+/// answer after that. Any other failure to make the directory is answered at
+/// once.
+///
+/// Each directory that gains a name here is synced before this answers:
+/// `trash_dir` once the entry is made in it, and, where `trash_dir` or
+/// folders above it were missing and are made, the folder above each one
+/// made, up to one that already existed. The files a delete writes into the
+/// entry are synced with the entry itself, so without this a power loss
+/// could keep the user's tree changed by the delete while the entry, and
+/// with it the intent and the payload, is gone. A failed sync is answered,
+/// the entry removed again.
 pub(crate) fn reserve_entry(trash_dir: &Path) -> Result<(String, PathBuf)> {
-    fs::create_dir_all(trash_dir)?;
+    make_folder_durably(trash_dir)?;
     let mut taken = None;
     for _ in 0..RESERVE_ATTEMPTS {
         let id = allocate_id(trash_dir)?;
@@ -1289,7 +1657,21 @@ pub(crate) fn reserve_entry(trash_dir: &Path) -> Result<(String, PathBuf)> {
         #[cfg(test)]
         reserve_collisions::before_create(trash_dir, &entry_dir);
         match fs::create_dir(&entry_dir) {
-            Ok(()) => return Ok((id, entry_dir)),
+            Ok(()) => {
+                #[cfg(test)]
+                birth_waits::created(trash_dir);
+                if let Err(error) = sync_folder(trash_dir) {
+                    if let Err(cleanup) = fs::remove_dir(&entry_dir) {
+                        tracing::warn!(
+                            entry = %entry_dir.display(),
+                            %cleanup,
+                            "trash: an entry whose name could not be synced was left"
+                        );
+                    }
+                    return Err(error);
+                }
+                return Ok((id, entry_dir));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = Some(error),
             Err(error) => return Err(error.into()),
         }
@@ -1297,6 +1679,44 @@ pub(crate) fn reserve_entry(trash_dir: &Path) -> Result<(String, PathBuf)> {
     Err(taken
         .expect("every failed attempt records its AlreadyExists")
         .into())
+}
+
+/// Make the folder `folder` where it is missing, with every missing folder
+/// above it, each by `create_dir` from the top down, syncing the folder
+/// above each one made (a folder another thread made meanwhile is synced
+/// above all the same). A folder that exists, a symlink to one included, is
+/// left as it is.
+fn make_folder_durably(folder: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut look = folder;
+    loop {
+        match fs::symlink_metadata(look) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(look);
+                look = look.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for made in missing.into_iter().rev() {
+        match fs::create_dir(made) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(above) = made.parent() {
+            sync_folder(above)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sync the folder at `folder`, outside any workspace, through the
+/// durability seam the tests observe.
+fn sync_folder(folder: &Path) -> Result<()> {
+    let dir = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority())?;
+    fs_ops::sync_dir_observed(&dir)
 }
 
 /// Collisions forced between `allocate_id` and the `create_dir` that takes
@@ -1345,6 +1765,120 @@ pub(crate) fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// What [`copy_payload`] made at its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    Folder,
+    File,
+    Symlink,
+}
+
+/// Make the entry at `src`, a trash payload or an entry under one, again at
+/// `dst`, by the kind an `lstat` of it reads: a folder with everything it
+/// holds and then its permission bits (after its contents, so a read-only
+/// folder is filled first), a regular file with its bytes and its permission
+/// bits, a symlink as a symlink to the same target on Unix. Anything else
+/// (a FIFO, a socket, a device, a symlink off Unix) is an `Io` error naming
+/// it, as is any failure on the way; what was made before it stays at
+/// `dst`, and nothing at `src` is touched. A folder's names are read before
+/// any of them is copied, so the walk holds one open folder at a time
+/// however deep the payload is.
+fn copy_payload(src: &Path, dst: &Path) -> Result<Made> {
+    let meta = fs::symlink_metadata(src)?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        #[cfg(test)]
+        tree_walks::record(src);
+        fs::create_dir(dst)?;
+        let names = fs::read_dir(src)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        for name in names {
+            copy_payload(&src.join(&name), &dst.join(&name))?;
+        }
+        #[cfg(unix)]
+        fs::set_permissions(dst, meta.permissions())?;
+        Ok(Made::Folder)
+    } else if kind.is_file() {
+        fs::copy(src, dst)?;
+        Ok(Made::File)
+    } else if kind.is_symlink() {
+        copy_symlink(src, dst)?;
+        Ok(Made::Symlink)
+    } else {
+        Err(ChanError::Io(format!(
+            "{} is neither a folder, a regular file nor a symlink, and cannot be restored by a copy",
+            src.display()
+        )))
+    }
+}
+
+/// Make the symlink at `src` again at `dst`, pointing where it points.
+#[cfg(unix)]
+fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+    Ok(())
+}
+
+/// Off Unix a symlink is not made again: making one asks a privilege the
+/// process may not hold, and a copy of what it points to is another entry.
+#[cfg(not(unix))]
+fn copy_symlink(src: &Path, _dst: &Path) -> Result<()> {
+    Err(ChanError::Io(format!(
+        "{} is a symlink, which a restore by copy does not make again here",
+        src.display()
+    )))
+}
+
+/// Makes [`restore`] take its copy lane in a trash folder, as a rename
+/// between two filesystems does, so a test reaches the lane on one.
+#[cfg(test)]
+pub(crate) mod restore_copies {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static FORCED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+    /// Ends the forcing when dropped.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test forces the copy lane")
+    )]
+    pub(crate) struct Forced(PathBuf);
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Make every restore from `trash_dir` copy its payload, with no rename
+    /// tried, until the guard drops.
+    #[must_use = "restores copy until the guard drops"]
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only a Unix test forces the copy lane")
+    )]
+    pub(crate) fn force(trash_dir: &Path) -> Forced {
+        FORCED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(trash_dir.to_path_buf());
+        Forced(trash_dir.to_path_buf())
+    }
+
+    pub(super) fn forced(trash_dir: &Path) -> bool {
+        FORCED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(trash_dir)
+    }
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
@@ -1397,7 +1931,8 @@ fn dir_size(path: &Path) -> Result<u64> {
     Ok(total)
 }
 
-/// Counts of the trash's own tree walks, [`dir_size`] and [`copy_dir`], by
+/// Counts of the trash's own tree walks, [`dir_size`], [`copy_dir`] and
+/// [`copy_payload`], by
 /// the folder each call starts from, recursive calls included, so a test can
 /// show that an operation walked no tree of its workspace or its trash.
 #[cfg(test)]

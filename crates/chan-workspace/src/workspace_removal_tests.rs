@@ -1354,19 +1354,28 @@ fn a_trash_entry_gone_from_under_a_removal_is_an_io_error() {
 
 /// A meta.json that lands and then answers an error is unlinked before the
 /// folder goes back. Here the folder can only reach its hidden name: its
-/// name is taken and it has no room for a name beside it. At the next open,
+/// name is taken and every name beside it is refused. At the next open,
 /// its name free again, it is back there, and nothing is listed.
 #[cfg(unix)]
 #[test]
 fn a_meta_that_lands_and_then_fails_is_unlinked_and_the_folder_returns_at_the_next_open() {
+    use crate::no_replace::hooks::{self, Arm, Point};
     let f = Fixture::new();
-    // No room for " copy" after this name: no name beside it can be tried.
-    let rel = format!("dir/{}", "n".repeat(251));
+    let rel = "dir/notes".to_string();
     let before = f.seed_folder(&rel);
     let (reservation, plan) = f.reserve_and_plan(&rel);
     let entry = f.trash().join(reservation.id());
     trash::inject_test_meta_failure_after_landing(&f.trash(), Some(&f.abs(&rel)));
+    // Without the native call a folder moves by a look and a rename: the
+    // payload's move back under the hidden name goes through, and the move
+    // to the first free name beside the taken one is refused.
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::DirWindow, || Ok(()));
+    hooks::at(Point::DirWindow, || {
+        Err(std::io::Error::other("no name beside it can be taken"))
+    });
     let failure = f.ws().remove_planned(&plan, reservation).unwrap_err();
+    drop(arm);
     assert_eq!(failure.content, RemovalContent::AtTombstone);
     assert!(
         !entry.join("meta.json").exists(),
@@ -1657,5 +1666,24 @@ fn a_refused_meta_puts_a_file_back_or_beside_it() {
     );
     assert_eq!(std::fs::read(f.abs("dir/a copy.md")).unwrap(), b"alpha");
     assert!(f.abs("dir/a.md/occupied").is_dir());
+    assert!(entry_dirs(&f.trash()).is_empty());
+}
+
+/// A discard cut short between its last two unlinks leaves the intent
+/// alone, never the marker alone: the next open discards what is left, and
+/// emptying the trash reports no entry kept for recovery.
+#[test]
+fn a_discard_cut_between_its_last_unlinks_leaves_what_an_open_discards() {
+    let f = Fixture::new();
+    f.seed_folder("dir/notes");
+    let reservation = f.ws().reserve_removal("dir/notes").unwrap();
+    let entry = f.trash().join(reservation.id());
+    trash::reservation_faults::arm(&entry);
+    assert!(f.ws().discard_removal(reservation).is_err());
+    assert!(entry.is_dir(), "the discard was not cut short");
+
+    let f = f.reopen();
+    let report = f.ws().trash_empty().unwrap();
+    assert_eq!(report.kept_for_recovery, 0, "{report:?}");
     assert!(entry_dirs(&f.trash()).is_empty());
 }

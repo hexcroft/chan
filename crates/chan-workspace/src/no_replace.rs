@@ -2,11 +2,14 @@
 //!
 //! Checking that a destination is free and then calling rename(2) loses to a
 //! writer that creates the destination in between, because rename replaces an
-//! existing file or empty directory. Every arm here but one ends in a call
+//! existing file or empty directory. Every arm here but two ends in a call
 //! the OS itself refuses when the destination exists, so a lost race surfaces
-//! as `ErrorKind::AlreadyExists` and the other writer's entry is kept. The one
-//! is the fallback's directory move, a check and a plain rename under a lock,
-//! with the limits described below.
+//! as `ErrorKind::AlreadyExists` and the other writer's entry is kept. The two
+//! are the fallback's directory move, a check and a plain rename under a
+//! lock, with the limits described below, and the fallback of
+//! [`move_owned`], the same check and rename for a destination no other
+//! writer makes, which [`move_to_visible`] also takes for an entry the
+//! filesystem has no hard link to refuse by.
 //!
 //! Two jobs are kept apart, because what is safe for one loses data in the
 //! other:
@@ -20,7 +23,9 @@
 //!
 //! [`publish_inode`] is the narrow third: an entry held under a private name
 //! that programs may still have open, so it keeps its inode and is never
-//! copied.
+//! copied. [`move_to_visible`] is its counterpart for a name the caller owns
+//! and records: the entry is linked to its visible name before it loses the
+//! owned one, so it is never under a name nothing records.
 //!
 //! # The native arm
 //!
@@ -73,6 +78,11 @@
 //!   swaps for a symlink to a directory may be followed on a platform that
 //!   resolves `name/` through the link. The lock spans every root because a
 //!   `Workspace` and a `MiniWorkspace` can cover the same directory.
+//! - Moving into a name only the caller owns ([`move_owned`]), a file or a
+//!   directory: the same check and plain rename under the same lock. No
+//!   other writer makes such a name, and nothing is taken to a private name
+//!   on the way, so a crash leaves the entry at one of the two names the
+//!   caller recorded.
 //!
 //! # Case-only renames
 //!
@@ -459,6 +469,97 @@ pub(crate) fn move_between(
             #[cfg(not(unix))]
             {
                 Err(MoveError::untouched(no_arm()))
+            }
+        }
+    }
+}
+
+/// Rename the entry `from`, relative to `from_dir`, to `to`, relative to
+/// `to_dir`, where `to` is a name only the caller owns: one no other writer
+/// knows or makes, as a trash entry's `payload` or `probe` or a removal's
+/// own hidden name beside its source. The native call refuses an existing
+/// `to` as [`move_between`]'s does. Without it, this is a look that finds
+/// `to` absent and a plain rename, under the lock the fallback's directory
+/// moves hold, so two such moves in this process never both find it free;
+/// unlike [`move_between`]'s fallback for a file, no arm takes the entry to
+/// a private name on the way, so an interrupted move leaves it at `from` or
+/// at `to`, where whoever owns `to` knows to look. The entry moved is
+/// whatever has `from`'s name at the rename, of any kind: the caller judges
+/// what arrived. Both handles must be on one filesystem: otherwise the
+/// answer is `ErrorKind::CrossesDevices` with the entry untouched.
+pub(crate) fn move_owned(from_dir: &Dir, from: &Path, to_dir: &Dir, to: &Path) -> io::Result<()> {
+    let (from_parent, from_leaf) = split(from_dir, from)?;
+    let (to_parent, to_leaf) = split(to_dir, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_owned(&ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
+            }
+        }
+    }
+}
+
+/// Give the entry `from`, relative to `from_dir`, the visible name `to`,
+/// relative to `to_dir`, where `from` is a name only the caller owns (a
+/// removal's hidden name, the private name it takes an entry aside to, a
+/// trash entry's `payload`) and `to` is a name any program can take. An
+/// existing `to` is refused with `ErrorKind::AlreadyExists` and the entry
+/// left at `from`. The native call does it in one rename. Without it:
+///
+/// - a file, or any other entry that is not a directory, is linked to `to`,
+///   which refuses an existing name as one call, and then `from` is
+///   removed. It passes under no private name, so a process that dies
+///   between the two leaves it under both names, and whoever owns `from`
+///   finds it there again and removes that name
+///   (`rooted_fs::move_to_free_name` does);
+/// - where the filesystem has no hard links, or none for a symlink, a FIFO
+///   or a socket, the entry goes by a look that finds `to` free and a plain
+///   rename, under the lock the fallback's directory moves hold. An entry
+///   another program makes at `to` between the two is replaced where
+///   `rename(2)` replaces one; nothing better is left on such a filesystem,
+///   and refusing the move would keep the entry hidden at every later try;
+/// - a link refused for any other reason is the answer, and the entry stays
+///   at `from`: the caller keeps what makes the next open try again;
+/// - a directory goes as [`move_between`] moves one, by its look and its
+///   rename under that lock.
+///
+/// Both handles must be on one filesystem.
+pub(crate) fn move_to_visible(
+    from_dir: &Dir,
+    from: &Path,
+    to_dir: &Dir,
+    to: &Path,
+) -> io::Result<()> {
+    let (from_parent, from_leaf) = split(from_dir, from)?;
+    let (to_parent, to_leaf) = split(to_dir, to)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(from_dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(to_dir),
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_to_visible(&ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
             }
         }
     }
@@ -989,6 +1090,9 @@ pub(crate) mod hooks {
         MoveDetached,
         /// A directory move, between its check and its rename.
         DirWindow,
+        /// A move to a visible name, with the entry linked there and its
+        /// own name not yet removed.
+        MoveLinked,
         /// A directory install, before each file is placed.
         InstallFile,
         /// A file just given its name by a rename or a link, before the look

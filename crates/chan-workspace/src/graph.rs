@@ -1090,31 +1090,29 @@ impl GraphView {
 
     /// The deletes of [`forget_under`](Self::forget_under), in one
     /// transaction on the writer `conn` the caller holds.
+    ///
+    /// A path is under `prefix` when it equals it or begins with it and a
+    /// `/`, compared byte for byte. `LIKE` would fold ASCII case, so
+    /// forgetting `notes` would drop `Notes/b.md` on a filesystem that tells
+    /// the two apart. The subtree is instead the range from `prefix/` up to
+    /// `prefix0` (`0` follows `/`), which the columns' default `BINARY`
+    /// collation compares as bytes, and which the primary keys can serve.
     fn delete_under(conn: &Connection, prefix: &str) -> Result<()> {
         let tx = conn.unchecked_transaction()?;
-        // LIKE-escape the prefix so a literal `_` or `%` in a path
-        // doesn't widen the match. Pair with `ESCAPE '\\'`.
-        let subtree_like = format!("{}/%", like_escape(prefix));
+        let (first, past) = (format!("{prefix}/"), format!("{prefix}0"));
         tx.execute(
-            "DELETE FROM edges WHERE src = ?1 \
-             OR src LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
+            "DELETE FROM edges WHERE src = ?1 OR (src >= ?2 AND src < ?3)",
+            params![prefix, first, past],
         )?;
-        tx.execute(
-            "DELETE FROM headings WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
-        tx.execute(
-            "DELETE FROM nodes WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
-        tx.execute(
-            "DELETE FROM text_files WHERE rel_path = ?1 \
-             OR rel_path LIKE ?2 ESCAPE '\\'",
-            params![prefix, subtree_like],
-        )?;
+        for table in ["headings", "nodes", "text_files"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rel_path = ?1 \
+                     OR (rel_path >= ?2 AND rel_path < ?3)"
+                ),
+                params![prefix, first, past],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

@@ -1741,10 +1741,10 @@ fn a_cancelled_check_counts_what_it_verified_as_remaining() {
     f.write("dir/notes/a.md", "alpha");
     f.write("dir/notes/sub/b.md", "bravo");
     let (mut issued, id) = f.publish("dir/notes");
-    // The source, then `a.md` with one chunk and the end of each of its
-    // two reads, then the cancel at `sub`.
+    // The source, then `a.md` with the one chunk of each of its two reads,
+    // then the cancel at `sub`.
     let asked = AtomicUsize::new(0);
-    let cancelled = || asked.fetch_add(1, Ordering::Relaxed) >= 6;
+    let cancelled = || asked.fetch_add(1, Ordering::Relaxed) >= 4;
     let error = f.ws().verify_removal(&mut issued, &cancelled).unwrap_err();
     assert!(matches!(error, ChanError::Cancelled), "{error:?}");
     assert_eq!(
@@ -1759,8 +1759,9 @@ fn a_cancelled_check_counts_what_it_verified_as_remaining() {
     assert_eq!(std::fs::read(hidden.join("sub/b.md")).unwrap(), b"bravo");
 }
 
-/// The replay removes the temporaries a crash left beside the copies, of
-/// the writer's exact shape, and nothing else.
+/// The replay removes the temporaries a crash left beside the copies, named
+/// with the removal's own prefix, and nothing else: no file of the writer's
+/// shape, and no folder.
 #[test]
 fn the_replay_removes_what_a_copy_again_left_and_only_that() {
     let f = Fixture::new();
@@ -1768,18 +1769,26 @@ fn the_replay_removes_what_a_copy_again_left_and_only_that() {
     let (issued, id) = f.publish("dir/notes");
     drop(issued);
     let entry = f.trash().join(&id);
+    let prefix = format!("{}{id}.recopy-", trash::TOMBSTONE_PREFIX);
     let left = [
-        entry.join(".chan-write-new-1a2b-0000000000000001"),
-        entry.join("payload/.chan-write-1a2b-0000000000000002"),
-        entry.join("payload/sub/.chan-write-new-1a2b-0000000000000003"),
+        entry.join(format!("{prefix}0")),
+        entry.join(format!("payload/{prefix}1")),
+        entry.join(format!("payload/sub/{prefix}6")),
     ];
     let kept = [
         entry.join("payload/.chan-write-kept"),
-        entry.join("payload/sub/.chan-write-new-1a2b-00000000000000030"),
+        entry.join("payload/.chan-write-1a2b-0000000000000002"),
+        entry.join("payload/sub/.chan-write-new-1a2b-0000000000000003"),
+        entry.join(format!(
+            "payload/sub/{}0000000000000000001.recopy-6",
+            trash::TOMBSTONE_PREFIX
+        )),
     ];
     for path in left.iter().chain(&kept) {
         std::fs::write(path, "torn").unwrap();
     }
+    let folder = entry.join(format!("payload/empty/{prefix}4"));
+    std::fs::create_dir(&folder).unwrap();
 
     let f = f.reopen();
     assert!(intents(&f.trash()).is_empty());
@@ -1789,4 +1798,1415 @@ fn the_replay_removes_what_a_copy_again_left_and_only_that() {
     for path in &kept {
         assert!(path.is_file(), "{} was removed", path.display());
     }
+    assert!(folder.is_dir());
+}
+
+/// An empty trash, a sweep and a listing that look at a delete's entry while
+/// it is being born, before its intent is written, and go on only once the
+/// delete has published its copy and removed its originals: the empty trash
+/// and the sweep read the entry again under the lock of entry births, the
+/// listing reads its intent again after its `meta.json`, each finds the
+/// delete in flight and leaves it, and the delete ends with its one
+/// restorable entry.
+#[cfg(unix)]
+#[test]
+fn a_trash_operation_that_looked_during_a_birth_leaves_the_delete() {
+    use std::sync::mpsc::sync_channel;
+    let wait = Duration::from_secs(30);
+    for operation in ["empty", "sweep", "list"] {
+        let f = Fixture::new();
+        f.write("dir/sub/a", "only copy");
+        let trash_dir = f.trash();
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        // The delete's birth stops right after it made its entry's folder:
+        // its intent not yet written, the lock held.
+        let (born_tx, born) = sync_channel::<()>(0);
+        let (go_tx, go) = sync_channel::<()>(0);
+        let _birthing = trash::birth_waits::after_create(&trash_dir, move || {
+            born_tx.send(()).unwrap();
+            go.recv_timeout(wait).unwrap();
+        });
+        // The trash operation stops after its first look at the entry.
+        let (looked_tx, looked) = sync_channel::<()>(0);
+        let (resume_tx, resume) = sync_channel::<()>(0);
+        let _pausing = trash::birth_waits::after_look(&trash_dir, move || {
+            looked_tx.send(()).unwrap();
+            resume.recv_timeout(wait).unwrap();
+        });
+        std::thread::scope(|scope| {
+            let workspace = &f.workspace;
+            let deleting = scope.spawn(move || {
+                let mut reservation = workspace.reserve_removal("dir").unwrap();
+                let id = reservation.id().to_string();
+                let plan = workspace.plan_removal(&mut reservation, &|| false).unwrap();
+                let staged = workspace
+                    .stage_removal(&plan, reservation, &|| false)
+                    .unwrap();
+                let mut issued = workspace.remove_staged(&plan, staged).unwrap();
+                let check = workspace.verify_removal(&mut issued, &|| false).unwrap();
+                assert_eq!(check.verified, 3, "{check:?}");
+                while workspace.remove_verified(&mut issued, 1).unwrap().remaining > 0 {}
+                (issued, id)
+            });
+            born.recv_timeout(wait).unwrap();
+            let trash_dir = &trash_dir;
+            let operating = scope.spawn(move || match operation {
+                "empty" => trash::purge_all(trash_dir).unwrap().removed,
+                "sweep" => {
+                    trash::sweep_expired(trash_dir, -3_600).unwrap();
+                    0
+                }
+                _ => trash::list(trash_dir).unwrap().len(),
+            });
+            looked.recv_timeout(wait).unwrap();
+            go_tx.send(()).unwrap();
+            let (issued, id) = deleting.join().unwrap();
+            let entry = trash_dir.join(&id);
+            assert!(entry.join(trash::INTENT_FILE).is_file(), "{operation}");
+            assert!(!f.abs("dir").exists(), "{operation}");
+            resume_tx.send(()).unwrap();
+            let answered = operating.join().unwrap();
+
+            assert_eq!(answered, 0, "{operation}: it reached the delete in flight");
+            assert_eq!(
+                std::fs::read(entry.join("payload/sub/a")).ok().as_deref(),
+                Some(&b"only copy"[..]),
+                "{operation}: the only copy is gone"
+            );
+            assert_eq!(
+                f.ws().release_leftovers(issued).unwrap(),
+                RemovalRelease::Complete
+            );
+            f.ws().trash_restore(&id).unwrap();
+            assert_eq!(std::fs::read(f.abs("dir/sub/a")).unwrap(), b"only copy");
+        });
+    }
+}
+
+/// Append `bytes` to the file at `path`, as a program writing to it does.
+fn append(path: &Path, bytes: &str) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes.as_bytes())
+        .unwrap();
+}
+
+/// The seam key of the entry at `below` under the hidden name of the
+/// removal `id` of a source in `dir`.
+fn under_hidden(dir: &str, id: &str, below: &str) -> PathBuf {
+    let hidden = Path::new(dir).join(format!("{}{id}", trash::TOMBSTONE_PREFIX));
+    if below.is_empty() {
+        hidden
+    } else {
+        hidden.join(below)
+    }
+}
+
+/// A restore whose rename back is refused makes the payload again by a
+/// copy: the symlink a symlink, the files and the folders with their
+/// permission bits, a read-only folder filled before it gets its own, and
+/// the payload, read-only folder and all, removed only then.
+#[cfg(unix)]
+#[test]
+fn a_restore_by_copy_brings_back_links_and_modes_before_the_payload_goes() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let f = Fixture::new();
+    f.write("dir/notes/private/x", "stable");
+    f.write("dir/notes/ro/y.md", "kept");
+    f.write("dir/notes/run.sh", "#!/bin/sh\n");
+    symlink("private/x", f.abs("dir/notes/link")).unwrap();
+    set_mode(&f.abs("dir/notes/run.sh"), 0o755);
+    set_mode(&f.abs("dir/notes/private"), 0o700);
+    set_mode(&f.abs("dir/notes/ro"), 0o555);
+    let (issued, id) = f.publish("dir/notes");
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::KeptAs("dir/notes copy".into())
+    );
+    let entry = f.trash().join(&id);
+    assert!(entry.join("payload/ro/y.md").is_file());
+
+    let forced = trash::restore_copies::force(&f.trash());
+    let restored = f.ws().trash_restore(&id);
+    drop(forced);
+    let link = std::fs::read_link(f.abs("dir/notes/link")).ok();
+    let modes = (
+        mode(&f.abs("dir/notes/private")),
+        mode(&f.abs("dir/notes/ro")),
+        mode(&f.abs("dir/notes/run.sh")),
+    );
+    for folder in ["dir/notes/ro", "dir/notes copy/ro"] {
+        set_mode(&f.abs(folder), 0o755);
+    }
+    restored.unwrap();
+    assert_eq!(
+        link.map(PathBuf::into_os_string),
+        Some("private/x".into()),
+        "the symlink did not come back as one"
+    );
+    assert_eq!(modes, (0o700, 0o555, 0o755));
+    assert_eq!(
+        std::fs::read(f.abs("dir/notes/private/x")).unwrap(),
+        b"stable"
+    );
+    assert_eq!(std::fs::read(f.abs("dir/notes/ro/y.md")).unwrap(), b"kept");
+    assert!(
+        !entry.join("payload").exists(),
+        "the payload outlived its restore"
+    );
+}
+
+/// A restore by copy that meets an entry it cannot make again, a FIFO,
+/// answers the error and keeps the trash entry whole and listed. What it
+/// made before it stopped stays at the path, so the next restore finds the
+/// path taken; with that moved away, the entry restores whole by a rename.
+#[cfg(unix)]
+#[test]
+fn a_restore_by_copy_that_meets_a_fifo_keeps_the_entry_whole() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let f = Fixture::plain();
+    f.write("dir/notes/a.md", "alpha");
+    let fifo = std::ffi::CString::new(
+        f.abs("dir/notes/pipe")
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .unwrap();
+    // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    let (reservation, plan) = f.reserve_and_plan("dir/notes");
+    let issued = f.ws().remove_planned(&plan, reservation).unwrap();
+    let id = issued.trash_id().to_string();
+    let payload = f.trash().join(&id).join("payload");
+    let held = files_below(&payload);
+    assert_eq!(held.len(), 2);
+
+    let forced = trash::restore_copies::force(&f.trash());
+    let refused = f.ws().trash_restore(&id);
+    assert!(matches!(refused, Err(ChanError::Io(_))), "{refused:?}");
+    assert_eq!(files_below(&payload), held, "the payload lost an entry");
+    assert_eq!(f.listed(&id).original_path, "dir/notes");
+    assert!(f.abs("dir/notes").is_dir());
+    let again = f.ws().trash_restore(&id);
+    assert!(
+        matches!(again, Err(ChanError::TrashOccupied(_))),
+        "{again:?}"
+    );
+    drop(forced);
+
+    std::fs::remove_dir_all(f.abs("dir/notes")).unwrap();
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(std::fs::read(f.abs("dir/notes/a.md")).unwrap(), b"alpha");
+    assert!(std::fs::symlink_metadata(f.abs("dir/notes/pipe"))
+        .unwrap()
+        .file_type()
+        .is_fifo());
+}
+
+/// A process that dies between a file's move aside and its unlink leaves
+/// the file under the removal's private name, which the replay finds by the
+/// manifest and judges as it judges any original: the file the copy was
+/// made of is unlinked, alone in its folder or a folder's child, and the
+/// delete ends complete; another program's file is given the name back and
+/// ends visible. Nothing stays under a private name.
+#[test]
+fn an_entry_a_dead_removal_left_aside_is_settled_at_the_next_open() {
+    let aside_of = |id: &str| format!("{}{id}.aside-", trash::TOMBSTONE_PREFIX);
+    let killed = |f: &Fixture, issued: &mut RemovalIssued| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.remove_all(issued, 1);
+        }))
+        .is_err()
+    };
+
+    // A file removed alone.
+    let f = Fixture::new();
+    f.write("dir/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/a.md");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 1, "{check:?}");
+    let _kill = seams::at(&under_hidden("dir", &id, ""), seams::Point::Aside, |_| {
+        panic!("killed between the move aside and the unlink")
+    });
+    assert!(killed(&f, &mut issued), "the removal ran past its kill");
+    assert_eq!(names_in(&f.abs("dir")), [format!("{}0", aside_of(&id))]);
+    drop(issued);
+    let f = f.reopen();
+    assert!(names_in(&f.abs("dir")).is_empty());
+    assert!(intents(&f.trash()).is_empty());
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+
+    // A file of a folder.
+    let f = Fixture::new();
+    let before = f.seed_folder("dir/notes");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 7, "{check:?}");
+    let _kill = seams::at(
+        &under_hidden("dir", &id, "sub/b.md"),
+        seams::Point::Aside,
+        |_| panic!("killed between the move aside and the unlink"),
+    );
+    assert!(killed(&f, &mut issued), "the removal ran past its kill");
+    let left = names_in(&f.tombstone("dir", &id).join("sub"));
+    assert!(
+        matches!(left.as_slice(), [name] if name.starts_with(&aside_of(&id))),
+        "{left:?}"
+    );
+    drop(issued);
+    let f = f.reopen();
+    assert!(names_in(&f.abs("dir")).is_empty());
+    assert!(intents(&f.trash()).is_empty());
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(files_below(&f.abs("dir/notes")), before);
+
+    // Another program's file, renamed onto the name after the removal's
+    // look, taken aside in the file's place.
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    f.write("dir/notes/b.md", "bravo");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 3, "{check:?}");
+    let key = under_hidden("dir", &id, "a.md");
+    let _swap = seams::at(&key, seams::Point::Unlinking, {
+        let hidden = f.tombstone("dir", &id);
+        move |_| {
+            std::fs::write(hidden.join("other"), "another program's").unwrap();
+            std::fs::rename(hidden.join("other"), hidden.join("a.md")).unwrap();
+        }
+    });
+    let _kill = seams::at(&key, seams::Point::Aside, |_| {
+        panic!("killed between the move aside and the unlink")
+    });
+    assert!(killed(&f, &mut issued), "the removal ran past its kill");
+    drop(issued);
+    let f = f.reopen();
+    assert_eq!(names_in(&f.abs("dir")), ["notes copy"]);
+    assert_eq!(
+        files_below(&f.abs("dir/notes copy")),
+        BTreeMap::from([("a.md".to_string(), b"another program's".to_vec())])
+    );
+    assert!(intents(&f.trash()).is_empty());
+    assert_eq!(
+        std::fs::read(f.trash().join(&id).join("payload/a.md")).unwrap(),
+        b"alpha"
+    );
+
+    // A symlink of a folder.
+    #[cfg(unix)]
+    {
+        let f = Fixture::new();
+        f.write("dir/notes/x", "ordinary file");
+        std::os::unix::fs::symlink("x", f.abs("dir/notes/link")).unwrap();
+        let (mut issued, id) = f.publish("dir/notes");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 3, "{check:?}");
+        let _kill = seams::at(
+            &under_hidden("dir", &id, "link"),
+            seams::Point::Aside,
+            |_| panic!("killed between the move aside and the unlink"),
+        );
+        assert!(killed(&f, &mut issued), "the removal ran past its kill");
+        drop(issued);
+        let f = f.reopen();
+        assert!(names_in(&f.abs("dir")).is_empty());
+        assert!(intents(&f.trash()).is_empty());
+        f.ws().trash_restore(&id).unwrap();
+        assert_eq!(
+            std::fs::read_link(f.abs("dir/notes/link"))
+                .unwrap()
+                .into_os_string(),
+            "x"
+        );
+    }
+}
+
+/// A file removed alone that a dead removal left under its private name,
+/// replayed with a `staged.json` that does not read: nothing says what the
+/// name holds, so it is made visible beside the source's name, never under
+/// it, and the copy stays restorable.
+#[test]
+fn the_replay_with_an_unreadable_manifest_makes_a_file_left_aside_visible() {
+    let f = Fixture::new();
+    f.write("dir/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/a.md");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 1, "{check:?}");
+    let _kill = seams::at(&under_hidden("dir", &id, ""), seams::Point::Aside, |_| {
+        panic!("killed between the move aside and the unlink")
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.remove_all(&mut issued, 1);
+    }));
+    assert!(killed.is_err(), "the removal ran past its kill");
+    drop(issued);
+    std::fs::write(f.trash().join(&id).join(trash::STAGED_FILE), "{not json").unwrap();
+
+    let f = f.reopen();
+    assert_eq!(names_in(&f.abs("dir")), ["a copy.md"]);
+    assert_eq!(std::fs::read(f.abs("dir/a copy.md")).unwrap(), b"alpha");
+    assert!(intents(&f.trash()).is_empty());
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+}
+
+/// What another program puts at a verified link's name between the
+/// removal's look and its unlink in
+/// [`a_link_is_unlinked_only_while_it_is_the_link_looked_at`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum OntoLink {
+    File,
+    LinkElsewhere,
+    LinkToTheSame,
+}
+
+/// A symlink is removed as a file is: looked at, taken to its private name
+/// and unlinked there only while it is that same symlink with that target.
+/// A file, a link to another target, or another link to the same target
+/// renamed onto its name after the look goes back to the name and is left;
+/// and a link whose target changed since its check fails the look, so it is
+/// never taken aside.
+#[cfg(unix)]
+#[test]
+fn a_link_is_unlinked_only_while_it_is_the_link_looked_at() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::AtomicBool;
+    let linked = |f: &Fixture| {
+        f.write("dir/notes/x", "ordinary file");
+        symlink("x", f.abs("dir/notes/link")).unwrap();
+        let (mut issued, id) = f.publish("dir/notes");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 3, "{check:?}");
+        (issued, id)
+    };
+    for onto in [
+        OntoLink::File,
+        OntoLink::LinkElsewhere,
+        OntoLink::LinkToTheSame,
+    ] {
+        let f = Fixture::new();
+        let (mut issued, id) = linked(&f);
+        let hidden = f.tombstone("dir", &id);
+        let _seam = seams::at(
+            &under_hidden("dir", &id, "link"),
+            seams::Point::Unlinking,
+            {
+                let hidden = hidden.clone();
+                move |_| {
+                    let other = hidden.join("other");
+                    match onto {
+                        OntoLink::File => std::fs::write(&other, "a file"),
+                        OntoLink::LinkElsewhere => symlink("y", &other),
+                        OntoLink::LinkToTheSame => symlink("x", &other),
+                    }
+                    .unwrap();
+                    std::fs::rename(&other, hidden.join("link")).unwrap();
+                }
+            },
+        );
+        f.remove_all(&mut issued, usize::MAX);
+        assert_eq!(names_in(&hidden), ["link"], "{onto:?}");
+        let link = hidden.join("link");
+        match onto {
+            OntoLink::File => assert_eq!(std::fs::read(&link).unwrap(), b"a file"),
+            OntoLink::LinkElsewhere => {
+                assert_eq!(std::fs::read_link(&link).unwrap().into_os_string(), "y");
+            }
+            OntoLink::LinkToTheSame => {
+                assert_eq!(std::fs::read_link(&link).unwrap().into_os_string(), "x");
+            }
+        }
+        assert_eq!(
+            f.ws().release_leftovers(issued).unwrap(),
+            RemovalRelease::KeptAs("dir/notes copy".into()),
+            "{onto:?}"
+        );
+    }
+
+    let f = Fixture::new();
+    let (mut issued, id) = linked(&f);
+    let link = f.tombstone("dir", &id).join("link");
+    std::fs::remove_file(&link).unwrap();
+    symlink("y", &link).unwrap();
+    let taken = Arc::new(AtomicBool::new(false));
+    let _seam = seams::at(
+        &under_hidden("dir", &id, "link"),
+        seams::Point::Unlinking,
+        {
+            let taken = Arc::clone(&taken);
+            move |_| taken.store(true, Ordering::SeqCst)
+        },
+    );
+    f.remove_all(&mut issued, usize::MAX);
+    assert!(
+        !taken.load(Ordering::SeqCst),
+        "a link that failed its look was taken aside"
+    );
+    assert_eq!(std::fs::read_link(&link).unwrap().into_os_string(), "y");
+}
+
+/// A verified file written between the removal's look at its name and its
+/// unlink is the same file with another length: under its private name it
+/// is not the file looked at, so it goes back to its name and is left.
+#[test]
+fn a_file_written_between_its_look_and_its_unlink_is_put_back() {
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 2, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let _seam = seams::at(
+        &under_hidden("dir", &id, "a.md"),
+        seams::Point::Unlinking,
+        {
+            let file = hidden.join("a.md");
+            move |_| append(&file, ", written")
+        },
+    );
+    f.remove_all(&mut issued, usize::MAX);
+    assert_eq!(names_in(&hidden), ["a.md"]);
+    assert_eq!(
+        std::fs::read(hidden.join("a.md")).unwrap(),
+        b"alpha, written"
+    );
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::KeptAs("dir/notes copy".into())
+    );
+}
+
+/// A file that grows while it is staged is copied to the length its handle
+/// had before its first byte, and marked drifted: what it gained is not
+/// read.
+#[test]
+fn a_file_that_grows_while_it_is_staged_is_copied_to_the_length_it_had() {
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let source = f.abs("dir/notes/a.md");
+    let _seam = seams::at(&source, seams::Point::Reading, {
+        let source = source.clone();
+        move |_| append(&source, ", and more, written while it is read")
+    });
+    let (_plan, staged) = f.stage("dir/notes");
+    let id = staged.trash_id().to_string();
+    assert_eq!(staged.size(), 5);
+    assert_eq!(
+        std::fs::read(f.staging().join(&id).join("payload/a.md")).unwrap(),
+        b"alpha"
+    );
+    let json = staged_json(&f.trash().join(&id));
+    let drifted: Vec<&str> = json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["drifted"] == true)
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(drifted, ["a.md"]);
+    f.ws().discard_staged(staged).unwrap();
+}
+
+/// A cancel that comes while a staged file is read back cancels the stage,
+/// which leaves no stage and no entry, with the source as it was.
+#[test]
+fn a_cancel_while_a_copy_is_read_back_cancels_the_stage() {
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    f.write("dir/a.md", "alpha");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _seam = seams::at(&f.abs("dir/a.md"), seams::Point::Readback, {
+        let cancel = Arc::clone(&cancel);
+        move |_| cancel.store(true, Ordering::SeqCst)
+    });
+    let (reservation, plan) = f.reserve_and_plan("dir/a.md");
+    let id = reservation.id().to_string();
+    let staged = f
+        .ws()
+        .stage_removal(&plan, reservation, &|| cancel.load(Ordering::SeqCst));
+    assert!(
+        matches!(staged, Err(ChanError::Cancelled)),
+        "the read back ran to its end: {staged:?}"
+    );
+    assert!(!f.staging().join(&id).exists());
+    assert!(entry_dirs(&f.trash()).is_empty());
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+}
+
+/// A cancel that comes in the check after a copy again took its copy's
+/// place answers `Cancelled`, not a file that differs: the next check
+/// verifies the file against its copy again, and the removal completes.
+#[test]
+fn a_cancel_in_the_check_after_a_copy_again_is_a_cancel_not_a_difference() {
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let original = f.tombstone("dir", &id).join("a.md");
+    std::fs::write(&original, "alpha, written").unwrap();
+    backdate(&original);
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.drifted, 1, "{check:?}");
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _seam = seams::at(&under_hidden("dir", &id, "a.md"), seams::Point::Hashed, {
+        let cancel = Arc::clone(&cancel);
+        move |_| cancel.store(true, Ordering::SeqCst)
+    });
+    let cancelled = f
+        .ws()
+        .recopy_drifted(&mut issued, &|| cancel.load(Ordering::SeqCst));
+    assert!(
+        matches!(cancelled, Err(ChanError::Cancelled)),
+        "{cancelled:?}"
+    );
+    assert_eq!(
+        std::fs::read(f.trash().join(&id).join("payload/a.md")).unwrap(),
+        b"alpha, written"
+    );
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(
+        (check.verified, check.drifted, check.uncertain),
+        (2, 0, 0),
+        "{check:?}"
+    );
+    f.remove_all(&mut issued, usize::MAX);
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::Complete
+    );
+}
+
+/// A check only reads the original. A file an interrupted removal left
+/// under its private name stays there through the check, which proves it
+/// there, counts its entry as one still to settle and its name as no extra
+/// entry; the next removal settles it by its unlink, for one operation.
+#[test]
+fn a_check_leaves_a_file_under_its_private_name_for_the_next_removal() {
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    f.write("dir/notes/b.md", "bravo");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 3, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let _kill = seams::at(
+        &under_hidden("dir", &id, "a.md"),
+        seams::Point::Aside,
+        |_| panic!("interrupted between the move aside and the unlink"),
+    );
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.ws().remove_verified(&mut issued, 1).is_ok()
+    }));
+    assert!(interrupted.is_err(), "the batch ran to its end");
+    let aside = format!("{}{id}.aside-1", trash::TOMBSTONE_PREFIX);
+    let left = [aside.as_str(), "b.md"];
+    assert_eq!(names_in(&hidden), left);
+
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(names_in(&hidden), left, "the check wrote in the original");
+    assert_eq!(
+        check,
+        RemovalCheck {
+            verified: 3,
+            drifted: 0,
+            uncertain: 0,
+            extra: 0
+        }
+    );
+    assert_eq!(
+        f.ws().remove_verified(&mut issued, 1).unwrap(),
+        RemovalProgress {
+            removed: 1,
+            remaining: 2
+        }
+    );
+    assert_eq!(names_in(&hidden), ["b.md"]);
+    f.remove_all(&mut issued, usize::MAX);
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::Complete
+    );
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(std::fs::read(f.abs("dir/notes/a.md")).unwrap(), b"alpha");
+}
+
+/// An entry the check proved under its private name is unlinked by the
+/// next removal only while it is still what the check saw there: a file
+/// written since, or another link to the same target put there since, is
+/// given the entry's name back and left.
+#[test]
+fn an_entry_proven_aside_and_changed_since_is_given_its_name_back() {
+    let killed_at_aside = |f: &Fixture, leaf: &str| {
+        let (mut issued, id) = f.publish("dir/notes");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 2, "{check:?}");
+        let _kill = seams::at(&under_hidden("dir", &id, leaf), seams::Point::Aside, |_| {
+            panic!("interrupted between the move aside and the unlink")
+        });
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.ws().remove_verified(&mut issued, 1).is_ok()
+        }));
+        assert!(interrupted.is_err(), "the batch ran to its end");
+        f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        let hidden = f.tombstone("dir", &id);
+        let aside = hidden.join(format!("{}{id}.aside-1", trash::TOMBSTONE_PREFIX));
+        (issued, hidden, aside)
+    };
+
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, hidden, aside) = killed_at_aside(&f, "a.md");
+    append(&aside, ", written");
+    assert_eq!(
+        f.ws().remove_verified(&mut issued, 1).unwrap(),
+        RemovalProgress {
+            removed: 0,
+            remaining: 1
+        }
+    );
+    assert_eq!(names_in(&hidden), ["a.md"]);
+    assert_eq!(
+        std::fs::read(hidden.join("a.md")).unwrap(),
+        b"alpha, written"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        std::fs::create_dir_all(f.abs("dir/notes")).unwrap();
+        symlink("x", f.abs("dir/notes/link")).unwrap();
+        let (mut issued, hidden, aside) = killed_at_aside(&f, "link");
+        symlink("x", hidden.join("other")).unwrap();
+        std::fs::rename(hidden.join("other"), &aside).unwrap();
+        assert_eq!(
+            f.ws().remove_verified(&mut issued, 1).unwrap(),
+            RemovalProgress {
+                removed: 0,
+                remaining: 1
+            }
+        );
+        assert_eq!(names_in(&hidden), ["link"]);
+    }
+}
+
+/// Remove `dir/notes/a.md`, verified, on a filesystem without a no-replace
+/// rename, with the file written between the removal's look and its move
+/// aside and the link that gives it its name back refused: the batch fails with the file left
+/// under its private name. Answers the removal and its trash id.
+#[cfg(unix)]
+fn failed_with_a_file_left_aside(f: &Fixture) -> (RemovalIssued, String) {
+    use crate::no_replace::hooks::{self, Arm, Point};
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 2, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let _written = seams::at(
+        &under_hidden("dir", &id, "a.md"),
+        seams::Point::Unlinking,
+        {
+            let file = hidden.join("a.md");
+            move |_| append(&file, ", written")
+        },
+    );
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::Link, || {
+        Err(std::io::Error::other("the name cannot be taken back"))
+    });
+    let failed = f.ws().remove_verified(&mut issued, 1);
+    drop(arm);
+    assert!(matches!(failed, Err(ChanError::Io(_))), "{failed:?}");
+    assert_eq!(
+        names_in(&hidden),
+        [format!("{}{id}.aside-1", trash::TOMBSTONE_PREFIX)]
+    );
+    (issued, id)
+}
+
+/// A file a failed batch left under its private name, which is not the file
+/// verified any more: the check leaves it there and writes nothing, and the
+/// next removal gives it its name back, for one operation, where the check
+/// after that finds it drifted.
+#[cfg(unix)]
+#[test]
+fn a_file_a_failed_batch_left_aside_is_given_its_name_back_by_the_next_removal() {
+    let f = Fixture::new();
+    let (mut issued, id) = failed_with_a_file_left_aside(&f);
+    let hidden = f.tombstone("dir", &id);
+    let left = names_in(&hidden);
+
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(names_in(&hidden), left, "the check wrote in the original");
+    assert_eq!(
+        check,
+        RemovalCheck {
+            verified: 2,
+            drifted: 0,
+            uncertain: 0,
+            extra: 0
+        }
+    );
+    assert_eq!(
+        f.ws().remove_verified(&mut issued, 1).unwrap(),
+        RemovalProgress {
+            removed: 0,
+            remaining: 1
+        }
+    );
+    assert_eq!(names_in(&hidden), ["a.md"]);
+    assert_eq!(
+        std::fs::read(hidden.join("a.md")).unwrap(),
+        b"alpha, written"
+    );
+    backdate(&hidden.join("a.md"));
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!((check.verified, check.drifted), (1, 1), "{check:?}");
+}
+
+/// A release settles what waits under a private name before it answers, as
+/// a removal would, so nothing kept keeps such a name: a file a failed
+/// batch left there, which no check has seen since, goes back to its name
+/// in what is kept.
+#[cfg(unix)]
+#[test]
+fn a_release_gives_a_file_a_failed_batch_left_aside_its_name_back() {
+    let f = Fixture::new();
+    let (issued, _id) = failed_with_a_file_left_aside(&f);
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::KeptAs("dir/notes copy".into())
+    );
+    assert_eq!(
+        files_below(&f.abs("dir/notes copy")),
+        BTreeMap::from([("a.md".to_string(), b"alpha, written".to_vec())])
+    );
+}
+
+/// A release never answers complete while the file removed alone waits
+/// under its private name beside the hidden one. One no check has seen
+/// there is made visible beside the source's name; one the last check
+/// proved to be the file copied is unlinked, and the removal is complete.
+#[test]
+fn a_release_settles_a_file_removed_alone_that_waits_under_its_private_name() {
+    for checked in [false, true] {
+        let f = Fixture::new();
+        f.write("dir/a.md", "alpha");
+        let (mut issued, id) = f.publish("dir/a.md");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 1, "{check:?}");
+        let _kill = seams::at(&under_hidden("dir", &id, ""), seams::Point::Aside, |_| {
+            panic!("interrupted between the move aside and the unlink")
+        });
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.ws().remove_verified(&mut issued, 1).is_ok()
+        }));
+        assert!(interrupted.is_err(), "the batch ran to its end");
+        let left = [format!("{}{id}.aside-0", trash::TOMBSTONE_PREFIX)];
+        assert_eq!(names_in(&f.abs("dir")), left);
+
+        if checked {
+            f.ws().verify_removal(&mut issued, &|| false).unwrap();
+            assert_eq!(names_in(&f.abs("dir")), left, "the check wrote beside it");
+        }
+        let release = f.ws().release_leftovers(issued).unwrap();
+        if checked {
+            assert_eq!(release, RemovalRelease::Complete);
+            assert!(names_in(&f.abs("dir")).is_empty());
+        } else {
+            assert_eq!(release, RemovalRelease::KeptAs("dir/a copy.md".into()));
+            assert_eq!(names_in(&f.abs("dir")), ["a copy.md"]);
+            assert_eq!(std::fs::read(f.abs("dir/a copy.md")).unwrap(), b"alpha");
+        }
+        assert!(intents(&f.trash()).is_empty(), "checked {checked}");
+        f.ws().trash_restore(&id).unwrap();
+        assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+    }
+}
+
+/// Another file renamed onto a copied file's name between the check's look
+/// at the name and its open there is not the file copied: the handle
+/// decides, the file is uncertain, never drifted, and no copy again puts its
+/// bytes over the copy.
+#[test]
+fn another_file_opened_at_a_looked_at_name_is_uncertain_not_drifted() {
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let hidden = f.tombstone("dir", &id);
+    let _seam = seams::at(&under_hidden("dir", &id, "a.md"), seams::Point::Looked, {
+        let hidden = hidden.clone();
+        move |_| {
+            std::fs::write(hidden.join("other"), "another program's").unwrap();
+            backdate(&hidden.join("other"));
+            std::fs::rename(hidden.join("other"), hidden.join("a.md")).unwrap();
+        }
+    });
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(
+        (check.verified, check.drifted, check.uncertain),
+        (1, 0, 1),
+        "{check:?}"
+    );
+    let check = f.ws().recopy_drifted(&mut issued, &|| false).unwrap();
+    assert_eq!(check.uncertain, 1, "{check:?}");
+    assert_eq!(
+        std::fs::read(f.trash().join(&id).join("payload/a.md")).unwrap(),
+        b"alpha"
+    );
+}
+
+/// A private name already taken, by what an earlier removal left there or
+/// by anything else, refuses the move aside: the entry stays at its name,
+/// the batch goes on, and the next check counts what has the private name
+/// as an entry to settle, which the next removal gives a name beside the
+/// entry's, the entry's own being taken.
+#[test]
+fn a_private_name_already_taken_keeps_the_entry_at_its_name() {
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 2, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let aside = format!("{}{id}.aside-1", trash::TOMBSTONE_PREFIX);
+    std::fs::write(hidden.join(&aside), "left there").unwrap();
+
+    f.remove_all(&mut issued, usize::MAX);
+    assert_eq!(names_in(&hidden), [aside.as_str(), "a.md"]);
+    assert_eq!(std::fs::read(hidden.join("a.md")).unwrap(), b"alpha");
+
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!((check.verified, check.extra), (2, 0), "{check:?}");
+    assert_eq!(
+        f.ws().remove_verified(&mut issued, 1).unwrap(),
+        RemovalProgress {
+            removed: 0,
+            remaining: 1
+        }
+    );
+    assert_eq!(names_in(&hidden), ["a copy.md", "a.md"]);
+    assert_eq!(
+        std::fs::read(hidden.join("a copy.md")).unwrap(),
+        b"left there"
+    );
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!((check.verified, check.extra), (2, 1), "{check:?}");
+}
+
+/// A file's way back from its entry to its name, on a filesystem without a
+/// no-replace rename, killed between its link and its unlink: the file is at
+/// its name and still the entry's payload, under no private name. The next
+/// open finds the payload to be a second name of the file at its name,
+/// removes it, and discards the entry: the delete was refused, and the file
+/// is where the refusal put it.
+#[cfg(unix)]
+#[test]
+fn a_move_back_killed_between_its_link_and_its_unlink_is_finished_at_the_next_open() {
+    use crate::no_replace::hooks::{self, Arm, Point};
+    let f = Fixture::plain();
+    f.write("dir/a.md", "alpha");
+    let (reservation, plan) = f.reserve_and_plan("dir/a.md");
+    let id = reservation.id().to_string();
+    let entry = f.trash().join(&id);
+    trash::inject_test_meta_write_failure(&f.trash(), None);
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::MoveLinked, || {
+        panic!("killed with the file under both names")
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.ws().remove_planned(&plan, reservation).is_ok()
+    }));
+    drop(arm);
+    assert!(killed.is_err(), "the move back ran to its end");
+    assert_eq!(std::fs::read(entry.join("payload")).unwrap(), b"alpha");
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+
+    let f = f.reopen();
+    assert_eq!(names_in(&f.abs("dir")), ["a.md"]);
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+    assert!(!entry.exists(), "{:?}", names_in(&entry));
+    assert!(f.ws().trash_list().unwrap().is_empty());
+}
+
+/// A release killed between the link that gives a lone file's remainder its
+/// visible name and the removal of its hidden name leaves both names and
+/// the intent; the next open finds the visible name to be the very file,
+/// removes the hidden name, and makes no third name.
+#[cfg(unix)]
+#[test]
+fn a_release_killed_between_its_link_and_its_unlink_is_finished_at_the_next_open() {
+    use crate::no_replace::hooks::{self, Arm, Point};
+    let f = Fixture::new();
+    f.write("dir/a.md", "copied");
+    let (issued, id) = f.publish("dir/a.md");
+    let hidden = f.tombstone("dir", &id);
+    std::fs::write(&hidden, "newer bytes").unwrap();
+    backdate(&hidden);
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::MoveLinked, || {
+        panic!("killed with the remainder under both names")
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.ws().release_leftovers(issued).is_ok()
+    }));
+    drop(arm);
+    assert!(killed.is_err(), "the release ran to its end");
+    assert_eq!(names_in(&f.abs("dir")).len(), 2);
+    assert_eq!(intents(&f.trash()).len(), 1);
+
+    let f = f.reopen();
+    assert_eq!(names_in(&f.abs("dir")), ["a copy.md"]);
+    assert_eq!(
+        std::fs::read(f.abs("dir/a copy.md")).unwrap(),
+        b"newer bytes"
+    );
+    assert!(intents(&f.trash()).is_empty());
+    f.ws().trash_restore(&id).unwrap();
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"copied");
+}
+
+/// A delete killed with its file under the hidden name, whose put back at
+/// the next replay is killed again between its link and its unlink: both
+/// names hold the file and the intent is kept, and the open after that
+/// removes the hidden name and discards the entry and its stage.
+#[cfg(unix)]
+#[test]
+fn a_put_back_killed_between_its_link_and_its_unlink_is_finished_by_the_next_replay() {
+    use crate::no_replace::hooks::{self, Arm, Point};
+    let f = Fixture::new();
+    f.write("dir/a.md", "alpha");
+    let (plan, staged) = f.stage("dir/a.md");
+    let id = staged.trash_id().to_string();
+    let _kill = removal_hooks::at(&f.abs("dir/a.md"), Step::Tombstoned, || {
+        panic!("killed at the hidden name")
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f.ws().remove_staged(&plan, staged).is_ok()
+    }));
+    assert!(killed.is_err(), "the removal ran past its kill");
+
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::MoveLinked, || {
+        panic!("killed with the file under both names")
+    });
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        trash::replay_intents(&f.trash(), &f.staging(), &f.workspace.fs).len()
+    }));
+    drop(arm);
+    assert!(killed.is_err(), "the put back ran to its end");
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+    assert_eq!(hidden_names(&f.abs("dir")).len(), 1);
+    assert_eq!(intents(&f.trash()).len(), 1);
+
+    let f = f.reopen();
+    assert_eq!(names_in(&f.abs("dir")), ["a.md"]);
+    assert_eq!(std::fs::read(f.abs("dir/a.md")).unwrap(), b"alpha");
+    assert!(entry_dirs(&f.trash()).is_empty());
+    assert!(!f.staging().join(&id).exists());
+}
+
+/// On a filesystem without a no-replace rename a symlink goes back to its
+/// name by a link of the symlink itself, and where nothing links at all, by
+/// a look and a plain rename, so it is never kept under its private name
+/// for want of a way back.
+#[cfg(unix)]
+#[test]
+fn a_symlink_goes_back_by_its_own_link_or_by_a_plain_rename() {
+    use crate::no_replace::hooks::{self, Arm};
+    use std::os::unix::fs::symlink;
+    for arm in [Arm::Link, Arm::Copy] {
+        let f = Fixture::new();
+        f.write("dir/notes/x", "ordinary file");
+        symlink("x", f.abs("dir/notes/link")).unwrap();
+        let (mut issued, id) = f.publish("dir/notes");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 3, "{check:?}");
+        let hidden = f.tombstone("dir", &id);
+        let _swap = seams::at(
+            &under_hidden("dir", &id, "link"),
+            seams::Point::Unlinking,
+            {
+                let hidden = hidden.clone();
+                move |_| {
+                    symlink("y", hidden.join("other")).unwrap();
+                    std::fs::rename(hidden.join("other"), hidden.join("link")).unwrap();
+                }
+            },
+        );
+        let forced = hooks::force(arm);
+        let batch = f.ws().remove_verified(&mut issued, 2);
+        drop(forced);
+        assert_eq!(batch.map(|batch| batch.removed).ok(), Some(0), "{arm:?}");
+        assert_eq!(names_in(&hidden), ["link", "x"], "{arm:?}");
+        assert_eq!(
+            std::fs::read_link(hidden.join("link"))
+                .unwrap()
+                .into_os_string(),
+            "y",
+            "{arm:?}"
+        );
+    }
+}
+
+/// A replay that cannot give an entry left under its private name its name
+/// back ends there, with the intent kept and the original still hidden,
+/// rather than make the rest visible with that entry hidden inside it; the
+/// next open settles it.
+#[cfg(unix)]
+#[test]
+fn a_replay_that_cannot_settle_an_entry_left_aside_keeps_the_intent() {
+    use crate::no_replace::hooks::{self, Arm, Point};
+    let f = Fixture::new();
+    let (issued, _id) = failed_with_a_file_left_aside(&f);
+    drop(issued);
+    let arm = hooks::force(Arm::Link);
+    hooks::at(Point::Link, || {
+        Err(std::io::Error::other("the name cannot be taken back"))
+    });
+    trash::replay_intents(&f.trash(), &f.staging(), &f.workspace.fs);
+    drop(arm);
+    assert_eq!(intents(&f.trash()).len(), 1, "the replay ended the delete");
+    assert_eq!(hidden_names(&f.abs("dir")).len(), 1);
+
+    let f = f.reopen();
+    assert!(intents(&f.trash()).is_empty());
+    assert_eq!(names_in(&f.abs("dir")), ["notes copy"]);
+    assert_eq!(
+        files_below(&f.abs("dir/notes copy")),
+        BTreeMap::from([("a.md".to_string(), b"alpha, written".to_vec())])
+    );
+}
+
+/// An unlink refused once the file is under its private name leaves it
+/// there, recorded: the release that follows gives it its name back before
+/// it makes the rest visible, so no file stays hidden with no intent left to
+/// name it.
+#[cfg(unix)]
+#[test]
+fn a_file_whose_unlink_is_refused_under_its_private_name_is_settled_by_the_release() {
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    f.seed_folder("dir/notes");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 7, "{check:?}");
+    let sub = f.tombstone("dir", &id).join("sub");
+    let _refuse = seams::at(
+        &under_hidden("dir", &id, "sub/b.md"),
+        seams::Point::Aside,
+        {
+            let sub = sub.clone();
+            move |_| set_mode(&sub, 0o555)
+        },
+    );
+    let batch = f.ws().remove_verified(&mut issued, usize::MAX);
+    set_mode(&sub, 0o755);
+    assert!(batch.is_err(), "the unlink was not refused: {batch:?}");
+    let left = names_in(&sub);
+    assert!(
+        matches!(left.as_slice(), [name] if name.contains(".aside-")),
+        "{left:?}"
+    );
+
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::KeptAs("dir/notes copy".into())
+    );
+    assert_eq!(names_in(&f.abs("dir/notes copy/sub")), ["b.md"]);
+    assert_eq!(
+        std::fs::read(f.abs("dir/notes copy/sub/b.md")).unwrap(),
+        b"bravo!"
+    );
+    assert!(intents(&f.trash()).is_empty());
+}
+
+/// A file removed alone that is not the file verified goes back from its
+/// private name to the hidden name, which only the removal owns. Where
+/// another entry has taken the hidden name meanwhile, it goes beside the
+/// source's name, visible, never beside the hidden name, where nothing
+/// would look for it.
+#[test]
+fn a_lone_file_whose_hidden_name_is_taken_goes_back_beside_its_source() {
+    let f = Fixture::new();
+    f.write("dir/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/a.md");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 1, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let key = under_hidden("dir", &id, "");
+    let _written = seams::at(&key, seams::Point::Unlinking, {
+        let hidden = hidden.clone();
+        move |_| append(&hidden, ", written")
+    });
+    let _taken = seams::at(&key, seams::Point::Aside, {
+        let hidden = hidden.clone();
+        move |_| std::fs::write(&hidden, "another program's").unwrap()
+    });
+    assert_eq!(f.ws().remove_verified(&mut issued, 1).unwrap().removed, 0);
+    let tombstone = format!("{}{id}", trash::TOMBSTONE_PREFIX);
+    assert_eq!(names_in(&f.abs("dir")), [tombstone.as_str(), "a copy.md"]);
+    assert_eq!(
+        std::fs::read(f.abs("dir/a copy.md")).unwrap(),
+        b"alpha, written"
+    );
+
+    assert_eq!(
+        f.ws().release_leftovers(issued).unwrap(),
+        RemovalRelease::KeptAs("dir/a copy 2.md".into())
+    );
+    assert_eq!(names_in(&f.abs("dir")), ["a copy 2.md", "a copy.md"]);
+    assert_eq!(
+        std::fs::read(f.abs("dir/a copy 2.md")).unwrap(),
+        b"another program's"
+    );
+}
+
+/// A file on a filesystem with neither a no-replace rename nor hard links
+/// goes back to its name by a look that finds the name free and a plain
+/// rename.
+#[cfg(unix)]
+#[test]
+fn a_file_goes_back_by_a_plain_rename_where_nothing_links() {
+    use crate::no_replace::hooks::{self, Arm};
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 2, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let _written = seams::at(
+        &under_hidden("dir", &id, "a.md"),
+        seams::Point::Unlinking,
+        {
+            let file = hidden.join("a.md");
+            move |_| append(&file, ", written")
+        },
+    );
+    let arm = hooks::force(Arm::Copy);
+    let batch = f.ws().remove_verified(&mut issued, 2).unwrap();
+    drop(arm);
+    assert_eq!(batch.removed, 0);
+    assert_eq!(names_in(&hidden), ["a.md"]);
+    assert_eq!(
+        std::fs::read(hidden.join("a.md")).unwrap(),
+        b"alpha, written"
+    );
+}
+
+/// The move aside refuses a private name that is taken on a filesystem
+/// without a no-replace rename as well, where it is a look and a plain
+/// rename: what an earlier removal left under the name is not replaced.
+#[cfg(unix)]
+#[test]
+fn a_private_name_taken_is_not_replaced_on_the_fallback() {
+    use crate::no_replace::hooks::{self, Arm};
+    let f = Fixture::new();
+    f.write("dir/notes/a.md", "alpha");
+    let (mut issued, id) = f.publish("dir/notes");
+    let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+    assert_eq!(check.verified, 2, "{check:?}");
+    let hidden = f.tombstone("dir", &id);
+    let aside = format!("{}{id}.aside-1", trash::TOMBSTONE_PREFIX);
+    std::fs::write(hidden.join(&aside), "left there").unwrap();
+    let arm = hooks::force(Arm::Link);
+    f.remove_all(&mut issued, usize::MAX);
+    drop(arm);
+    assert_eq!(names_in(&hidden), [aside.as_str(), "a.md"]);
+    assert_eq!(std::fs::read(hidden.join(&aside)).unwrap(), b"left there");
+    assert_eq!(std::fs::read(hidden.join("a.md")).unwrap(), b"alpha");
+}
+
+/// The judge of a file under its private name reads each of its marks on
+/// its own: a file rewritten in place to the same length, which moves its
+/// modification time alone, and one grown with its modification time set
+/// back, which moves its length alone, both go back to their name.
+#[test]
+fn the_judge_after_the_move_aside_reads_each_mark() {
+    for same_length in [true, false] {
+        let f = Fixture::new();
+        f.write("dir/notes/a.md", "alpha");
+        let (mut issued, id) = f.publish("dir/notes");
+        let check = f.ws().verify_removal(&mut issued, &|| false).unwrap();
+        assert_eq!(check.verified, 2, "{check:?}");
+        let hidden = f.tombstone("dir", &id);
+        let file = hidden.join("a.md");
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let _seam = seams::at(
+            &under_hidden("dir", &id, "a.md"),
+            seams::Point::Unlinking,
+            {
+                let file = file.clone();
+                move |_| {
+                    if same_length {
+                        std::fs::write(&file, "ALPHA").unwrap();
+                    } else {
+                        append(&file, ", more");
+                        set_modified(&file, mtime);
+                    }
+                }
+            },
+        );
+        f.remove_all(&mut issued, usize::MAX);
+        let want: &[u8] = if same_length {
+            b"ALPHA"
+        } else {
+            b"alpha, more"
+        };
+        assert_eq!(names_in(&hidden), ["a.md"], "same length {same_length}");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            want,
+            "same length {same_length}"
+        );
+        assert_eq!(
+            f.ws().release_leftovers(issued).unwrap(),
+            RemovalRelease::KeptAs("dir/notes copy".into())
+        );
+    }
+}
+
+/// A filesystem that takes shorter names than 255 bytes refuses the name
+/// beside the source as too long: the same name is tried again, shorter by
+/// a step each time, until one fits, at the release and at the replay.
+#[test]
+fn a_name_refused_as_too_long_is_tried_again_shorter() {
+    let leaf = "n".repeat(60);
+    let kept = format!("{} copy", "n".repeat(28));
+    for replay in [false, true] {
+        let f = Fixture::new();
+        f.write(&format!("dir/{leaf}/file"), "base");
+        let (issued, id) = f.publish(&format!("dir/{leaf}"));
+        std::fs::write(f.tombstone("dir", &id).join("late"), "late").unwrap();
+        let limit = crate::rooted_fs::name_limits::force(40);
+        let f = if replay {
+            drop(issued);
+            f.reopen()
+        } else {
+            assert_eq!(
+                f.ws().release_leftovers(issued).ok(),
+                Some(RemovalRelease::KeptAs(format!("dir/{kept}")))
+            );
+            f
+        };
+        drop(limit);
+        assert_eq!(
+            names_in(&f.abs("dir")),
+            std::slice::from_ref(&kept),
+            "replay {replay}"
+        );
+        assert_eq!(
+            std::fs::read(f.abs(&format!("dir/{kept}/late"))).unwrap(),
+            b"late",
+            "replay {replay}"
+        );
+    }
+}
+
+/// The sweep reads an entry it means to reclaim under the lock of entry
+/// births, its intent before its `meta.json`: an entry with no `meta.json`
+/// whose delete is in flight is that delete's, however far the delete runs
+/// on while the sweep reads, to its `meta.json` and the unlinks of its
+/// marker and its intent. Read the other way round, the finished entry
+/// would be junk: no `meta.json` when that was read, and no intent after.
+#[test]
+fn a_sweep_that_reads_an_entry_while_its_delete_ends_keeps_the_entry() {
+    use crate::trash::{DeleteIntent, IntentMode};
+    use std::sync::mpsc;
+    let wait = Duration::from_secs(30);
+    let f = Fixture::plain();
+    let trash_dir = f.trash();
+    std::fs::create_dir_all(&trash_dir).unwrap();
+    let (events, event) = mpsc::channel();
+    let (go, gate) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let births = trash::hold_entry_births(&trash_dir);
+        let _listening = trash::birth_waits::listen(&trash_dir, {
+            let events = events.clone();
+            move || {
+                let _ = events.send("waited");
+            }
+        });
+        let (id, entry) = trash::reserve_entry(&trash_dir).unwrap();
+        let sweep = scope.spawn({
+            let (trash_dir, events) = (trash_dir.clone(), events.clone());
+            move || {
+                let swept = trash::sweep_expired(&trash_dir, trash::TRASH_RETENTION_SECS);
+                let _ = events.send("swept");
+                swept
+            }
+        });
+        // The sweep looked without the lock, found no intent, no marker and
+        // no meta.json, and waits for the birth.
+        assert_eq!(event.recv_timeout(wait).unwrap(), "waited");
+        let _pausing = trash::birth_waits::after_look(&trash_dir, {
+            let events = events.clone();
+            move || {
+                let _ = events.send("read no meta.json");
+                let _ = gate.recv_timeout(wait);
+            }
+        });
+        let intent = DeleteIntent::new(&id, "a.md", IntentMode::SameDevice);
+        trash::write_intent(&entry, &intent).unwrap();
+        trash::mark_in_flight(&entry, "a.md").unwrap();
+        drop(births);
+        // The sweep holds the lock. It has either read no meta.json and
+        // stopped there, or found the intent first and passed the entry by.
+        let reached = event.recv_timeout(wait).unwrap();
+        std::fs::write(entry.join(trash::PAYLOAD), "only copy").unwrap();
+        trash::write_meta(&entry, "a.md", 9, false).unwrap();
+        trash::clear_marker(&entry).unwrap();
+        trash::clear_intent(&entry).unwrap();
+        let _ = go.send(());
+        sweep.join().unwrap().unwrap();
+
+        assert_eq!(
+            std::fs::read(entry.join(trash::PAYLOAD)).ok().as_deref(),
+            Some(&b"only copy"[..]),
+            "the sweep removed a just published entry as junk (it {reached})"
+        );
+        assert!(entry.join("meta.json").is_file());
+    });
+}
+
+/// A replay that cannot read every entry of a payload does not write its
+/// size again: the `meta.json` stays as it is and the delete stays in
+/// flight, so a size that was right is never replaced by a part of it.
+#[cfg(unix)]
+#[test]
+fn a_replay_that_cannot_measure_the_payload_keeps_its_meta_and_its_intent() {
+    if is_root() {
+        return;
+    }
+    let f = Fixture::new();
+    f.seed_folder("dir/notes");
+    let (issued, id) = f.publish("dir/notes");
+    drop(issued);
+    let entry = f.trash().join(&id);
+    let meta = std::fs::read(entry.join("meta.json")).unwrap();
+    set_mode(&entry.join("payload/sub"), 0o000);
+
+    let f = f.reopen();
+    let unchanged = std::fs::read(entry.join("meta.json")).unwrap() == meta;
+    let kept = intents(&f.trash()).len();
+    set_mode(&entry.join("payload/sub"), 0o755);
+    assert!(
+        unchanged,
+        "the size was written again from a part of the payload"
+    );
+    assert_eq!(kept, 1, "the delete ended with its payload unmeasured");
+
+    let f = f.reopen();
+    assert!(intents(&f.trash()).is_empty());
+    assert_eq!(f.listed(&id).size, 14);
 }

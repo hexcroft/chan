@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::drafts::PromotionTarget;
 use crate::error::{ChanError, Result};
+use crate::file_identity::{dir_at, file_at, FileId, NodeId};
 use crate::fs_ops::{self, AtomicWriteKind, AtomicWriteSink, PathClass};
 use crate::rooted_fs::{describe_cap_file_kind, ListPolicy, MoveRefused, RootedFs};
 use crate::trash;
@@ -442,7 +443,7 @@ impl MiniWorkspace {
         if dir.symlink_metadata(&to_path).is_ok() {
             return Err(ChanError::PathAlreadyExists(to.to_string()));
         }
-        self.stage_tree_copy(from, to)
+        self.stage_tree_copy(from, to, None)
     }
 
     /// Finder-style collision-free destination name for pasting `name`
@@ -541,26 +542,123 @@ impl MiniWorkspace {
     }
 
     /// Cross-device move fallback; see [`Self::move_plain`]. The source is
-    /// removed only after the destination tree is complete and renamed; a
-    /// source-removal failure keeps BOTH trees and says so. A source tree
-    /// holding an entry with the trash's hidden name is refused before
-    /// anything is copied; see [`Self::refuse_trash_tombstones`].
+    /// removed only after the destination tree is complete and renamed, and
+    /// only what the copy took, as it was when copied
+    /// ([`Self::remove_copied`]): a file changed since, or anything that
+    /// arrived in the source while the copy ran, stays there with the folders
+    /// above it, and the move answers an error saying both trees remain, as
+    /// a source-removal failure does. A source tree holding an entry with the
+    /// trash's hidden name is refused before anything is copied; see
+    /// [`Self::refuse_trash_tombstones`].
     fn move_across_devices(&self, from: &str, to: &str) -> Result<()> {
         // Repeated from `move_plain` rather than assumed from it: this lane
         // is the one that actually recurses, and it is reachable on its own.
         self.fs.ensure_destination_outside_source(from, to)?;
         self.refuse_trash_tombstones(from)?;
-        self.stage_tree_copy(from, to)?;
-        if let Err(error) = self.fs.remove_tree(from) {
-            let message = format!(
-                "cross-device move copied {from} to {to}, but removing the source failed: \
-                 {error}; both source and destination remain"
-            );
-            return Err(if matches!(error, ChanError::NotFound(_)) {
-                ChanError::NotFound(message)
-            } else {
-                ChanError::Io(message)
-            });
+        let mut copied = Vec::new();
+        self.stage_tree_copy(from, to, Some(&mut copied))?;
+        match self.remove_copied(&copied) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ChanError::Io(format!(
+                "cross-device move copied {from} to {to}, but what changed or arrived in the \
+                 source while it was copied stays there; both source and destination remain"
+            ))),
+            Err(error) => {
+                let message = format!(
+                    "cross-device move copied {from} to {to}, but removing the source failed: \
+                     {error}; both source and destination remain"
+                );
+                Err(if matches!(error, ChanError::NotFound(_)) {
+                    ChanError::NotFound(message)
+                } else {
+                    ChanError::Io(message)
+                })
+            }
+        }
+    }
+
+    /// Remove from the source what a cross-device move copied, `copied` in
+    /// the order the copy met it (each folder before what it holds), so the
+    /// deepest go first: a file only while its name holds the file the copy
+    /// looked at, with every mark it had (length, modification and change
+    /// times); a folder by
+    /// `rmdir`, which removes none that still holds anything, only while its
+    /// name holds the folder the copy listed; a writer's temporary the copy
+    /// left out, whole, only while it is what the copy listed. Answers
+    /// whether all of it went: anything else stays, and so does every folder
+    /// above it. An entry gone already is fine. What stays open is the
+    /// window between each look and its removal, two adjacent calls.
+    fn remove_copied(&self, copied: &[Copied]) -> Result<bool> {
+        let mut whole = true;
+        for entry in copied.iter().rev() {
+            let rel_path = self.fs.rel(&entry.rel)?;
+            let (parent, leaf) = match self.fs.removal_parent(&rel_path) {
+                Ok(found) => found,
+                Err(ChanError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let still = match entry.look {
+                Look::File(file) => file_at(&parent, leaf).map(|now| now == Some(file)),
+                Look::Folder(folder) => dir_at(&parent, leaf).map(|now| now == Some(folder)),
+            };
+            let removed = match still {
+                Ok(true) => match entry.look {
+                    Look::File(_) => parent.remove_file(leaf),
+                    Look::Folder(_) if entry.temporary => parent.remove_dir_all(leaf),
+                    Look::Folder(_) => parent.remove_dir(leaf),
+                },
+                Ok(false) => {
+                    whole = false;
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            };
+            match removed {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    whole = false;
+                }
+                Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            }
+        }
+        Ok(whole)
+    }
+
+    /// What the source entry `rel` is now, for [`Copied`]: a regular file
+    /// with its marks, or a folder; `None` for anything else.
+    fn look_copied(&self, rel: &str) -> Result<Option<Look>> {
+        let rel_path = self.fs.rel(rel)?;
+        let (parent, leaf) = self.fs.removal_parent(&rel_path)?;
+        let mapped = |error| fs_ops::map_cap_err(error, &rel_path);
+        if let Some(folder) = dir_at(&parent, leaf).map_err(mapped)? {
+            return Ok(Some(Look::Folder(folder)));
+        }
+        Ok(file_at(&parent, leaf).map_err(mapped)?.map(Look::File))
+    }
+
+    /// Record the source entry `rel` in `copied`, as it is now, before it is
+    /// copied (or, `temporary`, left out as a writer's temporary). Anything
+    /// that is neither a regular file nor a folder, or is gone already, is
+    /// not recorded, so a move leaves it.
+    fn record_copied(
+        &self,
+        copied: Option<&mut Vec<Copied>>,
+        rel: &str,
+        temporary: bool,
+    ) -> Result<()> {
+        let Some(copied) = copied else {
+            return Ok(());
+        };
+        match self.look_copied(rel) {
+            Ok(Some(look)) => copied.push(Copied {
+                rel: rel.to_string(),
+                look,
+                temporary,
+            }),
+            Ok(None) | Err(ChanError::NotFound(_)) => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -615,18 +713,27 @@ impl MiniWorkspace {
     /// The final rename refuses an existing `to`: a copy can run for minutes,
     /// and whatever appeared at the destination meanwhile is kept and
     /// answered as a conflict.
-    fn stage_tree_copy(&self, from: &str, to: &str) -> Result<()> {
+    ///
+    /// `copied`, where given, receives each source entry the copy takes, as
+    /// it was when taken, for a move to remove ([`Self::remove_copied`]).
+    fn stage_tree_copy(
+        &self,
+        from: &str,
+        to: &str,
+        mut copied: Option<&mut Vec<Copied>>,
+    ) -> Result<()> {
         self.fs.preflight_tree(from, false)?;
         let (dir, from_path) = self.fs.resolve_io(from)?;
         let (_, to_path) = self.fs.resolve_io(to)?;
         let source = dir.symlink_metadata(&from_path).map_err(ChanError::from)?;
         if source.is_file() {
+            self.record_copied(copied.as_deref_mut(), from, false)?;
             #[cfg(test)]
             race_window::open();
             return self.fs.copy_file_exclusive(&from_path, &to_path, to, to);
         }
         let stage = self.fs.create_copy_stage(&to_path, to)?;
-        if let Err(error) = self.copy_tree_plain(from, stage.name()) {
+        if let Err(error) = self.copy_tree_plain(from, stage.name(), copied) {
             return Err(stage.discard(error));
         }
         #[cfg(test)]
@@ -640,16 +747,35 @@ impl MiniWorkspace {
 
     /// Copy the preflighted tree at `from` to `to` inside a copy stage,
     /// preserving the atomic per-file write posture; `to` itself may already
-    /// exist.
-    fn copy_tree_plain(&self, from: &str, to: &str) -> Result<()> {
+    /// exist. Each entry is recorded in `copied`, where given, before it is
+    /// copied, and so is each writer's temporary the copy leaves out; the
+    /// trash's hidden name is left out and not recorded, so a move never
+    /// removes one, even one made after its first look.
+    fn copy_tree_plain(
+        &self,
+        from: &str,
+        to: &str,
+        mut copied: Option<&mut Vec<Copied>>,
+    ) -> Result<()> {
         let (dir, from_path) = self.fs.resolve_io(from)?;
         let meta = dir.symlink_metadata(&from_path).map_err(ChanError::from)?;
+        self.record_copied(copied.as_deref_mut(), from, false)?;
         if meta.is_dir() {
             self.fs.create_dir(to)?;
             for entry in dir.read_dir(&from_path).map_err(ChanError::from)? {
                 let entry = entry.map_err(ChanError::from)?;
                 let name = entry.file_name();
                 if fs_ops::is_atomic_write_temp_name(&name.to_string_lossy()) {
+                    if let Some(temporary) = name
+                        .to_str()
+                        .filter(|name| !name.starts_with(trash::TOMBSTONE_PREFIX))
+                    {
+                        self.record_copied(
+                            copied.as_deref_mut(),
+                            &format!("{from}/{temporary}"),
+                            true,
+                        )?;
+                    }
                     continue;
                 }
                 let Some(name) = name.to_str().map(str::to_owned) else {
@@ -657,12 +783,34 @@ impl MiniWorkspace {
                         "source tree under {from} contains a non-UTF-8 name"
                     )));
                 };
-                self.copy_tree_plain(&format!("{from}/{name}"), &format!("{to}/{name}"))?;
+                self.copy_tree_plain(
+                    &format!("{from}/{name}"),
+                    &format!("{to}/{name}"),
+                    copied.as_deref_mut(),
+                )?;
             }
             return Ok(());
         }
         self.fs.copy_file_stream(from, to)
     }
+}
+
+/// A source entry a cross-device move copied, or left out as a writer's
+/// temporary, as it was when the copy met it ([`MiniWorkspace::remove_copied`]).
+struct Copied {
+    rel: String,
+    look: Look,
+    /// A writer's temporary the copy left out, which goes with the source.
+    temporary: bool,
+}
+
+/// Which entry a [`Copied`] was.
+#[derive(Clone, Copy)]
+enum Look {
+    /// A regular file, with the marks a write moves.
+    File(FileId),
+    /// A folder.
+    Folder(NodeId),
 }
 
 fn is_not_empty_error(e: &std::io::Error) -> bool {
@@ -1374,6 +1522,52 @@ mod tests {
             assert_eq!(files_below(&fx.root.join("src")), before, "{hidden}");
             assert_eq!(root_names(), root_before, "{hidden}: nothing made");
         }
+    }
+
+    /// A cross-device move removes from the source only what it copied, as
+    /// it was copied: a hidden trash name made in the source while the copy
+    /// ran, the only copy of a delete in flight, stays there, and so do a
+    /// file that arrived and a file that changed meanwhile, with the folders
+    /// that hold them; the move says both trees remain.
+    #[test]
+    fn a_cross_device_move_keeps_what_arrived_or_changed_during_the_copy() {
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("src/sub")).unwrap();
+        stdfs::write(fx.root.join("src/one.txt"), "1").unwrap();
+        stdfs::write(fx.root.join("src/sub/two.txt"), "2").unwrap();
+        stdfs::write(fx.root.join("src/sub/three.txt"), "3").unwrap();
+        let hidden = fx.root.join("src/.chan-trash-del-123");
+        let late = fx.root.join("src/sub/late.txt");
+        let changed = fx.root.join("src/one.txt");
+        race_window::set({
+            let (hidden, late, changed) = (hidden.clone(), late.clone(), changed.clone());
+            move || {
+                stdfs::write(hidden, "only copy").unwrap();
+                stdfs::write(late, "late").unwrap();
+                stdfs::write(changed, "1, changed").unwrap();
+            }
+        });
+
+        let result = fx.mini.move_across_devices("src", "dst");
+
+        assert!(
+            matches!(&result, Err(ChanError::Io(message))
+                if message.contains("both source and destination remain")),
+            "{result:?}"
+        );
+        assert_eq!(stdfs::read_to_string(&hidden).unwrap(), "only copy");
+        assert_eq!(stdfs::read_to_string(&late).unwrap(), "late");
+        assert_eq!(stdfs::read_to_string(&changed).unwrap(), "1, changed");
+        assert!(!fx.root.join("src/sub/two.txt").exists());
+        assert!(!fx.root.join("src/sub/three.txt").exists());
+        assert_eq!(
+            files_below(&fx.root.join("dst")),
+            [
+                ("one.txt".to_string(), b"1".to_vec()),
+                ("sub/three.txt".to_string(), b"3".to_vec()),
+                ("sub/two.txt".to_string(), b"2".to_vec()),
+            ]
+        );
     }
 
     /// Write temporaries in a moved tree are still left out of the copy and

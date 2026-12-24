@@ -46,7 +46,7 @@ pub use listed_files::ListedFiles;
 mod removal;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use removal::removal_hooks;
-pub(crate) use removal::{replay_staged, staged_meta};
+pub(crate) use removal::replay_staged;
 pub use removal::{
     ForgetRemoved, Forgot, RemovalCheck, RemovalContent, RemovalFailure, RemovalIssued,
     RemovalMode, RemovalPlan, RemovalProgress, RemovalRelease, RemovalReservation, StagedRemoval,
@@ -7745,6 +7745,10 @@ mod listing_cap_tests;
 #[cfg(test)]
 #[path = "workspace_removal_tests.rs"]
 mod removal_tests;
+
+#[cfg(test)]
+#[path = "workspace_removal_regression_tests.rs"]
+mod removal_regression_tests;
 
 #[cfg(test)]
 mod tests {

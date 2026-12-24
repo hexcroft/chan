@@ -4516,14 +4516,23 @@ pub(crate) enum FreeName {
 /// Move the live entry `from`, relative to `from_dir`, to the name `leaf` in
 /// the folder `parent`, or, where another entry has that name, to the first
 /// free name beside it, named as [`RootedFs::resolve_free_name`] names one
-/// (`<stem> copy<ext>`, then `<stem> copy 2<ext>`, ...). Each name is tried
-/// by [`crate::no_replace::move_between`] itself rather than looked at first,
-/// so nothing at any name is replaced, a name taken in between is passed by,
-/// and a folder moves whole; after 10 000 taken names the answer is
-/// `ErrorKind::AlreadyExists`. Both handles must be on one filesystem. On an
-/// error the entry is still at `from`, except where the fallback took a file
-/// to a private name and could not give it `from` back, which is logged with
-/// that name and answered.
+/// (`<stem> copy<ext>`, then `<stem> copy 2<ext>`, ...). A name beside
+/// `leaf` that would be too long is shortened ([`beside_leaf_within`]): to
+/// 255 bytes before it is tried, and shorter whenever the filesystem refuses
+/// it as too long. Each name is tried by
+/// [`crate::no_replace::move_to_visible`] itself rather than looked at
+/// first, so nothing at any name is replaced, a name taken in between is
+/// passed by, and a folder moves whole; after 10 000 taken names the answer
+/// is `ErrorKind::AlreadyExists`. Both handles must be on one filesystem.
+///
+/// `from` is a name only the caller owns, and the entry never passes under
+/// another private name: it is at `from`, at the name answered, or, for a
+/// file on a filesystem without a no-replace rename, linked under both for
+/// the moment between its link and the removal of `from`. A process that
+/// dies in that moment leaves both names, and the caller's next move from
+/// `from` finds the name already holding the very entry, by identity,
+/// removes `from` and answers that name. On an error the entry is still at
+/// `from`.
 pub(crate) fn move_to_free_name(
     from_dir: &cap_std::fs::Dir,
     from: &std::path::Path,
@@ -4552,6 +4561,73 @@ pub(crate) fn move_to_free_sibling(
     move_to_first_free(from_dir, from, parent, leaf, 1).map(|(_, name)| name)
 }
 
+/// Whether `name` of `parent` is another name of the entry `from` of
+/// `from_dir`, which is not a directory, looked at without following a
+/// link: the same device and inode, and, since the caller is about to
+/// remove `from` on this answer, what two names of one entry cannot fail to
+/// show and a chance equal pair on a filesystem whose inode numbers are not
+/// unique would have to fake as well: a link count of two or more on
+/// `from`, and one length and one modification time under both names.
+#[cfg(unix)]
+fn is_linked_at(
+    from_dir: &cap_std::fs::Dir,
+    from: &std::path::Path,
+    parent: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+) -> bool {
+    use crate::file_identity::NodeId;
+    let (Ok(own), Ok(there)) = (
+        from_dir.symlink_metadata(from),
+        parent.symlink_metadata(name),
+    ) else {
+        return false;
+    };
+    use cap_std::fs::MetadataExt as _;
+    !own.is_dir()
+        && NodeId::from_metadata(&own) == NodeId::from_metadata(&there)
+        && own.nlink() >= 2
+        && own.len() == there.len()
+        && (own.mtime(), own.mtime_nsec()) == (there.mtime(), there.mtime_nsec())
+}
+
+/// Off Unix every move is one rename, which leaves no second name.
+#[cfg(not(unix))]
+fn is_linked_at(
+    _from_dir: &cap_std::fs::Dir,
+    _from: &std::path::Path,
+    _parent: &cap_std::fs::Dir,
+    _name: &std::ffi::OsStr,
+) -> bool {
+    false
+}
+
+/// The name, `leaf` or one beside it, under which `parent` holds the entry
+/// `from` of `from_dir`, which is not a directory, a second time: where a
+/// [`move_to_free_name`] that died between its link and its unlink left it.
+/// The names are looked at in the order that move tries them, up to the
+/// first that nothing has, past which no such move got.
+pub(crate) fn linked_free_name(
+    from_dir: &cap_std::fs::Dir,
+    from: &std::path::Path,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> Option<std::ffi::OsString> {
+    for n in 0..=FREE_NAME_ATTEMPTS {
+        let name = if n == 0 {
+            leaf.to_os_string()
+        } else {
+            beside_leaf_within(leaf, n, NAME_MAX_BYTES)
+        };
+        if parent.symlink_metadata(&name).is_err() {
+            return None;
+        }
+        if is_linked_at(from_dir, from, parent, &name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// The moves of [`move_to_free_name`] and [`move_to_free_sibling`], from
 /// the `first`th name on (0 is `leaf` itself), answering which name took
 /// the entry.
@@ -4565,46 +4641,129 @@ fn move_to_first_free(
     use std::io::{Error, ErrorKind};
 
     for n in first..=FREE_NAME_ATTEMPTS {
-        let name = if n == 0 {
-            leaf.to_os_string()
-        } else {
-            beside_leaf(leaf, n)
-        };
-        let crate::no_replace::MoveError { refusal, detached } =
-            match crate::no_replace::move_between(
+        let mut limit = NAME_MAX_BYTES;
+        loop {
+            let name = if n == 0 {
+                leaf.to_os_string()
+            } else {
+                beside_leaf_within(leaf, n, limit)
+            };
+            #[cfg(test)]
+            let moved = if name_limits::refuses(&name) {
+                Err(Error::from(ErrorKind::InvalidFilename))
+            } else {
+                crate::no_replace::move_to_visible(
+                    from_dir,
+                    from,
+                    parent,
+                    std::path::Path::new(&name),
+                )
+            };
+            #[cfg(not(test))]
+            let moved = crate::no_replace::move_to_visible(
                 from_dir,
                 from,
                 parent,
                 std::path::Path::new(&name),
-            ) {
+            );
+            let error = match moved {
                 Ok(()) => return Ok((n, name)),
                 Err(error) => error,
             };
-        let error = refusal.into_io();
-        if let Some(hidden) = detached {
-            if let Err(back) = crate::no_replace::publish_inode(from_dir, &hidden, from) {
-                tracing::error!(
-                    from = %from.display(),
-                    hidden = %hidden.display(),
-                    %error,
-                    %back,
-                    "an entry being given a free name was left under a private name"
-                );
-                return Err(Error::other(format!(
-                    "{} was left under the private name {} ({back})",
-                    from.display(),
-                    hidden.display()
-                )));
+            match error.kind() {
+                // The name is taken: by this very entry where a move that
+                // died between its link and its unlink left it there, and
+                // then only its own name is left to remove.
+                ErrorKind::AlreadyExists if is_linked_at(from_dir, from, parent, &name) => {
+                    from_dir.remove_file(from)?;
+                    return Ok((n, name));
+                }
+                ErrorKind::AlreadyExists => break,
+                // A filesystem whose names are shorter than 255 bytes: the
+                // same name, shorter, until it fits or nothing is left of
+                // the stem to take.
+                ErrorKind::InvalidFilename if n > 0 => {
+                    let shorter = name.len().saturating_sub(SHORTEN_STEP);
+                    if beside_leaf_within(leaf, n, shorter).len() >= name.len() {
+                        return Err(error);
+                    }
+                    limit = shorter;
+                }
+                _ => return Err(error),
             }
-        }
-        if error.kind() != ErrorKind::AlreadyExists {
-            return Err(error);
         }
     }
     Err(Error::new(
         ErrorKind::AlreadyExists,
         "every name tried beside it was taken",
     ))
+}
+
+/// A filesystem that takes shorter names than this one does, for a test:
+/// while a limit is forced on a thread, [`move_to_free_name`] on that thread
+/// answers a longer name as the filesystem would, refused as too long.
+#[cfg(test)]
+pub(crate) mod name_limits {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Ends the limit when dropped.
+    pub(crate) struct Forced(());
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            LIMIT.with(|limit| limit.set(None));
+        }
+    }
+
+    /// Refuse every name longer than `bytes` on this thread until the
+    /// guard drops.
+    #[must_use = "the limit holds until the guard drops"]
+    pub(crate) fn force(bytes: usize) -> Forced {
+        LIMIT.with(|limit| limit.set(Some(bytes)));
+        Forced(())
+    }
+
+    pub(super) fn refuses(name: &std::ffi::OsStr) -> bool {
+        LIMIT.with(|limit| limit.get().is_some_and(|bytes| name.len() > bytes))
+    }
+}
+
+/// The longest name, in bytes, [`move_to_free_name`] tries before any
+/// refusal: what Linux, the BSDs and macOS take for one name, and no more
+/// UTF-16 units than Windows takes, since a character never needs more
+/// UTF-16 units than UTF-8 bytes.
+const NAME_MAX_BYTES: usize = 255;
+
+/// How many bytes shorter each try after a name refused as too long is.
+const SHORTEN_STEP: usize = 16;
+
+/// [`beside_leaf`] no longer than `limit` bytes. A longer one keeps its
+/// ` copy` or ` copy <n>` and, where room is left for any of the stem, its
+/// extension, and gives up the end of its stem, cut between two characters:
+/// a stem of `limit` bytes or more at the start of `leaf` names it still. A
+/// name that is not UTF-8 is read lossily first, which only a name shorter
+/// than `limit` can avoid.
+fn beside_leaf_within(leaf: &std::ffi::OsStr, n: u32, limit: usize) -> std::ffi::OsString {
+    let whole = beside_leaf(leaf, n);
+    if whole.len() <= limit {
+        return whole;
+    }
+    let name = leaf.to_string_lossy();
+    let suffix = beside_name("", "", n);
+    let (stem, ext) = match split_name_ext(&name) {
+        (stem, ext) if suffix.len() + ext.len() < limit => (stem, ext),
+        _ => (name.into_owned(), String::new()),
+    };
+    let room = limit.saturating_sub(suffix.len() + ext.len());
+    let mut cut = room.min(stem.len());
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    beside_name(&stem[..cut], &ext, n).into()
 }
 
 /// Where [`RootedFs::put_back`] put an entry.
