@@ -1108,6 +1108,59 @@ pub mod cas_write_hooks {
     }
 }
 
+/// A test's step inside the create of an empty file into an existing folder
+/// ([`Workspace::create_file_in_existing`]), just after its exclusive create
+/// made the file and before the root's last check, so the test can move the
+/// root away in between.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the
+/// workspace's root ([`Workspace::root`]), runs once, in the next such
+/// create of that file, on the thread that makes the create, and the guard
+/// [`after_claim`] returns removes a hook no create ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod empty_create_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no create ran it.
+    pub struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once in the next create of an empty file at `path` into
+    /// an existing folder, just after its exclusive create made the file.
+    pub fn after_claim(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// One-shot faults at the pending-write journal's persistence boundary.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
@@ -3074,6 +3127,31 @@ impl Workspace {
         self.fs.write_text(rel, content)
     }
 
+    /// [`write_text`](Self::write_text) for a caller that must know, when
+    /// the write fails, whether the file may hold its text. A failure
+    /// carries the error `write_text` answers for the same run and a
+    /// [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this write can be at the name. The
+    ///   gates and the preflight, the temporary's creation, body and sync,
+    ///   and the looks at the root and the folder just before the
+    ///   publication all fail before the publication call.
+    /// - [`Published::Unknown`]: the name may hold this write's text. Every
+    ///   failure of the publication call, a rename over whatever has the
+    ///   name that never refuses it as taken, and every failure after it:
+    ///   the folder's sync, the root's check, the final stat.
+    ///
+    /// A success syncs the file's folder and nothing above it, as
+    /// `write_text` does, so a caller that made the folders above syncs
+    /// them itself.
+    pub fn write_text_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), WriteFailure> {
+        self.fs.write_text_reported(rel, content)
+    }
+
     /// Create `rel` as a new text file with `content`. Editable-text gate
     /// applies. Refuses with `PathAlreadyExists` when anything has the name
     /// by the time the file takes it, including an entry that appeared after
@@ -3097,6 +3175,41 @@ impl Workspace {
     /// `rel` names (`not found: <folder>`), with nothing made.
     pub fn create_file_in_existing(&self, rel: &str, content: &str) -> Result<()> {
         self.fs.create_text_in_existing(rel, content)
+    }
+
+    /// [`create_file_in_existing`](Self::create_file_in_existing) for a
+    /// caller that must know, when the create fails, whether the name may
+    /// hold anything of it. A failure carries the error
+    /// `create_file_in_existing` answers for the same run and a
+    /// [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this create can be at the name. The
+    ///   look at the name and the editable-text gate, the folder's open, the
+    ///   publish step, content's temporary, body and sync, and the looks at
+    ///   the root and the folder just before the name is claimed (their
+    ///   `WriteConflict` where the path names another folder or none) all
+    ///   fail before the claim; and a claim that finds the name taken, by
+    ///   the exclusive create of an empty file or by content's publication,
+    ///   is refused with nothing exposed (`PathAlreadyExists`, which always
+    ///   carries `No`).
+    /// - [`Published::Unknown`]: the name may hold this create's file. Every
+    ///   other failure of the claim, among them an empty file's exclusive
+    ///   create refused otherwise, since an open that creates can fail
+    ///   after it made the entry, and a copy into place whose destination
+    ///   another writer took before the copy was proved (`WriteConflict`);
+    ///   and every failure after it: content's folder sync, the root's
+    ///   check.
+    ///
+    /// A `WriteConflict` alone therefore says nothing about publication;
+    /// the status does. A success with content syncs the file's folder and
+    /// nothing above it, as `create_file_in_existing` does; an empty file
+    /// is made by its exclusive create alone, with no folder synced.
+    pub fn create_file_in_existing_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), WriteFailure> {
+        self.fs.create_text_in_existing_reported(rel, content)
     }
 
     /// Optimistic-concurrency write: succeeds only when the file's
@@ -17951,7 +18064,7 @@ mod reported_write_tests {
 
         /// The operations from the first publication call on, that call
         /// included.
-        fn after_publication(&self) -> Vec<Op> {
+        pub(super) fn after_publication(&self) -> Vec<Op> {
             from_publication(self.ops())
         }
     }
@@ -17964,7 +18077,7 @@ mod reported_write_tests {
         ops[at..].to_vec()
     }
 
-    fn published(dir: &Path, leaf: &str) -> Op {
+    pub(super) fn published(dir: &Path, leaf: &str) -> Op {
         Op::Publish {
             dir: node(dir),
             leaf: leaf.into(),
@@ -18412,6 +18525,573 @@ mod reported_write_tests {
                 (Some(Arm::Copy), "mine".to_string())
             );
         }
+    }
+}
+
+/// The plain text write and the create into an existing folder that report
+/// whether they published, where neither needs Unix.
+#[cfg(test)]
+mod reported_text_create_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+
+    /// A create of content into an existing folder whose name another
+    /// program takes after every look and just before the publication call
+    /// is refused by that call as a taken name with nothing exposed, on the
+    /// no-replace rename and, where there is one, on the hard link, and the
+    /// other program's file is kept.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_refused_as_taken_published_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let arms: &[Arm] = if cfg!(unix) {
+            &[Arm::Native, Arm::Link]
+        } else {
+            &[Arm::Native]
+        };
+        for &arm in arms {
+            let (_cfg, root, workspace) = workspace();
+            let dir = root.path().join("dir");
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("a.md");
+            let _forced = hooks::force(arm);
+            let took = Arc::new(AtomicBool::new(false));
+            hooks::at(Point::Publish, {
+                let (file, took) = (file.clone(), Arc::clone(&took));
+                move || {
+                    std::fs::write(&file, "theirs")?;
+                    took.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            let linked = Arc::new(AtomicBool::new(false));
+            if arm == Arm::Link {
+                let linked = Arc::clone(&linked);
+                hooks::at(Point::Link, move || {
+                    linked.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+            let failed = workspace
+                .create_file_in_existing_reported("dir/a.md", "mine")
+                .unwrap_err();
+            assert!(
+                took.load(Ordering::SeqCst),
+                "{arm:?}: the other file was not put"
+            );
+            assert_eq!(
+                linked.load(Ordering::SeqCst),
+                arm == Arm::Link,
+                "{arm:?}: the link arm ran or did not"
+            );
+            assert_eq!(
+                (
+                    format!("{:?}", failed.error),
+                    failed.published,
+                    std::fs::read_to_string(&file).unwrap(),
+                    entries(&dir),
+                ),
+                (
+                    "PathAlreadyExists(\"dir/a.md\")".to_string(),
+                    Published::No,
+                    "theirs".to_string(),
+                    vec!["a.md".to_string()]
+                ),
+                "{arm:?}"
+            );
+        }
+    }
+
+    /// An empty create into an existing folder whose name is taken before
+    /// its look, or at its publish step just before its exclusive create,
+    /// is refused as a taken name with nothing exposed, and the other
+    /// program's files are kept.
+    #[test]
+    fn a_reported_empty_create_in_an_existing_folder_refused_as_taken_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("early.md"), "theirs").unwrap();
+        let took = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("dir/late.md"), {
+            let (late, took) = (dir.join("late.md"), Arc::clone(&took));
+            move || {
+                std::fs::write(late, "theirs").expect("put the other file");
+                took.store(true, Ordering::SeqCst);
+            }
+        });
+        let answers: Vec<(String, Published)> = ["dir/early.md", "dir/late.md"]
+            .into_iter()
+            .map(|rel| {
+                let failed = workspace
+                    .create_file_in_existing_reported(rel, "")
+                    .unwrap_err();
+                (format!("{:?}", failed.error), failed.published)
+            })
+            .collect();
+        assert!(took.load(Ordering::SeqCst), "the late file was not put");
+        assert_eq!(
+            answers,
+            [
+                (
+                    "PathAlreadyExists(\"dir/early.md\")".to_string(),
+                    Published::No
+                ),
+                (
+                    "PathAlreadyExists(\"dir/late.md\")".to_string(),
+                    Published::No
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(dir.join("early.md")).unwrap(),
+                std::fs::read_to_string(dir.join("late.md")).unwrap(),
+                entries(&dir),
+            ),
+            (
+                "theirs".to_string(),
+                "theirs".to_string(),
+                vec!["early.md".to_string(), "late.md".to_string()]
+            )
+        );
+    }
+
+    /// A create into a missing folder, empty or with content, is not found,
+    /// naming the folder, and published nothing.
+    #[test]
+    fn a_reported_create_in_a_missing_folder_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        let answers: Vec<(&str, String, Published)> = ["", "mine"]
+            .into_iter()
+            .map(|content| {
+                let failed = workspace
+                    .create_file_in_existing_reported("gone/sub/a.md", content)
+                    .unwrap_err();
+                (content, format!("{:?}", failed.error), failed.published)
+            })
+            .collect();
+        let missing = "NotFound(\"not found: gone/sub\")".to_string();
+        assert_eq!(
+            answers,
+            [
+                ("", missing.clone(), Published::No),
+                ("mine", missing, Published::No),
+            ]
+        );
+        assert_eq!(entries(root.path()), Vec::<String>::new());
+    }
+}
+
+/// The plain text write and the create into an existing folder that report
+/// whether they published, read at the durability seam and with the root
+/// moved under them.
+#[cfg(all(test, unix))]
+mod reported_text_write_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::reported_write_tests::{node, published, watch};
+    use super::*;
+    use crate::fs_ops::durability_hooks::Op;
+    use crate::fs_ops::published_dir_sync_faults;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    /// Another program renames the workspace's root `root` to `moved` and,
+    /// with `replace`, makes a new directory at its path.
+    fn move_root(root: &Path, moved: &Path, replace: bool) -> std::io::Result<()> {
+        std::fs::rename(root, moved)?;
+        if replace {
+            std::fs::create_dir(root)?;
+        }
+        Ok(())
+    }
+
+    /// The names directly under `dir`, or `None` where nothing is at `dir`.
+    fn names_at(dir: &Path) -> Option<Vec<String>> {
+        dir.exists().then(|| entries(dir))
+    }
+
+    /// Whether this process ignores permission bits, as root does.
+    fn is_root() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Whether `error` is the loss of the root at `root`.
+    fn root_missing(error: &ChanError, root: &Path) -> bool {
+        matches!(error, ChanError::WorkspaceRootMissing(path) if path == root)
+    }
+
+    /// A plain text write whose folder sync fails after its rename may have
+    /// published, and did: the name holds the new text.
+    #[test]
+    fn a_reported_text_write_failing_at_the_sync_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let _fault = published_dir_sync_faults::fail_next(root.path()).unwrap();
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected directory sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "after".to_string())
+        );
+    }
+
+    /// A plain text write that fails at its temporary, by an injected
+    /// failure of the temporary's sync or by a body over the text budget,
+    /// published nothing: the file is as it was and no publication call was
+    /// made.
+    #[test]
+    fn a_reported_text_write_failing_at_its_temporary_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let seen = watch(|op| match op {
+            Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+            _ => Ok(()),
+        });
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        let ops = seen.ops();
+        drop(seen);
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected temporary sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::No);
+        assert!(
+            matches!(ops.first(), Some(Op::SyncFile(_))),
+            "the injected failure did not fire: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Publish { .. })),
+            "{ops:?}"
+        );
+
+        let too_long = "x".repeat(TEXT_WRITE_LIMIT as usize + 1);
+        let failed = workspace
+            .write_text_reported("new.md", &too_long)
+            .unwrap_err();
+        assert!(
+            matches!(failed.error, ChanError::WriteTooLarge { .. }),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::No);
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            ("before".to_string(), vec!["a.md".to_string()])
+        );
+    }
+
+    /// A plain text write whose root another program replaces once the
+    /// file took its name, at the sync of its folder, answers the root's
+    /// loss and may have published: the moved root holds the new text and
+    /// the new directory at the root's path holds nothing.
+    #[test]
+    fn a_reported_text_write_whose_root_is_replaced_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        workspace.write_text("a.md", "before").unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let (folder, publication) = (node(&root_path), published(&root_path, "a.md"));
+        let swapped = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !swapped.swap(true, Ordering::SeqCst) {
+                    move_root(&root, &moved, true)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace.write_text_reported("a.md", "after").unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(swapped.load(Ordering::SeqCst), "the root was not replaced");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(moved.join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            (
+                Published::Unknown,
+                vec![publication, Op::SyncDir(folder)],
+                "after".to_string(),
+                Vec::<String>::new()
+            )
+        );
+    }
+
+    /// A create of content into an existing folder whose folder sync fails
+    /// after its rename may have published, and did: the name holds the
+    /// file.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_failing_at_the_sync_after_its_rename_may_have_published(
+    ) {
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let _fault = published_dir_sync_faults::fail_next(&dir).unwrap();
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "mine")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("injected directory sync failure")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(dir.join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "mine".to_string())
+        );
+    }
+
+    /// A create of content into an existing folder whose root another
+    /// program moves away once the file took its name, at the sync of its
+    /// folder, answers the root's loss and may have published: the moved
+    /// root holds the file.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_whose_root_moves_after_its_rename_may_have_published(
+    ) {
+        let (_cfg, _root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        let dir = root_path.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let (folder, publication) = (node(&dir), published(&dir, "a.md"));
+        let swapped = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !swapped.swap(true, Ordering::SeqCst) {
+                    move_root(&root, &moved, false)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "mine")
+            .unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(swapped.load(Ordering::SeqCst), "the root was not moved");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(moved.join("dir/a.md")).unwrap(),
+                names_at(&root_path),
+            ),
+            (
+                Published::Unknown,
+                vec![publication, Op::SyncDir(folder)],
+                "mine".to_string(),
+                None
+            )
+        );
+    }
+
+    /// An empty create into an existing folder whose root another program
+    /// moves away just after the exclusive create made the file answers the
+    /// root's loss and may have published: the moved root holds the empty
+    /// file.
+    #[test]
+    fn a_reported_empty_create_in_an_existing_folder_whose_root_moves_after_its_claim_may_have_published(
+    ) {
+        let (_cfg, _root, workspace) = workspace();
+        let root_path = workspace.root().to_path_buf();
+        std::fs::create_dir(root_path.join("dir")).unwrap();
+        let aside = tempfile::TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let swapped = Arc::new(AtomicBool::new(false));
+        let _hook = empty_create_hooks::after_claim(&root_path.join("dir/a.md"), {
+            let (root, moved) = (root_path.clone(), moved.clone());
+            let swapped = Arc::clone(&swapped);
+            move || {
+                move_root(&root, &moved, false).expect("move the root away");
+                swapped.store(true, Ordering::SeqCst);
+            }
+        });
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "")
+            .unwrap_err();
+        assert!(swapped.load(Ordering::SeqCst), "the root was not moved");
+        assert!(
+            root_missing(&failed.error, &root_path),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(moved.join("dir/a.md")).unwrap(),
+                names_at(&root_path),
+            ),
+            (Published::Unknown, String::new(), None)
+        );
+    }
+
+    /// An empty create into an existing folder this process cannot write in
+    /// is refused by its exclusive create, the claim of the name itself, so
+    /// it may have published: the answer is the refused create's error, and
+    /// here the folder holds nothing.
+    #[test]
+    fn a_reported_empty_create_refused_by_its_exclusive_create_may_have_published() {
+        if is_root() {
+            eprintln!("SKIPPED: the effective uid is 0, which writes in a read-only folder");
+            return;
+        }
+        let (_cfg, root, workspace) = workspace();
+        let dir = root.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = super::look_tests::ModeGuard(dir.clone(), 0o755);
+        let failed = workspace
+            .create_file_in_existing_reported("dir/a.md", "")
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failed.error,
+                ChanError::Io(message) if message.contains("Permission denied")
+            ),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (failed.published, entries(&dir)),
+            (Published::Unknown, Vec::<String>::new())
+        );
+    }
+
+    /// A create into an existing folder, empty or with content, whose root
+    /// another program moves away at the publish step, or replaces with a
+    /// new directory at its path, answers the root's loss and published
+    /// nothing: neither the moved root nor the new directory holds anything
+    /// of it.
+    #[test]
+    fn a_reported_create_in_an_existing_folder_whose_root_moves_at_its_publish_step_published_nothing(
+    ) {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut errors = Vec::new();
+        for content in ["", "mine"] {
+            for replace in [false, true] {
+                let (_cfg, _root, workspace) = workspace();
+                let root_path: PathBuf = workspace.root().to_path_buf();
+                std::fs::create_dir(root_path.join("dir")).unwrap();
+                let aside = tempfile::TempDir::new().unwrap();
+                let moved = aside.path().join("moved");
+                let swapped = Arc::new(AtomicBool::new(false));
+                let _hook = crate::judged_publish_hooks::set(&root_path.join("dir/a.md"), {
+                    let (root, moved) = (root_path.clone(), moved.clone());
+                    let swapped = Arc::clone(&swapped);
+                    move || {
+                        move_root(&root, &moved, replace).expect("move the root");
+                        swapped.store(true, Ordering::SeqCst);
+                    }
+                });
+                let failed = workspace
+                    .create_file_in_existing_reported("dir/a.md", content)
+                    .unwrap_err();
+                answers.push((
+                    content,
+                    replace,
+                    swapped.load(Ordering::SeqCst),
+                    root_missing(&failed.error, &root_path),
+                    failed.published,
+                    entries(&moved.join("dir")),
+                    names_at(&root_path),
+                ));
+                errors.push(format!("{:?}", failed.error));
+                expected.push((
+                    content,
+                    replace,
+                    true,
+                    true,
+                    Published::No,
+                    Vec::<String>::new(),
+                    replace.then(Vec::<String>::new),
+                ));
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the content, a new directory put at the root's path, the step ran, the root's loss \
+             answered, the status, the moved folder, the root's path) {errors:?}"
+        );
+    }
+
+    /// The plain text write and the create of content into an existing
+    /// folder each sync, after the publication call, the file's folder
+    /// alone.
+    #[test]
+    fn a_reported_text_write_and_create_sync_their_folder_alone() {
+        let (_cfg, root, workspace) = workspace();
+        let b = root.path().join("a/b");
+        std::fs::create_dir_all(&b).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_reported("a/b/c.md", "written")
+            .unwrap();
+        let written = seen.after_publication();
+        drop(seen);
+        let seen = watch(|_| Ok(()));
+        workspace
+            .create_file_in_existing_reported("a/b/d.md", "created")
+            .unwrap();
+        let created = seen.after_publication();
+        drop(seen);
+        assert_eq!(
+            (written, created),
+            (
+                vec![published(&b, "c.md"), Op::SyncDir(node(&b))],
+                vec![published(&b, "d.md"), Op::SyncDir(node(&b))]
+            )
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(b.join("c.md")).unwrap(),
+                std::fs::read_to_string(b.join("d.md")).unwrap()
+            ),
+            ("written".to_string(), "created".to_string())
+        );
     }
 }
 

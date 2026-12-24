@@ -2272,6 +2272,27 @@ impl RootedFs {
         .map(|_| ())
     }
 
+    /// [`write_text`](Self::write_text), answering beside a failure whether
+    /// the name may hold anything of the write as
+    /// [`write_atomic_stream_reported`](Self::write_atomic_stream_reported)
+    /// answers it, with the file's folder alone synced after the
+    /// publication ([`fs_ops::Durability::Folder`]), as `write_text` syncs
+    /// it.
+    pub(crate) fn write_text_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), fs_ops::WriteFailure> {
+        self.write_atomic_stream_reported(
+            rel,
+            AtomicWriteKind::Text,
+            fs_ops::Publication::Replace,
+            fs_ops::Durability::Folder,
+            |sink| sink.write_chunk(content.as_bytes()),
+        )
+        .map(|_| ())
+    }
+
     /// CAS write against the mtime token and optional last-observed bytes.
     /// A write that expects no file publishes only where none is, by the
     /// rename that refuses an existing name, so a file put at the path after
@@ -2886,10 +2907,37 @@ impl RootedFs {
     /// ([`fs_ops::stream_and_publish_into`]). The answers are
     /// `create_text_new`'s.
     pub(crate) fn create_text_in_existing(&self, rel: &str, content: &str) -> Result<()> {
-        let rel_path = self.creatable_name(rel, AtomicWriteKind::Text)?;
+        self.create_text_in_existing_reported(rel, content)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`create_text_in_existing`](Self::create_text_in_existing), answering
+    /// beside a failure whether the name may hold anything of the create.
+    /// Every failure before the name is claimed (the root's first check,
+    /// the look at the name and the gate, the folder's open, the empty
+    /// file's publish step and its looks at the root and the folder) is
+    /// [`fs_ops::Published::No`], and
+    /// so is a claim refused because the name is taken. Any other failure
+    /// of the empty file's exclusive create is [`fs_ops::Published::Unknown`],
+    /// since an open that creates can fail after it made the entry, and so
+    /// is the root's check after it. Content's publication answers for
+    /// itself, and the root's check after it is `Unknown`; a failed
+    /// publication whose root is lost by then answers the root's loss with
+    /// the publication's own status.
+    pub(crate) fn create_text_in_existing_reported(
+        &self,
+        rel: &str,
+        content: &str,
+    ) -> std::result::Result<(), fs_ops::WriteFailure> {
+        use fs_ops::WriteFailure;
+        let rel_path = self
+            .creatable_name(rel, AtomicWriteKind::Text)
+            .map_err(WriteFailure::none)?;
         let dir = self.dir();
-        let folder = existing_folder(&dir, &rel_path)?;
-        let leaf = rel_path.file_name().ok_or(ChanError::PathEmpty)?;
+        let folder = existing_folder(&dir, &rel_path).map_err(WriteFailure::none)?;
+        let leaf = rel_path
+            .file_name()
+            .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
         if content.is_empty() {
             (self.publish_step(rel))();
             // A name claimed through the folder's handle once the path names
@@ -2899,21 +2947,25 @@ impl RootedFs {
             });
             match named {
                 Ok(true) => {}
-                named => return self.settle(rel, named),
+                named => return self.settle(rel, named).map_err(WriteFailure::none),
             }
             let mut options = cap_std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             match folder.open_with(leaf, &options) {
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(ChanError::PathAlreadyExists(rel.to_string()));
+                    return Err(WriteFailure::none(ChanError::PathAlreadyExists(
+                        rel.to_string(),
+                    )));
                 }
-                Err(error) => return Err(map_cap_err(error, &rel_path)),
+                Err(error) => return Err(WriteFailure::unknown(map_cap_err(error, &rel_path))),
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::workspace::empty_create_hooks::run(&self.root_path.join(rel));
             // The root can still move between the look and the claim.
-            return self.ensure_root_available();
+            return self.ensure_root_available().map_err(WriteFailure::unknown);
         }
-        let result = fs_ops::stream_and_publish_into(
+        let published = fs_ops::stream_and_publish_into(
             &dir,
             &folder,
             &rel_path,
@@ -2925,10 +2977,14 @@ impl RootedFs {
             fs_ops::Durability::Folder,
             &self.publish_point(rel),
             |sink| sink.write_chunk(content.as_bytes()),
-        )
-        .map_err(|failure| failure.error);
-        self.ensure_root_available()?;
-        result
+        );
+        match published {
+            Ok(()) => self.ensure_root_available().map_err(WriteFailure::unknown),
+            Err(failure) => Err(WriteFailure {
+                error: self.ensure_root_available().err().unwrap_or(failure.error),
+                published: failure.published,
+            }),
+        }
     }
 
     /// Create a directory chain under the root. A chain that exists already,
