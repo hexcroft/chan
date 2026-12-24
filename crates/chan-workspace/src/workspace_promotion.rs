@@ -360,6 +360,9 @@ impl Workspace {
     ) -> Result<PromotionPlan> {
         let (requested, _) = self.resolve_write_target(target_rel)?;
         let (scan, identities) = self.draft_store()?.scan_for_promotion(name, lifetime_id)?;
+        if let Some(id) = scan.id() {
+            self.draft_operations.observe_id(name, id);
+        }
         let target = if scan.inspection().has_attachments {
             if !fs_ops::is_editable_text(&requested) {
                 return Err(ChanError::NotEditableText(requested));
@@ -804,12 +807,16 @@ impl Workspace {
     /// left as it is. A rename that fails is
     /// `DraftBroken`, with the target published and the draft where it was;
     /// a retired copy that cannot be removed is left for a later open's
-    /// sweep and the promotion is reported.
+    /// sweep and the promotion is reported. Once the draft is retired its
+    /// lifetime is retired in this Workspace too, whether or not the caller
+    /// holds the draft's lifecycle: a try for it is stale from then on.
     pub fn retire_promoted_draft(&self, settled: SettledPromotion) -> Result<DraftPromoteReport> {
         let SettledPromotion { plan } = settled;
         self.draft_store()?
             .retire_promoted(&plan.scan, &plan.lifetime_id, &plan.target)
             .map_err(|error| self.root_loss_or(error))?;
+        self.draft_operations
+            .observe_absent(plan.name(), &plan.lifetime_id);
         let primary_path = match plan.mode {
             PromotionMode::File => plan.target.clone(),
             PromotionMode::NewFolder | PromotionMode::MergeFolder => format!(

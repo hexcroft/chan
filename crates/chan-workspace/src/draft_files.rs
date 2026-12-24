@@ -7,9 +7,9 @@
 //! write; this facade owns neither, so a reset cannot be bypassed through
 //! an independently cached handle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::drafts::{self, WORKSPACE_ID_FILE};
@@ -23,15 +23,85 @@ use crate::workspace::{
 /// One operation boundary per draft name in a live Workspace. It is not
 /// process-wide state: reset drops the owner after all pinned operations
 /// finish, and a new Workspace reopens the preserved marker IDs.
+///
+/// Locks are taken in one order: the table, then a gate's state. Nothing
+/// waits or touches a file while either is held; only a lifecycle that
+/// drains pins waits, on its gate's state alone.
 #[derive(Default)]
 pub(crate) struct DraftOperations {
-    gates: Mutex<HashMap<String, Arc<DraftGate>>>,
+    table: Arc<Mutex<DraftGateTable>>,
+}
+
+/// The gate of each draft name, and the lifetimes chan retired, by name.
+///
+/// A retired lifetime stays for the Workspace's life, one name and one ID
+/// per retirement, and is never pruned: a caller can hold a retired ID for
+/// as long as it likes before it tries the draft's lifecycle, and once the
+/// lifetime's gate has given way to a later draft of the name only this
+/// entry still refuses it. Only chan's own retirements go in (a
+/// lifecycle's, a promotion's, a discard's), never a gate that a look at
+/// the marker replaced: that look may be older than what put the gate
+/// there.
+#[derive(Default)]
+struct DraftGateTable {
+    gates: HashMap<String, Arc<DraftGate>>,
+    retired: HashMap<String, HashSet<String>>,
+}
+
+impl DraftGateTable {
+    fn holds_retired(&self, name: &str, id: &str) -> bool {
+        self.retired.get(name).is_some_and(|ids| ids.contains(id))
+    }
+
+    fn record_retired(&mut self, name: &str, id: &str) {
+        self.retired
+            .entry(name.to_string())
+            .or_default()
+            .insert(id.to_string());
+    }
+
+    /// The gate of `name` for the lifetime `id`, which the caller read in
+    /// the draft's marker. Another lifetime's gate that is pinned or
+    /// closing refuses `id` as stale: the two cannot both be the draft at
+    /// that name. One that is idle or retired is an earlier draft of a
+    /// reused name and gives way to a new gate.
+    fn gate(&mut self, name: &str, id: &str) -> Result<Arc<DraftGate>> {
+        if let Some(existing) = self.gates.get(name) {
+            if existing.id == id {
+                return Ok(Arc::clone(existing));
+            }
+            if !existing.state().idle() {
+                return Err(stale_draft(name));
+            }
+        }
+        Ok(self.install(name, id, DraftGateState::default()))
+    }
+
+    fn install(&mut self, name: &str, id: &str, state: DraftGateState) -> Arc<DraftGate> {
+        let gate = Arc::new(DraftGate {
+            id: id.to_string(),
+            state: Mutex::new(state),
+            drained: Condvar::new(),
+        });
+        self.gates.insert(name.to_string(), Arc::clone(&gate));
+        gate
+    }
 }
 
 struct DraftGate {
     id: String,
     state: Mutex<DraftGateState>,
     drained: Condvar,
+}
+
+impl DraftGate {
+    fn state(&self) -> MutexGuard<'_, DraftGateState> {
+        lock(&self.state)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Default)]
@@ -55,6 +125,12 @@ impl DraftGateState {
         } else {
             Ok(())
         }
+    }
+
+    /// No pin and no lifecycle that can still reopen the draft: a gate in
+    /// this state is a lifetime nothing is working on.
+    fn idle(&self) -> bool {
+        self.active == 0 && (self.retired || !self.closing)
     }
 }
 
@@ -83,7 +159,7 @@ impl DraftPin {
 
 impl Drop for DraftPin {
     fn drop(&mut self) {
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.gate.state();
         state.active -= 1;
         if state.active == 0 {
             self.gate.drained.notify_all();
@@ -96,6 +172,7 @@ impl Drop for DraftPin {
 /// Dropping an unfinished boundary reopens the still-live source.
 pub struct DraftLifecycle {
     workspace: Arc<Workspace>,
+    table: Arc<Mutex<DraftGateTable>>,
     gate: Arc<DraftGate>,
     name: String,
     id: String,
@@ -116,9 +193,12 @@ impl DraftLifecycle {
     }
 
     /// The source was durably removed or moved. Old pins now refuse even
-    /// if a new draft reuses its visible name.
+    /// if a new draft reuses its visible name, and so does a try for this
+    /// lifetime, however many drafts take the name after it.
     pub fn retire(&mut self) {
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = lock(&self.table);
+        table.record_retired(&self.name, &self.id);
+        let mut state = self.gate.state();
         state.retired = true;
         self.finished = true;
         self.gate.drained.notify_all();
@@ -128,7 +208,7 @@ impl DraftLifecycle {
 impl Drop for DraftLifecycle {
     fn drop(&mut self) {
         if !self.finished {
-            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.gate.state();
             state.closing = false;
             self.gate.drained.notify_all();
         }
@@ -136,37 +216,39 @@ impl Drop for DraftLifecycle {
 }
 
 impl DraftOperations {
-    /// The gate of `name` for the lifetime `id`. Another lifetime's gate that
-    /// is pinned or closing refuses `id` as stale: the two cannot both be the
-    /// draft at that name. One that is idle or retired is an earlier draft of
-    /// a reused name and gives way to a new gate.
-    fn gate(&self, name: &str, id: &str) -> Result<Arc<DraftGate>> {
-        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = gates.get(name) {
-            if existing.id == id {
-                return Ok(Arc::clone(existing));
-            }
-            let state = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.active > 0 || state.closing && !state.retired {
-                return Err(stale_draft(name));
-            }
-        }
-        let gate = Arc::new(DraftGate {
+    fn table(&self) -> MutexGuard<'_, DraftGateTable> {
+        lock(&self.table)
+    }
+
+    fn lifecycle(
+        &self,
+        workspace: Arc<Workspace>,
+        gate: Arc<DraftGate>,
+        name: &str,
+        id: &str,
+    ) -> DraftLifecycle {
+        DraftLifecycle {
+            workspace,
+            table: Arc::clone(&self.table),
+            gate,
+            name: name.to_string(),
             id: id.to_string(),
-            state: Mutex::new(DraftGateState::default()),
-            drained: Condvar::new(),
-        });
-        gates.insert(name.to_string(), Arc::clone(&gate));
-        Ok(gate)
+            finished: false,
+        }
     }
 
     pub(crate) fn pin(&self, workspace: Arc<Workspace>, name: &str, id: &str) -> Result<DraftPin> {
-        let gate = self.gate(name, id)?;
+        let mut table = self.table();
+        if table.holds_retired(name, id) {
+            return Err(stale_draft(name));
+        }
+        let gate = table.gate(name, id)?;
         {
-            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = gate.state();
             state.admit(name)?;
             state.active += 1;
         }
+        drop(table);
         Ok(DraftPin {
             workspace,
             gate,
@@ -185,11 +267,20 @@ impl DraftOperations {
         name: &str,
         id: &str,
     ) -> Result<DraftLifecycle> {
-        let gate = self.gate(name, id)?;
+        let gate = {
+            let mut table = self.table();
+            if table.holds_retired(name, id) {
+                return Err(stale_draft(name));
+            }
+            let gate = table.gate(name, id)?;
+            let mut state = gate.state();
+            state.admit(name)?;
+            state.closing = true;
+            drop(state);
+            gate
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.admit(name)?;
-        state.closing = true;
+        let mut state = gate.state();
         while state.active > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -204,43 +295,95 @@ impl DraftOperations {
             state = next;
         }
         drop(state);
-        Ok(DraftLifecycle {
-            workspace,
-            gate,
-            name: name.to_string(),
-            id: id.to_string(),
-            finished: false,
-        })
+        Ok(self.lifecycle(workspace, gate, name, id))
     }
 
     /// [`begin`](Self::begin) for a caller that holds other locks: it looks
     /// at no file and never waits. `None` while a pin is live or another
     /// lifecycle of this lifetime is closing, with the draft left as it was,
     /// so the caller can let its locks go and try again.
+    ///
+    /// Memory alone cannot tell which lifetime the marker holds, so a gate
+    /// of another lifetime gives way only once it is retired: one that is
+    /// merely idle may be the draft on disk, and `id` a stale caller's.
     pub(crate) fn try_begin(
         &self,
         workspace: Arc<Workspace>,
         name: &str,
         id: &str,
     ) -> Result<Option<DraftLifecycle>> {
-        let gate = self.gate(name, id)?;
-        {
-            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.retired {
-                return Err(stale_draft(name));
-            }
-            if state.closing || state.active > 0 {
-                return Ok(None);
-            }
-            state.closing = true;
+        let mut table = self.table();
+        if table.holds_retired(name, id) {
+            return Err(stale_draft(name));
         }
-        Ok(Some(DraftLifecycle {
-            workspace,
-            gate,
-            name: name.to_string(),
-            id: id.to_string(),
-            finished: false,
-        }))
+        let closing = || DraftGateState {
+            closing: true,
+            ..DraftGateState::default()
+        };
+        let gate = match table.gates.get(name) {
+            Some(existing) if existing.id == id => {
+                let gate = Arc::clone(existing);
+                let mut state = gate.state();
+                if state.retired {
+                    return Err(stale_draft(name));
+                }
+                if state.closing || state.active > 0 {
+                    return Ok(None);
+                }
+                state.closing = true;
+                drop(state);
+                gate
+            }
+            Some(existing) => {
+                let gives_way = existing.state().retired;
+                if !gives_way {
+                    return Err(stale_draft(name));
+                }
+                table.install(name, id, closing())
+            }
+            None => table.install(name, id, closing()),
+        };
+        drop(table);
+        Ok(Some(self.lifecycle(workspace, gate, name, id)))
+    }
+
+    /// The draft `name`'s marker was just read to hold the lifetime `id`.
+    /// An idle gate of another lifetime gives way to a gate of `id`, so a
+    /// try for that other lifetime is stale and one for `id` can start. A
+    /// gate that is pinned, or closing under a lifecycle that can still
+    /// reopen it, is left as it is: whatever is working on it meets the
+    /// marker itself. A retired `id` never gets a gate back, and the
+    /// lifetime given way is not recorded as retired: the look that read
+    /// `id` may be older than the one that put that gate there.
+    pub(crate) fn observe_id(&self, name: &str, id: &str) {
+        let mut table = self.table();
+        if table.holds_retired(name, id) {
+            return;
+        }
+        if let Some(existing) = table.gates.get(name) {
+            if existing.id == id {
+                return;
+            }
+            let state = existing.state();
+            if state.active > 0 {
+                return;
+            }
+            if state.closing && !state.retired {
+                return;
+            }
+        }
+        table.install(name, id, DraftGateState::default());
+    }
+
+    /// The lifetime `id` no longer has the name `name`: chan removed it,
+    /// and a lifetime ID never comes back. It is retired for good, whatever
+    /// gate the name has now.
+    pub(crate) fn observe_absent(&self, name: &str, id: &str) {
+        let mut table = self.table();
+        table.record_retired(name, id);
+        if let Some(gate) = table.gates.get(name).filter(|gate| gate.id == id) {
+            gate.state().retired = true;
+        }
     }
 }
 
@@ -838,6 +981,122 @@ mod tests {
             busy_draft("untitled").to_string(),
             "draft `untitled` is closing or busy; retry the same lifecycle request"
         );
+    }
+
+    /// A lifetime that retired, its name since taken by another lifetime
+    /// that retired too, is stale to a pin, a lifecycle and a try alike: the
+    /// table's record of retired lifetimes answers before any gate does.
+    #[test]
+    fn a_retired_lifetime_whose_gate_gave_way_is_stale_to_a_pin_a_lifecycle_and_a_try() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        operations
+            .begin(workspace.clone(), "a", &id)
+            .unwrap()
+            .retire();
+        drop(operations.pin(workspace.clone(), "a", "next").unwrap());
+        operations
+            .begin(workspace.clone(), "a", "next")
+            .unwrap()
+            .retire();
+
+        let pinned = operations.pin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(pinned, Err(ChanError::StaleDraft { .. })),
+            "pin: {:?}",
+            pinned.err()
+        );
+        let begun = operations.begin(workspace.clone(), "a", &id);
+        assert!(
+            matches!(begun, Err(ChanError::StaleDraft { .. })),
+            "begin: {:?}",
+            begun.err()
+        );
+        let tried = operations.try_begin(workspace, "a", &id);
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "try: {}",
+            told(&tried)
+        );
+    }
+
+    /// A look that finds another lifetime in the marker leaves a pinned
+    /// gate and a closing one as they are: a try for the lifetime seen is
+    /// stale while either holds the name, and the pinned or closing
+    /// lifetime carries on.
+    #[test]
+    fn a_lifetime_seen_on_disk_leaves_a_pinned_or_closing_gate_of_another_lifetime_alone() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        let held = operations.pin(workspace.clone(), "a", &id).unwrap();
+        operations.observe_id("a", "seen");
+        let tried = operations.try_begin(workspace.clone(), "a", "seen");
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "while pinned: {}",
+            told(&tried)
+        );
+        drop(held);
+
+        let begun = operations.begin(workspace.clone(), "a", &id).unwrap();
+        operations.observe_id("a", "seen");
+        let tried = operations.try_begin(workspace.clone(), "a", "seen");
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "while closing: {}",
+            told(&tried)
+        );
+        let own = operations.try_begin(workspace.clone(), "a", &id);
+        assert!(matches!(own, Ok(None)), "its own try: {}", told(&own));
+        drop(begun);
+        let pinned = operations.pin(workspace, "a", &id);
+        assert!(pinned.is_ok(), "once reopened: {:?}", pinned.err());
+    }
+
+    /// A look that finds a new lifetime in the marker takes the name from a
+    /// retired gate, so a try for any third lifetime is stale; a later look
+    /// that still finds the retired lifetime gives it no gate back.
+    #[test]
+    fn a_lifetime_seen_on_disk_takes_a_retired_name_and_a_retired_lifetime_seen_takes_nothing() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        operations
+            .begin(workspace.clone(), "a", &id)
+            .unwrap()
+            .retire();
+        operations.observe_id("a", "next");
+
+        let tried = operations.try_begin(workspace.clone(), "a", "third");
+        assert!(
+            matches!(tried, Err(ChanError::StaleDraft { .. })),
+            "a third lifetime: {}",
+            told(&tried)
+        );
+        operations.observe_id("a", &id);
+        let tried = operations.try_begin(workspace, "a", "next");
+        assert!(
+            matches!(tried, Ok(Some(_))),
+            "the lifetime seen: {}",
+            told(&tried)
+        );
+    }
+
+    /// A look at the marker that reads an earlier lifetime after the draft
+    /// that has the name was created and seen, a stale look, never retires
+    /// that draft: once it is seen again its pins and its lifecycle start.
+    #[test]
+    fn a_stale_look_at_an_earlier_lifetime_never_retires_the_draft_that_has_the_name() {
+        let (_config, _root, workspace, id) = one_draft();
+        let operations = DraftOperations::default();
+        operations.observe_id("a", &id);
+        operations.observe_id("a", "earlier");
+        operations.observe_id("a", &id);
+
+        let pinned = operations.pin(workspace.clone(), "a", &id);
+        assert!(pinned.is_ok(), "pin: {:?}", pinned.err());
+        drop(pinned);
+        let tried = operations.try_begin(workspace, "a", &id);
+        assert!(matches!(tried, Ok(Some(_))), "try: {}", told(&tried));
     }
 
     #[cfg(unix)]

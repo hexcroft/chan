@@ -654,32 +654,14 @@ pub(crate) fn workspace_id(drafts_dir: &Path, name: &str) -> Result<String> {
     parse_workspace_id(name, &id)
 }
 
-/// The lifetime ID the draft's marker holds now, read as [`workspace_id`]
-/// reads it, for a caller that holds an ID and asks whether the draft is
-/// still that lifetime: `None` is a draft, or a marker, that is gone.
-fn current_workspace_id(drafts_dir: &Path, name: &str) -> Result<Option<String>> {
-    validate_name(name)?;
-    let marker = drafts_dir.join(name).join(WORKSPACE_ID_FILE);
-    match fs::symlink_metadata(&marker) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        _ => workspace_id(drafts_dir, name).map(Some),
-    }
-}
-
 /// Whether the draft `name` is still the lifetime `id`: its marker, read
-/// now, holds that ID. A draft or a marker that is gone, a marker that holds
-/// another ID and one that no longer reads as an ID are all another
-/// lifetime, `StaleDraft`.
+/// now as [`workspace_id`] reads it, holds that ID. A draft or a marker that
+/// is gone, a marker that holds another ID and one that no longer reads as
+/// an ID are all another lifetime, `StaleDraft`, and so is a link at the
+/// draft's name, refused before anything below it is looked at.
 pub(crate) fn ensure_lifetime(drafts_dir: &Path, name: &str, id: &str) -> Result<()> {
-    match current_workspace_id(drafts_dir, name) {
-        Ok(Some(current)) if current == id => Ok(()),
+    match workspace_id(drafts_dir, name) {
+        Ok(current) if current == id => Ok(()),
         Ok(_) | Err(ChanError::DraftBroken { .. } | ChanError::NotFound(_)) => {
             Err(crate::draft_files::stale_draft(name))
         }

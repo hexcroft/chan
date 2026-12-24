@@ -3941,10 +3941,14 @@ impl Workspace {
         }
     }
 
-    /// Persistent identity of a draft in this workspace generation.
+    /// Persistent identity of a draft in this workspace generation. From
+    /// then on this Workspace's draft lifecycles take the name to hold the
+    /// ID read ([`Self::try_begin_draft_lifecycle`]).
     pub fn draft_id(&self, name: &str) -> Result<String> {
         self.ensure_root_available()?;
-        self.draft_store()?.draft_id(name)
+        let id = self.draft_store()?.draft_id(name)?;
+        self.draft_operations.observe_id(name, &id);
+        Ok(id)
     }
 
     /// Draft-only capability facade, tied to this Workspace's lifetime.
@@ -4009,15 +4013,29 @@ impl Workspace {
     /// [`begin_draft_lifecycle`](Self::begin_draft_lifecycle) for a step
     /// that holds other locks, so it can neither wait nor touch a file: it
     /// answers from this Workspace's memory alone. The marker is the
-    /// caller's to look at, before ([`draft_id`](Self::draft_id)) and again
-    /// where the draft is published or removed.
+    /// caller's to look at, before ([`draft_id`](Self::draft_id) or
+    /// [`plan_promotion`](Self::plan_promotion)) and again where the draft
+    /// is published or removed.
     ///
     /// `Ok(None)` while a pin is live or another lifecycle of this lifetime
     /// is closing, with nothing changed, so the caller can let its locks go
-    /// and try again. [`ChanError::StaleDraft`] when this lifetime is
-    /// retired, or when another lifetime that is pinned or closing holds
-    /// the name. Otherwise the draft takes no new pin until the returned
-    /// guard is retired or dropped.
+    /// and try again. [`ChanError::StaleDraft`] when chan retired this
+    /// lifetime (a discard, a promotion, a retired lifecycle), whatever
+    /// drafts took the name since, or when the name's gate holds another
+    /// lifetime that is not retired: pinned, closing or idle. Otherwise the
+    /// draft takes no new pin until the returned guard is retired or
+    /// dropped.
+    ///
+    /// The gate a name holds is the lifetime this Workspace last saw in its
+    /// marker, through `draft_id`, `plan_promotion`, a create, a proven
+    /// keep or a pin. Where the name has no gate, or its gate is retired, a
+    /// lifetime it never saw is taken as asked: that is the caller's look
+    /// at the marker to prove. A caller that skips the look and asks for an
+    /// ID the draft no longer has holds the name closing, so the live
+    /// draft's pins are stale until that caller's publication finds the
+    /// marker changed and its guard is dropped. A lifetime removed outside
+    /// chan is never retired here, so once its successor is retired a try
+    /// for it can take the lifecycle again in the same way.
     pub fn try_begin_draft_lifecycle(
         self: &std::sync::Arc<Self>,
         name: &str,
@@ -4038,7 +4056,9 @@ impl Workspace {
             .draft_store()?
             .create_draft(name, primary_leaf, content)?;
         self.ensure_root_available()?;
-        Ok(id.expect("a workspace draft store writes a lifetime marker"))
+        let id = id.expect("a workspace draft store writes a lifetime marker");
+        self.draft_operations.observe_id(name, &id);
+        Ok(id)
     }
 
     /// Keep `content`, the text of a document whose file is gone, as the
@@ -4067,8 +4087,14 @@ impl Workspace {
         content: &str,
     ) -> Result<crate::RecoveredDraft> {
         self.ensure_root_available()?;
-        self.draft_store()?
-            .keep_recovered(name, primary_leaf, content)
+        let kept = self
+            .draft_store()?
+            .keep_recovered(name, primary_leaf, content)?;
+        // An unproven draft may no longer be what has the name.
+        if let crate::RecoveredDraft::Proven { id } = &kept {
+            self.draft_operations.observe_id(name, id);
+        }
+        Ok(kept)
     }
 
     /// Create an empty draft directory with its lifetime marker in the
@@ -4079,6 +4105,10 @@ impl Workspace {
         self.ensure_root_available()?;
         let created = self.draft_store()?.create_draft_dir(name)?;
         self.ensure_root_available()?;
+        // The store answers no lifetime ID, so the marker it wrote is read.
+        if let Ok(id) = self.draft_store()?.draft_id(name) {
+            self.draft_operations.observe_id(name, &id);
+        }
         Ok(created)
     }
 
@@ -4107,15 +4137,28 @@ impl Workspace {
         self.draft_store()?.inspect(name)
     }
 
-    /// Move a draft to its dedicated flat sidecar trash.
+    /// Move a draft to its dedicated flat sidecar trash. The lifetime its
+    /// marker held just before is retired in this Workspace: a discard that
+    /// succeeded removed whatever had the name, and a lifetime ID never
+    /// comes back, so a try for it is stale from then on.
     pub fn discard_draft(&self, name: &str) -> Result<()> {
-        self.draft_store()?.discard(name)
+        let store = self.draft_store()?;
+        let discarded = store.draft_id(name).ok();
+        store.discard(name)?;
+        if let Some(id) = discarded {
+            self.draft_operations.observe_absent(name, &id);
+        }
+        Ok(())
     }
 
     /// Discard a broken sidecar draft without a client-held lifetime ID.
     /// The store checks the marker again under its mutation lock, so a
-    /// healthy draft cannot be removed through this recovery path.
+    /// healthy draft cannot be removed through this recovery path. Each
+    /// call closes the name under a lifetime of its own, which it retires,
+    /// so a later broken draft at the name is discarded as this one was.
     pub fn discard_broken_draft(self: &std::sync::Arc<Self>, name: &str) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BROKEN_DISCARDS: AtomicU64 = AtomicU64::new(0);
         match self.draft_id(name) {
             Err(ChanError::DraftBroken { .. }) => {}
             Ok(_) | Err(ChanError::NotFound(_)) => {
@@ -4123,9 +4166,11 @@ impl Workspace {
             }
             Err(error) => return Err(error),
         }
-        let mut lifecycle = self
-            .draft_operations
-            .begin(self.clone(), name, "<broken>")?;
+        let token = format!(
+            "<broken-{}>",
+            BROKEN_DISCARDS.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut lifecycle = self.draft_operations.begin(self.clone(), name, &token)?;
         lifecycle.workspace().draft_store()?.discard_broken(name)?;
         lifecycle.retire();
         Ok(())
@@ -7956,6 +8001,10 @@ mod removal_tests;
 #[cfg(test)]
 #[path = "workspace_removal_regression_tests.rs"]
 mod removal_regression_tests;
+
+#[cfg(test)]
+#[path = "draft_lifecycle_regression_tests.rs"]
+mod draft_lifecycle_regression_tests;
 
 #[cfg(test)]
 mod tests {
