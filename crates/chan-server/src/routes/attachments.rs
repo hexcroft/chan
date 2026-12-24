@@ -2,7 +2,7 @@
 //!
 //! The frontend sends one part named `file` and an explicit destination
 //! directory. We slugify the original filename and retry occupied names
-//! with numbered suffixes. Workspace uploads use `Workspace::create_bytes`;
+//! with numbered suffixes. Workspace uploads admit each name separately;
 //! draft uploads hold a draft lifetime permit and use its file facade.
 //! Both paths use exclusive publication and return a tagged file identity.
 //!
@@ -15,15 +15,20 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chan_workspace::{AtomicWriteKind, ChanError, Workspace};
 
 use crate::error::{err, err_from, err_state};
 use crate::extract::{Multipart, Query};
-use crate::routes::files::{draft_event, FileIdentity, FileRoot, MutationWindowQuery};
-use crate::routes::run_blocking;
+use crate::routes::files::{
+    admit_create, draft_event, editors_closing, editors_frozen_response, make_folders,
+    session_path, take_back_folders, FileIdentity, FileRoot, MutationWindowQuery,
+};
+use crate::routes::{run_blocking, run_to_end};
 use crate::signal::now_unix_secs;
 use crate::state::AppState;
 use crate::util::{slugify_for_filename, split_filename};
@@ -47,7 +52,7 @@ pub async fn api_post_attachment(
     // doesn't let us re-read parts. Order on the wire is up to the
     // client; pick the first `file` field we see and take the last
     // destination field (so a duplicate doesn't silently win the wrong way).
-    let mut chosen: Option<(String, Vec<u8>)> = None;
+    let mut chosen: Option<(String, Bytes)> = None;
     let mut dir_override: Option<String> = None;
     let mut root_value: Option<String> = None;
     let mut draft_id: Option<String> = None;
@@ -59,7 +64,7 @@ pub async fn api_post_attachment(
                     "file" if chosen.is_none() => {
                         let filename = field.file_name().unwrap_or("").to_owned();
                         let bytes = match field.bytes().await {
-                            Ok(b) => b.to_vec(),
+                            Ok(b) => b,
                             Err(e) => {
                                 return err(
                                     StatusCode::BAD_REQUEST,
@@ -160,95 +165,158 @@ pub async fn api_post_attachment(
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
     };
-    // Reserve suppression before publication so the watcher cannot race
-    // the write's attribution. Failed attempts cancel their reservation.
-    let self_writes = Arc::clone(&state.self_writes);
-    let events_tx = state.events_tx.clone();
-    let source_w = window.window().map(str::to_string);
-    let result = run_blocking("attachment write", move || {
-        let pin = if root == FileRoot::Draft {
-            Some(workspace.pin_draft(&dir, draft_id.as_deref().expect("checked above"))?)
+    const LAST_ATTEMPT: u32 = 1001;
+    let candidate = move |dir: &str, attempt: u32| {
+        let mut name = match attempt {
+            0 => stem_or_default.clone(),
+            LAST_ATTEMPT => format!("{stem_or_default}-{}", now_unix_secs()),
+            n => format!("{stem_or_default}-{n}"),
+        };
+        if !ext.is_empty() {
+            name.push('.');
+            name.push_str(&ext);
+        }
+        if dir.is_empty() {
+            name
         } else {
-            None
-        };
-        let join_filename = |name: &str| -> String {
-            if dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{dir}/{name}")
-            }
-        };
-        let build_name = |suffix: Option<u32>| -> String {
-            let base = match suffix {
-                None => stem_or_default.clone(),
-                Some(n) => format!("{stem_or_default}-{n}"),
-            };
-            if ext.is_empty() {
-                base
-            } else {
-                format!("{base}.{ext}")
-            }
-        };
-        for attempt in 0..=1001 {
-            let rel = if attempt == 1001 {
-                let base = format!("{stem_or_default}-{}", now_unix_secs());
-                join_filename(&if ext.is_empty() {
-                    base
-                } else {
-                    format!("{base}.{ext}")
-                })
-            } else {
-                join_filename(&build_name((attempt > 0).then_some(attempt)))
-            };
-            #[cfg(test)]
-            tests::pause_before_publish(workspace.root(), bytes[0]);
-            let reservation =
-                (root == FileRoot::Workspace).then(|| self_writes.reserve_after_preflight(&rel));
-            let write = match &pin {
-                Some(pin) => pin
+            format!("{dir}/{name}")
+        }
+    };
+
+    if root == FileRoot::Draft {
+        let events_tx = state.events_tx.clone();
+        let source_w = window.window().map(str::to_string);
+        let result = run_blocking("attachment write", move || {
+            let pin = workspace.pin_draft(&dir, draft_id.as_deref().expect("checked above"))?;
+            for attempt in 0..=LAST_ATTEMPT {
+                let rel = candidate(&dir, attempt);
+                #[cfg(test)]
+                tests::pause_before_publish(workspace.root(), bytes[0]);
+                match pin
                     .workspace()
                     .draft_files()?
-                    .create_bytes(&rel, pin.id(), &bytes),
-                None => workspace.create_bytes(&rel, &bytes),
-            };
-            match write {
-                Ok(()) => {
-                    let identity = match &pin {
-                        Some(pin) => FileIdentity::draft(rel, pin.id().to_string()),
-                        None => FileIdentity::workspace(rel),
-                    };
-                    // A workspace file's frame is the watcher's; a draft
-                    // has none behind it, so its worker announces it.
-                    if identity.root == FileRoot::Draft {
+                    .create_bytes(&rel, pin.id(), &bytes)
+                {
+                    Ok(()) => {
+                        let identity = FileIdentity::draft(rel, pin.id().to_string());
+                        // Drafts have no watcher, so the worker announces the write.
                         #[cfg(test)]
                         super::announce_hold::after_store(source_w.as_deref());
                         let event =
                             draft_event("modified", identity.clone(), None, source_w.as_deref());
                         let _ = events_tx.send(event);
+                        return Ok(identity);
                     }
-                    return Ok::<_, chan_workspace::ChanError>(identity);
+                    Err(ChanError::PathAlreadyExists(_)) if attempt < LAST_ATTEMPT => continue,
+                    Err(error) => return Err(error),
                 }
-                Err(error) => {
-                    if let Some(reservation) = reservation {
-                        self_writes.cancel(reservation);
-                    }
-                    if !matches!(error, chan_workspace::ChanError::PathAlreadyExists(_))
-                        || attempt == 1001
-                    {
-                        return Err(error);
-                    }
+            }
+            unreachable!("the final exclusive publication returns success or an error")
+        })
+        .await;
+        return match result {
+            Ok(Ok(identity)) => Json(identity).into_response(),
+            Ok(Err(error)) => err_from(&error),
+            Err(failed) => failed.into_response(),
+        };
+    }
+
+    run_to_end("attachment write", async move {
+        for attempt in 0..=LAST_ATTEMPT {
+            let rel = match session_path(&candidate(&dir, attempt)) {
+                Ok(rel) => rel,
+                Err(error) => return err_from(&error),
+            };
+            #[cfg(test)]
+            if let Err(failed) = run_blocking("attachment pause", {
+                let workspace = Arc::clone(&workspace);
+                let marker = bytes[0];
+                move || tests::pause_before_publish(workspace.root(), marker)
+            })
+            .await
+            {
+                return failed.into_response();
+            }
+            let (paths, folders) = match admit_create(&state, &workspace, &rel).await {
+                Ok(admitted) => admitted,
+                Err(refusal) => return refusal,
+            };
+            if editors_closing(&state) {
+                return editors_frozen_response("attachment");
+            }
+            // The name can be taken already or lost at publication. A taken
+            // ancestor, on the other hand, defeats every suffix.
+            let retry = |error: &ChanError| {
+                attempt < LAST_ATTEMPT
+                    && matches!(error, ChanError::PathAlreadyExists(at) if at == &rel)
+            };
+            if let Err(error) = state
+                .doc_sessions
+                .prepare_destination(&rel, &workspace, &paths.lease)
+                .await
+            {
+                if retry(&error) {
+                    continue;
                 }
+                return err_from(&error);
+            }
+            let reservation = state.self_writes.reserve_from(&rel, window.window());
+            let result = run_blocking("attachment write", {
+                let state = Arc::clone(&state);
+                let workspace = Arc::clone(&workspace);
+                let cover = paths.lease.share();
+                let rel = rel.clone();
+                let bytes = bytes.clone();
+                move || {
+                    let _cover = cover;
+                    if editors_closing(&state) {
+                        return None;
+                    }
+                    Some(create_attachment(
+                        &workspace,
+                        &rel,
+                        &folders.missing,
+                        &bytes,
+                    ))
+                }
+            })
+            .await;
+            if !matches!(result, Ok(Some(Ok(())))) {
+                state.self_writes.cancel(reservation);
+            }
+            match result {
+                Ok(Some(Ok(()))) => return Json(FileIdentity::workspace(rel)).into_response(),
+                Ok(Some(Err(error))) if retry(&error) => continue,
+                Ok(Some(Err(error))) => return err_from(&error),
+                Ok(None) => return editors_frozen_response("attachment"),
+                Err(failed) => return failed.into_response(),
             }
         }
         unreachable!("the final exclusive publication returns success or an error")
     })
-    .await;
-    let identity = match result {
-        Ok(Ok(identity)) => identity,
-        Ok(Err(e)) => return err_from(&e),
-        Err(failed) => return failed.into_response(),
-    };
-    Json(identity).into_response()
+    .await
+    .into_response()
+}
+
+/// The body is buffered before admission. Stage it in the existing
+/// folder so a lost parent cannot be recreated outside the held keys.
+fn create_attachment(
+    workspace: &Workspace,
+    rel: &str,
+    missing: &[String],
+    bytes: &[u8],
+) -> chan_workspace::Result<()> {
+    let mut made = Vec::new();
+    let result = make_folders(workspace, missing, &mut made).and_then(|()| {
+        let open = workspace.open_create_stage_in_existing(rel, AtomicWriteKind::Bytes)?;
+        let mut staged = workspace.feed_stage(open, |sink| sink.write_chunk(bytes))?;
+        workspace.sync_staged_create(&mut staged)?;
+        workspace.commit_staged_create_new(staged).map(drop)
+    });
+    if result.is_err() {
+        take_back_folders(workspace, &made, "attachment");
+    }
+    result
 }
 
 #[cfg(test)]
@@ -281,27 +349,207 @@ mod tests {
         }
     }
 
-    async fn upload(state: Arc<AppState>, bytes: &str) -> (StatusCode, String) {
+    fn attachment_state() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        (cfg, root, state)
+    }
+
+    async fn post_attachment(
+        state: &Arc<AppState>,
+        dir: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
         let app = axum::Router::new()
             .route("/api/attachments", axum::routing::post(api_post_attachment))
-            .with_state(state);
-        let body = format!(
-            "--upload\r\nContent-Disposition: form-data; name=\"dir\"\r\n\r\n\r\n\
-             --upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\n\r\n{bytes}\r\n--upload--\r\n"
-        );
-        let response = app
-            .oneshot(
-                Request::post("/api/attachments")
-                    .header("content-type", "multipart/form-data; boundary=upload")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
+            .with_state(Arc::clone(state));
+        let mut body = format!(
+            "--upload\r\nContent-Disposition: form-data; name=\"dir\"\r\n\r\n{dir}\r\n\
+             --upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--upload--\r\n");
+        let request = Request::post("/api/attachments?w=editor")
+            .header("content-type", "multipart/form-data; boundary=upload")
+            .body(Body::from(body))
+            .unwrap();
+        let response = crate::path_gate::top_level(app.oneshot(request))
             .await
             .unwrap();
         let status = response.status();
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .map(|value| value.to_str().unwrap().to_owned());
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, retry, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn upload(state: Arc<AppState>, bytes: &str) -> (StatusCode, String) {
+        let (status, _, value) = post_attachment(&state, "", "image.png", bytes.as_bytes()).await;
         (status, value["path"].as_str().unwrap().to_owned())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attachment_creation_obeys_a_held_suffix_and_a_held_missing_folder() {
+        let (_cfg, root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_bytes("top/image.png", b"original").unwrap();
+        for (dir, key) in [("./top//", "top/image-1.png"), ("top/a/b", "top/a")] {
+            let held = state.gate.test_hold_key(key).await;
+            let (status, retry, body) = post_attachment(&state, dir, "image.png", b"mine").await;
+            drop(held);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{key}: {body}");
+            assert_eq!(retry.as_deref(), Some("1"));
+            assert_eq!(body["code"], "path_busy");
+            assert_eq!(state.gate.test_keys_in_use(), 0);
+            assert!(state.gate.fences().is_empty());
+        }
+        assert_eq!(workspace.read("top/image.png").unwrap(), b"original");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("top")).unwrap().count(),
+            1
+        );
+        assert!(!state.self_writes.should_suppress("top/image-1.png"));
+    }
+
+    #[tokio::test]
+    async fn attachment_creation_holds_its_folders_and_notes_the_window_before_publish() {
+        use crate::self_writes::SelfWriteOrigin;
+
+        let (_cfg, _root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("top").unwrap();
+        let leaf = "top/a/b/image.png";
+        let seen = Arc::new(Mutex::new(None));
+        let _hook = chan_workspace::judged_publish_hooks::set(&workspace.root().join(leaf), {
+            let state = Arc::clone(&state);
+            let seen = Arc::clone(&seen);
+            move || {
+                let keys = ["top", "top/a", "top/a/b", leaf];
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| state.gate.test_users(key)),
+                    keys.map(|key| state.gate.fences().covers(key)),
+                    state.self_writes.origin(leaf),
+                ));
+            }
+        });
+        let (status, _, answer) = post_attachment(&state, "./top//a/b", "image.png", b"mine").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["path"], leaf);
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some((
+                [1; 4],
+                [false, false, false, true],
+                SelfWriteOrigin::Window("editor".into()),
+            ))
+        );
+        assert_eq!(workspace.read(leaf).unwrap(), b"mine");
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attachment_creation_takes_back_only_its_own_empty_folders() {
+        let (_cfg, root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        let theirs = workspace.root().join("their");
+        let _hook = chan_workspace::judged_publish_hooks::set(&theirs, {
+            let theirs = theirs.clone();
+            move || std::fs::create_dir(theirs).unwrap()
+        });
+        let (status, _, body) = post_attachment(&state, "their/a/b", "note.md", &[0xff]).await;
+        assert!(!status.is_success(), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("UTF-8"), "{body}");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("their"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!state.self_writes.should_suppress("their/a/b/note.md"));
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+        assert!(state.gate.fences().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attachment_creation_refuses_a_dirty_deletion_without_trying_a_suffix() {
+        let (_cfg, root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        let path = "top/note.md";
+        workspace.write_text(path, "base").unwrap();
+        let page = state
+            .doc_sessions
+            .attach(&workspace, path, "w", None)
+            .await
+            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![crate::doc_sessions::changes::UpdateJson {
+                client_id: "c".into(),
+                changes: serde_json::from_value(serde_json::json!([4, [0, "!"]])).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.session().authority_view().0, "base!");
+        assert_eq!(workspace.read_text(path).unwrap(), "base");
+        workspace.remove(path).unwrap();
+
+        let (status, _, body) = post_attachment(&state, "top", "note.md", b"mine").await;
+        assert!(!status.is_success(), "{body}");
+        assert_eq!(
+            page.session().http_write_view().conflict_mtime_ns,
+            Some(None)
+        );
+        assert_eq!(page.session().authority_view().0, "base!");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("top")).unwrap().count(),
+            0
+        );
+        assert!(!state.self_writes.should_suppress(path));
+        assert!(!state.self_writes.should_suppress("top/note-1.md"));
+    }
+
+    #[tokio::test]
+    async fn attachment_creation_retires_a_gone_history_only_after_thaw() {
+        let (_cfg, _root, state) = attachment_state();
+        let workspace = state.try_workspace().unwrap();
+        let path = "note.md";
+        workspace.write_text(path, "same").unwrap();
+        let stat = workspace.stat(path).unwrap();
+        let id =
+            crate::doc_sessions::seed_cold_checkpoint(&workspace, path, b"same", stat.mtime_ns, 7);
+        let history = || crate::doc_sessions::cold_authority(&workspace, path, "same", &stat);
+        state.doc_sessions.load_recoveries(&workspace).await;
+        workspace.remove(path).unwrap();
+        let frozen = state.scene_sessions.freeze();
+        let (status, retry, body) = post_attachment(&state, "", path, b"same").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(retry.as_deref(), Some("1"));
+        assert!(!workspace.exists(path));
+        assert!(!state.self_writes.should_suppress(path));
+        assert_eq!(history(), Some((id, 7)));
+        drop(frozen);
+
+        let (status, _, body) = post_attachment(&state, "", path, b"same").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["path"], path);
+        assert_eq!(workspace.read(path).unwrap(), b"same");
+        assert_eq!(history(), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -478,7 +726,9 @@ mod tests {
         ];
         let mut answers = Vec::new();
         for query in &tagged {
-            let response = post(query.clone()).await.unwrap();
+            let response = crate::path_gate::top_level(post(query.clone()))
+                .await
+                .unwrap();
             answers.push((query.as_str(), response.status().as_u16()));
         }
         let refused: Vec<_> = tagged
@@ -490,7 +740,9 @@ mod tests {
         assert_eq!(workspace.read("b/image.png").unwrap(), b"user bytes");
         assert_eq!(names(&draft_dir), draft_before);
 
-        let response = post("w=w-1&root=workspace".to_owned()).await.unwrap();
+        let response = crate::path_gate::top_level(post("w=w-1&root=workspace".to_owned()))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
