@@ -5663,6 +5663,20 @@ mod tests {
         }
         session.lock_state().move_state = Some(MoveState::Flagged { owner: 1 });
         assert!(matches!(offer(), Err(PushError::Moving)));
+        // The close and the freeze answer before a move's hold does.
+        session.closed.store(true, Ordering::Relaxed);
+        assert!(
+            matches!(offer(), Err(PushError::Closed)),
+            "a push to a closed session a move holds is refused closed"
+        );
+        session.closed.store(false, Ordering::Relaxed);
+        {
+            let _freeze = fx.registry.freeze();
+            assert!(
+                matches!(offer(), Err(PushError::Resetting)),
+                "a push to a session a move holds, under a freeze, is refused resetting"
+            );
+        }
         session.lock_state().move_state = None;
         session.lock_state().session_state = SessionState::Removed;
         assert!(matches!(offer(), Err(PushError::Removed)));
@@ -9741,6 +9755,18 @@ mod tests {
                 .collect()
         }
 
+        /// The frame types `rx` holds now, in order, a flush that reports a
+        /// write that did not reach the disk named `flush error`.
+        fn heard(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            drain(rx)
+                .iter()
+                .map(|frame| match frame["type"].as_str() {
+                    Some("flush") if frame["error"].is_string() => "flush error".to_string(),
+                    kind => kind.unwrap_or("").to_string(),
+                })
+                .collect()
+        }
+
         /// What `canvas`'s push of an element `id` answers, as its Debug form.
         fn push(canvas: &SceneAttachHandle, id: &str) -> String {
             format!("{:?}", canvas.push(vec![elem(id, 1, 1, "a1")], None, None))
@@ -9992,17 +10018,20 @@ mod tests {
         ///
         /// A write that refuses leaves its token's flag, and a write whose
         /// token does not hold the drawing is the error. A drawing in a
-        /// conflict is refused before any lock, and one whose write of its
-        /// file fails is refused after its round: a push is still refused
+        /// conflict is refused before any lock, its canvases told nothing, and
+        /// one whose write of its file fails is refused after its round, its
+        /// canvases told of the failed write: a push is still refused
         /// `moving`, and once the token is dropped a push is answered as with
-        /// no move near it. A drawing whose flag went from behind its token is
-        /// the error, neither removed nor held, and the token owns no mark. A
-        /// drawing removed before its preparation is flagged all the same, its
-        /// push refused `moving` before its write and after it; its write takes
-        /// nothing of it, and its token settled with `true` leaves it removed
-        /// as it was, its canvases told nothing more. Once each write has
-        /// answered and the test's lease is let go, the drawing's io lock is
-        /// free and no key is in use.
+        /// no move near it. A drawing closed before its write takes nothing
+        /// before any lock: its file still lacks its element, its flag stands
+        /// and goes once the token is dropped. A drawing whose flag went from
+        /// behind its token is the error, neither removed nor held, and the
+        /// token owns no mark. A drawing removed before its preparation is
+        /// flagged all the same, its push refused `moving` before its write
+        /// and after it; its write takes nothing of it, and its token settled
+        /// with `true` leaves it removed as it was, its canvases told nothing
+        /// more. Once each write has answered and the test's lease is let go,
+        /// the drawing's io lock is free and no key is in use.
         #[tokio::test]
         async fn the_write_turns_the_flag_into_the_mark_and_a_write_that_refuses_leaves_the_flag() {
             fn send_sync_static<T: Send + Sync + 'static>() {}
@@ -10093,23 +10122,25 @@ mod tests {
 
             let conflict = {
                 let fx = fixture(&[(PATH, &body(json!([])))]);
-                let (canvas, _frames) = attach(&fx, PATH, "w1").await;
+                let (canvas, mut frames) = attach(&fx, PATH, "w1").await;
                 let session = Arc::clone(canvas.session());
                 assert_eq!(push(&canvas, "drawn"), "Ok(())", "fixture: an element");
                 let stat = fx.workspace.stat(PATH).unwrap();
                 session.test_force_conflict(body(json!([elem("theirs", 1, 1, "a2")])), &stat);
                 let lease = own_move(&fx, PATH).await;
                 let leaving = prepare(&fx, PATH, &lease);
+                drain(&mut frames);
                 let answer = write(&fx, &leaving, &lease).await;
+                let told = heard(&mut frames);
                 drop(lease);
                 let freed = let_go(&fx, &session);
                 let pushed = push(&canvas, "y");
                 drop(leaving);
-                (answer, freed, pushed, push(&canvas, "z"))
+                (answer, told, freed, pushed, push(&canvas, "z"))
             };
             let failed = {
                 let fx = fixture(&[(PATH, &body(json!([])))]);
-                let (canvas, _frames) = attach(&fx, PATH, "w1").await;
+                let (canvas, mut frames) = attach(&fx, PATH, "w1").await;
                 let session = Arc::clone(canvas.session());
                 assert_eq!(push(&canvas, "drawn"), "Ok(())", "fixture: an element");
                 let file = fx.root.path().join(PATH);
@@ -10119,13 +10150,32 @@ mod tests {
                 std::fs::set_permissions(&file, readonly).unwrap();
                 let lease = own_move(&fx, PATH).await;
                 let leaving = prepare(&fx, PATH, &lease);
+                drain(&mut frames);
                 let answer = write(&fx, &leaving, &lease).await;
+                let told = heard(&mut frames);
                 drop(lease);
                 let freed = let_go(&fx, &session);
                 let pushed = push(&canvas, "y");
                 drop(leaving);
                 std::fs::set_permissions(&file, writable).unwrap();
-                (answer, freed, pushed, push(&canvas, "z"))
+                (answer, told, freed, pushed, push(&canvas, "z"))
+            };
+            let closed = {
+                let fx = fixture(&[(PATH, &body(json!([])))]);
+                let (canvas, _frames) = attach(&fx, PATH, "w1").await;
+                let session = Arc::clone(canvas.session());
+                assert_eq!(push(&canvas, "drawn"), "Ok(())", "fixture: an element");
+                let lease = own_move(&fx, PATH).await;
+                let leaving = prepare(&fx, PATH, &lease);
+                let owner = leaving.owner;
+                let flag = format!("{:?}", Some(MoveState::Flagged { owner }));
+                session.closed.store(true, Ordering::SeqCst);
+                let answer = write(&fx, &leaving, &lease).await;
+                drop(lease);
+                let freed = let_go(&fx, &session);
+                let left = (file_holds(&fx, PATH, "drawn"), hold_of(&session) == flag);
+                drop(leaving);
+                (answer, freed, left, hold_of(&session))
             };
             let freed = {
                 let fx = fixture(&[(PATH, &body(json!([])))]);
@@ -10173,19 +10223,26 @@ mod tests {
                     push(&canvas, "z"),
                 )
             };
-            let refused = |answer: &str| {
+            let refused = |answer: &str, told: &[&str]| {
                 (
                     answer.to_string(),
+                    told.iter().map(|kind| kind.to_string()).collect::<Vec<_>>(),
                     (true, 0),
                     "Err(Moving)".to_string(),
                     "Ok(())".to_string(),
                 )
             };
             assert_eq!(
-                (conflict, failed, freed, removed),
+                (conflict, failed, closed, freed, removed),
                 (
-                    refused("unwritten"),
-                    refused("unwritten"),
+                    refused("unwritten", &[]),
+                    refused("unwritten", &["flush error"]),
+                    (
+                        "nothing".to_string(),
+                        (true, 0),
+                        (false, true),
+                        "None".to_string()
+                    ),
                     (
                         false,
                         "io: the move does not hold the session".to_string(),
@@ -10204,21 +10261,25 @@ mod tests {
                         "Err(Removed)".to_string()
                     ),
                 ),
-                "((the write, (the io lock free, the keys in use) once it answered and the \
-                 lease went, a push, a push once the token is dropped) in a conflict and with \
-                 its file's write failing, (the token owns a mark, the write, (the io lock free, \
-                 the keys in use), (removed, held)) with the flag gone from behind the token, \
-                 (the frames of the removal, a push, the write, (the io lock free, the keys in \
-                 use), a push, the token owns a mark, the state, the frames, a push) once \
-                 settled with true, for a drawing removed before its preparation)"
+                "((the write, the frames it fanned, (the io lock free, the keys in use) once it \
+                 answered and the lease went, a push, a push once the token is dropped) in a \
+                 conflict and with its file's write failing, (the write, (the io lock free, the \
+                 keys in use), (the file holds the element, the flag standing), the hold once \
+                 the token is dropped) for a drawing closed before its write, (the token owns a \
+                 mark, the write, (the io lock free, the keys in use), (removed, held)) with the \
+                 flag gone from behind the token, (the frames of the removal, a push, the write, \
+                 (the io lock free, the keys in use), a push, the token owns a mark, the state, \
+                 the frames, a push) once settled with true, for a drawing removed before its \
+                 preparation)"
             );
         }
 
         /// The flusher's tick leaves a drawing a move holds as it is, its debt
         /// kept for a tick once the hold has ended. Flagged, a drawing with an
         /// element its file lacks and a flush asked for is not written and the
-        /// flush stays asked for; marked, a record asked for stays due. Once
-        /// the hold ends, one tick does what was owed.
+        /// flush stays asked for; marked, a record asked for stays due; no key
+        /// is in use either way. Once the hold ends, one tick does what was
+        /// owed.
         #[tokio::test]
         async fn the_tick_leaves_a_held_drawing_and_meets_its_debt_once_the_hold_ends() {
             let flag_arm = {
@@ -10228,8 +10289,10 @@ mod tests {
                 assert_eq!(push(&canvas, "drawn"), "Ok(())", "fixture: an element");
                 session.lock_state().flush_now = true;
                 let leaving = prepared(&fx, PATH).await;
+                let keys = fx.registry.gate.test_keys_in_use();
                 bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
                 let held = (
+                    keys,
                     file_holds(&fx, PATH, "drawn"),
                     session.lock_state().flush_now,
                 );
@@ -10255,19 +10318,20 @@ mod tests {
             };
             assert_eq!(
                 (flag_arm, mark_arm),
-                (((false, true), (true, false)), ((0, false, true), false)),
-                "(((the file holds the element, the flush asked for) after a tick while \
-                 flagged, the same after a tick once the token is dropped), ((the keys in use, \
+                (((0, false, true), (true, false)), ((0, false, true), false)),
+                "(((the keys in use, the file holds the element and the flush asked for after a \
+                 tick) while flagged, (the file holds the element, the flush asked for) after a \
+                 tick once the token is dropped), ((the keys in use, \
                  the record due after the write, the record asked for and due after a tick) \
                  while marked, the record due after a tick once the token is settled))"
             );
         }
 
         /// The reaper leaves a drawing a move holds open, though it is detached
-        /// past its grace, owes no record and its io lock and record lock are
-        /// free; once the hold has ended and the drawing owes nothing, the next
-        /// pass closes it. Flagged and marked alike: a mark taken back leaves
-        /// its record due until a tick's record write.
+        /// past its grace, owes no record, its io lock and record lock are free
+        /// and no key is in use; once the hold has ended and the drawing owes
+        /// nothing, the next pass closes it. Flagged and marked alike: a mark
+        /// taken back leaves its record due until a tick's record write.
         #[tokio::test]
         async fn the_reaper_leaves_a_held_drawing_and_closes_it_once_the_hold_ends() {
             let mut arms = Vec::new();
@@ -10287,6 +10351,7 @@ mod tests {
                     session.lock_state().recovery_pending,
                     session.test_io_lock().try_lock().is_ok(),
                     session.record_lock.try_lock().is_ok(),
+                    fx.registry.gate.test_keys_in_use(),
                 );
                 fx.registry.reap_pass();
                 let spared = (
@@ -10304,12 +10369,24 @@ mod tests {
             assert_eq!(
                 arms,
                 [
-                    ("flag", (0, false, true, true), (false, true), false, true),
-                    ("mark", (0, false, true, true), (false, true), false, true),
+                    (
+                        "flag",
+                        (0, false, true, true, 0),
+                        (false, true),
+                        false,
+                        true
+                    ),
+                    (
+                        "mark",
+                        (0, false, true, true, 0),
+                        (false, true),
+                        false,
+                        true
+                    ),
                 ],
                 "(the hold, (the canvases attached, the record due, the io lock free, the \
-                 record lock free), (closed, in the registry) after a pass, the record due once \
-                 the hold ended and a tick ran, closed by the next pass)"
+                 record lock free, the keys in use), (closed, in the registry) after a pass, the \
+                 record due once the hold ended and a tick ran, closed by the next pass)"
             );
         }
 
@@ -10321,7 +10398,7 @@ mod tests {
         /// wrote back, is left the registry's, open and removed, nothing fanned
         /// and its fold owed; the hold taken back, the next reconcile folds the
         /// file in, the drawing clean with the file's scene, as for any removed
-        /// drawing whose file is back.
+        /// drawing whose file is back. No key is in use at any report.
         #[tokio::test]
         async fn a_watchers_report_leaves_a_held_drawing_and_its_fold_stays_owed() {
             let mut arms = Vec::new();
@@ -10360,8 +10437,10 @@ mod tests {
                 fx.external_write(PATH, &body(json!([elem("theirs", 1, 1, "a2")])));
                 let leaving = prepared(&fx, PATH).await;
                 drain(&mut frames);
+                let keys = fx.registry.gate.test_keys_in_use();
                 bounded(fx.registry.reconcile_event(&fx.workspace, modified(PATH))).await;
                 let left = (
+                    keys,
                     fx.registry
                         .get(PATH)
                         .is_some_and(|live| Arc::ptr_eq(&live, &session)),
@@ -10400,17 +10479,17 @@ mod tests {
                         ),
                     ],
                     (
-                        (true, false, true, true, Vec::<String>::new()),
+                        (0, true, false, true, true, Vec::<String>::new()),
                         (true, false, "clean", true)
                     )
                 ),
                 "(per hold (the hold, (the keys in use, the scene holds the other program's \
                  element, the frames, the fold owed, removed, the token owns a mark) after the \
-                 report, the scene holds it after a reconcile once the hold ended), ((the \
-                 registry's, closed, removed, the fold owed, the frames) after the report, (the \
-                 registry's, removed, the state, the scene holds the file's element) after a \
-                 reconcile once the hold ended) for a flagged drawing removed before its file \
-                 came back)"
+                 report, the scene holds it after a reconcile once the hold ended), ((the keys \
+                 in use, the registry's, closed, removed, the fold owed, the frames) after the \
+                 report, (the registry's, removed, the state, the scene holds the file's \
+                 element) after a reconcile once the hold ended) for a flagged drawing removed \
+                 before its file came back)"
             );
         }
 

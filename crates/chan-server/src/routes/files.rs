@@ -24903,7 +24903,8 @@ mod text_safety_tests {
     /// them. A move whose rename fails late, another program taking the
     /// destination's name at the rename, answers 409, no page hears
     /// `removed`, and the document takes its page's next push; a drawing's
-    /// move whose rename fails so answers the same, no canvas hears
+    /// move, which holds the drawing's io lock from its write to its rename,
+    /// answers the same where its rename fails so, no canvas hears
     /// `removed`, and the drawing takes its canvas's next push.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_move_frees_every_flag() {
@@ -24961,6 +24962,7 @@ mod text_safety_tests {
             canvas.push(vec![element("drawn", 1)], None, None).unwrap();
             let (drawing_moving, drawing_held) =
                 held_move(&state, "d.excalidraw", "e.excalidraw").await;
+            let io_held = canvas.session().test_io_lock().try_lock().is_err();
             workspace.write_text("e.excalidraw", BOARD).unwrap();
             let (drawing_moved, _) = release_move(drawing_moving, drawing_held).await;
             (
@@ -24969,6 +24971,7 @@ mod text_safety_tests {
                     .iter()
                     .any(|frame| frame["type"] == "removed"),
                 push_at_end(&page, &workspace, "Z").await,
+                io_held,
                 drawing_moved,
                 drain(&mut canvas_frames)
                     .iter()
@@ -24996,6 +24999,7 @@ mod text_safety_tests {
                     StatusCode::CONFLICT,
                     false,
                     "Ok(())".to_string(),
+                    true,
                     StatusCode::CONFLICT,
                     false,
                     "Ok(())".to_string(),
@@ -25004,7 +25008,8 @@ mod text_safety_tests {
             "((the transfer, its answer, a push of the document with an edit, a push of the \
              document in a conflict, a push of the drawing in a conflict), (the move whose \
              rename failed late, a page heard `removed`, the page's next push, the drawing's \
-             move whose rename failed late, a canvas heard `removed`, the canvas's next push))"
+             io lock held at the drawing's move's seam, the drawing's move whose rename failed \
+             late, a canvas heard `removed`, the canvas's next push))"
         );
     }
 
