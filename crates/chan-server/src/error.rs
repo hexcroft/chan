@@ -224,6 +224,33 @@ pub(crate) fn path_busy_response() -> Response {
     response
 }
 
+/// The refusal of one item of a move whose source, or the folder its
+/// destination is named in, changed on disk after the move was prepared:
+/// what the move's plan of that item looked at, its rename found otherwise,
+/// and that item was not moved. 409 with the code `path_changed` and the
+/// item's two paths (`paths`, the source first), with no `Retry-After`: it
+/// is neither 503 `path_busy`, whose request can be sent again as it was,
+/// nor the 409 of a destination's name another entry took. Its words begin
+/// `nothing was moved` where `nothing_moved` holds, and otherwise say that
+/// the items before this one were moved.
+pub(crate) fn path_changed_response(from: &str, to: &str, nothing_moved: bool) -> Response {
+    let changed = format!(
+        "{from}, or the folder that holds {to}, changed on disk after the move was prepared, so \
+         {from} was not moved to {to}"
+    );
+    let error = if nothing_moved {
+        format!("nothing was moved: {changed}")
+    } else {
+        format!("the items before {from} were moved; {changed}")
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error,
+        "path_changed",
+        serde_json::json!({ "paths": [from, to] }),
+    )
+}
+
 /// Map chan-workspace errors to HTTP statuses. The JSON shape preserves the
 /// frontend error-handling contract.
 pub fn err_from(e: &chan_workspace::ChanError) -> Response {

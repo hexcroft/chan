@@ -3387,9 +3387,10 @@ pub(super) mod judged_again_hold {
     }
 }
 
-/// Runs a test's step inside a move's blocking job, after the move wrote the
-/// sessions it takes and before its rename, so the test can act while the
-/// move holds those paths.
+/// Runs a test's step inside a move's rename job, once the move's seal is
+/// done ([`seal_move`]) and before its first rename, and again for a source
+/// once its rename answered, so the test can act while the move holds those
+/// paths.
 #[cfg(test)]
 pub(super) mod move_rename_hold {
     use std::collections::HashMap;
@@ -12716,53 +12717,151 @@ async fn write_sessions_a_copy_reads(
 use chan_workspace::workspace::RenameDestination;
 
 /// What a move holds of the sessions it takes, with its admission, from
-/// [`write_sessions_a_move_takes`] through its rename to [`Self::settle`]:
-/// each document's and each drawing's token, a flag from the move's
-/// preparation and a mark from its write; and each marked session's io lock,
-/// held apart from its token. Beside them it keeps the token of each folder
-/// of its destination that the move's own mkdir made, shallowest first
-/// ([`make_destination_folders`]). The fields are declared so that a hold
-/// dropped unsettled (a refused move, a job that never ran or panicked) lets
-/// go in this order: the tokens, the documents' then the drawings', each
-/// flag and mark taken back; the io locks, the documents' then the
-/// drawings', each with its share of the lease; then the claim, the keys and
-/// the tree. A folder's token lets go of nothing: a hold dropped unsettled
-/// leaves the folders the move made where they are, and only its rename
-/// job, where it renames nothing, takes them back
-/// ([`Self::take_back_folders`]).
+/// [`write_sessions_a_move_takes`] through its seal and its renames to
+/// [`Self::settle`]: each document's and each drawing's token, a flag from
+/// the move's preparation and a mark from its write; and each marked
+/// session's io lock, held apart from its token. Beside them it keeps, from
+/// the move's seal ([`seal_move`]), the token of each folder of its
+/// destination that the move's own mkdir made, shallowest first, and the plan
+/// of each item's rename, in request order; and the keys its renames vacated
+/// (`gone`). The fields are declared so that a hold dropped unsettled (a
+/// refused move, a job that never ran or panicked) lets go in this order: the
+/// tokens, the documents' then the drawings', each flag and mark taken back;
+/// the io locks, the documents' then the drawings', each with its share of
+/// the lease; then the claim, the keys and the tree. A folder's token and a
+/// plan let go of nothing: a hold dropped unsettled leaves the folders the
+/// move made where they are, and only its rename job, where it renames
+/// nothing, takes them back ([`Self::take_back_folders`]).
 struct MoveHold {
     documents: Vec<crate::doc_sessions::Leaving>,
     drawings: Vec<crate::scene_sessions::Leaving>,
     documents_io: Vec<crate::doc_sessions::MoveIo>,
     drawings_io: Vec<crate::scene_sessions::MoveIo>,
     folders: Vec<chan_workspace::OwnedFolder>,
+    plans: Vec<chan_workspace::RenamePlan>,
     gone: std::collections::BTreeSet<String>,
-    destination: RenameDestination,
     paths: MutationPaths,
 }
 
+/// What a move's rename job did where the editors' freeze did not refuse it
+/// ([`MoveHold::rename_planned`]): the answer of each plan's rename, in
+/// request order, up to and including the first one refused, the plans after
+/// it not attempted; and, where any rename answered true, the link rewrite of
+/// exactly those renames, recorded once in the order renamed.
+struct MoveRenames {
+    answers: Vec<chan_workspace::Result<bool>>,
+    rewrite: Option<chan_workspace::RewritePlan>,
+}
+
+impl MoveRenames {
+    /// The answer to the first refused rename of `plans`, the plans
+    /// `answers` answer, where one was refused. What the plan looked
+    /// at and the rename found otherwise (the source no longer the entry it
+    /// recorded, gone, or no longer a file or a folder; the folder the
+    /// destination is named in gone or another; the destination's class
+    /// changed, or the destination come to lie inside the source) is an entry
+    /// changed on disk since the move was prepared: 409 `path_changed` naming
+    /// the item's two ends ([`crate::error::path_changed_response`]), saying
+    /// nothing was moved where no rename before it answered true. Every other
+    /// error, a name taken (409 with no code) and an I/O error among them, is
+    /// answered as itself ([`err_from`]).
+    fn refusal(&self, plans: &[chan_workspace::RenamePlan]) -> Option<Response> {
+        use chan_workspace::ChanError as C;
+        let (index, plan, error) =
+            plans
+                .iter()
+                .zip(&self.answers)
+                .enumerate()
+                .find_map(|(index, (plan, answer))| {
+                    answer.as_ref().err().map(|error| (index, plan, error))
+                })?;
+        Some(match error {
+            C::WriteConflict { .. }
+            | C::NotFound(_)
+            | C::SpecialFile { .. }
+            | C::DestinationInsideSource(_) => {
+                let nothing_moved = !self.answers[..index]
+                    .iter()
+                    .any(|answer| matches!(answer, Ok(true)));
+                crate::error::path_changed_response(plan.from_path(), plan.to_path(), nothing_moved)
+            }
+            error => err_from(error),
+        })
+    }
+}
+
 impl MoveHold {
-    /// A successful move to a free name vacates the whole source subtree.
-    /// A later look can already see a replacement created during link
-    /// rewriting. An alias rename leaves the source reachable.
-    fn rename(
+    /// The renames of a move's rename job, on the blocking pool under the
+    /// move's lease, in this order: the test seam `move_rename_hold` once per
+    /// plan; the look at the editors' freeze, where a close under way renames
+    /// nothing, takes back the folders the move made and answers none; then
+    /// each plan's rename in request order
+    /// ([`chan_workspace::Workspace::rename_planned`]), ending at the first
+    /// one refused. After a rename that answered true, `renamed` is told of
+    /// its plan and, where the plan found the destination absent, every key
+    /// of the admission at or under that source goes into `gone`: the source's
+    /// name is vacated, even where a later look sees a file another program
+    /// made there, while a rename onto another name of the source leaves it
+    /// reachable. After a rename that answered true or false the seam runs
+    /// again for that source. Then the renames that answered true, and only
+    /// those, are recorded once in the order renamed
+    /// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
+    /// link rewrite; where none did, the folders the move made are taken
+    /// back. It walks no tree and reads no note.
+    fn rename_planned(
         &mut self,
+        state: &AppState,
         workspace: &chan_workspace::Workspace,
-        from: &str,
-        to: &str,
-    ) -> chan_workspace::Result<chan_workspace::RenameOutcome> {
-        let outcome = workspace.rename_with_link_rewrite_checked(from, to, self.destination)?;
-        // A test holding the pre-rename hook can arm a second step here.
+        mut renamed: impl FnMut(&chan_workspace::RenamePlan),
+    ) -> Option<MoveRenames> {
         #[cfg(test)]
-        move_rename_hold::run(workspace.root(), from);
-        if self.destination == RenameDestination::Absent {
-            for path in &self.paths.keys {
-                if crate::collab_sessions::at_or_under(path, from) {
-                    self.gone.insert(path.clone());
+        for plan in &self.plans {
+            move_rename_hold::run(workspace.root(), plan.from_path());
+        }
+        // A move that renames nothing takes back the folders it made.
+        if editors_closing(state) {
+            self.take_back_folders(workspace);
+            return None;
+        }
+        let mut answers = Vec::with_capacity(self.plans.len());
+        for plan in &self.plans {
+            let answer = workspace.rename_planned(plan);
+            if matches!(answer, Ok(true)) {
+                renamed(plan);
+                if plan.destination_class() == RenameDestination::Absent {
+                    for path in &self.paths.keys {
+                        if crate::collab_sessions::at_or_under(path, plan.from_path()) {
+                            self.gone.insert(path.clone());
+                        }
+                    }
                 }
             }
+            // A test holding the seam can arm a second step here.
+            #[cfg(test)]
+            if answer.is_ok() {
+                move_rename_hold::run(workspace.root(), plan.from_path());
+            }
+            let refused = answer.is_err();
+            answers.push(answer);
+            if refused {
+                break;
+            }
         }
-        Ok(outcome)
+        let rewrite = {
+            let recorded: Vec<&chan_workspace::RenamePlan> = self
+                .plans
+                .iter()
+                .zip(&answers)
+                .filter(|(_, answer)| matches!(answer, Ok(true)))
+                .map(|(plan, _)| plan)
+                .collect();
+            (!recorded.is_empty()).then(|| workspace.record_renames(&recorded))
+        };
+        // Once an item is renamed, the folders the move made hold it.
+        if !answers.iter().any(|answer| matches!(answer, Ok(true))) {
+            self.take_back_folders(workspace);
+        }
+        Some(MoveRenames { answers, rewrite })
     }
 
     /// Take back the folders the move made, under its own lease, where its
@@ -12773,11 +12872,19 @@ impl MoveHold {
         take_back_folders(workspace, &std::mem::take(&mut self.folders), "move");
     }
 
+    /// Settle the sessions the move holds by what its renames vacated: each
+    /// token with whether its path is in `gone`, so a session under an item
+    /// renamed to a free name is settled as removed and one under an item
+    /// refused or not attempted as it was; then the io locks let go; then
+    /// the history of each path in `gone` retired under the move's lease,
+    /// every path tried and the last error kept. The admission is not let
+    /// go: it is answered beside the result, for the caller to hold through
+    /// the move's link rewrite.
     async fn settle(
         self,
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
-    ) -> chan_workspace::Result<()> {
+    ) -> (MutationPaths, chan_workspace::Result<()>) {
         let Self {
             documents,
             drawings,
@@ -12811,20 +12918,19 @@ impl MoveHold {
                 result = Err(error);
             }
         }
-        result
+        (paths, result)
     }
 }
 
 /// Write every live document and drawing session at a source path, or
 /// under one of them as a folder, before a move renames them, each under its
 /// path's lock; the answer holds those locks, for the caller to keep through
-/// its rename and [`MoveHold::settle`]. A session that still holds text its
-/// file lacks after that (a conflict, a conflict over its file's removal, a
-/// write that failed) refuses the whole move ([`unwritten_edits_refusal`]),
-/// and so does one whose file is not yet proven to hold its text
-/// ([`unproven_text_refusal`]),
-/// so a moved file never leaves behind an edit its pages were told was
-/// taken.
+/// its seal, its renames and [`MoveHold::settle`]. A session that still
+/// holds text its file lacks after that (a conflict, a conflict over its
+/// file's removal, a write that failed) refuses the whole move
+/// ([`unwritten_edits_refusal`]), and so does one whose file is not yet
+/// proven to hold its text ([`unproven_text_refusal`]), so a moved file
+/// never leaves behind an edit its pages were told was taken.
 ///
 /// A push takes no path lock. So before anything is written, each session
 /// is flagged, in the order of the keys, a path's document before its
@@ -12874,8 +12980,8 @@ async fn write_sessions_a_move_takes(
         documents_io: Vec::new(),
         drawings_io: Vec::new(),
         folders: Vec::new(),
+        plans: Vec::new(),
         gone: Default::default(),
-        destination,
         paths: locked,
     };
     // Every session is flagged before any is written, a document by one
@@ -12981,51 +13087,241 @@ async fn write_sessions_a_move_takes(
     }
 }
 
-/// Make `missing`, the folders a move's destination lacks, shallowest
-/// first, once the move's sessions are written and before its rename: one
-/// job of the blocking pool, which holds a share of the move's lease until
-/// it ends, makes each by one exclusive mkdir ([`make_folders`]), and the
-/// token of each folder a mkdir made goes into `hold`. A folder already
-/// there is another program's: it confers nothing, and the move goes on
-/// into it. A mkdir that fails takes back the folders the move made before
-/// it ([`take_back_folders`]) and is the answer ([`err_from`]), and a job
-/// the pool does not run, or that panics, is answered as a failed task: the
-/// caller drops the hold with that answer. With no folder missing, nothing
-/// is asked of the pool.
-async fn make_destination_folders(
+/// Seal a move once its sessions are written, before its renames: one job
+/// of the blocking pool, which holds a share of the move's lease until it
+/// ends and runs where no folder is missing too, first makes `missing`, the
+/// folders the move's destination lacks, shallowest first, each by one
+/// exclusive mkdir ([`make_folders`]), and then plans the rename of each of
+/// `items`, in request order, requiring the destination class `class`
+/// ([`chan_workspace::Workspace::plan_rename`]): what the rename checks, the
+/// source and the folder the destination is named in by their identities,
+/// and the walk of a folder source. The token of each folder a mkdir made and
+/// every plan go into `hold`, for its rename job. A folder already there is
+/// another program's: it confers nothing, and the move goes on into it. The
+/// first mkdir or plan that fails ends the move with nothing renamed: the job
+/// takes back the folders the move made ([`take_back_folders`]) and the
+/// answer is that failure as it is ([`err_from`]); a job the pool does not
+/// run, or that panics, is answered as a failed task. Either way the caller
+/// drops the hold with that answer.
+async fn seal_move(
     hold: &mut MoveHold,
     workspace: &Arc<chan_workspace::Workspace>,
+    items: &[TransferItem],
+    class: RenameDestination,
     missing: Vec<String>,
 ) -> Result<(), Response> {
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let made = run_blocking("make a move's folders", {
+    let pairs: Vec<(String, String)> = items
+        .iter()
+        .map(|item| (item.from.clone(), item.to.clone()))
+        .collect();
+    let sealed = run_blocking("seal a move", {
         let workspace = Arc::clone(workspace);
         // The job holds a share of the lease, so the folders it makes, and
-        // takes back where a mkdir fails, stay held until it ends.
+        // takes back where a mkdir or a plan fails, stay held until it ends.
         let cover = hold.paths.lease.share();
         move || {
             let _cover = cover;
             let mut made = Vec::new();
-            match make_folders(&workspace, &missing, &mut made) {
-                Ok(()) => Ok(made),
-                Err(error) => {
-                    take_back_folders(&workspace, &made, "move");
-                    Err(error)
+            if let Err(error) = make_folders(&workspace, &missing, &mut made) {
+                take_back_folders(&workspace, &made, "move");
+                return Err(error);
+            }
+            let mut plans = Vec::with_capacity(pairs.len());
+            for (from, to) in &pairs {
+                match workspace.plan_rename(from, to, Some(class), &|| false) {
+                    Ok(plan) => plans.push(plan),
+                    Err(error) => {
+                        take_back_folders(&workspace, &made, "move");
+                        return Err(error);
+                    }
                 }
             }
+            Ok((made, plans))
         }
     })
     .await;
-    match made {
-        Ok(Ok(made)) => {
+    match sealed {
+        Ok(Ok((made, plans))) => {
             hold.folders = made;
+            hold.plans = plans;
             Ok(())
         }
         Ok(Err(error)) => Err(err_from(&error)),
         Err(failed) => Err(failed.into_response()),
     }
+}
+
+/// Note both ends of each of `items` for the watcher, for the request's
+/// `window`, before a move's rename job: a rename emits a name event at each
+/// end on most kernels (a Removed at the source and a Created at the
+/// destination), and a note taken after the rename would race the watcher
+/// (see [`api_write_file`]). A named window receives the name events with
+/// its writer. The answer holds each item's two notes, in request order, for
+/// [`withdraw_unmoved_notes`].
+fn note_move_ends(
+    self_writes: &crate::self_writes::SelfWrites,
+    items: &[TransferItem],
+    window: Option<&str>,
+) -> Vec<[crate::self_writes::SelfWriteReservation; 2]> {
+    items
+        .iter()
+        .map(|item| {
+            [
+                self_writes.reserve_from(&item.from, window),
+                self_writes.reserve_from(&item.to, window),
+            ]
+        })
+        .collect()
+}
+
+/// Withdraw the notes [`note_move_ends`] took of each item whose rename did
+/// not answer true, `answers` holding the renames' answers in request order:
+/// one that answered false, one refused and one not attempted; and every
+/// item's where `answers` is none, a rename job the editors' freeze refused
+/// or that did not return. An item not renamed made no name event.
+fn withdraw_unmoved_notes(
+    self_writes: &crate::self_writes::SelfWrites,
+    notes: Vec<[crate::self_writes::SelfWriteReservation; 2]>,
+    answers: Option<&[chan_workspace::Result<bool>]>,
+) {
+    for (index, ends) in notes.into_iter().enumerate() {
+        if !matches!(
+            answers.and_then(|answers| answers.get(index)),
+            Some(Ok(true))
+        ) {
+            for note in ends {
+                self_writes.cancel(note);
+            }
+        }
+    }
+}
+
+/// What a move's link rewrite did ([`rewrite_moved_links`]): the notes it
+/// rewrote and those it could not, each in the order visited.
+#[derive(Default)]
+struct MovedLinks {
+    rewritten: Vec<String>,
+    conflicts: Vec<String>,
+}
+
+/// Rewrite the links that the renames `rewrite` recorded leave naming old
+/// paths: one job of the blocking pool, which holds a share of the move's
+/// lease (`paths`) until it ends, visits each note once
+/// ([`rewrite_each_candidate`]). The answer is what it did, or the failed
+/// task where the job did not return.
+async fn rewrite_moved_links(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    paths: &MutationPaths,
+    rewrite: chan_workspace::RewritePlan,
+) -> Result<MovedLinks, Response> {
+    run_blocking("rewrite a move's links", {
+        let workspace = Arc::clone(workspace);
+        let self_writes = Arc::clone(&state.self_writes);
+        // The job holds a share of the lease, so every path the move holds
+        // stays held until its last note is visited.
+        let cover = paths.lease.share();
+        move || {
+            let _cover = cover;
+            rewrite_each_candidate(&workspace, &self_writes, &rewrite)
+        }
+    })
+    .await
+    .map_err(IntoResponse::into_response)
+}
+
+/// The link rewrite of recorded renames (`rewrite`), one note at a time on
+/// the calling thread: the notes
+/// [`chan_workspace::Workspace::rewrite_candidates`] lists, given no live
+/// path, each visited once in the order listed and never again, by
+/// [`chan_workspace::Workspace::rewrite_candidate`]. A note rewritten is in
+/// `rewritten`, noted for the watcher with no window right after its write;
+/// a note missing, changed by another writer, whose rewrite failed, or after
+/// whose failure the new text may have landed, is in `conflicts`; a note left
+/// as it is, not indexed or not UTF-8 is in neither. A candidate list the
+/// graph left incomplete is visited as it is, and one that cannot be made
+/// (a cancel, which nothing here asks for) is logged and rewrites nothing.
+fn rewrite_each_candidate(
+    workspace: &chan_workspace::Workspace,
+    self_writes: &crate::self_writes::SelfWrites,
+    rewrite: &chan_workspace::RewritePlan,
+) -> MovedLinks {
+    use chan_workspace::RewriteStep;
+    let mut links = MovedLinks::default();
+    let candidates = match workspace.rewrite_candidates(rewrite, &[], &|| false) {
+        Ok(candidates) => candidates.paths,
+        Err(error) => {
+            tracing::warn!(%error, "a move's link rewrite could not list its notes");
+            return links;
+        }
+    };
+    for path in candidates {
+        match workspace.rewrite_candidate(rewrite, &path) {
+            RewriteStep::Rewritten(_) => {
+                self_writes.note(&path);
+                links.rewritten.push(path);
+            }
+            RewriteStep::Missing | RewriteStep::Changed => links.conflicts.push(path),
+            RewriteStep::Failed(error) | RewriteStep::Unconfirmed(error) => {
+                tracing::warn!(%path, %error, "a move's link rewrite of a note failed");
+                links.conflicts.push(path);
+            }
+            RewriteStep::Unchanged | RewriteStep::NotIndexable | RewriteStep::NotUtf8 => {}
+        }
+    }
+    links
+}
+
+/// The end of a move once its rename job has answered (`moved`), the same on
+/// both routes, in this order: the notes of each item whose rename did not
+/// answer true are withdrawn ([`withdraw_unmoved_notes`]); the sessions are
+/// settled ([`MoveHold::settle`]); where the job recorded renames, their
+/// links are rewritten under the move's lease, whatever the settle answered
+/// and whatever was refused after them ([`rewrite_moved_links`]); then the
+/// admission is let go, the claim, the keys and the tree. The answer is, in
+/// this order of precedence: the failed task, where the job did not return,
+/// the hold dropped with it; the settle's error; the editors' freeze's
+/// refusal; the first refused rename's answer ([`MoveRenames::refusal`]),
+/// with no partial array, the items before it moved, settled, recorded and
+/// rewritten; the rewrite's failed task. Otherwise it is the plans, the
+/// renames and the rewrite's lists, for the route to answer from.
+async fn finish_move(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    notes: Vec<[crate::self_writes::SelfWriteReservation; 2]>,
+    moved: Result<(MoveHold, Option<MoveRenames>), crate::routes::BlockingTaskFailed>,
+) -> Result<(Vec<chan_workspace::RenamePlan>, MoveRenames, MovedLinks), Response> {
+    let (mut hold, mut renames) = match moved {
+        Ok(moved) => moved,
+        Err(failed) => {
+            withdraw_unmoved_notes(&state.self_writes, notes, None);
+            return Err(failed.into_response());
+        }
+    };
+    withdraw_unmoved_notes(
+        &state.self_writes,
+        notes,
+        renames.as_ref().map(|renames| renames.answers.as_slice()),
+    );
+    let plans = std::mem::take(&mut hold.plans);
+    let (paths, settled) = hold.settle(state, workspace).await;
+    let links = match renames.as_mut().and_then(|renames| renames.rewrite.take()) {
+        Some(rewrite) => Some(rewrite_moved_links(state, workspace, &paths, rewrite).await),
+        None => None,
+    };
+    // The rewrite has answered: the claim, the keys and the tree go.
+    drop(paths);
+    if let Err(error) = settled {
+        return Err(err_from(&error));
+    }
+    let Some(renames) = renames else {
+        return Err(editors_frozen_response("move"));
+    };
+    if let Some(refusal) = renames.refusal(&plans) {
+        return Err(refusal);
+    }
+    let links = links.transpose()?.unwrap_or_default();
+    Ok((plans, renames, links))
 }
 
 /// The refusal of a move over `paths`, whose live sessions hold no edit their
@@ -13094,10 +13390,11 @@ pub async fn api_move(
     if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
         return workspace_post_tag_refusal();
     }
-    // Run the rename + link-rewrite pass on a blocking thread; the
-    // rewrite walks N source files synchronously and can take a few
-    // hundred ms on big directory moves. Keeping it off the tokio
-    // worker pool avoids blocking other requests during the walk.
+    // The seal, the renames and the link rewrite each run as a job of the
+    // blocking pool: the seal walks a folder source and the rewrite reads
+    // and writes each note it visits synchronously, which on a big folder's
+    // move can take a few hundred ms, and keeping them off the runtime's
+    // workers keeps them from blocking other requests meanwhile.
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
@@ -13122,6 +13419,12 @@ pub async fn api_move(
             Ok(Err(error)) => return err_from(&error),
             Err(failed) => return failed.into_response(),
         };
+        // A path moved onto itself moves nothing: it is answered at once,
+        // with no session written, no folder made and nothing renamed, and
+        // its admission goes with the answer.
+        if from == to {
+            return Json(MoveResponse::default()).into_response();
+        }
         // A look at the folders that failed is the answer once the preflight
         // passed (a link that leads nowhere on the way), before any session
         // is flagged or written.
@@ -13136,69 +13439,33 @@ pub async fn api_move(
                 Ok(hold) => hold,
                 Err(refusal) => return refusal,
             };
-        if let Err(refusal) = make_destination_folders(&mut hold, &workspace, missing).await {
+        if let Err(refusal) = seal_move(&mut hold, &workspace, &items, destination, missing).await {
             return refusal;
         }
-        let [TransferItem { from, to }] = items;
-        // Rename emits two notify events on most kernels (a Removed at
-        // `from` and a Created at `to`); the rewrite pass also touches
-        // every rewritten source. Note the endpoints before the blocking
-        // rename (paths known up front) and the rewritten sources inside
-        // the task as the rewrite reports them - all BEFORE the await
-        // returns. A named window receives the name events with its writer;
-        // a note taken after the await would race the watcher (see
-        // api_write_file).
-        // A failed rename moved nothing, so both endpoint reservations are
-        // withdrawn on error.
-        let reservations = [
-            state.self_writes.reserve_from(&from, window.window()),
-            state.self_writes.reserve_from(&to, window.window()),
-        ];
+        let notes = note_move_ends(&state.self_writes, &items, window.window());
         let moved = run_blocking("move", {
             let workspace = Arc::clone(&workspace);
             let state = Arc::clone(&state);
             move || {
-                #[cfg(test)]
-                move_rename_hold::run(workspace.root(), &from);
-                // A move that renames nothing takes back the folders it made.
-                if editors_closing(&state) {
-                    hold.take_back_folders(&workspace);
-                    return (hold, None);
-                }
-                let outcome = hold.rename(&workspace, &from, &to);
-                match &outcome {
-                    Ok(outcome) => {
-                        for path in &outcome.rewritten {
-                            state.self_writes.note(path);
-                        }
-                    }
-                    Err(_) => hold.take_back_folders(&workspace),
-                }
-                (hold, Some(outcome))
+                let renames = hold.rename_planned(&state, &workspace, |_| {});
+                (hold, renames)
             }
         })
         .await;
-        if !matches!(moved, Ok((_, Some(Ok(_))))) {
-            for reservation in reservations {
-                state.self_writes.cancel(reservation);
-            }
-        }
-        let (hold, result) = match moved {
-            Ok(done) => done,
-            Err(failed) => return failed.into_response(),
+        let (plans, renames, links) = match finish_move(&state, &workspace, notes, moved).await {
+            Ok(finished) => finished,
+            Err(answer) => return answer,
         };
-        if let Err(error) = hold.settle(&state, &workspace).await {
-            return err_from(&error);
-        }
-        let outcome = match result {
-            Some(Ok(outcome)) => outcome,
-            Some(Err(error)) => return err_from(&error),
-            None => return editors_frozen_response("move"),
+        // A move onto another name of its source that needed no rename moved
+        // nothing, and answers the empty outcome.
+        let renamed = match (plans.first(), renames.answers.first()) {
+            (Some(plan), Some(Ok(true))) => plan.renamed().to_vec(),
+            _ => Vec::new(),
         };
         Json(MoveResponse {
-            renamed: outcome.renamed,
-            rewritten: outcome.rewritten,
-            conflicts: outcome.conflicts,
+            renamed,
+            rewritten: links.rewritten,
+            conflicts: links.conflicts,
         })
         .into_response()
     })
@@ -13206,7 +13473,7 @@ pub async fn api_move(
     .into_response()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub(crate) struct MoveResponse {
     pub(crate) renamed: Vec<(String, String)>,
     pub(crate) rewritten: Vec<String>,
@@ -13237,7 +13504,7 @@ pub enum TransferOp {
 pub(crate) struct TransferResponse {
     /// Completed source/destination pairs in request order, with collision-suffixed destinations.
     pub(crate) moved: Vec<TransferItem>,
-    /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's earlier entries stay applied, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
+    /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's items renamed before one refused at its rename stay applied, a move one of whose items its seal could not plan renamed nothing, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
     /// Link-rewrite CAS conflicts accumulated across all moved entries.
     pub(crate) conflicts: Vec<String>,
@@ -13308,6 +13575,18 @@ pub async fn api_fs_transfer(
                 })
                 .into_response();
             }
+            // A source named twice, or one at or under another, is refused
+            // before anything is asked of the gate.
+            if let Some((outer, inner)) = overlapping_sources(&initial.items) {
+                let error = if outer == inner {
+                    format!("nothing was moved: {outer} is named twice")
+                } else {
+                    format!(
+                        "nothing was moved: {inner} is inside {outer}, which this move also moves"
+                    )
+                };
+                return err(StatusCode::BAD_REQUEST, error);
+            }
             let (plan, paths, missing) =
                 match TransferPlan::checked(&state, &workspace, &body, &initial).await {
                     Ok(checked) => checked,
@@ -13326,46 +13605,44 @@ pub async fn api_fs_transfer(
                     Ok(hold) => hold,
                     Err(refusal) => return refusal,
                 };
-                if let Err(refusal) = make_destination_folders(&mut hold, &workspace, missing).await
+                if let Err(refusal) = seal_move(
+                    &mut hold,
+                    &workspace,
+                    &plan.items,
+                    RenameDestination::Absent,
+                    missing,
+                )
+                .await
                 {
                     return refusal;
                 }
+                let notes = note_move_ends(&state.self_writes, &plan.items, source_w.as_deref());
                 let moved = run_blocking("transfer", {
                     let state = Arc::clone(&state);
                     let workspace = Arc::clone(&workspace);
                     move || {
-                        #[cfg(test)]
-                        for item in &plan.items {
-                            move_rename_hold::run(workspace.root(), &item.from);
-                        }
-                        // A transfer that renames nothing takes back the
-                        // folders it made; once an item is renamed, they hold
-                        // it.
-                        if editors_closing(&state) {
-                            hold.take_back_folders(&workspace);
-                            return (hold, None);
-                        }
-                        let result =
-                            plan.publish(&workspace, &self_writes, source_w.as_deref(), &mut hold);
-                        if matches!(result, Err((0, _))) {
-                            hold.take_back_folders(&workspace);
-                        }
-                        (hold, Some(result.map_err(|(_, error)| error)))
+                        let renames = hold.rename_planned(&state, &workspace, |plan| {
+                            // The files a folder's rename moved are noted for
+                            // the request's window, as its two ends are.
+                            for (from, to) in plan.renamed() {
+                                self_writes.note_from(from, source_w.as_deref());
+                                self_writes.note_from(to, source_w.as_deref());
+                            }
+                        });
+                        (hold, renames)
                     }
                 })
                 .await;
-                let (hold, result) = match moved {
-                    Ok(moved) => moved,
-                    Err(failed) => return failed.into_response(),
+                let (_, _, links) = match finish_move(&state, &workspace, notes, moved).await {
+                    Ok(finished) => finished,
+                    Err(answer) => return answer,
                 };
-                if let Err(error) = hold.settle(&state, &workspace).await {
-                    return err_from(&error);
-                }
-                match result {
-                    Some(Ok(response)) => Json(response).into_response(),
-                    Some(Err(error)) => err_from(&error),
-                    None => editors_frozen_response("move"),
-                }
+                Json(TransferResponse {
+                    moved: plan.items,
+                    skipped: plan.skipped,
+                    conflicts: links.conflicts,
+                })
+                .into_response()
             })
             .await
             .into_response()
@@ -14014,42 +14291,26 @@ impl TransferPlan {
             next = Some(checked);
         }
     }
+}
 
-    /// Publish exactly the checked names of a move, under its `hold`. If an
-    /// outside writer has taken one since the recheck, the workspace refuses
-    /// to clobber it. An item whose rename fails ends the publication, and
-    /// the answer is that failure with the number of items renamed before
-    /// it, so the caller can tell a batch that renamed nothing. A copy
-    /// publishes its stages instead ([`publish_copies`]).
-    fn publish(
-        self,
-        workspace: &chan_workspace::Workspace,
-        self_writes: &crate::self_writes::SelfWrites,
-        source_w: Option<&str>,
-        hold: &mut MoveHold,
-    ) -> Result<TransferResponse, (usize, chan_workspace::ChanError)> {
-        let mut conflicts = Vec::new();
-        for (renamed, TransferItem { from, to }) in self.items.iter().enumerate() {
-            let outcome = hold
-                .rename(workspace, from, to)
-                .map_err(|error| (renamed, error))?;
-            for (from, to) in &outcome.renamed {
-                self_writes.note_from(from, source_w);
-                self_writes.note_from(to, source_w);
+/// The first pair of a transfer's move `items`, in request order, whose
+/// sources overlap: the first item whose source is at or under an earlier
+/// item's source, or holds it (the same path, or one under the other on a
+/// component boundary, [`crate::collab_sessions::at_or_under`]), with that
+/// earlier one, the outer path first. Two such sources would move one entry
+/// twice, since a folder's plan holds the files under it when it is made.
+fn overlapping_sources(items: &[TransferItem]) -> Option<(&str, &str)> {
+    items.iter().enumerate().find_map(|(index, item)| {
+        items[..index].iter().find_map(|earlier| {
+            if crate::collab_sessions::at_or_under(&item.from, &earlier.from) {
+                Some((earlier.from.as_str(), item.from.as_str()))
+            } else if crate::collab_sessions::at_or_under(&earlier.from, &item.from) {
+                Some((item.from.as_str(), earlier.from.as_str()))
+            } else {
+                None
             }
-            for path in &outcome.rewritten {
-                self_writes.note(path);
-            }
-            conflicts.extend(outcome.conflicts);
-            self_writes.note_from(from, source_w);
-            self_writes.note_from(to, source_w);
-        }
-        Ok(TransferResponse {
-            moved: self.items,
-            skipped: self.skipped,
-            conflicts,
         })
-    }
+    })
 }
 
 #[cfg(test)]
@@ -24180,6 +24441,7 @@ mod text_safety_tests {
             }
             let (status, answer) = release_move(moving, held).await;
             assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["code"], "path_changed", "{answer}");
             assert_eq!(workspace.read_text("source.md").unwrap(), "same");
             assert_eq!(workspace.try_exists("alias.md").unwrap(), !was_alias);
             assert_eq!(history(), before);
@@ -24835,13 +25097,15 @@ mod text_safety_tests {
     }
 
     /// The move holds each session's io lock from its write through its
-    /// rename, so nothing reads the disk into a session it marked gone
-    /// meanwhile: another program's write of the file between the move's
-    /// write and its rename waits, as the watcher reports it, until the
-    /// rename is done; a push then is refused `moving`; and the moved file
-    /// holds that program's write. Documents and drawings alike.
+    /// rename, so nothing reads the disk into a session it holds meanwhile:
+    /// another program's write of the file between the move's write and its
+    /// rename waits, as the watcher reports it, until the move is done; a
+    /// push then is refused `moving`. That write changed the source after
+    /// the move's seal, so the move is refused 409 `path_changed` and moves
+    /// nothing: the source holds that program's write and its session is not
+    /// removed. Documents and drawings alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_between_a_moves_write_and_its_rename_does_not_bring_the_session_back() {
+    async fn a_write_between_a_moves_write_and_its_rename_moves_nothing_and_keeps_the_session() {
         let bounded = std::time::Duration::from_millis(500);
         let modified = |path: &str| {
             WatchEvent::file(WatchKind::Modified, path, WorkspaceGeneration::default())
@@ -24870,15 +25134,18 @@ mod text_safety_tests {
                 vec![update("page", json!([6, [0, "Z"]]))],
             )
             .await;
-        let (moved, _) = release_move(moving, held).await;
-        for event in [modified("a.md"), renamed("a.md", "b.md")] {
-            state.doc_sessions.reconcile_event(&workspace, event).await;
-        }
+        let (moved, answer) = release_move(moving, held).await;
+        state
+            .doc_sessions
+            .reconcile_event(&workspace, modified("a.md"))
+            .await;
         let document = (
             reported,
             format!("{pushed:?}"),
             moved,
-            std::fs::read_to_string(root.path().join("b.md")).ok(),
+            answer["code"].as_str().map(str::to_owned),
+            root.path().join("b.md").exists(),
+            std::fs::read_to_string(root.path().join("a.md")).ok(),
             page.session().is_removed(),
         );
 
@@ -24902,40 +25169,48 @@ mod text_safety_tests {
         .await
         .is_ok();
         let pushed = canvas.push(vec![element("late", 1)], None, None);
-        let (moved, _) = release_move(moving, held).await;
-        for event in [
-            modified("d.excalidraw"),
-            renamed("d.excalidraw", "e.excalidraw"),
-        ] {
-            state
-                .scene_sessions
-                .reconcile_event(&workspace, event)
-                .await;
-        }
-        let file = std::fs::read_to_string(root.path().join("e.excalidraw")).unwrap_or_default();
+        let (moved, answer) = release_move(moving, held).await;
+        state
+            .scene_sessions
+            .reconcile_event(&workspace, modified("d.excalidraw"))
+            .await;
+        let file = std::fs::read_to_string(root.path().join("d.excalidraw")).unwrap_or_default();
         let drawing = (
             reported,
             format!("{pushed:?}"),
             moved,
+            answer["code"].as_str().map(str::to_owned),
+            root.path().join("e.excalidraw").exists(),
             file.contains("theirs"),
             canvas.session().is_removed(),
         );
 
+        let changed = Some("path_changed".to_string());
         assert_eq!(
             (document, drawing),
             (
                 (
                     false,
                     "Err(Moving)".to_string(),
-                    StatusCode::OK,
+                    StatusCode::CONFLICT,
+                    changed.clone(),
+                    false,
                     Some("theirs\n".to_string()),
-                    true,
+                    false,
                 ),
-                (false, "Err(Moving)".to_string(), StatusCode::OK, true, true),
+                (
+                    false,
+                    "Err(Moving)".to_string(),
+                    StatusCode::CONFLICT,
+                    changed,
+                    false,
+                    true,
+                    false,
+                ),
             ),
             "per kind: (the watcher's report finished while the move held the file, the push, \
-             the move, the moved file holds the other program's write, the old path's session \
-             removed)"
+             the move, its code, a file at the destination, the source holds the other \
+             program's write, the old path's session removed)"
         );
     }
 
@@ -25829,7 +26104,8 @@ mod text_safety_tests {
 
     /// A move that fails once it made its folders takes them back, deepest
     /// first, under the admission that made them: with its source removed by
-    /// another program at the deeper folder's mkdir, the rename answers 404,
+    /// another program at the deeper folder's mkdir, the seal's plan answers
+    /// 404,
     /// neither folder is left, nothing is held, and the move made one
     /// admission attempt, the take-back asking the gate for nothing. The move
     /// route and a transfer's move alike.
@@ -25891,12 +26167,14 @@ mod text_safety_tests {
     }
 
     /// What a move's take-back keeps. A folder another program made at its
-    /// mkdir is not the move's: where the rename then fails, the move takes
-    /// back only the folder it made below it. A folder that gained an entry
-    /// is kept, and the take-back stops there: another program writes the
-    /// destination's name at the rename's seam, the rename answers 409, and
-    /// both folders stay, holding that file. A transfer whose second item
-    /// fails keeps both folders, which hold its first.
+    /// mkdir is not the move's: where the seal's plan then fails, the move
+    /// takes back only the folder it made below it. A folder that gained an
+    /// entry is kept, and the take-back stops there: another program writes
+    /// the destination's name at the rename's seam, the rename answers 409,
+    /// and both folders stay, holding that file. A transfer whose second
+    /// item's source another program removes at the seam is refused 409
+    /// `path_changed` at that item's rename, saying the item before it was
+    /// moved, and keeps both folders, which hold its first.
     #[tokio::test(start_paused = true)]
     async fn a_moves_take_back_keeps_a_folder_not_its_own_or_not_empty() {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
@@ -25983,6 +26261,11 @@ mod text_safety_tests {
             .await;
             (
                 status,
+                answer["code"].as_str().map(str::to_owned),
+                answer["paths"].clone(),
+                answer["error"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("nothing was moved")),
                 std::fs::read_to_string(root.join("new/sub/a.md")).ok(),
                 entries_in(&root.join("new")),
                 entries_in(&root.join("new/sub")),
@@ -25990,7 +26273,7 @@ mod text_safety_tests {
                 answer.to_string(),
             )
         };
-        let bodies = [theirs.4.clone(), later_item.5.clone()];
+        let bodies = [theirs.4.clone(), later_item.8.clone()];
         let theirs = (theirs.0, theirs.1, theirs.2, theirs.3);
         let later_item = (
             later_item.0,
@@ -25998,6 +26281,9 @@ mod text_safety_tests {
             later_item.2,
             later_item.3,
             later_item.4,
+            later_item.5,
+            later_item.6,
+            later_item.7,
         );
         assert_eq!(
             (theirs, not_empty, later_item),
@@ -26018,7 +26304,10 @@ mod text_safety_tests {
                     (0, true, true),
                 ),
                 (
-                    StatusCode::NOT_FOUND,
+                    StatusCode::CONFLICT,
+                    Some("path_changed".to_owned()),
+                    json!(["b.md", "new/sub/b.md"]),
+                    false,
                     Some("a\n".to_owned()),
                     Some(vec!["sub".to_owned()]),
                     Some(vec!["a.md".to_owned()]),
@@ -26028,9 +26317,10 @@ mod text_safety_tests {
             "((the status, what new holds, what new/sub holds, (the keys in use, the tree free, \
              no fence)) with new made by another program, (the status, the error, new/sub/b.md, \
              a.md, what new holds, what new/sub holds, (the keys in use, the tree free, no \
-             fence)) with new/sub/b.md written at the rename's seam, (the status, new/sub/a.md, \
-             what new holds, what new/sub holds, (the keys in use, the tree free, no fence)) with \
-             a transfer's second item failing): bodies {bodies:?}"
+             fence)) with new/sub/b.md written at the rename's seam, (the status, the code, the \
+             paths, the error says nothing was moved, new/sub/a.md, what new holds, what new/sub \
+             holds, (the keys in use, the tree free, no fence)) with a transfer's second item's \
+             source removed at the seam): bodies {bodies:?}"
         );
     }
 
@@ -26400,15 +26690,15 @@ mod text_safety_tests {
     /// written: the page's confirmed edit is not in its file, the page's
     /// next push is taken, and the link is as it was. A transfer's move,
     /// which has no preflight before its session writes, writes its session
-    /// and answers its rename's own refusal, as it does with no look at its
-    /// folders, and a missing source's 404. A link that another program puts
-    /// at a missing folder between the look and the admission fails the
+    /// and answers its seal's plan's own refusal, as it does with no look at
+    /// its folders, and a missing source's 404. A link that another program
+    /// puts at a missing folder between the look and the admission fails the
     /// look under the lease, which answers the same way on each route: the
     /// move route's preflight answers first, a missing source's 404, and
     /// otherwise that look's error before any session is written; a
-    /// transfer drops it and answers its rename's own refusal, a missing
-    /// source's 404 included. Nothing is made through a link and nothing is
-    /// held.
+    /// transfer drops it and answers its seal's plan's own refusal, a
+    /// missing source's 404 included. Nothing is made through a link and
+    /// nothing is held.
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn a_link_that_leads_nowhere_on_a_moves_way_answers_as_each_route_does() {
@@ -34323,6 +34613,1074 @@ mod text_safety_tests {
                  the $http updates the page heard, attempts, what the gate holds))"
             );
         }
+    }
+
+    // ---- a move's seal, its planned renames and its link rewrite ----------
+
+    /// `divert_app` whose watcher notes outlive any host's cost, so a note a
+    /// test reads once its route answered is still live: the production
+    /// window is 1500 ms of the real clock.
+    fn noting_app() -> (tempfile::TempDir, tempfile::TempDir, Arc<AppState>) {
+        let (cfg, root, mut state) = divert_app();
+        Arc::get_mut(&mut state).expect("fresh state").self_writes = Arc::new(
+            crate::self_writes::SelfWrites::with_window(std::time::Duration::from_secs(600)),
+        );
+        (cfg, root, state)
+    }
+
+    /// The rename log of `workspace` as its file holds it, each old path
+    /// mapped to its new path, or None where no rename was recorded.
+    fn recorded_renames(
+        workspace: &chan_workspace::Workspace,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let log = workspace.paths().graph_dir.join("rename_log.json");
+        let bytes = std::fs::read(log).ok()?;
+        Some(serde_json::from_slice(&bytes).expect("the rename log is a JSON object"))
+    }
+
+    /// The rename log that maps each pair of `pairs`, as [`recorded_renames`]
+    /// reads one.
+    fn renames(pairs: &[(&str, &str)]) -> Option<std::collections::BTreeMap<String, String>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(old, new)| (old.to_string(), new.to_string()))
+                .collect(),
+        )
+    }
+
+    /// Whether a page heard `removed` among its frames since the last look.
+    fn heard_removed(frames: &mut UnboundedReceiver<String>) -> bool {
+        drain(frames).iter().any(|frame| frame["type"] == "removed")
+    }
+
+    /// A move from its seal to its answer. At the move's seam, once its seal
+    /// is done and before its rename, both ends are noted for the window that
+    /// asked, and nothing is at the destination or in the rename log. The
+    /// answer lists the pair it renamed and the notes it rewrote, in that
+    /// order: a note that links to the moved file names its new path, and the
+    /// moved file's own link names its target from its new folder. The
+    /// rename log maps the move, the rewritten note is noted with no window,
+    /// and nothing is held.
+    #[tokio::test]
+    async fn a_move_renames_what_it_planned_records_it_and_then_rewrites_its_links() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        super::move_rename_hold::set(
+            workspace.root(),
+            "a.md",
+            Box::new({
+                let (state, workspace, seen) = (
+                    Arc::clone(&state),
+                    Arc::clone(&workspace),
+                    Arc::clone(&seen),
+                );
+                move || {
+                    *seen.lock().unwrap() = Some((
+                        state.self_writes.origin("a.md"),
+                        state.self_writes.origin("shelf/a.md"),
+                        workspace.try_exists("shelf/a.md").unwrap(),
+                        recorded_renames(&workspace),
+                    ));
+                }
+            }),
+        );
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move?w=win-1",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        let window = SelfWriteOrigin::Window("win-1".into());
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                status,
+                answer,
+                seen.lock().unwrap().take(),
+                read("index.md"),
+                read("shelf/a.md"),
+                recorded_renames(&workspace),
+                state.self_writes.origin("index.md"),
+                held_by_gate(&state),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": ["index.md", "shelf/a.md"],
+                    "conflicts": [],
+                }),
+                Some((window.clone(), window, false, None)),
+                Some("see [a](shelf/a.md)\n".to_owned()),
+                Some("see [keep](../keep.md)\n".to_owned()),
+                renames(&[("a.md", "shelf/a.md")]),
+                SelfWriteOrigin::Windowless,
+                (0, true, true),
+            ),
+            "(the status, the answer, (the notes of a.md and shelf/a.md, a file at shelf/a.md, \
+             the rename log) at the seam, index.md, shelf/a.md, the rename log, the note of \
+             index.md, what the gate holds)"
+        );
+    }
+
+    /// The walk of a folder's move is its seal's: by the move's seam, once
+    /// its seal is done and before its rename, a walk was built from the
+    /// source, and the move builds no other before it answers, from the
+    /// source or from the destination. The answer lists each file it
+    /// renamed, sorted by its old path.
+    #[tokio::test]
+    async fn a_folders_move_walks_its_source_in_its_seal_alone() {
+        use chan_workspace::workspace::listing_limit_test_hooks::walks_built;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("d/a.md", "a\n").unwrap();
+        workspace.write_text("d/sub/b.md", "b\n").unwrap();
+        let at_seam = Arc::new(std::sync::Mutex::new(None));
+        super::move_rename_hold::set(
+            workspace.root(),
+            "d",
+            Box::new({
+                let (workspace, at_seam) = (Arc::clone(&workspace), Arc::clone(&at_seam));
+                move || *at_seam.lock().unwrap() = Some(walks_built(&workspace))
+            }),
+        );
+        let (status, answer) = http(&state, "POST", "/api/move", r#"{"from":"d","to":"e"}"#).await;
+        let at_seam = at_seam.lock().unwrap().take().unwrap_or_default();
+        let after = walks_built(&workspace);
+        let from_source = at_seam.get("d").copied().unwrap_or(0);
+        assert_eq!(
+            (
+                status,
+                answer["renamed"].clone(),
+                from_source >= 1,
+                after.get("d").copied().unwrap_or(0) == from_source,
+                after.get("e").copied(),
+            ),
+            (
+                StatusCode::OK,
+                json!([["d/a.md", "e/a.md"], ["d/sub/b.md", "e/sub/b.md"]]),
+                true,
+                true,
+                None,
+            ),
+            "(the status, the pairs renamed, a walk from d by the seam, no walk from d after \
+             it, the walks from e): the walks at the seam {at_seam:?}, after the answer \
+             {after:?}"
+        );
+    }
+
+    /// A transfer renames its items in request order and stops at the first
+    /// one refused at its rename, keeping what it moved before it: another
+    /// program writes the second item's source once the seal is done, and the
+    /// answer is 409 `path_changed` naming that item's two ends, saying the
+    /// items before it were moved. The first item is moved with its page's
+    /// edit, its session removed and its page told, the rename log maps it
+    /// alone, and a note that linked to it names its new path; the second and
+    /// the third stay where they were, their sessions taking their next
+    /// pushes. Every end is noted for the window that asked before the
+    /// renames; once answered only the first item's ends name that window,
+    /// and nothing is held.
+    #[tokio::test]
+    async fn a_transfer_stops_at_its_first_refused_rename_and_keeps_what_it_moved() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (page_a, mut frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
+        let (page_b, mut frames_b) = confirmed_unwritten_edit(&state, "b.md").await;
+        let (page_c, mut frames_c) = confirmed_unwritten_edit(&state, "c.md").await;
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        let ends = [
+            "a.md",
+            "shelf/a.md",
+            "b.md",
+            "shelf/b.md",
+            "c.md",
+            "shelf/c.md",
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        super::move_rename_hold::set(
+            workspace.root(),
+            "a.md",
+            Box::new({
+                let (state, at, seen) = (
+                    Arc::clone(&state),
+                    root.path().to_path_buf(),
+                    Arc::clone(&seen),
+                );
+                move || {
+                    *seen.lock().unwrap() = Some((
+                        ends.map(|end| state.self_writes.origin(end)),
+                        ends.iter()
+                            .skip(1)
+                            .step_by(2)
+                            .any(|end| at.join(end).exists()),
+                    ));
+                }
+            }),
+        );
+        super::move_rename_hold::set(
+            workspace.root(),
+            "b.md",
+            Box::new({
+                let at = root.path().to_path_buf();
+                move || {
+                    std::fs::write(at.join("b.md"), "theirs\n").unwrap();
+                    advance_mtime(&at, "b.md");
+                }
+            }),
+        );
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer?w=win-1",
+            r#"{"op":"move","sources":["a.md","b.md","c.md"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        let window = SelfWriteOrigin::Window("win-1".into());
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let at_seam = seen.lock().unwrap().take();
+        let first = (page_a.session().is_removed(), heard_removed(&mut frames_a));
+        let second = (
+            page_b.session().is_removed(),
+            heard_removed(&mut frames_b),
+            push_at_end(&page_b, &workspace, "Z").await,
+        );
+        let third = (
+            page_c.session().is_removed(),
+            heard_removed(&mut frames_c),
+            push_at_end(&page_c, &workspace, "Z").await,
+        );
+        assert_eq!(
+            (
+                status,
+                answer,
+                at_seam,
+                [
+                    read("shelf/a.md"),
+                    read("b.md"),
+                    read("c.md"),
+                    read("index.md"),
+                ],
+                [
+                    root.path().join("a.md").exists(),
+                    root.path().join("shelf/b.md").exists(),
+                    root.path().join("shelf/c.md").exists(),
+                ],
+                recorded_renames(&workspace),
+                first,
+                second,
+                third,
+                ends.map(|end| state.self_writes.origin(end)),
+                held_by_gate(&state),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "the items before b.md were moved; b.md, or the folder that holds \
+                              shelf/b.md, changed on disk after the move was prepared, so b.md \
+                              was not moved to shelf/b.md",
+                    "code": "path_changed",
+                    "paths": ["b.md", "shelf/b.md"],
+                }),
+                Some((std::array::from_fn(|_| window.clone()), false)),
+                [
+                    Some("helloY".to_owned()),
+                    Some("theirs\n".to_owned()),
+                    Some("helloY".to_owned()),
+                    Some("see [a](shelf/a.md)\n".to_owned()),
+                ],
+                [false, false, false],
+                renames(&[("a.md", "shelf/a.md")]),
+                (true, true),
+                (false, false, "Ok(())".to_owned()),
+                (false, false, "Ok(())".to_owned()),
+                [
+                    window.clone(),
+                    window,
+                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Unnoted,
+                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Unnoted,
+                ],
+                (0, true, true),
+            ),
+            "(the status, the answer, (the notes of a.md, shelf/a.md, b.md, shelf/b.md, c.md and \
+             shelf/c.md, a file at a destination) at the first seam, (shelf/a.md, b.md, c.md, \
+             index.md), (a file at a.md, at shelf/b.md, at shelf/c.md), the rename log, (the \
+             first session removed, its page heard `removed`), (the second's, its next push), \
+             (the third's, its next push), the notes of the six ends, what the gate holds)"
+        );
+    }
+
+    /// A move whose sessions are settled with an error has recorded its
+    /// rename and rewritten its links all the same: the store fails where the
+    /// moved file's history is retired, the move answers a server error once,
+    /// and the file is at its destination, the note that linked to it names it
+    /// there and the rename log maps it.
+    #[tokio::test]
+    async fn a_move_whose_settle_fails_has_recorded_its_rename_and_rewritten_its_links() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let _history = cold_history(&workspace, "a.md");
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        let (fault, count) = fail_in_store(&state, Stage::Unlink, "lineage/f/a.md/record");
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        drop(fault);
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                status.is_server_error(),
+                count.load(std::sync::atomic::Ordering::SeqCst),
+                read("shelf/a.md"),
+                read("index.md"),
+                recorded_renames(&workspace),
+            ),
+            (
+                true,
+                1,
+                Some("same".to_owned()),
+                Some("see [a](shelf/a.md)\n".to_owned()),
+                renames(&[("a.md", "shelf/a.md")]),
+            ),
+            "(a server error, the faults met, shelf/a.md, index.md, the rename log): {status} \
+             {answer}"
+        );
+    }
+
+    /// What another program changes once a move's seal is done is not carried
+    /// along: a source written or removed, the folder the destination is in
+    /// replaced by another or taken away, each makes the move answer 409
+    /// `path_changed` naming both ends and saying nothing was moved, and a
+    /// name another program takes is 409 with no code, its file kept. Nothing
+    /// is moved: the page hears no `removed` and its session takes its next
+    /// push, no end is noted for the window that asked, the rename log holds
+    /// nothing and nothing is held, and a destination under folders the move
+    /// made leaves none of them.
+    #[tokio::test]
+    async fn what_changes_once_a_moves_seal_is_done_refuses_its_rename() {
+        use crate::self_writes::SelfWriteOrigin;
+        type Step = fn(&std::path::Path);
+        fn write_source(root: &std::path::Path) {
+            std::fs::write(root.join("a.md"), "theirs\n").unwrap();
+            advance_mtime(root, "a.md");
+        }
+        let arms: [(&str, &str, Step); 6] = [
+            ("the source written", "shelf/a.md", write_source),
+            ("the source removed", "shelf/a.md", |root| {
+                std::fs::remove_file(root.join("a.md")).unwrap()
+            }),
+            ("the folder replaced", "shelf/a.md", |root| {
+                std::fs::rename(root.join("shelf"), root.join("aside")).unwrap();
+                std::fs::create_dir(root.join("shelf")).unwrap();
+            }),
+            ("the folder gone", "shelf/a.md", |root| {
+                std::fs::rename(root.join("shelf"), root.join("away")).unwrap()
+            }),
+            ("the name taken", "shelf/a.md", |root| {
+                std::fs::write(root.join("shelf/a.md"), "theirs\n").unwrap()
+            }),
+            ("the source written", "new/sub/a.md", write_source),
+        ];
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (arm, to, step) in arms {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let at = root.path().to_path_buf();
+            super::move_rename_hold::set(workspace.root(), "a.md", Box::new(move || step(&at)));
+            let body = json!({ "from": "a.md", "to": to }).to_string();
+            let (status, answer) = http(&state, "POST", "/api/move?w=win-1", &body).await;
+            answers.push((
+                arm,
+                to,
+                status,
+                answer,
+                std::fs::read_to_string(root.path().join(to)).ok(),
+                (
+                    heard_removed(&mut frames),
+                    page.session().is_removed(),
+                    push_at_end(&page, &workspace, "Z").await,
+                ),
+                (
+                    state.self_writes.origin("a.md"),
+                    state.self_writes.origin(to),
+                ),
+                recorded_renames(&workspace),
+                held_by_gate(&state),
+                root.path().join("new").exists(),
+            ));
+            let (answer, at_destination) = if arm == "the name taken" {
+                (
+                    json!({ "error": "path already exists: shelf/a.md" }),
+                    Some("theirs\n".to_owned()),
+                )
+            } else {
+                (
+                    json!({
+                        "error": format!(
+                            "nothing was moved: a.md, or the folder that holds {to}, changed on \
+                             disk after the move was prepared, so a.md was not moved to {to}"
+                        ),
+                        "code": "path_changed",
+                        "paths": ["a.md", to],
+                    }),
+                    None,
+                )
+            };
+            expected.push((
+                arm,
+                to,
+                StatusCode::CONFLICT,
+                answer,
+                at_destination,
+                (false, false, "Ok(())".to_owned()),
+                (SelfWriteOrigin::Windowless, SelfWriteOrigin::Unnoted),
+                None,
+                (0, true, true),
+                false,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the arm, the destination, the status, the answer, the destination's text, (the \
+             page heard `removed`, the session removed, its next push), (the notes of a.md and \
+             of the destination), the rename log, what the gate holds, new left)"
+        );
+    }
+
+    /// A move onto another name of its source, a hard link to it, renames
+    /// nothing and records nothing: it answers the empty outcome, both names
+    /// stay one file, the rename log holds nothing, and the notes of both
+    /// ends are withdrawn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_move_onto_another_name_of_its_source_renames_and_records_nothing() {
+        use crate::self_writes::SelfWriteOrigin;
+        use std::os::unix::fs::MetadataExt as _;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("source.md", "same\n").unwrap();
+        std::fs::hard_link(root.path().join("source.md"), root.path().join("alias.md")).unwrap();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move?w=win-1",
+            r#"{"from":"source.md","to":"alias.md"}"#,
+        )
+        .await;
+        let node = |path: &str| {
+            std::fs::symlink_metadata(root.path().join(path))
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        assert_eq!(
+            (
+                status,
+                answer,
+                node("source.md").is_some() && node("source.md") == node("alias.md"),
+                recorded_renames(&workspace),
+                state.self_writes.origin("source.md"),
+                state.self_writes.origin("alias.md"),
+            ),
+            (
+                StatusCode::OK,
+                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                true,
+                None,
+                SelfWriteOrigin::Unnoted,
+                SelfWriteOrigin::Unnoted,
+            ),
+            "(the status, the answer, both names one file, the rename log, the notes of \
+             source.md and of alias.md)"
+        );
+    }
+
+    /// A path moved onto itself is answered at once with the empty outcome,
+    /// before any session is written: the file still lacks the page's
+    /// confirmed edit, and the session is not removed and takes its next
+    /// push. A path with no file moved onto itself is 404.
+    #[tokio::test]
+    async fn a_path_moved_onto_itself_is_answered_before_its_sessions_are_written() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"./a.md"}"#,
+        )
+        .await;
+        let file = std::fs::read_to_string(root.path().join("a.md")).ok();
+        let (missing, missing_answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"absent.md","to":"./absent.md"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer,
+                file,
+                page.session().is_removed(),
+                push_at_end(&page, &workspace, "Z").await,
+                missing,
+            ),
+            (
+                StatusCode::OK,
+                json!({ "renamed": [], "rewritten": [], "conflicts": [] }),
+                Some("hello".to_owned()),
+                false,
+                "Ok(())".to_owned(),
+                StatusCode::NOT_FOUND,
+            ),
+            "(the status, the answer, a.md, the session removed, its next push, a missing \
+             path's move onto itself): {missing_answer}"
+        );
+    }
+
+    /// A transfer that names a source twice, or one source at or under
+    /// another, is refused 400 before anything is asked of the gate, its
+    /// error naming the pair, and everything stays in its place; two sources
+    /// whose names share a prefix but not a folder are no such pair, and
+    /// both move.
+    #[tokio::test]
+    async fn a_transfer_that_names_a_source_twice_or_inside_another_is_refused_first() {
+        use super::doc_divert_tests::entries_in;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("d/a.md", "a\n").unwrap();
+        workspace.write_text("d2/a.md", "a2\n").unwrap();
+        workspace.write_text("c.md", "c\n").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let in_place = || {
+            ["d/a.md", "d2/a.md", "c.md"]
+                .iter()
+                .all(|path| root.path().join(path).exists())
+                && entries_in(&root.path().join("shelf")) == Some(Vec::new())
+        };
+        let mut answers = Vec::new();
+        for sources in [["d", "d/a.md"], ["d/a.md", "d"], ["c.md", "c.md"]] {
+            let before = state.gate.test_attempts();
+            let body = json!({ "op": "move", "sources": sources, "dest_dir": "shelf" });
+            let (status, answer) =
+                http(&state, "POST", "/api/fs/transfer", &body.to_string()).await;
+            answers.push((
+                status,
+                answer,
+                state.gate.test_attempts() - before,
+                in_place(),
+            ));
+        }
+        let (moved, moved_answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["d","d2/a.md"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        answers.push((
+            moved,
+            moved_answer["moved"].clone(),
+            0,
+            root.path().join("shelf/d/a.md").exists()
+                && root.path().join("shelf/a.md").exists()
+                && !root.path().join("d").exists()
+                && !root.path().join("d2/a.md").exists(),
+        ));
+        let inside = || {
+            (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "nothing was moved: d/a.md is inside d, which this move also moves",
+                }),
+                0,
+                true,
+            )
+        };
+        assert_eq!(
+            answers,
+            vec![
+                inside(),
+                inside(),
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "nothing was moved: c.md is named twice" }),
+                    0,
+                    true,
+                ),
+                (
+                    StatusCode::OK,
+                    json!([
+                        { "from": "d", "to": "shelf/d" },
+                        { "from": "d2/a.md", "to": "shelf/a.md" },
+                    ]),
+                    0,
+                    true,
+                ),
+            ],
+            "per transfer: (the status, the answer, admission attempts, everything in its place \
+             or, for the last, both moved)"
+        );
+    }
+
+    /// A transfer plans every item before it renames any: a batch one of
+    /// whose sources is missing is refused 404 with nothing moved, after one
+    /// admission. The other source is in its place holding its page's edit,
+    /// nothing is in the destination folder, the session is not removed and
+    /// takes its next push, and no end of that source names the window that
+    /// asked. What a plan refuses is answered as itself: a folder moved into
+    /// a folder under it that does not exist is 400, and the folder the move
+    /// made there is taken back.
+    #[tokio::test]
+    async fn a_transfer_one_of_whose_items_cannot_be_planned_moves_nothing() {
+        use super::doc_divert_tests::entries_in;
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+        let before = state.gate.test_attempts();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer?w=win-1",
+            r#"{"op":"move","sources":["a.md","absent.md"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        let attempts = state.gate.test_attempts() - before;
+        workspace.write_text("d/a.md", "a\n").unwrap();
+        let (inside, inside_answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["d"],"dest_dir":"d/x"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                std::fs::read_to_string(root.path().join("a.md")).ok(),
+                entries_in(&root.path().join("shelf")),
+                page.session().is_removed(),
+                push_at_end(&page, &workspace, "Z").await,
+                state.self_writes.origin("a.md"),
+                state.self_writes.origin("shelf/a.md"),
+                attempts,
+                inside,
+                root.path().join("d/x").exists(),
+                root.path().join("d/a.md").exists(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                Some("helloY".to_owned()),
+                Some(Vec::new()),
+                false,
+                "Ok(())".to_owned(),
+                SelfWriteOrigin::Windowless,
+                SelfWriteOrigin::Unnoted,
+                1,
+                StatusCode::BAD_REQUEST,
+                false,
+                true,
+            ),
+            "(the status, a.md, what shelf holds, the session removed, its next push, the \
+             notes of a.md and shelf/a.md, admission attempts, the status of d moved into d/x, \
+             d/x left, d/a.md in place): {answer} {inside_answer}"
+        );
+    }
+
+    /// A move's link rewrite visits each note once and counts it by what it
+    /// found: a note rewritten is in `rewritten` and noted with no window; a
+    /// note gone by then, a read-only note and a note another program writes
+    /// while it is rewritten are in `conflicts`, in the order visited, each
+    /// keeping what it holds; a note with no link to change and one whose
+    /// bytes are not UTF-8 are in neither, their bytes kept.
+    #[tokio::test]
+    async fn a_moves_link_rewrite_counts_each_note_by_what_it_found() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, _root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        for name in ["rw", "ro", "gone", "theirs"] {
+            workspace
+                .write_text(&format!("src/{name}.md"), "see [keep](../keep.md)\n")
+                .unwrap();
+        }
+        workspace.write_text("src/plain.md", "no link\n").unwrap();
+        let raw: &[u8] = b"see [keep](../keep.md) \xff\n";
+        std::fs::write(root.join("src/raw.md"), raw).unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let ro = root.join("src/ro.md");
+        let writable = std::fs::metadata(&ro).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&ro, permissions).unwrap();
+        super::move_rename_hold::set(
+            &root,
+            "src",
+            Box::new({
+                let root = root.clone();
+                move || {
+                    let gone = root.join("shelf/dst/gone.md");
+                    super::move_rename_hold::set(
+                        &root,
+                        "src",
+                        Box::new(move || std::fs::remove_file(gone).unwrap()),
+                    );
+                }
+            }),
+        );
+        let _theirs =
+            chan_workspace::judged_publish_hooks::set(&root.join("shelf/dst/theirs.md"), {
+                let at = root.join("shelf/dst/theirs.md");
+                move || std::fs::write(at, "theirs\n").unwrap()
+            });
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"src","to":"shelf/dst"}"#,
+        )
+        .await;
+        for at in [root.join("shelf/dst/ro.md"), ro] {
+            if at.exists() {
+                std::fs::set_permissions(&at, writable.clone()).unwrap();
+            }
+        }
+        let read = |path: &str| std::fs::read(root.join(path)).ok();
+        assert_eq!(
+            (
+                status,
+                answer,
+                [
+                    read("shelf/dst/rw.md"),
+                    read("shelf/dst/ro.md"),
+                    read("shelf/dst/theirs.md"),
+                    read("shelf/dst/plain.md"),
+                    read("shelf/dst/raw.md"),
+                ],
+                state.self_writes.origin("shelf/dst/rw.md"),
+                state.self_writes.origin("shelf/dst/ro.md"),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [
+                        ["src/gone.md", "shelf/dst/gone.md"],
+                        ["src/plain.md", "shelf/dst/plain.md"],
+                        ["src/raw.md", "shelf/dst/raw.md"],
+                        ["src/ro.md", "shelf/dst/ro.md"],
+                        ["src/rw.md", "shelf/dst/rw.md"],
+                        ["src/theirs.md", "shelf/dst/theirs.md"],
+                    ],
+                    "rewritten": ["shelf/dst/rw.md"],
+                    "conflicts": ["shelf/dst/gone.md", "shelf/dst/ro.md", "shelf/dst/theirs.md"],
+                }),
+                [
+                    Some(b"see [keep](../../keep.md)\n".to_vec()),
+                    Some(b"see [keep](../keep.md)\n".to_vec()),
+                    Some(b"theirs\n".to_vec()),
+                    Some(b"no link\n".to_vec()),
+                    Some(raw.to_vec()),
+                ],
+                SelfWriteOrigin::Windowless,
+                SelfWriteOrigin::Unnoted,
+            ),
+            "(the status, the answer, (rw.md, ro.md, theirs.md, plain.md, raw.md) moved, the \
+             notes of rw.md and ro.md)"
+        );
+    }
+
+    /// A rewrite that may have landed is a conflict: the sync of the moved
+    /// note's folder after its rewrite fails, the move answers the note in
+    /// `conflicts` and not in `rewritten`, and the note holds its new link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_moves_rewrite_whose_folder_sync_fails_is_a_conflict() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let _fault = chan_workspace::fs_ops::published_dir_sync_faults::fail_next(
+            &root.path().join("shelf"),
+        )
+        .unwrap();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer.clone(),
+                std::fs::read_to_string(root.path().join("shelf/a.md")).ok(),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": [],
+                    "conflicts": ["shelf/a.md"],
+                }),
+                Some("see [keep](../keep.md)\n".to_owned()),
+            ),
+            "(the status, the answer, shelf/a.md)"
+        );
+    }
+
+    /// A live document the link graph does not know is no note a move
+    /// rewrites: a note that links to the moved file, never indexed, with a
+    /// page attached, keeps its text on the disk and in its session.
+    #[tokio::test]
+    async fn a_live_note_the_graph_does_not_know_is_not_rewritten_by_a_move() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("other.md", "see [a](a.md)\n").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (page, _frames, _) = attach_page(&state, "other.md", "w-page").await;
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer,
+                std::fs::read_to_string(root.path().join("other.md")).ok(),
+                page.session().http_read_view().content,
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": [],
+                    "conflicts": [],
+                }),
+                Some("see [a](a.md)\n".to_owned()),
+                "see [a](a.md)\n".to_owned(),
+            ),
+            "(the status, the answer, other.md, its session's text)"
+        );
+    }
+
+    /// A transfer of a folder notes, for the window that asked, the files
+    /// the folder held at their old and their new paths, as it notes the
+    /// folder's two ends.
+    #[tokio::test]
+    async fn a_transfer_notes_the_files_a_moved_folder_held_for_its_window() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, _root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("d/a.md", "a\n").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer?w=win-1",
+            r#"{"op":"move","sources":["d"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        let window = SelfWriteOrigin::Window("win-1".into());
+        assert_eq!(
+            (
+                status,
+                ["d/a.md", "shelf/d/a.md", "d", "shelf/d"]
+                    .map(|path| state.self_writes.origin(path)),
+            ),
+            (StatusCode::OK, std::array::from_fn(|_| window.clone()),),
+            "(the status, the notes of d/a.md, shelf/d/a.md, d and shelf/d): {answer}"
+        );
+    }
+
+    /// Three more changes once a move's seal is done. A source that became a
+    /// link, and a destination that came to lie inside its source (the
+    /// folder it is in replaced by a link into the source), each answer 409
+    /// `path_changed` naming both ends and saying nothing was moved: nothing
+    /// is moved, no end is noted for the window that asked, the rename log
+    /// holds nothing and nothing is held. An I/O error is no such change: a
+    /// source whose folder became a file is answered as an I/O error, with
+    /// no code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_turned_link_or_a_destination_turned_inside_after_a_seal_is_path_changed() {
+        use super::doc_divert_tests::entries_in;
+        use crate::self_writes::SelfWriteOrigin;
+        let nothing_moved = |from: &str, to: &str| {
+            json!({
+                "error": format!(
+                    "nothing was moved: {from}, or the folder that holds {to}, changed on disk \
+                     after the move was prepared, so {from} was not moved to {to}"
+                ),
+                "code": "path_changed",
+                "paths": [from, to],
+            })
+        };
+
+        let linked = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            workspace.write_text("keep.md", "kept\n").unwrap();
+            let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let at = root.path().to_path_buf();
+            super::move_rename_hold::set(
+                workspace.root(),
+                "a.md",
+                Box::new(move || {
+                    std::fs::remove_file(at.join("a.md")).unwrap();
+                    std::os::unix::fs::symlink("keep.md", at.join("a.md")).unwrap();
+                }),
+            );
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move?w=win-1",
+                r#"{"from":"a.md","to":"shelf/a.md"}"#,
+            )
+            .await;
+            (
+                status,
+                answer,
+                std::fs::read_link(root.path().join("a.md")).ok(),
+                std::fs::symlink_metadata(root.path().join("shelf/a.md")).is_ok(),
+                state.self_writes.origin("a.md"),
+                state.self_writes.origin("shelf/a.md"),
+                recorded_renames(&workspace),
+                held_by_gate(&state),
+            )
+        };
+
+        let inside = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            std::fs::create_dir_all(root.path().join("d/sub")).unwrap();
+            let at = root.path().to_path_buf();
+            super::move_rename_hold::set(
+                workspace.root(),
+                "d",
+                Box::new(move || {
+                    std::fs::rename(at.join("shelf"), at.join("aside")).unwrap();
+                    std::os::unix::fs::symlink("d/sub", at.join("shelf")).unwrap();
+                }),
+            );
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move?w=win-1",
+                r#"{"from":"d","to":"shelf/d"}"#,
+            )
+            .await;
+            (
+                status,
+                answer,
+                entries_in(&root.path().join("d")),
+                entries_in(&root.path().join("aside")),
+                state.self_writes.origin("d"),
+                state.self_writes.origin("shelf/d"),
+                recorded_renames(&workspace),
+                held_by_gate(&state),
+            )
+        };
+
+        let failed = {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("d/a.md", "a\n").unwrap();
+            let at = root.path().to_path_buf();
+            super::move_rename_hold::set(
+                workspace.root(),
+                "d/a.md",
+                Box::new(move || {
+                    std::fs::remove_dir_all(at.join("d")).unwrap();
+                    std::fs::write(at.join("d"), "a file where the folder was").unwrap();
+                }),
+            );
+            let (status, answer) = http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"d/a.md","to":"b.md"}"#,
+            )
+            .await;
+            (status, answer, root.path().join("b.md").exists())
+        };
+
+        assert_eq!(
+            (linked, inside, failed),
+            (
+                (
+                    StatusCode::CONFLICT,
+                    nothing_moved("a.md", "shelf/a.md"),
+                    Some(std::path::PathBuf::from("keep.md")),
+                    false,
+                    SelfWriteOrigin::Windowless,
+                    SelfWriteOrigin::Unnoted,
+                    None,
+                    (0, true, true),
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    nothing_moved("d", "shelf/d"),
+                    Some(vec!["sub".to_owned()]),
+                    Some(Vec::new()),
+                    SelfWriteOrigin::Unnoted,
+                    SelfWriteOrigin::Unnoted,
+                    None,
+                    (0, true, true),
+                ),
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "io error: Not a directory (os error 20)" }),
+                    false,
+                ),
+            ),
+            "((the status, the answer, where a.md leads, an entry at shelf/a.md, the notes of \
+             a.md and shelf/a.md, the rename log, what the gate holds) of a source turned link, \
+             (the status, the answer, what d holds, what aside holds, the notes of d and \
+             shelf/d, the rename log, what the gate holds) of a destination turned inside its \
+             source, (the status, the answer, a file at b.md) of a source whose folder became a \
+             file)"
+        );
     }
 }
 
