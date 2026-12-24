@@ -45,8 +45,9 @@
 //! admitted in one order ([`PathGate::admit_mutation`]). It plans from its
 //! inventory, the sorted paths it must hold: the prefixes, any paths it holds
 //! by their exact keys alone beside them (a create's folders, a copy's
-//! destination folder, the root's key [`ROOT_KEY`] among them), and every
-//! indexed history and live document and drawing at or under the prefixes. With
+//! destination folder, the folders a move's destination lacks, the root's
+//! key [`ROOT_KEY`] among them), and every indexed history and live document
+//! and drawing at or under the prefixes. With
 //! the tree and those keys held and no fence over them, it takes the inventory
 //! again and requires it equal, claims the prefixes without waiting, which
 //! raises their fences, takes the inventory a third time and requires it equal,

@@ -427,13 +427,13 @@ impl AppState {
     /// failure.
     ///
     /// `exact` names paths held by their exact keys alone beside the
-    /// prefixes, a create's folders and a copy's destination folder: they
-    /// join the inventory, so the lease holds them in the gate's one order
-    /// and each look again at the inventory takes them, and they are neither
-    /// claimed nor looked under, so a create never fences the folder it
-    /// creates in, a copy never fences the folder it copies into, and the
-    /// root's key ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the
-    /// tree.
+    /// prefixes, a create's folders, a copy's destination folder and the
+    /// folders a move's destination lacks: they join the inventory, so the
+    /// lease holds them in the gate's one order and each look again at the
+    /// inventory takes them, and they are neither claimed nor looked under,
+    /// so a create never fences the folder it creates in, a copy never fences
+    /// the folder it copies into, and the root's key
+    /// ([`ROOT_KEY`](crate::path_gate::ROOT_KEY)) never covers the tree.
     /// `cutoff` ends the admission earlier than its own deadline, as the
     /// gate's cutoff does.
     pub(crate) async fn admit_mutation(

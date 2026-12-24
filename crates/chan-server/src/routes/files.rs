@@ -5404,6 +5404,86 @@ pub(crate) async fn admit_create(
 /// return.
 const CREATE_LOOK: &str = "look at a create's folders";
 
+/// Admit a move of `from` to `to` ([`crate::path_gate::Op::Move`], the two
+/// paths its prefixes), with the folders its destination lacks held, and
+/// hand back its lease with its last look at those folders. A look at the
+/// folders above `to` ([`look_at_folders`]), off the runtime and with
+/// nothing held, plans the admission: where a folder is missing, the folder
+/// the first one is made in and each missing folder are held by their exact
+/// keys beside the prefixes ([`move_folder_keys`]), never claimed; where none
+/// is, no folder's key. With them held the folders are looked at again: a
+/// different answer lets everything go and plans again from it, once, and a
+/// second answers 503 `path_busy`. The admission after a changed plan ends
+/// at the first one's deadline. A look that fails answers nothing by itself
+/// and is handed back beside the admission as it stands: where it is the
+/// first, the move is admitted once with no folder's key and looks at none
+/// again, so what the move's preflight answers comes first.
+async fn admit_move(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    from: &str,
+    to: &str,
+) -> Result<
+    (
+        MutationPaths,
+        Result<chan_workspace::MissingFolders, Response>,
+    ),
+    Response,
+> {
+    let prefixes = [from.to_owned(), to.to_owned()];
+    let mut folders = look_at_folders(MOVE_LOOK, workspace, to).await;
+    // Once the plan changed: the first admission's deadline, which the
+    // next shares.
+    let mut cutoff = None;
+    let mut replanned = false;
+    loop {
+        #[cfg(test)]
+        create_plan_hold::run(workspace.root(), to).await;
+        let start = tokio::time::Instant::now();
+        let exact = folders.as_ref().map(move_folder_keys).unwrap_or_default();
+        let paths = admit_mutation(
+            state,
+            workspace,
+            crate::path_gate::Op::Move,
+            &prefixes,
+            &exact,
+            cutoff,
+        )
+        .await?;
+        let Ok(planned) = &folders else {
+            return Ok((paths, folders));
+        };
+        let again = match look_at_folders(MOVE_LOOK, workspace, to).await {
+            Ok(again) if again == *planned => return Ok((paths, folders)),
+            Ok(again) => again,
+            failed @ Err(_) => return Ok((paths, failed)),
+        };
+        drop(paths);
+        if replanned {
+            return Err(crate::error::path_busy_response());
+        }
+        replanned = true;
+        cutoff.get_or_insert(start + crate::path_gate::ADMISSION_WAIT);
+        folders = Ok(again);
+    }
+}
+
+/// What a move's look at its destination's folders is named where its job
+/// does not return.
+const MOVE_LOOK: &str = "look at a move's folders";
+
+/// The exact keys a move holds beside its prefixes: none where the folder
+/// its destination is named in exists, and otherwise those a create of its
+/// destination holds ([`create_folder_keys`]), the folder the first missing
+/// one is made in and each missing folder.
+fn move_folder_keys(folders: &chan_workspace::MissingFolders) -> Vec<String> {
+    if folders.missing.is_empty() {
+        Vec::new()
+    } else {
+        create_folder_keys(folders)
+    }
+}
+
 /// The folders above `path` ([`chan_workspace::Workspace::missing_folders`]),
 /// looked at on the blocking pool by a job named `label`. A look that fails
 /// is the answer.
@@ -5424,9 +5504,11 @@ pub(crate) async fn look_at_folders(
     }
 }
 
-/// The exact keys a create holds beside its claim: the folder it creates
-/// in, whose key is the root's ([`crate::path_gate::ROOT_KEY`]) where that
-/// is the root, and each folder it must make.
+/// The exact keys a create holds beside its claim, and a move whose
+/// destination lacks a folder beside its prefixes ([`move_folder_keys`]):
+/// the folder it creates in, whose key is the root's
+/// ([`crate::path_gate::ROOT_KEY`]) where that is the root, and each folder
+/// it must make.
 pub(crate) fn create_folder_keys(folders: &chan_workspace::MissingFolders) -> Vec<String> {
     let parent = match folders.existing.as_str() {
         "" => crate::path_gate::ROOT_KEY,
@@ -5502,12 +5584,13 @@ pub(crate) fn take_back_folders(
     }
 }
 
-/// Take back one folder a failed `what` (a create, a write) made, by the
-/// facade's owned removal ([`chan_workspace::Workspace::remove_owned_folder`]),
-/// which removes only the empty folder its own mkdir made, and tell whether
-/// it is gone. A kept folder is logged with why, at warn where its look or
-/// its removal failed and at debug where it is gone, replaced or holds an
-/// entry, which keeps it on purpose.
+/// Take back one folder a failed `what` (a create, a write, a move) made,
+/// by the facade's owned removal
+/// ([`chan_workspace::Workspace::remove_owned_folder`]), which removes only
+/// the empty folder its own mkdir made, and tell whether it is gone. A kept
+/// folder is logged with why, at warn where its look or its removal failed
+/// and at debug where it is gone, replaced or holds an entry, which keeps it
+/// on purpose.
 fn take_back_folder(
     workspace: &chan_workspace::Workspace,
     owned: &chan_workspace::OwnedFolder,
@@ -5590,10 +5673,10 @@ mod create_race_window {
     }
 }
 
-/// Runs a test's step in a create or a disk-path write, after the look at
-/// its folders that its next admission is planned from and before that
-/// admission, on the blocking pool, so the test can change the folders in
-/// between or wait there for a step of its own.
+/// Runs a test's step in a create, a disk-path write or a move, after the
+/// look at its folders that its next admission is planned from and before
+/// that admission, on the blocking pool, so the test can change the folders
+/// in between or wait there for a step of its own.
 #[cfg(test)]
 pub(super) mod create_plan_hold {
     use std::collections::HashMap;
@@ -5606,7 +5689,8 @@ pub(super) mod create_plan_hold {
     static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
 
     /// Run `step` in the next create or disk-path write of `rel` under
-    /// `root`, before its next admission.
+    /// `root`, or the next move whose destination is `rel` (a transfer's
+    /// first), before its next admission.
     pub(crate) fn set(root: &Path, rel: &str, step: Step) {
         STEPS
             .lock()
@@ -12245,16 +12329,23 @@ use chan_workspace::workspace::RenameDestination;
 /// [`write_sessions_a_move_takes`] through its rename to [`Self::settle`]:
 /// each document's and each drawing's token, a flag from the move's
 /// preparation and a mark from its write; and each marked session's io lock,
-/// held apart from its token. The fields are declared so that a hold dropped
-/// unsettled (a refused move, a job that never ran or panicked) lets go in
-/// this order: the tokens, the documents' then the drawings', each flag and
-/// mark taken back; the io locks, the documents' then the drawings', each
-/// with its share of the lease; then the claim, the keys and the tree.
+/// held apart from its token. Beside them it keeps the token of each folder
+/// of its destination that the move's own mkdir made, shallowest first
+/// ([`make_destination_folders`]). The fields are declared so that a hold
+/// dropped unsettled (a refused move, a job that never ran or panicked) lets
+/// go in this order: the tokens, the documents' then the drawings', each
+/// flag and mark taken back; the io locks, the documents' then the
+/// drawings', each with its share of the lease; then the claim, the keys and
+/// the tree. A folder's token lets go of nothing: a hold dropped unsettled
+/// leaves the folders the move made where they are, and only its rename
+/// job, where it renames nothing, takes them back
+/// ([`Self::take_back_folders`]).
 struct MoveHold {
     documents: Vec<crate::doc_sessions::Leaving>,
     drawings: Vec<crate::scene_sessions::Leaving>,
     documents_io: Vec<crate::doc_sessions::MoveIo>,
     drawings_io: Vec<crate::scene_sessions::MoveIo>,
+    folders: Vec<chan_workspace::OwnedFolder>,
     gone: std::collections::BTreeSet<String>,
     destination: RenameDestination,
     paths: MutationPaths,
@@ -12282,6 +12373,14 @@ impl MoveHold {
             }
         }
         Ok(outcome)
+    }
+
+    /// Take back the folders the move made, under its own lease, where its
+    /// rename job renamed nothing: deepest first, each by the owned removal,
+    /// stopping at the first one kept ([`take_back_folders`]). The hold keeps
+    /// no folder's token after it.
+    fn take_back_folders(&mut self, workspace: &chan_workspace::Workspace) {
+        take_back_folders(workspace, &std::mem::take(&mut self.folders), "move");
     }
 
     async fn settle(
@@ -12384,6 +12483,7 @@ async fn write_sessions_a_move_takes(
         drawings: Vec::new(),
         documents_io: Vec::new(),
         drawings_io: Vec::new(),
+        folders: Vec::new(),
         gone: Default::default(),
         destination,
         paths: locked,
@@ -12491,6 +12591,53 @@ async fn write_sessions_a_move_takes(
     }
 }
 
+/// Make `missing`, the folders a move's destination lacks, shallowest
+/// first, once the move's sessions are written and before its rename: one
+/// job of the blocking pool, which holds a share of the move's lease until
+/// it ends, makes each by one exclusive mkdir ([`make_folders`]), and the
+/// token of each folder a mkdir made goes into `hold`. A folder already
+/// there is another program's: it confers nothing, and the move goes on
+/// into it. A mkdir that fails takes back the folders the move made before
+/// it ([`take_back_folders`]) and is the answer ([`err_from`]), and a job
+/// the pool does not run, or that panics, is answered as a failed task: the
+/// caller drops the hold with that answer. With no folder missing, nothing
+/// is asked of the pool.
+async fn make_destination_folders(
+    hold: &mut MoveHold,
+    workspace: &Arc<chan_workspace::Workspace>,
+    missing: Vec<String>,
+) -> Result<(), Response> {
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let made = run_blocking("make a move's folders", {
+        let workspace = Arc::clone(workspace);
+        // The job holds a share of the lease, so the folders it makes, and
+        // takes back where a mkdir fails, stay held until it ends.
+        let cover = hold.paths.lease.share();
+        move || {
+            let _cover = cover;
+            let mut made = Vec::new();
+            match make_folders(&workspace, &missing, &mut made) {
+                Ok(()) => Ok(made),
+                Err(error) => {
+                    take_back_folders(&workspace, &made, "move");
+                    Err(error)
+                }
+            }
+        }
+    })
+    .await;
+    match made {
+        Ok(Ok(made)) => {
+            hold.folders = made;
+            Ok(())
+        }
+        Ok(Err(error)) => Err(err_from(&error)),
+        Err(failed) => Err(failed.into_response()),
+    }
+}
+
 /// The refusal of a move over `paths`, whose live sessions hold no edit their
 /// files lack but whose files are not yet proven to hold their text on stable
 /// storage (`MoveWrite::Unproven`): nothing was moved, and the move can be
@@ -12570,17 +12717,8 @@ pub async fn api_move(
         (Err(error), _) | (_, Err(error)) => return err_from(&error),
     };
     crate::routes::run_to_end("move", async move {
-        let paths = match admit_mutation(
-            &state,
-            &workspace,
-            crate::path_gate::Op::Move,
-            &[from.clone(), to.clone()],
-            &[],
-            None,
-        )
-        .await
-        {
-            Ok(paths) => paths,
+        let (paths, folders) = match admit_move(&state, &workspace, &from, &to).await {
+            Ok(admitted) => admitted,
             Err(refusal) => return refusal,
         };
         let destination = match run_blocking("plan move", {
@@ -12594,6 +12732,13 @@ pub async fn api_move(
             Ok(Err(error)) => return err_from(&error),
             Err(failed) => return failed.into_response(),
         };
+        // A look at the folders that failed is the answer once the preflight
+        // passed (a link that leads nowhere on the way), before any session
+        // is flagged or written.
+        let missing = match folders {
+            Ok(folders) => folders.missing,
+            Err(refusal) => return refusal,
+        };
         let items = [TransferItem { from, to }];
         let mut hold =
             match write_sessions_a_move_takes(&state, &workspace, &items, paths, destination).await
@@ -12601,6 +12746,9 @@ pub async fn api_move(
                 Ok(hold) => hold,
                 Err(refusal) => return refusal,
             };
+        if let Err(refusal) = make_destination_folders(&mut hold, &workspace, missing).await {
+            return refusal;
+        }
         let [TransferItem { from, to }] = items;
         // Rename emits two notify events on most kernels (a Removed at
         // `from` and a Created at `to`); the rewrite pass also touches
@@ -12622,14 +12770,19 @@ pub async fn api_move(
             move || {
                 #[cfg(test)]
                 move_rename_hold::run(workspace.root(), &from);
+                // A move that renames nothing takes back the folders it made.
                 if editors_closing(&state) {
+                    hold.take_back_folders(&workspace);
                     return (hold, None);
                 }
                 let outcome = hold.rename(&workspace, &from, &to);
-                if let Ok(outcome) = &outcome {
-                    for path in &outcome.rewritten {
-                        state.self_writes.note(path);
+                match &outcome {
+                    Ok(outcome) => {
+                        for path in &outcome.rewritten {
+                            state.self_writes.note(path);
+                        }
                     }
+                    Err(_) => hold.take_back_folders(&workspace),
                 }
                 (hold, Some(outcome))
             }
@@ -12765,7 +12918,7 @@ pub async fn api_fs_transfer(
                 })
                 .into_response();
             }
-            let (plan, paths) =
+            let (plan, paths, missing) =
                 match TransferPlan::checked(&state, &workspace, &body, &initial).await {
                     Ok(checked) => checked,
                     Err(response) => return response,
@@ -12783,6 +12936,10 @@ pub async fn api_fs_transfer(
                     Ok(hold) => hold,
                     Err(refusal) => return refusal,
                 };
+                if let Err(refusal) = make_destination_folders(&mut hold, &workspace, missing).await
+                {
+                    return refusal;
+                }
                 let moved = run_blocking("transfer", {
                     let state = Arc::clone(&state);
                     let workspace = Arc::clone(&workspace);
@@ -12791,12 +12948,19 @@ pub async fn api_fs_transfer(
                         for item in &plan.items {
                             move_rename_hold::run(workspace.root(), &item.from);
                         }
+                        // A transfer that renames nothing takes back the
+                        // folders it made; once an item is renamed, they hold
+                        // it.
                         if editors_closing(&state) {
+                            hold.take_back_folders(&workspace);
                             return (hold, None);
                         }
                         let result =
                             plan.publish(&workspace, &self_writes, source_w.as_deref(), &mut hold);
-                        (hold, Some(result))
+                        if matches!(result, Err((0, _))) {
+                            hold.take_back_folders(&workspace);
+                        }
+                        (hold, Some(result.map_err(|(_, error)| error)))
                     }
                 })
                 .await;
@@ -12920,7 +13084,7 @@ async fn copy_workspace_batch(
         checked = TransferPlan::checked(&state, &workspace, &body, parked.staged()) => checked,
         _ = parked.cancelled() => return copy_cancelled(),
     };
-    let (plan, paths) = match checked {
+    let (plan, paths, _) = match checked {
         Ok(checked) => checked,
         Err(response) => return response,
     };
@@ -13373,16 +13537,35 @@ impl TransferPlan {
     /// key of its destination folder beside them ([`folder_key`] of each
     /// destination, the root's for a copy into the root), an exact key
     /// never claimed, so two copies into one folder take turns at its key
-    /// and neither fences the folder; a move holds none. The names are
-    /// planned again under the admission. Where one was taken meanwhile the
-    /// transfer lets go and is admitted on the new names, once: a name
-    /// taken again by then answers 503 `path_busy`, with nothing changed.
+    /// and neither fences the folder. A move holds, as exact keys never
+    /// claimed, the folder the first folder its destination lacks is made in
+    /// and each folder it lacks ([`move_folder_keys`]), none where its
+    /// destination folder exists, from a look at the folders above its first
+    /// destination ([`look_at_folders`]), taken before its admission with
+    /// nothing held: every destination is a name in that one folder. A
+    /// look that fails is not kept, and the move goes on as it would with no
+    /// look: it compares no folders from there on and has none to make. A
+    /// first look that fails leaves both admissions with no folder's key; one
+    /// under the admission leaves that admission as it stands, with the
+    /// folder keys it holds, and an admission made again on names that
+    /// changed holds no folder's key. The names, and a move's folders, are
+    /// planned again under the admission. Where one differs the transfer
+    /// lets go and is admitted on what it found, once: a name taken or a
+    /// folder changed again by then answers 503 `path_busy`, with nothing
+    /// changed. Beside the plan and the admission the answer holds the
+    /// folders a move's last look found missing, for it to make; none for a
+    /// copy.
     async fn checked(
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
         body: &Arc<TransferBody>,
         initial: &Self,
-    ) -> Result<(Self, MutationPaths), Response> {
+    ) -> Result<(Self, MutationPaths, Vec<String>), Response> {
+        let moving = body.op == TransferOp::Move;
+        let mut folders = match initial.items.first().filter(|_| moving) {
+            Some(item) => look_at_folders(MOVE_LOOK, workspace, &item.to).await.ok(),
+            None => None,
+        };
         let mut next = None;
         loop {
             let planned = next.as_ref().unwrap_or(initial);
@@ -13393,29 +13576,46 @@ impl TransferPlan {
             }
             prefixes.sort();
             prefixes.dedup();
-            let mut folders = Vec::new();
+            let mut exact = Vec::new();
             if body.op == TransferOp::Copy {
-                folders.extend(
+                exact.extend(
                     planned
                         .items
                         .iter()
                         .map(|item| folder_key(&item.to).to_owned()),
                 );
-                folders.sort();
-                folders.dedup();
+                exact.sort();
+                exact.dedup();
+            } else if let Some(folders) = &folders {
+                exact = move_folder_keys(folders);
+            }
+            #[cfg(test)]
+            if let Some(item) = planned.items.first().filter(|_| moving) {
+                create_plan_hold::run(workspace.root(), &item.to).await;
             }
             let paths = admit_mutation(
                 state,
                 workspace,
                 crate::path_gate::Op::Transfer,
                 &prefixes,
-                &folders,
+                &exact,
                 None,
             )
             .await?;
             let checked = Self::resolve_async(workspace, body).await?;
-            if &checked == planned {
-                return Ok((checked, paths));
+            let mut changed = &checked != planned;
+            if let (Some(planned_folders), Some(item)) = (folders.take(), checked.items.first()) {
+                folders = match look_at_folders(MOVE_LOOK, workspace, &item.to).await {
+                    Ok(again) => {
+                        changed |= again != planned_folders;
+                        Some(again)
+                    }
+                    Err(_) => None,
+                };
+            }
+            if !changed {
+                let missing = folders.map(|folders| folders.missing).unwrap_or_default();
+                return Ok((checked, paths, missing));
             }
             drop(paths);
             if next.is_some() {
@@ -13427,18 +13627,22 @@ impl TransferPlan {
 
     /// Publish exactly the checked names of a move, under its `hold`. If an
     /// outside writer has taken one since the recheck, the workspace refuses
-    /// to clobber it. A copy publishes its stages instead
-    /// ([`publish_copies`]).
+    /// to clobber it. An item whose rename fails ends the publication, and
+    /// the answer is that failure with the number of items renamed before
+    /// it, so the caller can tell a batch that renamed nothing. A copy
+    /// publishes its stages instead ([`publish_copies`]).
     fn publish(
         self,
         workspace: &chan_workspace::Workspace,
         self_writes: &crate::self_writes::SelfWrites,
         source_w: Option<&str>,
         hold: &mut MoveHold,
-    ) -> chan_workspace::Result<TransferResponse> {
+    ) -> Result<TransferResponse, (usize, chan_workspace::ChanError)> {
         let mut conflicts = Vec::new();
-        for TransferItem { from, to } in &self.items {
-            let outcome = hold.rename(workspace, from, to)?;
+        for (renamed, TransferItem { from, to }) in self.items.iter().enumerate() {
+            let outcome = hold
+                .rename(workspace, from, to)
+                .map_err(|error| (renamed, error))?;
             for (from, to) in &outcome.renamed {
                 self_writes.note_from(from, source_w);
                 self_writes.note_from(to, source_w);
@@ -25014,6 +25218,1127 @@ mod text_safety_tests {
              rename failed late, a page heard `removed`, the page's next push, the drawing's \
              io lock held at the drawing's move's seam, the drawing's move whose rename failed \
              late, a canvas heard `removed`, the canvas's next push))"
+        );
+    }
+
+    // ---- a move's destination folders --------------------------------------
+
+    /// The keys in use, whether the tree is free and whether no fence is
+    /// raised in `state`'s gate: `(0, true, true)` where nothing is held.
+    fn gate_held(state: &AppState) -> (usize, bool, bool) {
+        (
+            state.gate.test_keys_in_use(),
+            state.gate.test_tree_free(),
+            state.gate.fences().is_empty(),
+        )
+    }
+
+    /// The status, the `Retry-After` header and the JSON body of `response`,
+    /// read as `super::doc_divert_tests::answered` reads a request's.
+    async fn parts_of(response: axum::response::Response) -> (StatusCode, Option<String>, Value) {
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|value| value.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// What a route answers for `error` ([`crate::error::err_from`]), read as
+    /// [`parts_of`] reads it.
+    async fn answer_to(error: &chan_workspace::ChanError) -> (StatusCode, Option<String>, Value) {
+        parts_of(crate::error::err_from(error)).await
+    }
+
+    /// A step that makes the folder `at`, as another program would.
+    fn made_by_another(at: std::path::PathBuf) -> Box<dyn FnOnce() + Send> {
+        Box::new(move || std::fs::create_dir(at).unwrap())
+    }
+
+    /// A move whose destination lies under folders that do not exist holds,
+    /// at its deepest mkdir, the key of the folder the first missing one is
+    /// made in, of each missing folder, of its source and of its destination,
+    /// each by its own admission alone and no other key, with a fence on its
+    /// source and its destination alone; it makes the folders, shallowest
+    /// first, before its rename, and nothing is held once it answers. A move
+    /// into a folder that exists holds no folder's key: with the test holding
+    /// the key of that folder, it answers 200 without waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_makes_the_folders_it_lacks_under_their_keys() {
+        use super::doc_divert_tests::{answered, asked_to_make};
+        use std::sync::atomic::Ordering;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::create_dir(root.join("top")).unwrap();
+        workspace.write_text("a.md", "moved\n").unwrap();
+        let keys = ["top", "top/x", "top/x/y", "a.md", "top/x/y/b.md"];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (_deepest, _) = asked_to_make(&workspace, "top/x/y", {
+            let (state, seen, shallower) =
+                (Arc::clone(&state), Arc::clone(&seen), root.join("top/x"));
+            move || {
+                let gate = &state.gate;
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| gate.test_users(key)),
+                    gate.test_keys_in_use(),
+                    keys.map(|key| gate.fences().covers(key)),
+                    shallower.is_dir(),
+                ));
+            }
+        });
+        let (_shallower, asked_shallower) = asked_to_make(&workspace, "top/x", || {});
+        let before = state.gate.test_attempts();
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"top/x/y/b.md"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer["renamed"].clone(),
+                seen.lock().unwrap().take(),
+                asked_shallower.load(Ordering::SeqCst),
+                state.gate.test_attempts() - before,
+            ),
+            (
+                StatusCode::OK,
+                json!([["a.md", "top/x/y/b.md"]]),
+                Some(([1; 5], 5, [false, false, false, true, true], true)),
+                true,
+                1,
+            ),
+            "(the status, renamed, (the holders and waiters of each of {keys:?}, the keys in \
+             use, the keys a fence covers, top/x a folder) at the deepest mkdir, asked to make \
+             top/x, admission attempts): {answer}"
+        );
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.join("top/x/y/b.md")).ok(),
+                root.join("a.md").exists(),
+                gate_held(&state),
+            ),
+            (Some("moved\n".to_owned()), false, (0, true, true)),
+            "(the moved file, a file at the source, (the keys in use, the tree free, no fence))"
+        );
+
+        workspace.write_text("c.md", "into top\n").unwrap();
+        let folder = state.gate.test_hold_key("top").await;
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"c.md","to":"top/c.md"}"#,
+        )
+        .await;
+        let users = state.gate.test_users("top");
+        drop(folder);
+        assert_eq!(
+            (
+                status,
+                std::fs::read_to_string(root.join("top/c.md")).ok(),
+                users
+            ),
+            (StatusCode::OK, Some("into top\n".to_owned()), 1),
+            "(the status, the moved file, top's holders and waiters after it) with the test \
+             holding top's key: {answer}"
+        );
+    }
+
+    /// A transfer's move into a folder that does not exist holds, at the
+    /// deepest mkdir, the root's key, the key of each folder it makes, of
+    /// each source and of each destination, each by its one admission alone
+    /// and no other key, with a fence on its sources and its destinations
+    /// alone, and moves both files into the folders it made.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfers_move_makes_the_folders_it_lacks_under_their_keys() {
+        use super::doc_divert_tests::{answered, asked_to_make, entries_in};
+        use std::sync::atomic::Ordering;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("b.md", "b\n").unwrap();
+        let keys = [
+            crate::path_gate::ROOT_KEY,
+            "new",
+            "new/sub",
+            "a.md",
+            "b.md",
+            "new/sub/a.md",
+            "new/sub/b.md",
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (_deepest, _) = asked_to_make(&workspace, "new/sub", {
+            let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+            move || {
+                let gate = &state.gate;
+                *seen.lock().unwrap() = Some((
+                    keys.map(|key| gate.test_users(key)),
+                    gate.test_keys_in_use(),
+                    keys.map(|key| gate.fences().covers(key)),
+                ));
+            }
+        });
+        let (_shallower, asked_shallower) = asked_to_make(&workspace, "new", || {});
+        let before = state.gate.test_attempts();
+        let (status, _, answer) = answered(
+            &state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"new/sub"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer["moved"].clone(),
+                seen.lock().unwrap().take(),
+                asked_shallower.load(Ordering::SeqCst),
+                state.gate.test_attempts() - before,
+            ),
+            (
+                StatusCode::OK,
+                json!([
+                    {"from": "a.md", "to": "new/sub/a.md"},
+                    {"from": "b.md", "to": "new/sub/b.md"},
+                ]),
+                Some(([1; 7], 7, [false, false, false, true, true, true, true])),
+                true,
+                1,
+            ),
+            "(the status, moved, (the holders and waiters of each of {keys:?}, the keys in use, \
+             the keys a fence covers) at the deepest mkdir, asked to make new, admission \
+             attempts): {answer}"
+        );
+        assert_eq!(
+            (
+                entries_in(&root.join("new/sub")),
+                root.join("a.md").exists() || root.join("b.md").exists(),
+                gate_held(&state),
+            ),
+            (
+                Some(vec!["a.md".to_owned(), "b.md".to_owned()]),
+                false,
+                (0, true, true)
+            ),
+            "(what new/sub holds, a file left at a source, (the keys in use, the tree free, no \
+             fence))"
+        );
+    }
+
+    /// A move that fails once it made its folders takes them back, deepest
+    /// first, under the admission that made them: with its source removed by
+    /// another program at the deeper folder's mkdir, the rename answers 404,
+    /// neither folder is left, nothing is held, and the move made one
+    /// admission attempt, the take-back asking the gate for nothing. The move
+    /// route and a transfer's move alike.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_that_fails_once_its_folders_are_made_takes_them_back() {
+        use super::doc_divert_tests::{answered, asked_to_make};
+        use std::sync::atomic::Ordering;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut bodies = Vec::new();
+        for (route, uri, body) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"new/sub"}"#,
+            ),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let (_shallower, asked_shallower) = asked_to_make(&workspace, "new", || {});
+            let (_deeper, asked_deeper) = asked_to_make(&workspace, "new/sub", {
+                let at = root.join("a.md");
+                move || std::fs::remove_file(at).unwrap()
+            });
+            let before = state.gate.test_attempts();
+            let (status, _, answer) = answered(&state, "POST", uri, body).await;
+            answers.push((
+                route,
+                asked_shallower.load(Ordering::SeqCst),
+                asked_deeper.load(Ordering::SeqCst),
+                status,
+                root.join("new").exists(),
+                gate_held(&state),
+                state.gate.test_attempts() - before,
+            ));
+            expected.push((
+                route,
+                true,
+                true,
+                StatusCode::NOT_FOUND,
+                false,
+                (0, true, true),
+                1,
+            ));
+            bodies.push(answer);
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, asked to make new, asked to make new/sub, the status, new left, (the keys in \
+             use, the tree free, no fence), admission attempts): {bodies:?}"
+        );
+    }
+
+    /// What a move's take-back keeps. A folder another program made at its
+    /// mkdir is not the move's: where the rename then fails, the move takes
+    /// back only the folder it made below it. A folder that gained an entry
+    /// is kept, and the take-back stops there: another program writes the
+    /// destination's name at the rename's seam, the rename answers 409, and
+    /// both folders stay, holding that file. A transfer whose second item
+    /// fails keeps both folders, which hold its first.
+    #[tokio::test(start_paused = true)]
+    async fn a_moves_take_back_keeps_a_folder_not_its_own_or_not_empty() {
+        use super::doc_divert_tests::{answered, asked_to_make, entries_in};
+        let theirs = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let (_shallower, _) = asked_to_make(&workspace, "new", {
+                let at = root.join("new");
+                move || std::fs::create_dir(at).unwrap()
+            });
+            let (_deeper, _) = asked_to_make(&workspace, "new/sub", {
+                let at = root.join("a.md");
+                move || std::fs::remove_file(at).unwrap()
+            });
+            let (status, _, answer) = answered(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+            )
+            .await;
+            (
+                status,
+                entries_in(&root.join("new")),
+                entries_in(&root.join("new/sub")),
+                gate_held(&state),
+                answer.to_string(),
+            )
+        };
+        let not_empty = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            super::move_rename_hold::set(
+                &root,
+                "a.md",
+                Box::new({
+                    let at = root.join("new/sub/b.md");
+                    move || {
+                        let _ = std::fs::write(at, "theirs\n");
+                    }
+                }),
+            );
+            let (status, _, answer) = answered(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+            )
+            .await;
+            (
+                status,
+                answer["error"].as_str().map(str::to_owned),
+                std::fs::read_to_string(root.join("new/sub/b.md")).ok(),
+                std::fs::read_to_string(root.join("a.md")).ok(),
+                entries_in(&root.join("new")),
+                entries_in(&root.join("new/sub")),
+                gate_held(&state),
+            )
+        };
+        let later_item = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            workspace.write_text("b.md", "b\n").unwrap();
+            super::move_rename_hold::set(
+                &root,
+                "b.md",
+                Box::new({
+                    let at = root.join("b.md");
+                    move || std::fs::remove_file(at).unwrap()
+                }),
+            );
+            let (status, _, answer) = answered(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"new/sub"}"#,
+            )
+            .await;
+            (
+                status,
+                std::fs::read_to_string(root.join("new/sub/a.md")).ok(),
+                entries_in(&root.join("new")),
+                entries_in(&root.join("new/sub")),
+                gate_held(&state),
+                answer.to_string(),
+            )
+        };
+        let bodies = [theirs.4.clone(), later_item.5.clone()];
+        let theirs = (theirs.0, theirs.1, theirs.2, theirs.3);
+        let later_item = (
+            later_item.0,
+            later_item.1,
+            later_item.2,
+            later_item.3,
+            later_item.4,
+        );
+        assert_eq!(
+            (theirs, not_empty, later_item),
+            (
+                (
+                    StatusCode::NOT_FOUND,
+                    Some(Vec::new()),
+                    None,
+                    (0, true, true)
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    Some("path already exists: new/sub/b.md".to_owned()),
+                    Some("theirs\n".to_owned()),
+                    Some("a\n".to_owned()),
+                    Some(vec!["sub".to_owned()]),
+                    Some(vec!["b.md".to_owned()]),
+                    (0, true, true),
+                ),
+                (
+                    StatusCode::NOT_FOUND,
+                    Some("a\n".to_owned()),
+                    Some(vec!["sub".to_owned()]),
+                    Some(vec!["a.md".to_owned()]),
+                    (0, true, true)
+                ),
+            ),
+            "((the status, what new holds, what new/sub holds, (the keys in use, the tree free, \
+             no fence)) with new made by another program, (the status, the error, new/sub/b.md, \
+             a.md, what new holds, what new/sub holds, (the keys in use, the tree free, no \
+             fence)) with new/sub/b.md written at the rename's seam, (the status, new/sub/a.md, \
+             what new holds, what new/sub holds, (the keys in use, the tree free, no fence)) with \
+             a transfer's second item failing): bodies {bodies:?}"
+        );
+    }
+
+    /// A freeze of the editors that begins once a move made its folders, and
+    /// that its rename job finds, takes those folders back: the move answers
+    /// the frozen refusal, 503 with `Retry-After: 1`, the source stays and
+    /// nothing is held. The move route and a transfer's move alike.
+    #[tokio::test(start_paused = true)]
+    async fn a_freeze_found_at_the_rename_takes_a_moves_folders_back() {
+        use super::doc_divert_tests::{answered, asked_to_make};
+        let frozen_answer = parts_of(super::editors_frozen_response("move")).await;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, uri, body) in [
+            ("move", "/api/move", r#"{"from":"a.md","to":"new/b.md"}"#),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"new"}"#,
+            ),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let frozen = Arc::new(std::sync::Mutex::new(None));
+            let (_made, _) = asked_to_make(&workspace, "new", {
+                let (state, frozen) = (Arc::clone(&state), Arc::clone(&frozen));
+                move || {
+                    *frozen.lock().unwrap() =
+                        Some(crate::routes::metadata::EditorFreeze::new(&state));
+                }
+            });
+            let answer = answered(&state, "POST", uri, body).await;
+            // Ends the freeze.
+            let began = frozen.lock().unwrap().take().is_some();
+            answers.push((
+                route,
+                answer,
+                began,
+                root.join("new").exists(),
+                std::fs::read_to_string(root.join("a.md")).ok(),
+                gate_held(&state),
+            ));
+            expected.push((
+                route,
+                frozen_answer.clone(),
+                true,
+                false,
+                Some("a\n".to_owned()),
+                (0, true, true),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, the answer, the freeze began at new's mkdir, new left, a.md, (the keys in \
+             use, the tree free, no fence))"
+        );
+    }
+
+    /// A folder of a move's destination that another program makes between
+    /// the move's look and its admission is found by the look the move makes
+    /// again under its keys: the move plans again once, from that look, and
+    /// makes only the folder still missing, never asking to make the other,
+    /// with the keys of that plan alone held: the folder it makes it in and
+    /// the folder itself, and not the root's key the first plan held.
+    /// Folders that changed again by the next look answer 503 `path_busy`,
+    /// with no mkdir asked for, nothing moved and nothing held. The move
+    /// route and a transfer's move alike, a transfer's step keyed by its
+    /// first item's destination.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_whose_folders_changed_plans_again_once() {
+        use super::doc_divert_tests::{answered, asked_to_make, path_busy};
+        use std::sync::atomic::Ordering;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut bodies = Vec::new();
+        for (route, uri, body, planned_at) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"p/q/b.md"}"#,
+                "p/q/b.md",
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"p/q"}"#,
+                "p/q/a.md",
+            ),
+        ] {
+            let once = {
+                let (_cfg, _root, state) = divert_app();
+                let workspace = state.try_workspace().unwrap();
+                let root = workspace.root().to_path_buf();
+                workspace.write_text("a.md", "a\n").unwrap();
+                let (_p, asked_p) = asked_to_make(&workspace, "p", || {});
+                let seen = Arc::new(std::sync::Mutex::new(None));
+                let (_q, asked_q) = asked_to_make(&workspace, "p/q", {
+                    let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+                    move || {
+                        let gate = &state.gate;
+                        *seen.lock().unwrap() = Some((
+                            ["p", "p/q", crate::path_gate::ROOT_KEY]
+                                .map(|key| gate.test_users(key)),
+                            gate.test_keys_in_use(),
+                        ));
+                    }
+                });
+                super::create_plan_hold::set(&root, planned_at, made_by_another(root.join("p")));
+                let before = state.gate.test_attempts();
+                let (status, _, answer) = answered(&state, "POST", uri, body).await;
+                let held = seen.lock().unwrap().take();
+                (
+                    status,
+                    asked_p.load(Ordering::SeqCst),
+                    asked_q.load(Ordering::SeqCst),
+                    held,
+                    state.gate.test_attempts() - before,
+                    std::fs::read_to_string(root.join(planned_at)).ok(),
+                    answer.to_string(),
+                )
+            };
+            let twice = {
+                let (_cfg, _root, state) = divert_app();
+                let workspace = state.try_workspace().unwrap();
+                let root = workspace.root().to_path_buf();
+                workspace.write_text("a.md", "a\n").unwrap();
+                let (_p, asked_p) = asked_to_make(&workspace, "p", || {});
+                let (_q, asked_q) = asked_to_make(&workspace, "p/q", || {});
+                super::create_plan_hold::set(&root, planned_at, {
+                    let (root, again) = (root.clone(), made_by_another(root.join("p/q")));
+                    Box::new(move || {
+                        std::fs::create_dir(root.join("p")).unwrap();
+                        super::create_plan_hold::set(&root, planned_at, again);
+                    })
+                });
+                let answer = answered(&state, "POST", uri, body).await;
+                (
+                    answer,
+                    asked_p.load(Ordering::SeqCst),
+                    asked_q.load(Ordering::SeqCst),
+                    root.join("a.md").exists(),
+                    root.join(planned_at).exists(),
+                    gate_held(&state),
+                )
+            };
+            bodies.push(once.6.clone());
+            let once = (once.0, once.1, once.2, once.3, once.4, once.5);
+            answers.push((route, once, twice));
+            expected.push((
+                route,
+                (
+                    StatusCode::OK,
+                    false,
+                    true,
+                    Some(([1, 1, 0], 4)),
+                    2,
+                    Some("a\n".to_owned()),
+                ),
+                (path_busy(), false, false, true, false, (0, true, true)),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, (the status, asked to make p, asked to make p/q, (the holders and waiters \
+             of p, p/q and the root's key, the keys in use) at p/q's mkdir, admission attempts, \
+             the moved file) with p made before the admission, (the answer, asked to make p, asked \
+             to make p/q, the source left, the destination made, (the keys in use, the tree \
+             free, no fence)) with p and then p/q made before each admission): the bodies of the \
+             first {bodies:?}"
+        );
+    }
+
+    /// A move whose destination's folder is there at its look and gone by
+    /// its admission finds it missing under its keys: it plans again once,
+    /// from that look, makes the folder holding the key of the folder it
+    /// makes it in, and moves the file into it after two admission attempts.
+    /// The move route and a transfer's move alike, a transfer's step keyed
+    /// by its first item's destination.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_whose_folder_is_gone_by_its_admission_plans_again_and_makes_it() {
+        use super::doc_divert_tests::{answered, asked_to_make};
+        use std::sync::atomic::Ordering;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        let mut bodies = Vec::new();
+        for (route, uri, body, planned_at) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"e/b.md"}"#,
+                "e/b.md",
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"e"}"#,
+                "e/a.md",
+            ),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            workspace.write_text("a.md", "a\n").unwrap();
+            std::fs::create_dir(root.join("e")).unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let (_made, asked) = asked_to_make(&workspace, "e", {
+                let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+                move || {
+                    *seen.lock().unwrap() = Some(state.gate.test_users(crate::path_gate::ROOT_KEY));
+                }
+            });
+            super::create_plan_hold::set(&root, planned_at, {
+                let at = root.join("e");
+                Box::new(move || std::fs::remove_dir(at).unwrap())
+            });
+            let before = state.gate.test_attempts();
+            let (status, _, answer) = answered(&state, "POST", uri, body).await;
+            answers.push((
+                route,
+                status,
+                state.gate.test_attempts() - before,
+                asked.load(Ordering::SeqCst),
+                seen.lock().unwrap().take(),
+                std::fs::read_to_string(root.join(planned_at)).ok(),
+                root.join("a.md").exists(),
+                gate_held(&state),
+            ));
+            expected.push((
+                route,
+                StatusCode::OK,
+                2,
+                true,
+                Some(1),
+                Some("a\n".to_owned()),
+                false,
+                (0, true, true),
+            ));
+            bodies.push(answer.to_string());
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, the status, admission attempts, asked to make e, the root key's holders and \
+             waiters at e's mkdir, the moved file, a file at the source, (the keys in use, the \
+             tree free, no fence)) with e removed before the admission: {bodies:?}"
+        );
+    }
+
+    /// A move planned again is admitted again within its first admission's
+    /// deadline: with its destination's key taken by the test before its
+    /// second admission, it answers 503 `path_busy` one admission wait after
+    /// its first admission began, though that one waited for most of its
+    /// wait on the root's key, and the deeper folder is not made.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_planned_again_keeps_its_first_deadline() {
+        use super::doc_divert_tests::{answered, path_busy, until_queued};
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        workspace.write_text("s.md", "s\n").unwrap();
+        let (reached, at_second) = tokio::sync::oneshot::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let second: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = reached.send(());
+            let _ = wait.recv();
+        });
+        super::create_plan_hold::set(&root, "a/b/x.md", {
+            let root = root.clone();
+            Box::new(move || {
+                std::fs::create_dir(root.join("a")).unwrap();
+                super::create_plan_hold::set(&root, "a/b/x.md", second);
+            })
+        });
+        let parent = state.gate.test_hold_key(crate::path_gate::ROOT_KEY).await;
+        let start = tokio::time::Instant::now();
+        let mut moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                answered(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"s.md","to":"a/b/x.md"}"#,
+                )
+                .await
+            }
+        });
+        until_queued(&state, crate::path_gate::ROOT_KEY, 2, &[&moving]).await;
+        tokio::time::sleep(crate::path_gate::ADMISSION_WAIT * 3 / 5).await;
+        drop(parent);
+        let leaf = tokio::select! {
+            _ = at_second => state.gate.test_hold_key("a/b/x.md").await,
+            answer = &mut moving => {
+                panic!("the move answered {answer:?} before a second admission")
+            }
+        };
+        go.send(()).unwrap();
+        let answer = moving.await.unwrap();
+        assert_eq!(
+            (answer, start.elapsed()),
+            (path_busy(), crate::path_gate::ADMISSION_WAIT),
+            "(the answer, the time from the first admission)"
+        );
+        assert_eq!(
+            (root.join("a/b").exists(), root.join("s.md").exists()),
+            (false, true),
+            "(a/b made, the source left)"
+        );
+        drop(leaf);
+        assert_eq!(state.gate.test_keys_in_use(), 0);
+    }
+
+    /// Two moves into one new folder, each planned from a look taken before
+    /// either is admitted, both move their files: the one admitted second
+    /// finds the folder made under its keys, plans again once and makes
+    /// none, so the folder is made once.
+    #[tokio::test(start_paused = true)]
+    async fn two_moves_into_one_new_folder_both_move_their_files() {
+        use super::doc_divert_tests::{answered, entries_in};
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("b.md", "b\n").unwrap();
+        let looked = Arc::new(std::sync::Barrier::new(2));
+        for to in ["new/a.md", "new/b.md"] {
+            let looked = Arc::clone(&looked);
+            super::create_plan_hold::set(
+                &root,
+                to,
+                Box::new(move || {
+                    looked.wait();
+                }),
+            );
+        }
+        let spawn_move = |body: &'static str| {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { answered(&state, "POST", "/api/move", body).await })
+        };
+        let before = state.gate.test_attempts();
+        let (a, b) = (
+            spawn_move(r#"{"from":"a.md","to":"new/a.md"}"#),
+            spawn_move(r#"{"from":"b.md","to":"new/b.md"}"#),
+        );
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        assert_eq!(
+            (a.0, b.0, state.gate.test_attempts() - before),
+            (StatusCode::OK, StatusCode::OK, 3),
+            "(a, b, admission attempts): {a:?} {b:?}"
+        );
+        assert_eq!(
+            (entries_in(&root.join("new")), gate_held(&state)),
+            (
+                Some(vec!["a.md".to_owned(), "b.md".to_owned()]),
+                (0, true, true)
+            ),
+            "(what new holds, (the keys in use, the tree free, no fence))"
+        );
+    }
+
+    /// A link that leads nowhere on the way to a move's destination fails
+    /// the move's look at its folders, and that answers nothing by itself.
+    /// The move route's preflight answers first, a missing source's 404 as
+    /// it is; where the preflight passes, which the link lets it, the look's
+    /// error is the answer, after one admission and before any session is
+    /// written: the page's confirmed edit is not in its file, the page's
+    /// next push is taken, and the link is as it was. A transfer's move,
+    /// which has no preflight before its session writes, writes its session
+    /// and answers its rename's own refusal, as it does with no look at its
+    /// folders, and a missing source's 404. A link that another program puts
+    /// at a missing folder between the look and the admission fails the
+    /// look under the lease, which answers the same way on each route: the
+    /// move route's preflight answers first, a missing source's 404, and
+    /// otherwise that look's error before any session is written; a
+    /// transfer drops it and answers its rename's own refusal, a missing
+    /// source's 404 included. Nothing is made through a link and nothing is
+    /// held.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_leads_nowhere_on_a_moves_way_answers_as_each_route_does() {
+        use super::doc_divert_tests::answered;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::os::unix::fs::symlink("nowhere", root.join("dl")).unwrap();
+        let (page_a, _frames_a) = confirmed_unwritten_edit(&state, "a.md").await;
+        let (page_b, _frames_b) = confirmed_unwritten_edit(&state, "b.md").await;
+        let leans = |from: &str, to: &str| {
+            (
+                workspace.missing_folders(to).is_err(),
+                workspace.preflight_rename(from, to).ok(),
+            )
+        };
+        assert_eq!(
+            (
+                leans("a.md", "dl/x.md"),
+                leans("b.md", "dl/b.md"),
+                workspace.missing_folders("dl/absent.md").is_err(),
+            ),
+            (
+                (true, Some(super::RenameDestination::Absent)),
+                (true, Some(super::RenameDestination::Absent)),
+                true,
+            ),
+            "fixture: (the look fails, the preflight) of a.md to dl/x.md and of b.md to \
+             dl/b.md, the look at dl/absent.md fails"
+        );
+        let looked = answer_to(&workspace.missing_folders("dl/x.md").unwrap_err()).await;
+        let missing_source = |to: &str| {
+            workspace
+                .preflight_rename("absent.md", to)
+                .expect_err("a missing source is refused")
+        };
+        let absent_moved = answer_to(&missing_source("dl/x.md")).await;
+        let absent_transferred = answer_to(&missing_source("dl/absent.md")).await;
+        let (page_c, _frames_c) = confirmed_unwritten_edit(&state, "c.md").await;
+        workspace.write_text("d.md", "d\n").unwrap();
+        let absent_moved_under = answer_to(&missing_source("k/x.md")).await;
+        let absent_transferred_under = answer_to(&missing_source("j/absent.md")).await;
+        for (planned_at, folder) in [
+            ("n/x.md", "n"),
+            ("m/d.md", "m"),
+            ("k/x.md", "k"),
+            ("j/absent.md", "j"),
+        ] {
+            let at = root.join(folder);
+            super::create_plan_hold::set(
+                &root,
+                planned_at,
+                Box::new(move || std::os::unix::fs::symlink("nowhere", at).unwrap()),
+            );
+        }
+        let mut answers = Vec::new();
+        for (arm, uri, body) in [
+            ("move", "/api/move", r#"{"from":"a.md","to":"dl/x.md"}"#),
+            (
+                "move of a missing source",
+                "/api/move",
+                r#"{"from":"absent.md","to":"dl/x.md"}"#,
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["b.md"],"dest_dir":"dl"}"#,
+            ),
+            (
+                "transfer of a missing source",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["absent.md"],"dest_dir":"dl"}"#,
+            ),
+            (
+                "move whose folder turned into a link",
+                "/api/move",
+                r#"{"from":"c.md","to":"n/x.md"}"#,
+            ),
+            (
+                "transfer whose folder turned into a link",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["d.md"],"dest_dir":"m"}"#,
+            ),
+            (
+                "move of a missing source whose folder turned into a link",
+                "/api/move",
+                r#"{"from":"absent.md","to":"k/x.md"}"#,
+            ),
+            (
+                "transfer of a missing source whose folder turned into a link",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["absent.md"],"dest_dir":"j"}"#,
+            ),
+        ] {
+            let before = state.gate.test_attempts();
+            let answer = answered(&state, "POST", uri, body).await;
+            answers.push((arm, answer, state.gate.test_attempts() - before));
+        }
+        let looked_under = answer_to(&workspace.missing_folders("n/x.md").unwrap_err()).await;
+        let leads = |link: &str| std::fs::read_link(root.join(link)).ok();
+        let after = (
+            std::fs::read_to_string(root.join("a.md")).ok(),
+            std::fs::read_to_string(root.join("b.md")).ok(),
+            std::fs::read_to_string(root.join("c.md")).ok(),
+            std::fs::read_to_string(root.join("d.md")).ok(),
+            push_at_end(&page_a, &workspace, "Z").await,
+            push_at_end(&page_b, &workspace, "Z").await,
+            push_at_end(&page_c, &workspace, "Z").await,
+            [leads("dl"), leads("n"), leads("m"), leads("k"), leads("j")],
+            std::fs::symlink_metadata(root.join("nowhere")).is_ok(),
+            gate_held(&state),
+        );
+        let exists = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            json!({"error": "io error: File exists (os error 17)"}),
+        );
+        let nowhere = Some(std::path::PathBuf::from("nowhere"));
+        assert_eq!(
+            (answers, after),
+            (
+                vec![
+                    ("move", looked, 1),
+                    ("move of a missing source", absent_moved, 1),
+                    ("transfer", exists.clone(), 1),
+                    ("transfer of a missing source", absent_transferred, 1),
+                    ("move whose folder turned into a link", looked_under, 1),
+                    ("transfer whose folder turned into a link", exists, 1),
+                    (
+                        "move of a missing source whose folder turned into a link",
+                        absent_moved_under,
+                        1,
+                    ),
+                    (
+                        "transfer of a missing source whose folder turned into a link",
+                        absent_transferred_under,
+                        1,
+                    ),
+                ],
+                (
+                    Some("hello".to_owned()),
+                    Some("helloY".to_owned()),
+                    Some("hello".to_owned()),
+                    Some("d\n".to_owned()),
+                    "Ok(())".to_owned(),
+                    "Ok(())".to_owned(),
+                    "Ok(())".to_owned(),
+                    [
+                        nowhere.clone(),
+                        nowhere.clone(),
+                        nowhere.clone(),
+                        nowhere.clone(),
+                        nowhere,
+                    ],
+                    false,
+                    (0, true, true),
+                ),
+            ),
+            "((arm, (the status, the Retry-After, the body), admission attempts) per arm, (a.md, \
+             b.md, c.md, d.md, the next push of a.md's page, b.md's, c.md's, where dl, n, m, k \
+             and j lead, something made at nowhere, (the keys in use, the tree free, no fence)))"
+        );
+    }
+
+    /// A move makes its destination's folders only once its sessions are
+    /// written: a move refused at its write of a session in a conflict
+    /// answers 409 `unwritten_edits` and asks for no mkdir. A folder's name
+    /// that another program takes with a file at the folder's own mkdir is
+    /// the move's answer, 409 naming that folder: the rename job never runs,
+    /// the folder the move made above it holds that file and is kept, the
+    /// source holds the edit its session wrote and takes its page's next
+    /// push, and nothing is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_moves_folders_are_made_once_its_sessions_are_written() {
+        use super::doc_divert_tests::{answered, asked_to_make, entries_in};
+        use std::sync::atomic::Ordering;
+        let refused = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            let (conflicted, _frames) = confirmed_unwritten_edit(&state, "c.md").await;
+            let stat = workspace.stat("c.md").unwrap();
+            conflicted
+                .session()
+                .test_force_conflict("theirs\n".to_string(), &stat);
+            let (_made, asked) = asked_to_make(&workspace, "new", || {});
+            let (status, _, answer) = answered(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"c.md","to":"new/c.md"}"#,
+            )
+            .await;
+            (
+                status,
+                answer["code"].as_str().map(str::to_owned),
+                asked.load(Ordering::SeqCst),
+                root.join("new").exists(),
+                gate_held(&state),
+            )
+        };
+        let taken = {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.root().to_path_buf();
+            let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
+            let (_deeper, _) = asked_to_make(&workspace, "new/sub", {
+                let at = root.join("new/sub");
+                move || std::fs::write(at, "theirs\n").unwrap()
+            });
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            super::move_rename_hold::set(
+                &root,
+                "a.md",
+                Box::new({
+                    let ran = Arc::clone(&ran);
+                    move || ran.store(true, Ordering::SeqCst)
+                }),
+            );
+            let (status, _, answer) = answered(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+            )
+            .await;
+            (
+                status,
+                answer["error"].as_str().map(str::to_owned),
+                ran.load(Ordering::SeqCst),
+                entries_in(&root.join("new")),
+                std::fs::read_to_string(root.join("new/sub")).ok(),
+                std::fs::read_to_string(root.join("a.md")).ok(),
+                push_at_end(&page, &workspace, "Z").await,
+                gate_held(&state),
+            )
+        };
+        assert_eq!(
+            (refused, taken),
+            (
+                (
+                    StatusCode::CONFLICT,
+                    Some("unwritten_edits".to_owned()),
+                    false,
+                    false,
+                    (0, true, true),
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    Some("path already exists: new/sub".to_owned()),
+                    false,
+                    Some(vec!["sub".to_owned()]),
+                    Some("theirs\n".to_owned()),
+                    Some("helloY".to_owned()),
+                    "Ok(())".to_owned(),
+                    (0, true, true),
+                ),
+            ),
+            "((the status, the code, asked to make new, new made, (the keys in use, the tree \
+             free, no fence)) with a session in a conflict, (the status, the error, the rename's \
+             seam ran, what new holds, the file at new/sub, a.md, its page's next push, (the keys \
+             in use, the tree free, no fence)) with a file taking new/sub at its mkdir)"
+        );
+    }
+
+    /// A move whose destination runs through a file answers as its
+    /// preflight answers with no look at its folders: a destination inside
+    /// its source 400, a missing source 404, and otherwise the preflight's
+    /// own refusal of the destination, each after one admission; nothing is
+    /// made, no session is flagged, so the page's next push is taken, and
+    /// nothing is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_move_through_a_file_answers_as_its_preflight_does() {
+        use super::doc_divert_tests::{answered, entries_in};
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.root().to_path_buf();
+        std::fs::write(root.join("f"), "file").unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "w-page").await;
+        let entries = entries_in(&root);
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (from, to) in [
+            ("a.md", "a.md/x.md"),
+            ("absent.md", "f/x.md"),
+            ("a.md", "f/x.md"),
+        ] {
+            let refused = answer_to(&workspace.preflight_rename(from, to).unwrap_err()).await;
+            let body = json!({"from": from, "to": to}).to_string();
+            let before = state.gate.test_attempts();
+            let answer = answered(&state, "POST", "/api/move", &body).await;
+            answers.push((
+                from,
+                to,
+                answer,
+                state.gate.test_attempts() - before,
+                push_at_end(&page, &workspace, "Z").await,
+                entries_in(&root) == entries,
+                gate_held(&state),
+            ));
+            expected.push((
+                from,
+                to,
+                refused,
+                1,
+                "Ok(())".to_owned(),
+                true,
+                (0, true, true),
+            ));
+        }
+        assert_eq!(
+            (expected[0].2 .0, expected[1].2 .0),
+            (StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND),
+            "fixture: the preflight's statuses of a.md to a.md/x.md and of absent.md to f/x.md"
+        );
+        assert_eq!(
+            answers, expected,
+            "(from, to, (the status, the Retry-After, the body), admission attempts, the page's \
+             next push, the root unchanged, (the keys in use, the tree free, no fence))"
         );
     }
 
@@ -38568,7 +39893,7 @@ mod workspace_copy_tests {
                 };
                 let checked =
                     super::TransferPlan::checked(&state, &workspace, &body, parked.staged()).await;
-                let Ok((plan, paths)) = checked else {
+                let Ok((plan, paths, _)) = checked else {
                     panic!("fixture: the copy was not admitted");
                 };
                 let prepared = crate::routes::run_to_end(
