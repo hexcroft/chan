@@ -3194,9 +3194,12 @@ struct DocState {
     /// the slot ([`DocSession::copied_fault`]).
     slot_fault: Option<String>,
     /// A read of the file that a removed session could not take, where an
-    /// observation would end its removal: the flusher's tick reconciles the
-    /// session again all the same (`reconcile_pending`). Cleared when a
-    /// reconcile of the session runs.
+    /// observation would end its removal; or a whole-text write's read of a
+    /// clean session's file that proved nothing and gave no text: the file
+    /// gone, a look that did not answer, a read that failed or a job that
+    /// did not return ([`flush_written_under`]). The flusher's tick reconciles
+    /// the session again all the same (`reconcile_pending`), with or without
+    /// a watcher's event. Cleared when a reconcile of the session runs.
     fold_owed: bool,
     /// Whether the record slot owes a look before its pair's removal
     /// ([`RecordSlot::look_owed`]), as the slot's last holder left it:
@@ -5684,7 +5687,8 @@ impl DocSession {
     }
 
     /// Hold the next off-lock job that owns this session's io lock (a disk
-    /// fold's or a reload's diff) at a gate inside it, before its work.
+    /// fold's or a reload's diff, or a whole-text write's read of the file)
+    /// at a gate inside it, before its work.
     #[cfg(test)]
     pub(crate) fn test_hold_in_next_off_lock_job(&self, gate: StoreGate) {
         *self
@@ -13813,8 +13817,10 @@ impl DocRegistry {
     }
 
     /// Re-observe sessions holding an uncorroborated disk observation
-    /// (a pending fold or a pending removal), or a session owing a fold it
-    /// could not take (`fold_owed`). Runs on the flusher tick
+    /// (a pending fold or a pending removal), or a session owing a fold
+    /// (`fold_owed`): one it could not take, or one a whole-text write left
+    /// where its read of a clean session's file proved nothing and gave no
+    /// text ([`flush_written_under`]). Runs on the flusher tick
     /// so a stable observation settles within roughly CORROBORATE_AFTER
     /// plus one tick, without the reconciler ever sleeping. Like the tick's
     /// flushes it never waits for a path: a busy one keeps what it owes for
@@ -14090,6 +14096,98 @@ pub(crate) async fn flush_session_under(
     cover: Lease,
 ) -> bool {
     let io = session.lock_io(cover).await;
+    flush_then_record_owed(session, workspace, self_writes, io).await
+}
+
+/// The forced flush of a whole-text write: [`flush_session_under`], which
+/// for a clean session (nothing unwritten, no conflict, no intent its record
+/// slot holds) answers true only where a read of its file proves that the
+/// file holds the session's text.
+///
+/// The io lock is taken under `cover`, then the session is read under the
+/// state lock. One that holds unwritten text or a conflict, or whose slot
+/// holds an intent (`intent_outstanding`), is flushed as
+/// [`flush_session_under`] flushes it. A clean one would capture nothing and
+/// answer true with no look at the file, which another program may have
+/// removed or rewritten unseen by the session: its time put back, or before
+/// a watcher told the session, or with no watcher at all. So its text is
+/// copied in that same hold of the state lock, the state lock is let go, and
+/// the file is read as a reconcile reads it ([`read_disk`]), on the blocking
+/// pool in a job that owns the io guard ([`DocSession::off_lock_held`]). The
+/// file is proved only where that read is a text whose line ends, folded as
+/// a load folds them ([`normalize_lf`]), give the copy: the proof is that
+/// read, never the file's time or size, and nothing is written to make it.
+/// Proved, the flush goes on as [`flush_session_under`]'s does and answers
+/// what that answers.
+///
+/// Not proved (the file gone, a look that did not answer, a read that failed,
+/// another text, or a job that did not return), it answers false with nothing
+/// written or recorded, no flush error told or kept and no frame fanned: the
+/// session's text, version and file time are as they were. One hold of the
+/// state lock before the answer leaves the flusher's tick its work
+/// ([`DocRegistry::reconcile_pending`]) and changes nothing else: another
+/// text is kept as the session's pending observation
+/// ([`DocSession::observe_untaken`]), so the tick reads the file past the
+/// guard that trusts a file time equal to the session's and takes it as a
+/// reconcile takes another program's text (at once where the session is
+/// still clean, the text is not empty and the session's echo ring does not
+/// hold it), and any other end marks the session as owing a fold
+/// (`fold_owed`), so the tick looks at the file with or without a watcher's
+/// event.
+pub(crate) async fn flush_written_under(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+    cover: Lease,
+) -> bool {
+    let io = session.lock_io(cover).await;
+    let clean = {
+        let st = session.lock_state();
+        (!st.session_state.is_dirty() && !st.intent_outstanding).then(|| st.text.clone())
+    };
+    let Some(text) = clean else {
+        return flush_then_record_owed(session, workspace, self_writes, io).await;
+    };
+    let (ws, path) = (Arc::clone(workspace), session.path.clone());
+    let (read, io) = session
+        .off_lock_held(io, move || read_disk(&ws, &path))
+        .await;
+    // Another text the file holds, by its hash and the read's time, for the
+    // tick to read again; none where the read gave no text.
+    let other = match read {
+        Some(DiskRead::Text {
+            text: found, stat, ..
+        }) => {
+            let folded = normalize_lf(found);
+            if folded == text {
+                return flush_then_record_owed(session, workspace, self_writes, io).await;
+            }
+            Some((content_hash(&folded), stat.mtime_ns))
+        }
+        Some(DiskRead::Absent | DiskRead::NoLook | DiskRead::Failed(_)) | None => None,
+    };
+    {
+        let mut st = session.lock_state();
+        match other {
+            Some((hash, mtime_ns)) => DocSession::observe_untaken(&mut st, hash, mtime_ns),
+            None => st.fold_owed = true,
+        }
+    }
+    drop(io);
+    false
+}
+
+/// With the session's io lock held by the caller, whose guard it takes and
+/// lets go: flush the session to `workspace` now ([`flush_session_locked`]),
+/// then run the record step that flush owes, and say whether the state the
+/// flush captured settled durably. The flush of [`flush_session_under`], and
+/// of [`flush_written_under`] where the file needs no proof or is proved.
+async fn flush_then_record_owed(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+    io: IoGuard,
+) -> bool {
     let (durable, io) = flush_session_locked(session, workspace, self_writes, io).await;
     if let Err(error) = session
         .record_step_under(workspace, Recording::Owed, io.cover())
@@ -22590,6 +22688,205 @@ mod tests {
             vec![after(false), after(true)],
             "(a reload, the io lock held by the diff's job once its caller was gone, the text \
              then, the lock let go once the job ended, the text after the next fold)"
+        );
+    }
+
+    /// A whole-text write's forced flush that reads another text in the file
+    /// of a removed session answers false and leaves it removed, owing a
+    /// fold, since an observation would end its removal. Over a clean
+    /// session two such flushes in a row both answer false, and the second
+    /// keeps the observation the first parked as it was: its hash and time
+    /// are the read's, and it was first seen at the first.
+    #[tokio::test]
+    async fn a_written_flush_finding_another_text_keeps_a_removal_and_its_first_observation() {
+        let fx = fixture(&[("a.md", "one\n")]);
+        let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        reconcile_session(&session, &fx.workspace).await;
+        session.test_backdate_pending_removal();
+        reconcile_session(&session, &fx.workspace).await;
+        assert!(
+            session.is_removed() && !session.lock_state().fold_owed,
+            "fixture: the session took its file's removal and owes no fold"
+        );
+        fx.workspace.write_text("a.md", "two\n").unwrap();
+        let answered = flush_written_under(
+            &session,
+            &fx.workspace,
+            &fx.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        let removed = (
+            answered,
+            session.is_removed(),
+            session.lock_state().fold_owed,
+        );
+
+        let fx = fixture(&[("a.md", "one\n")]);
+        let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        fx.external_write("a.md", "two\n");
+        let first = flush_written_under(
+            &session,
+            &fx.workspace,
+            &fx.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        let parked = session.lock_state().session_state.content_observation();
+        let second = flush_written_under(
+            &session,
+            &fx.workspace,
+            &fx.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        let kept = session.lock_state().session_state.content_observation();
+        let read = fx.workspace.stat("a.md").unwrap().mtime_ns;
+        assert_eq!(
+            (
+                removed,
+                (first, second),
+                parked.map(|(hash, mtime_ns, _)| (hash, mtime_ns)),
+                kept == parked,
+            ),
+            (
+                (false, true, true),
+                (false, false),
+                Some((content_hash("two\n"), read)),
+                true,
+            ),
+            "((the removed session's answer, still removed, a fold owed), (the clean session's \
+             two answers), the observation the first parked (hash, time), the second kept it as \
+             it was, when it was first seen included)"
+        );
+    }
+
+    /// The observation a whole-text write's forced flush parks is of the
+    /// text it read: over a clean session whose file was emptied with its
+    /// time put back the flush answers false, and once that observation has
+    /// held, one tick's reconcile folds the empty text into the session,
+    /// which is clean again.
+    #[tokio::test]
+    async fn a_written_flush_over_an_emptied_file_parks_the_read_the_tick_folds_in() {
+        let fx = fixture(&[("a.md", "one\n")]);
+        let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        let time = fx.workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+        fx.external_write_keeping_mtime("a.md", "", time);
+        assert_eq!(
+            fx.workspace.stat("a.md").unwrap().mtime_ns,
+            Some(time),
+            "fixture: the emptied file kept its time"
+        );
+        let answered = flush_written_under(
+            &session,
+            &fx.workspace,
+            &fx.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        backdate_pending_fold(&session);
+        fx.registry.reconcile_pending(&fx.workspace).await;
+        let st = session.lock_state();
+        let after = (
+            answered,
+            st.text.clone(),
+            matches!(st.session_state, SessionState::Clean),
+        );
+        drop(st);
+        assert_eq!(
+            after,
+            (false, String::new(), true),
+            "(the flush's answer, the session's text after one tick's reconcile, the session \
+             clean)"
+        );
+    }
+
+    /// A whole-text write's forced flush over a clean session whose file is
+    /// gone answers false and parks no observation of any kind: the session
+    /// is still clean, and it owes a fold, which the flusher's tick takes up.
+    #[tokio::test]
+    async fn a_written_flush_over_a_gone_file_owes_a_fold_and_parks_nothing() {
+        let fx = fixture(&[("a.md", "one\n")]);
+        let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+        let session = Arc::clone(handle.session());
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        let answered = flush_written_under(
+            &session,
+            &fx.workspace,
+            &fx.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        let st = session.lock_state();
+        let after = (
+            answered,
+            matches!(st.session_state, SessionState::Clean),
+            st.fold_owed,
+        );
+        drop(st);
+        assert_eq!(
+            after,
+            (false, true, true),
+            "(the flush's answer, the session still clean, a fold owed)"
+        );
+    }
+
+    /// A whole-text write's forced flush over a session in conflict that
+    /// holds nothing unwritten does not read the file: it flushes the
+    /// session as every forced flush does, which writes nothing, answers
+    /// false and tells the page of the conflict's failure, as a plain forced
+    /// flush of a twin session does. The read's job, were one started, would
+    /// wait at a gate nobody opens; the flush returns within its bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_written_flush_over_a_conflict_flushes_it_and_reads_nothing() {
+        async fn conflicted() -> (Fixture, DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            let fx = fixture(&[("a.md", "base")]);
+            let (handle, mut rx) = attach(&fx, "a.md", "w1", None).await;
+            fx.external_write("a.md", "theirs");
+            let stat = fx.workspace.stat("a.md").unwrap();
+            handle.session().test_force_conflict("theirs".into(), &stat);
+            drain(&mut rx);
+            (fx, handle, rx)
+        }
+
+        let (twin, twin_handle, mut twin_rx) = conflicted().await;
+        let control = flush_session_under(
+            twin_handle.session(),
+            &twin.workspace,
+            &twin.self_writes,
+            test_cover("a.md").await,
+        )
+        .await;
+        let control_frames = drain(&mut twin_rx);
+
+        let (fx, handle, mut rx) = conflicted().await;
+        let (_held, gate) = HeldWrite::new();
+        handle.session().test_hold_in_next_off_lock_job(gate);
+        let written = tokio::time::timeout(
+            Duration::from_secs(5),
+            flush_written_under(
+                handle.session(),
+                &fx.workspace,
+                &fx.self_writes,
+                test_cover("a.md").await,
+            ),
+        )
+        .await
+        .ok();
+        let conflict_failure: Value =
+            serde_json::from_str(&flush_error_frame(CONFLICT_FLUSH_ERROR)).unwrap();
+        assert_eq!(
+            ((control, control_frames.clone()), (written, drain(&mut rx))),
+            (
+                (false, vec![conflict_failure]),
+                (Some(false), control_frames)
+            ),
+            "((the twin's plain forced flush: its answer, the frames its page heard), (the \
+             write's forced flush within its bound, the frames its page heard))"
         );
     }
 

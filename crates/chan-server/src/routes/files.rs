@@ -16,7 +16,9 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
-use crate::doc_sessions::{flush_session_under, DocSession, HttpWriteError, Unflushed};
+use crate::doc_sessions::{
+    flush_session_under, flush_written_under, DocSession, HttpWriteError, Unflushed,
+};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::routes::run_blocking;
@@ -4983,8 +4985,10 @@ pub(crate) enum SessionWrite {
         mtime_ns: Option<i64>,
     },
     /// The session holds the text at that pair, and its file is not known
-    /// to: the forced flush failed or was not admitted in time, or the
-    /// session turned removed by its end.
+    /// to: the forced flush failed or was not admitted in time, or it found
+    /// the session with nothing unwritten and a read of the file did not
+    /// give the session's text (the file gone, a look or a read that
+    /// failed, another text), or the session turned removed by its end.
     Unflushed { version: u64, epoch: String },
     /// The session's own refusal, nothing applied: its outcome, the id of
     /// the session object that judged the write, and the session's view
@@ -5135,8 +5139,16 @@ async fn write_via_session(
 /// [`SessionWrite::Unflushed`], 503 with the content retained in the
 /// session. As on the disk path, a stale token whose body is byte-identical
 /// to the authority text is written (token-adopt) instead of refused,
-/// because equal bytes cannot lose an update; the forced flush still runs,
-/// so [`SessionWrite::Written`] means the file holds the text. An
+/// because equal bytes cannot lose an update; the forced flush still runs
+/// ([`flush_written_under`]), so [`SessionWrite::Written`] means the file
+/// holds the text. Where that flush finds the session with nothing
+/// unwritten (an equal text, or a changed one another flush wrote first),
+/// what proves it is a read of the file whose line ends, folded as a load
+/// folds them, give the session's text: a file another program removed or
+/// rewrote unseen by the session, its time kept or no watcher's event
+/// heard, is [`SessionWrite::Unflushed`], nothing written, and the
+/// session's next tick reconciles it. A session whose record slot holds an
+/// outstanding intent is flushed as before and not read for that proof. An
 /// unresolved session conflict takes precedence and is always refused with
 /// the conflicting disk token. A write that names another session object's
 /// id is the same refusal whatever its version and token, since both were
@@ -5170,7 +5182,7 @@ async fn write_via_session(
 /// Under the route's own admission ([`WriteLease::Admitted`]), a write to a
 /// session with no file time keeps the path's lease through its final
 /// judgment and its forced flush, which runs under it
-/// ([`flush_session_under`]). Other writes under it release it after the
+/// ([`flush_written_under`]). Other writes under it release it after the
 /// identity check and rely on the session slot and generation through the
 /// record step, and their forced flush is admitted to the path again: one
 /// not admitted in time is [`SessionWrite::Unflushed`], as a flush that did
@@ -5282,7 +5294,7 @@ async fn write_session_under(
             .ok(),
     };
     let flushed = match cover {
-        Some(cover) => flush_session_under(session, workspace, &state.self_writes, cover).await,
+        Some(cover) => flush_written_under(session, workspace, &state.self_writes, cover).await,
         None => false,
     };
     if flushed && !session.is_removed() {
@@ -34770,6 +34782,533 @@ mod text_safety_tests {
                  the $http updates the page heard, attempts, what the gate holds))"
             );
         }
+    }
+
+    /// What a page's session holds, as a test compares it: its text, its
+    /// version and its file time.
+    fn held_by_session(page: &DocAttachHandle) -> (String, u64, Option<i64>) {
+        let view = page.session().http_read_view();
+        (view.content, view.authority_version, view.disk_mtime_ns)
+    }
+
+    /// A 503 `write_unflushed` answer as a test compares it: its status, its
+    /// `Retry-After` header, its code, and the version and the history it
+    /// names.
+    fn unflushed_answer(
+        (status, retry, body): (StatusCode, Option<String>, Value),
+    ) -> (StatusCode, Option<String>, Value, Value, Value) {
+        (
+            status,
+            retry,
+            body["code"].clone(),
+            body["authority_version"].clone(),
+            body["authority_epoch"].clone(),
+        )
+    }
+
+    /// Rewrite `a.md` as `text` and put back the time it had: a change the
+    /// session's file time does not show.
+    fn rewrite_as_keeping_the_time(
+        workspace: &chan_workspace::Workspace,
+        root: &std::path::Path,
+        text: &[u8],
+    ) {
+        let time = workspace.stat("a.md").unwrap().mtime_ns.unwrap();
+        std::fs::write(root.join("a.md"), text).unwrap();
+        let kept = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(time as u64);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("a.md"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(kept))
+            .unwrap();
+        assert_eq!(
+            workspace.stat("a.md").unwrap().mtime_ns,
+            Some(time),
+            "fixture: the rewrite kept the file's time"
+        );
+    }
+
+    /// Rewrite `a.md` as `two\n`, the size of `one\n`, and put back the time
+    /// it had ([`rewrite_as_keeping_the_time`]).
+    fn rewrite_keeping_the_time(workspace: &chan_workspace::Workspace, root: &std::path::Path) {
+        rewrite_as_keeping_the_time(workspace, root, b"two\n");
+    }
+
+    /// A whole-text write of the text a clean session holds is not answered
+    /// written over a file another program changed unseen by the session:
+    /// its forced flush reads the file, and a file that is gone, that cannot
+    /// be read as text, or that reads as another text proves nothing, so the
+    /// write is 503 `write_unflushed` naming the version and the history the
+    /// session holds the text at, with no `Retry-After`. The compare is
+    /// exact but for line ends: the text without its final newline is
+    /// another text. Nothing is written: the session's text, version and
+    /// file time are as they were, its page hears no frame, and the path
+    /// holds no file or the other program's bytes. Each arm is a tenant of
+    /// its own: the file removed, or rewritten with its time and size kept,
+    /// under a classic write naming the session's file time and under a
+    /// replacement under a caller's lease; the file rewritten as bytes that
+    /// are not UTF-8, or as the text without its final newline with its time
+    /// kept, under that classic write; and a session with no file time whose
+    /// file was removed, under a classic write naming its version and
+    /// history. Every arm's reading is compared at once.
+    #[tokio::test]
+    async fn an_equal_write_over_a_file_gone_or_changed_unseen_is_unflushed() {
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for (change, held) in [
+            ("removed", false),
+            ("removed", true),
+            ("rewritten keeping its time and size", false),
+            ("rewritten keeping its time and size", true),
+            ("not UTF-8", false),
+            ("no final newline, its time kept", false),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+            let epoch = page.session().epoch();
+            let token = page
+                .session()
+                .token()
+                .expect("fixture: the session holds the file's time");
+            let left: Option<&[u8]> = match change {
+                "removed" => {
+                    std::fs::remove_file(root.path().join("a.md")).unwrap();
+                    None
+                }
+                "rewritten keeping its time and size" => {
+                    rewrite_keeping_the_time(&workspace, root.path());
+                    Some(b"two\n")
+                }
+                "not UTF-8" => {
+                    std::fs::write(root.path().join("a.md"), [0xff_u8, 0xfe]).unwrap();
+                    Some(&[0xff, 0xfe])
+                }
+                _ => {
+                    rewrite_as_keeping_the_time(&workspace, root.path(), b"one");
+                    Some(b"one")
+                }
+            };
+            let before = held_by_session(&page);
+            drain(&mut frames);
+            let (end, answer) = if held {
+                let batch = under_admission(
+                    &state,
+                    &[],
+                    &["a.md"],
+                    async |held: &crate::path_gate::Lease| {
+                        super::replace_held(&state, &workspace, held, "a.md", "one\n").await
+                    },
+                )
+                .await;
+                let end = held_end(&batch.answer);
+                let refusal = refused(batch.answer).await;
+                drop(batch.paths);
+                (end, refusal)
+            } else {
+                let answer = super::doc_divert_tests::answered(
+                    &state,
+                    "PUT",
+                    &format!("/api/fs/a.md?expected_mtime_ns={token}"),
+                    "one\n",
+                )
+                .await;
+                ("a classic write".to_string(), Some(answer))
+            };
+            readings.push((
+                change,
+                held,
+                end,
+                answer.map(unflushed_answer),
+                held_by_session(&page),
+                drain(&mut frames).len(),
+                std::fs::read(root.path().join("a.md")).ok(),
+            ));
+            expected.push((
+                change,
+                held,
+                if held {
+                    format!("unflushed at 0 of {epoch}")
+                } else {
+                    "a classic write".to_string()
+                },
+                Some((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
+                    json!("write_unflushed"),
+                    json!(0),
+                    json!(epoch),
+                )),
+                before,
+                0,
+                left.map(<[u8]>::to_vec),
+            ));
+        }
+
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames, epoch) =
+            session_with_no_file_time_or_history(&state, root.path()).await;
+        std::fs::remove_file(root.path().join("n.md")).unwrap();
+        let before = held_by_session(&page);
+        drain(&mut frames);
+        let answer = super::doc_divert_tests::answered(
+            &state,
+            "PUT",
+            &format!("/api/fs/n.md?authority_version=0&authority_epoch={epoch}"),
+            "hello",
+        )
+        .await;
+        readings.push((
+            "no file time, removed",
+            false,
+            "a classic write".to_string(),
+            Some(unflushed_answer(answer)),
+            held_by_session(&page),
+            drain(&mut frames).len(),
+            std::fs::read(root.path().join("n.md")).ok(),
+        ));
+        expected.push((
+            "no file time, removed",
+            false,
+            "a classic write".to_string(),
+            Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                json!("write_unflushed"),
+                json!(0),
+                json!(epoch),
+            )),
+            before,
+            0,
+            None,
+        ));
+        assert_eq!(
+            readings, expected,
+            "per arm: (the file's change, a replacement under a caller's lease, the end, its \
+             answer (status, Retry-After, code, version, history), the session's text, version \
+             and file time, the frames the page heard, the file's bytes)"
+        );
+    }
+
+    /// A whole-text write of the text a clean session holds is written where
+    /// a read of its file gives that text, its line ends folded as a load
+    /// folds them, and nothing is written over the file or told to the page:
+    /// over a file whose lines end CRLF, which the session holds with LF, a
+    /// classic write naming the session's file time is 200 and a replacement
+    /// under a caller's lease is written, each at the version the session
+    /// holds and on a tenant of its own, and the file keeps its CRLF bytes.
+    /// The proof is the file's text, not its time: over a session with no
+    /// file time whose file is in place, a classic write naming a time the
+    /// file does not have is 200, and the file holds the text. After each
+    /// write the session's text, version and file time are as they were, and
+    /// its page heard no frame since the write was sent. Every arm's reading
+    /// is compared at once.
+    #[tokio::test]
+    async fn an_equal_write_over_a_file_that_reads_as_its_text_is_written() {
+        let mut readings = Vec::new();
+        let mut expected = Vec::new();
+        for held in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            std::fs::write(root.path().join("a.md"), "a\r\nb\r\n").unwrap();
+            let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+            let epoch = page.session().epoch();
+            let token = page
+                .session()
+                .token()
+                .expect("fixture: the session holds the file's time");
+            assert_eq!(
+                session_text(&state, "a.md"),
+                "a\nb\n",
+                "fixture: the session holds the file's lines with LF"
+            );
+            let before = held_by_session(&page);
+            drain(&mut frames);
+            let (arm, end, expected_end) = if held {
+                let batch = under_admission(
+                    &state,
+                    &[],
+                    &["a.md"],
+                    async |held: &crate::path_gate::Lease| {
+                        super::replace_held(&state, &workspace, held, "a.md", "a\nb\n").await
+                    },
+                )
+                .await;
+                let end = held_end(&batch.answer);
+                drop(batch);
+                (
+                    "CRLF, a replacement under a caller's lease",
+                    end,
+                    format!("written at 0 of {epoch}"),
+                )
+            } else {
+                let (status, body) = http(
+                    &state,
+                    "PUT",
+                    &format!("/api/fs/a.md?expected_mtime_ns={token}"),
+                    "a\nb\n",
+                )
+                .await;
+                (
+                    "CRLF, a classic write",
+                    format!("{status} at {}", body["authority_version"]),
+                    format!("{} at 0", StatusCode::OK),
+                )
+            };
+            readings.push((
+                arm,
+                end,
+                std::fs::read(root.path().join("a.md")).ok(),
+                held_by_session(&page),
+                drain(&mut frames).len(),
+            ));
+            expected.push((arm, expected_end, Some(b"a\r\nb\r\n".to_vec()), before, 0));
+        }
+
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames, _) = session_with_no_file_time_or_history(&state, root.path()).await;
+        let before = held_by_session(&page);
+        drain(&mut frames);
+        let (status, body) = http(&state, "PUT", "/api/fs/n.md?expected_mtime_ns=1", "hello").await;
+        readings.push((
+            "no file time, a classic write naming another time",
+            format!("{status} at {}", body["authority_version"]),
+            std::fs::read(root.path().join("n.md")).ok(),
+            held_by_session(&page),
+            drain(&mut frames).len(),
+        ));
+        expected.push((
+            "no file time, a classic write naming another time",
+            format!("{} at 0", StatusCode::OK),
+            Some(b"hello".to_vec()),
+            before,
+            0,
+        ));
+        assert_eq!(
+            readings, expected,
+            "per arm: (the arm, the end, the file's bytes, the session's text, version and file \
+             time, the frames the page heard since the write was sent)"
+        );
+    }
+
+    /// A proof of the file is followed by the flush: an equal write whose
+    /// read of its file is held at its gate while the page pushes a change
+    /// answers 200 once the read has proved the text it copied, naming the
+    /// version the session held the write's text at (0, not the push's 1),
+    /// and the file holds the pushed text, which the flush after the proof
+    /// wrote; the session holds that text at the push's version.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_equal_write_whose_file_is_proved_flushes_what_the_session_then_holds() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        let token = page
+            .session()
+            .token()
+            .expect("fixture: the session holds the file's time");
+        let (held, gate) = HeldWrite::new();
+        page.session().test_hold_in_next_off_lock_job(gate);
+        let put = put_task(
+            &state,
+            format!("/api/fs/a.md?expected_mtime_ns={token}"),
+            "one\n",
+        );
+        let read_held = held.entered();
+        let pushed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "!"]]))],
+            ),
+        )
+        .await
+        .is_ok_and(|pushed| pushed.is_ok());
+        let read_ended = held.release_and_end();
+        let (status, body) = put_ended(put).await;
+        let (text, version, _) = held_by_session(&page);
+        assert_eq!(
+            (
+                read_held,
+                pushed,
+                read_ended,
+                (
+                    status,
+                    body["authority_version"].clone(),
+                    body["authority_epoch"].clone()
+                ),
+                (text, version),
+                workspace.read_text("a.md").unwrap(),
+            ),
+            (
+                true,
+                true,
+                true,
+                (StatusCode::OK, json!(0), json!(epoch)),
+                ("one\n!".to_string(), 1),
+                "one\n!".to_string(),
+            ),
+            "(the write's read held at its gate, the page's push landed meanwhile, the read's job \
+             ended, the write's (status, version, history), the session's text and version, the \
+             file)"
+        );
+    }
+
+    /// An equal write refused over a removed file ends by itself, with no
+    /// event of a watcher: the refusal leaves the session owing a fold, so
+    /// the flusher's tick reconciles it and observes the file's absence, and
+    /// once that absence has held takes the session as removed. The same
+    /// write is then judged on the disk path, which recreates the file.
+    #[tokio::test]
+    async fn an_equal_write_refused_over_a_removed_file_ends_once_its_removal_is_taken() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        std::fs::remove_file(root.path().join("a.md")).unwrap();
+        let answer =
+            super::doc_divert_tests::answered(&state, "PUT", "/api/fs/a.md", "one\n").await;
+        assert_eq!(
+            unflushed_answer(answer),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                json!("write_unflushed"),
+                json!(0),
+                json!(epoch),
+            ),
+            "the equal write over the removed file: (status, Retry-After, code, version, history)"
+        );
+
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        page.session().test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        let removed = page.session().is_removed();
+        let (again, body) = http(&state, "PUT", "/api/fs/a.md", "one\n").await;
+        assert_eq!(
+            (
+                removed,
+                again,
+                std::fs::read_to_string(root.path().join("a.md")).ok()
+            ),
+            (true, StatusCode::OK, Some("one\n".to_string())),
+            "(the session removed by the tick's second reconcile, the same write's status, the \
+             file) {body}"
+        );
+    }
+
+    /// An equal write refused over a file another program rewrote with its
+    /// time and size kept ends too: the refusal keeps what it read as the
+    /// session's pending observation, so the flusher's tick reads the file
+    /// past the time that equals the session's, with no event of a watcher,
+    /// and folds the other program's text into the clean session at once:
+    /// the next version of the same history over the same file time, one
+    /// `$disk` update to the page and no `$http` one, the file untouched. A
+    /// write of that text is then written at that version, and one of the old
+    /// text naming the old version is refused as stale.
+    #[tokio::test]
+    async fn an_equal_write_refused_over_a_rewrite_that_kept_its_time_ends_once_the_tick_folds_it()
+    {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        let token = page
+            .session()
+            .token()
+            .expect("fixture: the session holds the file's time");
+        rewrite_keeping_the_time(&workspace, root.path());
+        drain(&mut frames);
+        let answer = super::doc_divert_tests::answered(
+            &state,
+            "PUT",
+            &format!("/api/fs/a.md?expected_mtime_ns={token}"),
+            "one\n",
+        )
+        .await;
+        assert_eq!(
+            (
+                unflushed_answer(answer),
+                held_by_session(&page),
+                drain(&mut frames).len(),
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
+                    json!("write_unflushed"),
+                    json!(0),
+                    json!(epoch),
+                ),
+                ("one\n".to_string(), 0, Some(token)),
+                0,
+            ),
+            "the equal write over the rewrite: (its answer (status, Retry-After, code, version, \
+             history), the session's text, version and file time, the frames the page heard)"
+        );
+
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        let folded = (
+            held_by_session(&page),
+            page.session().epoch(),
+            drain(&mut frames)
+                .iter()
+                .map(|frame| {
+                    (
+                        frame["type"].clone(),
+                        frame["updates"][0]["clientID"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            workspace.read_text("a.md").unwrap(),
+        );
+        let (written, written_body) = http(&state, "PUT", "/api/fs/a.md", "two\n").await;
+        let (stale, stale_body) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/a.md?authority_version=0&authority_epoch={epoch}&expected_mtime_ns={token}"
+            ),
+            "one\n",
+        )
+        .await;
+        let (text, version, _) = held_by_session(&page);
+        assert_eq!(
+            (
+                folded,
+                (written, written_body["authority_version"].clone()),
+                (
+                    stale,
+                    stale_body["code"].clone(),
+                    stale_body["current_authority_version"].clone()
+                ),
+                (text, version),
+                workspace.read_text("a.md").unwrap(),
+            ),
+            (
+                (
+                    ("two\n".to_string(), 1, Some(token)),
+                    epoch,
+                    vec![(json!("updates"), json!("$disk"))],
+                    "two\n".to_string(),
+                ),
+                (StatusCode::OK, json!(1)),
+                (StatusCode::CONFLICT, json!("write_conflict"), json!(1)),
+                ("two\n".to_string(), 1),
+                "two\n".to_string(),
+            ),
+            "((the session's text, version and file time, its history, the frames the page heard \
+             as (type, client), the file) after the tick's reconcile, (the write of that text's \
+             status and version), (the old text's write naming the old version: status, code, \
+             current version), the session's text and version, the file)"
+        );
     }
 
     // ---- a move's seal, its planned renames and its link rewrite ----------
