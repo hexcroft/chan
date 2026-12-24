@@ -12239,18 +12239,18 @@ use chan_workspace::workspace::RenameDestination;
 
 /// What a move holds of the sessions it takes, with its admission, from
 /// [`write_sessions_a_move_takes`] through its rename to [`Self::settle`]:
-/// each document's token, a flag from the move's preparation and a mark from
-/// its write; each marked document's io lock, held apart from its token; and
-/// each drawing the move wrote and marked, with its io lock. The fields are
-/// declared so that a hold dropped unsettled (a refused move, a job that
-/// never ran or panicked) lets go in this order: the documents' tokens, each
-/// flag and mark taken back; the documents' io locks, each with its share of
-/// the lease; the drawings, each mark taken back and its io lock let go; then
-/// the claim, the keys and the tree.
+/// each document's and each drawing's token, a flag from the move's
+/// preparation and a mark from its write; and each marked session's io lock,
+/// held apart from its token. The fields are declared so that a hold dropped
+/// unsettled (a refused move, a job that never ran or panicked) lets go in
+/// this order: the tokens, the documents' then the drawings', each flag and
+/// mark taken back; the io locks, the documents' then the drawings', each
+/// with its share of the lease; then the claim, the keys and the tree.
 struct MoveHold {
     documents: Vec<crate::doc_sessions::Leaving>,
-    documents_io: Vec<crate::doc_sessions::MoveIo>,
     drawings: Vec<crate::scene_sessions::Leaving>,
+    documents_io: Vec<crate::doc_sessions::MoveIo>,
+    drawings_io: Vec<crate::scene_sessions::MoveIo>,
     gone: std::collections::BTreeSet<String>,
     destination: RenameDestination,
     paths: MutationPaths,
@@ -12287,8 +12287,9 @@ impl MoveHold {
     ) -> chan_workspace::Result<()> {
         let Self {
             documents,
-            documents_io,
             drawings,
+            documents_io,
+            drawings_io,
             gone,
             paths,
             ..
@@ -12297,13 +12298,14 @@ impl MoveHold {
             let gone = gone.contains(leaving.path());
             leaving.settle(gone);
         }
-        // A retirement takes its session's io lock itself, so the documents'
-        // io locks go before it.
-        drop(documents_io);
         for leaving in drawings {
             let gone = gone.contains(leaving.path());
             leaving.settle(gone);
         }
+        // A retirement takes its session's io lock itself, so every io lock
+        // the move holds goes before it.
+        drop(documents_io);
+        drop(drawings_io);
         // Finish all successful entries even when one history needs repair,
         // each under the move's lease.
         let mut result = Ok(());
@@ -12331,20 +12333,23 @@ impl MoveHold {
 /// so a moved file never leaves behind an edit its pages were told was
 /// taken.
 ///
-/// A push takes no path lock. So before anything is written, each document
-/// session is flagged
+/// A push takes no path lock. So before anything is written, each session
+/// is flagged, in the order of the keys, a path's document before its
+/// drawing: a document under its record slot by one deadline for the batch,
+/// after any push that holds the slot
 /// ([`DocRegistry::prepare_for_move`](crate::doc_sessions::DocRegistry::prepare_for_move)),
-/// in the order of the keys, under its record slot by one deadline for the
-/// batch, after any push that holds the slot: a push read after its flag is
-/// refused `moving` and stays unsent in its page, which dials again and meets
-/// the session once the move settles it, and one committed before it is in
-/// the moved file. A slot not had by the deadline answers 503 `path_busy`
-/// with nothing written. Once every session is written, each is written again
-/// under its io lock until it holds no text its file lacks: a document's flag
-/// becomes its mark in the same look at its state, its io lock held apart
-/// from its token, and a drawing is marked there with its io lock, a canvas's
-/// push read after that refused `moving`. No session at a path the file left
-/// keeps an edit there. A refusal takes every flag and mark back.
+/// and a drawing under its state lock alone, which a canvas's push holds to
+/// its end, with no wait
+/// ([`SceneRegistry::prepare_for_move`](crate::scene_sessions::SceneRegistry::prepare_for_move)).
+/// A push read after its flag is refused `moving` and stays unsent in its
+/// page or canvas, which dials again and meets the session once the move
+/// settles it, and one committed before it is in the moved file. A slot not
+/// had by the deadline answers 503 `path_busy` with nothing written. Once
+/// every session is written, each is written again by its token, under its
+/// io lock, until it holds no text its file lacks: its flag becomes its mark
+/// in the same look at its state, its io lock held apart from its token. No
+/// session at a path the file left keeps an edit there. A refusal takes every
+/// flag and mark back.
 async fn write_sessions_a_move_takes(
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -12372,14 +12377,16 @@ async fn write_sessions_a_move_takes(
         .map_err(|error| err_from(&error))?;
     let mut hold = MoveHold {
         documents: Vec::new(),
-        documents_io: Vec::new(),
         drawings: Vec::new(),
+        documents_io: Vec::new(),
+        drawings_io: Vec::new(),
         gone: Default::default(),
         destination,
         paths: locked,
     };
-    // Every document session is flagged before any is written, by one
-    // deadline for the batch. A refusal drops the hold, every flag with it.
+    // Every session is flagged before any is written, a document by one
+    // deadline for the batch, a drawing with no wait. A refusal drops the
+    // hold, every flag with it.
     let by = tokio::time::Instant::now() + crate::path_gate::ADMISSION_WAIT;
     for path in &paths {
         match state
@@ -12388,6 +12395,17 @@ async fn write_sessions_a_move_takes(
             .await
         {
             Ok(Some(leaving)) => hold.documents.push(leaving),
+            Ok(None) => {}
+            Err(crate::path_gate::Refused::Busy) => {
+                return Err(crate::error::path_busy_response());
+            }
+            Err(crate::path_gate::Refused::Failed(error)) => return Err(err_from(&error)),
+        }
+        match state
+            .scene_sessions
+            .prepare_for_move(path, &hold.paths.lease)
+        {
+            Ok(Some(leaving)) => hold.drawings.push(leaving),
             Ok(None) => {}
             Err(crate::path_gate::Refused::Busy) => {
                 return Err(crate::error::path_busy_response());
@@ -12425,9 +12443,10 @@ async fn write_sessions_a_move_takes(
             .await
             .map_err(|error| err_from(&error))?;
     }
-    // A document is written by the token its preparation made: no session
-    // comes to a source path under the move's lease. A drawing by its path.
+    // Each session is written by the token its preparation made: no session
+    // comes to a source path under the move's lease.
     let mut documents = hold.documents.iter().peekable();
+    let mut drawings = hold.drawings.iter().peekable();
     for path in &paths {
         let mut held_back = false;
         if let Some(leaving) = documents.next_if(|leaving| leaving.path() == path.as_str()) {
@@ -12443,15 +12462,17 @@ async fn write_sessions_a_move_takes(
                 crate::doc_sessions::MoveWrite::Nothing => {}
             }
         }
-        match state
-            .scene_sessions
-            .write_for_move(path, workspace, &state.self_writes, &hold.paths.lease)
-            .await
-            .map_err(|error| err_from(&error))?
-        {
-            crate::scene_sessions::MoveWrite::Leaving(leaving) => hold.drawings.push(leaving),
-            crate::scene_sessions::MoveWrite::Unwritten => held_back = true,
-            crate::scene_sessions::MoveWrite::Nothing => {}
+        if let Some(leaving) = drawings.next_if(|leaving| leaving.path() == path.as_str()) {
+            match state
+                .scene_sessions
+                .write_for_move(leaving, workspace, &state.self_writes, &hold.paths.lease)
+                .await
+                .map_err(|error| err_from(&error))?
+            {
+                crate::scene_sessions::MoveWrite::Marked(io) => hold.drawings_io.push(io),
+                crate::scene_sessions::MoveWrite::Unwritten => held_back = true,
+                crate::scene_sessions::MoveWrite::Nothing => {}
+            }
         }
         if held_back {
             unwritten.push(path.clone());
@@ -24640,6 +24661,108 @@ mod text_safety_tests {
         );
     }
 
+    /// A canvas draws through a move of its drawing: the move flags the
+    /// session before its first write of it. A canvas's push is synchronous,
+    /// so none is in flight at the flag: an element pushed and confirmed
+    /// before the move is taken, and once the move's first write of the
+    /// drawing is reached a later push is refused `moving`. The move answers
+    /// 200, the moved file holds the first element and not the later one,
+    /// and the session at the old path is removed. A move of the file, a move
+    /// of the folder that holds it and a transfer of the file alike. No live
+    /// document session is at a source, so no deadline is pending while the
+    /// write is held.
+    #[tokio::test]
+    async fn a_drawings_push_before_a_moves_flag_is_taken_and_one_after_it_is_refused_moving() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, path, uri, body, moved_to) in [
+            (
+                "move",
+                "d.excalidraw",
+                "/api/move",
+                r#"{"from":"d.excalidraw","to":"e.excalidraw"}"#,
+                "e.excalidraw",
+            ),
+            (
+                "folder move",
+                "f/d.excalidraw",
+                "/api/move",
+                r#"{"from":"f","to":"g"}"#,
+                "g/d.excalidraw",
+            ),
+            (
+                "transfer",
+                "d.excalidraw",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["d.excalidraw"],"dest_dir":"shelf"}"#,
+                "shelf/d.excalidraw",
+            ),
+        ] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.create_dir("shelf").unwrap();
+            workspace.write_text(path, BOARD).unwrap();
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, path, "w-page")
+                .await
+                .unwrap();
+            let mut frames = canvas.take_frames();
+            let first = format!("{:?}", canvas.push(vec![element("drawn", 1)], None, None));
+            let confirmed = drain(&mut frames)
+                .iter()
+                .any(|frame| frame["type"] == "push-ok");
+            let session = Arc::clone(canvas.session());
+            let (entered, at_write) = tokio::sync::oneshot::channel();
+            let (release_write, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(crate::doc_sessions::RecordGate {
+                entered,
+                release: released,
+            });
+            let moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { http(&state, "POST", uri, body).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), at_write)
+                .await
+                .expect("the move reaches its first write of the drawing")
+                .unwrap();
+            let second = format!("{:?}", canvas.push(vec![element("late", 1)], None, None));
+            release_write.send(()).unwrap();
+            let (moved, _) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+                .await
+                .expect("the move is answered once its write is let go")
+                .unwrap();
+            let file = std::fs::read_to_string(root.path().join(moved_to)).unwrap_or_default();
+            answers.push((
+                route,
+                first,
+                confirmed,
+                second,
+                moved,
+                file.contains("\"drawn\""),
+                file.contains("\"late\""),
+                session.is_removed(),
+            ));
+            expected.push((
+                route,
+                "Ok(())".to_string(),
+                true,
+                "Err(Moving)".to_string(),
+                StatusCode::OK,
+                true,
+                false,
+                true,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, a push before the move, it was confirmed, a push once the move's first \
+             write of the drawing is reached, the move, the moved file holds the first element, \
+             it holds the later one, the session at the old path removed)"
+        );
+    }
+
     /// A move whose preparation does not have a session's record slot by its
     /// one deadline for the batch answers 503 `path_busy` with `Retry-After:
     /// 1` one admission wait after it was asked, and changes nothing: no
@@ -24775,11 +24898,13 @@ mod text_safety_tests {
     /// in a conflict, a document in a conflict and a document with an edit
     /// its file lacks is refused 409 `unwritten_edits`, naming the drawing and
     /// the conflicted document in the order of the keys; afterwards the
-    /// document with the edit takes its next push, and the document in a
-    /// conflict answers a push as it does with no move near it. A move whose
-    /// rename fails late, another program taking the destination's name at
-    /// the rename, answers 409, no page hears `removed`, and the document
-    /// takes its page's next push.
+    /// document with the edit takes its next push, and the document and the
+    /// drawing in a conflict each answer a push as they do with no move near
+    /// them. A move whose rename fails late, another program taking the
+    /// destination's name at the rename, answers 409, no page hears
+    /// `removed`, and the document takes its page's next push; a drawing's
+    /// move whose rename fails so answers the same, no canvas hears
+    /// `removed`, and the drawing takes its canvas's next push.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_move_frees_every_flag() {
         let refused = {
@@ -24816,6 +24941,7 @@ mod text_safety_tests {
                 answer,
                 push_at_end(&edited, &workspace, "Z").await,
                 push_at_end(&conflicted, &workspace, "Z").await,
+                format!("{:?}", canvas.push(vec![element("again", 2)], None, None)),
             )
         };
         let late = {
@@ -24825,12 +24951,29 @@ mod text_safety_tests {
             let (moving, held) = held_move(&state, "a.md", "b.md").await;
             workspace.write_text("b.md", "taken\n").unwrap();
             let (moved, _) = release_move(moving, held).await;
+            workspace.write_text("d.excalidraw", BOARD).unwrap();
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, "d.excalidraw", "w-page")
+                .await
+                .unwrap();
+            let mut canvas_frames = canvas.take_frames();
+            canvas.push(vec![element("drawn", 1)], None, None).unwrap();
+            let (drawing_moving, drawing_held) =
+                held_move(&state, "d.excalidraw", "e.excalidraw").await;
+            workspace.write_text("e.excalidraw", BOARD).unwrap();
+            let (drawing_moved, _) = release_move(drawing_moving, drawing_held).await;
             (
                 moved,
                 drain(&mut frames)
                     .iter()
                     .any(|frame| frame["type"] == "removed"),
                 push_at_end(&page, &workspace, "Z").await,
+                drawing_moved,
+                drain(&mut canvas_frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+                format!("{:?}", canvas.push(vec![element("again", 1)], None, None)),
             )
         };
         assert_eq!(
@@ -24847,12 +24990,21 @@ mod text_safety_tests {
                     }),
                     "Ok(())".to_string(),
                     "Ok(())".to_string(),
+                    "Ok(())".to_string(),
                 ),
-                (StatusCode::CONFLICT, false, "Ok(())".to_string()),
+                (
+                    StatusCode::CONFLICT,
+                    false,
+                    "Ok(())".to_string(),
+                    StatusCode::CONFLICT,
+                    false,
+                    "Ok(())".to_string(),
+                ),
             ),
             "((the transfer, its answer, a push of the document with an edit, a push of the \
-             document in a conflict), (the move whose rename failed late, a page heard \
-             `removed`, the page's next push))"
+             document in a conflict, a push of the drawing in a conflict), (the move whose \
+             rename failed late, a page heard `removed`, the page's next push, the drawing's \
+             move whose rename failed late, a canvas heard `removed`, the canvas's next push))"
         );
     }
 

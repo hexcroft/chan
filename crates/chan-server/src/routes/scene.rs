@@ -1185,6 +1185,64 @@ mod tests {
         server.abort();
     }
 
+    /// A dial of a live drawing a move has marked hears its hello, a
+    /// `path-busy` error and a 1008 close naming it, with the move's io lock
+    /// let go and no key of the gate in use: an admission with no key held
+    /// answers at once, so nothing but the drawing's hold answers busy, and
+    /// no deadline is waited out. Once the mark is taken back, a redial
+    /// attaches.
+    #[tokio::test]
+    async fn a_dial_of_a_drawing_a_move_holds_hears_path_busy_and_a_redial_attaches() {
+        let (_cfg, _root, state) = board_state();
+        let workspace = state.try_workspace().unwrap();
+        let (address, server) = serve(Arc::clone(&state)).await;
+        let _canvas = state
+            .scene_sessions
+            .attach(&workspace, "b.excalidraw", "win-0")
+            .await
+            .unwrap();
+        let (crate::scene_sessions::MoveWrite::Marked(io), Some(leaving)) = state
+            .scene_sessions
+            .test_write_for_move("b.excalidraw", &workspace, &state.self_writes)
+            .await
+        else {
+            panic!("the move's write marks the drawing");
+        };
+        drop(io);
+        let keys = state.gate.test_keys_in_use();
+        let mut busy = dial(address, "b.excalidraw").await;
+        let hello = next_frame(&mut busy).await;
+        let refused = next_frame(&mut busy).await;
+        assert_eq!(
+            (
+                keys,
+                hello["type"].as_str(),
+                refused["type"].as_str(),
+                refused["reason"].as_str(),
+                refused["message"].as_str(),
+            ),
+            (
+                0,
+                Some("hello"),
+                Some("error"),
+                Some("path-busy"),
+                Some("path busy")
+            ),
+            "(the keys in use, the dial's first frame, its second, its reason, its message) \
+             for a drawing a move holds: {hello} {refused}"
+        );
+        assert_eq!(
+            policy_close(&mut busy).await,
+            (1008, "path-busy".to_string())
+        );
+        leaving.settle(false);
+
+        let mut client = dial(address, "b.excalidraw").await;
+        assert_eq!(next_frame(&mut client).await["type"], "hello");
+        assert_eq!(next_frame(&mut client).await["type"], "snapshot");
+        server.abort();
+    }
+
     #[test]
     fn hello_is_the_first_message_while_the_snapshot_is_not_built_yet() {
         tokio::runtime::Builder::new_current_thread()
