@@ -388,6 +388,29 @@ enum HttpHistory {
     Gone,
 }
 
+/// What holds a path for a whole-text replacement under a lease its caller
+/// holds ([`DocRegistry::held_writer`]).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "held_writer answers it to replace_held, which the batch writers call"
+    )
+)]
+pub(crate) enum HeldWriter {
+    /// A live session that is not removed, pinned as a classic writer pins
+    /// one, so the reaper leaves it while this lives.
+    Session(DocWriter),
+    /// A removed session, a stored history with no live session, or a
+    /// history at a name whose file is gone: nothing is loaded or retired
+    /// under the caller's lease.
+    Unsettled,
+    /// No document session, no history and no recovery record: the caller
+    /// writes the path itself. A path a drawing's session holds answers this
+    /// too, since only this registry is asked.
+    Free,
+}
+
 pub(crate) enum DocRead {
     Live(HttpReadView),
     Cold { hold: ReadHold, may_label: bool },
@@ -6179,6 +6202,22 @@ impl DocSession {
             },
             DocReplaceOutcome::Refused { outcome, .. } => outcome,
         })
+    }
+
+    /// Whether the session holds a stored history: it holds its path's
+    /// history pin and the index counts the path's history as persisted
+    /// (`Index::persisted`, true from a step's reservation on). The test
+    /// [`Self::replace_document`] makes where it decides whether a write is
+    /// merged or held against the file.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "replace_held reads it, which the batch writers call"
+        )
+    )]
+    pub(crate) fn holds_history(&self) -> bool {
+        self.history_pin.is_some() && self.histories.persisted(&self.path)
     }
 
     /// Apply an HTTP replacement only while automatic persistence is
@@ -12288,6 +12327,49 @@ impl DocRegistry {
                 return Ok(Some(writer));
             }
         }
+    }
+
+    /// What holds `path` for a whole-text replacement under `held`, a lease
+    /// its caller holds, which must cover the path ([`Self::covering`]): one
+    /// that does not is the error, before anything is taken. A live session
+    /// that is not removed is pinned as a classic writer pins one
+    /// ([`Self::pin_writer`]); a removed one, a stored history and a history
+    /// at a name whose file is gone are [`HeldWriter::Unsettled`]; a path
+    /// with no history and no recovery record is [`HeldWriter::Free`]. Only
+    /// this registry is asked, never a drawing's, so a path a drawing's
+    /// session holds is [`HeldWriter::Free`] too.
+    ///
+    /// Takes no admission and no history pin, loads nothing and retires
+    /// nothing: a claim over the path refuses the history pin a load takes
+    /// (`Index::try_pin`), its owner's own included, so a caller that needs
+    /// a stored history loaded looks the path up before its admission
+    /// ([`Self::http_writer`]).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "replace_held calls it, which the batch writers call"
+        )
+    )]
+    pub(crate) async fn held_writer(
+        &self,
+        workspace: &Arc<Workspace>,
+        path: &str,
+        held: &Lease,
+    ) -> Result<HeldWriter, ChanError> {
+        drop(self.covering(held, path)?);
+        self.ensure_inventory(workspace).await;
+        if let Some(writer) = self.pin_writer(path) {
+            return Ok(if writer.session.is_removed() {
+                HeldWriter::Unsettled
+            } else {
+                HeldWriter::Session(writer)
+            });
+        }
+        Ok(match self.http_history(workspace, path).await? {
+            HttpHistory::None => HeldWriter::Free,
+            HttpHistory::Stored | HttpHistory::Gone => HeldWriter::Unsettled,
+        })
     }
 
     /// Wait outside the blocking pool. A cancellation during retirement

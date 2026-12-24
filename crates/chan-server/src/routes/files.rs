@@ -4484,7 +4484,13 @@ pub async fn api_write_file(
 
 /// Loading may publish recovery before returning the detached writer.
 /// Keep its owner alive on disconnect and refuse uncertain authority.
-async fn document_writer(
+/// A caller that looks a path up before an admission of its own, with
+/// nothing held, gets the live session pinned, or a stored history loaded
+/// and its session pinned, for as long as it keeps the answer: a claim its
+/// admission then raises over the path refuses neither, where it refuses
+/// the pin a load under that admission would take ([`replace_held`]). The
+/// refusal is that path's refusal.
+pub(crate) async fn document_writer(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     path: &str,
@@ -4912,21 +4918,179 @@ fn session_write_flush_response(
     .into_response()
 }
 
-/// Write an attached path through its doc session: CAS against the
-/// session token, apply as a `$http` update, force and await a flush,
-/// answer with the post-flush token. Status shapes (200 WriteResponse,
-/// 409 WriteConflictBody) match the disk path exactly; a failed forced
-/// flush answers 503 with the content retained in the session. As on the
-/// disk path, a stale token whose body is byte-identical to the authority
-/// text answers 200 (token-adopt) instead of 409, because equal bytes
-/// cannot lose an update; the forced flush still runs, so a 200 means the
-/// file holds the text. An unresolved session conflict takes precedence and always answers 409
-/// with the conflicting disk token. A write that names another session
-/// object's id is the same 409 whatever its version and token, since
-/// both were read from an object that no longer holds the path. `None` when
-/// a close took the session, or it turned removed, before the write
-/// applied: nothing was applied, and the caller judges the write again by
-/// what holds the path now.
+/// How a whole-text write through a document session ended
+/// ([`write_session_under`]).
+pub(crate) enum SessionWrite {
+    /// The session holds the text at `version` of the history `epoch`, and
+    /// its file holds it: `mtime_ns` is the session's file time once the
+    /// forced flush ended.
+    Written {
+        version: u64,
+        epoch: String,
+        mtime_ns: Option<i64>,
+    },
+    /// The session holds the text at that pair, and its file is not known
+    /// to: the forced flush failed or was not admitted in time, or the
+    /// session turned removed by its end.
+    Unflushed { version: u64, epoch: String },
+    /// The session's own refusal, nothing applied: its outcome, the id of
+    /// the session object that judged the write, and the session's view
+    /// read at the refusal.
+    Refused {
+        outcome: HttpReplaceOutcome,
+        epoch: String,
+        view: HttpWriteView,
+    },
+    /// The editors were frozen at the write's first look, before the
+    /// session was asked anything.
+    Frozen,
+    /// The session did not confirm the write as recorded
+    /// ([`HttpWriteError::Unrecorded`]): nothing applied, and the store may
+    /// hold it.
+    Unrecorded,
+    /// The text is past the session's limit, as its error says.
+    TooLarge(String),
+    /// The look at the path failed.
+    Look(chan_workspace::ChanError),
+    /// The look's job on the blocking pool did not return.
+    Task(crate::routes::BlockingTaskFailed),
+    /// A close took the session, or it turned removed, or it is not the
+    /// live one at its path: nothing applied.
+    Gone,
+}
+
+impl SessionWrite {
+    /// The classic write's answer to this end: 200 `WriteResponse` with the
+    /// pair and the file's time for [`Self::Written`], 503
+    /// `write_unflushed` with the pair for [`Self::Unflushed`], the
+    /// session's refusal as [`session_replace_response`] answers it, 503
+    /// with `Retry-After` for frozen editors, 503 `write_unrecorded`, 413,
+    /// the look's error, the failed job's 500, and `None` for
+    /// [`Self::Gone`]: the route judges the write again by what holds the
+    /// path now.
+    pub(crate) fn into_response(self) -> Option<Response> {
+        match self {
+            Self::Written {
+                version,
+                epoch,
+                mtime_ns,
+            } => Some(session_write_flush_response(
+                true,
+                version,
+                || ended_write_view(version, mtime_ns),
+                Some(epoch),
+            )),
+            Self::Unflushed { version, epoch } => Some(session_write_flush_response(
+                false,
+                version,
+                || ended_write_view(version, None),
+                Some(epoch),
+            )),
+            Self::Refused {
+                outcome,
+                epoch,
+                view,
+            } => session_replace_response(outcome, Some(&epoch), || view),
+            Self::Frozen => Some(editors_frozen_response("write")),
+            Self::Unrecorded => Some(write_unrecorded_response()),
+            Self::TooLarge(error) => Some(err(StatusCode::PAYLOAD_TOO_LARGE, error)),
+            Self::Look(error) => Some(err_from(&error)),
+            Self::Task(failed) => Some(failed.into_response()),
+            Self::Gone => None,
+        }
+    }
+}
+
+/// The view a document session's write is answered from once it ended
+/// ([`session_write_flush_response`]): of a document's view that answer
+/// reads only the file time, and only once the write was flushed, so the
+/// version the write took and the file time the flush left serve.
+fn ended_write_view(version: u64, mtime_ns: Option<i64>) -> HttpWriteView {
+    HttpWriteView {
+        disk_mtime_ns: mtime_ns,
+        authority_version: version,
+        epoch: None,
+        conflict_mtime_ns: None,
+        conflict_disk_side: None,
+        write_budget: 0,
+    }
+}
+
+/// Whose lease a whole-text write through a document session runs under
+/// ([`write_session_under`]).
+enum WriteLease {
+    /// The write's own admission to the session's path: kept through the
+    /// forced flush where the session holds no file time, else let go after
+    /// the identity check, the forced flush then admitted to the path again.
+    Admitted(crate::path_gate::Lease),
+    /// A share of a lease the write's caller holds that covers the path
+    /// ([`replace_held`]): kept from the first look to the end of the forced
+    /// flush whatever the session's file time, and nothing is admitted.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "replace_held builds it, which the batch writers call"
+        )
+    )]
+    Held(crate::path_gate::Lease),
+}
+
+/// Write an attached path through its doc session under the write's own
+/// admission to the session's path ([`crate::path_gate::Op::Write`], no
+/// cutoff): one not admitted in time answers 503 `path_busy`, the session
+/// as it was. The rest is [`write_session_under`], and its end is the
+/// answer ([`SessionWrite::into_response`]): `None` when a close took the
+/// session, or it turned removed, or it is not the live one at its path,
+/// before the write applied: nothing was applied, and the caller judges the
+/// write again by what holds the path now.
+async fn write_via_session(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    session: &Arc<DocSession>,
+    preconditions: WritePreconditions,
+    content: &str,
+) -> Option<Response> {
+    let Ok(held) = state
+        .gate
+        .admit(
+            crate::path_gate::Op::Write,
+            vec![session.path.clone()],
+            None,
+        )
+        .await
+    else {
+        return Some(crate::error::path_busy_response());
+    };
+    write_session_under(
+        state,
+        workspace,
+        session,
+        preconditions,
+        content,
+        WriteLease::Admitted(held),
+    )
+    .await
+    .into_response()
+}
+
+/// Write `content` through `session` under `lease`: CAS against the
+/// session token, apply as a `$http` update, force and await a flush, and
+/// end with the post-flush token. The classic write answers each end
+/// ([`SessionWrite::into_response`]) in the disk path's status shapes (200
+/// WriteResponse, 409 WriteConflictBody); a failed forced flush is
+/// [`SessionWrite::Unflushed`], 503 with the content retained in the
+/// session. As on the disk path, a stale token whose body is byte-identical
+/// to the authority text is written (token-adopt) instead of refused,
+/// because equal bytes cannot lose an update; the forced flush still runs,
+/// so [`SessionWrite::Written`] means the file holds the text. An
+/// unresolved session conflict takes precedence and is always refused with
+/// the conflicting disk token. A write that names another session object's
+/// id is the same refusal whatever its version and token, since both were
+/// read from an object that no longer holds the path.
+/// [`SessionWrite::Gone`] when a close took the session, or it turned
+/// removed, before the write applied: nothing was applied, and the route
+/// judges the write again by what holds the path now.
 ///
 /// A write that names no file token (its version alone, a base hash, the
 /// session's own text) says nothing of the file at the path, and a session
@@ -4945,48 +5109,43 @@ fn session_write_flush_response(
 /// deadline a push's length after the end of its diff of the text. A write
 /// it did not record (its slot not had by then, the slot's repair not done,
 /// failed or late, or its step not committed) is
-/// answered 503 `write_unrecorded` ([`write_unrecorded_response`]), never
-/// `None`: once its step's I/O began the store may hold it, so it is not
-/// judged again and the disk path never writes the file behind it.
+/// [`SessionWrite::Unrecorded`], answered 503 `write_unrecorded`
+/// ([`write_unrecorded_response`]), never [`SessionWrite::Gone`]: once its
+/// step's I/O began the store may hold it, so it is not judged again and
+/// the disk path never writes the file behind it.
 ///
-/// A write to a session with no file time keeps the path's lease through
-/// its final judgment and its forced flush, which runs under it
-/// ([`flush_session_under`]). Other writes release it after the identity
-/// check and rely on the session slot and generation through the record
-/// step, and their forced flush is admitted to the path again: one not
-/// admitted in time answers `write_unflushed`, as a flush that did not land.
+/// Under the route's own admission ([`WriteLease::Admitted`]), a write to a
+/// session with no file time keeps the path's lease through its final
+/// judgment and its forced flush, which runs under it
+/// ([`flush_session_under`]). Other writes under it release it after the
+/// identity check and rely on the session slot and generation through the
+/// record step, and their forced flush is admitted to the path again: one
+/// not admitted in time is [`SessionWrite::Unflushed`], as a flush that did
+/// not land. Under a caller's lease ([`WriteLease::Held`]) the write keeps
+/// its share from the first look to the end of the forced flush, which runs
+/// under it whatever the session's file time, and admits nothing.
 /// A write that names nothing over a session with a stored history is
 /// merged by the session under its io lock, taken under a share of the
 /// lease, which the session lets go before the flush below takes it.
-async fn write_via_session(
+async fn write_session_under(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
     mut preconditions: WritePreconditions,
     content: &str,
-) -> Option<Response> {
+    lease: WriteLease,
+) -> SessionWrite {
     use crate::doc_sessions::DocReplaceOutcome;
 
-    let Ok(held) = state
-        .gate
-        .admit(
-            crate::path_gate::Op::Write,
-            vec![session.path.clone()],
-            None,
-        )
-        .await
-    else {
-        return Some(crate::error::path_busy_response());
-    };
     if editors_closing(state) {
-        return Some(editors_frozen_response("write"));
+        return SessionWrite::Frozen;
     }
     if !state
         .doc_sessions
         .get(&session.path)
         .is_some_and(|live| Arc::ptr_eq(session, &live))
     {
-        return None;
+        return SessionWrite::Gone;
     }
     if !preconditions.names_a_file_token() {
         let look = run_blocking("write look", {
@@ -4999,18 +5158,24 @@ async fn write_via_session(
                 mtime_ns: stat.mtime_ns,
             },
             Ok(Ok(_)) => PathLook::NoFile,
-            Ok(Err(error)) => return Some(err_from(&error)),
-            Err(failed) => return Some(failed.into_response()),
+            Ok(Err(error)) => return SessionWrite::Look(error),
+            Err(failed) => return SessionWrite::Task(failed),
         };
     }
-    // Only an absent file needs protection through the session's step.
-    // A concurrent attach may still fence an ephemeral session's write.
-    let cover = held.share();
-    let path_lock = session
-        .http_write_view()
-        .disk_mtime_ns
-        .is_none()
-        .then_some(held);
+    // Under the route's own admission only an absent file needs protection
+    // through the session's step. A concurrent attach may still fence an
+    // ephemeral session's write. A caller's lease is kept to the end.
+    let (cover, path_lock) = match lease {
+        WriteLease::Admitted(held) => (
+            held.share(),
+            session
+                .http_write_view()
+                .disk_mtime_ns
+                .is_none()
+                .then_some(held),
+        ),
+        WriteLease::Held(held) => (held.share(), Some(held)),
+    };
     let outcome = match session
         .replace_document(
             workspace,
@@ -5027,14 +5192,14 @@ async fn write_via_session(
         Ok(DocReplaceOutcome::Refused {
             outcome: HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed,
             ..
-        }) => return None,
+        }) => return SessionWrite::Gone,
         Ok(outcome) => outcome,
         Err(HttpWriteError::Apply(e)) => {
             // DocTooLarge is the only reachable variant here: the
             // session takes the text whole and applies no change set.
-            return Some(err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()));
+            return SessionWrite::TooLarge(e.to_string());
         }
-        Err(HttpWriteError::Unrecorded) => return Some(write_unrecorded_response()),
+        Err(HttpWriteError::Unrecorded) => return SessionWrite::Unrecorded,
     };
     let (applied, epoch) = match outcome {
         DocReplaceOutcome::Applied {
@@ -5042,7 +5207,11 @@ async fn write_via_session(
             applied_epoch,
         } => (applied_version, applied_epoch),
         DocReplaceOutcome::Refused { outcome, epoch } => {
-            return session_replace_response(outcome, Some(&epoch), || session.http_write_view());
+            return SessionWrite::Refused {
+                outcome,
+                epoch,
+                view: session.http_write_view(),
+            };
         }
     };
     // The forced flush runs under the write's lease where it still holds the
@@ -5063,12 +5232,233 @@ async fn write_via_session(
         Some(cover) => flush_session_under(session, workspace, &state.self_writes, cover).await,
         None => false,
     };
-    Some(session_write_flush_response(
-        flushed && !session.is_removed(),
-        applied,
-        || session.http_write_view(),
-        Some(epoch),
-    ))
+    if flushed && !session.is_removed() {
+        SessionWrite::Written {
+            version: applied,
+            epoch,
+            mtime_ns: session.http_write_view().disk_mtime_ns,
+        }
+    } else {
+        SessionWrite::Unflushed {
+            version: applied,
+            epoch,
+        }
+    }
+}
+
+/// How a whole-text replacement under a lease its caller holds ended
+/// ([`replace_held`]).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "replace_held answers it to the batch writers")
+)]
+pub(crate) enum HeldReplace {
+    /// A live session took the write, or refused it: how
+    /// ([`SessionWrite`]). Only [`SessionWrite::Written`] leaves the file
+    /// known to hold the text; after [`SessionWrite::Unflushed`] the session
+    /// holds it and the file is not known to (it may), and every other end
+    /// applied nothing.
+    Session(SessionWrite),
+    /// No document session and no history hold the path: nothing written,
+    /// and the caller writes the path itself under its own lease. A path a
+    /// drawing's session holds answers this too, since only the document
+    /// registry is asked.
+    NoSession,
+    /// The editors were frozen at the replacement's first look: nothing
+    /// written.
+    Frozen,
+    /// A stored history with no live session, a removed session, or a
+    /// history at a name whose file is gone holds the path: nothing loaded,
+    /// retired or written. A stored history is loaded by a lookup before the
+    /// caller's admission, with nothing held ([`document_writer`]), whose
+    /// answer the caller keeps until this returns. A removed session is
+    /// closed by the reaper once no page or writer holds it, it owes nothing
+    /// and its grace has passed, which leaves its history, if any, at a name
+    /// whose file is gone; or a create's
+    /// [`crate::doc_sessions::DocRegistry::prepare_destination`] evicts it
+    /// and retires its history where its file is gone. A history at a name
+    /// whose file is gone is retired by that same `prepare_destination`, so
+    /// a caller that found no file at the path creates the file through it
+    /// and does not replace.
+    Unsettled,
+    /// The lease is another gate's or lacks the path's exact key: nothing
+    /// read, taken or changed.
+    Uncovered,
+    /// The lookup of what holds the path failed, with nothing written; or
+    /// the replacement's task did not return, which says nothing of how far
+    /// it got.
+    Failed(chan_workspace::ChanError),
+}
+
+impl HeldReplace {
+    /// The refusal a caller that answers for its whole batch reports for
+    /// this end, or `None` where the path needs nothing more of it
+    /// ([`SessionWrite::Written`]) or is its own to write
+    /// ([`Self::NoSession`]). A session's other ends are the classic
+    /// write's answers ([`SessionWrite::into_response`]), a session that is
+    /// gone 503 with `Retry-After` ([`session_closed_response`]), and an
+    /// unflushed write a refusal too although the session holds the text;
+    /// frozen editors answer 503 with `Retry-After`, an unsettled path 503
+    /// `path_busy`, a failure its error, and a lease that does not cover the
+    /// path the error a registry reports for one, the caller's fault. A
+    /// caller that reports per item reads the variant instead.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the batch writers read a replacement's refusal")
+    )]
+    pub(crate) fn refusal(self) -> Option<Response> {
+        match self {
+            Self::Session(SessionWrite::Written { .. }) | Self::NoSession => None,
+            Self::Session(SessionWrite::Gone) => Some(session_closed_response("write")),
+            Self::Session(end) => end.into_response(),
+            Self::Frozen => Some(editors_frozen_response("write")),
+            Self::Unsettled => Some(crate::error::path_busy_response()),
+            Self::Failed(error) => Some(err_from(&error)),
+            Self::Uncovered => Some(err_from(&chan_workspace::ChanError::Io(
+                crate::path_gate::Uncovered.to_string(),
+            ))),
+        }
+    }
+}
+
+/// Replace the text of the document at `path` through its session, under
+/// `held`, a lease the caller holds: this gate's, holding `path`'s exact
+/// key, by a claim on the path itself or beside its claims, with `path` in
+/// the spelling the gate's keys use ([`session_path`]). The lease is
+/// verified ([`crate::path_gate::Lease::covering`]) and never admitted
+/// again; one that is another gate's or lacks the key is
+/// [`HeldReplace::Uncovered`], with nothing read, taken or changed. A fence
+/// over the path is not coverage: only the key is.
+///
+/// The rest runs to its end as a task of its own, which owns a share of the
+/// lease and its own copies of the path and the text: a caller dropped
+/// meanwhile drops only its wait, and the path stays held until the
+/// session's flush and record step have ended. In that task the editors'
+/// freeze is looked at first ([`HeldReplace::Frozen`], whatever holds the
+/// path), then what holds the path
+/// ([`crate::doc_sessions::DocRegistry::held_writer`]), which asks the
+/// document registry alone: a path no document session and no history
+/// holds is [`HeldReplace::NoSession`], which the caller writes itself,
+/// under its own lease, with its own look at the freeze, and so is a path a
+/// drawing's session holds, so a caller replaces this way only paths a
+/// document can hold; a stored history with no live session, a removed
+/// session or a history at a name whose file is gone is
+/// [`HeldReplace::Unsettled`], loaded and retired by nothing here (a lookup
+/// before the admission loads the first, the reaper or a create's
+/// `prepare_destination` takes the second, and that `prepare_destination`
+/// retires the third); neither writes anything. A live session takes the
+/// text as the classic write takes it ([`write_session_under`]), naming
+/// what [`held_preconditions`] reads, and its end is
+/// [`HeldReplace::Session`].
+///
+/// Under the lease, per path, the write waits for what the classic write
+/// waits for: the look at the path, the merge and the diff on the blocking
+/// pool, the session's record slot until its record deadline (a push's
+/// length from the end of the diff), its step, and its forced flush's
+/// write. No cutoff of the caller's bounds that wait. The caller holds
+/// neither the io lock nor the record slot of the path's session, which the
+/// work would wait on behind its own caller, and calls this from a task of
+/// the runtime, never from a job of the blocking pool. A caller that needs
+/// a stored history loaded looks the path up before its admission, with
+/// nothing held ([`document_writer`]), and keeps that answer until this has
+/// returned.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the batch writers call it under their admission")
+)]
+pub(crate) async fn replace_held(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    held: &crate::path_gate::Lease,
+    path: &str,
+    text: &str,
+) -> HeldReplace {
+    let Ok(cover) = held.covering(&state.gate, path) else {
+        return HeldReplace::Uncovered;
+    };
+    let replaced = crate::routes::run_to_end("held replacement", {
+        let (state, workspace, path, text) = (
+            Arc::clone(state),
+            Arc::clone(workspace),
+            path.to_owned(),
+            text.to_owned(),
+        );
+        async move {
+            use crate::doc_sessions::HeldWriter;
+
+            if editors_closing(&state) {
+                return HeldReplace::Frozen;
+            }
+            let writer = match state
+                .doc_sessions
+                .held_writer(&workspace, &path, &cover)
+                .await
+            {
+                Ok(HeldWriter::Session(writer)) => writer,
+                Ok(HeldWriter::Unsettled) => return HeldReplace::Unsettled,
+                Ok(HeldWriter::Free) => return HeldReplace::NoSession,
+                Err(error) => return HeldReplace::Failed(error),
+            };
+            let preconditions = held_preconditions(&writer.session);
+            let written = write_session_under(
+                &state,
+                &workspace,
+                &writer.session,
+                preconditions,
+                &text,
+                WriteLease::Held(cover),
+            )
+            .await;
+            HeldReplace::Session(written)
+        }
+    })
+    .await;
+    replaced.unwrap_or_else(|_| {
+        HeldReplace::Failed(chan_workspace::ChanError::Io(
+            "the held replacement's task did not return".into(),
+        ))
+    })
+}
+
+/// What a replacement under a caller's lease names, read from `session` as
+/// it is under that lease: nothing where the session holds a stored history
+/// ([`DocSession::holds_history`]), so the session merges it as it merges a
+/// classic write that names nothing, keeping text a page typed beside it or
+/// refusing it as stale where the two overlap; and where it holds none, the
+/// pair and the file time its view shows, so a session nobody typed into
+/// takes the text as one `$http` update over the head that view read. A
+/// push that lands after both reads makes the write stale; one that lands
+/// between the view and the history read makes it name nothing, and the
+/// session merges it as above. Neither replaces typed text unseen. It
+/// names no arrival, so no attach fences it, and leaves the look at the
+/// path to the write.
+///
+/// The view is read first and the history after it. A page's push takes no
+/// lease of the caller's, so one can land between the two reads. Read in
+/// this order, a session that still holds no stored history at the second
+/// read has recorded no step since the view was taken (its history counts
+/// as stored from a step's reservation on), so the pair the view shows is a
+/// head nothing was typed over. Read the other way round, a push landing in
+/// between would give a view that names the typed text's own version, and
+/// the write would replace that text unseen.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "replace_held calls it, which the batch writers call"
+    )
+)]
+fn held_preconditions(session: &DocSession) -> WritePreconditions {
+    let view = session.http_write_view();
+    if session.holds_history() {
+        return WritePreconditions::default();
+    }
+    WritePreconditions {
+        authority_epoch: view.epoch,
+        authority_version: Some(view.authority_version),
+        expected_mtime_ns: view.disk_mtime_ns,
+        ..WritePreconditions::default()
+    }
 }
 
 /// The answer to a whole-text write a document session did not confirm as
@@ -32732,6 +33122,1207 @@ mod text_safety_tests {
             ),
             "(the file, what a holds, what a/b holds)"
         );
+    }
+
+    // ---- a document's text replaced under a lease its caller holds -------
+
+    /// What one batch's operation did ([`under_admission`]).
+    struct Batch<T> {
+        /// What the work under the admission answered.
+        answer: T,
+        /// The attempts the gate made from just before the admission to the
+        /// end of the work.
+        attempts: usize,
+        /// The document lookup of each path looked up before the admission.
+        looked_up: Vec<Result<Option<crate::doc_sessions::DocWriter>, axum::response::Response>>,
+        /// The admission, held until the test drops it.
+        paths: crate::state::MutationPaths,
+    }
+
+    /// One batch's writes as one operation of the gate, as a route's task
+    /// runs them: the document lookup of each of `looked_up` first, with
+    /// nothing held ([`super::document_writer`], staging allowed), then one
+    /// admission of `prefixes` (a mutation's, as a batch writer takes it),
+    /// then `work` under its lease. An admission made under that lease
+    /// fails by the tests' nesting check.
+    async fn under_admission<T>(
+        state: &Arc<AppState>,
+        looked_up: &[&str],
+        prefixes: &[&str],
+        work: impl AsyncFnOnce(&crate::path_gate::Lease) -> T,
+    ) -> Batch<T> {
+        crate::path_gate::top_level(async {
+            let workspace = state.try_workspace().unwrap();
+            let mut lookups = Vec::new();
+            for path in looked_up {
+                lookups.push(super::document_writer(state, &workspace, path, true).await);
+            }
+            let prefixes: Vec<String> = prefixes.iter().map(|path| path.to_string()).collect();
+            let before = state.gate.test_attempts();
+            let paths = state
+                .admit_mutation(
+                    &workspace,
+                    crate::path_gate::Op::Write,
+                    &prefixes,
+                    &[],
+                    None,
+                )
+                .await
+                .expect("the batch's paths are admitted");
+            let answer = work(&paths.lease).await;
+            Batch {
+                answer,
+                attempts: state.gate.test_attempts() - before,
+                looked_up: lookups,
+                paths,
+            }
+        })
+        .await
+    }
+
+    /// A held replacement's end, as a test compares it.
+    fn held_end(answer: &super::HeldReplace) -> String {
+        use super::{HeldReplace, SessionWrite};
+        use crate::collab_sessions::HttpReplaceOutcome as Outcome;
+        match answer {
+            HeldReplace::Session(SessionWrite::Written { version, epoch, .. }) => {
+                format!("written at {version} of {epoch}")
+            }
+            HeldReplace::Session(SessionWrite::Unflushed { version, epoch }) => {
+                format!("unflushed at {version} of {epoch}")
+            }
+            HeldReplace::Session(SessionWrite::Refused { outcome, .. }) => match outcome {
+                Outcome::Applied { .. } => "refused as applied",
+                Outcome::PreconditionRequired { .. } => "refused: precondition required",
+                Outcome::Stale { .. } => "refused: stale",
+                Outcome::Conflicted { .. } => "refused: conflicted",
+                Outcome::FileAtPath { .. } => "refused: a file at the path",
+                Outcome::Frozen => "refused: frozen",
+                Outcome::Closed => "refused: closed",
+                Outcome::Removed => "refused: removed",
+            }
+            .to_string(),
+            HeldReplace::Session(SessionWrite::Frozen) => "the session's editors frozen".into(),
+            HeldReplace::Session(SessionWrite::Unrecorded) => "unrecorded".into(),
+            HeldReplace::Session(SessionWrite::TooLarge(error)) => format!("too large: {error}"),
+            HeldReplace::Session(SessionWrite::Look(error)) => format!("look failed: {error}"),
+            HeldReplace::Session(SessionWrite::Task(_)) => "the look's job failed".into(),
+            HeldReplace::Session(SessionWrite::Gone) => "gone".into(),
+            HeldReplace::NoSession => "no session".into(),
+            HeldReplace::Frozen => "frozen".into(),
+            HeldReplace::Unsettled => "unsettled".into(),
+            HeldReplace::Uncovered => "uncovered".into(),
+            HeldReplace::Failed(error) => format!("failed: {error}"),
+        }
+    }
+
+    /// A held replacement's refusal as a caller reports it
+    /// ([`super::HeldReplace::refusal`]): its status, its `Retry-After`
+    /// header and its JSON body, or `None`.
+    async fn refused(answer: super::HeldReplace) -> Option<(StatusCode, Option<String>, Value)> {
+        let response = answer.refusal()?;
+        let retry = super::workspace_upload_ordering_tests::retry_after(&response);
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Some((
+            status,
+            retry,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        ))
+    }
+
+    /// What the gate holds: the keys in use, whether the tree is free, and
+    /// whether no fence is raised.
+    fn held_by_gate(state: &AppState) -> (usize, bool, bool) {
+        (
+            state.gate.test_keys_in_use(),
+            state.gate.test_tree_free(),
+            state.gate.fences().is_empty(),
+        )
+    }
+
+    /// How many `$http` updates a page heard among its frames since the
+    /// last look.
+    fn http_updates(frames: &mut UnboundedReceiver<String>) -> usize {
+        drain(frames)
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "updates" && frame["updates"][0]["clientID"] == "$http"
+            })
+            .count()
+    }
+
+    /// A clean live session takes a replacement made under a lease its
+    /// caller holds, in that one admission. With no stored history the
+    /// write names the pair it read and lands as one `$http` update at the
+    /// next version of the page's history; over a stored history it names
+    /// nothing and is merged over a baseline that is the head. The file holds
+    /// the text, and nothing is held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_through_a_clean_session_is_written() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", "two\n").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        drop(batch);
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("a.md").unwrap(),
+                session_text(&state, "a.md"),
+                http_updates(&mut frames),
+                attempts,
+                held_by_gate(&state),
+            ),
+            (
+                format!("written at 1 of {epoch}"),
+                "two\n".to_string(),
+                "two\n".to_string(),
+                1,
+                1,
+                (0, true, true),
+            ),
+            "no history: (the answer, the file, the session's text, the $http updates the page \
+             heard, attempts, what the gate holds)"
+        );
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let cold = cold_history(&workspace, "n.md");
+        let id = cold().unwrap().0;
+        let _page = attach_page(&state, "n.md", "reader").await;
+        let batch = under_admission(
+            &state,
+            &[],
+            &["n.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "n.md", "mine").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        drop(batch);
+        assert_eq!(
+            (
+                answer,
+                workspace.read_text("n.md").unwrap(),
+                session_text(&state, "n.md"),
+                attempts,
+                held_by_gate(&state),
+            ),
+            (
+                format!("written at 8 of {id}"),
+                "mine".to_string(),
+                "mine".to_string(),
+                1,
+                (0, true, true),
+            ),
+            "a stored history: (the answer, the file, the session's text, attempts, what the \
+             gate holds)"
+        );
+    }
+
+    /// A replacement under a caller's lease over a session with a stored
+    /// history and text its file lacks names nothing and is merged three
+    /// ways from the baseline: an edit of another line keeps both, and the
+    /// file comes to hold the merged text; an edit of the same characters
+    /// is stale, 409, and the session, the file and the page are as they
+    /// were. Either way one attempt, and nothing is held once the lease is
+    /// dropped.
+    #[tokio::test]
+    async fn a_held_replacement_over_unwritten_text_merges_or_is_stale() {
+        let base = "one\ntwo\nthree\n";
+        for (text, merges) in [("one\ntwo\nTHREE\n", true), ("uno\ntwo\nthree\n", false)] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", base).unwrap();
+            let stat = workspace.stat("a.md").unwrap();
+            crate::doc_sessions::seed_cold_checkpoint(
+                &workspace,
+                "a.md",
+                base.as_bytes(),
+                stat.mtime_ns,
+                7,
+            );
+            let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+            let pushed = page
+                .push(
+                    Ok(&workspace),
+                    7,
+                    None,
+                    vec![update("c1", json!([[3, "ONE"], base.len() - 3]))],
+                )
+                .await;
+            assert!(pushed.is_ok(), "fixture: the page's push");
+            drain(&mut frames);
+            let epoch = page.session().epoch();
+            let batch = under_admission(
+                &state,
+                &[],
+                &["a.md"],
+                async |held: &crate::path_gate::Lease| {
+                    super::replace_held(&state, &workspace, held, "a.md", text).await
+                },
+            )
+            .await;
+            let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+            let refusal = refused(batch.answer).await.map(|(status, _, _)| status);
+            drop(batch.paths);
+            let view = page.session().http_read_view();
+            if merges {
+                assert_eq!(
+                    (
+                        answer,
+                        refusal,
+                        view.content,
+                        workspace.read_text("a.md").unwrap(),
+                        attempts,
+                        held_by_gate(&state)
+                    ),
+                    (
+                        format!("written at 9 of {epoch}"),
+                        None,
+                        "ONE\ntwo\nTHREE\n".to_string(),
+                        "ONE\ntwo\nTHREE\n".to_string(),
+                        1,
+                        (0, true, true)
+                    ),
+                    "another line: (the answer, its refusal, the session's text, the file, \
+                     attempts, what the gate holds)"
+                );
+            } else {
+                assert_eq!(
+                    (
+                        answer,
+                        refusal,
+                        view.content,
+                        view.authority_version,
+                        workspace.read_text("a.md").unwrap(),
+                        http_updates(&mut frames),
+                        attempts,
+                        held_by_gate(&state)
+                    ),
+                    (
+                        "refused: stale".to_string(),
+                        Some(StatusCode::CONFLICT),
+                        "ONE\ntwo\nthree\n".to_string(),
+                        8,
+                        base.to_string(),
+                        0,
+                        1,
+                        (0, true, true)
+                    ),
+                    "the same line: (the answer, its refusal, the session's text, its version, \
+                     the file, the $http updates the page heard, attempts, what the gate holds)"
+                );
+            }
+        }
+    }
+
+    /// A replacement under a caller's lease to a session in conflict is
+    /// refused as the classic write of the same text with no token is, by
+    /// status and body, and the session's text and version and the file
+    /// stay as they were: one attempt, and nothing is held once the lease is
+    /// dropped.
+    #[tokio::test]
+    async fn a_held_replacement_to_a_conflicted_session_is_refused_as_a_classic_write_is() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "base\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "n.md", "reader").await;
+        let session = Arc::clone(page.session());
+        session.apply_replace("c-1", "local\n").unwrap();
+        workspace.write_text("n.md", "disk\n").unwrap();
+        let stat = workspace.stat("n.md").unwrap();
+        session.test_force_conflict("disk\n".into(), &stat);
+        drain(&mut frames);
+        let before = session.http_read_view();
+        let classic = http(&state, "PUT", "/api/fs/n.md", "local\n").await;
+        let batch = under_admission(
+            &state,
+            &[],
+            &["n.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "n.md", "local\n").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer)
+            .await
+            .map(|(status, _, body)| (status, body));
+        drop(batch.paths);
+        let after = session.http_read_view();
+        assert_eq!(
+            (
+                classic.0,
+                answer,
+                refusal,
+                (after.content, after.authority_version),
+                workspace.read_text("n.md").unwrap(),
+                http_updates(&mut frames),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                StatusCode::CONFLICT,
+                "refused: conflicted".to_string(),
+                Some(classic.clone()),
+                (before.content, before.authority_version),
+                "disk\n".to_string(),
+                0,
+                1,
+                (0, true, true)
+            ),
+            "(the classic write's status, the answer, its refusal, the session's text and \
+             version, the file, the $http updates the page heard, attempts, what the gate holds)"
+        );
+    }
+
+    /// A path no session and no history holds is its caller's own to write:
+    /// a replacement under the caller's lease answers so and refuses
+    /// nothing, with the file as it was, no session made, and the
+    /// admission's one attempt.
+    #[tokio::test]
+    async fn a_held_replacement_of_a_path_nothing_holds_is_left_to_its_caller() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", "two\n").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer).await;
+        drop(batch.paths);
+        assert_eq!(
+            (
+                answer,
+                refusal.is_none(),
+                workspace.read_text("a.md").unwrap(),
+                state.doc_sessions.get("a.md").is_none(),
+                attempts
+            ),
+            ("no session".to_string(), true, "one\n".to_string(), true, 1),
+            "(the answer, no refusal, the file, no session, attempts)"
+        );
+    }
+
+    /// What holds a path and is not loaded or retired under a caller's
+    /// lease answers unsettled, 503 `path_busy` with `Retry-After: 1`,
+    /// nothing changed: a stored history with no session, a history at a
+    /// name whose file is gone (still stored), a removed session (still the
+    /// registry's, still removed). Looked up before the admission, with
+    /// nothing held, a stored history is loaded and its session pinned, and
+    /// under the admission then taken the replacement merges over it. Each
+    /// is the admission's one attempt, and nothing is held once the lease is
+    /// dropped.
+    #[tokio::test]
+    async fn a_held_replacement_loads_nothing_and_a_lookup_before_its_admission_does() {
+        let unsettled = Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            json!("path_busy"),
+        ));
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let cold = cold_history(&workspace, "n.md");
+            let history = cold();
+            if gone {
+                std::fs::remove_file(root.path().join("n.md")).unwrap();
+            }
+            let batch = under_admission(
+                &state,
+                &[],
+                &["n.md"],
+                async |held: &crate::path_gate::Lease| {
+                    super::replace_held(&state, &workspace, held, "n.md", "mine").await
+                },
+            )
+            .await;
+            let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+            let refusal = refused(batch.answer)
+                .await
+                .map(|(status, retry, body)| (status, retry, body["code"].clone()));
+            drop(batch.paths);
+            let file = std::fs::read_to_string(root.path().join("n.md")).ok();
+            // The stored history is read from the store alone, so it reads
+            // the same where its file is gone.
+            assert_eq!(
+                (
+                    answer,
+                    refusal,
+                    file,
+                    state.doc_sessions.get("n.md").is_none(),
+                    cold(),
+                    attempts,
+                    held_by_gate(&state)
+                ),
+                (
+                    "unsettled".to_string(),
+                    unsettled.clone(),
+                    (!gone).then(|| "same".to_string()),
+                    true,
+                    history,
+                    1,
+                    (0, true, true)
+                ),
+                "file gone {gone}: (the answer, its refusal, the file, no session, the stored \
+                 history, attempts, what the gate holds)"
+            );
+        }
+
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "n.md", "reader").await;
+        let session = Arc::clone(page.session());
+        std::fs::remove_file(root.path().join("n.md")).unwrap();
+        state
+            .doc_sessions
+            .reconcile_event(
+                &workspace,
+                WatchEvent::file(WatchKind::Removed, "n.md", WorkspaceGeneration::default()),
+            )
+            .await;
+        session.test_backdate_pending_removal();
+        state.doc_sessions.reconcile_pending(&workspace).await;
+        assert!(session.is_removed(), "fixture: the session is removed");
+        let before = session.http_read_view();
+        let batch = under_admission(
+            &state,
+            &[],
+            &["n.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "n.md", "mine").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer)
+            .await
+            .map(|(status, retry, body)| (status, retry, body["code"].clone()));
+        drop(batch.paths);
+        let after = session.http_read_view();
+        assert_eq!(
+            (
+                answer,
+                refusal,
+                root.path().join("n.md").exists(),
+                state
+                    .doc_sessions
+                    .get("n.md")
+                    .is_some_and(|live| Arc::ptr_eq(&live, &session)),
+                session.is_removed(),
+                (after.content, after.authority_version),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                "unsettled".to_string(),
+                unsettled,
+                false,
+                true,
+                true,
+                (before.content, before.authority_version),
+                1,
+                (0, true, true)
+            ),
+            "a removed session: (the answer, its refusal, a file, the registry's session at the \
+             path, removed, the session's text and version, attempts, what the gate holds)"
+        );
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let cold = cold_history(&workspace, "n.md");
+        let id = cold().unwrap().0;
+        let batch = under_admission(
+            &state,
+            &["n.md"],
+            &["n.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "n.md", "mine").await
+            },
+        )
+        .await;
+        let looked_up: Vec<bool> = batch
+            .looked_up
+            .iter()
+            .map(|found| matches!(found, Ok(Some(_))))
+            .collect();
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        drop(batch);
+        assert_eq!(
+            (
+                looked_up,
+                answer,
+                workspace.read_text("n.md").unwrap(),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                vec![true],
+                format!("written at 8 of {id}"),
+                "mine".to_string(),
+                1,
+                (0, true, true)
+            ),
+            "looked up first: (its session found, the answer, the file, attempts, what the gate \
+             holds)"
+        );
+    }
+
+    /// A replacement of a path its caller's lease does not hold the key of
+    /// is refused before anything is read: the caller's fault, 500, with
+    /// that path's session, file and page as they were, the admission's one
+    /// attempt, and nothing held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_outside_its_lease_changes_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("b.md", "bee\n").unwrap();
+        let _a = attach_page(&state, "a.md", "reader").await;
+        let (b, mut b_frames, _) = attach_page(&state, "b.md", "reader").await;
+        let before = b.session().http_read_view();
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "b.md", "two\n").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer).await.map(|(status, _, _)| status);
+        drop(batch.paths);
+        let after = b.session().http_read_view();
+        assert_eq!(
+            (
+                answer,
+                refusal,
+                (after.content, after.authority_version),
+                workspace.read_text("b.md").unwrap(),
+                drain(&mut b_frames).len(),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                "uncovered".to_string(),
+                Some(StatusCode::INTERNAL_SERVER_ERROR),
+                (before.content, before.authority_version),
+                "bee\n".to_string(),
+                0,
+                1,
+                (0, true, true)
+            ),
+            "(the answer, its refusal, b's session text and version, b's file, the frames b's \
+             page heard, attempts, what the gate holds)"
+        );
+    }
+
+    /// Two replacements under one admission of both paths each run under a
+    /// share of it: the admission is the gate's one attempt, nothing but the
+    /// caller's lease holds either key while the first write waits at its
+    /// commit, both files come to hold their texts, and nothing is held once
+    /// the lease is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_held_replacements_run_under_one_admission() {
+        use crate::doc_sessions::RecordGate;
+        let bound = std::time::Duration::from_secs(10);
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (a, _a_frames, _) = attach_page(&state, "a.md", "reader").await;
+        let cold = cold_history(&workspace, "n.md");
+        let id = cold().unwrap().0;
+        let _n = attach_page(&state, "n.md", "reader").await;
+        let epoch = a.session().epoch();
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        a.session().test_hold_next_push_commit(RecordGate {
+            entered,
+            release: released,
+        });
+        let mut batch = Box::pin(under_admission(
+            &state,
+            &[],
+            &["a.md", "n.md"],
+            async |held: &crate::path_gate::Lease| {
+                let first = super::replace_held(&state, &workspace, held, "a.md", "two\n").await;
+                let second = super::replace_held(&state, &workspace, held, "n.md", "mine").await;
+                (first, second)
+            },
+        ));
+        let reached = tokio::time::timeout(bound, async {
+            tokio::select! {
+                reached = at_commit => reached.is_ok(),
+                done = &mut batch => panic!(
+                    "the batch answered before its first write's commit: {}",
+                    held_end(&done.answer.0)
+                ),
+            }
+        })
+        .await
+        .expect("the first write reaches its commit");
+        assert!(reached, "the commit's gate is there");
+        // The caller's own lease is alive here, so one user of each key shows
+        // that nothing else holds it: the count is of a key's holders, not of
+        // a lease's shares. That the writes work under the caller's lease is
+        // shown by the one attempt, with the tests' nesting check, which fails
+        // an admission made under it.
+        let users = (state.gate.test_users("a.md"), state.gate.test_users("n.md"));
+        release.send(()).unwrap();
+        let batch = tokio::time::timeout(bound, batch)
+            .await
+            .expect("the batch answers");
+        let answers = (held_end(&batch.answer.0), held_end(&batch.answer.1));
+        let attempts = batch.attempts;
+        drop(batch.paths);
+        assert_eq!(
+            (
+                users,
+                answers,
+                attempts,
+                workspace.read_text("a.md").unwrap(),
+                workspace.read_text("n.md").unwrap(),
+                held_by_gate(&state)
+            ),
+            (
+                (1, 1),
+                (
+                    format!("written at 1 of {epoch}"),
+                    format!("written at 8 of {id}")
+                ),
+                1,
+                "two\n".to_string(),
+                "mine".to_string(),
+                (0, true, true)
+            ),
+            "(each key's users at the first commit, the answers, attempts, the files, what the \
+             gate holds)"
+        );
+    }
+
+    /// Frozen editors refuse a replacement under a caller's lease before
+    /// anything looks at what holds its path, a live session's or a file
+    /// nobody holds alike: 503 with `Retry-After: 1` and the frozen editors'
+    /// words, no code, and neither file nor the session changes. One
+    /// attempt, and nothing is held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_under_frozen_editors_is_refused_first() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        workspace.write_text("c.md", "sea\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+        let before = page.session().http_read_view();
+        let frozen = crate::routes::metadata::EditorFreeze::new(&state);
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md", "c.md"],
+            async |held: &crate::path_gate::Lease| {
+                let live = super::replace_held(&state, &workspace, held, "a.md", "two\n").await;
+                let free = super::replace_held(&state, &workspace, held, "c.md", "two\n").await;
+                (live, free)
+            },
+        )
+        .await;
+        let answers = (held_end(&batch.answer.0), held_end(&batch.answer.1));
+        let attempts = batch.attempts;
+        let (live, free) = batch.answer;
+        let read = |(status, retry, body): (StatusCode, Option<String>, Value)| {
+            (
+                status,
+                retry,
+                body["error"].clone(),
+                body.get("code").is_none(),
+            )
+        };
+        let refusals = (refused(live).await.map(read), refused(free).await.map(read));
+        drop(batch.paths);
+        drop(frozen);
+        let after = page.session().http_read_view();
+        let words = axum::body::to_bytes(
+            super::editors_frozen_response("write").into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        let words = serde_json::from_slice::<Value>(&words).unwrap()["error"].clone();
+        let frozen = Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("1".to_string()),
+            words,
+            true,
+        ));
+        assert_eq!(
+            (
+                answers,
+                refusals,
+                (after.content, after.authority_version),
+                workspace.read_text("a.md").unwrap(),
+                workspace.read_text("c.md").unwrap(),
+                http_updates(&mut frames),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                ("frozen".to_string(), "frozen".to_string()),
+                (frozen.clone(), frozen),
+                (before.content, before.authority_version),
+                "one\n".to_string(),
+                "sea\n".to_string(),
+                0,
+                1,
+                (0, true, true)
+            ),
+            "(the answers, their refusals (status, Retry-After, words, no code), the session's \
+             text and version, the files, the $http updates the page heard, attempts, what the \
+             gate holds)"
+        );
+    }
+
+    /// A replacement under a caller's lease keeps a share of it to the end
+    /// of its forced flush, whatever the session's file time, and asks the
+    /// gate nothing: paused at its commit and at its flush's write, the
+    /// admission is the one attempt and nothing but the caller's lease holds
+    /// the path's key. Dropped at its commit with the admission it was
+    /// called under, the replacement runs on in a task of its own: the key
+    /// keeps its one user, the task's share, and once released the file
+    /// comes to hold the text and nothing is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_replacement_keeps_its_lease_through_its_flush_and_asks_the_gate_nothing() {
+        use super::workspace_upload_ordering_tests::until_yielding;
+        use crate::doc_sessions::RecordGate;
+        let bound = std::time::Duration::from_secs(10);
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        let (commit_entered, at_commit) = tokio::sync::oneshot::channel();
+        let (commit_release, commit_released) = tokio::sync::oneshot::channel();
+        page.session().test_hold_next_push_commit(RecordGate {
+            entered: commit_entered,
+            release: commit_released,
+        });
+        let (write_entered, at_write) = tokio::sync::oneshot::channel();
+        let (write_release, write_released) = tokio::sync::oneshot::channel();
+        page.session().test_hold_next_write(RecordGate {
+            entered: write_entered,
+            release: write_released,
+        });
+        let before = state.gate.test_attempts();
+        let mut batch = Box::pin(under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", "two\n").await
+            },
+        ));
+        let mut paused = Vec::new();
+        for (pause, entered, release) in [
+            ("its commit", at_commit, commit_release),
+            ("its flush's write", at_write, write_release),
+        ] {
+            let reached = tokio::time::timeout(bound, async {
+                tokio::select! {
+                    reached = entered => reached.is_ok(),
+                    done = &mut batch => panic!(
+                        "the replacement answered before {pause}: {}",
+                        held_end(&done.answer)
+                    ),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the replacement reaches {pause}"));
+            assert!(reached, "the gate of {pause} is there");
+            // The caller's own lease is alive here, so one user of the key
+            // shows that nothing else holds it: the count is of a key's
+            // holders, not of a lease's shares. That the work runs under the
+            // caller's lease is shown by the attempts standing at one, with
+            // the tests' nesting check, which fails an admission made under
+            // it; once the caller is dropped (below) the one user is the
+            // task's own share.
+            paused.push((
+                pause,
+                state.gate.test_users("a.md"),
+                state.gate.test_attempts() - before,
+            ));
+            release.send(()).unwrap();
+        }
+        let batch = tokio::time::timeout(bound, batch)
+            .await
+            .expect("the replacement answers");
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        drop(batch);
+        assert_eq!(
+            (
+                paused,
+                answer,
+                attempts,
+                workspace.read_text("a.md").unwrap()
+            ),
+            (
+                vec![("its commit", 1, 1), ("its flush's write", 1, 1)],
+                format!("written at 1 of {epoch}"),
+                1,
+                "two\n".to_string()
+            ),
+            "((each pause, the key's users, attempts), the answer, attempts, the file)"
+        );
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        page.session().test_hold_next_push_commit(RecordGate {
+            entered,
+            release: released,
+        });
+        let mut batch = Box::pin(under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", "two\n").await
+            },
+        ));
+        let reached = tokio::time::timeout(bound, async {
+            tokio::select! {
+                reached = at_commit => reached.is_ok(),
+                done = &mut batch => panic!(
+                    "the replacement answered before its commit: {}",
+                    held_end(&done.answer)
+                ),
+            }
+        })
+        .await
+        .expect("the replacement reaches its commit");
+        assert!(reached, "the commit's gate is there");
+        drop(batch);
+        // With the caller's lease gone, the one user of the key is the
+        // share the replacement's task holds.
+        assert_eq!(
+            state.gate.test_users("a.md"),
+            1,
+            "the key's users once the caller and its admission are dropped"
+        );
+        let _ = release.send(());
+        until_yielding("the file holds the text", || {
+            workspace
+                .read_text("a.md")
+                .is_ok_and(|text| text == "two\n")
+        })
+        .await;
+        until_yielding("the gate holds nothing", || {
+            held_by_gate(&state) == (0, true, true)
+        })
+        .await;
+    }
+
+    /// A replacement under a caller's lease that a live session took and
+    /// whose forced flush failed is refused as the classic write's unflushed
+    /// answer: 503 `write_unflushed` naming the version and the history the
+    /// write took, with no `Retry-After`. The session holds the text and no
+    /// file at the path does: the flush met the folder the session's seam
+    /// put where its file was (`test_fail_after_preflight`), which stays
+    /// there. One attempt, and nothing is held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_whose_forced_flush_fails_is_refused_as_unflushed() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, _frames, _) = attach_page(&state, "a.md", "reader").await;
+        let epoch = page.session().epoch();
+        page.session().test_fail_after_preflight();
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", "two\n").await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let refusal = refused(batch.answer).await.map(|(status, retry, body)| {
+            (
+                status,
+                retry,
+                body["code"].clone(),
+                body["authority_version"].clone(),
+                body["authority_epoch"].clone(),
+            )
+        });
+        drop(batch.paths);
+        assert_eq!(
+            (
+                answer,
+                refusal,
+                session_text(&state, "a.md"),
+                root.path().join("a.md").is_dir(),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                format!("unflushed at 1 of {epoch}"),
+                Some((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    None,
+                    json!("write_unflushed"),
+                    json!(1),
+                    json!(epoch)
+                )),
+                "two\n".to_string(),
+                true,
+                1,
+                (0, true, true)
+            ),
+            "(the answer, its refusal (status, Retry-After, code, version, history), the \
+             session's text, a folder at the path, attempts, what the gate holds)"
+        );
+    }
+
+    /// A replacement under a caller's lease past the session's write limit
+    /// (for a file of a few bytes, the workspace's limit for a text write)
+    /// is the session's own size refusal, 413, with nothing applied: the
+    /// session's text and version, the file and the page's frames are as
+    /// they were. One attempt, and nothing is held once the lease is
+    /// dropped.
+    #[tokio::test]
+    async fn a_held_replacement_past_the_sessions_limit_is_too_large_and_changes_nothing() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let (page, mut frames, _) = attach_page(&state, "a.md", "reader").await;
+        let before = page.session().http_read_view();
+        let limit = page.session().http_write_view().write_budget;
+        assert_eq!(
+            limit,
+            chan_workspace::TEXT_WRITE_LIMIT,
+            "fixture: the session's write limit"
+        );
+        let text = "x".repeat(limit as usize + 1);
+        let batch = under_admission(
+            &state,
+            &[],
+            &["a.md"],
+            async |held: &crate::path_gate::Lease| {
+                super::replace_held(&state, &workspace, held, "a.md", &text).await
+            },
+        )
+        .await;
+        let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+        let too_large = matches!(
+            batch.answer,
+            super::HeldReplace::Session(super::SessionWrite::TooLarge(_))
+        );
+        let refusal = refused(batch.answer).await.map(|(status, _, _)| status);
+        drop(batch.paths);
+        let after = page.session().http_read_view();
+        assert_eq!(
+            (
+                too_large,
+                refusal,
+                (after.content, after.authority_version),
+                workspace.read_text("a.md").unwrap(),
+                drain(&mut frames).len(),
+                attempts,
+                held_by_gate(&state)
+            ),
+            (
+                true,
+                Some(StatusCode::PAYLOAD_TOO_LARGE),
+                (before.content, before.authority_version),
+                "one\n".to_string(),
+                0,
+                1,
+                (0, true, true)
+            ),
+            "{answer}: (too large, its refusal, the session's text and version, the file, the \
+             frames the page heard, attempts, what the gate holds)"
+        );
+    }
+
+    /// A live document session over `n.md` with no file time and no stored
+    /// history: attached over a file whose time is before 1970, which no
+    /// file token names, as where the platform reports no time, with nothing
+    /// pushed, and that file still at its path. The page's handle and
+    /// frames, and the session's object.
+    async fn session_with_no_file_time_or_history(
+        state: &Arc<AppState>,
+        root: &std::path::Path,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>, String) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("n.md", "hello").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("n.md"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        let (page, frames, snapshot) = attach_page(state, "n.md", "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        assert_eq!(
+            (page.session().token(), page.session().holds_history()),
+            (None, false),
+            "fixture: a file timed before 1970 gives the session no file time, and nothing \
+             pushed leaves it no stored history"
+        );
+        (page, frames, epoch)
+    }
+
+    /// A session with no file time and no stored history
+    /// ([`session_with_no_file_time_or_history`]) judges a replacement under
+    /// a caller's lease by the write's look at the path, as it judges a
+    /// classic write that names its version and object and no file token,
+    /// each on a fixture of its own. Over the file the look finds at the
+    /// path both are refused as a changed disk is (409, `disk_conflicted`),
+    /// and the file and the session are as they were; with that file gone
+    /// before the call both are taken at the next version, and the flush
+    /// creates the file. The replacement is the admission's one attempt, and
+    /// nothing is held once the lease is dropped.
+    #[tokio::test]
+    async fn a_held_replacement_over_no_file_time_looks_at_its_path_as_a_classic_write_does() {
+        for gone in [false, true] {
+            let (_cfg, root, state) = divert_app();
+            let (page, mut frames, epoch) =
+                session_with_no_file_time_or_history(&state, root.path()).await;
+            if gone {
+                std::fs::remove_file(root.path().join("n.md")).unwrap();
+            }
+            let (status, body) = http(
+                &state,
+                "PUT",
+                &format!("/api/fs/n.md?authority_version=0&authority_epoch={epoch}"),
+                "mine",
+            )
+            .await;
+            let classic = (
+                (
+                    status,
+                    body["code"].clone(),
+                    body["disk_conflicted"].clone(),
+                ),
+                std::fs::read_to_string(root.path().join("n.md")).ok(),
+                (
+                    session_text(&state, "n.md"),
+                    page.session().http_read_view().authority_version,
+                ),
+                http_updates(&mut frames),
+            );
+
+            let (_cfg, root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (page, mut frames, epoch) =
+                session_with_no_file_time_or_history(&state, root.path()).await;
+            if gone {
+                std::fs::remove_file(root.path().join("n.md")).unwrap();
+            }
+            let batch = under_admission(
+                &state,
+                &[],
+                &["n.md"],
+                async |held: &crate::path_gate::Lease| {
+                    super::replace_held(&state, &workspace, held, "n.md", "mine").await
+                },
+            )
+            .await;
+            let (answer, attempts) = (held_end(&batch.answer), batch.attempts);
+            let refusal = refused(batch.answer).await.map(|(status, _, body)| {
+                (
+                    status,
+                    body["code"].clone(),
+                    body["disk_conflicted"].clone(),
+                )
+            });
+            drop(batch.paths);
+            let held = (
+                answer,
+                refusal,
+                std::fs::read_to_string(root.path().join("n.md")).ok(),
+                (
+                    session_text(&state, "n.md"),
+                    page.session().http_read_view().authority_version,
+                ),
+                http_updates(&mut frames),
+                attempts,
+                held_by_gate(&state),
+            );
+            let changed_disk = (StatusCode::CONFLICT, json!("write_conflict"), json!(true));
+            let expected = if gone {
+                (
+                    (
+                        (StatusCode::OK, Value::Null, json!(false)),
+                        Some("mine".to_string()),
+                        ("mine".to_string(), 1),
+                        1,
+                    ),
+                    (
+                        format!("written at 1 of {epoch}"),
+                        None,
+                        Some("mine".to_string()),
+                        ("mine".to_string(), 1),
+                        1,
+                        1,
+                        (0, true, true),
+                    ),
+                )
+            } else {
+                (
+                    (
+                        changed_disk.clone(),
+                        Some("hello".to_string()),
+                        ("hello".to_string(), 0),
+                        0,
+                    ),
+                    (
+                        "refused: a file at the path".to_string(),
+                        Some(changed_disk),
+                        Some("hello".to_string()),
+                        ("hello".to_string(), 0),
+                        0,
+                        1,
+                        (0, true, true),
+                    ),
+                )
+            };
+            assert_eq!(
+                (classic, held),
+                expected,
+                "file gone {gone}: ((the classic write's status, code and disk_conflicted, the \
+                 file, the session's text and version, the $http updates the page heard), (the \
+                 replacement's answer, its refusal, the file, the session's text and version, \
+                 the $http updates the page heard, attempts, what the gate holds))"
+            );
+        }
     }
 }
 
