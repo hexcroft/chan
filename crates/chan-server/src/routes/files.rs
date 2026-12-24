@@ -3437,6 +3437,58 @@ pub(super) mod move_rename_hold {
     }
 }
 
+/// Holds a move's link rewrite at a note, on the route's task before the
+/// note's admission, so a test can act while the rewrite waits there between
+/// two notes: the rewrite holds no thread and nothing of the gate meanwhile.
+/// It says it is there and waits for its release, and an end the test
+/// dropped lets it go.
+#[cfg(test)]
+pub(super) mod move_rewrite_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use tokio::sync::oneshot;
+
+    use crate::doc_sessions::RecordGate;
+
+    type Key = (PathBuf, String);
+
+    static GATES: LazyLock<Mutex<HashMap<Key, RecordGate>>> = LazyLock::new(Default::default);
+
+    /// Hold the next link rewrite of the note `rel` under `root`, a
+    /// transfer's included: the first end says the rewrite is there, the
+    /// second lets it go.
+    pub(crate) fn hold(root: &Path, rel: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, at) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                super::hold_key(root, rel),
+                RecordGate {
+                    entered,
+                    release: released,
+                },
+            );
+        (at, release)
+    }
+
+    pub(super) async fn run(root: &Path, rel: &str) {
+        // Taken out in a statement of its own: the map's lock is gone
+        // before the wait.
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
 /// Runs a test's step where a disk-path write's staged body is dropped
 /// without its commit having taken it, on the thread that drops it, before
 /// its temporary is removed.
@@ -12731,7 +12783,8 @@ use chan_workspace::workspace::RenameDestination;
 /// the lease; then the claim, the keys and the tree. A folder's token and a
 /// plan let go of nothing: a hold dropped unsettled leaves the folders the
 /// move made where they are, and only its rename job, where it renames
-/// nothing, takes them back ([`Self::take_back_folders`]).
+/// nothing, takes them back ([`Self::take_back_folders`]). A hold settled
+/// ([`Self::settle`]) lets the admission go as the settle's last step.
 struct MoveHold {
     documents: Vec<crate::doc_sessions::Leaving>,
     drawings: Vec<crate::scene_sessions::Leaving>,
@@ -12877,14 +12930,15 @@ impl MoveHold {
     /// renamed to a free name is settled as removed and one under an item
     /// refused or not attempted as it was; then the io locks let go; then
     /// the history of each path in `gone` retired under the move's lease,
-    /// every path tried and the last error kept. The admission is not let
-    /// go: it is answered beside the result, for the caller to hold through
-    /// the move's link rewrite.
+    /// every path tried and the last error kept; then, whatever the
+    /// retirements answered, the admission let go, the claim first and then
+    /// the keys and the tree, so the move's link rewrite runs with nothing
+    /// of the move held.
     async fn settle(
         self,
         state: &AppState,
         workspace: &Arc<chan_workspace::Workspace>,
-    ) -> (MutationPaths, chan_workspace::Result<()>) {
+    ) -> chan_workspace::Result<()> {
         let Self {
             documents,
             drawings,
@@ -12918,7 +12972,10 @@ impl MoveHold {
                 result = Err(error);
             }
         }
-        (paths, result)
+        // The sessions are settled and their histories retired: the claim,
+        // the keys and the tree go before the link rewrite.
+        drop(paths);
+        result
     }
 }
 
@@ -13197,7 +13254,8 @@ fn withdraw_unmoved_notes(
 }
 
 /// What a move's link rewrite did ([`rewrite_moved_links`]): the notes it
-/// rewrote and those it could not, each in the order visited.
+/// rewrote, and those it could not rewrite or left unvisited, each in the
+/// order listed.
 #[derive(Default)]
 struct MovedLinks {
     rewritten: Vec<String>,
@@ -13205,88 +13263,170 @@ struct MovedLinks {
 }
 
 /// Rewrite the links that the renames `rewrite` recorded leave naming old
-/// paths: one job of the blocking pool, which holds a share of the move's
-/// lease (`paths`) until it ends, visits each note once
-/// ([`rewrite_each_candidate`]). The answer is what it did, or the failed
-/// task where the job did not return.
+/// paths, once the move has let its admission go. One job of the blocking
+/// pool, which holds nothing of the gate, lists the notes
+/// ([`chan_workspace::Workspace::rewrite_candidates`], given no live path);
+/// then each listed note is visited once, in the order listed and one at a
+/// time, under an admission of its own key ([`rewrite_note`]), and never
+/// again, with nothing of the gate held between two notes. A note rewritten
+/// is in `rewritten`; a note not admitted (within its wait, or at once in a
+/// closed gate), missing, changed by another writer, whose rewrite failed,
+/// or after whose failure the new text may have landed, is in `conflicts`;
+/// a note left as it is, not indexed or not UTF-8 is in neither. A close of
+/// the editors found at a note ends the pass: that note, admitted and
+/// neither noted nor read, and every note listed after it, none of them
+/// admitted, are in `conflicts`. A candidate list the graph left
+/// incomplete is visited as it is, and one that cannot be made (a
+/// cancel, which nothing here asks for) is logged and rewrites nothing. The
+/// answer is what it did, or the failed task where a job, the listing's or a
+/// note's, did not return, which ends the pass.
 async fn rewrite_moved_links(
-    state: &AppState,
+    state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
-    paths: &MutationPaths,
     rewrite: chan_workspace::RewritePlan,
 ) -> Result<MovedLinks, Response> {
-    run_blocking("rewrite a move's links", {
-        let workspace = Arc::clone(workspace);
-        let self_writes = Arc::clone(&state.self_writes);
-        // The job holds a share of the lease, so every path the move holds
-        // stays held until its last note is visited.
-        let cover = paths.lease.share();
-        move || {
-            let _cover = cover;
-            rewrite_each_candidate(&workspace, &self_writes, &rewrite)
-        }
+    use chan_workspace::RewriteStep;
+    let rewrite = Arc::new(rewrite);
+    let listed = run_blocking("rewrite a move's links", {
+        let (workspace, rewrite) = (Arc::clone(workspace), Arc::clone(&rewrite));
+        move || workspace.rewrite_candidates(&rewrite, &[], &|| false)
     })
     .await
-    .map_err(IntoResponse::into_response)
-}
-
-/// The link rewrite of recorded renames (`rewrite`), one note at a time on
-/// the calling thread: the notes
-/// [`chan_workspace::Workspace::rewrite_candidates`] lists, given no live
-/// path, each visited once in the order listed and never again, by
-/// [`chan_workspace::Workspace::rewrite_candidate`]. A note rewritten is in
-/// `rewritten`, noted for the watcher with no window right after its write;
-/// a note missing, changed by another writer, whose rewrite failed, or after
-/// whose failure the new text may have landed, is in `conflicts`; a note left
-/// as it is, not indexed or not UTF-8 is in neither. A candidate list the
-/// graph left incomplete is visited as it is, and one that cannot be made
-/// (a cancel, which nothing here asks for) is logged and rewrites nothing.
-fn rewrite_each_candidate(
-    workspace: &chan_workspace::Workspace,
-    self_writes: &crate::self_writes::SelfWrites,
-    rewrite: &chan_workspace::RewritePlan,
-) -> MovedLinks {
-    use chan_workspace::RewriteStep;
+    .map_err(IntoResponse::into_response)?;
     let mut links = MovedLinks::default();
-    let candidates = match workspace.rewrite_candidates(rewrite, &[], &|| false) {
+    let paths = match listed {
         Ok(candidates) => candidates.paths,
         Err(error) => {
             tracing::warn!(%error, "a move's link rewrite could not list its notes");
-            return links;
+            return Ok(links);
         }
     };
-    for path in candidates {
-        match workspace.rewrite_candidate(rewrite, &path) {
-            RewriteStep::Rewritten(_) => {
-                self_writes.note(&path);
-                links.rewritten.push(path);
+    let mut paths = paths.into_iter();
+    while let Some(path) = paths.next() {
+        let visited = rewrite_note(state, workspace, &rewrite, &path)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        match visited {
+            NoteRewrite::Visited(RewriteStep::Rewritten(_)) => links.rewritten.push(path),
+            NoteRewrite::Visited(RewriteStep::Missing | RewriteStep::Changed) => {
+                links.conflicts.push(path)
             }
-            RewriteStep::Missing | RewriteStep::Changed => links.conflicts.push(path),
-            RewriteStep::Failed(error) | RewriteStep::Unconfirmed(error) => {
+            NoteRewrite::Visited(RewriteStep::Failed(error) | RewriteStep::Unconfirmed(error)) => {
                 tracing::warn!(%path, %error, "a move's link rewrite of a note failed");
                 links.conflicts.push(path);
             }
-            RewriteStep::Unchanged | RewriteStep::NotIndexable | RewriteStep::NotUtf8 => {}
+            NoteRewrite::Visited(
+                RewriteStep::Unchanged | RewriteStep::NotIndexable | RewriteStep::NotUtf8,
+            ) => {}
+            NoteRewrite::Busy => links.conflicts.push(path),
+            // A close of the editors ends the pass: this note and every note
+            // after it are left unvisited.
+            NoteRewrite::Frozen => {
+                links.conflicts.push(path);
+                links.conflicts.extend(paths);
+                break;
+            }
         }
     }
-    links
+    Ok(links)
+}
+
+/// What [`rewrite_note`] did with one note of a move's link rewrite.
+enum NoteRewrite {
+    /// The note was not admitted: its key was not had within one admission
+    /// wait (another operation held it, or a fence covered it), or the gate
+    /// was closed (a reset or an import under way), which answers at once
+    /// with no wait. Nothing was looked at.
+    Busy,
+    /// A close of the editors was under way at the look in the note's job:
+    /// nothing was noted or read.
+    Frozen,
+    /// The note was visited under its key.
+    Visited(chan_workspace::RewriteStep),
+}
+
+/// The link rewrite of one note, `path`, by a move's recorded renames
+/// (`rewrite`), in this order: the test seam `move_rewrite_hold`, with nothing
+/// held; one admission of the note's exact key alone
+/// ([`crate::path_gate::Op::Write`], no folder's key, no claim, no cutoff), a
+/// note not admitted within its wait, or at once and with no wait in a gate a
+/// reset or an import has closed, being [`NoteRewrite::Busy`] and never asked
+/// again; then one job of the blocking pool, which owns that lease and lets it
+/// go as it ends, so a write, a flush, an attach or a watcher's reconcile of
+/// the note waits from the job's look at the editors' freeze to the end of its
+/// write. In the job a close of the editors under way is
+/// [`NoteRewrite::Frozen`], nothing noted or read; otherwise the note is
+/// reserved for the watcher with no window before its write
+/// ([`crate::self_writes::SelfWrites::reserve`]), rewritten
+/// ([`chan_workspace::Workspace::rewrite_candidate`]), and its reservation
+/// withdrawn unless the new text is or may be at the name (`Rewritten`,
+/// `Unconfirmed`). A note with a live session is written on the disk as any
+/// other: the session takes the new text in by its own reconcile once the
+/// watcher reports the file, which waits for the key. A job that panics lets
+/// its lease go in its unwind, and a reservation it took stands.
+async fn rewrite_note(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    rewrite: &Arc<chan_workspace::RewritePlan>,
+    path: &str,
+) -> Result<NoteRewrite, crate::routes::BlockingTaskFailed> {
+    use chan_workspace::RewriteStep;
+    #[cfg(test)]
+    move_rewrite_hold::run(workspace.root(), path).await;
+    let Ok(lease) = state
+        .gate
+        .admit(crate::path_gate::Op::Write, vec![path.to_owned()], None)
+        .await
+    else {
+        return Ok(NoteRewrite::Busy);
+    };
+    run_blocking("rewrite a move's links", {
+        let (state, workspace, rewrite) = (
+            Arc::clone(state),
+            Arc::clone(workspace),
+            Arc::clone(rewrite),
+        );
+        let path = path.to_owned();
+        move || {
+            // The note stays held from the look at the freeze to the end of
+            // its write, and goes as the job ends.
+            let _lease = lease;
+            if editors_closing(&state) {
+                return NoteRewrite::Frozen;
+            }
+            // Reserved before the write, so the watcher's report of it finds
+            // the note.
+            let note = state.self_writes.reserve(&path);
+            let step = workspace.rewrite_candidate(&rewrite, &path);
+            if !matches!(
+                step,
+                RewriteStep::Rewritten(_) | RewriteStep::Unconfirmed(_)
+            ) {
+                state.self_writes.cancel(note);
+            }
+            NoteRewrite::Visited(step)
+        }
+    })
+    .await
 }
 
 /// The end of a move once its rename job has answered (`moved`), the same on
 /// both routes, in this order: the notes of each item whose rename did not
 /// answer true are withdrawn ([`withdraw_unmoved_notes`]); the sessions are
-/// settled ([`MoveHold::settle`]); where the job recorded renames, their
-/// links are rewritten under the move's lease, whatever the settle answered
-/// and whatever was refused after them ([`rewrite_moved_links`]); then the
-/// admission is let go, the claim, the keys and the tree. The answer is, in
-/// this order of precedence: the failed task, where the job did not return,
-/// the hold dropped with it; the settle's error; the editors' freeze's
-/// refusal; the first refused rename's answer ([`MoveRenames::refusal`]),
-/// with no partial array, the items before it moved, settled, recorded and
-/// rewritten; the rewrite's failed task. Otherwise it is the plans, the
-/// renames and the rewrite's lists, for the route to answer from.
+/// settled and the admission let go, the claim, the keys and the tree
+/// ([`MoveHold::settle`]); then, where the job recorded renames, their links
+/// are rewritten with nothing of the move held, each note under an
+/// admission of its own key, whatever the settle answered and whatever was
+/// refused after them ([`rewrite_moved_links`]). The answer is, in this
+/// order of precedence: the failed task, where the job did not return, the
+/// hold dropped with it; the settle's error; the editors' freeze's refusal;
+/// the first refused rename's answer ([`MoveRenames::refusal`]), with no
+/// partial array, the items before it moved, settled, recorded and
+/// rewritten; the failed task of a job of the rewrite. Otherwise it is the
+/// plans, the renames and the rewrite's lists, for the route to answer
+/// from.
 async fn finish_move(
-    state: &AppState,
+    state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     notes: Vec<[crate::self_writes::SelfWriteReservation; 2]>,
     moved: Result<(MoveHold, Option<MoveRenames>), crate::routes::BlockingTaskFailed>,
@@ -13304,13 +13444,11 @@ async fn finish_move(
         renames.as_ref().map(|renames| renames.answers.as_slice()),
     );
     let plans = std::mem::take(&mut hold.plans);
-    let (paths, settled) = hold.settle(state, workspace).await;
+    let settled = hold.settle(state, workspace).await;
     let links = match renames.as_mut().and_then(|renames| renames.rewrite.take()) {
-        Some(rewrite) => Some(rewrite_moved_links(state, workspace, &paths, rewrite).await),
+        Some(rewrite) => Some(rewrite_moved_links(state, workspace, rewrite).await),
         None => None,
     };
-    // The rewrite has answered: the claim, the keys and the tree go.
-    drop(paths);
     if let Err(error) = settled {
         return Err(err_from(&error));
     }
@@ -13390,11 +13528,12 @@ pub async fn api_move(
     if window.refuses_workspace_identity() || body.tag.refuses_workspace_identity() {
         return workspace_post_tag_refusal();
     }
-    // The seal, the renames and the link rewrite each run as a job of the
-    // blocking pool: the seal walks a folder source and the rewrite reads
-    // and writes each note it visits synchronously, which on a big folder's
-    // move can take a few hundred ms, and keeping them off the runtime's
-    // workers keeps them from blocking other requests meanwhile.
+    // The seal, the renames, and the link rewrite's listing and each of its
+    // notes run as jobs of the blocking pool: the seal walks a folder source
+    // and the rewrite reads and writes each note it visits synchronously,
+    // which on a big folder's move can take a few hundred ms, and keeping
+    // them off the runtime's workers keeps them from blocking other requests
+    // meanwhile.
     let workspace = match state.try_workspace() {
         Ok(workspace) => workspace,
         Err(e) => return err_state(&e),
@@ -13506,7 +13645,7 @@ pub(crate) struct TransferResponse {
     pub(crate) moved: Vec<TransferItem>,
     /// Sources skipped because the destination is their current parent (a no-op move). An error fails the batch with no partial response: a move's items renamed before one refused at its rename stay applied, a move one of whose items its seal could not plan renamed nothing, and a copy's earlier items stay published only where its publication failed, a copy refused before it publishes having published nothing.
     pub(crate) skipped: Vec<String>,
-    /// Link-rewrite CAS conflicts accumulated across all moved entries.
+    /// Link-rewrite conflicts accumulated across all moved entries, in the order listed: a note another writer changed, one gone, one not admitted within its wait, one whose rewrite failed or may have landed unconfirmed, and one a close of the editors left unvisited.
     pub(crate) conflicts: Vec<String>,
 }
 
@@ -25932,9 +26071,11 @@ mod text_safety_tests {
     /// made in, of each missing folder, of its source and of its destination,
     /// each by its own admission alone and no other key, with a fence on its
     /// source and its destination alone; it makes the folders, shallowest
-    /// first, before its rename, and nothing is held once it answers. A move
-    /// into a folder that exists holds no folder's key: with the test holding
-    /// the key of that folder, it answers 200 without waiting for it.
+    /// first, before its rename, and nothing is held once it answers: two
+    /// admission attempts, the move's and its link rewrite's of the moved
+    /// file. A move into a folder that exists holds no folder's key: with the
+    /// test holding the key of that folder, it answers 200 without waiting
+    /// for it.
     #[tokio::test(start_paused = true)]
     async fn a_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make};
@@ -25981,7 +26122,7 @@ mod text_safety_tests {
                 json!([["a.md", "top/x/y/b.md"]]),
                 Some(([1; 5], 5, [false, false, false, true, true], true)),
                 true,
-                1,
+                2,
             ),
             "(the status, renamed, (the holders and waiters of each of {keys:?}, the keys in \
              use, the keys a fence covers, top/x a folder) at the deepest mkdir, asked to make \
@@ -26024,7 +26165,8 @@ mod text_safety_tests {
     /// deepest mkdir, the root's key, the key of each folder it makes, of
     /// each source and of each destination, each by its one admission alone
     /// and no other key, with a fence on its sources and its destinations
-    /// alone, and moves both files into the folders it made.
+    /// alone, and moves both files into the folders it made: three admission
+    /// attempts, the transfer's and its link rewrite's of each moved file.
     #[tokio::test(start_paused = true)]
     async fn a_transfers_move_makes_the_folders_it_lacks_under_their_keys() {
         use super::doc_divert_tests::{answered, asked_to_make, entries_in};
@@ -26080,7 +26222,7 @@ mod text_safety_tests {
                 ]),
                 Some(([1; 7], 7, [false, false, false, true, true, true, true])),
                 true,
-                1,
+                3,
             ),
             "(the status, moved, (the holders and waiters of each of {keys:?}, the keys in use, \
              the keys a fence covers) at the deepest mkdir, asked to make new, admission \
@@ -26398,7 +26540,8 @@ mod text_safety_tests {
     /// again under its keys: the move plans again once, from that look, and
     /// makes only the folder still missing, never asking to make the other,
     /// with the keys of that plan alone held: the folder it makes it in and
-    /// the folder itself, and not the root's key the first plan held.
+    /// the folder itself, and not the root's key the first plan held: three
+    /// admission attempts, its two and its link rewrite's of the moved file.
     /// Folders that changed again by the next look answer 503 `path_busy`,
     /// with no mkdir asked for, nothing moved and nothing held. The move
     /// route and a transfer's move alike, a transfer's step keyed by its
@@ -26490,7 +26633,7 @@ mod text_safety_tests {
                     false,
                     true,
                     Some(([1, 1, 0], 4)),
-                    2,
+                    3,
                     Some("a\n".to_owned()),
                 ),
                 (path_busy(), false, false, true, false, (0, true, true)),
@@ -26510,9 +26653,10 @@ mod text_safety_tests {
     /// A move whose destination's folder is there at its look and gone by
     /// its admission finds it missing under its keys: it plans again once,
     /// from that look, makes the folder holding the key of the folder it
-    /// makes it in, and moves the file into it after two admission attempts.
-    /// The move route and a transfer's move alike, a transfer's step keyed
-    /// by its first item's destination.
+    /// makes it in, and moves the file into it after two admission attempts,
+    /// its link rewrite then admitting the moved file in a third. The move
+    /// route and a transfer's move alike, a transfer's step keyed by its first
+    /// item's destination.
     #[tokio::test(start_paused = true)]
     async fn a_move_whose_folder_is_gone_by_its_admission_plans_again_and_makes_it() {
         use super::doc_divert_tests::{answered, asked_to_make};
@@ -26565,7 +26709,7 @@ mod text_safety_tests {
             expected.push((
                 route,
                 StatusCode::OK,
-                2,
+                3,
                 true,
                 Some(1),
                 Some("a\n".to_owned()),
@@ -26649,7 +26793,8 @@ mod text_safety_tests {
     /// Two moves into one new folder, each planned from a look taken before
     /// either is admitted, both move their files: the one admitted second
     /// finds the folder made under its keys, plans again once and makes
-    /// none, so the folder is made once.
+    /// none, so the folder is made once: five admission attempts, the moves'
+    /// three and each link rewrite's of its moved file.
     #[tokio::test(start_paused = true)]
     async fn two_moves_into_one_new_folder_both_move_their_files() {
         use super::doc_divert_tests::{answered, entries_in};
@@ -26681,7 +26826,7 @@ mod text_safety_tests {
         let (a, b) = (a.await.unwrap(), b.await.unwrap());
         assert_eq!(
             (a.0, b.0, state.gate.test_attempts() - before),
-            (StatusCode::OK, StatusCode::OK, 3),
+            (StatusCode::OK, StatusCode::OK, 5),
             "(a, b, admission attempts): {a:?} {b:?}"
         );
         assert_eq!(
@@ -35405,7 +35550,8 @@ mod text_safety_tests {
     /// note gone by then, a read-only note and a note another program writes
     /// while it is rewritten are in `conflicts`, in the order visited, each
     /// keeping what it holds; a note with no link to change and one whose
-    /// bytes are not UTF-8 are in neither, their bytes kept.
+    /// bytes are not UTF-8 are in neither, their bytes kept. No note but the
+    /// rewritten one is noted.
     #[tokio::test]
     async fn a_moves_link_rewrite_counts_each_note_by_what_it_found() {
         use crate::self_writes::SelfWriteOrigin;
@@ -35473,6 +35619,13 @@ mod text_safety_tests {
                 ],
                 state.self_writes.origin("shelf/dst/rw.md"),
                 state.self_writes.origin("shelf/dst/ro.md"),
+                [
+                    "shelf/dst/gone.md",
+                    "shelf/dst/theirs.md",
+                    "shelf/dst/plain.md",
+                    "shelf/dst/raw.md",
+                ]
+                .map(|path| state.self_writes.origin(path)),
             ),
             (
                 StatusCode::OK,
@@ -35497,9 +35650,10 @@ mod text_safety_tests {
                 ],
                 SelfWriteOrigin::Windowless,
                 SelfWriteOrigin::Unnoted,
+                std::array::from_fn(|_| SelfWriteOrigin::Unnoted),
             ),
             "(the status, the answer, (rw.md, ro.md, theirs.md, plain.md, raw.md) moved, the \
-             notes of rw.md and ro.md)"
+             notes of rw.md and ro.md, the notes of gone.md, theirs.md, plain.md and raw.md)"
         );
     }
 
@@ -35798,17 +35952,17 @@ mod text_safety_tests {
         );
     }
 
-    /// A move's link rewrite runs once its sessions are settled and while its
-    /// admission is held. At the publication of the first note it rewrites,
-    /// the page on the moved file has heard `removed`, which the settle of
-    /// its session sends (the move's mark already reads as removed, so the
-    /// frame, not that state, tells the settle), the rename log already maps
-    /// the move, and the gate holds the move's two keys (the source, where
-    /// the page's session is, and the destination), the tree shared and the
-    /// fence its claim raised. Once it answers the session is removed and
-    /// nothing is held.
+    /// A move's link rewrite runs once its sessions are settled and its
+    /// admission is let go, each note under its own key alone. At the
+    /// publication of the first note it rewrites, the page on the moved file
+    /// has heard `removed`, which the settle of its session sends (the move's
+    /// mark already reads as removed, so the frame, not that state, tells the
+    /// settle), the rename log already maps the move, and the gate holds that
+    /// note's key alone, the tree shared and no fence raised: the move's two
+    /// keys and the fence its claim raised are gone. Once it answers the
+    /// session is removed and nothing is held.
     #[tokio::test]
-    async fn a_moves_link_rewrite_runs_after_its_settle_under_its_admission() {
+    async fn a_moves_link_rewrite_runs_after_its_settle_with_each_note_under_its_own_key() {
         let (_cfg, _root, state) = noting_app();
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("keep.md", "kept\n").unwrap();
@@ -35857,7 +36011,7 @@ mod text_safety_tests {
                     "rewritten": ["index.md", "shelf/a.md"],
                     "conflicts": [],
                 }),
-                Some((true, renames(&[("a.md", "shelf/a.md")]), (2, false, false))),
+                Some((true, renames(&[("a.md", "shelf/a.md")]), (1, false, true))),
                 true,
                 (0, true, true),
             ),
@@ -35946,19 +36100,25 @@ mod text_safety_tests {
         );
     }
 
-    /// A move whose link rewrite's job does not return, the publication of
-    /// the note it rewrites panicking, answers that job's failed task once
-    /// the move is done: the file is at its destination and the rename log
-    /// maps it, the page heard `removed`, both ends are noted for the window
-    /// that asked, the note keeps its old link, nothing is left beside it,
-    /// and nothing is held.
+    /// A move one of whose link rewrite's jobs does not return, the
+    /// publication of the first note it rewrites panicking in that note's
+    /// job, answers that job's failed task once the move is done, and its
+    /// rewrite ends there: the moved file, a later note, still names its
+    /// link's target from its old folder. The file is at its destination and
+    /// the rename log maps it, the page heard `removed`, both ends are noted
+    /// for the window that asked, the note keeps its old link and stays noted
+    /// with no window, the reservation its job took standing, nothing is
+    /// left beside it, and nothing is held.
     #[tokio::test]
     async fn a_move_whose_link_rewrite_does_not_return_answers_its_failed_task_once_moved() {
         use super::doc_divert_tests::entries_in;
         use crate::self_writes::SelfWriteOrigin;
         let (_cfg, root, state) = noting_app();
         let workspace = state.try_workspace().unwrap();
-        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
         workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
@@ -35989,6 +36149,7 @@ mod text_safety_tests {
                 (
                     state.self_writes.origin("a.md"),
                     state.self_writes.origin("shelf/a.md"),
+                    state.self_writes.origin("index.md"),
                 ),
                 held_by_gate(&state),
             ),
@@ -35997,18 +36158,24 @@ mod text_safety_tests {
                 true,
                 [
                     None,
-                    Some("a\n".to_owned()),
+                    // Not visited: its link still names its target from the
+                    // folder it was moved out of.
+                    Some("see [keep](keep.md)\n".to_owned()),
                     Some("see [a](a.md)\n".to_owned()),
                 ],
-                Some(vec!["index.md".to_owned(), "shelf".to_owned()]),
+                Some(vec![
+                    "index.md".to_owned(),
+                    "keep.md".to_owned(),
+                    "shelf".to_owned(),
+                ]),
                 renames(&[("a.md", "shelf/a.md")]),
                 true,
-                (window.clone(), window),
+                (window.clone(), window, SelfWriteOrigin::Windowless),
                 (0, true, true),
             ),
             "(the status, the error is the rewrite's failed task, (a.md, shelf/a.md, index.md), \
-             what the root holds, the rename log, the page heard `removed`, the notes of a.md \
-             and shelf/a.md, what the gate holds): {answer}"
+             what the root holds, the rename log, the page heard `removed`, the notes of a.md, \
+             shelf/a.md and index.md, what the gate holds): {answer}"
         );
     }
 
@@ -36408,6 +36575,853 @@ mod text_safety_tests {
             ),
             "(the status, the answer, shelf removed at a.md's publication, a.md, shelf there, \
              the page heard `removed`, the session removed, its next push, what the gate holds)"
+        );
+    }
+
+    // ---- a move's link rewrite, one note at a time ------------------------
+
+    /// Wait, ten seconds of the real clock at most, until a move's link
+    /// rewrite is at the seam of the note `note`, whose first end is `at`
+    /// ([`super::move_rewrite_hold::hold`]).
+    async fn at_rewrite_of(note: &str, at: tokio::sync::oneshot::Receiver<()>) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), at)
+            .await
+            .unwrap_or_else(|_| panic!("the move's link rewrite never reached {note}"))
+            .unwrap_or_else(|_| panic!("the move's link rewrite dropped its seam at {note}"));
+    }
+
+    /// The client of each update a page heard among its frames since the
+    /// last look, in the order heard.
+    fn update_clients(frames: &mut UnboundedReceiver<String>) -> Vec<String> {
+        drain(frames)
+            .iter()
+            .filter(|frame| frame["type"] == "updates")
+            .flat_map(|frame| frame["updates"].as_array().cloned().unwrap_or_default())
+            .map(|update| update["clientID"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// A move's link rewrite paused between two notes holds nothing of the
+    /// gate, and work the move no longer guards completes meanwhile, on one
+    /// worker and one blocking thread. With the rewrite at the moved file,
+    /// past the note that links to it, nothing is held, that note names the
+    /// moved file's new path already, the moved file still names its link's
+    /// target from its old folder, and the move is not answered. Meanwhile
+    /// another move answers 200 with nothing to rewrite, a read of the moved
+    /// file answers 200, a page attaches to another note and a sync of that
+    /// note answers 200. Let go, the move answers its outcome, the moved file
+    /// names its link's target from its new folder, and nothing is held. The
+    /// move route and a transfer's move alike.
+    #[test]
+    fn a_moves_rewrite_paused_between_two_notes_holds_nothing_and_other_work_completes() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (route, uri, body, outcome) in [
+            (
+                "move",
+                "/api/move",
+                r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": ["index.md", "shelf/a.md"],
+                    "conflicts": [],
+                }),
+            ),
+            (
+                "transfer",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"shelf"}"#,
+                json!({
+                    "moved": [{ "from": "a.md", "to": "shelf/a.md" }],
+                    "skipped": [],
+                    "conflicts": [],
+                }),
+            ),
+        ] {
+            // One worker and one blocking thread, as
+            // `write_tests::one_blocking_thread_runtime` builds them.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let answer = runtime.block_on(async {
+                let (_cfg, root, state) = divert_app();
+                let workspace = state.try_workspace().unwrap();
+                workspace.write_text("keep.md", "kept\n").unwrap();
+                workspace
+                    .write_text("a.md", "see [keep](keep.md)\n")
+                    .unwrap();
+                workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+                workspace.index_file("index.md").unwrap();
+                workspace.write_text("u.md", "u\n").unwrap();
+                workspace.write_text("other.md", "other\n").unwrap();
+                workspace.create_dir("shelf").unwrap();
+                let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+                let (at, release) = super::move_rewrite_hold::hold(workspace.root(), "shelf/a.md");
+                let moving = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    async move { http(&state, "POST", uri, body).await }
+                });
+                at_rewrite_of("shelf/a.md", at).await;
+                let paused = (
+                    gate_held(&state),
+                    read("index.md"),
+                    read("shelf/a.md"),
+                    moving.is_finished(),
+                );
+                let other_move = http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"u.md","to":"v.md"}"#,
+                )
+                .await;
+                let (read_status, _) = http(&state, "GET", "/api/fs/shelf/a.md", "").await;
+                let (_page, _frames, _) = attach_page(&state, "other.md", "w1").await;
+                let sync = json!({"path": "other.md", "w": "w2", "client": "c1"}).to_string();
+                let (synced, _) = http(&state, "POST", "/api/doc/sync", &sync).await;
+                let meanwhile = (other_move, read_status, synced, moving.is_finished());
+                release.send(()).unwrap();
+                let answered = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+                    .await
+                    .expect("the move is answered once its rewrite lets go")
+                    .unwrap();
+                (
+                    paused,
+                    meanwhile,
+                    answered,
+                    read("index.md"),
+                    read("shelf/a.md"),
+                    gate_held(&state),
+                )
+            });
+            answers.push((route, answer));
+            expected.push((
+                route,
+                (
+                    (
+                        (0, true, true),
+                        Some("see [a](shelf/a.md)\n".to_owned()),
+                        Some("see [keep](keep.md)\n".to_owned()),
+                        false,
+                    ),
+                    (
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "renamed": [["u.md", "v.md"]],
+                                "rewritten": [],
+                                "conflicts": [],
+                            }),
+                        ),
+                        StatusCode::OK,
+                        StatusCode::OK,
+                        false,
+                    ),
+                    (StatusCode::OK, outcome),
+                    Some("see [a](shelf/a.md)\n".to_owned()),
+                    Some("see [keep](../keep.md)\n".to_owned()),
+                    (0, true, true),
+                ),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(route, ((what the gate holds, index.md, shelf/a.md, the move answered) with the \
+             rewrite at shelf/a.md, ((the status, the answer) of the move of u.md, the status of \
+             the read of shelf/a.md, the status of the sync of other.md, the move answered) \
+             meanwhile, (the status, the answer) of the move let go, index.md, shelf/a.md, what \
+             the gate holds))"
+        );
+    }
+
+    /// A note whose key another operation holds past the admission's wait is
+    /// a conflict, and the rewrite goes on to the next note: with the key of
+    /// the note that links to the moved file held, the move answers 200
+    /// exactly one admission wait after it was asked, with the moved file in
+    /// `rewritten` and that note in `conflicts`. That note keeps its old link
+    /// and is not noted, and its key has one user, its holder. Once the
+    /// holder lets go, nothing is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_whose_key_is_held_past_its_wait_is_a_conflict_and_the_rewrite_goes_on() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let held = state.gate.test_hold_key("index.md").await;
+        let start = tokio::time::Instant::now();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let answered = (
+            status,
+            answer,
+            elapsed,
+            read("index.md"),
+            read("shelf/a.md"),
+            state.self_writes.origin("index.md"),
+            state.gate.test_users("index.md"),
+        );
+        drop(held);
+        assert_eq!(
+            (answered, gate_held(&state)),
+            (
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["a.md", "shelf/a.md"]],
+                        "rewritten": ["shelf/a.md"],
+                        "conflicts": ["index.md"],
+                    }),
+                    crate::path_gate::ADMISSION_WAIT,
+                    Some("see [a](a.md)\n".to_owned()),
+                    Some("see [keep](../keep.md)\n".to_owned()),
+                    SelfWriteOrigin::Unnoted,
+                    1,
+                ),
+                (0, true, true),
+            ),
+            "((the status, the answer, the time from the ask, index.md, shelf/a.md, the note of \
+             index.md, the holders and waiters of index.md's key) once answered, what the gate \
+             holds once the key is let go)"
+        );
+    }
+
+    /// A note that another move renames before the rewrite reaches it is a
+    /// conflict, and the other move's rewrite takes it. With the first move's
+    /// rewrite held at that note, nothing is held, and the move of the note
+    /// into a folder, for another window, answers 200 with the note rewritten:
+    /// it names the first move's new path from its new folder. Let go, the
+    /// first move answers 200 with nothing rewritten and the note's old path
+    /// in `conflicts`; nothing is at that path, its note is the other move's,
+    /// for that move's window, and nothing is held.
+    #[tokio::test]
+    async fn a_note_another_move_renames_meanwhile_is_a_conflict_and_that_moves_rewrite_takes_it() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("notes").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (at, release) = super::move_rewrite_hold::hold(workspace.root(), "index.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("index.md", at).await;
+        let paused = gate_held(&state);
+        let other = http(
+            &state,
+            "POST",
+            "/api/move?w=win-2",
+            r#"{"from":"index.md","to":"notes/index.md"}"#,
+        )
+        .await;
+        let moved_on = std::fs::read_to_string(root.path().join("notes/index.md")).ok();
+        release.send(()).unwrap();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its rewrite lets go")
+            .unwrap();
+        assert_eq!(
+            (
+                paused,
+                other,
+                moved_on,
+                answered,
+                root.path().join("index.md").exists(),
+                state.self_writes.origin("index.md"),
+                gate_held(&state),
+            ),
+            (
+                (0, true, true),
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["index.md", "notes/index.md"]],
+                        "rewritten": ["notes/index.md"],
+                        "conflicts": [],
+                    }),
+                ),
+                Some("see [a](../shelf/a.md)\n".to_owned()),
+                (
+                    StatusCode::OK,
+                    json!({
+                        "renamed": [["a.md", "shelf/a.md"]],
+                        "rewritten": [],
+                        "conflicts": ["index.md"],
+                    }),
+                ),
+                false,
+                SelfWriteOrigin::Window("win-2".into()),
+                (0, true, true),
+            ),
+            "(what the gate holds with the rewrite at index.md, (the status, the answer) of the \
+             move of index.md meanwhile, notes/index.md, (the status, the answer) of the first \
+             move let go, an entry at index.md, the note of index.md, what the gate holds)"
+        );
+    }
+
+    /// A note with a live session is rewritten on the disk under its own
+    /// key, and its session takes the new text in by its own reconcile once
+    /// the watcher reports the file. At the note's publication its key has
+    /// one user and is the one key in use, no fence is raised, the tree is
+    /// not free, and the note is noted with no window. The move answers with
+    /// the note rewritten; until the report the file holds the new link while
+    /// the session keeps its text and its page hears no update. A session
+    /// with nothing unwritten then holds the file's text, its page hears it
+    /// as one update from the disk, and it is neither removed nor in conflict
+    /// and takes its page's next push. A session holding a confirmed edit at
+    /// its end that the file lacks merges the new link with it once the
+    /// report has held past the corroboration window, and its flush writes
+    /// both: the session and the file hold the new link and the edit, and
+    /// the session is not in conflict.
+    #[tokio::test]
+    async fn a_note_with_a_live_session_is_rewritten_under_its_key_and_the_session_takes_it() {
+        use crate::self_writes::SelfWriteOrigin;
+        let modified = |path: &str| {
+            WatchEvent::file(WatchKind::Modified, path, WorkspaceGeneration::default())
+        };
+        let move_a = r#"{"from":"a.md","to":"shelf/a.md"}"#;
+        let outcome = json!({
+            "renamed": [["a.md", "shelf/a.md"]],
+            "rewritten": ["index.md"],
+            "conflicts": [],
+        });
+
+        let clean = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+            workspace.index_file("index.md").unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (page, mut frames, _) = attach_page(&state, "index.md", "w-page").await;
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let _published =
+                chan_workspace::judged_publish_hooks::set(&workspace.root().join("index.md"), {
+                    let (state, seen) = (Arc::clone(&state), Arc::clone(&seen));
+                    move || {
+                        let gate = &state.gate;
+                        *seen.lock().unwrap() = Some((
+                            gate.test_users("index.md"),
+                            gate.test_keys_in_use(),
+                            gate.fences().is_empty(),
+                            gate.test_tree_free(),
+                            state.self_writes.origin("index.md"),
+                        ));
+                    }
+                });
+            let (status, answer) = http(&state, "POST", "/api/move", move_a).await;
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            let before = (
+                read("index.md"),
+                page.session().http_read_view().content,
+                update_clients(&mut frames),
+            );
+            advance_mtime(root.path(), "index.md");
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, modified("index.md"))
+                .await;
+            let view = page.session().http_read_view();
+            let after = (
+                view.content,
+                update_clients(&mut frames),
+                page.session().is_removed(),
+                view.disk_conflicted,
+                push_at_end(&page, &workspace, "Z").await,
+            );
+            let published = seen.lock().unwrap().take();
+            (status, answer, published, before, after)
+        };
+
+        let typed = {
+            let (_cfg, root, state) = noting_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            workspace
+                .write_text("index.md", "see [a](a.md)\ntwo\nthree\n")
+                .unwrap();
+            workspace.index_file("index.md").unwrap();
+            workspace.create_dir("shelf").unwrap();
+            let (page, _frames, _) = attach_page(&state, "index.md", "w-page").await;
+            let pushed = push_at_end(&page, &workspace, "Z").await;
+            let (status, answer) = http(&state, "POST", "/api/move", move_a).await;
+            let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+            let rewritten = read("index.md");
+            advance_mtime(root.path(), "index.md");
+            state
+                .doc_sessions
+                .reconcile_event(&workspace, modified("index.md"))
+                .await;
+            past_the_corroboration_window(&state).await;
+            let flushed = flush_session(page.session(), &workspace, &state.self_writes).await;
+            let view = page.session().http_read_view();
+            (
+                pushed,
+                status,
+                answer,
+                rewritten,
+                flushed,
+                view.content,
+                read("index.md"),
+                view.disk_conflicted,
+            )
+        };
+
+        assert_eq!(
+            (clean, typed),
+            (
+                (
+                    StatusCode::OK,
+                    outcome.clone(),
+                    Some((1, 1, true, false, SelfWriteOrigin::Windowless)),
+                    (
+                        Some("see [a](shelf/a.md)\n".to_owned()),
+                        "see [a](a.md)\n".to_owned(),
+                        Vec::<String>::new(),
+                    ),
+                    (
+                        "see [a](shelf/a.md)\n".to_owned(),
+                        vec!["$disk".to_owned()],
+                        false,
+                        false,
+                        "Ok(())".to_owned(),
+                    ),
+                ),
+                (
+                    "Ok(())".to_owned(),
+                    StatusCode::OK,
+                    outcome,
+                    Some("see [a](shelf/a.md)\ntwo\nthree\n".to_owned()),
+                    true,
+                    "see [a](shelf/a.md)\ntwo\nthree\nZ".to_owned(),
+                    Some("see [a](shelf/a.md)\ntwo\nthree\nZ".to_owned()),
+                    false,
+                ),
+            ),
+            "((the status, the answer, (the holders and waiters of index.md's key, the keys in \
+             use, no fence raised, the tree free, the note of index.md) at index.md's \
+             publication, (index.md, the session's text, the clients of the updates its page \
+             heard) before the report, (the session's text, the clients of the updates its page \
+             heard, the session removed, in conflict, its next push) after it) of a session with \
+             nothing unwritten, (the page's push, the status, the answer, index.md once \
+             answered, the flush wrote, the session's text, index.md, in conflict) of a session \
+             with a confirmed edit unwritten)"
+        );
+    }
+
+    /// A move whose request left goes on with its link rewrite to its end:
+    /// with the rewrite held at the note that links to the moved file, the
+    /// request is dropped. Let go, the rewrite reaches the moved file with
+    /// that note naming the new path and noted with no window, and nothing
+    /// held; let go again, the moved file comes to name its link's target
+    /// from its new folder, and the gate comes to hold nothing.
+    #[tokio::test]
+    async fn a_moves_rewrite_whose_request_left_goes_on_to_its_end() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (at_index, release_index) =
+            super::move_rewrite_hold::hold(workspace.root(), "index.md");
+        let (at_moved, release_moved) =
+            super::move_rewrite_hold::hold(workspace.root(), "shelf/a.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("index.md", at_index).await;
+        moving.abort();
+        let _ = moving.await;
+        release_index.send(()).unwrap();
+        at_rewrite_of("shelf/a.md", at_moved).await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        let at_moved_file = (
+            read("index.md"),
+            state.self_writes.origin("index.md"),
+            gate_held(&state),
+        );
+        release_moved.send(()).unwrap();
+        until("shelf/a.md names keep.md from its new folder", || {
+            read("shelf/a.md").as_deref() == Some("see [keep](../keep.md)\n")
+        })
+        .await;
+        until("the gate holds nothing", || {
+            gate_held(&state) == (0, true, true)
+        })
+        .await;
+        assert_eq!(
+            at_moved_file,
+            (
+                Some("see [a](shelf/a.md)\n".to_owned()),
+                SelfWriteOrigin::Windowless,
+                (0, true, true),
+            ),
+            "(index.md, its note, what the gate holds) with the rewrite at shelf/a.md, the \
+             request gone"
+        );
+    }
+
+    /// A close of the editors found at a note ends the move's link rewrite:
+    /// with the rewrite held at the second note and a freeze begun there, the
+    /// move answers 200 with the first note rewritten and that note and every
+    /// note after it in `conflicts`, in the order listed. That note keeps its
+    /// old link and is not noted, the gate counted one admission attempt from
+    /// the freeze on, that note's own, and nothing is held.
+    #[tokio::test]
+    async fn a_close_of_the_editors_found_at_a_note_ends_the_moves_rewrite() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        for note in ["index.md", "second.md"] {
+            workspace.write_text(note, "see [a](a.md)\n").unwrap();
+            workspace.index_file(note).unwrap();
+        }
+        workspace.create_dir("shelf").unwrap();
+        let (at, release) = super::move_rewrite_hold::hold(workspace.root(), "second.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("second.md", at).await;
+        let before = state.gate.test_attempts();
+        let freeze = crate::routes::metadata::EditorFreeze::new(&state);
+        release.send(()).unwrap();
+        let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its rewrite lets go")
+            .unwrap();
+        assert_eq!(
+            (
+                status,
+                answer,
+                std::fs::read_to_string(root.path().join("second.md")).ok(),
+                state.self_writes.origin("second.md"),
+                state.gate.test_attempts() - before,
+                gate_held(&state),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": ["index.md"],
+                    "conflicts": ["second.md", "shelf/a.md"],
+                }),
+                Some("see [a](a.md)\n".to_owned()),
+                SelfWriteOrigin::Unnoted,
+                1,
+                (0, true, true),
+            ),
+            "(the status, the answer, second.md, its note, admission attempts from the freeze \
+             on, what the gate holds)"
+        );
+        drop(freeze);
+    }
+
+    /// A close of the editors found at the first note of a move's link
+    /// rewrite leaves every note unvisited and lists them in the order listed:
+    /// with the rewrite held at the first note and a freeze begun there, the
+    /// move answers 200 with nothing rewritten and every note in `conflicts`,
+    /// in order. Both notes that link to the moved file keep their old link,
+    /// the gate counted one admission attempt from the freeze on, the first
+    /// note's own, and nothing is held.
+    #[tokio::test]
+    async fn a_close_of_the_editors_found_at_the_first_note_lists_every_note_in_order() {
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        for note in ["index.md", "second.md"] {
+            workspace.write_text(note, "see [a](a.md)\n").unwrap();
+            workspace.index_file(note).unwrap();
+        }
+        workspace.create_dir("shelf").unwrap();
+        let (at, release) = super::move_rewrite_hold::hold(workspace.root(), "index.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("index.md", at).await;
+        let before = state.gate.test_attempts();
+        let freeze = crate::routes::metadata::EditorFreeze::new(&state);
+        release.send(()).unwrap();
+        let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its rewrite lets go")
+            .unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                status,
+                answer,
+                [read("index.md"), read("second.md")],
+                state.gate.test_attempts() - before,
+                gate_held(&state),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": [],
+                    "conflicts": ["index.md", "second.md", "shelf/a.md"],
+                }),
+                [
+                    Some("see [a](a.md)\n".to_owned()),
+                    Some("see [a](a.md)\n".to_owned()),
+                ],
+                1,
+                (0, true, true),
+            ),
+            "(the status, the answer, (index.md, second.md), admission attempts from the freeze \
+             on, what the gate holds)"
+        );
+        drop(freeze);
+    }
+
+    /// A gate closed while a move's link rewrite runs, as a reset or an import
+    /// closes it, admits none of the notes left: with the rewrite held at the
+    /// first note and the gate closed there, the move answers 200 with nothing
+    /// rewritten and both notes in `conflicts`, in the order listed. Both keep
+    /// what they held, the first note is not noted, the gate counted no
+    /// admission attempt from its close on, and nothing is held.
+    #[tokio::test]
+    async fn a_closed_gate_admits_no_note_of_a_moves_rewrite() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("keep.md", "kept\n").unwrap();
+        workspace
+            .write_text("a.md", "see [keep](keep.md)\n")
+            .unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (at, release) = super::move_rewrite_hold::hold(workspace.root(), "index.md");
+        let moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        at_rewrite_of("index.md", at).await;
+        let before = state.gate.test_attempts();
+        state.gate.test_close();
+        release.send(()).unwrap();
+        let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
+            .await
+            .expect("the move is answered once its rewrite lets go")
+            .unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                status,
+                answer,
+                [read("index.md"), read("shelf/a.md")],
+                state.self_writes.origin("index.md"),
+                state.gate.test_attempts() - before,
+                gate_held(&state),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": [],
+                    "conflicts": ["index.md", "shelf/a.md"],
+                }),
+                [
+                    Some("see [a](a.md)\n".to_owned()),
+                    Some("see [keep](keep.md)\n".to_owned()),
+                ],
+                SelfWriteOrigin::Unnoted,
+                0,
+                (0, true, true),
+            ),
+            "(the status, the answer, (index.md, shelf/a.md), the note of index.md, admission \
+             attempts from the gate's close on, what the gate holds)"
+        );
+    }
+
+    /// A transfer whose later item is refused at its rename answers that
+    /// refusal, also where a job of its link rewrite does not return: the
+    /// first item is renamed and its rewrite's first note panics at its
+    /// publication, the second item's source is written once the seal is
+    /// done, and the answer is 409 `path_changed` naming the second item's
+    /// two ends and saying the items before it were moved, not the failed
+    /// task. The first item is at its destination and the rename log maps it,
+    /// the second stays where it was holding the other program's write, the
+    /// note keeps its old link, and nothing is held.
+    #[tokio::test]
+    async fn a_transfers_refused_rename_outranks_a_lost_job_of_its_link_rewrite() {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("b.md", "b\n").unwrap();
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let at = root.path().to_path_buf();
+        super::move_rename_hold::set(
+            workspace.root(),
+            "b.md",
+            Box::new(move || {
+                std::fs::write(at.join("b.md"), "theirs\n").unwrap();
+                advance_mtime(&at, "b.md");
+            }),
+        );
+        let _rewrite =
+            chan_workspace::judged_publish_hooks::set(&workspace.root().join("index.md"), || {
+                panic!("the publication of a move's rewritten note unwinds")
+            });
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/fs/transfer",
+            r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"shelf"}"#,
+        )
+        .await;
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        assert_eq!(
+            (
+                status,
+                answer,
+                [
+                    read("shelf/a.md"),
+                    read("b.md"),
+                    read("shelf/b.md"),
+                    read("index.md"),
+                ],
+                recorded_renames(&workspace),
+                gate_held(&state),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "the items before b.md were moved; b.md, or the folder that holds \
+                              shelf/b.md, changed on disk after the move was prepared, so b.md \
+                              was not moved to shelf/b.md",
+                    "code": "path_changed",
+                    "paths": ["b.md", "shelf/b.md"],
+                }),
+                [
+                    Some("a\n".to_owned()),
+                    Some("theirs\n".to_owned()),
+                    None,
+                    Some("see [a](a.md)\n".to_owned()),
+                ],
+                renames(&[("a.md", "shelf/a.md")]),
+                (0, true, true),
+            ),
+            "(the status, the answer, (shelf/a.md, b.md, shelf/b.md, index.md), the rename log, \
+             what the gate holds)"
+        );
+    }
+
+    /// A rewrite that may have landed keeps its note: the sync of the note's
+    /// folder after its rewrite fails, the move answers the note in
+    /// `conflicts`, the note holds its new link, and it is noted with no
+    /// window.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewrite_that_may_have_landed_keeps_its_note() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace
+            .write_text("notes/index.md", "see [a](../a.md)\n")
+            .unwrap();
+        workspace.index_file("notes/index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let _fault = chan_workspace::fs_ops::published_dir_sync_faults::fail_next(
+            &root.path().join("notes"),
+        )
+        .unwrap();
+        let (status, answer) = http(
+            &state,
+            "POST",
+            "/api/move",
+            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                answer,
+                std::fs::read_to_string(root.path().join("notes/index.md")).ok(),
+                state.self_writes.origin("notes/index.md"),
+            ),
+            (
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": [],
+                    "conflicts": ["notes/index.md"],
+                }),
+                Some("see [a](../shelf/a.md)\n".to_owned()),
+                SelfWriteOrigin::Windowless,
+            ),
+            "(the status, the answer, notes/index.md, its note)"
         );
     }
 }
