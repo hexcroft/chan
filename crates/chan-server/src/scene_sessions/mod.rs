@@ -278,9 +278,10 @@ struct SceneState {
     /// keeps the state the move's removed mark replaced for the settle to put
     /// back where the rename failed, as a document session's `move_state`
     /// does. A delete holds it by the same flag alone, from its hold of the
-    /// session ([`SceneRegistry::hold_delete`]) to its settle or its drop. A
-    /// push meanwhile is refused `moving`, not `removed`. Only the token that
-    /// set the hold takes it back ([`Leaving`]).
+    /// session ([`SceneRegistry::hold_delete`]), or, for a folder on the
+    /// trash's device, from its flags before its removal, to its settle or its
+    /// drop. A push meanwhile is refused `moving`, not `removed`. Only the
+    /// token that set the hold takes it back ([`Leaving`]).
     move_state: Option<MoveState>,
     /// The owner given to the last hold of the session, a move's or a
     /// delete's: each preparation gives the next
@@ -299,9 +300,10 @@ struct SceneState {
 /// set it ([`Leaving`]), whose `owner` it names.
 #[derive(Debug)]
 enum MoveState {
-    /// A move prepared the session ([`SceneRegistry::prepare_for_move`]), or
-    /// a delete holds it ([`SceneRegistry::hold_delete`]): a push is refused
-    /// `moving`, and nothing else of the session differs.
+    /// A move or a folder's delete prepared the session
+    /// ([`SceneRegistry::prepare_for_move`]), or a delete holds it
+    /// ([`SceneRegistry::hold_delete`]): a push is refused `moving`, and
+    /// nothing else of the session differs.
     Flagged { owner: u64 },
     /// The move wrote the session and holds it as removed
     /// ([`SceneRegistry::write_for_move`]); `left` is the state its mark
@@ -3290,7 +3292,10 @@ impl SceneRegistry {
     /// the flag is refused at its look. A session another move or a delete
     /// holds is [`Refused::Busy`], its hold left as it is. Nothing but the
     /// token outlives the answer. A delete's hold of the session sets this
-    /// same flag ([`Self::hold_delete`]).
+    /// same flag ([`Self::hold_delete`]), and the delete of a folder on the
+    /// trash's device flags each drawing under the folder by this
+    /// preparation, before its removal, for its hold of them once the folder
+    /// has gone ([`Self::hold_flagged`]).
     ///
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
@@ -3342,6 +3347,44 @@ impl SceneRegistry {
                 continue;
             };
             let cover = self.covering(held, path).map_err(Refused::Failed)?;
+            let io = leaving.session.lock_io(cover).await;
+            hold.held.push((leaving, io));
+        }
+        Ok(hold)
+    }
+
+    /// Hold the drawings `flagged`, each flagged by a token of the caller's
+    /// own ([`Self::prepare_for_move`]), for a delete of their files that
+    /// settles them: in the order given, each session's io lock under a share
+    /// of `held`. The answer is the hold [`Self::hold_delete`] answers in
+    /// every respect: dropped unsettled it takes every flag back and lets
+    /// every io lock go, and [`DeleteHold::retire_removed`] settles it. So a
+    /// folder's delete keeps each drawing's flag from before its removal to
+    /// the settle, the flag going only once the session's state says where
+    /// its file went.
+    ///
+    /// A token whose path `held` does not cover is the error, before any io
+    /// lock is taken, with every token dropped and so every flag taken back.
+    pub(crate) async fn hold_flagged(
+        &self,
+        flagged: Vec<Leaving>,
+        held: &Lease,
+    ) -> Result<DeleteHold, ChanError> {
+        let covered: Result<Vec<Lease>, ChanError> = flagged
+            .iter()
+            .map(|leaving| self.covering(held, leaving.path()))
+            .collect();
+        let covers = match covered {
+            Ok(covers) => covers,
+            Err(error) => {
+                drop(flagged);
+                return Err(error);
+            }
+        };
+        let mut hold = DeleteHold {
+            held: Vec::with_capacity(flagged.len()),
+        };
+        for (leaving, cover) in flagged.into_iter().zip(covers) {
             let io = leaving.session.lock_io(cover).await;
             hold.held.push((leaving, io));
         }
@@ -3773,7 +3816,8 @@ pub(crate) struct MoveIo {
 /// its drop take the state lock alone and send on unbounded channels, so
 /// either may run on any thread, a runtime's or not. A delete's hold of a
 /// drawing is such a token too, its flag never turned into a mark, beside
-/// the drawing's io lock ([`DeleteHold`]).
+/// the drawing's io lock ([`DeleteHold`]), and so is a folder's delete's flag
+/// from before its removal ([`SceneRegistry::hold_flagged`]).
 ///
 /// Dropped unsettled (a move refused, a move's job that never ran, or
 /// panicked), it takes its hold back: the session is as it was, and the
@@ -3838,7 +3882,8 @@ impl Drop for Leaving {
 }
 
 /// A delete's hold on the live drawings at or under its path
-/// ([`SceneRegistry::hold_delete`]): each one's flag, as a move's preparation
+/// ([`SceneRegistry::hold_delete`], or [`SceneRegistry::hold_flagged`] from
+/// flags the delete set before): each one's flag, as a move's preparation
 /// sets it, and its io lock under a share of the delete's lease, in the order
 /// they were taken. Flagged, a session refuses a canvas's push `moving`, and
 /// the flusher's tick, the reaper and a reconcile leave it as they leave one
@@ -11073,6 +11118,153 @@ mod tests {
                  its io lock free) once dropped, its next push, (a hold meeting another token's \
                  flag refused busy, the first drawing's hold, the other flag standing), (a hold \
                  under a lease that misses a path refused failed, the holds))"
+            );
+        }
+
+        /// A delete's hold of drawings its caller flagged
+        /// ([`SceneRegistry::hold_flagged`]) is the hold [`hold_delete`]
+        /// answers. While it lives each drawing refuses a push `moving`.
+        /// Settled, a clean drawing is removed, its canvas told `removed`
+        /// once and its record gone, and one with an element its file lacks
+        /// is in the conflict over the removal with its element and a stored
+        /// record, its canvas told nothing. Dropped unsettled, it leaves each
+        /// drawing as it was, its flag gone, its io lock free and its next
+        /// push taken. Under a lease that does not cover a token's path it is
+        /// refused, every token dropped, and each drawing takes its next push.
+        ///
+        /// [`hold_delete`]: SceneRegistry::hold_delete
+        #[tokio::test]
+        async fn a_hold_of_flagged_drawings_settles_them_or_takes_their_flags_back() {
+            let paths = ["a.excalidraw", "b.excalidraw"];
+            let seed = body(json!([]));
+            let flag = |fx: &Fixture, lease: &Lease| -> Vec<Leaving> {
+                paths
+                    .iter()
+                    .map(|path| {
+                        fx.registry
+                            .prepare_for_move(path, lease)
+                            .expect("the flag is set")
+                            .expect("a live drawing is at the path")
+                    })
+                    .collect()
+            };
+            let settled = {
+                let fx = fixture(&paths.map(|path| (path, seed.as_str())));
+                let (clean, mut clean_frames) = attach(&fx, paths[0], "w1").await;
+                let (drawn, mut drawn_frames) = attach(&fx, paths[1], "w2").await;
+                assert_eq!(
+                    push(&drawn, "drawn"),
+                    "Ok(())",
+                    "fixture: a confirmed element"
+                );
+                drain(&mut clean_frames);
+                drain(&mut drawn_frames);
+                let lease = own_delete(&fx, &paths).await;
+                let hold = bounded(fx.registry.hold_flagged(flag(&fx, &lease), &lease))
+                    .await
+                    .expect("the hold is taken");
+                let held = [&clean, &drawn].map(|canvas| push(canvas, "late"));
+                let answer = format!("{:?}", bounded(hold.retire_removed(&fx.workspace)).await);
+                let mut after = Vec::new();
+                for ((canvas, frames), path) in
+                    [(&clean, &mut clean_frames), (&drawn, &mut drawn_frames)]
+                        .into_iter()
+                        .zip(paths)
+                {
+                    let session = canvas.session();
+                    after.push((
+                        image_of(session).2,
+                        in_removal_conflict(session),
+                        record_on_disk(&fx, path, "drawn"),
+                        kinds(frames),
+                        hold_of(session),
+                        session.test_io_lock().try_lock().is_ok(),
+                    ));
+                }
+                (held, answer, after)
+            };
+            let dropped = {
+                let fx = fixture(&paths.map(|path| (path, seed.as_str())));
+                let (first, mut frames) = attach(&fx, paths[0], "w1").await;
+                let (_second, _second_frames) = attach(&fx, paths[1], "w2").await;
+                drain(&mut frames);
+                let before = image_of(first.session());
+                let lease = own_delete(&fx, &paths).await;
+                let hold = bounded(fx.registry.hold_flagged(flag(&fx, &lease), &lease))
+                    .await
+                    .expect("the hold is taken");
+                let held = push(&first, "late");
+                drop(hold);
+                let io_free = first.session().test_io_lock().try_lock().is_ok();
+                (
+                    held,
+                    hold_of(first.session()),
+                    image_of(first.session()) == before,
+                    kinds(&mut frames),
+                    io_free,
+                    push(&first, "next"),
+                )
+            };
+            let refused = {
+                let fx = fixture(&paths.map(|path| (path, seed.as_str())));
+                let (first, _first_frames) = attach(&fx, paths[0], "w1").await;
+                let (second, _second_frames) = attach(&fx, paths[1], "w2").await;
+                let lease = own_delete(&fx, &paths).await;
+                let flagged = flag(&fx, &lease);
+                drop(lease);
+                let narrow = own_delete(&fx, &paths[..1]).await;
+                let failed = bounded(fx.registry.hold_flagged(flagged, &narrow))
+                    .await
+                    .is_err();
+                (
+                    failed,
+                    [hold_of(first.session()), hold_of(second.session())],
+                    [push(&first, "next"), push(&second, "next")],
+                )
+            };
+            let left = |state, conflict, record: &str, heard: &[&str]| {
+                (
+                    state,
+                    conflict,
+                    record.to_string(),
+                    heard
+                        .iter()
+                        .map(|kind| kind.to_string())
+                        .collect::<Vec<_>>(),
+                    "None".to_string(),
+                    true,
+                )
+            };
+            assert_eq!(
+                (settled, dropped, refused),
+                (
+                    (
+                        ["Err(Moving)".to_string(), "Err(Moving)".to_string()],
+                        "Ok(())".to_string(),
+                        vec![
+                            left("removed", false, "missing", &["removed"]),
+                            left("conflicted", true, "conflicted drawn", &[]),
+                        ]
+                    ),
+                    (
+                        "Err(Moving)".to_string(),
+                        "None".to_string(),
+                        true,
+                        Vec::<String>::new(),
+                        true,
+                        "Ok(())".to_string()
+                    ),
+                    (
+                        true,
+                        ["None".to_string(), "None".to_string()],
+                        ["Ok(())".to_string(), "Ok(())".to_string()]
+                    ),
+                ),
+                "((a push while held per drawing, the settle's answer, per drawing (its state, in \
+                 the conflict over the removal, its record, its canvas's frames, its hold, its io \
+                 lock free) once settled), (a push while held, the hold, the drawing as before, \
+                 its canvas's frames, its io lock free, its next push) once dropped, (refused \
+                 under a lease that misses a path, the holds, the next pushes))"
             );
         }
     }

@@ -300,8 +300,9 @@ impl<C: OwnedFences> Mutation<C> {
 /// had, and its owner, the claim's ([`OwnedFences`]), re-enters, with the
 /// tree shared ([`Self::reenter`]) or exclusive ([`Self::reenter_exclusive`]).
 ///
-/// A workspace copy and a move are the mutations that turn: a copy re-enters
-/// shared to publish, and a move re-enters with the tree exclusive for its
+/// A workspace copy, a move and the delete of a folder on the trash's device
+/// are the mutations that turn: a copy re-enters shared to publish, and a
+/// move and a folder's delete re-enter with the tree exclusive for their
 /// renames. A sealed key no fence covers, a path held by its exact key alone
 /// (a copy's destination folder, the root's key for a copy into the root),
 /// is held by nobody in the fenced state: any admission may take it and let

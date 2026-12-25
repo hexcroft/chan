@@ -51,7 +51,9 @@
 //! ([`MoveIo`]), and from there to its settle its fences refuse a reconcile
 //! of the path at its admission, the session marked removed meanwhile. The
 //! move's hold on the session, its flag from its preparation and then its
-//! mark, is a token held apart from the lock ([`Leaving`]).
+//! mark, is a token held apart from the lock ([`Leaving`]). The delete of a
+//! folder on the trash's device holds each session under the folder by the
+//! same flag, from before its removal to its settle, and never marks one.
 //!
 //! Every write and removal of a session's pair in the editor-session store
 //! (its recovery record and the journal beside it) runs under the session's
@@ -3192,14 +3194,17 @@ struct DocState {
     /// What a move of the file holds of the session ([`MoveState`]), from the
     /// move's preparation of the session to its settle: its flag, then, from
     /// the move's write, its mark, which keeps the state the move's removed
-    /// mark replaced for the settle to put back where the rename failed. A
-    /// push meanwhile is refused `moving`, not `removed`, so its page dials
-    /// again and meets the settled session rather than take its file for
-    /// gone. Only the token that set the hold takes it back ([`Leaving`]).
+    /// mark replaced for the settle to put back where the rename failed; or
+    /// what the delete of a folder on the trash's device holds of it, its
+    /// flag alone, from the delete's flags to its settle. A push meanwhile is
+    /// refused `moving`, not `removed`, so its page dials again and meets the
+    /// settled session rather than take its file for gone. Only the token
+    /// that set the hold takes it back ([`Leaving`]).
     move_state: Option<MoveState>,
-    /// The owner given to the last move's hold of the session: each
-    /// preparation gives the next ([`DocRegistry::prepare_for_move`]), so no
-    /// two tokens of one session own its hold.
+    /// The owner given to the last hold of the session, a move's or a
+    /// folder's delete's: each preparation gives the next
+    /// ([`DocRegistry::prepare_for_move`]), so no two tokens of one session
+    /// own its hold.
     last_move_owner: u64,
     /// Whether the record slot holds an outstanding intent ([`SlotIntent`]),
     /// as the slot's last holder left it: written under the slot and this
@@ -3269,11 +3274,13 @@ impl OwedLookTries {
 /// What a move of a session's file holds of the session
 /// ([`DocState::move_state`]): set by the move's preparation and its write,
 /// and taken back by the token that set it ([`Leaving`]), whose `owner` it
-/// names.
+/// names. The delete of a folder on the trash's device sets the flag alone
+/// on each session under the folder, by the same preparation.
 #[derive(Debug)]
 enum MoveState {
-    /// The move prepared the session ([`DocRegistry::prepare_for_move`]): a
-    /// push is refused `moving`, and nothing else of the session differs.
+    /// The move, or a folder's delete, prepared the session
+    /// ([`DocRegistry::prepare_for_move`]): a push is refused `moving`, and
+    /// nothing else of the session differs.
     Flagged { owner: u64 },
     /// The move wrote the session and holds it as removed
     /// ([`DocRegistry::write_for_move`]); `left` is the state its mark
@@ -3296,8 +3303,8 @@ impl DocState {
         self.protected && matches!(self.session_state, SessionState::Conflicted(_))
     }
 
-    /// Whether a move holds the session, by its flag or by its mark
-    /// ([`MoveState`]).
+    /// Whether a move holds the session, by its flag or by its mark, or a
+    /// folder's delete by its flag ([`MoveState`]).
     fn held_by_move(&self) -> bool {
         self.move_state.is_some()
     }
@@ -3483,13 +3490,14 @@ pub enum AttachError {
     /// attach meets at its start is refused before any settlement as a
     /// [`Self::Task`] failure, "document is not ready", as is a slot whose
     /// repair at arrival fails, "document history repair failed":
-    /// `attach-failed` on both transports. A session a move holds is
-    /// [`Self::Busy`] to every attach.
+    /// `attach-failed` on both transports. A session a move or a folder's
+    /// delete holds is [`Self::Busy`] to every attach.
     #[error("doc session read task failed: {0}")]
     Unsettled(&'static str),
     /// The path gate did not admit the attach in time ([`Busy`]), or a move
-    /// holds the session at the path, by its flag or its mark: a socket hears
-    /// `path-busy` and dials again, the sync route answers 503 `path_busy`.
+    /// holds the session at the path, by its flag or its mark, or a folder's
+    /// delete by its flag: a socket hears `path-busy` and dials again, the
+    /// sync route answers 503 `path_busy`.
     #[error("path busy")]
     Busy,
     /// The document's recovery record would not fit its budget, so the
@@ -3543,7 +3551,12 @@ pub enum PushError {
     /// again. A dial made while the move's fences stand hears `path-busy`
     /// at its admission's deadline, and one made once the move has ended
     /// meets the session as the move left it, the same session at the path
-    /// where the rename failed and a removed one where the file went.
+    /// where the rename failed and a removed one where the file went. The
+    /// delete of a folder on the trash's device holds each session under the
+    /// folder the same way, by its flag, from before its removal to its
+    /// settle: a dial made once it has ended meets the session it left,
+    /// removed, in the conflict over the removal, or as it was where nothing
+    /// was removed.
     #[error("the file is being moved; the edit was not applied and is sent again later")]
     Moving,
     /// The push was not recorded in the editor-session store by its deadline,
@@ -9428,9 +9441,10 @@ impl DocSession {
         matches!(self.lock_state().session_state, SessionState::Removed)
     }
 
-    /// Whether a move holds this session ([`MoveState`]), read under the
-    /// state lock: a reconcile then leaves it as it is, its fold owed
-    /// (`fold_owed`) for the flusher's tick once the hold has ended.
+    /// Whether a move or a folder's delete holds this session
+    /// ([`MoveState`]), read under the state lock: a reconcile then leaves it
+    /// as it is, its fold owed (`fold_owed`) for the flusher's tick once the
+    /// hold has ended.
     fn owes_fold_while_held(&self) -> bool {
         let mut st = self.lock_state();
         let held = st.held_by_move();
@@ -9921,7 +9935,7 @@ impl DocAttachHandle {
     /// refused before the version is read: an equal number of two objects
     /// is a coincidence, not a base. So is every push into a session in the
     /// removed state ([`PushError::Removed`]), and every push while a move
-    /// holds the session ([`PushError::Moving`]).
+    /// or a folder's delete holds the session ([`PushError::Moving`]).
     ///
     /// The first argument is what `AppState::try_workspace` answered for
     /// this push: a cell held by a reset or an import refuses it as
@@ -9934,8 +9948,9 @@ impl DocAttachHandle {
     /// first polled, in this order:
     ///
     /// 1. The reserved client ids, then, under the state lock alone, a
-    ///    close, a freeze, another object, a move's hold and the removed
-    ///    state, each refused by its own reason before any wait.
+    ///    close, a freeze, another object, the hold of a move or of a
+    ///    folder's delete and the removed state, each refused by its own
+    ///    reason before any wait.
     /// 2. The record slot, awaited until the deadline; then the checks of 1
     ///    again under the slot, and the deadline: one that has passed refuses
     ///    the push [`PushError::NotRecorded`] before any I/O, the repair's
@@ -10242,9 +10257,9 @@ impl DocAttachHandle {
     }
 
     /// What refuses a push into the session as `st` holds it, in this order:
-    /// a close, the registry's freeze, another session object, a move's hold
-    /// (its flag or its mark) and the removed state. Read under the state
-    /// lock.
+    /// a close, the registry's freeze, another session object, the hold of a
+    /// move (its flag or its mark) or of a folder's delete (its flag) and the
+    /// removed state. Read under the state lock.
     fn refusal(&self, st: &DocState, epoch: Option<&str>) -> Option<PushError> {
         if let Some(reason) = self.terminal.refusal() {
             return Some(reason);
@@ -10260,10 +10275,10 @@ impl DocAttachHandle {
         {
             return Some(PushError::WrongEpoch);
         }
-        // A move holds the session: the page dials again, and its attach
-        // hears `path-busy` at its deadline while the move's fences stand
-        // and meets the session the move left once it has ended. A session
-        // removed before the move flagged it is held all the same.
+        // A move or a folder's delete holds the session: the page dials
+        // again, and its attach hears `path-busy` at its deadline while their
+        // fences stand and meets the session they left once they have ended.
+        // A session removed before its flag was set is held all the same.
         if st.held_by_move() {
             return Some(PushError::Moving);
         }
@@ -12736,12 +12751,13 @@ impl DocRegistry {
                 .admit_pinned(Op::Attach, path, request.admit_by)
                 .await
                 .map_err(|Busy| AttachError::Busy)?;
-            // A move holds the session: the page dials again and meets the
-            // session the move leaves. From here to its registration the
-            // attach holds the path's key, under which alone a move's hold is
-            // set, so no later look of the attach meets one. A hold outlives
-            // the move's keys, and from the move's seal to its settle the
-            // move's fence refuses a second attach at its admission.
+            // A move or a folder's delete holds the session: the page dials
+            // again and meets the session it leaves. From here to its
+            // registration the attach holds the path's key, under which alone
+            // such a hold is set, so no later look of the attach meets one. A
+            // hold outlives the keys of whoever set it, and from a move's
+            // seal, or a folder's delete's turn, to its settle its fence
+            // refuses a second attach at its admission.
             if self
                 .get(path)
                 .is_some_and(|session| session.lock_state().held_by_move())
@@ -13113,11 +13129,11 @@ impl DocRegistry {
     /// The sweep never waits for a path: a session that owes work is tried
     /// at the path gate without waiting ([`PathGate::try_admit`]), and one
     /// whose path is busy is left as it is for the next tick, as is one a
-    /// move holds ([`MoveState`]). What it owes stays in its state, which
-    /// only the work itself clears: its text's change (`dirty_since`) or the
-    /// flush asked for (`flush_now`), the record step owed
-    /// (`recovery_pending`, a look owed among it as `look_owed`), and the
-    /// intent its slot holds (`intent_outstanding`).
+    /// move or a folder's delete holds ([`MoveState`]). What it owes stays in
+    /// its state, which only the work itself clears: its text's change
+    /// (`dirty_since`) or the flush asked for (`flush_now`), the record step
+    /// owed (`recovery_pending`, a look owed among it as `look_owed`), and
+    /// the intent its slot holds (`intent_outstanding`).
     pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
         path_gate::entry(self.flush_due(workspace, self_writes)).await;
     }
@@ -13143,8 +13159,8 @@ impl DocRegistry {
             let Some(cover) = self.gate.try_admit(Op::Flush, &session.path) else {
                 continue;
             };
-            // A move holds the session: what it owes stays in its state for a
-            // tick once the hold has ended.
+            // A move or a folder's delete holds the session: what it owes
+            // stays in its state for a tick once the hold has ended.
             if session.lock_state().held_by_move() {
                 continue;
             }
@@ -13187,8 +13203,8 @@ impl DocRegistry {
     /// failed), and one whose slot is not absent and settled with nothing
     /// owed ([`RecordSlot::reapable`]): a closed session writes no record,
     /// and the one it would leave would bring back text the person chose
-    /// against. So is one a move holds ([`MoveState`]), whose token takes its
-    /// hold back from the session it set it on.
+    /// against. So is one a move or a folder's delete holds ([`MoveState`]),
+    /// whose token takes its hold back from the session it set it on.
     pub fn reap_pass(&self) {
         path_gate::entry_now(|| self.reap_detached());
     }
@@ -13635,7 +13651,10 @@ impl DocRegistry {
     /// The answer is the flag's token ([`Leaving`]), which the move's write
     /// turns into its mark ([`Self::write_for_move`]) and its settle or its
     /// drop takes back; none where no live session is at `path`, or where it
-    /// is closed by the time the slot is had.
+    /// is closed by the time the slot is had. The delete of a folder on the
+    /// trash's device flags each session under the folder by it too, and
+    /// never writes or marks one: its token goes once the delete has settled
+    /// the session.
     ///
     /// Under the move's lease, the slot's one holder is a push in flight, or
     /// the job of one that gave up waiting for it: the preparation waits for
@@ -13643,10 +13662,10 @@ impl DocRegistry {
     /// and one that takes the slot after the flag is refused at its look under
     /// the slot. The wait ends at `by`, the move's one deadline for its batch:
     /// a slot not had by then is [`Refused::Busy`], with nothing set, as is a
-    /// session another move holds, its hold left as it is. The preparation
-    /// reads and changes nothing of the slot, so it takes the slot's lock
-    /// alone, never a step's hold on it ([`SlotHeld`]), and lets go of the
-    /// slot and the state lock before it answers.
+    /// session another move or a delete holds, its hold left as it is. The
+    /// preparation reads and changes nothing of the slot, so it takes the
+    /// slot's lock alone, never a step's hold on it ([`SlotHeld`]), and lets
+    /// go of the slot and the state lock before it answers.
     ///
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
@@ -13941,9 +13960,9 @@ impl DocRegistry {
     /// (`fold_owed`), which the flusher's next tick reconciles again
     /// ([`Self::reconcile_pending`]).
     ///
-    /// A session a move holds ([`MoveState`]) is not reconciled once
-    /// admitted: its fold stays owed the same way, for a tick once the hold
-    /// has ended.
+    /// A session a move or a folder's delete holds ([`MoveState`]) is not
+    /// reconciled once admitted: its fold stays owed the same way, for a tick
+    /// once the hold has ended.
     ///
     /// Re-entry for a replacement starts in path order. The watcher must
     /// release the old object's I/O lock before its admission to the path.
@@ -14063,6 +14082,12 @@ pub(crate) struct MoveIo {
 /// Dropped unsettled (a move refused, a move's job that never ran, or
 /// panicked), it takes its hold back: the session is as it was, and the
 /// watcher's report of its path settles it as any change on disk.
+///
+/// The delete of a folder on the trash's device holds each session under the
+/// folder by such a token too, its flag never turned into a mark, from its
+/// flags until its settle has left the session's state at where its file
+/// went; it then drops the token, which takes the flag back, as does a
+/// delete that removed nothing.
 pub(crate) struct Leaving {
     session: Arc<DocSession>,
     /// The hold's owner ([`MoveState`]): given by the session to this token
