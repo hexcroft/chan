@@ -392,15 +392,15 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
     resetLayout([blank(TAB, "notes/a.md")]);
     const hub = await hubWithLandedEdit(TAB, "one", "one two");
     const before = held(hub);
+    expect({ attached: before.replica.attachedClient, lineage: before.replica.lineageServer }).toEqual({ attached: before.replica.clientId, lineage: true });
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
 
     expect(await refreshTabFromDisk(TAB)).toBe("missing");
 
-    // The read marks nothing: the pump checks whether the file is gone, its attempt ended meanwhile.
-    const after = held(hub);
-    const attachment = { attachedClient: before.replica.attachedClient, lineageServer: before.replica.lineageServer };
-    expect({ doc: tabDocFor(TAB), held: { ...after, replica: { ...after.replica, ...attachment } }, missing: readTab(TAB)!.fileMissing !== null, checking: replicaReading(TAB)?.checking })
-      .toEqual({ doc: hub, held: before, missing: false, checking: true });
+    // The read marks nothing: the pump checks whether the file is gone, and the attempt its check ends detaches the replica, the rest of it as it was.
+    const detached = { ...before.replica, attachedClient: null, lineageServer: false };
+    expect({ doc: tabDocFor(TAB), held: held(hub), missing: readTab(TAB)!.fileMissing !== null, checking: replicaReading(TAB)?.checking })
+      .toEqual({ doc: hub, held: { ...before, replica: detached }, missing: false, checking: true });
   });
 
   test("a load that fails", async () => {
