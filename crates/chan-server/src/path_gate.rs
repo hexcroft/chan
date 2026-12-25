@@ -27,12 +27,17 @@
 //! before any attempt. Contention at a fence or at the caller's fence step
 //! lets go of everything held, the fence step's take, the keys, then the
 //! tree, and tries again on a [`RETRY_PACE`] cadence of the monotonic clock,
-//! never at or after the deadline. An admission that reaches
-//! its deadline holds nothing and answers [`Busy`]: HTTP 503 `path_busy` with
-//! `Retry-After: 1`, a socket's hello, a `path-busy` error frame and a 1008
-//! close, and a watcher reconcile keeps its debt for its next event or tick.
-//! The flusher's tick tries each path without waiting ([`PathGate::try_admit`])
-//! and leaves a busy one, its debt kept, to its next tick.
+//! never at or after the deadline. A tree or a key had only at or after the
+//! deadline, however late its wait is polled, lets the keys and the tree go
+//! and answers [`Busy`] with the fence step not run, and a fence step that
+//! ends at or after it lets its take, the keys and the tree go and answers
+//! [`Busy`]: no lease is granted at or after an admission's deadline. An
+//! admission that reaches its deadline holds nothing and answers [`Busy`]:
+//! HTTP 503 `path_busy` with `Retry-After: 1`, a socket's hello, a
+//! `path-busy` error frame and a 1008 close, and a watcher reconcile keeps
+//! its debt for its next event or tick. The flusher's tick tries each path
+//! without waiting ([`PathGate::try_admit`]) and leaves a busy one, its debt
+//! kept, to its next tick.
 //!
 //! An admission plans its keys at each attempt, and its plan may change once
 //! between attempts: each attempt's sorted keys are compared with the
@@ -650,6 +655,11 @@ impl PathGate {
         })
     }
 
+    /// Whether `deadline` has come: the clock is at it or past it.
+    fn reached(deadline: Instant) -> bool {
+        Instant::now() >= deadline
+    }
+
     /// Admit `op` to `keys`.
     pub(crate) async fn admit(
         self: &Arc<Self>,
@@ -842,6 +852,13 @@ impl PathGate {
     /// re-entry ([`Fenced::reenter`]): its owner's fences pass, and it is
     /// made in its value's generation or not at all. Every other admission
     /// passes None.
+    ///
+    /// A tree or a key had only at or after the deadline, however late its
+    /// wait is polled, lets the keys and the tree go and answers
+    /// [`Refused::Busy`] with the fence step not run, and a fence step that
+    /// ends at or after it lets its take, the keys and the tree go and
+    /// answers [`Refused::Busy`]: no lease is granted at or after the
+    /// admission's deadline.
     async fn enter<T, E>(
         self: &Arc<Self>,
         op: Op,
@@ -906,6 +923,15 @@ impl PathGate {
                     .map_err(|_| Refused::Busy)?;
                 held.push(guard);
             }
+            // A timeout polls its wait before its delay, so a wait polled
+            // only at or after the deadline takes a lock let go meanwhile:
+            // the keys and then the tree are let go, and the fence step is
+            // not run.
+            if Self::reached(deadline) {
+                drop(held);
+                drop(tree);
+                return Err(Refused::Busy);
+            }
             // A fence over a key is contention, any owner's for an ordinary
             // admission and another owner's for a re-entry.
             let fenced = match reentry {
@@ -916,9 +942,10 @@ impl PathGate {
             };
             if !fenced {
                 if let Some(taken) = fence(&keys).map_err(Refused::Failed)? {
-                    // Judged again with everything held, for a change of the
-                    // life made without the tree.
-                    if self.admitted(op) != Some(generation) {
+                    // Judged again with everything held: the life, for a
+                    // change made without the tree, and the deadline, for a
+                    // fence step that ended at or after it.
+                    if self.admitted(op) != Some(generation) || Self::reached(deadline) {
                         drop(taken);
                         drop(held);
                         drop(tree);
@@ -2246,6 +2273,231 @@ mod tests {
         .await;
         assert!(matches!(answer, Err(Refused::Failed("no claim"))));
         assert!(holds_nothing(&gate), "a claim that fails");
+    }
+
+    /// How far from its start a mutation's cutoff is, where the test lets a
+    /// lock go late.
+    const LATE_CUTOFF: Duration = Duration::from_millis(90);
+
+    /// A mutation of [`PLANNED`] with a cutoff [`LATE_CUTOFF`] from its
+    /// start, made while the test holds `key`'s key, or the tree where
+    /// `key` is None: polled once, so it waits there, then the clock is
+    /// advanced by `late`, the holder lets go and the admission is polled
+    /// again. A timeout polls its wait before its delay, so a lock let go
+    /// meanwhile is had however late that poll is. Its answer, and the
+    /// claims it made.
+    async fn let_go_late(
+        gate: &Arc<PathGate>,
+        key: Option<&str>,
+        late: Duration,
+    ) -> (Result<Mutation<Claimed>, Refused<&'static str>>, usize) {
+        let (calls, claims) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let tree = match key {
+            None => Some(gate.test_hold_tree().await),
+            Some(_) => None,
+        };
+        let held = match key {
+            Some(key) => Some(gate.test_hold_key(key).await),
+            None => None,
+        };
+        let start = Instant::now();
+        let answer = {
+            let mut admitting = std::pin::pin!(top_level(gate.admit_mutation(
+                Op::Create,
+                Some(start + LATE_CUTOFF),
+                inventory(&[Ok(PLANNED)], &calls),
+                claim(gate, &claims),
+            )));
+            assert!(
+                futures::poll!(admitting.as_mut()).is_pending(),
+                "fixture: the mutation waits for what the test holds"
+            );
+            if let Some(key) = key {
+                until_users(gate, key, 2).await;
+            }
+            tokio::time::advance(late).await;
+            drop((tree, held));
+            admitting.await
+        };
+        (answer, claims.load(Ordering::SeqCst))
+    }
+
+    /// A tree had only at or after the deadline, its wait polled after the
+    /// tree was let go late, admits nothing: a mutation answers busy with no
+    /// claim made and nothing held, the tree let go past its deadline and at
+    /// it; a re-entry answers busy with its value's fence still raised, and
+    /// is admitted when it asks again with the tree free.
+    #[tokio::test(start_paused = true)]
+    async fn a_tree_had_only_at_or_after_the_deadline_admits_nothing() {
+        let mut mutations = Vec::new();
+        for late in [Duration::from_millis(150), LATE_CUTOFF] {
+            let gate = PathGate::enabled();
+            let (answer, claims) = let_go_late(&gate, None, late).await;
+            mutations.push((
+                late,
+                matches!(answer, Err(Refused::Busy)),
+                claims,
+                holds_nothing(&gate),
+            ));
+        }
+
+        let gate = PathGate::enabled();
+        let fenced = turned(&gate, PLANNED).await;
+        let tree = gate.test_hold_tree().await;
+        let start = Instant::now();
+        let mut reentering = std::pin::pin!(top_level(
+            fenced.reenter(Op::Move, Some(start + LATE_CUTOFF))
+        ));
+        let waiting = futures::poll!(reentering.as_mut()).is_pending();
+        tokio::time::advance(Duration::from_millis(150)).await;
+        drop(tree);
+        let answer = reentering.await.map(drop);
+        let reentry = (
+            waiting,
+            answer,
+            holds_no_lease(&gate),
+            gate.fences().covers("notes/a.md"),
+        );
+        let again = top_level(fenced.reenter(Op::Move, None)).await.map(drop);
+
+        assert_eq!(
+            (mutations, reentry, again),
+            (
+                vec![
+                    (Duration::from_millis(150), true, 0, true),
+                    (LATE_CUTOFF, true, 0, true),
+                ],
+                (true, Err(Busy), true, true),
+                Ok(()),
+            ),
+            "((the clock advanced, busy, the claims made, nothing held) for each mutation, \
+             (waiting for the tree, the answer, no lease held, the fence raised) for the \
+             re-entry, the re-entry asked again with the tree free)"
+        );
+    }
+
+    /// A last key had only after the deadline, its wait polled after the key
+    /// was let go late, admits nothing: the mutation answers busy with no
+    /// claim made, and the key it took first and the tree are let go.
+    #[tokio::test(start_paused = true)]
+    async fn a_last_key_had_only_after_the_deadline_admits_nothing() {
+        let gate = PathGate::enabled();
+        let (answer, claims) =
+            let_go_late(&gate, Some("notes/a.md"), Duration::from_millis(150)).await;
+        assert_eq!(
+            (
+                matches!(answer, Err(Refused::Busy)),
+                claims,
+                gate.test_users("notes"),
+                gate.test_tree_free(),
+            ),
+            (true, 0, 0, true),
+            "(busy, the claims made, the users of the key taken first, the tree free)"
+        );
+    }
+
+    /// A tree or a last key let go before the deadline admits, however late
+    /// it is let go: the mutation holds its keys and its fence, having
+    /// claimed once, and lets both go when it drops.
+    #[tokio::test(start_paused = true)]
+    async fn a_tree_or_a_last_key_let_go_before_the_deadline_admits_with_its_claim() {
+        let mut admitted = Vec::new();
+        for key in [None, Some("notes/a.md")] {
+            let gate = PathGate::enabled();
+            let (answer, claims) =
+                let_go_late(&gate, key, LATE_CUTOFF - Duration::from_millis(1)).await;
+            let mutation = answer.ok();
+            let holding = mutation.as_ref().map(|mutation| {
+                (
+                    mutation.keys.clone(),
+                    gate.test_users("notes"),
+                    gate.test_users("notes/a.md"),
+                    gate.fences().covers("notes/a.md"),
+                )
+            });
+            drop(mutation);
+            admitted.push((key, holding, claims, holds_nothing(&gate)));
+        }
+        let holding = Some((keys(PLANNED), 1, 1, true));
+        assert_eq!(
+            admitted,
+            vec![
+                (None, holding.clone(), 1, true),
+                (Some("notes/a.md"), holding, 1, true),
+            ],
+            "(the key let go or the tree, (the keys, the users of each, the fence raised) while \
+             admitted, the claims made, nothing held once it drops)"
+        );
+    }
+
+    /// A fence step's take that records, as it drops, the users of `a.md`'s
+    /// key and whether the tree is free.
+    struct Recorder<'a> {
+        gate: &'a PathGate,
+        record: &'a Mutex<Option<(usize, bool)>>,
+    }
+
+    impl Drop for Recorder<'_> {
+        fn drop(&mut self) {
+            *self.record.lock().unwrap() =
+                Some((self.gate.test_users("a.md"), self.gate.test_tree_free()));
+        }
+    }
+
+    /// A fence step that ends after the deadline admits nothing: its take
+    /// is let go first, the keys and the tree still held, then the keys and
+    /// the tree, and the admission answers busy holding nothing.
+    #[tokio::test]
+    async fn a_fence_step_that_ends_after_the_deadline_admits_nothing() {
+        let gate = PathGate::enabled();
+        let record = Mutex::new(None);
+        let plan = || Ok::<_, Infallible>(keys(&["a.md"]));
+        // On the real clock: the keys are had well inside the cutoff on a
+        // loaded host, and the fence step ends well past it.
+        let fence = |_: &[String]| {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(Some(Recorder {
+                gate: &gate,
+                record: &record,
+            }))
+        };
+        let cutoff = Instant::now() + Duration::from_millis(250);
+        let answer = top_level(gate.admit_fenced(Op::Write, Some(cutoff), plan, fence)).await;
+        let busy = matches!(answer, Err(Refused::Busy));
+        drop(answer);
+        assert_eq!(
+            (busy, *record.lock().unwrap(), holds_nothing(&gate)),
+            (true, Some((1, false)), true),
+            "(busy, (the users of a.md's key, the tree free) as the take dropped, nothing held)"
+        );
+    }
+
+    /// A root fence whose wait for its next try is polled only after its
+    /// deadline, the tree let go meanwhile, answers busy holding nothing:
+    /// each try after its first follows a look at the clock, with no await
+    /// between. The tree let go before the deadline is had at the next try.
+    #[tokio::test(start_paused = true)]
+    async fn a_root_fence_polled_only_after_its_deadline_answers_busy() {
+        let mut answers = Vec::new();
+        for late in [Duration::from_millis(150), Duration::from_millis(50)] {
+            let gate = PathGate::enabled();
+            let tree = gate.test_hold_tree().await;
+            let start = Instant::now();
+            let mut fencing = std::pin::pin!(top_level(gate.fence(Some(start + LATE_CUTOFF))));
+            let waiting = futures::poll!(fencing.as_mut()).is_pending();
+            tokio::time::advance(late).await;
+            drop(tree);
+            let answer = fencing.await.map(drop);
+            answers.push((late, waiting, answer, holds_nothing(&gate)));
+        }
+        assert_eq!(
+            answers,
+            vec![
+                (Duration::from_millis(150), true, Err(Busy), true),
+                (Duration::from_millis(50), true, Ok(()), true),
+            ],
+            "(the clock advanced, waiting for its next try, the answer, nothing held after)"
+        );
     }
 
     /// The inventory of a mutation of `notes` that holds a path outside the
