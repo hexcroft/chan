@@ -4,7 +4,7 @@
 ///
 /// What it never does: send while the host is frozen or the replica blocks publication, attach or push under a name the page does not hold, push before every retired number is proved spent, hold two pushes in flight across both transports, number or renumber an edit itself, read an error's message, or write T whole.
 
-import { ANSWERED, evaluateAnswer, type AnswerOutcome } from "./evaluate";
+import { ANSWERED, evaluateAnswer, type AnswerOutcome, type Evaluation } from "./evaluate";
 import { judgeAnswer, raiseEvidence, startFollow, takeHop, type Follow, type FollowAnswer, type FollowPhase, type MoveEvidence } from "./follow";
 import {
   beginAttach,
@@ -25,6 +25,7 @@ import {
   queueOf,
   receiveUpdates,
   rekey,
+  replicaText,
   requestSnapshot,
   stopReplica,
   unprovedRetirements,
@@ -139,6 +140,8 @@ export interface PumpHost {
   proveSpent(id: string, upTo: number): boolean;
   /// Stores a recovery copy of the current T synchronously; true once proved.
   storeNow(): boolean;
+  /// Stores the current T synchronously as a recovery copy no lifetime owns, names or removes and no load claims, which every page offers; true once it reads back. A host that keeps no recovery copies may leave it out: then no such copy is ever proved, and a cold load never installs an answer that needs one.
+  keepOfferCopy?(): boolean;
   /// A GET of the file at the load's address as the probe issues, cancelled through `signal`: only a current 404 under an unchanged binding and address is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
   /// Whether a move this page asked for, one that captured the load's tab as it was sent, is taking the load's address away: an absence check asks nothing until that move ends, since the move's own rename leaves no file there.
@@ -510,6 +513,8 @@ class Pump implements ReplicaPump {
   #missing = false;
   /// Set when an absence check starts, or from the making of a cold pump, and outstanding until an attach the server takes (at the address, or a follow's commit at a target), or the check's proof that the file is gone (which turns it into missing). A GET that finds the file there, a redirect, a busy or lost answer, the deadline, every other answer of a check or a follow, and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leave it set: the file may still be gone.
   #unchecked = false;
+  /// Set from the making of a cold pump until an answer is accepted at its address or a target (`#answered`): T is a closed page's copy, which may be its only one, so an answer that replaces it with another file's text goes in only once T is kept apart (`#keepsColdText`).
+  #cold = false;
   #frozen = false;
   /// A 401 or 403 from the sync route: nothing is sent until a wake.
   #denied = false;
@@ -589,6 +594,7 @@ class Pump implements ReplicaPump {
     this.#conflictDisk = conflictDisk;
     // A cold load's text is a closed page's copy, which may be the file's only one: set before the first reading too, so no reader sees it settled before an answer at the address or a target does.
     this.#unchecked = cold;
+    this.#cold = cold;
     // Held from the making, not hinted after the start: the start's drive would dial an ordinary attach first.
     if (cold) this.#follow = startFollow(host.address(), "none");
     this.#last = this.#read();
@@ -1352,10 +1358,12 @@ class Pump implements ReplicaPump {
         this.#stopUnverified();
         return true;
       case "engine":
+        // Judged over the replica the attach would leave, before anything of it goes in.
+        if (answer.kind === "state" && !this.#keepsColdText(conn, f, answer.evaluation)) return false;
         this.#endFollow(conn);
         this.#host.apply(attach!);
         this.#host.apply(noted!);
-        return this.#answer(conn, f);
+        return this.#answer(conn, f, true);
       case "stop":
         if (verdict.step === null) {
           this.#stopAs("version-overflow");
@@ -1425,13 +1433,23 @@ class Pump implements ReplicaPump {
     return true;
   }
 
-  /// Installs the step the answer is judged to be (`evaluateAnswer`, against the text the host verifies, where it verifies one), whatever its outcome, and goes on as that outcome says.
-  #answer(conn: Conn, f: Record<string, unknown>): boolean {
+  /// Installs the step the answer is judged to be (`evaluateAnswer`, against the text the host verifies, where it verifies one), whatever its outcome, and goes on as that outcome says. A cold load's T is kept apart first where the step needs it (`#keepsColdText`), unless the follow that hands the answer on already judged it (`coldJudged`).
+  #answer(conn: Conn, f: Record<string, unknown>, coldJudged = false): boolean {
     const expected = this.#host.verify();
     const answer = evaluateAnswer(this.#host.replica(), f, expected);
     if (answer.kind === "invalid") return this.#invalid(conn);
     if (answer.kind === "snapshot") return this.#forceSnapshot(conn);
+    if (!coldJudged && !this.#keepsColdText(conn, f, answer)) return false;
     return this.#install(conn, f, answer.step, expected);
+  }
+
+  /// Whether the step `evaluation` holds may go in. Until a cold load has an answer accepted, T is a closed page's copy that may be its only one, and the engine adopts any differing snapshot over an empty queue: a snapshot of an epoch other than the one the attach named whose text is not T is another file put at the address. T is first written and read back as a copy no lifetime owns and every page offers (`keepOfferCopy`), whether or not the claimed copy is still stored. Where storage refuses it nothing goes in: the attempt ends as an invalid answer's does, keeping the follow or the check, the unchecked reading and the close risk, so the next answer in the backoff meets this again.
+  #keepsColdText(conn: Conn, f: Record<string, unknown>, evaluation: Evaluation): boolean {
+    if (!this.#cold || evaluation.kind !== "step" || evaluation.step.outcome !== "adopted") return true;
+    if (f.type !== "snapshot" || f.epoch === conn.sent.epoch) return true;
+    if (f.doc === replicaText(this.#host.replica())) return true;
+    if (this.#host.keepOfferCopy?.() === true) return true;
+    return this.#invalid(conn);
   }
 
   /// Installs `step`, the answer's, and goes on as its outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live, unless `storeReset` is false: a follow's commit at a new path stores it itself, once the load is checked after the install.
@@ -1471,6 +1489,7 @@ class Pump implements ReplicaPump {
     this.#serverTooLarge = false;
     // The server took the attach, so the file a refusal or a cold load left unchecked is there.
     this.#unchecked = false;
+    this.#cold = false;
     if (conn.via === "ws") {
       this.#silentRedials = 0;
       this.#wsDelay = WS_RETRY_MIN_MS;

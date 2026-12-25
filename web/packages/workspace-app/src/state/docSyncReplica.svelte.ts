@@ -28,7 +28,7 @@ import {
 } from "../editor/collab/remoteCursors";
 import { isLifetimeFrozen, onCloseBarrierMoved } from "./closeBarrier.svelte";
 import { basename } from "./format";
-import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, wantName } from "./recoveryCopies.svelte";
+import { freshAllocator, numberingAllowed, ownsName, proveSpentHeld, storeCopyNowForTab, storeOfferCopy, wantName } from "./recoveryCopies.svelte";
 import type { Mirror } from "./replica/mirror";
 import {
   createPump,
@@ -147,6 +147,12 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
     // A spent record is written only under the name it bounds.
     proveSpent: (id, upTo) => untrack(() => proveSpentHeld(lifetime, id, upTo)),
     storeNow: () => untrack(() => storeCopyNowForTab(binding.tabId).stored),
+    // Of the load's own tab alone: the copy is that tab's text, and its id is no lifetime's, so every page offers it and no load claims it.
+    keepOfferCopy: () =>
+      untrack(() => {
+        const tab = liveFileTabById(binding.tabId);
+        return tab !== null && tab.tabLifetimeId === lifetime && storeOfferCopy(tab) !== null;
+      }),
     // The files route's 404 proves only that no file is at the path now. It says the load's file is gone only while the tab is still that load's, at the path of the address the probe went out under, with no rename followed past that address's count (the file may have gone and come back by two), and while no move of this page's that captured the tab as it stands is taking the path away (`heldByOwnMove`), whose own rename leaves nothing there. Any other answer is no proof either way.
     probeFile: async (signal: AbortSignal) => {
       const at = binding.address();

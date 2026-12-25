@@ -1904,18 +1904,29 @@ export interface RetainedCopy {
 
 /// Stores the text `tab` shows now as a copy of its own, for text the tab is about to give up while the person was told it stays available: a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. For a pumped tab it holds T with the whole lineage of the tab's replica and the lifetime's loss evidence, as an escape copy does, so a Restore of it anywhere first proves spent every run its text may carry. No lifetime owns it or names it, so nothing the tab's lifetime does later removes or supersedes it: not the clean settle after the tab takes other text, a close's discard, or a later write. The 7-day sweep at app load does. Its id counts as the tab's lifetime's own while that lifetime lives, so this page offers it nowhere until the tab closes; another window, the next load of the page, and this page after the close do. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
 export function retainCopy(tab: FileTab): RetainedCopy | null {
+  const written = writeOwnText(tab);
+  if (written === null) return null;
+  lifetimes.get(tab.tabLifetimeId)?.ids.add(written.id);
+  return written.copy;
+}
+
+/// Stores the text `tab` shows now as a copy no lifetime owns, for text an answer is about to replace on a tab whose text may be that text's only copy: written and read back as `retainCopy` writes one, T with the whole lineage of the tab's replica and the lifetime's loss evidence, but its id is never the lifetime's own. So this page offers it at once, as every other page does; nothing the tab does later names, supersedes or removes it; and no load's sweep, claim or late grant takes it, since no lock protects it. The 7-day sweep at app load removes it. Null, with nothing left stored, where it could not be proved, or where a close discarded the lifetime's copies.
+export function storeOfferCopy(tab: FileTab): RetainedCopy | null {
+  return writeOwnText(tab)?.copy ?? null;
+}
+
+/// The text `tab` shows now under a fresh id and history at that id's immutable key, read back through `put`; null, with its key removed, where storage refused it or did not keep it, and nothing written for a lifetime a discard fences.
+function writeOwnText(tab: FileTab): { id: string; copy: RetainedCopy } | null {
   if (isWriteFenced(tab.tabLifetimeId)) return null;
   const path = copyPathOf(tab.path);
   if (!path) return null;
-  const l = lifetimes.get(tab.tabLifetimeId);
   const id = newUuid();
-  const { key, value } = ownTextCopy(path, id, textOf(tab), lineageFields(l, replicaOfTab(tab)?.hub.replica() ?? null));
+  const { key, value } = ownTextCopy(path, id, textOf(tab), lineageFields(lifetimes.get(tab.tabLifetimeId), replicaOfTab(tab)?.hub.replica() ?? null));
   if (put(key, value) !== null) {
     removeKey(key);
     return null;
   }
-  l?.ids.add(id);
-  return { key, value };
+  return { id, copy: { key, value } };
 }
 
 /// Stores `text`, the side of a question its answer does not keep, as a copy of its own: `kind: "not-chosen"`, a fresh id and history under that id's immutable key, which no lock protects, read back before it counts. It is no lifetime's own, so every tab of its path offers it, the answering tab's included, until a Restore or Discard of it or the 7-day sweep at app load. Null, with nothing left stored, where it could not be proved or a close discarded the tab's copies.
