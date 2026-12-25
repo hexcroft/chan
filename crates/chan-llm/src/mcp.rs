@@ -128,6 +128,10 @@ pub type HostedFuture<'a, T> =
 /// - Fill every base's `path` with the canonical workspace key from the held lookup, never a diagnostic, a host path, the caller's spelling or a caller-supplied base.
 /// - On a surface without document lineage (a drawing, or a cold file without authority), answer a supplied `expected_base` with `Stale { current_base: None }` before issue, even when a valid `expected_mtime_ns` is also supplied.
 /// - Report a top-level `mtime_ns` only with independent proof that the file on disk holds exactly the served or written bytes at that time, and omit it otherwise. A matching checkpoint is not that proof: LF normalization can leave the disk bytes different, a drawing's view exposes its last flushed time while dirty, and a cold bounded read stats only before it reads.
+///
+/// Setting `cancel` carries no wake: after the request's token fires, the server sets the flag and keeps awaiting the future, so a call parked before issue ends only when its own wait ends, and every wait before issue must be bounded, answering `Busy`.
+///
+/// The server also sets `cancel` when the call returns or its request drops, so the flag means the request no longer waits for the answer, not only that it was cancelled.
 pub trait HostedText: Send + Sync {
     /// Read the page of `path` that starts at byte `offset`, cut with [`crate::tools::text_page`] or the bounded disk read. `expected_base`, when given, is the base the caller holds for that page.
     fn read(
@@ -1092,7 +1096,7 @@ fn answer_value(
         .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))
 }
 
-/// A base for an error's data: the base itself when it passes the lineage checks, else null, so no free text from the adapter reaches the client.
+/// A base for an error's data: the base itself when it passes the lineage checks, else null. The checks refuse a path that is not a canonical workspace key (absolute, drive, backslash-root, dot and empty-segment spellings) and an epoch, version or checkpoint out of form; they cannot tell a canonical key from other text the adapter put in its place, so a path that names the held document stays the adapter's obligation.
 fn checked_base(base: Option<HostedBase>) -> serde_json::Value {
     base.filter(|base| base.check().is_ok())
         .and_then(|base| serde_json::to_value(base).ok())
@@ -3919,52 +3923,53 @@ parameter errors retain -32602. Standalone servers refuse \
     }
 
     /// A hosted document cut with `text_page` pages exactly as the same text
-    /// read from disk does, so a model walks either the same way.
+    /// read from disk does, so a model walks either the same way. In the
+    /// first text every page ends inside a character; in the all-ASCII one
+    /// each page after the first ends `READ_FILE_CAP_BYTES` past the three
+    /// bytes before its offset that the disk read looks back over.
     #[tokio::test]
     async fn hosted_pages_split_like_disk_pages() {
         let cap = tools::READ_FILE_CAP_BYTES;
-        let text = format!(
+        let split = format!(
             "{}\u{e9}{}\u{20ac}{}\u{10348}tail",
             "x".repeat(cap - 1),
             "y".repeat(cap - 6),
             "z".repeat(cap - 7),
         );
-        let (_cfg, root, standalone) = fixture();
-        std::fs::write(root.path().join("paged.md"), &text).unwrap();
-        let ctx = ToolContext::new((standalone.workspace_for)().await.unwrap());
-        let served = text.clone();
-        let stub = Arc::new(StubHosted::reads(move |call| {
-            let content = tools::text_page(&served, call.offset())
-                .map_err(|error| Box::new(HostedTextError::Other(error)))?;
-            Ok(page(content, served.len() as u64, None, None))
-        }));
-        let server = hosted_server(&stub);
-        let mut offset = 0_u64;
-        let mut pages = 0;
-        loop {
-            let disk = tools::execute(
-                "read_file",
-                &json!({"path": "paged.md", "offset": offset}),
-                &ctx,
-            )
-            .unwrap();
-            let hosted = read_hosted(&server, "paged.md", Some(offset))
-                .await
-                .unwrap();
-            for key in ["content", "size", "truncated", "next_offset", "note"] {
-                assert!(
-                    hosted.get(key) == disk.get(key),
-                    "page {pages} at byte {offset}: `{key}` differs from the disk page"
-                );
+        let ascii = "a".repeat(2 * cap);
+        for (name, text, expected_pages) in [("paged.md", split, 4), ("ascii.md", ascii, 3)] {
+            let (_cfg, root, standalone) = fixture();
+            std::fs::write(root.path().join(name), &text).unwrap();
+            let ctx = ToolContext::new((standalone.workspace_for)().await.unwrap());
+            let served = text.clone();
+            let stub = Arc::new(StubHosted::reads(move |call| {
+                let content = tools::text_page(&served, call.offset())
+                    .map_err(|error| Box::new(HostedTextError::Other(error)))?;
+                Ok(page(content, served.len() as u64, None, None))
+            }));
+            let server = hosted_server(&stub);
+            let mut offset = 0_u64;
+            let mut pages = 0;
+            loop {
+                let disk =
+                    tools::execute("read_file", &json!({"path": name, "offset": offset}), &ctx)
+                        .unwrap();
+                let hosted = read_hosted(&server, name, Some(offset)).await.unwrap();
+                for key in ["content", "size", "truncated", "next_offset", "note"] {
+                    assert!(
+                        hosted.get(key) == disk.get(key),
+                        "{name} page {pages} at byte {offset}: `{key}` differs from the disk page"
+                    );
+                }
+                pages += 1;
+                match disk.get("next_offset") {
+                    Some(next) => offset = next.as_u64().unwrap(),
+                    None => break,
+                }
+                assert!(pages < 8, "{name}: the disk read did not reach the end");
             }
-            pages += 1;
-            match disk.get("next_offset") {
-                Some(next) => offset = next.as_u64().unwrap(),
-                None => break,
-            }
-            assert!(pages < 8, "the disk read did not reach the end");
+            assert_eq!(pages, expected_pages, "{name}");
         }
-        assert_eq!(pages, 4);
     }
 
     /// A page past the cap is an adapter fault and never reaches a client;
@@ -4994,9 +4999,17 @@ parameter errors retain -32602. Standalone servers refuse \
 
     /// Once the token fires, the next poll sets the adapter's flag before the
     /// adapter runs again, so an adapter released at its issue point in the
-    /// same instant refuses rather than issues.
+    /// same instant refuses rather than issues. A select that picked its
+    /// branch at random would pass one request about half the time, so the
+    /// scenario runs on 64 fresh requests.
     #[tokio::test]
     async fn ready_cancellation_wins_before_issue() {
+        for round in 0..64 {
+            ready_cancellation_round(round);
+        }
+    }
+
+    fn ready_cancellation_round(round: usize) {
         let stub =
             Arc::new(StubHosted::writes(|_| Ok(written(None, None))).park_writes(Park::Issue));
         let server = hosted_server(&stub);
@@ -5040,13 +5053,21 @@ parameter errors retain -32602. Standalone servers refuse \
         }
         stub.release_all();
         drop(request);
-        assert!(parked, "the adapter never waited at its issue point");
+        assert!(
+            parked,
+            "round {round}: the adapter never waited at its issue point"
+        );
         assert_eq!(
             answer.map(decoded),
-            Some(Err(tool_error("request cancelled", None)))
+            Some(Err(tool_error("request cancelled", None))),
+            "round {round}"
         );
-        assert_eq!(stub.issued(), 0, "the adapter issued after the cancel");
-        assert_eq!(stub.issue_flags(), vec![true]);
+        assert_eq!(
+            stub.issued(),
+            0,
+            "round {round}: the adapter issued after the cancel"
+        );
+        assert_eq!(stub.issue_flags(), vec![true], "round {round}");
     }
 
     /// An adapter's `Tool` and `WriteTooLarge` errors carry free text, so a
