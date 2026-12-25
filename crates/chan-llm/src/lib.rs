@@ -12,4 +12,4 @@ pub mod prompts;
 pub mod tools;
 
 pub use error::LlmError;
-pub use tools::{StandardTool, ToolContext};
+pub use tools::{HostedBase, HostedCheckpoint, StandardTool, ToolContext};

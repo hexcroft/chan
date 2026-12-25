@@ -5,18 +5,26 @@
 /// Description of the read_file tool surfaced to MCP clients.
 pub const READ_FILE_DESC: &str = "\
 Read the UTF-8 content of a file in the active workspace. The path is \
-POSIX-style in chan's public namespace. Returns { path, content, \
-size, mtime_ns }. Pass optional `offset` as a byte position at a UTF-8 \
-character boundary to read a later page. Each page reads at most \
-256 KiB, cut back to a character boundary; `size` is the whole file's \
-stat size. When bytes follow, the response includes `truncated: true`, \
-`next_offset` for the next call, and a `note` about the cap. An offset \
-inside a character errors and names its first byte; an offset at or \
-past the end returns empty content with the current size. Pass \
-`mtime_ns` back on `write_file` as `expected_mtime_ns` to detect \
-concurrent edits.";
+POSIX-style in chan's public namespace. Returns { path, content, size } \
+plus `mtime_ns` when the server knows the file's time. Pass optional \
+`offset` as a byte position at a UTF-8 character boundary to read a \
+later page. Each page reads at most 256 KiB, cut back to a character \
+boundary. `size` and `offset` count bytes of the whole text served: the \
+file on disk, a drawing's serialized scene view, or, for a document open \
+on a hosted chan server, its current text with LF line endings, which \
+can differ from the disk bytes. When bytes follow, the response includes \
+`truncated: true`, `next_offset` for the next call, and a `note` about \
+the cap. An offset inside a character errors and names its first byte; \
+an offset at or past the end returns empty content with the current \
+size. Pass `mtime_ns` back on `write_file` as `expected_mtime_ns` to \
+detect concurrent edits. A hosted chan server omits `mtime_ns` unless it \
+can prove the file on disk holds the served text, as it cannot while a \
+document has unsaved or conflicted edits, and adds `base` to a page of a \
+document; pass `base` back as `expected_base` for later pages and on \
+write_file. Drawings and files outside chan's documents carry no `base`. \
+Standalone servers refuse `expected_base`.";
 
-/// Description of the write_file tool. Writes apply immediately through chan-workspace's sandbox.
+/// Description of the write_file tool. Writes apply immediately, through chan-workspace's sandbox on a standalone server and through the hosted server's adapter on a hosted one.
 ///
 /// When a request touches multiple files or looks destructive, the caller should confirm a numbered plan with the user before any write_file call.
 pub const WRITE_FILE_DESC: &str = "\
@@ -31,7 +39,16 @@ your earlier read_file response) to make the write a \
 compare-and-swap; on conflict the call errors and you can re-read \
 before retrying. Writes apply immediately. When a request touches \
 multiple files or looks destructive, present a numbered plan and \
-wait for the user's confirmation before any write_file call.";
+wait for the user's confirmation before any write_file call. On a hosted \
+chan server pass a document page's `base` as `expected_base`: the write \
+applies only while that base is current. A document write's answer can \
+carry `applied_base`, plus `mtime_ns` when the server can prove the file \
+on disk holds the written text. The four typed errors carry `data.code`: \
+`stale_base` (re-read from offset 0), `path_busy` (retry shortly), \
+`write_unflushed` (applied but not confirmed on disk; do not replay), \
+`write_unrecorded` (outcome unknown; re-read before any retry); other \
+tool failures carry no `data` and parameter errors retain -32602. \
+Standalone servers refuse `expected_base`.";
 
 /// Description of the list_files tool.
 pub const LIST_FILES_DESC: &str = "\

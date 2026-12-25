@@ -18,6 +18,8 @@
 //! and returns base64-encoded MCP image content or PDF blob
 //! resources, capped at `max_media_bytes` (default 10 MiB,
 //! configurable by the server builder or `--max-media-bytes`).
+//!
+//! A hosted chan server builds its server with [`Server::hosted`], which sends `read_file` and `write_file` to a [`HostedText`] adapter instead: the server owns the documents' lineage and settlement, and this module checks and translates what crosses.
 
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +40,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::LlmError;
-use crate::tools::{self, ToolContext, WorkspaceSearchParams};
+use crate::tools::{self, HostedBase, ToolContext, WorkspaceSearchParams};
 
 const MCP_FRAME_HEADER_LIMIT: usize = 8192;
 const MCP_FRAME_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -107,6 +109,95 @@ type WorkspaceResolver = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<O
     + Send
     + Sync;
 
+/// The future a [`HostedText`] call returns.
+///
+/// rmcp boxes each tool future as a `Send` future borrowing the server, so this one borrows the adapter the same way and nests in it: a call needs no `'static` clone of the adapter's state. `async fn` in a trait would not be object safe.
+pub type HostedFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, HostedTextError>> + Send + 'a>>;
+
+/// Text reads and writes of a hosted chan server, which owns its documents' lineage, admission and settlement.
+///
+/// A [`Server::hosted`] server answers `read_file` and `write_file` through this adapter and never through its workspace resolver, and polls the returned future on the request's own task, never on the blocking pool. The server checks every page and base that crosses and translates every error, but it cannot see the adapter's side, so an implementation must:
+///
+/// - Return a lazy future: `read` and `write` only build it, and all work runs when it is polled.
+/// - Never block a runtime worker in the future.
+/// - Answer `Busy` only before it issues a mutation.
+/// - Check `cancel` cooperatively, and last at the issue point immediately before issuing a mutation, answering `Cancelled` if it is set there.
+/// - Own an issued mutation in a spawned task, so dropping the future ends only the wait, and settle and report a known landing even with `cancel` set.
+/// - Answer `Closed` when the per-call weak tenant lookup fails, and never fall back to a raw writer.
+/// - Fill every base's `path` with the canonical workspace key from the held lookup, never a diagnostic, a host path, the caller's spelling or a caller-supplied base.
+/// - On a surface without document lineage (a drawing, or a cold file without authority), answer a supplied `expected_base` with `Stale { current_base: None }` before issue, even when a valid `expected_mtime_ns` is also supplied.
+/// - Report a top-level `mtime_ns` only with independent proof that the file on disk holds exactly the served or written bytes at that time, and omit it otherwise. A matching checkpoint is not that proof: LF normalization can leave the disk bytes different, a drawing's view exposes its last flushed time while dirty, and a cold bounded read stats only before it reads.
+pub trait HostedText: Send + Sync {
+    /// Read the page of `path` that starts at byte `offset`, cut with [`crate::tools::text_page`] or the bounded disk read. `expected_base`, when given, is the base the caller holds for that page.
+    fn read(
+        &self,
+        path: String,
+        offset: u64,
+        expected_base: Option<HostedBase>,
+        cancel: Arc<AtomicBool>,
+    ) -> HostedFuture<'_, HostedPage>;
+
+    /// Replace the text of `path` with `content`, applying only while `expected_base` and `expected_mtime_ns`, each when given, are current.
+    fn write(
+        &self,
+        path: String,
+        content: String,
+        expected_base: Option<HostedBase>,
+        expected_mtime_ns: Option<i64>,
+        cancel: Arc<AtomicBool>,
+    ) -> HostedFuture<'_, HostedWritten>;
+}
+
+/// A page a [`HostedText`] read serves, captured together from one view of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedPage {
+    /// UTF-8 text from the requested offset, at most `READ_FILE_CAP_BYTES` bytes.
+    pub content: String,
+    /// Bytes of the whole text served: a document's current text with LF line endings, a drawing's serialized scene view, or a cold file's disk bytes.
+    pub size: u64,
+    /// The file's time, only under the proof the trait requires.
+    pub mtime_ns: Option<i64>,
+    /// The document version the page was cut from; `None` for a drawing or a cold file without authority.
+    pub base: Option<HostedBase>,
+}
+
+/// What a [`HostedText`] write reports once it applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedWritten {
+    /// The file's time, only under the proof the trait requires.
+    pub mtime_ns: Option<i64>,
+    /// The base captured when the write was accepted, never a later flush view; `None` where the surface has no document lineage.
+    pub applied_base: Option<HostedBase>,
+}
+
+/// Why a [`HostedText`] call answered no page or landing.
+///
+/// `Stale`, `Busy`, `Unflushed` and `Unrecorded` each state an outcome a client acts on, so they reach it with a stable `data.code`, even for a cancelled request. `Cancelled` and `Closed` answer as the resolver path does, and `Other` carries an ordinary error, sanitized at the boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum HostedTextError {
+    /// `expected_base` is not current. `current_base` is the page's base, or `None` where the surface has no document lineage.
+    #[error("stale base")]
+    Stale { current_base: Option<HostedBase> },
+    /// The path is busy; nothing was issued.
+    #[error("path busy")]
+    Busy,
+    /// The write applied but its publication to disk is unconfirmed. `applied_base` is the base captured on application, `None` for a drawing.
+    #[error("write unflushed")]
+    Unflushed { applied_base: Option<HostedBase> },
+    /// The write's outcome is unknown.
+    #[error("write unrecorded")]
+    Unrecorded,
+    /// The request was cancelled before any mutation was issued.
+    #[error("request cancelled")]
+    Cancelled,
+    /// The tenant is gone.
+    #[error("workspace is closed")]
+    Closed,
+    #[error(transparent)]
+    Other(#[from] LlmError),
+}
+
 /// MCP server handle. Each tool resolves the workspace as it runs, then
 /// runs its body on the blocking pool, preserving chan-workspace's path
 /// sandbox, special-file refusal, and editable-text gate.
@@ -115,9 +206,13 @@ type WorkspaceResolver = dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<O
 /// its live cell so workspace swaps serialize with tool admission and
 /// unmount can clear the owner independently of idle sessions; it waits for
 /// a swap in async code, so no thread of the blocking pool waits for it.
+///
+/// A [`Server::hosted`] server answers `read_file` and `write_file` through its [`HostedText`] adapter on the request's task instead.
 #[derive(Clone)]
 pub struct Server {
     workspace_for: Arc<WorkspaceResolver>,
+    /// The hosted chan server's text adapter; `None` on a standalone server, whose text tools run through `tools::execute` as outside authors.
+    hosted: Option<Arc<dyn HostedText>>,
     /// Hard cap on a single `read_media` response, in bytes. Set via
     /// `with_max_media_bytes`; defaults to
     /// `DEFAULT_MCP_MEDIA_MAX_BYTES`. Lives on the server (not the
@@ -156,7 +251,20 @@ impl Server {
     {
         Self {
             workspace_for: Arc::new(move || Box::pin(workspace_for())),
+            hosted: None,
             max_media_bytes: DEFAULT_MCP_MEDIA_MAX_BYTES,
+        }
+    }
+
+    /// Serve a hosted chan server's tenant: `read_file` and `write_file` go to `text`, and the other tools resolve the workspace through `workspace_for` as [`Server::from_async_resolver`] describes.
+    pub fn hosted<F, Resolved>(workspace_for: F, text: Arc<dyn HostedText>) -> Self
+    where
+        F: Fn() -> Resolved + Send + Sync + 'static,
+        Resolved: std::future::Future<Output = Option<Arc<Workspace>>> + Send + 'static,
+    {
+        Self {
+            hosted: Some(text),
+            ..Self::from_async_resolver(workspace_for)
         }
     }
 
@@ -385,6 +493,9 @@ pub struct ReadFileParams {
     /// Byte offset at a UTF-8 character boundary.
     #[serde(default, deserialize_with = "deserialize_read_file_offset")]
     pub offset: Option<u64>,
+    /// Hosted chan servers only: the `base` of an earlier page of this path, to read a later page of the same version. Standalone servers refuse it.
+    #[serde(default)]
+    pub expected_base: Option<HostedBase>,
 }
 
 fn deserialize_read_file_offset<'de, D>(
@@ -414,6 +525,9 @@ pub struct WriteFileParams {
     /// error and the caller should re-read.
     #[serde(default)]
     pub expected_mtime_ns: Option<i64>,
+    /// Hosted chan servers only: the `base` from your last read_file of this path; the write applies only while it is current. Standalone servers refuse it.
+    #[serde(default)]
+    pub expected_base: Option<HostedBase>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -467,24 +581,43 @@ pub struct RepoReportParams {
 impl Server {
     #[tool(description = "\
 Read the UTF-8 content of a file in the active workspace. The path is \
-POSIX-style in chan's public namespace. Returns { path, content, \
-size, mtime_ns }. Pass optional `offset` as a byte position at a UTF-8 \
-character boundary to read a later page. Each page reads at most \
-256 KiB, cut back to a character boundary; `size` is the whole file's \
-stat size. When bytes follow, the response includes `truncated: true`, \
-`next_offset` for the next call, and a `note` about the cap. An offset \
-inside a character errors and names its first byte; an offset at or \
-past the end returns empty content with the current size. Pass \
-`mtime_ns` back on `write_file` as `expected_mtime_ns` to detect \
-concurrent edits.")]
+POSIX-style in chan's public namespace. Returns { path, content, size } \
+plus `mtime_ns` when the server knows the file's time. Pass optional \
+`offset` as a byte position at a UTF-8 character boundary to read a \
+later page. Each page reads at most 256 KiB, cut back to a character \
+boundary. `size` and `offset` count bytes of the whole text served: the \
+file on disk, a drawing's serialized scene view, or, for a document open \
+on a hosted chan server, its current text with LF line endings, which \
+can differ from the disk bytes. When bytes follow, the response includes \
+`truncated: true`, `next_offset` for the next call, and a `note` about \
+the cap. An offset inside a character errors and names its first byte; \
+an offset at or past the end returns empty content with the current \
+size. Pass `mtime_ns` back on `write_file` as `expected_mtime_ns` to \
+detect concurrent edits. A hosted chan server omits `mtime_ns` unless it \
+can prove the file on disk holds the served text, as it cannot while a \
+document has unsaved or conflicted edits, and adds `base` to a page of a \
+document; pass `base` back as `expected_base` for later pages and on \
+write_file. Drawings and files outside chan's documents carry no `base`. \
+Standalone servers refuse `expected_base`.")]
     async fn read_file(
         &self,
         Parameters(p): Parameters<ReadFileParams>,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<String, ErrorData> {
+        if let Some(text) = &self.hosted {
+            let call = HostedCall::Read {
+                path: p.path,
+                offset: p.offset.unwrap_or(0),
+                expected_base: p.expected_base,
+            };
+            return run_hosted(&**text, call, context).await;
+        }
         let mut args = serde_json::json!({"path": p.path});
         if let Some(offset) = p.offset {
             args["offset"] = serde_json::json!(offset);
+        }
+        if let Some(base) = p.expected_base {
+            args["expected_base"] = forward_expected_base(base)?;
         }
         run_tool("read_file", args, self.workspace_for.clone(), context).await
     }
@@ -501,15 +634,36 @@ your earlier read_file response) to make the write a \
 compare-and-swap; on conflict the call errors and you can re-read \
 before retrying. Writes apply immediately. When a request touches \
 multiple files or looks destructive, present a numbered plan and \
-wait for the user's confirmation before any write_file call.")]
+wait for the user's confirmation before any write_file call. On a hosted \
+chan server pass a document page's `base` as `expected_base`: the write \
+applies only while that base is current. A document write's answer can \
+carry `applied_base`, plus `mtime_ns` when the server can prove the file \
+on disk holds the written text. The four typed errors carry `data.code`: \
+`stale_base` (re-read from offset 0), `path_busy` (retry shortly), \
+`write_unflushed` (applied but not confirmed on disk; do not replay), \
+`write_unrecorded` (outcome unknown; re-read before any retry); other \
+tool failures carry no `data` and parameter errors retain -32602. \
+Standalone servers refuse `expected_base`.")]
     async fn write_file(
         &self,
         Parameters(p): Parameters<WriteFileParams>,
         context: RequestContext<RoleServer>,
     ) -> std::result::Result<String, ErrorData> {
+        if let Some(text) = &self.hosted {
+            let call = HostedCall::Write {
+                path: p.path,
+                content: p.content,
+                expected_base: p.expected_base,
+                expected_mtime_ns: p.expected_mtime_ns,
+            };
+            return run_hosted(&**text, call, context).await;
+        }
         let mut args = serde_json::json!({"path": p.path, "content": p.content});
         if let Some(mtime_ns) = p.expected_mtime_ns {
             args["expected_mtime_ns"] = serde_json::json!(mtime_ns);
+        }
+        if let Some(base) = p.expected_base {
+            args["expected_base"] = forward_expected_base(base)?;
         }
         run_tool("write_file", args, self.workspace_for.clone(), context).await
     }
@@ -732,6 +886,268 @@ impl Drop for CancelToolOnDrop {
     }
 }
 
+/// A decoded `read_file` or `write_file` call for a hosted server's adapter.
+enum HostedCall {
+    Read {
+        path: String,
+        offset: u64,
+        expected_base: Option<HostedBase>,
+    },
+    Write {
+        path: String,
+        content: String,
+        expected_base: Option<HostedBase>,
+        expected_mtime_ns: Option<i64>,
+    },
+}
+
+/// An adapter's result, with the request fields its answer echoes.
+enum Settled {
+    Page {
+        path: String,
+        offset: u64,
+        expected_base: Option<HostedBase>,
+        page: HostedPage,
+    },
+    Written {
+        path: String,
+        bytes_written: u64,
+        written: HostedWritten,
+    },
+}
+
+const STALE_BASE_MESSAGE: &str =
+    "stale base: the file changed; re-read from offset 0 before retrying";
+const PATH_BUSY_MESSAGE: &str = "path busy: retry shortly";
+const WRITE_UNFLUSHED_MESSAGE: &str =
+    "write unflushed: applied, disk publication unconfirmed; do not replay";
+const WRITE_UNRECORDED_MESSAGE: &str =
+    "write unrecorded: outcome unknown; re-read before any retry";
+
+/// Answer a hosted `read_file` or `write_file` through the server's text adapter.
+///
+/// The adapter future is polled here, on the request's task, so a hosted call holds no thread of the blocking pool while it waits for admission or settlement. The token arm comes first on every poll: once the token fires, the flag is set before the adapter runs again, so an adapter parked just before issue reads it at its issue point and refuses. Polling the adapter first could let a released adapter read a stale flag and issue after the cancel. The token arm keeps awaiting the same future, so an adapter that already issued settles and its landing is still answered.
+async fn run_hosted(
+    text: &dyn HostedText,
+    call: HostedCall,
+    context: RequestContext<RoleServer>,
+) -> std::result::Result<String, ErrorData> {
+    let ct = context.ct;
+    if ct.is_cancelled() {
+        return Err(ErrorData::internal_error("request cancelled", None));
+    }
+    if let HostedCall::Write { content, .. } = &call {
+        tools::check_write_cap(content)
+            .map_err(|error| ErrorData::internal_error(mcp_safe_message(&error), None))?;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Building the adapter future issues nothing; the request fields its answer echoes ride along with its result.
+    let mut fut: HostedFuture<'_, Settled> = match call {
+        HostedCall::Read {
+            path,
+            offset,
+            expected_base,
+        } => {
+            let read = text.read(
+                path.clone(),
+                offset,
+                expected_base.clone(),
+                Arc::clone(&cancel),
+            );
+            Box::pin(async move {
+                read.await.map(|page| Settled::Page {
+                    path,
+                    offset,
+                    expected_base,
+                    page,
+                })
+            })
+        }
+        HostedCall::Write {
+            path,
+            content,
+            expected_base,
+            expected_mtime_ns,
+        } => {
+            let bytes_written = content.len() as u64;
+            let write = text.write(
+                path.clone(),
+                content,
+                expected_base,
+                expected_mtime_ns,
+                Arc::clone(&cancel),
+            );
+            Box::pin(async move {
+                write.await.map(|written| Settled::Written {
+                    path,
+                    bytes_written,
+                    written,
+                })
+            })
+        }
+    };
+    // Declared after the adapter future, so a dropped request sets the flag before that future drops.
+    let _cancel_on_drop = CancelToolOnDrop(Arc::clone(&cancel));
+    let settled = tokio::select! {
+        biased;
+        () = ct.cancelled() => {
+            cancel.store(true, Ordering::Relaxed);
+            fut.await
+        }
+        r = &mut fut => r,
+    };
+    let answer = match settled {
+        Ok(Settled::Page {
+            path,
+            offset,
+            expected_base,
+            page,
+        }) => hosted_page_answer(path, offset, expected_base, page)?,
+        Ok(Settled::Written {
+            path,
+            bytes_written,
+            written,
+        }) => hosted_written_answer(path, bytes_written, written)?,
+        Err(error) => return Err(hosted_error(error, &cancel)),
+    };
+    serde_json::to_string(&answer)
+        .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))
+}
+
+/// Check a hosted page and answer it as `read_file` answers a disk page, plus its base.
+fn hosted_page_answer(
+    path: String,
+    offset: u64,
+    expected_base: Option<HostedBase>,
+    page: HostedPage,
+) -> std::result::Result<serde_json::Value, ErrorData> {
+    let HostedPage {
+        content,
+        size,
+        mtime_ns,
+        base,
+    } = page;
+    // A page past the cap or a base chan-server could not have minted is an adapter fault, answered as one without echoing either.
+    if content.len() > tools::READ_FILE_CAP_BYTES
+        || base.as_ref().is_some_and(|base| base.check().is_err())
+    {
+        return Err(ErrorData::internal_error(
+            "workspace operation failed",
+            None,
+        ));
+    }
+    // Whole-value equality: a page of another version, another history or another checkpoint is stale, and so is a page with no base at all.
+    if expected_base.is_some() && base != expected_base {
+        return Err(stale_base_error(base));
+    }
+    let mtime_ns = proved_mtime_ns(mtime_ns, base.as_ref());
+    answer_value(&tools::ReadFileAnswer::page(
+        path, offset, content, size, mtime_ns, base,
+    ))
+}
+
+/// Answer a hosted write that applied.
+fn hosted_written_answer(
+    path: String,
+    bytes_written: u64,
+    written: HostedWritten,
+) -> std::result::Result<serde_json::Value, ErrorData> {
+    let HostedWritten {
+        mtime_ns,
+        applied_base,
+    } = written;
+    // The write applied, so a base chan-server could not have minted drops only the evidence, with the time it would have backed, and the answer stays a success.
+    let (mtime_ns, applied_base) = match applied_base {
+        Some(base) if base.check().is_err() => (None, None),
+        applied_base => (
+            proved_mtime_ns(mtime_ns, applied_base.as_ref()),
+            applied_base,
+        ),
+    };
+    answer_value(&tools::WriteFileAnswer {
+        path,
+        bytes_written,
+        mtime_ns,
+        applied_base,
+    })
+}
+
+/// The adapter's time where nothing here refutes it. chan-llm can veto a time but never prove one: a negative time is dropped, and beside a base a time stands only where the base's checkpoint holds the base's own version at that same time.
+fn proved_mtime_ns(mtime_ns: Option<i64>, base: Option<&HostedBase>) -> Option<i64> {
+    let mtime_ns = mtime_ns.filter(|mtime_ns| *mtime_ns >= 0)?;
+    let Some(base) = base else {
+        return Some(mtime_ns);
+    };
+    let proved = base.checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint.version == Some(base.version)
+            && checkpoint.mtime_ns.as_deref() == Some(mtime_ns.to_string().as_str())
+    });
+    proved.then_some(mtime_ns)
+}
+
+fn answer_value(
+    answer: &impl serde::Serialize,
+) -> std::result::Result<serde_json::Value, ErrorData> {
+    serde_json::to_value(answer)
+        .map_err(|e| ErrorData::internal_error(format!("serialize result: {e}"), None))
+}
+
+/// A base for an error's data: the base itself when it passes the lineage checks, else null, so no free text from the adapter reaches the client.
+fn checked_base(base: Option<HostedBase>) -> serde_json::Value {
+    base.filter(|base| base.check().is_ok())
+        .and_then(|base| serde_json::to_value(base).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn stale_base_error(current_base: Option<HostedBase>) -> ErrorData {
+    ErrorData::internal_error(
+        STALE_BASE_MESSAGE,
+        Some(serde_json::json!({
+            "code": "stale_base",
+            "current_base": checked_base(current_base),
+        })),
+    )
+}
+
+/// Translate an adapter error. Every answer is -32603: the four typed outcomes carry `data.code` for a client to branch on and pass through a cancelled request, since each states what happened; the rest carry no data.
+fn hosted_error(error: HostedTextError, cancel: &AtomicBool) -> ErrorData {
+    match error {
+        HostedTextError::Stale { current_base } => stale_base_error(current_base),
+        HostedTextError::Busy => ErrorData::internal_error(
+            PATH_BUSY_MESSAGE,
+            Some(serde_json::json!({"code": "path_busy"})),
+        ),
+        // A drawing's write, or one whose base fails the checks, answers null: the application is still known, and null never invites a replay.
+        HostedTextError::Unflushed { applied_base } => ErrorData::internal_error(
+            WRITE_UNFLUSHED_MESSAGE,
+            Some(serde_json::json!({
+                "code": "write_unflushed",
+                "applied_base": checked_base(applied_base),
+            })),
+        ),
+        HostedTextError::Unrecorded => ErrorData::internal_error(
+            WRITE_UNRECORDED_MESSAGE,
+            Some(serde_json::json!({"code": "write_unrecorded"})),
+        ),
+        HostedTextError::Cancelled => ErrorData::internal_error("request cancelled", None),
+        HostedTextError::Closed => ErrorData::internal_error("workspace is closed", None),
+        HostedTextError::Other(error) => {
+            let message = if cancel.load(Ordering::Relaxed) {
+                "request cancelled".to_string()
+            } else {
+                hosted_safe_message(&error)
+            };
+            ErrorData::internal_error(message, None)
+        }
+    }
+}
+
+/// Carry a decoded `expected_base` into a standalone tool's arguments, where `tools::execute` refuses it.
+fn forward_expected_base(base: HostedBase) -> std::result::Result<serde_json::Value, ErrorData> {
+    serde_json::to_value(base)
+        .map_err(|e| ErrorData::internal_error(format!("serialize expected_base: {e}"), None))
+}
+
 async fn read_media_content(
     workspace_for: Arc<WorkspaceResolver>,
     path: String,
@@ -855,6 +1271,17 @@ fn mcp_safe_message(err: &LlmError) -> String {
     }
 }
 
+/// `mcp_safe_message` for an error a hosted adapter built. `Tool` and `WriteTooLarge` carry free text there (a message, a kind name) that could name a host path, so they answer fixed text and numbers only; every other variant already does.
+fn hosted_safe_message(err: &LlmError) -> String {
+    match err {
+        LlmError::Tool(_) => "tool error: request refused".to_string(),
+        LlmError::WriteTooLarge { size, limit, .. } => {
+            format!("write too large: {size} bytes exceeds {limit} byte cap")
+        }
+        other => mcp_safe_message(other),
+    }
+}
+
 /// Test-only seams into a running tool body, compiled for this crate's tests
 /// and for downstream test builds that enable the `test-hooks` feature.
 /// Production builds compile none of it.
@@ -955,7 +1382,11 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::HostedCheckpoint;
     use chan_workspace::Library;
+    use serde_json::{json, Value};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1392,6 +1823,232 @@ mod tests {
             report.description.as_deref(),
             Some(crate::prompts::REPO_REPORT_DESC)
         );
+
+        // The text tools tell a model what a hosted server answers, so their
+        // wording is pinned here as well as kept equal to the attributes.
+        const READ_FILE_TEXT: &str = "\
+Read the UTF-8 content of a file in the active workspace. The path is \
+POSIX-style in chan's public namespace. Returns { path, content, size } \
+plus `mtime_ns` when the server knows the file's time. Pass optional \
+`offset` as a byte position at a UTF-8 character boundary to read a \
+later page. Each page reads at most 256 KiB, cut back to a character \
+boundary. `size` and `offset` count bytes of the whole text served: the \
+file on disk, a drawing's serialized scene view, or, for a document open \
+on a hosted chan server, its current text with LF line endings, which \
+can differ from the disk bytes. When bytes follow, the response includes \
+`truncated: true`, `next_offset` for the next call, and a `note` about \
+the cap. An offset inside a character errors and names its first byte; \
+an offset at or past the end returns empty content with the current \
+size. Pass `mtime_ns` back on `write_file` as `expected_mtime_ns` to \
+detect concurrent edits. A hosted chan server omits `mtime_ns` unless it \
+can prove the file on disk holds the served text, as it cannot while a \
+document has unsaved or conflicted edits, and adds `base` to a page of a \
+document; pass `base` back as `expected_base` for later pages and on \
+write_file. Drawings and files outside chan's documents carry no `base`. \
+Standalone servers refuse `expected_base`.";
+        const WRITE_FILE_TEXT: &str = "\
+Replace the content of a file in the active workspace (creates the \
+parent directory if needed). The path is POSIX-style in chan's public \
+namespace and must be classified by chan-workspace as editable UTF-8 \
+text (.md, .txt, source and config text such as .rs or .json, or known \
+text basenames like Makefile). Content over 2 MiB is refused for both \
+new and existing files. Pass `expected_mtime_ns` (from your earlier \
+read_file response) to make the write a compare-and-swap; on conflict \
+the call errors and you can re-read before retrying. Writes apply \
+immediately. When a request touches multiple files or looks destructive, \
+present a numbered plan and wait for the user's confirmation before any \
+write_file call. On a hosted chan server pass a document page's `base` \
+as `expected_base`: the write applies only while that base is current. A \
+document write's answer can carry `applied_base`, plus `mtime_ns` when \
+the server can prove the file on disk holds the written text. The four \
+typed errors carry `data.code`: `stale_base` (re-read from offset 0), \
+`path_busy` (retry shortly), `write_unflushed` (applied but not \
+confirmed on disk; do not replay), `write_unrecorded` (outcome unknown; \
+re-read before any retry); other tool failures carry no `data` and \
+parameter errors retain -32602. Standalone servers refuse \
+`expected_base`.";
+        const READ_BASE_DOC: &str = "Hosted chan servers only: the `base` of an earlier page of this path, to read a later page of the same version. Standalone servers refuse it.";
+        const WRITE_BASE_DOC: &str = "Hosted chan servers only: the `base` from your last read_file of this path; the write applies only while it is current. Standalone servers refuse it.";
+        assert_eq!(crate::prompts::READ_FILE_DESC, READ_FILE_TEXT);
+        assert_eq!(crate::prompts::WRITE_FILE_DESC, WRITE_FILE_TEXT);
+
+        let standard = |name: &str| {
+            tools::standard_tool_schemas()
+                .into_iter()
+                .find(|schema| schema.name == name)
+                .unwrap_or_else(|| panic!("{name} standard schema"))
+                .parameters
+        };
+        for (tool, mcp, standard, keys, required, doc) in [
+            (
+                "read_file",
+                Value::Object((*read.input_schema).clone()),
+                standard("read_file"),
+                &["path", "offset", "expected_base"][..],
+                &["path"][..],
+                READ_BASE_DOC,
+            ),
+            (
+                "write_file",
+                Value::Object((*write.input_schema).clone()),
+                standard("write_file"),
+                &["path", "content", "expected_mtime_ns", "expected_base"][..],
+                &["path", "content"][..],
+                WRITE_BASE_DOC,
+            ),
+        ] {
+            for (surface, schema) in [("mcp", &mcp), ("standard", &standard)] {
+                let what = format!("{surface} {tool}");
+                assert_eq!(
+                    member_names(&schema["properties"]),
+                    keys.iter().copied().collect::<BTreeSet<_>>(),
+                    "{what}"
+                );
+                assert_eq!(
+                    required_names(schema),
+                    required.iter().copied().collect::<BTreeSet<_>>(),
+                    "{what}"
+                );
+                let property = &schema["properties"]["expected_base"];
+                assert_eq!(property["description"], doc, "{what}");
+                assert_base_schema(schema, property, &what);
+            }
+            // A standard schema is one parameters object with no `$defs`, so
+            // nothing in it may point into one.
+            assert!(!holds_a_ref(&standard), "standard {tool}: {standard}");
+        }
+    }
+
+    /// The schema a property describes: the non-null branch of a nullable
+    /// `anyOf`, through a `$ref` into the root's local `$defs`.
+    fn schema_node<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+        let schema = match schema.get("anyOf").and_then(Value::as_array) {
+            Some(branches) => branches
+                .iter()
+                .find(|branch| branch.get("type") != Some(&json!("null")))
+                .unwrap_or_else(|| panic!("no non-null branch: {schema}")),
+            None => schema,
+        };
+        match schema.get("$ref").and_then(Value::as_str) {
+            Some(reference) => {
+                let name = reference
+                    .strip_prefix("#/$defs/")
+                    .unwrap_or_else(|| panic!("a reference outside the local $defs: {reference}"));
+                root["$defs"]
+                    .get(name)
+                    .unwrap_or_else(|| panic!("no $defs entry for {reference}"))
+            }
+            None => schema,
+        }
+    }
+
+    fn schema_types(schema: &Value) -> BTreeSet<&str> {
+        match &schema["type"] {
+            Value::String(name) => BTreeSet::from([name.as_str()]),
+            Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    fn schema_allows_null(schema: &Value) -> bool {
+        schema_types(schema).contains("null")
+            || schema["anyOf"]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(|branch| branch["type"] == "null"))
+    }
+
+    fn member_names(object: &Value) -> BTreeSet<&str> {
+        object
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {object}"))
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn required_names(schema: &Value) -> BTreeSet<&str> {
+        schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no required list: {schema}"))
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect()
+    }
+
+    fn holds_a_ref(value: &Value) -> bool {
+        match value {
+            Value::Object(members) => {
+                members.contains_key("$ref") || members.values().any(holds_a_ref)
+            }
+            Value::Array(items) => items.iter().any(holds_a_ref),
+            _ => false,
+        }
+    }
+
+    /// An `expected_base` property describes the base's wire rules: a closed
+    /// object at both levels, its required members, the epoch and hash
+    /// patterns, and the largest integer a JSON reader keeps exact as the
+    /// bound of each version and the size.
+    fn assert_base_schema(root: &Value, property: &Value, what: &str) {
+        let max_safe = json!(9_007_199_254_740_991_u64);
+        assert!(schema_allows_null(property), "{what}: {property}");
+        let base = schema_node(root, property);
+        assert!(schema_types(base).contains("object"), "{what}: {base}");
+        assert_eq!(base["additionalProperties"], json!(false), "{what}: {base}");
+        assert_eq!(
+            member_names(&base["properties"]),
+            BTreeSet::from(["path", "epoch", "version", "checkpoint"]),
+            "{what}"
+        );
+        assert_eq!(
+            required_names(base),
+            BTreeSet::from(["path", "epoch", "version"]),
+            "{what}"
+        );
+        let members = &base["properties"];
+        assert_eq!(schema_types(&members["path"]), BTreeSet::from(["string"]));
+        assert_eq!(schema_types(&members["epoch"]), BTreeSet::from(["string"]));
+        assert_eq!(members["epoch"]["pattern"], "^[0-9a-f]{32}$", "{what}");
+        assert_eq!(
+            schema_types(&members["version"]),
+            BTreeSet::from(["integer"])
+        );
+        assert_eq!(members["version"]["maximum"], max_safe, "{what}");
+        assert!(schema_allows_null(&members["checkpoint"]), "{what}");
+        let checkpoint = schema_node(root, &members["checkpoint"]);
+        assert!(
+            schema_types(checkpoint).contains("object"),
+            "{what}: {checkpoint}"
+        );
+        assert_eq!(
+            checkpoint["additionalProperties"],
+            json!(false),
+            "{what}: {checkpoint}"
+        );
+        assert_eq!(
+            member_names(&checkpoint["properties"]),
+            BTreeSet::from(["version", "mtime_ns", "size", "sha256"]),
+            "{what}"
+        );
+        assert_eq!(
+            required_names(checkpoint),
+            BTreeSet::from(["size", "sha256"]),
+            "{what}"
+        );
+        let members = &checkpoint["properties"];
+        assert_eq!(
+            schema_types(&members["version"]),
+            BTreeSet::from(["integer", "null"])
+        );
+        assert_eq!(members["version"]["maximum"], max_safe, "{what}");
+        assert_eq!(
+            schema_types(&members["mtime_ns"]),
+            BTreeSet::from(["string", "null"])
+        );
+        assert_eq!(schema_types(&members["size"]), BTreeSet::from(["integer"]));
+        assert_eq!(members["size"]["maximum"], max_safe, "{what}");
+        assert_eq!(schema_types(&members["sha256"]), BTreeSet::from(["string"]));
+        assert_eq!(members["sha256"]["pattern"], "^[0-9a-f]{64}$", "{what}");
     }
 
     fn fixture() -> (TempDir, TempDir, Server) {
@@ -1428,6 +2085,7 @@ mod tests {
                 Parameters(ReadFileParams {
                     path: "a.md".into(),
                     offset: None,
+                    expected_base: None,
                 }),
                 request_context(),
             )
@@ -1487,6 +2145,7 @@ mod tests {
                     path: "a.md".into(),
                     content: "hi".into(),
                     expected_mtime_ns: None,
+                    expected_base: None,
                 }),
                 request_context(),
             )
@@ -1516,6 +2175,7 @@ mod tests {
                         path: path.into(),
                         content: body.into(),
                         expected_mtime_ns: None,
+                        expected_base: None,
                     }),
                     request_context(),
                 )
@@ -1526,6 +2186,7 @@ mod tests {
                     Parameters(ReadFileParams {
                         path: path.into(),
                         offset: None,
+                        expected_base: None,
                     }),
                     request_context(),
                 )
@@ -1691,6 +2352,7 @@ mod tests {
                     path: "img.png".into(),
                     content: "x".into(),
                     expected_mtime_ns: None,
+                    expected_base: None,
                 }),
                 request_context(),
             )
@@ -1718,6 +2380,7 @@ mod tests {
                     path: "img.png".into(),
                     content: "x".into(),
                     expected_mtime_ns: None,
+                    expected_base: None,
                 }),
                 request_context(),
             )
@@ -2352,6 +3015,2129 @@ mod tests {
             assert!(reply["result"]["content"][0]["text"].is_string(), "{reply}");
             assert_eq!(workspace.read_text("done.md").unwrap(), "landed");
             assert_eq!(strong, 1, "the finished body kept its workspace");
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A standalone server cannot verify a hosted base, so a supplied one is
+    /// refused before the file is touched, over the wire and through
+    /// `tools::execute` alike, while an explicit null reads as absent.
+    #[tokio::test]
+    async fn standalone_server_refuses_expected_base() {
+        const REFUSAL: &str = "expected_base needs a hosted chan server; omit it";
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (_cfg, root, server) = fixture();
+            let kept = root.path().join("kept.md");
+            std::fs::write(&kept, "original").unwrap();
+            let modified = std::fs::metadata(&kept).unwrap().modified().unwrap();
+            let base = serde_json::json!({
+                "path": "kept.md",
+                "epoch": "0123456789abcdef0123456789abcdef",
+                "version": 3,
+                "checkpoint": {
+                    "version": 3,
+                    "mtime_ns": "1700000000000000000",
+                    "size": 8,
+                    "sha256": "0123456789abcdef".repeat(4),
+                },
+            });
+            let workspace = (server.workspace_for)().await.unwrap();
+            let (client, peer) = tokio::io::duplex(64 * 1024);
+            let (read, write) = tokio::io::split(peer);
+            let session = tokio::spawn(server.clone().serve_io(read, write));
+            let (read, mut write) = tokio::io::split(client);
+            let mut read = BufReader::new(read);
+            initialize(&mut read, &mut write).await;
+
+            let based = [
+                (
+                    "read_file",
+                    serde_json::json!({"path": "kept.md", "expected_base": base}),
+                ),
+                (
+                    "write_file",
+                    serde_json::json!({"path": "kept.md", "content": "must not land",
+                        "expected_base": base}),
+                ),
+            ];
+            for (id, (name, arguments)) in (3..).zip(based.iter()) {
+                write_rpc(
+                    &mut write,
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments}}),
+                )
+                .await;
+                let reply = read_rpc(&mut read).await;
+                assert_eq!(
+                    reply["error"],
+                    serde_json::json!({"code": -32603, "message": format!("tool error: {REFUSAL}")}),
+                    "{name} with a base answered {reply}"
+                );
+                assert!(reply.get("result").is_none(), "{reply}");
+            }
+            let ctx = ToolContext::new(workspace);
+            for (name, arguments) in &based {
+                match tools::execute(name, arguments, &ctx) {
+                    Err(LlmError::Tool(message)) => assert_eq!(message, REFUSAL, "{name}"),
+                    other => panic!("{name} with a base answered {other:?}"),
+                }
+            }
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), "original");
+            assert_eq!(
+                std::fs::metadata(&kept).unwrap().modified().unwrap(),
+                modified,
+                "a refused write touched the file"
+            );
+
+            write_rpc(
+                &mut write,
+                serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "read_file",
+                        "arguments": {"path": "kept.md", "expected_base": null}}}),
+            )
+            .await;
+            let reply = read_rpc(&mut read).await;
+            let text = reply["result"]["content"][0]["text"].as_str();
+            let page: serde_json::Value =
+                serde_json::from_str(text.unwrap_or_else(|| panic!("{reply}"))).unwrap();
+            assert_eq!(page["content"], "original", "{reply}");
+            write_rpc(
+                &mut write,
+                serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "write_file", "arguments": {"path": "kept.md",
+                        "content": "landed over the wire", "expected_base": null}}}),
+            )
+            .await;
+            let reply = read_rpc(&mut read).await;
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert_eq!(
+                std::fs::read_to_string(&kept).unwrap(),
+                "landed over the wire"
+            );
+
+            let page = tools::execute(
+                "read_file",
+                &serde_json::json!({"path": "kept.md", "expected_base": null}),
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(page["content"], "landed over the wire");
+            let written = tools::execute(
+                "write_file",
+                &serde_json::json!({"path": "kept.md", "content": "landed directly",
+                    "expected_base": null}),
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(written["bytes_written"], "landed directly".len());
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), "landed directly");
+            session.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    // A hosted server answers `read_file` and `write_file` through its text
+    // adapter. These tests script the adapter and read both what the server
+    // answers and what it handed the adapter.
+
+    /// A history id with a leading zero and letters, which a numeric or
+    /// case-folding reading would change.
+    const E1: &str = "0123456789abcdef0123456789abcdef";
+    /// Differs from `E1` only in its high half, which a compare of the low
+    /// half alone would miss.
+    const E2: &str = "fedcba98765432100123456789abcdef";
+    /// The head version of the fixture bases.
+    const H: u64 = 7;
+    /// The time the clean fixture checkpoint proves.
+    const T: i64 = 1_700_000_000_123_456_789;
+    /// A host path an adapter's error text or base can carry.
+    const MARKER: &str = "/home/hostuser/chan-marker/notes.md";
+    /// The part of `MARKER` no answer may show.
+    const MARKER_TOKEN: &str = "chan-marker";
+    const STALE_TEXT: &str = "stale base: the file changed; re-read from offset 0 before retrying";
+    const BUSY_TEXT: &str = "path busy: retry shortly";
+    const UNFLUSHED_TEXT: &str =
+        "write unflushed: applied, disk publication unconfirmed; do not replay";
+    const UNRECORDED_TEXT: &str = "write unrecorded: outcome unknown; re-read before any retry";
+
+    fn sha256_hex() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    /// A checkpoint that proves the head version `H` on disk at `T`.
+    fn clean_checkpoint() -> HostedCheckpoint {
+        HostedCheckpoint {
+            version: Some(H),
+            mtime_ns: Some(T.to_string()),
+            size: 42,
+            sha256: sha256_hex(),
+        }
+    }
+
+    fn hosted_base(path: &str, epoch: &str, checkpoint: Option<HostedCheckpoint>) -> HostedBase {
+        HostedBase {
+            path: path.to_owned(),
+            epoch: epoch.to_owned(),
+            version: H,
+            checkpoint,
+        }
+    }
+
+    fn clean_base(path: &str) -> HostedBase {
+        hosted_base(path, E1, Some(clean_checkpoint()))
+    }
+
+    /// A base whose path is a host path, which no document lineage mints.
+    fn unsafe_base() -> HostedBase {
+        clean_base(MARKER)
+    }
+
+    /// The wire form of `base`, written field by field so an expectation does
+    /// not lean on the serializer it checks.
+    fn base_json(base: &HostedBase) -> Value {
+        json!({
+            "path": base.path,
+            "epoch": base.epoch,
+            "version": base.version,
+            "checkpoint": base.checkpoint.as_ref().map(|checkpoint| json!({
+                "version": checkpoint.version,
+                "mtime_ns": checkpoint.mtime_ns,
+                "size": checkpoint.size,
+                "sha256": checkpoint.sha256,
+            })),
+        })
+    }
+
+    fn page(
+        content: &str,
+        size: u64,
+        mtime_ns: Option<i64>,
+        base: Option<HostedBase>,
+    ) -> HostedPage {
+        HostedPage {
+            content: content.to_owned(),
+            size,
+            mtime_ns,
+            base,
+        }
+    }
+
+    fn written(mtime_ns: Option<i64>, applied_base: Option<HostedBase>) -> HostedWritten {
+        HostedWritten {
+            mtime_ns,
+            applied_base,
+        }
+    }
+
+    /// A tool failure as the wire carries it: always -32603, with `data` only
+    /// for a typed outcome.
+    fn tool_error(message: &str, data: Option<Value>) -> Value {
+        let mut error = json!({"code": -32603, "message": message});
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        error
+    }
+
+    fn stale_error(current_base: Option<&HostedBase>) -> Value {
+        tool_error(
+            STALE_TEXT,
+            Some(json!({"code": "stale_base", "current_base": current_base.map(base_json)})),
+        )
+    }
+
+    fn unflushed_error(applied_base: Option<&HostedBase>) -> Value {
+        tool_error(
+            UNFLUSHED_TEXT,
+            Some(json!({"code": "write_unflushed", "applied_base": applied_base.map(base_json)})),
+        )
+    }
+
+    /// One adapter call, as the server made it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum StubCall {
+        Read {
+            path: String,
+            offset: u64,
+            expected_base: Option<HostedBase>,
+        },
+        Write {
+            path: String,
+            content: String,
+            expected_base: Option<HostedBase>,
+            expected_mtime_ns: Option<i64>,
+        },
+    }
+
+    impl StubCall {
+        fn path(&self) -> &str {
+            match self {
+                StubCall::Read { path, .. } | StubCall::Write { path, .. } => path,
+            }
+        }
+
+        fn offset(&self) -> u64 {
+            match self {
+                StubCall::Read { offset, .. } => *offset,
+                StubCall::Write { .. } => 0,
+            }
+        }
+
+        fn content(&self) -> &str {
+            match self {
+                StubCall::Write { content, .. } => content,
+                StubCall::Read { .. } => "",
+            }
+        }
+    }
+
+    /// Where a stub write waits for its release.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Park {
+        /// On entry, before anything else.
+        Entry,
+        /// At the issue point, before it reads the cancel flag.
+        Issue,
+        /// After it issued its mutation, before it reports.
+        Issued,
+    }
+
+    // A script's error is boxed: clippy's large-error lint covers closures,
+    // and the stub unboxes it into the adapter's own error.
+    type Scripted<T> = Result<T, Box<HostedTextError>>;
+    type ReadScript = Box<dyn Fn(&StubCall) -> Scripted<HostedPage> + Send + Sync>;
+    type WriteScript = Box<dyn Fn(&StubCall) -> Scripted<HostedWritten> + Send + Sync>;
+
+    /// A scripted adapter. It records each call with its cancel flag when the
+    /// server builds the call's future, answers from its scripts, can park a
+    /// read on entry or a write at one `Park` point until released, issues a
+    /// write only while the flag is clear at its issue point, and records the
+    /// flag each of its futures sees as it drops.
+    struct StubHosted {
+        read: ReadScript,
+        write: WriteScript,
+        park_reads: bool,
+        park_writes: Option<Park>,
+        parked: AtomicUsize,
+        release: tokio::sync::Semaphore,
+        issued: AtomicUsize,
+        calls: std::sync::Mutex<Vec<(StubCall, Arc<AtomicBool>)>>,
+        issue_flags: std::sync::Mutex<Vec<bool>>,
+        dropped: std::sync::Mutex<Vec<bool>>,
+    }
+
+    /// Records the cancel flag as the adapter future that owns it drops.
+    struct DropProbe<'a> {
+        cancel: Arc<AtomicBool>,
+        dropped: &'a std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Drop for DropProbe<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut dropped) = self.dropped.lock() {
+                dropped.push(self.cancel.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    fn unscripted() -> Box<HostedTextError> {
+        Box::new(HostedTextError::Other(LlmError::Tool(
+            "unscripted stub call".into(),
+        )))
+    }
+
+    impl StubHosted {
+        fn new<R, W>(read: R, write: W) -> Self
+        where
+            R: Fn(&StubCall) -> Scripted<HostedPage> + Send + Sync + 'static,
+            W: Fn(&StubCall) -> Scripted<HostedWritten> + Send + Sync + 'static,
+        {
+            Self {
+                read: Box::new(read),
+                write: Box::new(write),
+                park_reads: false,
+                park_writes: None,
+                parked: AtomicUsize::new(0),
+                release: tokio::sync::Semaphore::new(0),
+                issued: AtomicUsize::new(0),
+                calls: std::sync::Mutex::new(Vec::new()),
+                issue_flags: std::sync::Mutex::new(Vec::new()),
+                dropped: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reads<R>(read: R) -> Self
+        where
+            R: Fn(&StubCall) -> Scripted<HostedPage> + Send + Sync + 'static,
+        {
+            Self::new(read, |_| Err(unscripted()))
+        }
+
+        fn writes<W>(write: W) -> Self
+        where
+            W: Fn(&StubCall) -> Scripted<HostedWritten> + Send + Sync + 'static,
+        {
+            Self::new(|_| Err(unscripted()), write)
+        }
+
+        fn park_reads(mut self) -> Self {
+            self.park_reads = true;
+            self
+        }
+
+        fn park_writes(mut self, at: Park) -> Self {
+            self.park_writes = Some(at);
+            self
+        }
+
+        fn calls(&self) -> Vec<StubCall> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(call, _)| call.clone())
+                .collect()
+        }
+
+        /// The cancel flag the server handed the `index`th call.
+        fn flag(&self, index: usize) -> Arc<AtomicBool> {
+            Arc::clone(&self.calls.lock().unwrap()[index].1)
+        }
+
+        fn parked(&self) -> usize {
+            self.parked.load(Ordering::SeqCst)
+        }
+
+        fn issued(&self) -> usize {
+            self.issued.load(Ordering::SeqCst)
+        }
+
+        fn issue_flags(&self) -> Vec<bool> {
+            self.issue_flags.lock().unwrap().clone()
+        }
+
+        fn dropped(&self) -> Vec<bool> {
+            self.dropped.lock().unwrap().clone()
+        }
+
+        /// Wait up to 5 s until `count` calls in all have parked.
+        async fn wait_parked(&self, count: usize) -> bool {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.parked() < count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        /// Let one parked call go on.
+        fn release_one(&self) {
+            self.release.add_permits(1);
+        }
+
+        /// Let every parked call, and every later one, go on.
+        fn release_all(&self) {
+            self.release.close();
+        }
+
+        fn record(&self, call: StubCall, cancel: &Arc<AtomicBool>) -> DropProbe<'_> {
+            self.calls.lock().unwrap().push((call, Arc::clone(cancel)));
+            DropProbe {
+                cancel: Arc::clone(cancel),
+                dropped: &self.dropped,
+            }
+        }
+
+        async fn park(&self) {
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            // A closed semaphore lets every call through, so a failing test
+            // never leaves one parked.
+            if let Ok(permit) = self.release.acquire().await {
+                permit.forget();
+            }
+        }
+
+        async fn park_write_at(&self, at: Park) {
+            if self.park_writes == Some(at) {
+                self.park().await;
+            }
+        }
+    }
+
+    impl HostedText for StubHosted {
+        fn read(
+            &self,
+            path: String,
+            offset: u64,
+            expected_base: Option<HostedBase>,
+            cancel: Arc<AtomicBool>,
+        ) -> HostedFuture<'_, HostedPage> {
+            let call = StubCall::Read {
+                path,
+                offset,
+                expected_base,
+            };
+            let probe = self.record(call.clone(), &cancel);
+            Box::pin(async move {
+                let _probe = probe;
+                if self.park_reads {
+                    self.park().await;
+                }
+                (self.read)(&call).map_err(|error| *error)
+            })
+        }
+
+        fn write(
+            &self,
+            path: String,
+            content: String,
+            expected_base: Option<HostedBase>,
+            expected_mtime_ns: Option<i64>,
+            cancel: Arc<AtomicBool>,
+        ) -> HostedFuture<'_, HostedWritten> {
+            let call = StubCall::Write {
+                path,
+                content,
+                expected_base,
+                expected_mtime_ns,
+            };
+            let probe = self.record(call.clone(), &cancel);
+            Box::pin(async move {
+                let _probe = probe;
+                self.park_write_at(Park::Entry).await;
+                self.park_write_at(Park::Issue).await;
+                // The issue point: the mutation goes out only while the flag
+                // is clear, and once out it is reported whatever the flag.
+                let cancelled = cancel.load(Ordering::SeqCst);
+                self.issue_flags.lock().unwrap().push(cancelled);
+                if cancelled {
+                    return Err(HostedTextError::Cancelled);
+                }
+                self.issued.fetch_add(1, Ordering::SeqCst);
+                self.park_write_at(Park::Issued).await;
+                (self.write)(&call).map_err(|error| *error)
+            })
+        }
+    }
+
+    /// A hosted server over `stub` whose resolver never yields a workspace,
+    /// so a text tool that reached the resolver would answer `workspace is
+    /// closed`.
+    fn hosted_server(stub: &Arc<StubHosted>) -> Server {
+        Server::hosted(|| std::future::ready(None), Arc::<StubHosted>::clone(stub))
+    }
+
+    /// A tool's answer as JSON: the object a success carries as its text, or
+    /// the error object a failure carries.
+    fn decoded(answer: std::result::Result<String, ErrorData>) -> Result<Value, Value> {
+        answer
+            .map(|text| serde_json::from_str(&text).unwrap())
+            .map_err(|error| serde_json::to_value(error).unwrap())
+    }
+
+    async fn read_hosted(server: &Server, path: &str, offset: Option<u64>) -> Result<Value, Value> {
+        let params = ReadFileParams {
+            path: path.to_owned(),
+            offset,
+            expected_base: None,
+        };
+        decoded(
+            server
+                .read_file(Parameters(params), request_context())
+                .await,
+        )
+    }
+
+    async fn write_hosted(server: &Server, path: &str, content: &str) -> Result<Value, Value> {
+        let params = WriteFileParams {
+            path: path.to_owned(),
+            content: content.to_owned(),
+            expected_mtime_ns: None,
+            expected_base: None,
+        };
+        decoded(
+            server
+                .write_file(Parameters(params), request_context())
+                .await,
+        )
+    }
+
+    /// Wait up to 1 s for `flag` to be set.
+    async fn wait_set(flag: &AtomicBool) -> bool {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !flag.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// How a client frames its messages.
+    #[derive(Debug, Clone, Copy)]
+    enum Framing {
+        Newline,
+        ContentLength,
+    }
+
+    /// An initialized client session with a server over an in-memory pipe.
+    struct Wire {
+        framing: Framing,
+        read: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        session: tokio::task::JoinHandle<crate::error::Result<()>>,
+        next_id: u64,
+    }
+
+    impl Drop for Wire {
+        fn drop(&mut self) {
+            self.session.abort();
+        }
+    }
+
+    impl Wire {
+        async fn open(server: Server, framing: Framing) -> Self {
+            let (client, peer) = tokio::io::duplex(64 * 1024);
+            let (read, write) = tokio::io::split(peer);
+            let session = tokio::spawn(server.serve_io(read, write));
+            let (read, write) = tokio::io::split(client);
+            let mut wire = Wire {
+                framing,
+                read: BufReader::new(read),
+                write,
+                session,
+                next_id: 3,
+            };
+            match framing {
+                Framing::Newline => initialize(&mut wire.read, &mut wire.write).await,
+                Framing::ContentLength => {
+                    wire.send(json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                            "clientInfo": {"name": "hosted-test", "version": "0"}}
+                    }))
+                    .await;
+                    assert_eq!(wire.recv().await["result"]["serverInfo"]["name"], "chan");
+                    wire.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                        .await;
+                    wire.send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+                        .await;
+                    assert_eq!(wire.recv().await["id"], 2);
+                }
+            }
+            wire
+        }
+
+        async fn send(&mut self, message: Value) {
+            match self.framing {
+                Framing::Newline => write_rpc(&mut self.write, message).await,
+                Framing::ContentLength => {
+                    write_content_length_frame(&mut self.write, message.to_string().as_bytes())
+                        .await
+                        .unwrap()
+                }
+            }
+        }
+
+        async fn recv(&mut self) -> Value {
+            match self.framing {
+                Framing::Newline => read_rpc(&mut self.read).await,
+                Framing::ContentLength => {
+                    let header = read_frame_header(&mut self.read)
+                        .await
+                        .unwrap()
+                        .expect("a reply frame");
+                    let mut body = vec![0u8; parse_content_length(&header).unwrap()];
+                    self.read.read_exact(&mut body).await.unwrap();
+                    serde_json::from_slice(&body).unwrap()
+                }
+            }
+        }
+
+        /// Send a tool call and return its request id.
+        async fn start(&mut self, name: &str, arguments: Value) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}))
+                .await;
+            id
+        }
+
+        /// Call a tool and return its reply.
+        async fn call(&mut self, name: &str, arguments: Value) -> Value {
+            let id = self.start(name, arguments).await;
+            let reply = self.recv().await;
+            assert_eq!(reply["id"], id, "{reply}");
+            reply
+        }
+
+        async fn cancel(&mut self, id: u64) {
+            self.send(
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": id, "reason": "test cancellation"}}),
+            )
+            .await;
+        }
+    }
+
+    /// The answer a reply carries: its text decoded on success, its error
+    /// object on failure.
+    fn reply_answer(reply: &Value) -> Result<Value, Value> {
+        match reply.get("error") {
+            Some(error) => {
+                assert!(reply.get("result").is_none(), "{reply}");
+                Err(error.clone())
+            }
+            None => {
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{reply}"));
+                Ok(serde_json::from_str(text).unwrap())
+            }
+        }
+    }
+
+    /// An adapter error a hosted call can end with, scripted by the request
+    /// path, and the error object it must answer.
+    struct ErrorRow {
+        path: &'static str,
+        on_read: bool,
+        error: HostedTextError,
+        answer: Value,
+    }
+
+    fn error_rows() -> Vec<ErrorRow> {
+        let row = |path, on_read, error, answer| ErrorRow {
+            path,
+            on_read,
+            error,
+            answer,
+        };
+        let stale = clean_base("rows/stale.md");
+        let unflushed = clean_base("rows/unflushed.md");
+        vec![
+            row(
+                "rows/stale.md",
+                true,
+                HostedTextError::Stale {
+                    current_base: Some(stale.clone()),
+                },
+                stale_error(Some(&stale)),
+            ),
+            row(
+                "rows/stale-null.md",
+                true,
+                HostedTextError::Stale { current_base: None },
+                stale_error(None),
+            ),
+            row(
+                "rows/stale-unsafe.md",
+                true,
+                HostedTextError::Stale {
+                    current_base: Some(unsafe_base()),
+                },
+                stale_error(None),
+            ),
+            row(
+                "rows/busy.md",
+                true,
+                HostedTextError::Busy,
+                tool_error(BUSY_TEXT, Some(json!({"code": "path_busy"}))),
+            ),
+            row(
+                "rows/unflushed.md",
+                false,
+                HostedTextError::Unflushed {
+                    applied_base: Some(unflushed.clone()),
+                },
+                unflushed_error(Some(&unflushed)),
+            ),
+            row(
+                "rows/unflushed-null.md",
+                false,
+                HostedTextError::Unflushed { applied_base: None },
+                unflushed_error(None),
+            ),
+            row(
+                "rows/unflushed-unsafe.md",
+                false,
+                HostedTextError::Unflushed {
+                    applied_base: Some(unsafe_base()),
+                },
+                unflushed_error(None),
+            ),
+            row(
+                "rows/unrecorded.md",
+                false,
+                HostedTextError::Unrecorded,
+                tool_error(UNRECORDED_TEXT, Some(json!({"code": "write_unrecorded"}))),
+            ),
+            row(
+                "rows/cancelled.md",
+                true,
+                HostedTextError::Cancelled,
+                tool_error("request cancelled", None),
+            ),
+            row(
+                "rows/closed.md",
+                true,
+                HostedTextError::Closed,
+                tool_error("workspace is closed", None),
+            ),
+            row(
+                "rows/core.md",
+                true,
+                HostedTextError::Other(LlmError::Core(format!("cannot open {MARKER}"))),
+                tool_error("workspace operation failed", None),
+            ),
+            row(
+                "rows/path-refused.md",
+                true,
+                HostedTextError::Other(LlmError::PathRefused(format!("refusing {MARKER}"))),
+                tool_error(
+                    "path refused: not editable, not a regular file, or escapes workspace root",
+                    None,
+                ),
+            ),
+            row(
+                "rows/io.md",
+                true,
+                HostedTextError::Other(LlmError::Io(format!("{MARKER}: denied"))),
+                tool_error("i/o error", None),
+            ),
+            row(
+                "rows/mcp.md",
+                true,
+                HostedTextError::Other(LlmError::Mcp(format!("socket {MARKER}"))),
+                tool_error("mcp error", None),
+            ),
+            row(
+                "rows/write-conflict.md",
+                false,
+                HostedTextError::Other(LlmError::WriteConflict {
+                    current_mtime_ns: Some(T),
+                }),
+                tool_error(
+                    &format!("write conflict: file changed on disk (current mtime ns: Some({T}))"),
+                    None,
+                ),
+            ),
+        ]
+    }
+
+    /// The scripted error for a request path.
+    fn row_error(path: &str) -> Box<HostedTextError> {
+        error_rows()
+            .into_iter()
+            .find(|row| row.path == path)
+            .map_or_else(unscripted, |row| Box::new(row.error))
+    }
+
+    /// A hosted page answers every field a disk page answers, its path in the
+    /// request's spelling, plus the base it was cut from; a hosted write
+    /// answers its applied base. A base's nullable members are written out as
+    /// null, never left out.
+    #[tokio::test]
+    async fn hosted_answers_carry_bases_and_every_existing_field() {
+        fn open_base() -> HostedBase {
+            let checkpoint = HostedCheckpoint {
+                version: None,
+                mtime_ns: None,
+                ..clean_checkpoint()
+            };
+            hosted_base("notes/draft.md", E1, Some(checkpoint))
+        }
+        fn bare_base() -> HostedBase {
+            hosted_base("notes/draft.md", E1, None)
+        }
+        let stub = Arc::new(StubHosted::new(
+            |call| {
+                Ok(match call.offset() {
+                    6 => page("second", 40, Some(T), Some(clean_base("notes/draft.md"))),
+                    12 => page("rest", 16, None, Some(open_base())),
+                    _ => page("bare", 4, None, Some(bare_base())),
+                })
+            },
+            |call| {
+                Ok(match call.content() {
+                    "new text" => written(Some(T), Some(clean_base("notes/draft.md"))),
+                    "open" => written(None, Some(open_base())),
+                    _ => written(None, Some(bare_base())),
+                })
+            },
+        ));
+        let server = hosted_server(&stub);
+        let spelled = "notes//draft.md";
+        let clean = base_json(&clean_base("notes/draft.md"));
+        let open = base_json(&open_base());
+        let bare = base_json(&bare_base());
+        assert_eq!(open["checkpoint"]["version"], Value::Null);
+        assert_eq!(bare["checkpoint"], Value::Null);
+
+        assert_eq!(
+            read_hosted(&server, spelled, Some(6)).await,
+            Ok(json!({
+                "path": spelled,
+                "content": "second",
+                "size": 40,
+                "mtime_ns": T,
+                "truncated": true,
+                "next_offset": 12,
+                "note": "file page at byte 6 truncated; full size 40",
+                "base": clean,
+            }))
+        );
+        assert_eq!(
+            read_hosted(&server, spelled, Some(12)).await,
+            Ok(json!({"path": spelled, "content": "rest", "size": 16, "base": open}))
+        );
+        assert_eq!(
+            read_hosted(&server, spelled, None).await,
+            Ok(json!({"path": spelled, "content": "bare", "size": 4, "base": bare}))
+        );
+        assert_eq!(
+            write_hosted(&server, spelled, "new text").await,
+            Ok(json!({
+                "path": spelled,
+                "bytes_written": 8,
+                "mtime_ns": T,
+                "applied_base": clean,
+            }))
+        );
+        assert_eq!(
+            write_hosted(&server, spelled, "open").await,
+            Ok(json!({"path": spelled, "bytes_written": 4, "applied_base": open}))
+        );
+        assert_eq!(
+            write_hosted(&server, spelled, "bare").await,
+            Ok(json!({"path": spelled, "bytes_written": 4, "applied_base": bare}))
+        );
+    }
+
+    /// A hosted document cut with `text_page` pages exactly as the same text
+    /// read from disk does, so a model walks either the same way.
+    #[tokio::test]
+    async fn hosted_pages_split_like_disk_pages() {
+        let cap = tools::READ_FILE_CAP_BYTES;
+        let text = format!(
+            "{}\u{e9}{}\u{20ac}{}\u{10348}tail",
+            "x".repeat(cap - 1),
+            "y".repeat(cap - 6),
+            "z".repeat(cap - 7),
+        );
+        let (_cfg, root, standalone) = fixture();
+        std::fs::write(root.path().join("paged.md"), &text).unwrap();
+        let ctx = ToolContext::new((standalone.workspace_for)().await.unwrap());
+        let served = text.clone();
+        let stub = Arc::new(StubHosted::reads(move |call| {
+            let content = tools::text_page(&served, call.offset())
+                .map_err(|error| Box::new(HostedTextError::Other(error)))?;
+            Ok(page(content, served.len() as u64, None, None))
+        }));
+        let server = hosted_server(&stub);
+        let mut offset = 0_u64;
+        let mut pages = 0;
+        loop {
+            let disk = tools::execute(
+                "read_file",
+                &json!({"path": "paged.md", "offset": offset}),
+                &ctx,
+            )
+            .unwrap();
+            let hosted = read_hosted(&server, "paged.md", Some(offset))
+                .await
+                .unwrap();
+            for key in ["content", "size", "truncated", "next_offset", "note"] {
+                assert!(
+                    hosted.get(key) == disk.get(key),
+                    "page {pages} at byte {offset}: `{key}` differs from the disk page"
+                );
+            }
+            pages += 1;
+            match disk.get("next_offset") {
+                Some(next) => offset = next.as_u64().unwrap(),
+                None => break,
+            }
+            assert!(pages < 8, "the disk read did not reach the end");
+        }
+        assert_eq!(pages, 4);
+    }
+
+    /// A page past the cap is an adapter fault and never reaches a client;
+    /// a page of exactly the cap is answered.
+    #[tokio::test]
+    async fn hosted_read_refuses_a_page_over_the_cap() {
+        let cap = tools::READ_FILE_CAP_BYTES;
+        let stub = Arc::new(StubHosted::reads(move |call| {
+            let length = if call.path() == "over.md" {
+                cap + 1
+            } else {
+                cap
+            };
+            Ok(page(&"x".repeat(length), length as u64, None, None))
+        }));
+        let server = hosted_server(&stub);
+        assert_eq!(
+            read_hosted(&server, "over.md", None).await,
+            Err(tool_error("workspace operation failed", None))
+        );
+        let at_cap = read_hosted(&server, "at.md", None).await;
+        assert!(
+            at_cap == Ok(json!({"path": "at.md", "content": "x".repeat(cap), "size": cap})),
+            "a page of exactly the cap was not answered whole"
+        );
+    }
+
+    /// chan-llm cannot prove a time, only refute one: a negative time, or a
+    /// time beside a base whose checkpoint does not hold that base's version
+    /// at that time, is left out of the answer.
+    #[tokio::test]
+    async fn hosted_answers_omit_mtime_ns_their_base_does_not_prove() {
+        /// The adapter's time and base for a request path, and the time the
+        /// answer may carry.
+        struct Case {
+            name: &'static str,
+            mtime_ns: Option<i64>,
+            base: Option<HostedBase>,
+            kept: Option<i64>,
+        }
+        fn cases() -> Vec<Case> {
+            let case = |name: &'static str,
+                        mtime_ns,
+                        checkpoint: Option<Option<HostedCheckpoint>>,
+                        kept| Case {
+                name,
+                mtime_ns,
+                base: checkpoint.map(|checkpoint| hosted_base(name, E1, checkpoint)),
+                kept,
+            };
+            let clean = || Some(Some(clean_checkpoint()));
+            vec![
+                case("clean", Some(T), clean(), Some(T)),
+                case(
+                    "dirty",
+                    Some(T),
+                    Some(Some(HostedCheckpoint {
+                        version: Some(H - 2),
+                        ..clean_checkpoint()
+                    })),
+                    None,
+                ),
+                case("no-checkpoint", Some(T), Some(None), None),
+                case(
+                    "null-version",
+                    Some(T),
+                    Some(Some(HostedCheckpoint {
+                        version: None,
+                        ..clean_checkpoint()
+                    })),
+                    None,
+                ),
+                case(
+                    "null-time",
+                    Some(T),
+                    Some(Some(HostedCheckpoint {
+                        mtime_ns: None,
+                        ..clean_checkpoint()
+                    })),
+                    None,
+                ),
+                case("mismatched", Some(T + 1), clean(), None),
+                case("negative-with-base", Some(-1), clean(), None),
+                case("negative", Some(-1), None, None),
+                case("adapter-none", None, clean(), None),
+                case("baseless", Some(T), None, Some(T)),
+                case("baseless-zero", Some(0), None, Some(0)),
+            ]
+        }
+        fn case(path: &str) -> Case {
+            cases().into_iter().find(|case| case.name == path).unwrap()
+        }
+        let stub = Arc::new(StubHosted::new(
+            |call| {
+                let case = case(call.path());
+                Ok(page("page", 4, case.mtime_ns, case.base))
+            },
+            |call| {
+                let case = case(call.path());
+                Ok(written(case.mtime_ns, case.base))
+            },
+        ));
+        let server = hosted_server(&stub);
+        for Case {
+            name, base, kept, ..
+        } in cases()
+        {
+            let mut read = json!({"path": name, "content": "page", "size": 4});
+            let mut write = json!({"path": name, "bytes_written": 4});
+            if let Some(kept) = kept {
+                read["mtime_ns"] = json!(kept);
+                write["mtime_ns"] = json!(kept);
+            }
+            if let Some(base) = &base {
+                read["base"] = base_json(base);
+                write["applied_base"] = base_json(base);
+            }
+            assert_eq!(
+                read_hosted(&server, name, None).await,
+                Ok(read),
+                "read {name}"
+            );
+            assert_eq!(
+                write_hosted(&server, name, "page").await,
+                Ok(write),
+                "write {name}"
+            );
+        }
+    }
+
+    /// A hosted text call hands the adapter exactly what the client sent,
+    /// decoded, and never resolves the workspace, which still serves the
+    /// other tools.
+    #[tokio::test]
+    async fn hosted_calls_pass_expected_base_and_mtime_to_the_adapter() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let base = clean_base("notes/a.md");
+            let stub = Arc::new(StubHosted::new(
+                |call| Ok(page("tail", 11, None, Some(clean_base(call.path())))),
+                |call| Ok(written(None, Some(clean_base(call.path())))),
+            ));
+            let resolutions = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&resolutions);
+            let server = Server::hosted(
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(None)
+                },
+                Arc::<StubHosted>::clone(&stub),
+            );
+            let mut wire = Wire::open(server, Framing::Newline).await;
+            let read = wire
+                .call(
+                    "read_file",
+                    json!({"path": "notes/a.md", "offset": 7, "expected_base": base_json(&base)}),
+                )
+                .await;
+            let write = wire
+                .call(
+                    "write_file",
+                    json!({"path": "notes/a.md", "content": "replacement",
+                        "expected_base": base_json(&base), "expected_mtime_ns": T}),
+                )
+                .await;
+            assert_eq!(
+                reply_answer(&read),
+                Ok(json!({"path": "notes/a.md", "content": "tail", "size": 11,
+                    "base": base_json(&base)}))
+            );
+            assert_eq!(
+                reply_answer(&write),
+                Ok(json!({"path": "notes/a.md", "bytes_written": 11,
+                    "applied_base": base_json(&base)}))
+            );
+            assert_eq!(
+                stub.calls(),
+                vec![
+                    StubCall::Read {
+                        path: "notes/a.md".into(),
+                        offset: 7,
+                        expected_base: Some(base.clone()),
+                    },
+                    StubCall::Write {
+                        path: "notes/a.md".into(),
+                        content: "replacement".into(),
+                        expected_base: Some(base.clone()),
+                        expected_mtime_ns: Some(T),
+                    },
+                ]
+            );
+            assert_eq!(
+                resolutions.load(Ordering::SeqCst),
+                0,
+                "a hosted text call resolved the workspace"
+            );
+            // The resolver still serves the other tools, so the count above
+            // would have moved had a text call reached it.
+            let listed = wire.call("list_files", json!({})).await;
+            assert_eq!(
+                reply_answer(&listed),
+                Err(tool_error("workspace is closed", None))
+            );
+            assert_eq!(resolutions.load(Ordering::SeqCst), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A read with a base answers only a page of that whole base: another
+    /// path, history, version or checkpoint is stale, and so is a page with
+    /// no base. A member the client left out reads as null and matches only
+    /// a page whose member is null.
+    #[tokio::test]
+    async fn hosted_read_compares_the_whole_base() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            /// The base of the page served at each offset.
+            fn served(offset: u64) -> Option<HostedBase> {
+                let with = |checkpoint: HostedCheckpoint| {
+                    Some(hosted_base("notes/a.md", E1, Some(checkpoint)))
+                };
+                match offset {
+                    0 => Some(clean_base("notes/a.md")),
+                    1 => Some(clean_base("notes/b.md")),
+                    2 => Some(hosted_base("notes/a.md", E2, Some(clean_checkpoint()))),
+                    3 => Some(HostedBase {
+                        version: H + 1,
+                        ..clean_base("notes/a.md")
+                    }),
+                    4 => with(HostedCheckpoint {
+                        version: Some(H - 2),
+                        ..clean_checkpoint()
+                    }),
+                    5 => with(HostedCheckpoint {
+                        sha256: "f".repeat(64),
+                        ..clean_checkpoint()
+                    }),
+                    6 => None,
+                    7 => Some(hosted_base("notes/a.md", E1, None)),
+                    8 => with(HostedCheckpoint {
+                        version: None,
+                        mtime_ns: None,
+                        ..clean_checkpoint()
+                    }),
+                    9 => with(HostedCheckpoint {
+                        mtime_ns: None,
+                        ..clean_checkpoint()
+                    }),
+                    _ => with(HostedCheckpoint {
+                        version: None,
+                        ..clean_checkpoint()
+                    }),
+                }
+            }
+            let stub = Arc::new(StubHosted::reads(|call| {
+                Ok(page("page", call.offset() + 4, None, served(call.offset())))
+            }));
+            let mut wire = Wire::open(hosted_server(&stub), Framing::Newline).await;
+            let whole = base_json(&clean_base("notes/a.md"));
+            let mut no_checkpoint = whole.clone();
+            no_checkpoint.as_object_mut().unwrap().remove("checkpoint");
+            let mut sparse = whole.clone();
+            let members = sparse["checkpoint"].as_object_mut().unwrap();
+            members.remove("version");
+            members.remove("mtime_ns");
+            let cases = [
+                (&whole, 0, true),
+                (&whole, 1, false),
+                (&whole, 2, false),
+                (&whole, 3, false),
+                (&whole, 4, false),
+                (&whole, 5, false),
+                (&whole, 6, false),
+                (&no_checkpoint, 7, true),
+                (&no_checkpoint, 0, false),
+                (&sparse, 8, true),
+                (&sparse, 9, false),
+                (&sparse, 10, false),
+                (&sparse, 0, false),
+            ];
+            for (expected_base, offset, matches) in cases {
+                let reply = wire
+                    .call(
+                        "read_file",
+                        json!({"path": "notes/a.md", "offset": offset,
+                            "expected_base": expected_base}),
+                    )
+                    .await;
+                let current = served(offset);
+                let want = if matches {
+                    Ok(
+                        json!({"path": "notes/a.md", "content": "page", "size": offset + 4,
+                        "base": base_json(current.as_ref().unwrap())}),
+                    )
+                } else {
+                    Err(stale_error(current.as_ref()))
+                };
+                assert_eq!(
+                    reply_answer(&reply),
+                    want,
+                    "offset {offset} against {expected_base}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Content over the write cap is refused with the standalone text before
+    /// the adapter sees it; content of exactly the cap reaches the adapter.
+    #[tokio::test]
+    async fn hosted_write_over_the_cap_never_reaches_the_adapter() {
+        let cap = tools::WRITE_FILE_CONTENT_CAP_BYTES;
+        let stub = Arc::new(StubHosted::writes(|_| Ok(written(None, None))));
+        let server = hosted_server(&stub);
+        let over = write_hosted(&server, "big.md", &"x".repeat(cap + 1)).await;
+        let calls_over = stub.calls().len();
+        let at_cap = write_hosted(&server, "big.md", &"x".repeat(cap)).await;
+        assert_eq!(
+            over,
+            Err(tool_error(
+                &format!(
+                    "tool error: write_file: content {} bytes exceeds {cap} byte cap",
+                    cap + 1
+                ),
+                None
+            ))
+        );
+        assert_eq!(calls_over, 0, "content over the cap reached the adapter");
+        assert_eq!(at_cap, Ok(json!({"path": "big.md", "bytes_written": cap})));
+        let calls = stub.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].content().len(), cap);
+    }
+
+    /// A cancel that arrives while the adapter works reaches the adapter's
+    /// flag at once, and the call still answers how the adapter settled: a
+    /// write that landed is reported, while an ordinary failure answers as
+    /// cancelled.
+    #[tokio::test]
+    async fn hosted_cancel_mid_call_reaches_the_adapter_flag() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let stub = Arc::new(
+                StubHosted::new(
+                    |_| {
+                        Err(Box::new(HostedTextError::Other(LlmError::Io(
+                            MARKER.into(),
+                        ))))
+                    },
+                    |call| Ok(written(None, Some(clean_base(call.path())))),
+                )
+                .park_reads()
+                .park_writes(Park::Issued),
+            );
+            let mut wire = Wire::open(hosted_server(&stub), Framing::Newline).await;
+            let mut outcomes = Vec::new();
+            for (index, (name, arguments)) in [
+                (
+                    "write_file",
+                    json!({"path": "notes/a.md", "content": "landed"}),
+                ),
+                ("read_file", json!({"path": "notes/a.md"})),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = wire.start(name, arguments).await;
+                let parked = stub.wait_parked(index + 1).await;
+                wire.cancel(id).await;
+                let flagged = parked && wait_set(&stub.flag(index)).await;
+                stub.release_one();
+                let reply = wire.recv().await;
+                outcomes.push((name, id, flagged, reply));
+            }
+            stub.release_all();
+            let landed = base_json(&clean_base("notes/a.md"));
+            let expected = [
+                Ok(json!({"path": "notes/a.md", "bytes_written": 6, "applied_base": landed})),
+                Err(tool_error("request cancelled", None)),
+            ];
+            for ((name, id, flagged, reply), expected) in outcomes.into_iter().zip(expected) {
+                assert!(
+                    flagged,
+                    "{name}: the cancel did not reach the adapter's flag"
+                );
+                assert_eq!(reply["id"], id, "{name}: {reply}");
+                assert_eq!(reply_answer(&reply), expected, "{name}");
+            }
+            assert_eq!(stub.issued(), 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A dropped request sets the adapter's flag before the adapter's future
+    /// drops, so an adapter that owns a mutation sees the cancel as it lets
+    /// go of the wait.
+    #[tokio::test]
+    async fn dropping_a_hosted_request_sets_the_flag_before_the_adapter_future_drops() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let stub =
+                Arc::new(StubHosted::reads(|_| Ok(page("page", 4, None, None))).park_reads());
+            let server = hosted_server(&stub);
+            let context = request_context();
+            let token = context.ct.clone();
+            let request = tokio::spawn(async move {
+                let params = ReadFileParams {
+                    path: "notes/a.md".into(),
+                    offset: None,
+                    expected_base: None,
+                };
+                server.read_file(Parameters(params), context).await
+            });
+            let parked = stub.wait_parked(1).await;
+            request.abort();
+            let joined = request.await;
+            stub.release_all();
+            assert!(parked, "the adapter never parked");
+            assert!(joined.unwrap_err().is_cancelled());
+            assert!(
+                !token.is_cancelled(),
+                "the token must not stand in for the dropped future"
+            );
+            assert_eq!(
+                stub.dropped(),
+                vec![true],
+                "the adapter future dropped before its flag was set"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A request cancelled before it is dispatched answers cancelled without
+    /// the adapter ever being called.
+    #[tokio::test]
+    async fn a_cancelled_hosted_request_never_reaches_the_adapter() {
+        let stub = Arc::new(StubHosted::new(
+            |_| Ok(page("page", 4, None, None)),
+            |_| Ok(written(None, None)),
+        ));
+        let server = hosted_server(&stub);
+        let context = request_context();
+        context.ct.cancel();
+        let params = ReadFileParams {
+            path: "notes/a.md".into(),
+            offset: None,
+            expected_base: None,
+        };
+        let read = decoded(server.read_file(Parameters(params), context).await);
+        let context = request_context();
+        context.ct.cancel();
+        let params = WriteFileParams {
+            path: "notes/a.md".into(),
+            content: "must not land".into(),
+            expected_mtime_ns: None,
+            expected_base: None,
+        };
+        let write = decoded(server.write_file(Parameters(params), context).await);
+        assert_eq!(read, Err(tool_error("request cancelled", None)));
+        assert_eq!(write, Err(tool_error("request cancelled", None)));
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+        assert_eq!(stub.issued(), 0);
+    }
+
+    /// A hosted call polls its adapter on the request's task: with the only
+    /// thread of the blocking pool held, a hosted read and write still
+    /// answer.
+    #[test]
+    fn a_hosted_call_takes_no_thread_of_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stub = Arc::new(StubHosted::new(
+            |_| Ok(page("page", 4, None, None)),
+            |_| Ok(written(None, None)),
+        ));
+        let server = hosted_server(&stub);
+        // A failing test drops the sender, which ends the blocking job's wait.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let outcome = runtime.block_on(async {
+            let (holding, held) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = holding.send(());
+                let _ = released.recv_timeout(Duration::from_secs(30));
+            });
+            let occupied = tokio::time::timeout(Duration::from_secs(5), held)
+                .await
+                .is_ok_and(|held| held.is_ok());
+            // A second blocking job cannot start while the first holds the
+            // only thread.
+            let full = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .is_err();
+            let read = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_hosted(&server, "notes/a.md", None),
+            )
+            .await
+            .map(|answer| answer.is_ok());
+            let write = tokio::time::timeout(
+                Duration::from_secs(5),
+                write_hosted(&server, "notes/a.md", "text"),
+            )
+            .await
+            .map(|answer| answer.is_ok());
+            let _ = release.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), blocker).await;
+            (occupied, full, read, write)
+        });
+        runtime.shutdown_background();
+        assert_eq!(
+            outcome,
+            (true, true, Ok(true), Ok(true)),
+            "(the blocking job held the only thread, the pool was full, the read answered, the write answered)"
+        );
+    }
+
+    /// Each adapter outcome answers -32603 with its fixed message and exactly
+    /// its data object over either framing, and nothing an adapter error or
+    /// a base could carry from the host reaches the client: a base that
+    /// fails the lineage checks degrades to null, to a refused page, or to a
+    /// success without it.
+    #[tokio::test]
+    async fn hosted_errors_answer_allowlisted_codes_and_no_host_path() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let stub = Arc::new(StubHosted::new(
+                |call| match call.path() {
+                    "rows/page-unsafe.md" => Ok(page("page", 4, Some(T), Some(unsafe_base()))),
+                    path => Err(row_error(path)),
+                },
+                |call| match call.path() {
+                    "rows/written-unsafe.md" => Ok(written(Some(T), Some(unsafe_base()))),
+                    path => Err(row_error(path)),
+                },
+            ));
+            let mut outcomes = Vec::new();
+            for framing in [Framing::Newline, Framing::ContentLength] {
+                let mut wire = Wire::open(hosted_server(&stub), framing).await;
+                for row in error_rows() {
+                    let mut calls =
+                        vec![("write_file", json!({"path": row.path, "content": "text"}))];
+                    if row.on_read {
+                        calls.push(("read_file", json!({"path": row.path})));
+                    }
+                    for (tool, arguments) in calls {
+                        let reply = wire.call(tool, arguments).await;
+                        outcomes.push((framing, tool, row.path, reply, Err(row.answer.clone())));
+                    }
+                }
+                let reply = wire
+                    .call("read_file", json!({"path": "rows/page-unsafe.md"}))
+                    .await;
+                let refused = Err(tool_error("workspace operation failed", None));
+                outcomes.push((framing, "read_file", "rows/page-unsafe.md", reply, refused));
+                let reply = wire
+                    .call(
+                        "write_file",
+                        json!({"path": "rows/written-unsafe.md", "content": "text"}),
+                    )
+                    .await;
+                let landed = Ok(json!({"path": "rows/written-unsafe.md", "bytes_written": 4}));
+                outcomes.push((
+                    framing,
+                    "write_file",
+                    "rows/written-unsafe.md",
+                    reply,
+                    landed,
+                ));
+            }
+            for (framing, tool, path, reply, expected) in outcomes {
+                assert!(
+                    !reply.to_string().contains(MARKER_TOKEN),
+                    "{framing:?} {tool} {path} leaked a host path: {reply}"
+                );
+                assert_eq!(reply_answer(&reply), expected, "{framing:?} {tool} {path}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Run a hosted call on its own task, cancel its request once the adapter
+    /// parks it, and release the adapter once the cancel reached its flag or
+    /// 1 s passed. Returns whether the flag was set by then, and the answer.
+    async fn cancel_parked<F, Fut>(stub: &StubHosted, start: F) -> (bool, Result<Value, Value>)
+    where
+        F: FnOnce(RequestContext<RoleServer>) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<String, ErrorData>> + Send + 'static,
+    {
+        let index = stub.calls().len();
+        let parked = stub.parked();
+        let context = request_context();
+        let token = context.ct.clone();
+        let request = tokio::spawn(start(context));
+        let parked = stub.wait_parked(parked + 1).await;
+        token.cancel();
+        let flagged = parked && wait_set(&stub.flag(index)).await;
+        stub.release_one();
+        let answer = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the released call answers")
+            .expect("the call's task ends");
+        (flagged, decoded(answer))
+    }
+
+    /// A typed outcome states what happened, so a request cancelled before
+    /// the adapter reports it still answers that outcome and its data.
+    #[tokio::test]
+    async fn hosted_typed_errors_pass_through_a_cancelled_request() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let stub = Arc::new(
+                StubHosted::new(
+                    |call| Err(row_error(call.path())),
+                    |call| Err(row_error(call.path())),
+                )
+                .park_reads()
+                .park_writes(Park::Issued),
+            );
+            let server = hosted_server(&stub);
+            let mut outcomes = Vec::new();
+            for row in error_rows()
+                .into_iter()
+                .filter(|row| row.answer.get("data").is_some())
+            {
+                let path = row.path;
+                let writer = server.clone();
+                let write = cancel_parked(&stub, move |context| async move {
+                    let params = WriteFileParams {
+                        path: path.into(),
+                        content: "landed".into(),
+                        expected_mtime_ns: None,
+                        expected_base: None,
+                    };
+                    writer.write_file(Parameters(params), context).await
+                })
+                .await;
+                outcomes.push(("write_file", path, write, row.answer.clone()));
+                if row.on_read {
+                    let reader = server.clone();
+                    let read = cancel_parked(&stub, move |context| async move {
+                        let params = ReadFileParams {
+                            path: path.into(),
+                            offset: None,
+                            expected_base: None,
+                        };
+                        reader.read_file(Parameters(params), context).await
+                    })
+                    .await;
+                    outcomes.push(("read_file", path, read, row.answer));
+                }
+            }
+            stub.release_all();
+            assert_eq!(outcomes.len(), 12, "every typed row ran on its tools");
+            for (tool, path, (flagged, answer), expected) in outcomes {
+                assert!(
+                    flagged,
+                    "{tool} {path}: the cancel did not reach the adapter's flag"
+                );
+                assert_eq!(answer, Err(expected), "{tool} {path}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `form` with the member at `pointer` set to `value`, or removed for
+    /// `None`.
+    fn edited(form: &Value, pointer: &str, value: Option<Value>) -> Value {
+        let mut form = form.clone();
+        let (parent, key) = pointer.rsplit_once('/').expect("a JSON pointer");
+        let members = form
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+            .unwrap_or_else(|| panic!("no object at {parent}"));
+        match value {
+            Some(value) => {
+                members.insert(key.to_owned(), value);
+            }
+            None => {
+                members.remove(key);
+            }
+        }
+        form
+    }
+
+    /// A base decodes only as an object of exactly its members, each of its
+    /// type and within its rules, and every refusal is a fixed text that
+    /// names a field and never the value; on the wire it is a parameter
+    /// error on a hosted and a standalone server alike.
+    #[tokio::test]
+    async fn hosted_base_decoding_is_strict() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let base = clean_base("notes/a.md");
+            let form = base_json(&base);
+            let decode = |form: &Value| {
+                serde_json::from_value::<HostedBase>(form.clone())
+                    .map_err(|error| error.to_string())
+            };
+            assert_eq!(decode(&form), Ok(base.clone()));
+            assert_eq!(
+                decode(&serde_json::to_value(base.clone()).unwrap()),
+                Ok(base)
+            );
+
+            // An omitted or null nullable member reads as None.
+            let no_version = HostedCheckpoint {
+                version: None,
+                ..clean_checkpoint()
+            };
+            let no_time = HostedCheckpoint {
+                mtime_ns: None,
+                ..clean_checkpoint()
+            };
+            for (form, read) in [
+                (
+                    edited(&form, "/checkpoint", None),
+                    hosted_base("notes/a.md", E1, None),
+                ),
+                (
+                    edited(&form, "/checkpoint", Some(Value::Null)),
+                    hosted_base("notes/a.md", E1, None),
+                ),
+                (
+                    edited(&form, "/checkpoint/version", None),
+                    hosted_base("notes/a.md", E1, Some(no_version.clone())),
+                ),
+                (
+                    edited(&form, "/checkpoint/version", Some(Value::Null)),
+                    hosted_base("notes/a.md", E1, Some(no_version)),
+                ),
+                (
+                    edited(&form, "/checkpoint/mtime_ns", None),
+                    hosted_base("notes/a.md", E1, Some(no_time.clone())),
+                ),
+                (
+                    edited(&form, "/checkpoint/mtime_ns", Some(Value::Null)),
+                    hosted_base("notes/a.md", E1, Some(no_time)),
+                ),
+            ] {
+                assert_eq!(decode(&form), Ok(read), "{form}");
+            }
+
+            let checkpoint = &form["checkpoint"];
+            let as_array = json!([H, T.to_string(), 42, sha256_hex()]);
+            let malformed = [
+                (
+                    edited(&form, "/extra", Some(json!(1))),
+                    "expected_base: unknown key",
+                ),
+                (
+                    edited(&form, "/checkpoint/extra", Some(json!(1))),
+                    "expected_base: unknown key",
+                ),
+                (
+                    json!(["notes/a.md", E1, H, checkpoint]),
+                    "expected_base: expected an object",
+                ),
+                (json!("notes/a.md"), "expected_base: expected an object"),
+                (json!(7), "expected_base: expected an object"),
+                (
+                    edited(&form, "/checkpoint", Some(as_array.clone())),
+                    "expected_base: invalid checkpoint",
+                ),
+                (
+                    edited(&form, "/checkpoint", Some(json!("clean"))),
+                    "expected_base: invalid checkpoint",
+                ),
+                (
+                    edited(&form, "/checkpoint", Some(json!(true))),
+                    "expected_base: invalid checkpoint",
+                ),
+                (edited(&form, "/path", None), "expected_base: missing path"),
+                (
+                    edited(&form, "/epoch", None),
+                    "expected_base: missing epoch",
+                ),
+                (
+                    edited(&form, "/version", None),
+                    "expected_base: missing version",
+                ),
+                (
+                    edited(&form, "/checkpoint/size", None),
+                    "expected_base: missing checkpoint.size",
+                ),
+                (
+                    edited(&form, "/checkpoint/sha256", None),
+                    "expected_base: missing checkpoint.sha256",
+                ),
+                (
+                    edited(&form, "/path", Some(json!(5))),
+                    "expected_base: invalid path",
+                ),
+                (
+                    edited(&form, "/epoch", Some(json!(123))),
+                    "expected_base: invalid epoch",
+                ),
+                (
+                    edited(&form, "/epoch", Some(json!(E1.to_uppercase()))),
+                    "expected_base: invalid epoch",
+                ),
+                (
+                    edited(&form, "/version", Some(json!("7"))),
+                    "expected_base: invalid version",
+                ),
+                (
+                    edited(&form, "/version", Some(json!(-1))),
+                    "expected_base: invalid version",
+                ),
+                (
+                    edited(&form, "/version", Some(json!(7.0))),
+                    "expected_base: invalid version",
+                ),
+                (
+                    edited(&form, "/checkpoint/version", Some(json!("7"))),
+                    "expected_base: invalid checkpoint.version",
+                ),
+                (
+                    edited(&form, "/checkpoint/version", Some(json!(-1))),
+                    "expected_base: invalid checkpoint.version",
+                ),
+                (
+                    edited(&form, "/checkpoint/mtime_ns", Some(json!(T))),
+                    "expected_base: invalid checkpoint.mtime_ns",
+                ),
+                (
+                    edited(&form, "/checkpoint/size", Some(json!("42"))),
+                    "expected_base: invalid checkpoint.size",
+                ),
+                (
+                    edited(&form, "/checkpoint/size", Some(json!(42.5))),
+                    "expected_base: invalid checkpoint.size",
+                ),
+                (
+                    edited(&form, "/checkpoint/sha256", Some(json!(5))),
+                    "expected_base: invalid checkpoint.sha256",
+                ),
+            ];
+            for (form, text) in &malformed {
+                assert_eq!(decode(form), Err(text.to_string()), "{form}");
+            }
+            // A checkpoint decoded on its own answers a non-object as the
+            // base decoder answers one, while a non-object checkpoint member
+            // of a base names the member, as above.
+            for alone in [as_array, json!("clean"), json!(7)] {
+                assert_eq!(
+                    serde_json::from_value::<HostedCheckpoint>(alone.clone())
+                        .map_err(|error| error.to_string()),
+                    Err("expected_base: expected an object".to_owned()),
+                    "{alone}"
+                );
+            }
+            assert_eq!(
+                serde_json::from_value::<HostedCheckpoint>(checkpoint.clone())
+                    .map_err(|error| error.to_string()),
+                Ok(clean_checkpoint())
+            );
+
+            let stub = Arc::new(StubHosted::new(
+                |_| Ok(page("page", 4, None, None)),
+                |_| Ok(written(None, None)),
+            ));
+            let (_cfg, _root, standalone) = fixture();
+            let mut replies = Vec::new();
+            for (which, server) in [("hosted", hosted_server(&stub)), ("standalone", standalone)] {
+                let mut wire = Wire::open(server, Framing::Newline).await;
+                for (form, text) in &malformed {
+                    for (tool, mut arguments) in [
+                        ("read_file", json!({"path": "notes/a.md"})),
+                        ("write_file", json!({"path": "notes/a.md", "content": "x"})),
+                    ] {
+                        arguments["expected_base"] = form.clone();
+                        let reply = wire.call(tool, arguments).await;
+                        replies.push((which, tool, form, *text, reply));
+                    }
+                }
+            }
+            for (which, tool, form, text, reply) in replies {
+                assert_eq!(
+                    reply_answer(&reply),
+                    Err(json!({"code": -32602,
+                        "message": format!("failed to deserialize parameters: {text}")})),
+                    "{which} {tool} {form}"
+                );
+            }
+            assert!(
+                stub.calls().is_empty(),
+                "a malformed base reached the adapter: {:?}",
+                stub.calls()
+            );
+
+            // The outer null reads as an absent base.
+            let mut wire = Wire::open(hosted_server(&stub), Framing::Newline).await;
+            let read = wire
+                .call(
+                    "read_file",
+                    json!({"path": "notes/a.md", "expected_base": null}),
+                )
+                .await;
+            let write = wire
+                .call(
+                    "write_file",
+                    json!({"path": "notes/a.md", "content": "x", "expected_base": null}),
+                )
+                .await;
+            assert_eq!(
+                reply_answer(&read),
+                Ok(json!({"path": "notes/a.md", "content": "page", "size": 4}))
+            );
+            assert_eq!(
+                reply_answer(&write),
+                Ok(json!({"path": "notes/a.md", "bytes_written": 1}))
+            );
+            assert_eq!(
+                stub.calls(),
+                vec![
+                    StubCall::Read {
+                        path: "notes/a.md".into(),
+                        offset: 0,
+                        expected_base: None,
+                    },
+                    StubCall::Write {
+                        path: "notes/a.md".into(),
+                        content: "x".into(),
+                        expected_base: None,
+                        expected_mtime_ns: None,
+                    },
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The epoch is a 32-digit string compared whole: it crosses every answer
+    /// and both decoders unchanged, and two epochs that share their low half
+    /// still differ.
+    #[tokio::test]
+    async fn hosted_epoch_is_the_full_32_hex_string() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            fn at(epoch: &str) -> HostedBase {
+                hosted_base("notes/a.md", epoch, Some(clean_checkpoint()))
+            }
+            let stub = Arc::new(StubHosted::new(
+                |call| {
+                    let epoch = if call.offset() == 0 { E1 } else { E2 };
+                    Ok(page("page", call.offset() + 4, None, Some(at(epoch))))
+                },
+                |call| match call.content() {
+                    "stale" => Err(Box::new(HostedTextError::Stale {
+                        current_base: Some(at(E1)),
+                    })),
+                    "unflushed" => Err(Box::new(HostedTextError::Unflushed {
+                        applied_base: Some(at(E1)),
+                    })),
+                    _ => Ok(written(None, Some(at(E1)))),
+                },
+            ));
+            let mut wire = Wire::open(hosted_server(&stub), Framing::Newline).await;
+            let e1 = base_json(&at(E1));
+            let e2 = base_json(&at(E2));
+            let mut short = e1.clone();
+            short["epoch"] = json!(&E1[..31]);
+            let mut replies = Vec::new();
+            for (tool, arguments) in [
+                ("read_file", json!({"path": "notes/a.md", "expected_base": e1})),
+                (
+                    "write_file",
+                    json!({"path": "notes/a.md", "content": "write", "expected_base": e1}),
+                ),
+                ("write_file", json!({"path": "notes/a.md", "content": "stale"})),
+                ("write_file", json!({"path": "notes/a.md", "content": "unflushed"})),
+                (
+                    "read_file",
+                    json!({"path": "notes/a.md", "offset": 1, "expected_base": e2}),
+                ),
+                (
+                    "read_file",
+                    json!({"path": "notes/a.md", "offset": 1, "expected_base": e1}),
+                ),
+                ("read_file", json!({"path": "notes/a.md", "expected_base": short})),
+            ] {
+                replies.push(reply_answer(&wire.call(tool, arguments).await));
+            }
+            assert_eq!(
+                replies,
+                vec![
+                    Ok(json!({"path": "notes/a.md", "content": "page", "size": 4, "base": e1})),
+                    Ok(json!({"path": "notes/a.md", "bytes_written": 5, "applied_base": e1})),
+                    Err(stale_error(Some(&at(E1)))),
+                    Err(unflushed_error(Some(&at(E1)))),
+                    Ok(json!({"path": "notes/a.md", "content": "page", "size": 5, "base": e2})),
+                    Err(stale_error(Some(&at(E2)))),
+                    Err(json!({"code": -32602,
+                        "message": "failed to deserialize parameters: expected_base: invalid epoch"})),
+                ]
+            );
+            let handed: Vec<Option<HostedBase>> = stub
+                .calls()
+                .into_iter()
+                .map(|call| match call {
+                    StubCall::Read { expected_base, .. } | StubCall::Write { expected_base, .. } => {
+                        expected_base
+                    }
+                })
+                .collect();
+            assert_eq!(
+                handed,
+                vec![
+                    Some(at(E1)),
+                    Some(at(E1)),
+                    None,
+                    None,
+                    Some(at(E2)),
+                    Some(at(E1)),
+                ]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Once the token fires, the next poll sets the adapter's flag before the
+    /// adapter runs again, so an adapter released at its issue point in the
+    /// same instant refuses rather than issues.
+    #[tokio::test]
+    async fn ready_cancellation_wins_before_issue() {
+        let stub =
+            Arc::new(StubHosted::writes(|_| Ok(written(None, None))).park_writes(Park::Issue));
+        let server = hosted_server(&stub);
+        let context = request_context();
+        let ct = context.ct.clone();
+        let params = WriteFileParams {
+            path: "notes/a.md".into(),
+            content: "must not land".into(),
+            expected_mtime_ns: None,
+            expected_base: None,
+        };
+        let mut request = Box::pin(server.write_file(Parameters(params), context));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut answer = None;
+        // Only this loop polls the request, so the adapter runs only here.
+        for _ in 0..100 {
+            if stub.parked() > 0 {
+                break;
+            }
+            if let std::task::Poll::Ready(early) =
+                std::future::Future::poll(request.as_mut(), &mut cx)
+            {
+                answer = Some(early);
+                break;
+            }
+        }
+        let parked = stub.parked() == 1;
+        // The token fires and the adapter is released with no poll between,
+        // so the next poll finds both ready at once.
+        ct.cancel();
+        stub.release_one();
+        for _ in 0..100 {
+            if answer.is_some() {
+                break;
+            }
+            if let std::task::Poll::Ready(settled) =
+                std::future::Future::poll(request.as_mut(), &mut cx)
+            {
+                answer = Some(settled);
+            }
+        }
+        stub.release_all();
+        drop(request);
+        assert!(parked, "the adapter never waited at its issue point");
+        assert_eq!(
+            answer.map(decoded),
+            Some(Err(tool_error("request cancelled", None)))
+        );
+        assert_eq!(stub.issued(), 0, "the adapter issued after the cancel");
+        assert_eq!(stub.issue_flags(), vec![true]);
+    }
+
+    /// An adapter's `Tool` and `WriteTooLarge` errors carry free text, so a
+    /// hosted server answers them with fixed text and numbers only, while the
+    /// errors chan-llm builds itself keep the standalone text.
+    #[tokio::test]
+    async fn hosted_free_text_errors_answer_fixed_text() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            fn free_text(path: &str) -> Box<HostedTextError> {
+                Box::new(match path {
+                    "free/tool.md" => {
+                        HostedTextError::Other(LlmError::Tool(format!("cannot open {MARKER}")))
+                    }
+                    _ => HostedTextError::Other(LlmError::WriteTooLarge {
+                        kind: MARKER.into(),
+                        size: 3_000_000,
+                        limit: 2_097_152,
+                    }),
+                })
+            }
+            let stub = Arc::new(StubHosted::new(
+                |call| Err(free_text(call.path())),
+                |call| Err(free_text(call.path())),
+            ));
+            let (_cfg, _root, standalone) = fixture();
+            let cap = tools::WRITE_FILE_CONTENT_CAP_BYTES;
+            let over = "x".repeat(cap + 1);
+            let cap_text = format!(
+                "tool error: write_file: content {} bytes exceeds {cap} byte cap",
+                cap + 1
+            );
+            let mut outcomes = Vec::new();
+            for framing in [Framing::Newline, Framing::ContentLength] {
+                let mut hosted = Wire::open(hosted_server(&stub), framing).await;
+                for (path, message) in [
+                    ("free/tool.md", "tool error: request refused"),
+                    (
+                        "free/too-large.md",
+                        "write too large: 3000000 bytes exceeds 2097152 byte cap",
+                    ),
+                ] {
+                    for (tool, arguments) in [
+                        ("read_file", json!({"path": path})),
+                        ("write_file", json!({"path": path, "content": "text"})),
+                    ] {
+                        let reply = hosted.call(tool, arguments).await;
+                        outcomes.push((framing, "hosted", tool, path, reply, message.to_owned()));
+                    }
+                }
+                let reply = hosted
+                    .call(
+                        "write_file",
+                        json!({"path": "free/big.md", "content": over}),
+                    )
+                    .await;
+                outcomes.push((
+                    framing,
+                    "hosted",
+                    "write_file",
+                    "free/big.md",
+                    reply,
+                    cap_text.clone(),
+                ));
+                let mut alone = Wire::open(standalone.clone(), framing).await;
+                let reply = alone
+                    .call("write_file", json!({"path": "big.md", "content": over}))
+                    .await;
+                outcomes.push((
+                    framing,
+                    "standalone",
+                    "write_file",
+                    "big.md",
+                    reply,
+                    cap_text.clone(),
+                ));
+            }
+            for (framing, which, tool, path, reply, message) in outcomes {
+                assert!(
+                    !reply.to_string().contains(MARKER_TOKEN),
+                    "{framing:?} {which} {tool} {path} leaked a host path: {reply}"
+                );
+                assert_eq!(
+                    reply_answer(&reply),
+                    Err(tool_error(&message, None)),
+                    "{framing:?} {which} {tool} {path}"
+                );
+            }
+            assert!(
+                stub.calls().iter().all(|call| call.content().len() <= cap),
+                "content over the cap reached the adapter"
+            );
         })
         .await
         .unwrap();
