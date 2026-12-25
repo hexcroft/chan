@@ -2601,6 +2601,45 @@ mod tests {
         );
     }
 
+    /// In a later chunk whose folder is gone, a note whose lookup refused
+    /// keeps the lookup's words, and only the note still open fails with
+    /// the folder's absence. The folder is nested and its parent stands:
+    /// nothing is made again there, and the looked-up note's history stays
+    /// stored.
+    #[tokio::test]
+    async fn a_gone_folder_keeps_an_earlier_lookups_refusal_and_fails_the_open_notes() {
+        let (_cfg, root, state, workspace) = app();
+        workspace.create_dir("A").unwrap();
+        workspace.create_dir("A/Contacts").unwrap();
+        let looked_up = note("A/Contacts", 65);
+        let stored = cold_history(&workspace, &looked_up);
+        let key = state.gate.test_hold_key(&looked_up).await;
+        import_step::set(workspace.root(), "A/Contacts", At::Gap(2), {
+            let root = root.path().to_path_buf();
+            move || std::fs::rename(root.join("A/Contacts"), root.join("A/Gone")).unwrap()
+        });
+        let answer = import(&state, "", "A/Contacts", &names(1..=66), true).await;
+        drop(key);
+        let mut refused = failed([65], BUSY);
+        refused.extend(failed([66], "io error: not found: A/Contacts"));
+        assert_eq!(
+            (
+                answer,
+                entries(&root.path().join("A")),
+                entries(&root.path().join("A/Gone")).map(|names| names.len()),
+                stored().is_some(),
+            ),
+            (
+                listed(notes("A/Contacts", 1..=64), vec![], vec![], refused),
+                Some(vec!["Gone".to_string()]),
+                Some(65),
+                true,
+            ),
+            "(the answer, what A holds, how many entries the moved folder holds, note 65's \
+             history still stored)"
+        );
+    }
+
     /// An import of no contact answers empty lists and makes its folder.
     #[tokio::test]
     async fn an_import_of_no_contact_makes_its_folder() {
