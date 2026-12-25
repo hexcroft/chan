@@ -396,8 +396,11 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
 
     expect(await refreshTabFromDisk(TAB)).toBe("missing");
 
-    expect({ doc: tabDocFor(TAB), held: held(hub), missing: readTab(TAB)!.fileMissing !== null })
-      .toEqual({ doc: hub, held: before, missing: true });
+    // The read marks nothing: the pump checks whether the file is gone, its attempt ended meanwhile.
+    const after = held(hub);
+    const attachment = { attachedClient: before.replica.attachedClient, lineageServer: before.replica.lineageServer };
+    expect({ doc: tabDocFor(TAB), held: { ...after, replica: { ...after.replica, ...attachment } }, missing: readTab(TAB)!.fileMissing !== null, checking: replicaReading(TAB)?.checking })
+      .toEqual({ doc: hub, held: before, missing: false, checking: true });
   });
 
   test("a load that fails", async () => {

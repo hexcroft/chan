@@ -67,10 +67,10 @@ export const WS_RETRY_MAX_MS = 16000;
 export const ATTACH_RETRY_MIN_MS = 1000;
 export const ATTACH_RETRY_MAX_MS = 30000;
 export const SYNC_TIMEOUT_MS = 8000;
-/// A file probe after a refused attach that has not answered by then is aborted and counts as unknown.
+/// An absence check's GET of the file that has not answered by then is aborted and counts as unknown.
 export const PROBE_TIMEOUT_MS = 8000;
-/// A follow's socket that has not answered its attach by then is given up and dialed again in backoff: a clean follow owes the server nothing, so no silence clock runs for it.
-const FOLLOW_DEADLINE_MS = 8000;
+/// A socket of a follow or of an absence check that has not answered its attach by then is given up and dialed again in backoff: a clean load owes the server nothing, so no silence clock runs for it, and an unresolved check holds Save here back.
+const ATTACH_ONLY_DEADLINE_MS = 8000;
 /// A socket batch fills to the target; one update alone may pass it, but stays strictly below 16 MiB.
 export const WS_TARGET = 8 * 1024 * 1024;
 export const WS_CEILING = 16 * 1024 * 1024 - 1;
@@ -141,6 +141,8 @@ export interface PumpHost {
   storeNow(): boolean;
   /// A GET of the file at the load's address as the probe issues, cancelled through `signal`: only a current 404 under an unchanged binding and address is `absent`. The pump aborts the signal at its deadline and whenever the probe's attempt ends.
   probeFile(signal: AbortSignal): Promise<ProbeResult>;
+  /// Whether a move this page asked for is taking the load's address away: an absence check asks nothing until that move ends, since the move's own rename leaves no file there.
+  leaving(): boolean;
   /// The guarded rekey that commits a follow at `to`. Where the load still stands at `from` (its tab of the same life, its load, hub and pump, at `from.path` with `from.renames` renames followed) and nothing holds it at `from.path` or `to`, it moves the load to `to` in this turn, the address `{to, from.renames + 1}` together with its tab's path, rename count, caret and missing mark, and answers "moved". "held" changes nothing: the hold's thaw dials the follow's probe again. "lost" changes nothing: the load no longer stands where the follow started.
   moveTo(from: PumpAddress, to: string): "moved" | "held" | "lost";
   /// The reading may have changed, or the path a follow dials did: holds at that path apply from now.
@@ -222,7 +224,7 @@ export interface PumpReading {
   readonly conflictDisk: ConflictDiskSide | null;
   readonly stop: StopReason | null;
   readonly missing: boolean;
-  /// The server refused an attach and nothing has settled the file since: neither an attach it took nor a file check that found the file there or proved it gone. The text may be the file's only copy, so the reading is not saved meanwhile.
+  /// A word that the file may be gone (a refused attach, a `removed`, the page's own word) started a check of it, and nothing has settled the file since: neither an attach the server took nor the check's proof that the file is gone. A GET that finds the file there settles nothing, since the attach may still be refused. The text may be the file's only copy, so the reading is not saved meanwhile.
   readonly unchecked: boolean;
   /// Also `over-budget` while the server refuses the document as too large.
   readonly sizeBlocked: SizeBlock | null;
@@ -236,6 +238,8 @@ export interface PumpReading {
   readonly verifying: boolean;
   /// With `stop: "moved"`: the pump stopped because a move could not be verified (the server said so, or a follow found no proof of where the document went), not because the server said the file moved. The words of the stop differ; what it keeps does not.
   readonly unverified?: boolean;
+  /// An absence check is unresolved: a word that the file may be gone (a `removed`, a refused attach, the page's own hint) is being proved or disproved, and until it is, the file reads unchecked and a Save writes nothing.
+  readonly checking?: boolean;
 }
 
 /// A follow of a moved document as readers outside the pump see it: its phase, the path it dials and the strongest word of the move it holds.
@@ -245,7 +249,7 @@ export interface FollowReading {
   readonly evidence: MoveEvidence;
 }
 
-/// `unsettled`: the exchange answered and flushed, but local work is still queued (a stale or skipped push, or an attach-only Save). `refused`: the sync route refused the request before acting on it.
+/// `unsettled`: the exchange answered and flushed, but local work is still queued (a stale or skipped push, or an attach-only Save). `refused`: the sync route refused the request before acting on it. `moving`: the load is following its moved file or checking whether it is gone, so where a write would land is not known yet, and nothing was sent.
 export type SaveResult =
   | "saved"
   | "unproved-concurrent-activity"
@@ -257,7 +261,8 @@ export type SaveResult =
   | "unknown"
   | "blocked"
   | "stopped"
-  | "missing";
+  | "missing"
+  | "moving";
 
 export type SettleResult = "settled" | "down" | "abort" | "deadline";
 
@@ -273,7 +278,7 @@ export interface ReplicaPump {
   kick(): void;
   /// Foreground, online, resume or persisted pageshow.
   wake(info: Wake): void;
-  /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one.
+  /// A call while an earlier Save waits for dispatch joins it; a call after that Save's exchange went out gets an exchange of its own, after that one. During a follow or an absence check it answers `moving` at once, sending nothing; a Save still waiting when one starts answers so too, and one whose exchange it cuts short answers what that exchange already read of a failure, else unknown.
   save(): Promise<SaveResult>;
   reading(): PumpReading;
   /// A read of the path named the disk side its conflict holds now, which can be ahead of the frame that tells the pump of it: while the pump holds a conflict, that side is the one an Overwrite decides over. A read never starts a conflict the pump has not heard.
@@ -284,6 +289,8 @@ export interface ReplicaPump {
   whenSettled(deadlineAt: number, signal: AbortSignal): Promise<SettleResult>;
   /// The page's own move says this load's file may have moved: "provisional" for a durable item of its answer, "none" where the answer says nothing either way. A follow already running takes the stronger word and nothing else. Otherwise a follow starts at the old path, attach-only; a replica that names no epoch has no history to follow, and stops instead where the word is provisional, its text kept. A halted pump takes no word.
   moveHint(evidence: "provisional" | "none"): void;
+  /// The page heard that this load's file may be gone (the watcher's removal, a read of it that found none, the end of the page's own move that left the tab where it was): the load checks, as for a `removed`. A follow, a check already running and a halted pump take no such word, except that a check waiting for the page's own move to end runs now.
+  absenceHint(): void;
   /// The follow this load is in, or null.
   following(): FollowReading | null;
   /// Ends every attempt, exchange, probe and timer at once: nothing issued before it acts after it. Idempotent.
@@ -314,6 +321,10 @@ interface Conn {
   follow?: Follow;
   /// The capabilities a follow attempt's hello proved, installed with its answer.
   caps?: readonly string[];
+  /// The absence check the attempt dials for, judged as a follow at the address is (`follow` is the check's record).
+  check?: Check;
+  /// The attempt is the check's fresh request after a current 404: its refusal proves the file gone.
+  proves?: boolean;
 }
 
 interface Dial {
@@ -351,12 +362,33 @@ interface Exchange {
   final: FlushFrame | null;
 }
 
-/// A file probe after a refused attach; a Save waiting on the refusal learns its result from the probe.
+/// An absence check's GET of the file, issued under the attempt generation `gen`.
 interface Probe {
   readonly gen: number;
-  readonly save: SaveRun | null;
   readonly controller: AbortController;
   readonly timer: unknown;
+}
+
+/// What an absence check's proof is bound to besides its attempt: the address and the history the replica names. A change of any voids a 404 heard under the old ones.
+interface CheckBound {
+  readonly path: string;
+  readonly renames: number;
+  readonly epoch: string | null;
+  readonly version: number;
+}
+
+/// One absence check: whether a word that the load's file may be gone is true. Each cycle asks the files route (a bound GET of the address), then the document route attach-only; only a refusal of the fresh request that follows a current 404, under the same attempt and binding, proves the file gone. Any other answer of the attach is read as a follow at the address reads it, with the evidence of a move the check holds.
+interface Check {
+  /// The judge of the check's attempts: a follow at the address, holding the strongest word of a move heard for this load, kept through every cycle and handed to a follow and back.
+  readonly follow: Follow;
+  /// `deferred`: a move of the page's own is taking the address away, and nothing is asked until it ends. `get`: the GET is out. `attach`: the cycle is on its attach-only requests.
+  stage: "deferred" | "get" | "attach";
+  /// The transport its last attempt went over: the fresh request after a 404 goes the same way, so its proof needs no switch of transport.
+  via: Via;
+  /// The attempt generation under which a current 404 was heard, until the fresh request it entitles goes out.
+  entitled: number | null;
+  /// What that 404 was bound to.
+  proof: CheckBound | null;
 }
 
 /// The push in flight, on the attempt that carried it.
@@ -426,6 +458,10 @@ function epochOf(r: Replica): string | null {
   return r.base !== null && r.synced !== null ? r.base.epoch : null;
 }
 
+function sameBound(a: CheckBound, b: CheckBound): boolean {
+  return a.path === b.path && a.renames === b.renames && a.epoch === b.epoch && a.version === b.version;
+}
+
 function saveRun(): SaveRun {
   let resolve!: (result: SaveResult) => void;
   const promise = new Promise<SaveResult>((done) => {
@@ -457,7 +493,7 @@ function sameReading(a: PumpReading, b: PumpReading): boolean {
     a.conflict === b.conflict && a.conflictDisk?.mtimeNs === b.conflictDisk?.mtimeNs && a.conflictDisk?.side === b.conflictDisk?.side &&
     a.stop === b.stop && a.missing === b.missing && a.unchecked === b.unchecked &&
     a.sizeBlocked === b.sizeBlocked && a.exchangeRefused === b.exchangeRefused && a.numberingHeld === b.numberingHeld &&
-    a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying && a.unverified === b.unverified;
+    a.awaitingOwner === b.awaitingOwner && a.verifying === b.verifying && a.unverified === b.unverified && a.checking === b.checking;
 }
 
 class Pump implements ReplicaPump {
@@ -470,7 +506,7 @@ class Pump implements ReplicaPump {
   /// Stopped or missing: nothing is dialed or sent again.
   #halted = false;
   #missing = false;
-  /// Set by a refused attach and outstanding until an attach the server takes, a file check that finds the file there, or a proved 404 (which turns it into missing). Every other ending of the check (unknown, a failed request, the deadline) and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leaves it set: the attach is still refused, and the file may be gone.
+  /// Set when an absence check starts and outstanding until an attach the server takes, or the check's proof that the file is gone (which turns it into missing). A GET that finds the file there, every other answer of the check, and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leave it set: the file may still be gone.
   #unchecked = false;
   #frozen = false;
   /// A 401 or 403 from the sync route: nothing is sent until a wake.
@@ -534,6 +570,8 @@ class Pump implements ReplicaPump {
   #heardTarget: string | null = null;
   /// The pump stopped because a move could not be verified.
   #unverified = false;
+  /// The absence check this load is in. While it runs every dial is attach-only at the address, and nothing is pushed or flushed.
+  #check: Check | null = null;
 
   /// A Save not yet dispatched; later calls join it.
   #saveWaiting: SaveRun | null = null;
@@ -572,7 +610,7 @@ class Pump implements ReplicaPump {
       // After a real gap the socket may be dead without a close event; a denial ends only here.
       if (info.gapMs >= SILENCE_MS || info.suspended || denied) {
         this.#invalidate();
-        this.#dial();
+        this.#dialNext();
       }
     });
   }
@@ -580,6 +618,8 @@ class Pump implements ReplicaPump {
   save(): Promise<SaveResult> {
     if (this.#retired) return Promise.resolve("unavailable");
     if (this.#saveWaiting !== null) return this.#saveWaiting.promise;
+    // Where the file is, or whether it is, is being found out: a write now could land at a path the document left, so nothing waits for it either.
+    if (this.#placeUnresolved()) return Promise.resolve("moving");
     const run = saveRun();
     this.#saveWaiting = run;
     // Dispatch waits for any exchange in flight; the drive at the end of this transition sends it when none is.
@@ -652,6 +692,15 @@ class Pump implements ReplicaPump {
       }
       // The answer came after the move ended, so the lookup at the old path goes at once.
       this.#beginFollow(evidence, null, false);
+    });
+  }
+
+  absenceHint(): void {
+    this.#continue(null, () => {
+      if (this.#isHalted() || this.#follow !== null) return;
+      const check = this.#check;
+      if (check === null) this.#beginCheck("none", "ws");
+      else if (check.stage === "deferred") this.#checkCycle();
     });
   }
 
@@ -751,9 +800,11 @@ class Pump implements ReplicaPump {
       return;
     }
     if (this.#http !== null || this.#probe !== null) return;
-    // A follow carries nothing: its next dial is its phase's, attach-only.
-    if (this.#follow === null && this.#syncLed && this.#driveSync()) return;
-    if (!this.#timers.has("ws-retry") && !this.#timers.has("attach-retry")) this.#dial();
+    // A check that waits for the page's own move to end asks nothing meanwhile.
+    if (this.#check?.stage === "deferred") return;
+    // A follow or a check carries nothing: its next dial is attach-only.
+    if (this.#judge() === null && this.#syncLed && this.#driveSync()) return;
+    if (!this.#timers.has("ws-retry") && !this.#timers.has("attach-retry")) this.#dialNext();
   }
 
   #driveLive(): void {
@@ -1066,19 +1117,20 @@ class Pump implements ReplicaPump {
 
   // The socket.
 
-  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange. Nothing is dialed under a name the page does not hold; the host's grant kicks the pump to dial. During a follow the socket dials the phase's path with the follow's query and has the follow's deadline to answer.
+  /// The attach takes effect on the replica at the hello, when the server has registered the socket: one that fails before it leaves a proven attachment standing for the next exchange. Nothing is dialed under a name the page does not hold; the host's grant kicks the pump to dial. During a follow the socket dials the phase's path with the follow's query, and during an absence check the address attach-only; either has the attach-only deadline to answer.
   #dial(): void {
-    if (!this.#canSend() || !this.#owned(attachIdOf(this.#host.replica()))) return;
+    if (!this.#canSend() || this.#check?.stage === "deferred" || !this.#owned(attachIdOf(this.#host.replica()))) return;
+    const proves = this.#entitled();
     this.#invalidate();
     this.#wsDue = false;
     const gen = ++this.#generation;
-    const follow = this.#follow;
+    const follow = this.#judge();
     let conn: Conn;
     if (follow === null) {
       const query = beginAttach(this.#host.replica()).query;
       conn = { via: "ws", gen, phase: "hello", path: this.#host.address().path, sent: query, query };
     } else {
-      conn = { via: "ws", gen, phase: "hello", path: follow.target, sent: this.#followAttach().query, follow };
+      conn = { via: "ws", gen, phase: "hello", path: follow.target, sent: this.#followAttach().query, follow, ...this.#checkOf(proves) };
     }
     let socket: PumpSocket;
     try {
@@ -1091,7 +1143,7 @@ class Pump implements ReplicaPump {
     this.#ws = { socket, conn, at: this.#clock.now() };
     socket.onmessage = (text) => this.#continue(gen, () => this.#wsMessage(conn, text));
     socket.onclose = () => this.#continue(gen, () => this.#wsClosed(conn));
-    if (follow !== null) this.#arm("deadline", FOLLOW_DEADLINE_MS, gen, () => this.#redial("backoff"));
+    if (follow !== null) this.#arm("deadline", ATTACH_ONLY_DEADLINE_MS, gen, () => this.#redial("backoff"));
   }
 
   #wsMessage(conn: Conn, text: string): void {
@@ -1124,7 +1176,7 @@ class Pump implements ReplicaPump {
       return;
     }
     this.#silentRedials += 1;
-    this.#dial();
+    this.#dialNext();
   }
 
   /// A continuation that arrives while the host is frozen fences its attempt; a thaw or the next kick reattaches.
@@ -1155,7 +1207,11 @@ class Pump implements ReplicaPump {
     }
     if (conn.phase === "hello") return this.#refuse(conn);
     if (f.type === "removed") {
-      this.#enterMissing();
+      // A follow or a check already speaks for the path: the word adds nothing to either.
+      if (conn.follow !== undefined) return false;
+      this.#beginCheck("none", conn.via);
+      // The server says the file is gone, so T may be its only copy: it is stored now, as a stop stores it, while the check finds out.
+      this.#host.storeNow();
       return true;
     }
     if (conn.follow !== undefined) return this.#followAnswer(conn, conn.follow, f);
@@ -1198,6 +1254,10 @@ class Pump implements ReplicaPump {
   /// Starts a follow at the old path holding `evidence`, or, from a redirect, at the probe of its destination. The attempt, its timers and any probe end, and nothing of the replica changes: its text, base, queue, held input, question, numbering and sent bounds stay, typing goes on, and nothing is pushed or flushed until the follow ends. The first dial goes after the follow's backoff where the move may still be under way (`later`), else at once.
   #beginFollow(evidence: MoveEvidence, hop: MovedFrame | null, later: boolean): void {
     const follow = startFollow(this.#host.address(), evidence);
+    // A check the follow cancels hands it the word of a move it held.
+    if (this.#check !== null) raiseEvidence(follow, this.#check.follow.evidence);
+    this.#check = null;
+    this.#holdSaves();
     this.#follow = follow;
     this.#followDelay = ATTACH_RETRY_MIN_MS;
     this.#invalidate();
@@ -1234,6 +1294,8 @@ class Pump implements ReplicaPump {
 
   /// The answer to a follow's attempt, judged (`judgeAnswer`) before anything of it is installed. A resume or snapshot is evaluated over the replica the attach and its hello would leave, computed now and installed only with an answer the follow accepts, so a rejection installs nothing.
   #followAnswer(conn: Conn, follow: Follow, f: Record<string, unknown>): boolean {
+    const check = conn.check ?? null;
+    if (check !== null) check.via = conn.via;
     let answer: FollowAnswer;
     let attach: Step<string> | null = null;
     let noted: Step<string> | null = null;
@@ -1255,6 +1317,11 @@ class Pump implements ReplicaPump {
     const verdict = judgeAnswer(follow, { path: conn.path, query: conn.sent }, answer);
     switch (verdict.kind) {
       case "hop":
+        // A redirect ends a check: a follow takes over from it, holding the word of a move the check held.
+        if (check !== null) {
+          this.#check = null;
+          this.#follow = follow;
+        }
         if (!takeHop(follow, verdict.moved)) {
           this.#stopUnverified();
           return true;
@@ -1271,7 +1338,9 @@ class Pump implements ReplicaPump {
         this.#drop(conn, "backoff");
         return false;
       case "absence":
-        this.#attachFailed();
+        // At the old path a follow hands what it holds to the check; a check's own refusal ends its cycle.
+        if (check !== null) this.#checkRefused(conn, check);
+        else this.#beginCheck(follow.evidence, conn.via);
         return true;
       case "unverified":
         this.#stopUnverified();
@@ -1322,7 +1391,9 @@ class Pump implements ReplicaPump {
 
   #endFollow(conn: Conn): void {
     this.#follow = null;
+    if (conn.check !== undefined && this.#check === conn.check) this.#check = null;
     conn.follow = undefined;
+    conn.check = undefined;
     this.#disarm("deadline");
   }
 
@@ -1569,7 +1640,7 @@ class Pump implements ReplicaPump {
         this.#stopAs("version-overflow");
         return true;
       case "attach-failed":
-        this.#attachFailed();
+        this.#attachFailed(conn);
         return true;
       case "move-unverified":
         // The server could not verify a move of this file: nothing proves where it is, so live editing stops here, the text kept.
@@ -1589,20 +1660,47 @@ class Pump implements ReplicaPump {
     return false;
   }
 
-  /// A refused attach proves nothing about the file: only the file route's own 404, for this load, proves it is gone. The file stays unchecked, as outstanding work, until an attach is answered or the probe finds the file there or gone.
-  #attachFailed(): void {
-    this.#unchecked = true;
-    // The route that refused leads nothing: the next attach, on either transport, waits for the attach's own backoff.
-    this.#syncLed = false;
+  /// A refused attach proves nothing about the file by itself: the absence check finds out whether it is gone.
+  #attachFailed(conn: Conn): void {
     this.#host.apply(noteError(this.#host.replica(), "attach-failed"));
-    const ex = this.#http;
-    const save = ex?.save ?? null;
-    if (ex !== null) ex.save = null;
+    this.#beginCheck("none", conn.via);
+  }
+
+  // The absence check.
+
+  /// Starts an absence check holding `evidence`, or raises the word a running one holds. The attempt, its timers and any GET end, a Save is held (`#holdSaves`), and the file reads unchecked until the check resolves: an answer the engine takes at the address, a redirect the follow takes over, the stop that keeps the text, or the proof that the file is gone. `via` is the transport the word came over, which the check's requests take first.
+  #beginCheck(evidence: MoveEvidence, via: Via): void {
+    if (this.#check !== null) {
+      raiseEvidence(this.#check.follow, evidence);
+      return;
+    }
+    this.#unchecked = true;
+    // The route that refused leads nothing: the check's own cycle says what goes next.
+    this.#syncLed = false;
+    this.#holdSaves();
+    this.#follow = null;
+    this.#check = { follow: startFollow(this.#host.address(), evidence), stage: "attach", via, entitled: null, proof: null };
     this.#invalidate();
+    this.#checkCycle();
+  }
+
+  /// A cycle of the check begins with a GET of the address, bound to the attempt and to `#checkBound` as it goes out. While a move of the page's own takes the address away nothing is asked: the check waits for that move's end (`absenceHint`). While nothing may be sent the cycle goes on attach-only once it may.
+  #checkCycle(): void {
+    const check = this.#check!;
+    check.entitled = null;
+    check.proof = null;
+    if (this.#host.leaving()) {
+      check.stage = "deferred";
+      return;
+    }
+    check.stage = "attach";
+    if (!this.#canSend()) return;
+    check.stage = "get";
     const gen = this.#generation;
+    const bound = this.#checkBound();
     const controller = new AbortController();
-    const timer = this.#clock.setTimeout(() => this.#continue(gen, () => this.#probed("unknown")), PROBE_TIMEOUT_MS);
-    this.#probe = { gen, save, controller, timer };
+    const timer = this.#clock.setTimeout(() => this.#continue(gen, () => this.#gotten("unknown", bound)), PROBE_TIMEOUT_MS);
+    this.#probe = { gen, controller, timer };
     let probe: Promise<ProbeResult>;
     try {
       probe = this.#host.probeFile(controller.signal);
@@ -1610,28 +1708,104 @@ class Pump implements ReplicaPump {
       probe = Promise.resolve("unknown");
     }
     probe.then(
-      (found) => this.#continue(gen, () => this.#probed(found)),
-      () => this.#continue(gen, () => this.#probed("unknown")),
+      (found) => this.#continue(gen, () => this.#gotten(found, bound)),
+      () => this.#continue(gen, () => this.#gotten("unknown", bound)),
     );
   }
 
-  #probed(found: ProbeResult): void {
+  /// The check's GET answered, or ran past its deadline as unknown. A current 404 under the binding it went out under entitles the fresh attach-only request sent at once to prove the file gone. Any other answer proves nothing either way: a file there may still be refused, and a lost answer says nothing. The cycle then goes on attach-only in the attach backoff, never with another GET first.
+  #gotten(found: ProbeResult, bound: CheckBound): void {
     const probe = this.#probe;
-    // An answer after the deadline finds the probe already ended.
+    // An answer after the deadline, or after the attempt changed, finds the GET already ended.
     if (probe === null) return;
     this.#probe = null;
     this.#endProbe(probe);
-    if (found === "absent") {
-      this.#enterMissing();
-      probe.save?.resolve("missing");
+    const check = this.#check;
+    if (check === null) return;
+    check.stage = "attach";
+    if (found === "absent" && sameBound(bound, this.#checkBound())) {
+      check.entitled = this.#generation;
+      check.proof = bound;
+      this.#checkDial();
       return;
     }
-    // A file that is there settles the check, while the attach's own retry goes on; any other answer leaves the file unchecked.
-    if (found === "present") this.#unchecked = false;
-    probe.save?.resolve("unknown");
-    if (!this.#canSend()) return;
+    this.#checkRetry();
+  }
+
+  /// The check's attach was refused. Only the fresh request a current 404 entitled, with the attempt and the binding unchanged since that 404, proves the file gone; a refusal before the GET, beside it or after any change of attempt starts the next cycle's GET.
+  #checkRefused(conn: Conn, check: Check): void {
+    const proved = conn.proves === true && check.proof !== null && sameBound(check.proof, this.#checkBound());
+    this.#invalidate();
+    if (proved) this.#provenGone(check);
+    else this.#checkCycle();
+  }
+
+  /// The file is proved gone. After a word that the document moved, nothing proves where it went: the stop that keeps the text. Otherwise the file is missing, its text kept.
+  #provenGone(check: Check): void {
+    this.#check = null;
+    if (check.follow.evidence !== "none") this.#stopUnverified();
+    else this.#enterMissing();
+  }
+
+  /// The check's next attach-only request goes after the attach backoff, doubling, as any attach that was refused.
+  #checkRetry(): void {
+    if (!this.#canSend() || this.#timers.has("attach-retry")) return;
     this.#arm("attach-retry", this.#attachDelay, this.#generation, () => this.#dial());
     this.#attachDelay = Math.min(this.#attachDelay * 2, ATTACH_RETRY_MAX_MS);
+  }
+
+  /// The fresh request a current 404 entitles goes over the transport the check's last attempt went over: a switch of transport on the way would void it.
+  #checkDial(): void {
+    if (this.#check?.via === "http") this.#exchange("fallback", null);
+    else this.#dial();
+  }
+
+  /// The next attach: the fresh request a 404 entitled goes the check's way, any other on a socket first.
+  #dialNext(): void {
+    if (this.#check !== null && this.#check.entitled === this.#generation) this.#checkDial();
+    else this.#dial();
+  }
+
+  /// Whether the attempt about to go out is the one a current 404 entitled: no attempt has ended since that 404. Asked once per attempt, which takes the entitlement either way.
+  #entitled(): boolean {
+    const check = this.#check;
+    if (check === null) return false;
+    const entitled = check.entitled === this.#generation;
+    check.entitled = null;
+    return entitled;
+  }
+
+  /// The fields of an attempt that dials for the check, if one runs.
+  #checkOf(proves: boolean): Pick<Conn, "check" | "proves"> {
+    return this.#check === null ? {} : { check: this.#check, proves };
+  }
+
+  /// What a 404 of the check is bound to now.
+  #checkBound(): CheckBound {
+    const at = this.#host.address();
+    const r = this.#host.replica();
+    return { path: at.path, renames: at.renames, epoch: epochOf(r), version: targetVersion(r) };
+  }
+
+  /// A follow or a check begins: a Save whose exchange it cuts short answers what that exchange already read of a failure, else unknown, never what the cut decides; a Save still waiting to go answers `moving`, and is never sent after.
+  #holdSaves(): void {
+    const ex = this.#http;
+    if (ex?.save != null) {
+      ex.save.resolve(ex.pushFailed ? "record-failed" : ex.final?.error !== undefined ? "flush-error" : "unknown");
+      ex.save = null;
+    }
+    this.#saveWaiting?.resolve("moving");
+    this.#saveWaiting = null;
+  }
+
+  /// Where the load's file is, or whether it is, is being found out.
+  #placeUnresolved(): boolean {
+    return this.#follow !== null || this.#check !== null;
+  }
+
+  /// What judges the next attempt's answer before anything of it is installed: the follow's record or the check's, null for an ordinary attach.
+  #judge(): Follow | null {
+    return this.#follow ?? this.#check?.follow ?? null;
   }
 
   #endProbe(probe: Probe): void {
@@ -1664,7 +1838,7 @@ class Pump implements ReplicaPump {
 
   #redial(next: Next): void {
     this.#invalidate();
-    if (next === "now") this.#dial();
+    if (next === "now") this.#dialNext();
     else if (next === "backoff") this.#scheduleWs();
   }
 
@@ -1672,6 +1846,10 @@ class Pump implements ReplicaPump {
   #scheduleWs(): void {
     if (this.#follow !== null) {
       this.#followRetry();
+      return;
+    }
+    if (this.#check !== null) {
+      this.#checkRetry();
       return;
     }
     if (!this.#canSend() || this.#timers.has("ws-retry")) return;
@@ -1699,7 +1877,7 @@ class Pump implements ReplicaPump {
   ///
   /// During a follow every exchange, a Save's included, is the follow's attempt at its phase's path: it carries no push and asks no flush, and it records the follow's query instead of installing it, so its answer is judged before anything of it goes in.
   #exchange(kind: "fallback" | "carry" | "save", save: SaveRun | null): boolean {
-    if (!this.#canSend()) {
+    if (!this.#canSend() || this.#check?.stage === "deferred") {
       save?.resolve(this.#haltVerdict() ?? "unavailable");
       return false;
     }
@@ -1708,7 +1886,7 @@ class Pump implements ReplicaPump {
       save?.resolve("blocked");
       return false;
     }
-    const follow = this.#follow;
+    const follow = this.#judge();
     const path = follow?.target ?? this.#host.address().path;
     const fields = this.#net.syncFields(path);
     const flush = follow === null && kind === "save";
@@ -1727,6 +1905,7 @@ class Pump implements ReplicaPump {
       push = built.batch;
     }
     if (kind === "carry" && push === null) return false;
+    const proves = this.#entitled();
     const retryAt = this.#wsRetryAt;
     this.#invalidate();
     if (retryAt !== null) this.#armWsRetry(retryAt);
@@ -1737,7 +1916,7 @@ class Pump implements ReplicaPump {
       this.#host.apply(attach);
       conn = { via: "http", gen, phase: "hello", path, sent: attach.query };
     } else {
-      conn = { via: "http", gen, phase: "hello", path, sent: this.#followAttach().query, follow };
+      conn = { via: "http", gen, phase: "hello", path, sent: this.#followAttach().query, follow, ...this.#checkOf(proves) };
     }
     const body = syncBody(fields, conn.sent, push, flush);
     const controller = new AbortController();
@@ -1841,7 +2020,7 @@ class Pump implements ReplicaPump {
     // After a Save, or with the socket's retry come due meanwhile, the socket comes back at once; otherwise in backoff. A follow's phase keeps its own backoff whatever ended.
     const due = this.#wsDue;
     this.#wsDue = false;
-    const then = this.#follow === null && (ex.save !== null || due) && next !== "none" ? "now" : next;
+    const then = this.#judge() === null && (ex.save !== null || due) && next !== "none" ? "now" : next;
     if (then === "now") this.#dial();
     else if (then === "backoff") this.#scheduleWs();
   }
@@ -1898,6 +2077,7 @@ class Pump implements ReplicaPump {
   #halt(): void {
     this.#halted = true;
     this.#follow = null;
+    this.#check = null;
     // Nothing attaches again and no retirement is tried again, so no name is waited for.
     this.#awaiting = null;
     this.#retireAwaiting = null;
@@ -1919,7 +2099,8 @@ class Pump implements ReplicaPump {
     if (probe !== null) {
       this.#probe = null;
       this.#endProbe(probe);
-      probe.save?.resolve(this.#haltVerdict() ?? "unknown");
+      // A change of attempt voids the check's GET: the cycle goes on attach-only, never with a GET first.
+      if (this.#check?.stage === "get") this.#check.stage = "attach";
     }
     this.#slot = null;
     let registered = false;
@@ -2002,7 +2183,7 @@ class Pump implements ReplicaPump {
   }
 
   #saveOpen(): boolean {
-    return this.#saveWaiting !== null || this.#http?.save != null || this.#probe?.save != null;
+    return this.#saveWaiting !== null || this.#http?.save != null;
   }
 
   /// A live socket or an exchange in flight; a socket still dialing is not.
@@ -2041,6 +2222,7 @@ class Pump implements ReplicaPump {
       awaitingOwner: awaiting,
       verifying: this.#host.verify() !== null,
       unverified: this.#unverified,
+      checking: this.#check !== null,
     };
   }
 }

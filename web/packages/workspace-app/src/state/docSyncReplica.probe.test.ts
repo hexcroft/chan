@@ -72,8 +72,13 @@ describe("a refused attach's file probe", () => {
     const probe = vi.spyOn(api, "probeFile").mockResolvedValue("absent");
 
     await refused();
+    // The 404 entitles one fresh attach at once, and only its refusal proves the file gone.
+    const afterGet = { sockets: docSockets.length, at: lastDocSocket().param("path"), missing: replicaReading(TAB)?.missing };
+    lastDocSocket().deliver(hello(), errorFrame("attach-failed"));
+    await turns();
 
-    expect({ asked: probe.mock.calls.map((c) => c[0]), missing: replicaReading(TAB)?.missing }).toEqual({ asked: [PATH], missing: true });
+    expect({ asked: probe.mock.calls.map((c) => c[0]), afterGet, missing: replicaReading(TAB)?.missing })
+      .toEqual({ asked: [PATH], afterGet: { sockets: 2, at: PATH, missing: false }, missing: true });
   });
 
   test("leaves the file unproved while a move of this page's takes the path away", async () => {
@@ -196,11 +201,16 @@ describe("once the probe has answered", () => {
     const notes: string[] = [];
     setNotifyHandler((msg) => notes.push(msg));
     await refused();
+    // A file there may still be refused: the check settles once the attach it sends next is answered.
     const answered = state();
+    await vi.advanceTimersByTimeAsync(1_000);
+    goLive();
+    await turns();
+    const attached = state();
 
     await closeFileTabAfterMove("pane-test", TAB);
     await vi.advanceTimersByTimeAsync(3_000);
 
-    expect({ answered, open: readTab(TAB) !== undefined, notes }).toEqual({ answered: SETTLED, open: false, notes: [] });
+    expect({ answered, attached, open: readTab(TAB) !== undefined, notes }).toEqual({ answered: AT_RISK, attached: SETTLED, open: false, notes: [] });
   });
 });

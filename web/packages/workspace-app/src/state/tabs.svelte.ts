@@ -4139,6 +4139,8 @@ async function loadTabContent(
   const choice = beginDiskChoice(at, byOp, at.loading && !holdsBuffer(at));
   // The renames the tab had followed as the load began: its read is of the file that was at the path then.
   const renames = renamesFollowed(tabId);
+  // The pump that held the tab's text as the load began, which a read finding no file leaves to speak for it.
+  const prior = pumpBindingOf(at) === null ? undefined : pumpFor(tabId);
   const loadVersion = (tabLoadVersions.get(tabId) ?? 0) + 1;
   tabLoadVersions.set(tabId, loadVersion);
   const optedOut = liveSyncOptedOut();
@@ -4430,6 +4432,10 @@ async function loadTabContent(
       } else if (verify !== null) {
         // A load that verifies began on a tab missing its file already, by its pump's word or the page's: that state stays as it was, with what it suggests. Only a save's word that the file is still loading ends with the read.
         t.error = null;
+      } else if (prior !== undefined && pumpFor(t.id) === prior && pumpSpeaksForFile(t)) {
+        // A reload over a pumped load: the pump still holding the tab's text proves the file gone before the tab reads missing, as for any word of it.
+        t.error = null;
+        prior.absenceHint();
       } else {
         markFileMissing(t);
         // A Reload whose session let go of the file found no disk copy
@@ -11967,10 +11973,22 @@ export function answerReplicaQuestion(choice: "mine" | "theirs", shown: ShownQue
   });
 }
 
-/// Whether the pump of `t`'s life holds a file that is gone: its own word (`removed`, or a check that proved it absent), or the page's (`fileMissing`).
+/// Whether the pump of `t`'s life holds a file that is gone: its own word (its check proved it absent), or the page's (`fileMissing`).
 function replicaFileMissing(t: FileTab): boolean {
   const reading = replicaReadingOf(t);
   return reading !== null && (reading.missing || t.fileMissing !== null);
+}
+
+/// Whether the pump of `t`'s life can still speak for its file: it has neither stopped nor found the file gone. A pump that has is past asking, and a read that finds no file marks the tab as a classic tab's does.
+function pumpSpeaksForFile(t: FileTab): boolean {
+  const reading = untrack(() => replicaReadingOf(t));
+  return reading !== null && reading.stop === null && !reading.missing;
+}
+
+/// Whether the pump of `t`'s life is still finding out where its file is, or whether it is: a follow of the moved file, or a check of whether it is gone. Only the check's own missing opens Save here meanwhile, never a word or a mark the page has from elsewhere.
+function replicaPlaceUnresolved(t: FileTab): boolean {
+  const pump = pumpFor(t.id);
+  return replicaReadingOf(t)?.checking === true || (pump !== undefined && pumpBindingOf(t) !== null && pump.following() !== null);
 }
 
 /// What one read of a Save here's path found after its create was refused because the name is taken or its answer was lost. `absent`: no file is at the path now (the read found none at the tab's own path, with the tab of the same life and renames), and the tab stays missing with its text and copy. `verified` and `asked`: a file is there, and the tab reloaded from it with T kept under the load that verifies a saved file, its own read finding T there (`verified`) or other text, which its first attach answer asks about (`asked`). `unread`: the read or the reload did not settle it (`reason` says why), or the tab moved on meanwhile; the tab, its text and its copy stay as they were.
@@ -11980,7 +11998,7 @@ export type SaveHereProbe =
   | { found: "asked" }
   | { found: "unread"; reason: string };
 
-/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), the tab moved on while the create waited (`changed`), or a move this page asked for is taking the tab's path away, where the create would put a second file (`moving`).
+/// How a Save here of a pumped tab whose file is gone ended. `verified`: the file was created with T, and the tab reloaded from it, the reload's own read finding T there, under a check of its first attach answer. `asked`: the file was created, but the reload's read found other text, or the person edited T meanwhile: the tab reloaded keeping T, and its first attach answer asks which text to keep. `not-loaded`: the file was created with T, but the tab could not read it back or reload from it (`reason` says why): the tab, its text and its copy stay as they were. `exists` (409) and `uncertain` (the answer was lost, so the create may have landed) read the path once more and say what that found (`probe`): T and its copy stay until a reload settles which text the tab keeps. `too-large` (413) and `failed` keep the tab, its text and its copy as they were. Nothing is created again. `refused` sent nothing: no pump holds the tab (`no-replica`), a create of it is out (`busy`), a close holds its writes (`held`), its editor holds input it could not read (`input`), its file is not gone (`not-missing`), a spent record of a run it holds could not be proved (`unproved`), its copy could not be stored (`not-stored`), the other side of the question it holds could not be kept (`other-not-stored`), the tab moved on while the create waited (`changed`), or a move this page asked for is taking the tab's path away, where the create would put a second file, or its pump is still following the file or checking whether it is gone (`moving`).
 export type ReplicaSaveHere =
   | { kind: "verified" }
   | { kind: "asked" }
@@ -12038,6 +12056,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   if (closeRefusesWrite(tab)) return { kind: "refused", why: "held" };
   hub.drainInput();
   if (tabInputAtRisk(tab.id)) return { kind: "refused", why: "input" };
+  if (untrack(() => replicaPlaceUnresolved(tab))) return { kind: "refused", why: "moving" };
   if (!untrack(() => replicaFileMissing(tab))) return { kind: "refused", why: "not-missing" };
   const path = tab.path;
   // The server's session at a path this page's own move is taking away says the file is gone before the move is answered. The file is where the move puts it, so nothing is proved spent, stored or created for the path it left.
@@ -12062,7 +12081,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
   const admitted = (): boolean => {
     const now = tabOfLife(tab);
     return bound(now) && !closeRefusesWrite(now) && !tabInputAtRisk(now.id) && localEditRevision(lifetime) === revision &&
-      hub.text() === text && untrack(() => replicaFileMissing(now)) && !leavesByOwnMove(path);
+      hub.text() === text && untrack(() => replicaFileMissing(now) && !replicaPlaceUnresolved(now)) && !leavesByOwnMove(path);
   };
   // The reload that verifies the file at the path against T, the text the tab holds as it installs, for a file the create made or one a refused create may have found there. Its read is the one read of the path, and what it found decides: T there (`verified`), other text, which its first attach answer asks about with T kept (`asked`), or no file (`absent`). Otherwise the tab stays as it was, for the reason given.
   const verifyFile = async (): Promise<"verified" | "asked" | "absent" | { reason: string }> => {
@@ -12108,7 +12127,7 @@ export async function saveMissingReplicaHere(tabId: string): Promise<ReplicaSave
       if (e instanceof WriteNotAdmittedError) {
         const now = tabOfLife(tab);
         if (now !== null && closeRefusesWrite(now)) return { kind: "refused", why: "held" };
-        if (leavesByOwnMove(path)) return { kind: "refused", why: "moving" };
+        if (leavesByOwnMove(path) || (now !== null && untrack(() => replicaPlaceUnresolved(now)))) return { kind: "refused", why: "moving" };
         return { kind: "refused", why: now !== null && tabInputAtRisk(now.id) ? "input" : "changed" };
       }
       if (e instanceof UncertainOutcomeError) return { kind: "uncertain", probe: await probe() };
@@ -13320,8 +13339,11 @@ export function scheduleMissingFileCheck(tabId: string, path: string): void {
   // rename handling. The removal is kept for the session's end
   // (`settleRemovalHeard`).
   const attached = findFileTabById(tabId);
-  // A pump speaks for its tab's path from its load to the tab's next load (a removal, a move, a refused attach's check of the file), and nothing the watcher says replaces or reloads a pumped load.
-  if (attached && pumpedLoad(attached.tab)) return;
+  // A pump speaks for its tab's path from its load to the tab's next load: the watcher's word starts its own check of the file, and nothing the watcher says replaces or reloads a pumped load.
+  if (attached && pumpedLoad(attached.tab)) {
+    pumpFor(tabId)?.absenceHint();
+    return;
+  }
   if (attached && isDocAttached(attached.tab)) {
     removalsHeard.set(tabId, path);
     return;
@@ -13394,13 +13416,14 @@ export function ownMoveIsOut(sources: readonly string[], out: boolean): void {
   for (const source of sources) {
     if (ownMovesOut.has(source)) continue;
     for (const hook of ownMoveEndedHooks) hook(source);
-    // A tab a live session holds has that session to speak for its path.
+    // A tab a live session holds has that session to speak for its path. A pump checks its own file, and a pump that follows the file or has stopped takes no such word.
     for (const node of Object.values(layout.nodes)) {
       if (node.kind !== "leaf") continue;
       for (const t of allPaneTabs(node)) {
         if (t.kind !== "file" || !isAtOrUnder(t.path, source)) continue;
         loadsCutByOwnMove.delete(t.id);
-        if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+        if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+        else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
       }
     }
   }

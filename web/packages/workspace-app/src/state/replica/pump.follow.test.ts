@@ -146,7 +146,7 @@ describe("a file moved under a live socket", () => {
     reply(t.net.sync, [hello(), resume(1), ...diskState(), echo(carried), pushOk(2), moved(A, B, false)]);
     await settle();
     type(t, "c");
-    void t.pump.save();
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
     await settle();
     expect(dialsSince(t, 2)).toEqual([{ via: "sync", path: A }]);
     const lookup = t.net.sync.body;

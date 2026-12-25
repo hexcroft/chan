@@ -61,6 +61,7 @@ import {
   noteSavedStat,
   registerLiveSessionKind,
   renamesFollowed,
+  SAVE_HERE_MOVING_REASON,
   tabSendsNothing,
   type FileTab,
 } from "./tabs.svelte";
@@ -154,6 +155,7 @@ function hostFor(binding: PumpBinding, hub: Mirror, hooks: { alive(): boolean; c
       const holds = untrack(() => hooks.alive() && renamesFollowed(binding.tabId) === at.renames && !leavesByOwnMove(at.path));
       return holds ? "absent" : "unknown";
     },
+    leaving: () => untrack(() => leavesByOwnMove(binding.address().path)),
     // The one guarded rekey of a follow: the tab moves with the address in this turn, or nothing does.
     moveTo: (from, to) =>
       untrack(() => {
@@ -525,6 +527,8 @@ function heldReason(result: HeldResult, reading: PumpReading | null): string {
       return reading?.unverified === true ? UNVERIFIED_STOP : `live editing stopped: ${STOP_WORDS[reading?.stop ?? "moved"]}`;
     case "missing":
       return "the file is gone";
+    case "moving":
+      return SAVE_HERE_MOVING_REASON;
   }
 }
 
@@ -544,14 +548,16 @@ const ENDS_WHEN_SAVED: ReadonlySet<SaveResult> = new Set(["unsettled", "blocked"
 interface Outcome {
   readonly tabId: string;
   readonly pump: ReplicaPump;
-  /// T when the Save answered: any change of it ends the outcome.
+  /// T when the Save answered: any change of it ends the outcome, unless the outcome is `cut`.
   readonly text: string;
+  /// The Save's exchange was cut short by the follow of a moved file or a check of whether it is gone, and its answer is unknown: whether it wrote is never learned. It stands across typing, the move and Saves held meanwhile, until a Save that went out after answers.
+  readonly cut: boolean;
   /// The reason the tab's own save line holds for its older readers, or null.
   readonly held: string | null;
   readonly shown: ReplicaSaveOutcome;
 }
 
-/// The last explicit Save's outcome, by tab life, until something supersedes it: the next Save's start, a change of T, the pump giving up the load, or, for work the reading tracks, the reading turning saved.
+/// The last explicit Save's outcome, by tab life, until something supersedes it: the next Save's start, a change of T, the pump giving up the load, for work the reading tracks the reading turning saved, and for a Save held while the load's place was unresolved the follow's or the check's end. An outcome a follow or a check cut short (`cut`) stands until a Save that went out after answers.
 const outcomes = new SvelteMap<string, Outcome>();
 
 /// Drops the outcomes of tab lives the layout no longer holds, with the pump and the text each one keeps.
@@ -563,7 +569,13 @@ function forgetClosedOutcomes(): void {
 
 function outcomeStands(tab: FileTab, o: Outcome, reading: PumpReading | null): boolean {
   if (reading === null || (ENDS_WHEN_SAVED.has(o.shown.result) && reading.status === "saved")) return false;
-  return stillServes(o.pump) && untrack(() => hubFor(tab.id)?.text()) === o.text;
+  if (o.shown.result === "moving" && !placeUnresolved(o.pump, reading)) return false;
+  return stillServes(o.pump) && (o.cut || untrack(() => hubFor(tab.id)?.text()) === o.text);
+}
+
+/// Whether `pump` is finding out where its load's file is, or whether it is: a follow or an absence check is unresolved.
+function placeUnresolved(pump: ReplicaPump, reading: PumpReading): boolean {
+  return reading.checking === true || untrack(() => pump.following()) !== null;
 }
 
 /// The outcome of `tab`'s last explicit Save, from the moment it answers, whatever the reading says, until it is superseded; null where none stands or no pump holds the tab. Reactive: it follows the tab's pump, its text and its reading.
@@ -574,11 +586,15 @@ export function replicaSaveOutcome(tab: FileTab): ReplicaSaveOutcome | null {
 }
 
 function recordOutcome(t: FileTab, pump: ReplicaPump, result: SaveResult): void {
+  const reading = untrack(() => replicaReadingOf(t));
+  // A Save held while the place is found out sent nothing: a cut-short Save's unknown stands over it.
+  if (result === "moving" && outcomes.get(t.tabLifetimeId)?.cut === true) return;
   endOutcome(t);
   forgetClosedOutcomes();
-  const held = isHeld(result) ? heldReason(result, untrack(() => replicaReadingOf(t))) : null;
+  const held = isHeld(result) ? heldReason(result, reading) : null;
   const line = held !== null ? formatSaveErrorLine(held) : result === "unproved-concurrent-activity" ? UNPROVED_SAVE_LINE : null;
-  outcomes.set(t.tabLifetimeId, { tabId: t.id, pump, text: untrack(() => hubFor(t.id)?.text() ?? ""), held, shown: { result, line } });
+  const cut = result === "unknown" && reading !== null && placeUnresolved(pump, reading);
+  outcomes.set(t.tabLifetimeId, { tabId: t.id, pump, text: untrack(() => hubFor(t.id)?.text() ?? ""), cut, held, shown: { result, line } });
   if (held !== null) t.saveError = held;
 }
 
@@ -636,13 +652,15 @@ function pumpOfLife(t: FileTab): ReplicaPump | undefined {
 registerLiveSessionKind({
   // Explicit Save drains input and asks the pump for its own exchange with a flush. Only a settled, error-free flush answers saved; every other result keeps the save with its reason on the save line, and nothing is written another way.
   //
-  // Its start ends what the Save before it answered. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
+  // Its start ends what the Save before it answered, except an unknown a follow or a check cut short, which only a Save that goes out and answers replaces. Its answer is the tab's only while the tab still has the life, the load and the pump that ran it: a retired pump's answer, or one for a load since replaced, says nothing of the tab now and is dropped. A dirty final flush with no error answers "unproved": a save, whose outcome says it is not proved on disk, and which a caller that reads the file takes as not saved.
   //
   // `beforeSave` runs in this turn, just before the pump takes the Save, so an edit it makes is in the exchange the Save sends.
   async save(t: FileTab, beforeSave?: () => void) {
     const pump = pumpOfLife(t);
     if (pump === undefined) return "classic";
-    endOutcome(liveTabOfLife(t) ?? t);
+    const before = liveTabOfLife(t) ?? t;
+    // A cut-short Save's unknown is ended by the answer of a Save that went out, never by one held at once.
+    if (outcomes.get(before.tabLifetimeId)?.cut !== true) endOutcome(before);
     beforeSave?.();
     const result = await pump.save();
     const live = liveTabOfLife(t);

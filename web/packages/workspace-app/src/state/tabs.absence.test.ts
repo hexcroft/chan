@@ -1,0 +1,314 @@
+// @vitest-environment jsdom
+//
+// Every word the page hears that a pumped tab's file may be gone reaches the pump's one absence check, through the real tab, registry and sync modules in a page with Web Locks: the watcher's removal, a reload whose read finds no file, and the end of this page's own move that leaves the tab where it was. None of them marks the tab missing itself or reads the file as a classic tab's check does; the check asks the files route for the address, then the document route, and only the refusal of the fresh attach a current 404 entitles marks the tab missing. While the page's own move takes the path away the check asks nothing. A pump that follows the file, or has stopped, takes no such word at a move's end. Save here waits on an unresolved check, whatever the page has marked, and opens on the check's own proof. After the pump followed the file to a new path, a later check asks about the new path.
+
+import { vi } from "vitest";
+
+// The page's lock manager is one window of a FakeLockManager, installed before the registry loads.
+await vi.hoisted(async () => {
+  const { FakeLockManager } = await import("../__tests__/fakeLocks");
+  const inner = new FakeLockManager().client("this-window");
+  Object.defineProperty(globalThis.navigator, "locks", { value: { request: inner.request, query: inner.query }, configurable: true });
+});
+
+import { flushSync } from "svelte";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { settleLocks } from "../__tests__/fakeLocks";
+
+vi.mock("./caretIndex");
+
+import "./docSyncReplica.svelte";
+import { errorFrame, hello, L1, resume } from "../__tests__/replicaPump";
+import { installRecovery } from "../__tests__/recoveryStorage";
+import { blank, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
+import { api } from "../api/client";
+import { ApiError } from "../api/errors";
+import { setSocketFactory } from "../api/transport";
+import { setNotifyHandler } from "./notify.svelte";
+import { ATTACH_RETRY_MIN_MS } from "./replica/pump";
+import { pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
+import {
+  clearRecentlyClosedTabsForTest,
+  forgetFileChecksForTests,
+  ownMoveIsOut,
+  reloadTabFromDisk,
+  saveMissingReplicaHere,
+  scheduleMissingFileCheck,
+  setTabContentByPerson,
+} from "./tabs.svelte";
+import { workspace } from "./workspace.svelte";
+
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+
+const TAB = "pumped-tab";
+const OTHER = "other-tab";
+const A = "notes/a.md";
+const A2 = "notes/c.md";
+const B = "notes/b.md";
+
+/// The moves this page has out in a test, ended at its end.
+let out: string[][];
+/// Each GET the pumps' checks asked, by path, answered by hand.
+let gets: { path: string; answer(found: "present" | "absent" | "unknown"): void }[];
+let stop: () => void = () => {};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  localStorage.clear();
+  workspace.info = { root: "/w", label: "w" } as never;
+  out = [];
+  gets = [];
+  setNotifyHandler(() => {});
+  installDocSockets();
+  stop = installRecovery();
+  vi.spyOn(api, "search").mockResolvedValue([]);
+  vi.spyOn(api, "probeFile").mockImplementation((path) => new Promise((resolve) => gets.push({ path, answer: resolve })));
+});
+
+afterEach(async () => {
+  for (const sources of out) ownMoveIsOut(sources, false);
+  forgetFileChecksForTests();
+  stop();
+  resetTabDocsForTests();
+  setSocketFactory(null);
+  vi.restoreAllMocks();
+  localStorage.clear();
+  clearRecentlyClosedTabsForTest();
+  await closeTabsAndForgetKeptDrafts();
+  workspace.info = null as never;
+  vi.useRealTimers();
+});
+
+async function settle(): Promise<void> {
+  await turns();
+  await settleLocks(10);
+  flushSync();
+  await turns();
+}
+
+/// A tab at `path` live over "hello\\n".
+async function pumped(id = TAB, path = A): Promise<void> {
+  resetLayout([blank(id, path)]);
+  await load(id, "hello\n");
+  await settle();
+  goLive();
+  await settle();
+}
+
+/// The last GET a check asked, answered.
+async function answerGet(found: "present" | "absent" | "unknown"): Promise<string> {
+  const get = gets[gets.length - 1];
+  if (get === undefined) expect.fail("no GET was asked");
+  get.answer(found);
+  await settle();
+  return get.path;
+}
+
+/// What the tab's pump and the page say of its file.
+function said(id = TAB) {
+  const t = readTab(id)!;
+  const r = replicaReadingOf(t);
+  return { checking: r?.checking, unchecked: r?.unchecked, missing: r?.missing, stop: r?.stop ?? null, pageMissing: t.fileMissing };
+}
+const CHECKING = { checking: true, unchecked: true, missing: false, stop: null, pageMissing: null };
+const MISSING = { checking: false, unchecked: false, missing: true, stop: null, pageMissing: null };
+
+/// A move this page asked for of `sources` is on its way.
+function moveOut(sources: string[]): void {
+  out.push(sources);
+  ownMoveIsOut(sources, true);
+}
+
+function moveEnded(sources: string[]): void {
+  out = out.filter((s) => s !== sources);
+  ownMoveIsOut(sources, false);
+}
+
+function moved(from: string, to: string, done: boolean): Record<string, unknown> {
+  return { type: "moved", from, to, epoch: L1, intent_id: "7a".repeat(16), done };
+}
+
+/// The fresh attach a 404 entitled is refused.
+async function refuseFresh(): Promise<string | null> {
+  const s = lastDocSocket();
+  s.deliver(hello(), errorFrame("attach-failed"));
+  await settle();
+  return s.param("path");
+}
+
+describe("each word that a pumped tab's file may be gone reaches its pump's check", () => {
+  test("the watcher's removal: a GET of the tab's path, then the fresh attach its 404 entitles, whose refusal marks the tab missing, with no read of the file", async () => {
+    await pumped();
+    const read = vi.spyOn(api, "read");
+    const live = lastDocSocket();
+
+    scheduleMissingFileCheck(TAB, A);
+    await settle();
+    const asked = { gets: gets.map((g) => g.path), closed: live.closed, said: said() };
+    await answerGet("absent");
+    const afterGet = { sockets: docSockets.length, said: said() };
+    const freshAt = await refuseFresh();
+
+    expect({ asked, afterGet, freshAt, said: said(), reads: read.mock.calls.length }).toEqual({
+      asked: { gets: [A], closed: true, said: CHECKING },
+      afterGet: { sockets: 2, said: CHECKING },
+      freshAt: A,
+      said: MISSING,
+      reads: 0,
+    });
+  });
+
+  test("a reload whose read finds no file: nothing is marked by the read, and the pump's check proves the file gone first", async () => {
+    await pumped();
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
+
+    await reloadTabFromDisk(TAB);
+    await settle();
+    const reloaded = { gets: gets.map((g) => g.path), said: said(), error: readTab(TAB)!.error };
+    await answerGet("absent");
+    await refuseFresh();
+
+    expect({ reloaded, said: said() }).toEqual({
+      reloaded: { gets: [A], said: CHECKING, error: null },
+      said: MISSING,
+    });
+  });
+
+  test("the end of this page's own move that left the tab where it was: the pump's check, never a read of the file", async () => {
+    await pumped();
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const sources = [A];
+    moveOut(sources);
+    moveEnded(sources);
+    await settle();
+    const ended = { gets: gets.map((g) => g.path), said: said(), reads: read.mock.calls.length };
+    await answerGet("present");
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), resume(1, L1));
+    await settle();
+
+    expect({ ended, said: said(), reads: read.mock.calls.length }).toEqual({
+      ended: { gets: [A], said: CHECKING, reads: 0 },
+      said: { checking: false, unchecked: false, missing: false, stop: null, pageMissing: null },
+      reads: 0,
+    });
+  });
+
+  test("a removal heard while this page's own move takes the path away asks nothing until that move ends, and is then checked", async () => {
+    await pumped();
+    const sources = ["notes"];
+    moveOut(sources);
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const during = { gets: gets.length, sockets: docSockets.length, said: said() };
+    moveEnded(sources);
+    await settle();
+    const after = { gets: gets.map((g) => g.path), said: said() };
+    await answerGet("absent");
+    await refuseFresh();
+
+    expect({ during, after, said: said() }).toEqual({
+      during: { gets: 0, sockets: 1, said: CHECKING },
+      after: { gets: [A], said: CHECKING },
+      said: MISSING,
+    });
+  });
+});
+
+describe("the end of this page's own move", () => {
+  test("leaves a tab whose pump follows its file, and one whose pump stopped unverified, alone: no read, no GET, nothing marked", async () => {
+    resetLayout([blank(TAB, A), blank(OTHER, A2)]);
+    await load(TAB, "hello\n");
+    await load(OTHER, "other\n");
+    await settle();
+    const [first, second] = docSockets.slice(-2);
+    for (const s of [first!, second!]) s.deliver(hello(), resume(1, L1));
+    await settle();
+    const following = first!.param("path") === A ? first! : second!;
+    const stopping = following === first ? second! : first!;
+    following.deliver(moved(A, B, false));
+    stopping.deliver(errorFrame("move-unverified"));
+    await settle();
+    const read = vi.spyOn(api, "read").mockRejectedValue(new ApiError(404, "not found"));
+    const sources = ["notes"];
+
+    moveOut(sources);
+    moveEnded(sources);
+    await settle();
+
+    expect({
+      reads: read.mock.calls.length,
+      gets: gets.length,
+      following: pumpFor(TAB)?.following()?.phase,
+      tab: said(TAB),
+      other: { ...said(OTHER), unverified: replicaReadingOf(readTab(OTHER)!)?.unverified },
+    }).toEqual({
+      reads: 0,
+      gets: 0,
+      following: "old-path",
+      tab: { checking: false, unchecked: false, missing: false, stop: null, pageMissing: null },
+      other: { checking: false, unchecked: false, missing: false, stop: "moved", pageMissing: null, unverified: true },
+    });
+  });
+});
+
+describe("Save here", () => {
+  test("is refused while the check is unresolved, also over a mark the page set, and opens once the check proves the file gone", async () => {
+    await pumped();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await settle();
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+    vi.spyOn(api, "readStream").mockImplementation(() => new Promise(() => {}));
+    lastDocSocket().deliver({ type: "removed" });
+    await settle();
+
+    const removedSave = saveMissingReplicaHere(TAB);
+    await settle();
+    expect(create.mock.calls).toEqual([]);
+    const removed = await removedSave;
+    readTab(TAB)!.fileMissing = { path: A, fragment: null };
+    const markedSave = saveMissingReplicaHere(TAB);
+    await settle();
+    expect(create.mock.calls).toEqual([]);
+    const marked = await markedSave;
+    const refused = { creates: create.mock.calls.length, said: { ...said(), pageMissing: null } };
+    readTab(TAB)!.fileMissing = null;
+    await answerGet("absent");
+    await refuseFresh();
+    void saveMissingReplicaHere(TAB);
+    await settle();
+
+    expect({ removed, marked, refused, creates: create.mock.calls }).toEqual({
+      removed: { kind: "refused", why: "moving" },
+      marked: { kind: "refused", why: "moving" },
+      refused: { creates: 0, said: CHECKING },
+      creates: [[A, false, "hello!\n"]],
+    });
+  });
+});
+
+describe("a pumped tab its pump followed to a new path", () => {
+  test("checks a later removal at the new path, and marks it missing on the 404 there", async () => {
+    await pumped();
+    lastDocSocket().deliver(moved(A, B, false));
+    await settle();
+    await vi.advanceTimersByTimeAsync(ATTACH_RETRY_MIN_MS);
+    lastDocSocket().deliver(hello(), moved(A, B, true));
+    await settle();
+    const probe = lastDocSocket();
+    probe.deliver(hello(), resume(1, L1));
+    await settle();
+    const followed = readTab(TAB)!.path;
+
+    probe.deliver({ type: "removed" });
+    await settle();
+    const asked = gets.map((g) => g.path);
+    await answerGet("absent");
+    const freshAt = await refuseFresh();
+
+    expect({ followed, asked, freshAt, said: said() }).toEqual({ followed: B, asked: [B], freshAt: B, said: MISSING });
+  });
+});

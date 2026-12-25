@@ -20,7 +20,7 @@ vi.mock("../state/caretIndex");
 import FileEditorTab from "./FileEditorTab.svelte";
 import { settleLocks } from "../__tests__/fakeLocks";
 import { storedCopies } from "../__tests__/recoveryStorage";
-import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { api } from "../api/client";
@@ -127,7 +127,7 @@ async function edited(removed: boolean): Promise<void> {
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
   await settle();
-  if (removed) lastDocSocket().deliver({ type: "removed" });
+  if (removed) await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
   await settle();
 }
 

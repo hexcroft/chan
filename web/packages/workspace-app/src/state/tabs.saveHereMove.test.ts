@@ -19,7 +19,7 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { installRecovery, storedCopies } from "../__tests__/recoveryStorage";
-import { answer, blank, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
+import { answer, blank, goLive, installDocSockets, lastDocSocket, load, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
@@ -169,7 +169,7 @@ describe("a missing tab a pump holds, at the answer of a move that took it along
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
     await settle();
-    if (removed) lastDocSocket().deliver({ type: "removed" });
+    if (removed) await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
   }
 

@@ -80,6 +80,10 @@ describe("a refused attach", () => {
     expect(t.pump.settledNow()).toBe(false);
     expect(t.pump.reading().status).not.toBe("saved");
     await probed(t, "present");
+    // A file there may still be refused: only the attach the check sends next settles it.
+    expect([t.pump.settledNow(), t.pump.reading().status === "saved"]).toEqual([false, false]);
+    attachesAgainIn(t, 1000);
+    answer(t);
     expect(t.pump.settledNow()).toBe(true);
     expect(t.pump.reading().status).toBe("saved");
   });
@@ -123,13 +127,16 @@ describe("a refused attach", () => {
   it("enters missing only on a current 404: stored at once, nothing dialed again", async () => {
     const t = refusedOverSocket();
     await probed(t, "absent");
+    // The 404 alone proves nothing: the fresh attach it entitles goes at once, and only its refusal does.
+    expect([t.pump.reading().missing, t.net.sockets.length, t.host.stores]).toEqual([false, 2, 0]);
+    refuse(t);
     expect(t.pump.reading()).toMatchObject({ missing: true, status: "offline" });
     expect(t.host.stores).toBe(1);
     expect(text(t)).toBe("ab");
     type(t, "c");
     t.clock.advance(120_000);
     t.pump.wake({ gapMs: 120_000, suspended: true });
-    expect(t.net.sockets).toHaveLength(1);
+    expect(t.net.sockets).toHaveLength(2);
     expect(t.net.syncs).toHaveLength(0);
   });
 
@@ -141,7 +148,13 @@ describe("a refused attach", () => {
     reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
     await settle();
     expect(t.host.probes).toHaveLength(1);
+    const posted = t.net.syncs.length;
     await probed(t, "absent");
+    // The fresh attach after the 404 goes over the route that was refused, with no socket first.
+    expect([t.pump.reading().missing, t.net.syncs.length - posted, t.net.sockets.length]).toEqual([false, 1, 1]);
+    expect(t.net.sync.body.push).toBeUndefined();
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
     expect(t.pump.reading().missing).toBe(true);
   });
 
@@ -158,6 +171,8 @@ describe("a refused attach", () => {
     expect(t.pump.reading()).toMatchObject({ missing: false, unchecked: true });
     expect([t.host.probes[1].signal.aborted, t.host.stores]).toEqual([false, 0]);
     await probed(t, "absent");
+    expect(t.pump.reading()).toMatchObject({ missing: false, unchecked: true });
+    refuse(t);
     expect(t.pump.reading()).toMatchObject({ missing: true, unchecked: false });
   });
 
@@ -170,7 +185,10 @@ describe("a refused attach", () => {
     await settle();
     expect(t.pump.reading().status).not.toBe("saved");
     await probed(t, "absent");
-    expect(await saved).toBe("missing");
+    reply(t.net.sync, [hello(), errorFrame("attach-failed")]);
+    await settle();
+    // The check cut the Save's exchange short, so whether it wrote is unknown; the check's own proof is the pump's word that the file is gone.
+    expect([await saved, t.pump.reading().missing]).toEqual(["unknown", true]);
 
     const u = rig();
     u.pump.start();
@@ -190,19 +208,24 @@ describe("a refused attach", () => {
     t.clock.advance(1000);
     refuse(t);
     await probed(t, "absent");
+    expect(t.pump.reading()).toMatchObject({ missing: false, unchecked: true });
+    refuse(t);
     expect(t.pump.reading()).toMatchObject({ missing: true, unchecked: false, status: "offline" });
     expect(t.pump.settledNow()).toBe(false);
   });
 
-  it("enters missing on a removed frame without a probe", () => {
+  it("enters missing on a removed frame without a probe", async () => {
     const t = rig();
     t.pump.start();
     type(t, "b");
     t.net.socket.deliver(hello(), { type: "removed" });
-    expect(t.host.probes).toHaveLength(0);
-    expect(t.pump.reading().missing).toBe(true);
-    expect(t.host.stores).toBe(1);
+    // The word starts the same check a refusal does, with the text stored at once.
+    expect(t.host.probes).toHaveLength(1);
+    expect([t.pump.reading().missing, t.host.stores]).toEqual([false, 1]);
     expect(t.net.socket.closed).toBe(true);
+    await probed(t, "absent");
+    refuse(t);
+    expect([t.pump.reading().missing, t.host.stores]).toEqual([true, 2]);
   });
 });
 
@@ -310,8 +333,11 @@ describe("a file a refused attach left unchecked", () => {
     refuse(t);
     expect(state(t)).toEqual(HELD);
     await probed(t, "present");
-    expect(state(t)).toEqual(CLEAR);
+    // A file there settles nothing until an attach is answered.
+    expect(state(t)).toEqual(HELD);
     attachesAgainIn(t, 2000);
+    answer(t);
+    expect(state(t)).toEqual(CLEAR);
   });
 
   it("tells its readers when a check settles the file, though nothing else in its reading moves", async () => {
@@ -319,9 +345,13 @@ describe("a file a refused attach left unchecked", () => {
     const before = t.pump.reading();
     const changes = t.host.changes;
     await probed(t, "present");
+    // A file there settles nothing, so the readers hear nothing; the attach answered next settles it, and they hear that.
+    const present = { reading: t.pump.reading(), changes: t.host.changes - changes };
+    t.clock.advance(1000);
+    answer(t);
     const after = t.pump.reading();
-    expect({ ...after, unchecked: before.unchecked }).toEqual(before);
-    expect([before.unchecked, after.unchecked, t.host.changes - changes]).toEqual([true, false, 1]);
+    expect(present).toEqual({ reading: before, changes: 0 });
+    expect([before.unchecked, before.checking, after.unchecked, after.checking, t.host.changes - changes > 0]).toEqual([true, true, false, false, true]);
   });
 
   const ENDINGS: [string, (t: Rig) => void][] = [

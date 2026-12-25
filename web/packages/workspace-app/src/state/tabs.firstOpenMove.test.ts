@@ -17,7 +17,7 @@ import { settleLocks } from "../__tests__/fakeLocks";
 
 import "./docSyncReplica.svelte";
 import { L2 } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, proveGone, turns } from "../__tests__/replicaSync";
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -469,7 +469,7 @@ describe("a missing tab a pump holds, moved while its Save here reads the path",
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, T)).toBe("applied");
     await settle();
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
     vi.spyOn(api, "create").mockResolvedValue(undefined);
     park();

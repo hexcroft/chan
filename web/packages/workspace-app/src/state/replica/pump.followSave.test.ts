@@ -1,0 +1,150 @@
+// An explicit Save while a pumped document's place is being found out (its pump follows the moved file, or checks whether the file is gone) answers `moving` at once and sends nothing: where a write would land is not known yet. A Save still waiting behind an exchange when a follow starts answers the same way in that turn and is never sent after. A Save whose own exchange the follow cuts short answers what that exchange already read of a failure, and otherwise unknown, never a result the cut itself decides.
+
+import { describe, expect, it } from "vitest";
+import { ATTACH_RETRY_MIN_MS, createPump, type PumpSocket, type SaveResult } from "./pump";
+import {
+  diskState,
+  echo,
+  errorFrame,
+  FakeClock,
+  FakeHost,
+  FakeNet,
+  flushFrame,
+  hello,
+  L1,
+  live,
+  load,
+  pushFailed,
+  pushOk,
+  reply,
+  resume,
+  rig,
+  saveTyping,
+  settle,
+  type,
+  type Rig,
+} from "../../__tests__/replicaPump";
+
+const A = "n.md";
+const B = "docs/b.md";
+const X = "5e".repeat(16);
+
+function moved(from: string, to: string, done: boolean): Record<string, unknown> {
+  return { type: "moved", from, to, epoch: L1, intent_id: X, done };
+}
+
+/// A network whose sockets never open: every attach goes over the sync route.
+class SyncOnlyNet extends FakeNet {
+  override openSocket(): PumpSocket {
+    throw new Error("no sockets here");
+  }
+}
+
+/// What a Save has answered so far: undefined while it has not.
+function answerOf(saving: Promise<SaveResult>): { result: SaveResult | undefined } {
+  const seen: { result: SaveResult | undefined } = { result: undefined };
+  void saving.then((result) => {
+    seen.result = result;
+  });
+  return seen;
+}
+
+describe("an explicit Save while the place of the file is being found out", () => {
+  it("answers moving at once during a follow, sending nothing and asking no flush, and the follow's lookup stays attach-only", async () => {
+    const t = rig();
+    const s = live(t);
+    type(t, "b");
+    s.deliver(moved(A, B, false));
+    const seen = answerOf(t.pump.save());
+    await settle();
+    const answered = { result: seen.result, syncs: t.net.syncs.length, sockets: t.net.sockets.length };
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    const lookup = t.net.socket;
+    lookup.deliver(hello());
+
+    expect({ answered, dials: t.net.dials.slice(1), lookupSent: lookup.sent }).toEqual({
+      answered: { result: "moving", syncs: 0, sockets: 1 },
+      dials: [{ via: "ws", path: A }],
+      lookupSent: [],
+    });
+  });
+
+  it("answers moving at once while an absence check is out, sending nothing", async () => {
+    const t = rig();
+    t.pump.start();
+    type(t, "b");
+    t.net.socket.deliver(hello(), errorFrame("attach-failed"));
+    const seen = answerOf(t.pump.save());
+    await settle();
+
+    expect({ result: seen.result, syncs: t.net.syncs.length, sockets: t.net.sockets.length, probes: t.host.probes.length })
+      .toEqual({ result: "moving", syncs: 0, sockets: 1, probes: 1 });
+  });
+
+  it("answers a Save left waiting behind a sync prefix as moving in the turn a follow starts inside that prefix, and never sends it", async () => {
+    const host = new FakeHost(load("a"));
+    const net = new SyncOnlyNet();
+    const clock = new FakeClock();
+    const t: Rig = { host, net, clock, pump: createPump(host, net, clock) };
+    t.pump.start();
+    reply(t.net.sync, [hello(), resume(1), ...diskState()]);
+    await settle();
+    type(t, "b");
+    const carry = t.net.sync;
+    const pushed = carry.body.push!;
+    const seen = answerOf(t.pump.save());
+    await settle();
+    const waiting = { result: seen.result, syncs: t.net.syncs.length };
+    reply(carry, [hello(), resume(1), ...diskState(), echo(pushed), pushOk(2), moved(A, B, false)]);
+    await settle();
+    const started = { result: seen.result, syncs: t.net.syncs.length, following: t.pump.following()?.phase };
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    await settle();
+    const lookup = t.net.sync.body;
+
+    expect({ waiting, started, syncs: t.net.syncs.length, lookup: { push: lookup.push, flush: lookup.flush } }).toEqual({
+      waiting: { result: undefined, syncs: 2 },
+      started: { result: "moving", syncs: 2, following: "old-path" },
+      syncs: 3,
+      lookup: { push: undefined, flush: undefined },
+    });
+  });
+
+  it("answers a Save whose exchange a follow cuts short unknown, never what the cut decides, or the record failure its own exchange read", async () => {
+    const tooLarge = rig();
+    const s = live(tooLarge);
+    s.deliver(errorFrame("doc-too-large"));
+    const cut = answerOf(tooLarge.pump.save());
+    await settle();
+    const out = tooLarge.net.syncs.length;
+    tooLarge.pump.moveHint("provisional");
+    await settle();
+
+    const failed = rig();
+    live(failed);
+    const saving = answerOf(saveTyping(failed, "b"));
+    reply(failed.net.sync, [hello(), resume(1), ...diskState(), pushFailed(1), moved(A, B, false)]);
+    await settle();
+
+    expect({ out, cut: cut.result, failed: saving.result, following: failed.pump.following()?.phase })
+      .toEqual({ out: 1, cut: "unknown", failed: "record-failed", following: "old-path" });
+  });
+});
+
+describe("controls", () => {
+  // Green at both: a Save once a follow has committed goes out as any Save, with its flush, and answers what its own exchange says.
+  it("a Save after the follow committed goes out with its flush and answers saved", async () => {
+    const t = rig();
+    const s = live(t);
+    s.deliver(moved(A, B, false));
+    t.clock.advance(ATTACH_RETRY_MIN_MS);
+    t.net.socket.deliver(hello(), moved(A, B, true));
+    t.net.socket.deliver(hello(), resume(1));
+    const saving = t.pump.save();
+    const body = t.net.sync.body;
+    reply(t.net.sync, [hello(), resume(1), ...diskState(), flushFrame(false)]);
+    await settle();
+
+    expect({ at: t.host.at, flush: body.flush, result: await saving }).toEqual({ at: { path: B, renames: 1 }, flush: true, result: "saved" });
+  });
+});

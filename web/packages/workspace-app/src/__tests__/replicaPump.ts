@@ -200,6 +200,8 @@ export class FakeHost implements PumpHost {
   readonly stats: { mtimeNs: string | null; size: number | undefined }[] = [];
   /// Each file probe the pump started, with the signal it handed over.
   readonly probes: { signal: AbortSignal; resolve(found: ProbeResult): void; reject(error: unknown): void }[] = [];
+  /// Whether a move the page asked for is taking the address away.
+  leavingOwnMove = false;
   /// Runs on each drain, as a view handing over the input it held.
   onDrain: (() => void) | null = null;
   /// Runs after each step installed, as the app's hub tells its pump of every step by a kick at the end of the turn.
@@ -278,6 +280,10 @@ export class FakeHost implements PumpHost {
 
   probeFile(signal: AbortSignal): Promise<ProbeResult> {
     return new Promise((resolve, reject) => this.probes.push({ signal, resolve, reject }));
+  }
+
+  leaving(): boolean {
+    return this.leavingOwnMove;
   }
 
   /// As the registry's guarded rekey: the address moves to `to` with one more rename, only where it still is the one the follow started from.

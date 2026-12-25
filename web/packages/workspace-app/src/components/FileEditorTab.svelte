@@ -803,6 +803,8 @@
       return { text: `This file is no longer on the server. ${STILL_IN_TAB}`, saveHere: true, find: true, copy: true, download: true, close: true };
     }
     if (r.unchecked) {
+      // A check that waits for the page's own move to end says nothing until it does, as a missing file says nothing then.
+      if (leavingByOwnMove) return null;
       const text = `The server refused live editing for this file and could not say whether the file is still there. Retrying. ${STILL_IN_TAB}`;
       return { text, ...copyOffered, download: true };
     }

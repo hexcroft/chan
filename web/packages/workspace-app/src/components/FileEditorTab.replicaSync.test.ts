@@ -55,7 +55,7 @@ import { ChangeSet, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import FileEditorTab from "./FileEditorTab.svelte";
 import { diskState, errorFrame, flushFrame, hello, peer, pushFailed, resume, snapshot } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, L1, land, lastDocSocket, load, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { downloadBytes } from "../api/download";
@@ -399,7 +399,7 @@ describe("the banner of a pumped tab, by its reading", () => {
 
   test("a file gone from the server offers Save here, Find, Save a copy, Download and Close", async () => {
     const target = await pumpedTab();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect({ banners: banners(target), line: saveLine(target) }).toEqual({
       banners: [{ text: MISSING, role: "alert", buttons: ["Save here", "Find", "Save a copy", "Download", "Close"] }],
@@ -563,7 +563,7 @@ describe("one banner at a time, by rank", () => {
   test("a file gone from the server outranks a record failure", async () => {
     const target = await pumpedTab();
     await recordFailed();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect(shown(target)).toEqual([MISSING]);
   });
@@ -972,7 +972,7 @@ describe("Close of a tab whose file is gone", () => {
   async function closeGone(): Promise<{ pressed: boolean; asked: boolean; target: HTMLElement }> {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     const pressed = await press(target, "Close");
     for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open && notes.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
     return { pressed, asked: confirmState.open, target };
@@ -989,7 +989,7 @@ describe("Close of a tab whose file is gone", () => {
   test("from the page's own missing-file state asks nothing either, and keeps the text", async () => {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     await settle();
     [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
@@ -1004,21 +1004,22 @@ describe("Close of a tab whose file is gone", () => {
     const target = await pumpedTab();
     await edit("hello!\n");
     vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
-    await reloadTabFromDisk(TAB);
+    // The reload's read marks nothing: the pump checks, and its proof is the missing state the tab shows.
+    await proveGone(TAB, () => reloadTabFromDisk(TAB), settle);
     await settle();
     const before = { panel: target.querySelector(".missing-file-state") !== null, pumpSaw: replicaReading(TAB)?.missing };
-    [...target.querySelectorAll<HTMLButtonElement>(".missing-actions button")].find((b) => b.textContent?.trim() === "Close")?.click();
+    [...target.querySelectorAll<HTMLButtonElement>(".recovery-banner button")].find((b) => b.textContent?.trim() === "Close")?.click();
     for (let i = 0; i < 40 && readTab(TAB) !== undefined && !confirmState.open; i += 1) await vi.advanceTimersByTimeAsync(100);
 
     expect({ before, asked: confirmState.open, open: readTab(TAB) !== undefined, kept: keptTexts().includes("hello!\n") }).toEqual({
-      before: { panel: true, pumpSaw: false }, asked: false, open: false, kept: true,
+      before: { panel: false, pumpSaw: true }, asked: false, open: false, kept: true,
     });
   });
 
   test.each([".recovery-banner", ".missing-actions"])("pressed twice in %s refuses the second press and shows it busy while the close runs", async (where) => {
     const target = await pumpedTab();
     await edit("hello!\n");
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
     await settle();
     const button = () => [...target.querySelectorAll<HTMLButtonElement>(`${where} button`)].find((b) => b.textContent?.trim() === "Close");
@@ -1474,7 +1475,7 @@ describe("the question of a pumped tab", () => {
   test("ranks under a file gone from the server", async () => {
     const target = await pumpedTab();
     await askAfterLostAnswer();
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
 
     expect(shown(target)).toEqual([MISSING]);
   });
@@ -1486,7 +1487,7 @@ describe("a pumped tab whose file is gone", () => {
   async function gone(text = "hello!\n"): Promise<HTMLElement> {
     const target = await pumpedTab();
     await edit(text);
-    await deliver({ type: "removed" });
+    await proveGone(TAB, () => deliver({ type: "removed" }), settle);
     return target;
   }
 

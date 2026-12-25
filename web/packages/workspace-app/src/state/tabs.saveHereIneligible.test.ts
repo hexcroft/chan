@@ -19,7 +19,7 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { L2 } from "../__tests__/replicaPump";
-import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, docSockets, goLive, installDocSockets, lastDocSocket, load, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { storedCopies } from "../__tests__/recoveryStorage";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
@@ -107,7 +107,7 @@ async function gone(text: string): Promise<void> {
   await settle();
   expect(setTabContentByPerson(readTab(TAB)!, text)).toBe("applied");
   await settle();
-  lastDocSocket().deliver({ type: "removed" });
+  await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
   await settle();
   vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
   await reloadTabFromDisk(TAB);

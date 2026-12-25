@@ -305,8 +305,8 @@ describe("a Save's result comes from its own exchange", () => {
     const b = savingPrefix();
     expect(await answered(b.t, [hello(), resume(1), errorFrame("version-overflow")], b.saved)).toBe("stopped");
     const c = savingPrefix();
-    expect(await answered(c.t, [hello(), resume(1), { type: "removed" }], c.saved)).toBe("missing");
-    expect(c.t.pump.reading().missing).toBe(true);
+    expect(await answered(c.t, [hello(), resume(1), { type: "removed" }], c.saved)).toBe("unknown");
+    expect(c.t.pump.reading()).toMatchObject({ missing: false, checking: true, unchecked: true });
     const d = savingPrefix();
     d.t.net.sync.resolve({ status: 400, body: null });
     await settle();

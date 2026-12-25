@@ -48,7 +48,7 @@ import { ChangeSet } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { settleLocks } from "../__tests__/fakeLocks";
 import "./docSyncReplica.svelte";
-import { answer, blank, CAP, docSockets, goLive, installDocSockets, L1, lastDocSocket, PATH, turns } from "../__tests__/replicaSync";
+import { answer, blank, CAP, docSockets, goLive, installDocSockets, L1, lastDocSocket, PATH, proveGone, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { setSocketFactory } from "../api/transport";
@@ -270,7 +270,7 @@ describe("a pumped load sweeps the copies at its path before its pump dials", ()
     await settle();
     expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
     await settle();
-    lastDocSocket().deliver({ type: "removed" });
+    await proveGone(TAB, () => lastDocSocket().deliver({ type: "removed" }), settle);
     await settle();
     vi.spyOn(api, "create").mockResolvedValue(undefined);
     vi.spyOn(api, "read").mockResolvedValue(answer(PATH, "hello!\n"));
