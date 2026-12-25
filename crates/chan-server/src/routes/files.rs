@@ -3663,13 +3663,15 @@ pub(super) mod delete_looked_step {
 
 /// Holds a folder's delete at its gap, on the route's task right after its
 /// admission turned into its fenced state and before its first exclusive
-/// re-entry ([`delete_folder`]), keyed by the folder. The delete holds there
-/// its claim's fences over the folder and its hidden name, each session's
-/// flag, its reservation and its plan, and nothing else of the gate: no tree,
-/// no key, no io lock, no record slot and no share of a lease; and no note
-/// and no thread. It says it is there and waits for its release: a release
-/// end the test dropped lets it go, while a first end the test dropped leaves
-/// it waiting.
+/// re-entry ([`delete_folder`]), and a file's staged delete at its gap, right
+/// after its turn and before its staging is resumed ([`delete_staged_file`]),
+/// keyed by the path. The delete holds there its claim's fences over the path
+/// and its hidden name, each session's flag, its reservation and its plan, a
+/// file's staged delete its slot on the transfer lane too, and nothing else
+/// of the gate: no tree, no key, no io lock, no record slot and no share of a
+/// lease; and no note and no thread. It says it is there and waits for its
+/// release: a release end the test dropped lets it go, while a first end the
+/// test dropped leaves it waiting.
 #[cfg(test)]
 pub(super) mod delete_gap_hold {
     use std::collections::HashMap;
@@ -3935,17 +3937,28 @@ pub(super) mod commit_handover_hold {
 
 /// How many admissions a disk-path write's publication, and its take-back of
 /// each folder it made, makes before it gives up, and how many times a
-/// workspace copy's publication re-enters its sealed keys: each a fresh
-/// one, bounded by its own admission wait, the write's stage or the copy's
-/// stages kept between them.
+/// workspace copy's publication, and a file's staged delete's publication,
+/// each of its batches and its release, re-enters its sealed keys: each a
+/// fresh one, bounded by its own admission wait, the write's stage, the
+/// copy's stages or the delete's stage kept between them.
 const DISK_WRITE_ADMISSIONS: usize = 3;
 
 /// How long a delete that removed its path by a checked removal, a file's or
-/// a folder's on the trash's device, waits for the graph's and the search
-/// index's locks to forget the removed path ([`forget_deleted`]), from the
-/// instant its forget begins: a store whose lock is still held then keeps
-/// its rows for the next reindex, and the delete answers as it would have.
+/// a folder's on the trash's device, or a file's staged one on another
+/// device, waits for the graph's and the search index's locks to forget the
+/// removed path ([`forget_deleted`]), from the instant its forget begins: a
+/// store whose lock is still held then keeps its rows for the next reindex,
+/// and the delete answers as it would have.
 const DELETE_FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How many namespace operations one batch of a file's staged delete spends
+/// removing what it verified of its original
+/// ([`Workspace::remove_verified`](chan_workspace::Workspace::remove_verified)):
+/// an operation is one rename aside or one unlink of a file or a link, two
+/// for each, or the removal of one empty folder. Each batch holds the tree
+/// shared under a re-entry of its own ([`clean_up_staged_delete`]), so the
+/// tree is held shared for no longer than one batch.
+const DELETE_BATCH_OPS: usize = 64;
 
 /// How long after its request was received a move, `POST /api/move` or a
 /// transfer's move, waits for the path gate and for its link rewrite: its
@@ -12984,8 +12997,8 @@ pub async fn api_delete_file(
 }
 
 /// Delete `path` to the workspace's trash, run to its end even if the client
-/// drops its response. A file's delete and the close's discard of an empty
-/// file take these steps:
+/// drops its response. A file's delete on the trash's device and the close's
+/// discard of an empty file take these steps:
 ///
 /// 1. Without `if_empty`, the look ([`look_before_delete`]), before the
 ///    admission and with nothing held, which reserves the removal of what is
@@ -13015,6 +13028,20 @@ pub async fn api_delete_file(
 ///    settled whatever failed before it. Any other end lets every hold go
 ///    unsettled, each session as it was.
 ///
+/// A file whose reservation says another device than the trash, at the look
+/// or once the removal's job planned it (its probe's rename refused as
+/// crossing devices), is deleted through a staged copy instead
+/// ([`delete_staged_file`]). Found so at the look, it takes no step above but
+/// the look. Found so by the plan, the job hands the reservation back
+/// ([`DeleteOutcome::OtherDevice`]), and this task withdraws the note, lets
+/// both holds go unsettled and the admission go, and only then goes on as a
+/// staged delete with that reservation, whose mode is final. A staged delete
+/// takes one slot of the transfer lane before it asks the gate anything,
+/// holds its admission's lease to its plan, its fences alone, its tokens and
+/// its slot while it stages on a lane worker and while it checks what it
+/// published, the tree shared to publish, to settle and for each batch of its
+/// removal and its release, and its fences alone for the forget.
+///
 /// A folder's delete takes steps 1 to 3 and then plans its removal under the
 /// shared lease, in one job that holds a share of it
 /// ([`plan_folder_removal`]). On the trash's device it goes on as
@@ -13041,6 +13068,12 @@ async fn delete_file(
         DeleteKind::Discard
     } else {
         match look_before_delete(&workspace, &path).await {
+            Ok(DeleteKind::File(reservation))
+                if reservation.mode() == chan_workspace::RemovalMode::CrossDevice =>
+            {
+                return delete_staged_file(&state, &workspace, &path, query.window(), reservation)
+                    .await;
+            }
             Ok(kind) => kind,
             Err(refusal) => return refusal,
         }
@@ -13147,6 +13180,12 @@ async fn delete_file(
         DeleteOutcome::Kept(beside) => file_not_empty_response(beside),
         DeleteOutcome::Failed(error) => err_from(&error),
         DeleteOutcome::InPlace(error) => delete_in_place_response(&path, &error),
+        DeleteOutcome::OtherDevice(reservation) => {
+            // The note is withdrawn and both holds are gone unsettled: with
+            // the admission let go, nothing of the gate is held.
+            drop(paths);
+            delete_staged_file(&state, &workspace, &path, query.window(), reservation).await
+        }
     }
 }
 
@@ -13163,7 +13202,9 @@ enum DeleteKind {
     /// another.
     Folder(chan_workspace::RemovalReservation),
     /// Anything else at the look, whose removal the look reserved: the
-    /// checked removal of a file ([`remove_checked`]).
+    /// checked removal of a file ([`remove_checked`]) where the reservation
+    /// says the trash's device, and the staged delete
+    /// ([`delete_staged_file`]) where it says another device, which is final.
     File(chan_workspace::RemovalReservation),
 }
 
@@ -13204,8 +13245,8 @@ enum DeleteRemoval {
     /// once its plan found it so ([`plan_folder_removal`]): the trash's own
     /// move of it ([`remove_whole`]).
     Whole,
-    /// A file whose removal the look reserved: its checked removal
-    /// ([`remove_checked`]).
+    /// A file whose removal the look reserved on the trash's device, a mode
+    /// its plan proves or turns: its checked removal ([`remove_checked`]).
     Checked(chan_workspace::RemovalReservation),
 }
 
@@ -13267,6 +13308,11 @@ enum DeleteOutcome {
         error: chan_workspace::ChanError,
         kept: Option<String>,
     },
+    /// The checked removal's plan found the file on another device than the
+    /// trash, its probe's rename refused as crossing devices, and moved
+    /// nothing: the reservation, whose mode is final now, handed back for the
+    /// staged delete ([`delete_staged_file`]).
+    OtherDevice(chan_workspace::RemovalReservation),
 }
 
 impl DeleteOutcome {
@@ -13448,8 +13494,11 @@ fn remove_for_delete(
 /// in place. A folder the plan finds at the name, put there since the look,
 /// gives it back and is a change of the path, one answer for every change of
 /// kind: the delete is not started again as a folder's. A file on another
-/// device than the trash gives it back and takes the trash's own move
-/// ([`remove_whole`]). Any other is removed by one rename into its trash
+/// device than the trash, its probe's rename refused as crossing devices,
+/// hands the reservation back with nothing moved
+/// ([`DeleteOutcome::OtherDevice`]), for the staged delete the route goes on
+/// with once it has let go of everything ([`delete_staged_file`]). Any other
+/// is removed by one rename into its trash
 /// entry, judged there by the file's identity
 /// ([`Workspace::remove_planned`](chan_workspace::Workspace::remove_planned)),
 /// and its path is then forgotten within a bound ([`forget_deleted`]); a
@@ -13479,8 +13528,7 @@ fn remove_checked(
         });
     }
     if reservation.mode() == RemovalMode::CrossDevice {
-        discard_removal(workspace, reservation);
-        return remove_whole(workspace, path);
+        return DeleteOutcome::OtherDevice(reservation);
     }
     match workspace.remove_planned(&plan, reservation) {
         Ok(_) => {
@@ -13508,7 +13556,7 @@ fn remove_checked(
 
 /// The trash's own move of `path`
 /// ([`Workspace::remove`](chan_workspace::Workspace::remove)): the delete of
-/// a folder, or of a file, on another device than the trash.
+/// a folder on another device than the trash.
 fn remove_whole(workspace: &chan_workspace::Workspace, path: &str) -> DeleteOutcome {
     match workspace.remove(path) {
         Ok(()) => DeleteOutcome::Removed,
@@ -13632,8 +13680,9 @@ async fn plan_folder_removal(
     }
 }
 
-/// A folder's delete's tokens on its sessions ([`flag_for_delete`]): each
-/// document's and each drawing's flag, set as a move's preparation sets it
+/// The tokens of a folder's delete on the trash's device, or of a file's on
+/// another device, on its sessions ([`flag_for_delete`]): each document's
+/// and each drawing's flag, set as a move's preparation sets it
 /// and never turned into a mark. Declared so that a value dropped whole
 /// takes the documents' flags back, then the drawings'.
 struct DeleteFlags {
@@ -13742,7 +13791,12 @@ async fn delete_folder(
                 return crate::error::path_busy_response();
             }
         };
-    if let Err(refusal) = verify_turned_delete(state, path, &turned) {
+    if let Err(refusal) = verify_turned_delete(
+        state,
+        path,
+        turned.reservation.tombstone_path(),
+        &turned.fenced,
+    ) {
         drop(exclusive);
         take_back_turned_delete(workspace, turned).await;
         return *refusal;
@@ -13806,12 +13860,13 @@ async fn delete_folder(
     delete_displaced_response(path, &error, &kept)
 }
 
-/// The flags of a folder's delete ([`delete_folder`]), on the route's task
-/// under its lease `held`: each live session at `keys`, the keys at or under
-/// the folder, in key order, a path's document before its drawing, flagged
-/// as a move flags the sessions it takes: a document under its record slot,
-/// by one deadline for the batch, one admission wait from the start of the
-/// flags, after any push that holds the slot
+/// The flags of a folder's delete ([`delete_folder`]), or of a file's on
+/// another device ([`turn_staged_delete`]), on the route's task under its
+/// lease `held`: each live session at `keys`, the keys at or under the
+/// folder or the file, in key order, a path's document before its drawing,
+/// flagged as a move flags the sessions it takes: a document under its record
+/// slot, by one deadline for the batch, one admission wait from the start of
+/// the flags, after any push that holds the slot
 /// ([`DocRegistry::prepare_for_move`](crate::doc_sessions::DocRegistry::prepare_for_move)),
 /// and a drawing under its state lock alone, with no wait
 /// ([`SceneRegistry::prepare_for_move`](crate::scene_sessions::SceneRegistry::prepare_for_move)).
@@ -13853,8 +13908,9 @@ async fn flag_for_delete(
     Ok(flags)
 }
 
-/// The readiness look of a folder's delete ([`delete_folder`]), once its
-/// sessions are flagged, under its lease `held`, over `keys`: the documents'
+/// The readiness look of a folder's delete ([`delete_folder`]), or of a
+/// file's on another device ([`turn_staged_delete`]), once its sessions are
+/// flagged, under its lease `held`, over `keys`: the documents'
 /// hold ([`DocRegistry::hold_delete`](crate::doc_sessions::DocRegistry::hold_delete))
 /// and its recovery check, false answering 500 `document recovery is
 /// unsettled`, as a file's delete answers it. The hold is let go right after
@@ -13902,36 +13958,37 @@ async fn take_back_turned_delete(workspace: &Arc<chan_workspace::Workspace>, tur
 }
 
 /// What a folder's delete looks at under its exclusive lease before its
-/// removal's job ([`delete_folder`]), on the route's task with no await
-/// between the re-entry's answer and it, in this order: a close of the
-/// editors under way, answered as frozen ([`editors_frozen_response`]); the
-/// tenant's inventory at or under the folder `path` and its hidden name,
-/// which must be a subset of the sealed keys ([`AppState::inventory_stands`]),
-/// so a session that came to live there after the admission refuses the
-/// delete as a delete's 409 `path_changed` ([`delete_in_place_response`]),
-/// and an inventory that fails is its error ([`err_from`]). The identities of
-/// the workspace's root, of the folder that holds the folder and of the
-/// folder itself are the removal's own first look, in its job
-/// ([`Workspace::remove_planned`](chan_workspace::Workspace::remove_planned)).
+/// removal's job ([`delete_folder`]), and a file's staged delete under its
+/// re-entered shared lease before its publication's job
+/// ([`delete_staged_file`]), on the route's task with no await between the
+/// re-entry's answer and it, in this order: a close of the editors under
+/// way, answered as frozen ([`editors_frozen_response`]); the tenant's
+/// inventory at or under `path` and its hidden name `hidden`, which must be a
+/// subset of the sealed keys of `fenced` ([`AppState::inventory_stands`]), so
+/// a session that came to live there after the admission refuses the delete
+/// as a delete's 409 `path_changed` ([`delete_in_place_response`]), and an
+/// inventory that fails is its error ([`err_from`]). The identities of the
+/// workspace's root, of the folder that holds the path and of what is at the
+/// path are the removal's own first look, in its job
+/// ([`Workspace::remove_planned`](chan_workspace::Workspace::remove_planned),
+/// [`Workspace::remove_staged`](chan_workspace::Workspace::remove_staged)).
 /// Nothing else is looked at again: not the cold sources and not the
 /// recovery check, which need an io lock, a record slot or record work that
-/// no exclusive lease covers, and which nothing could change since the
+/// no re-entered lease covers, and which nothing could change since the
 /// readiness look, the flags refusing every push and the fences every other
-/// writer; and no file under the folder, so one another program wrote there
-/// in the gap goes to the trash with it.
+/// writer; and no file under a folder, so one another program wrote there in
+/// the gap goes to the trash with it.
 fn verify_turned_delete(
     state: &AppState,
     path: &str,
-    turned: &TurnedDelete,
+    hidden: &str,
+    fenced: &crate::state::FencedPaths,
 ) -> Result<(), Box<Response>> {
     if editors_closing(state) {
         return Err(Box::new(editors_frozen_response("delete")));
     }
-    let prefixes = [
-        path.to_owned(),
-        turned.reservation.tombstone_path().to_owned(),
-    ];
-    match state.inventory_stands(&prefixes, turned.fenced.sealed_keys()) {
+    let prefixes = [path.to_owned(), hidden.to_owned()];
+    match state.inventory_stands(&prefixes, fenced.sealed_keys()) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(delete_in_place_response(
             path,
@@ -13978,53 +14035,66 @@ fn remove_folder(
     plan: &chan_workspace::RemovalPlan,
     reservation: chan_workspace::RemovalReservation,
 ) -> (crate::path_gate::Lease, FolderRemoved) {
-    use chan_workspace::{RemovalContent, RemovalFailure};
     #[cfg(test)]
     crate::collab_sessions::worked_on::note(path);
     let removed = match workspace.remove_planned(plan, reservation) {
         Ok(_) => FolderRemoved::Removed,
-        Err(RemovalFailure { error, content }) => match content {
-            RemovalContent::InPlace => FolderRemoved::InPlace(error),
-            RemovalContent::MovedTo(kept) => FolderRemoved::Displaced {
-                error,
-                kept: KeptAt::Beside(kept),
-            },
-            RemovalContent::InTrashForReplay => {
-                tracing::error!(
-                    path = %path,
-                    %error,
-                    "delete: a refused removal could not put the folder back; it is kept in the \
-                     trash for the workspace's next open"
-                );
-                FolderRemoved::Displaced {
-                    error,
-                    kept: KeptAt::Trash,
-                }
-            }
-            RemovalContent::AtTombstone => {
-                tracing::error!(
-                    path = %path,
-                    %error,
-                    "delete: a refused removal could not put the folder back; it is kept under \
-                     its hidden name for the workspace's next open"
-                );
-                FolderRemoved::Displaced {
-                    error,
-                    kept: KeptAt::HiddenName,
-                }
-            }
+        Err(refused) => match kept_after_refusal(path, "folder", refused) {
+            (error, None) => FolderRemoved::InPlace(error),
+            (error, Some(kept)) => FolderRemoved::Displaced { error, kept },
         },
     };
     (exclusive.downgrade(), removed)
 }
 
+/// Where a refused removal of what was at `path`, a folder's on the trash's
+/// device ([`remove_folder`]) or a file's staged one
+/// ([`publish_staged_removal`]), left it
+/// ([`RemovalContent`](chan_workspace::RemovalContent)), with the refusal's
+/// error: none where it is at its name, nothing moved or put back, or where
+/// it is kept. One kept in the trash or under its hidden name, which nothing
+/// could put back, is logged at error, `what` naming what was at the path.
+fn kept_after_refusal(
+    path: &str,
+    what: &str,
+    refused: chan_workspace::RemovalFailure,
+) -> (chan_workspace::ChanError, Option<KeptAt>) {
+    use chan_workspace::{RemovalContent, RemovalFailure};
+    let RemovalFailure { error, content } = refused;
+    let kept = match content {
+        RemovalContent::InPlace => None,
+        RemovalContent::MovedTo(kept) => Some(KeptAt::Beside(kept)),
+        RemovalContent::InTrashForReplay => {
+            tracing::error!(
+                path = %path,
+                %error,
+                "delete: a refused removal could not put the {what} back; it is kept in the \
+                 trash for the workspace's next open"
+            );
+            Some(KeptAt::Trash)
+        }
+        RemovalContent::AtTombstone => {
+            tracing::error!(
+                path = %path,
+                %error,
+                "delete: a refused removal could not put the {what} back; it is kept under its \
+                 hidden name for the workspace's next open"
+            );
+            Some(KeptAt::HiddenName)
+        }
+    };
+    (error, kept)
+}
+
 /// The settle of a folder's delete whose folder left its name
 /// ([`delete_folder`]), on the route's task under `lease`, the lease its
 /// removal's job turned shared (the tree shared and every sealed key, each
-/// held without a break since the exclusive admission), the fences still
-/// raised and every flag still set, each session settled whatever failed
-/// before it. The documents first: their hold over `keys`, the keys at or
-/// under the folder
+/// held without a break since the exclusive admission), and of a file's
+/// delete on another device whose file left its name
+/// ([`delete_staged_file`]), under the shared lease its publication was
+/// re-entered with; the fences still raised and every flag still set, each
+/// session settled whatever failed before it. The documents first: their
+/// hold over `keys`, the keys at or under the folder or the file
 /// ([`DocRegistry::hold_delete`](crate::doc_sessions::DocRegistry::hold_delete)),
 /// settled as a file's delete settles them
 /// ([`crate::doc_sessions::DeleteHold::retire_removed`]): a document with
@@ -14064,9 +14134,11 @@ async fn settle_deleted_folder(
 }
 
 /// The end of a folder's delete that removed the folder, once its lease has
-/// gone ([`delete_folder`]): one job of the blocking pool that owns the
-/// delete's fenced value ([`DropOnPool`](super::DropOnPool)) forgets the
-/// folder's path ([`forget_deleted`]) with the tree and every key free,
+/// gone ([`delete_folder`]), and of a file's delete on another device that
+/// issued its removal, once its cleanup has ended ([`delete_staged_file`]):
+/// one job of the blocking pool that owns the delete's fenced value
+/// ([`DropOnPool`](super::DropOnPool)) forgets the path ([`forget_deleted`])
+/// with the tree and every key free,
 /// waiting for the graph's and the index's locks no longer than
 /// [`DELETE_FORGET_WAIT`], and drops the fenced value once that has
 /// returned, so a file made at the path again once the fences are lowered
@@ -14092,6 +14164,864 @@ async fn forget_under_claim(
     }) = forgotten
     {
         drop(held.into_inner());
+    }
+}
+
+/// What a file's staged delete keeps in its job parked on the transfer lane
+/// ([`delete_staged_file`]): nothing until its staging, then its stage
+/// ([`chan_workspace::StagedRemoval`]) until its publication takes it out.
+/// The lane hands a parked value out by reference alone
+/// ([`ParkedBulkJob::staged`](crate::bulk_transfer::ParkedBulkJob::staged)),
+/// so the stage is taken out through this lock, held across no await. A
+/// stage dropped with it does nothing: the replay at the workspace's next
+/// open removes the stage and its trash entry.
+type ParkedStage = std::sync::Mutex<Option<chan_workspace::StagedRemoval>>;
+
+/// A file's staged delete in its fenced state, from its turn to its
+/// publication's lease ([`delete_staged_file`]): its flags; `R`, its
+/// reservation until its staging takes it into the stage, and nothing from
+/// then on; the hidden name its removal reserved; its plan; its job parked
+/// on the transfer lane, which holds its slot and, from its staging, its
+/// stage ([`ParkedStage`]); and its admission's fenced value, whose claim
+/// keeps its fences raised over the file and the hidden name. It holds no
+/// tree, no key, no io lock, no record slot, no share of a lease, no note
+/// and no thread. Declared so that a value dropped whole (a runtime that
+/// stops, an unwind) takes every flag back first, then ends the parked job,
+/// which drops what it holds on a lane worker, and drops the fenced value
+/// last; a reservation or a stage dropped with it does nothing, and the
+/// replay at the workspace's next open removes the trash entry and the
+/// stage.
+struct StagedDelete<R> {
+    flags: DeleteFlags,
+    reservation: R,
+    hidden: String,
+    plan: chan_workspace::RemovalPlan,
+    job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
+    fenced: crate::state::FencedPaths,
+}
+
+/// A file's delete on another device than the trash, through a staged
+/// copy, from the reservation its look made, or its plan turned, to its
+/// answer ([`delete_file`]), over the file `path`, in this order:
+///
+/// 1. The slot: one job of the tenant's transfer lane whose first phase
+///    only parks
+///    ([`submit_parking`](crate::bulk_transfer::BulkTransferTenant::submit_parking)),
+///    taken before the gate is asked anything and waited for, with nothing
+///    held but the reservation, for as long as the lane's queue takes. A
+///    full lane is answered as the lane renders it (503 with `Retry-After:
+///    1`, no code), and a job that ends before it parks, its lane shut down,
+///    is 503 `delete did not complete` ([`delete_cancelled`]), each once the
+///    reservation is given back on the blocking pool ([`give_back`]).
+/// 2. The admission and the work under it, on this task, up to the turn
+///    into the fenced state ([`turn_staged_delete`]), then a test build's gap
+///    seam (`delete_gap_hold`).
+/// 3. The staging, on a lane worker under the fences alone
+///    ([`stage_turned_delete`]): the job parks again with the stage, or ends
+///    and the way back is answered.
+/// 4. Up to [`DISK_WRITE_ADMISSIONS`] shared re-entries
+///    ([`reenter_for_delete`]), the stage, the tokens, the fences and the
+///    slot standing throughout. The last busy answer takes the way back
+///    ([`take_back_staged_delete`]) and is 503 `path_busy`.
+/// 5. With no await since the re-entry's answer: the freeze and the
+///    inventory ([`verify_turned_delete`]), a refusal letting the lease go
+///    at once and taking the way back; the watcher's note of the file for
+///    `window`; then the publication's job ([`publish_staged_removal`]),
+///    handed the lease through a holder ([`DropOnPool`](super::DropOnPool))
+///    and the stage taken out of the parked job, which stays parked with
+///    its slot. A job the pool never ran gives the lease back, which is let
+///    go here at once; one that panicked took it with its unwind. Either way
+///    the note is withdrawn, every flag taken back, the parked job let go
+///    and the fenced value dropped last, and the answer is the failed task;
+///    the stage went with the job, for the replay at the workspace's next
+///    open.
+/// 6. By where the file is ([`StagedPublished`]), the note withdrawn unless
+///    the removal was issued. At its name: every flag taken back, then the
+///    lease, the parked job and the fenced value; a delete's 409
+///    `path_changed` for a changed file, any other error through
+///    [`err_from`] ([`delete_in_place_response`]). Kept beside its name, in
+///    the trash or under its hidden name: the settle, a failure of which is
+///    logged at warn, then the lease, the parked job and the fenced value,
+///    and the answer of a folder kept so ([`delete_displaced_response`]).
+///    Issued: the settle under the publication's lease
+///    ([`settle_deleted_folder`]), and the lease let go.
+/// 7. The check and its one copy again, on a lane worker under the fences
+///    alone, the job's last phase, which frees the slot
+///    ([`check_staged_removal`]).
+/// 8. The batches and the release, each under a shared re-entry of its own
+///    ([`clean_up_staged_delete`]).
+/// 9. The forget under the claim alone ([`forget_under_claim`]), which drops
+///    the fenced value last, and the answer ([`staged_delete_response`]).
+///
+/// No step reads whether the request is still there. From the
+/// publication's answer on, no step answers a gate, a session or a lane
+/// that is busy: a cleanup that does not finish answers 200 with `kept_as`
+/// null. On every way out from the turn on the delete holds its lease or
+/// its fences at every moment, and the claim goes last.
+async fn delete_staged_file(
+    state: &Arc<AppState>,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    window: Option<&str>,
+    reservation: chan_workspace::RemovalReservation,
+) -> Response {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+
+    let slot = state
+        .bulk_transfer
+        .submit_parking(|_| Staging::<ParkedStage, Infallible>::Park(ParkedStage::default()));
+    let job = match slot {
+        Ok(job) => job,
+        Err(full) => {
+            give_back(workspace, reservation).await;
+            return full.into_response();
+        }
+    };
+    let job = match job.outcome().await {
+        BulkOutcome::Done(Staged::Parked(job)) => job,
+        BulkOutcome::Done(Staged::Done(never)) => match never {},
+        _ => {
+            give_back(workspace, reservation).await;
+            return delete_cancelled();
+        }
+    };
+    let (keys, turned) = match turn_staged_delete(state, workspace, path, reservation, job).await {
+        Ok(turned) => turned,
+        Err(refusal) => return refusal,
+    };
+    #[cfg(test)]
+    delete_gap_hold::run(workspace.root(), path).await;
+    let turned = match stage_turned_delete(workspace, path, turned).await {
+        Ok(turned) => turned,
+        Err(refusal) => return refusal,
+    };
+    let lease = match reenter_for_delete(&turned.fenced).await {
+        Ok(lease) => lease,
+        Err(crate::path_gate::Busy) => {
+            take_back_staged_delete(workspace, path, turned).await;
+            return crate::error::path_busy_response();
+        }
+    };
+    if let Err(refusal) = verify_turned_delete(state, path, &turned.hidden, &turned.fenced) {
+        drop(lease);
+        take_back_staged_delete(workspace, path, turned).await;
+        return *refusal;
+    }
+    let note = state.self_writes.reserve_from(path, window);
+    // `fenced` is bound first, so an unwind or a dropped task lowers the
+    // fences after everything else this takes apart is gone.
+    let StagedDelete {
+        fenced,
+        flags,
+        plan,
+        job,
+        ..
+    } = turned;
+    let staged = job
+        .staged()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("a staged delete's job holds its stage from its staging to its publication");
+    let publishing = super::DropOnPool::new(lease)
+        .into_pool_job("publish a staged delete", {
+            let (workspace, path) = (Arc::clone(workspace), path.to_owned());
+            move |lease| {
+                let published = publish_staged_removal(&workspace, &path, &plan, staged);
+                (lease, published)
+            }
+        })
+        .await;
+    let (lease, published) = match publishing {
+        Ok(published) => published,
+        Err(super::PoolJobFailed { failed, held }) => {
+            if let Some(held) = held {
+                drop(held.into_inner());
+            }
+            state.self_writes.cancel(note);
+            drop(flags);
+            drop(job);
+            drop(fenced);
+            return failed.into_response();
+        }
+    };
+    let issued = match published {
+        StagedPublished::Issued(issued) => issued,
+        StagedPublished::InPlace(error) => {
+            state.self_writes.cancel(note);
+            drop(flags);
+            drop(lease);
+            drop(job);
+            drop(fenced);
+            return delete_in_place_response(path, &error);
+        }
+        StagedPublished::Displaced { error, kept } => {
+            state.self_writes.cancel(note);
+            if let Err(settled) =
+                settle_deleted_folder(state, workspace, &keys, flags, &lease).await
+            {
+                tracing::warn!(
+                    path = %path,
+                    %settled,
+                    "delete: the sessions of a file its refused removal displaced did not settle"
+                );
+            }
+            drop(lease);
+            drop(job);
+            drop(fenced);
+            return delete_displaced_response(path, &error, &kept);
+        }
+    };
+    let settled = settle_deleted_folder(state, workspace, &keys, flags, &lease).await;
+    drop(lease);
+    let issued = check_staged_removal(workspace, path, job, issued).await;
+    let cleanup = clean_up_staged_delete(workspace, path, &fenced, issued).await;
+    forget_under_claim(workspace, path, fenced).await;
+    staged_delete_response(path, settled, cleanup)
+}
+
+/// The answer to a file's staged delete whose job on the transfer lane
+/// ended before its removal was issued ([`delete_staged_file`]): a lane that
+/// shut down before the job parked or while it staged, or a staging that
+/// panicked. 503 with no code and no `Retry-After`, as a copy's
+/// ([`copy_cancelled`]).
+fn delete_cancelled() -> Response {
+    err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "delete did not complete".into(),
+    )
+}
+
+/// The admission of a file's staged delete and the work under it, on the
+/// route's task ([`delete_staged_file`]), up to its turn, in this order: one
+/// admission with no cutoff ([`admit_mutation`], `Op::Delete`, the prefixes
+/// the file `path` and its hidden name, no exact key), busy 503 `path_busy`
+/// and an inventory that fails its error; then under its lease, over the
+/// keys at or under the file, the editors' freeze and the cold sources
+/// ([`prepare_for_delete`]), the flags ([`flag_for_delete`]), the readiness
+/// look ([`ready_for_delete`]) and the plan ([`plan_staged_removal`]). A
+/// refused plan is answered as a file's plan refused
+/// ([`delete_in_place_response`]), and a folder the plan finds at the name,
+/// put there since the look, is a delete's 409 `path_changed`, the delete
+/// never started again as a folder's. The plan comes after the flags and the
+/// readiness look, unlike a folder's: it records the file itself, a write of
+/// chan's own puts a new file at the name, and once the file's sessions are
+/// flagged and their io locks were had once, nothing of chan's writes it,
+/// so its staging reads no write of chan's own as another program's. A
+/// refusal takes back what was taken ([`take_back_unturned`]); a plan's job
+/// that does not return answers the failed task with the same taken back,
+/// the reservation gone with it for the replay at the workspace's next
+/// open. With no share of the lease left anywhere, the admission turns into
+/// its fenced state ([`MutationPaths::into_fenced`]). Answers the keys at or
+/// under the file and the turned delete ([`StagedDelete`]).
+async fn turn_staged_delete(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    reservation: chan_workspace::RemovalReservation,
+    job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
+) -> Result<
+    (
+        Vec<String>,
+        StagedDelete<chan_workspace::RemovalReservation>,
+    ),
+    Response,
+> {
+    let hidden = reservation.tombstone_path().to_owned();
+    let prefixes = [path.to_owned(), hidden.clone()];
+    let admitted = admit_mutation(
+        state,
+        workspace,
+        crate::path_gate::Op::Delete,
+        &prefixes,
+        &[],
+        None,
+    )
+    .await;
+    let paths = match admitted {
+        Ok(paths) => paths,
+        Err(refusal) => {
+            give_back(workspace, reservation).await;
+            drop(job);
+            return Err(refusal);
+        }
+    };
+    // The delete's session and history work takes the keys at or under the
+    // file, never the hidden name's.
+    let keys: Vec<String> = paths
+        .keys
+        .iter()
+        .filter(|key| crate::collab_sessions::at_or_under(key, path))
+        .cloned()
+        .collect();
+    let flagged = match prepare_for_delete(state, workspace, path, &keys, &paths.lease, false).await
+    {
+        Ok(()) => flag_for_delete(state, &keys, &paths.lease).await,
+        Err(refusal) => Err(refusal),
+    };
+    let flags = match flagged {
+        Ok(flags) => flags,
+        Err(refusal) => {
+            return Err(take_back_unturned(workspace, None, reservation, job, paths, refusal).await)
+        }
+    };
+    if let Err(refusal) = ready_for_delete(state, &keys, &paths.lease).await {
+        return Err(
+            take_back_unturned(workspace, Some(flags), reservation, job, paths, refusal).await,
+        );
+    }
+    let (reservation, planned) =
+        match plan_staged_removal(workspace, &paths.lease, reservation).await {
+            Ok(planned) => planned,
+            Err(failed) => {
+                drop(flags);
+                drop(job);
+                drop(paths);
+                return Err(failed.into_response());
+            }
+        };
+    let plan = match planned {
+        Ok(plan) if !plan.is_folder() => plan,
+        refused => {
+            let error = match refused {
+                Err(error) => error,
+                Ok(_) => chan_workspace::ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                },
+            };
+            let refusal = delete_in_place_response(path, &error);
+            return Err(take_back_unturned(
+                workspace,
+                Some(flags),
+                reservation,
+                job,
+                paths,
+                refusal,
+            )
+            .await);
+        }
+    };
+    let turned = StagedDelete {
+        flags,
+        reservation,
+        hidden,
+        plan,
+        job,
+        fenced: paths.into_fenced(),
+    };
+    Ok((keys, turned))
+}
+
+/// Take back what a file's staged delete took before its turn
+/// ([`turn_staged_delete`]) and answer `refusal`, in this order: every flag,
+/// the documents' then the drawings', each session as it was; the
+/// reservation, given back on the blocking pool ([`give_back`]) while the
+/// admission still stands; the slot, its parked job dropped; then the
+/// admission as it drops, its claim and then its keys and the tree.
+async fn take_back_unturned(
+    workspace: &Arc<chan_workspace::Workspace>,
+    flags: Option<DeleteFlags>,
+    reservation: chan_workspace::RemovalReservation,
+    job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
+    paths: MutationPaths,
+    refusal: Response,
+) -> Response {
+    drop(flags);
+    give_back(workspace, reservation).await;
+    drop(job);
+    drop(paths);
+    refusal
+}
+
+/// The plan of a file's staged delete ([`turn_staged_delete`]), under its
+/// lease `held`, once its sessions are flagged and found ready: one job of
+/// the blocking pool that holds a share of `held` until it ends, takes
+/// `reservation` and hands it back with the plan's answer
+/// ([`Workspace::plan_removal`](chan_workspace::Workspace::plan_removal)),
+/// which makes no device probe, the reservation's mode being final. A job
+/// that does not return answers how its task failed, the reservation gone
+/// with it.
+async fn plan_staged_removal(
+    workspace: &Arc<chan_workspace::Workspace>,
+    held: &crate::path_gate::Lease,
+    mut reservation: chan_workspace::RemovalReservation,
+) -> Result<
+    (
+        chan_workspace::RemovalReservation,
+        chan_workspace::Result<chan_workspace::RemovalPlan>,
+    ),
+    super::BlockingTaskFailed,
+> {
+    run_blocking("delete plan", {
+        let workspace = Arc::clone(workspace);
+        let cover = held.share();
+        move || {
+            let _cover = cover;
+            let planned = workspace.plan_removal(&mut reservation, &|| false);
+            (reservation, planned)
+        }
+    })
+    .await
+}
+
+/// The staging of a file's staged delete ([`delete_staged_file`]): its
+/// parked job resumed on a lane worker ([`stage_file_removal`]) with the
+/// reservation, a clone of the plan and a handle of the workspace, while
+/// this task waits holding the fences and the tokens. It answers the delete
+/// parked again with its stage, or takes the way back, every flag taken
+/// back, the documents' then the drawings', and then the fenced value
+/// dropped, with no stage to discard, and answers: a staging refused, which
+/// removed its own stage and its trash entry, is a delete's 409
+/// `path_changed` for a file that is no longer the one the plan recorded and
+/// any other error through [`err_from`] ([`delete_in_place_response`]); a
+/// job ended with no value, its lane shut down or its work panicked, is 503
+/// `delete did not complete` ([`delete_cancelled`]), whatever stage or entry
+/// it left the replay's at the workspace's next open.
+async fn stage_turned_delete(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    turned: StagedDelete<chan_workspace::RemovalReservation>,
+) -> Result<StagedDelete<()>, Response> {
+    use crate::bulk_transfer::BulkOutcome;
+    // `fenced` is bound first, so an unwind or a dropped task lowers the
+    // fences after everything else this takes apart is gone.
+    let StagedDelete {
+        fenced,
+        flags,
+        reservation,
+        hidden,
+        plan,
+        job,
+    } = turned;
+    let staging = job.resume_parking({
+        let (workspace, plan) = (Arc::clone(workspace), plan.clone());
+        move |_, cancel| stage_file_removal(&workspace, &plan, reservation, cancel)
+    });
+    match parked_or(staging.outcome().await, |refused| refused) {
+        Ok(job) => Ok(StagedDelete {
+            flags,
+            reservation: (),
+            hidden,
+            plan,
+            job,
+            fenced,
+        }),
+        Err(ended) => {
+            drop(flags);
+            drop(fenced);
+            Err(match ended {
+                BulkOutcome::Done(refused) => delete_in_place_response(path, &refused),
+                // A job that ended while it staged: the lane delivers why it
+                // ended, never the work's answer.
+                _ => delete_cancelled(),
+            })
+        }
+    }
+}
+
+/// The staging of a file's staged delete, its job resumed on a lane worker
+/// with the delete's fences and nothing else of the gate, no session or
+/// registry lock taken and nothing waited for but the disk: the file copied
+/// into a stage, every byte read back, with its trash entry's manifest
+/// ([`Workspace::stage_removal`](chan_workspace::Workspace::stage_removal)),
+/// the job's own cancel asked before each entry and each chunk, which only
+/// the lane's shutdown sets for a delete. The stage, logged at debug, parks
+/// the job again in the lock its publication takes it out through
+/// ([`ParkedStage`]); a refusal, which removed its stage and its trash
+/// entry, ends the job with its error.
+fn stage_file_removal(
+    workspace: &chan_workspace::Workspace,
+    plan: &chan_workspace::RemovalPlan,
+    reservation: chan_workspace::RemovalReservation,
+    cancel: &crate::bulk_transfer::BulkCancel,
+) -> crate::bulk_transfer::Staging<ParkedStage, chan_workspace::ChanError> {
+    use crate::bulk_transfer::Staging;
+    match workspace.stage_removal(plan, reservation, &|| cancel.is_cancelled()) {
+        Ok(staged) => {
+            tracing::debug!(
+                path = %plan.path(),
+                entries = staged.entry_count(),
+                size = staged.size(),
+                left_behind = staged.left_behind().len(),
+                "delete: a file on another device than the trash is staged"
+            );
+            Staging::Park(ParkedStage::new(Some(staged)))
+        }
+        Err(refused) => Staging::Done(refused),
+    }
+}
+
+/// The shared re-entry of a file's staged delete, to publish its stage and
+/// for each batch of its removal and its release ([`delete_staged_file`]):
+/// up to [`DISK_WRITE_ADMISSIONS`] admissions of `fenced` with the tree
+/// shared for `Op::Delete`
+/// ([`Fenced::reenter`](crate::path_gate::Fenced::reenter)), each a fresh
+/// one bounded by its own admission wait, with no cutoff, nothing done
+/// between two but the next. A busy one holds nothing; the last one's
+/// [`Busy`](crate::path_gate::Busy) is the answer.
+async fn reenter_for_delete(
+    fenced: &crate::state::FencedPaths,
+) -> Result<crate::path_gate::Lease, crate::path_gate::Busy> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match fenced.reenter(crate::path_gate::Op::Delete, None).await {
+            Ok(lease) => return Ok(lease),
+            Err(crate::path_gate::Busy) if attempts < DISK_WRITE_ADMISSIONS => {}
+            Err(busy) => return Err(busy),
+        }
+    }
+}
+
+/// The way back of a file's staged delete parked with its stage
+/// ([`delete_staged_file`]): its last re-entry busy, or its verification
+/// refused. Every flag is taken back, the documents' then the drawings',
+/// each session as it was and its pages told nothing; then the stage is
+/// discarded by the job's last phase on a lane worker
+/// ([`Workspace::discard_staged`](chan_workspace::Workspace::discard_staged)),
+/// a discard that fails logged at warn, which ends the job and frees the
+/// slot, this task waiting for that phase; then the fenced value goes, last,
+/// which lowers the fences. On a lane that has shut down the phase runs
+/// nothing, and the stage and its trash entry are left for the replay at
+/// the workspace's next open, which is logged at warn. Nothing was written,
+/// noted or removed.
+async fn take_back_staged_delete(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    turned: StagedDelete<()>,
+) {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+    // `fenced` is bound first, so an unwind or a dropped task lowers the
+    // fences after everything else this takes apart is gone.
+    let StagedDelete {
+        fenced, flags, job, ..
+    } = turned;
+    drop(flags);
+    let discarding = job.resume_parking({
+        let (workspace, path) = (Arc::clone(workspace), path.to_owned());
+        move |parked: ParkedStage, _| {
+            let staged = parked
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(staged) = staged {
+                if let Err(error) = workspace.discard_staged(staged) {
+                    tracing::warn!(
+                        path = %path,
+                        %error,
+                        "delete: a refused delete's stage is left for the workspace's next open"
+                    );
+                }
+            }
+            Staging::<Infallible, ()>::Done(())
+        }
+    });
+    if !matches!(
+        discarding.outcome().await,
+        BulkOutcome::Done(Staged::Done(()))
+    ) {
+        tracing::warn!(
+            path = %path,
+            "delete: the transfer lane has shut down, so a refused delete's stage and its trash \
+             entry are left for the workspace's next open"
+        );
+    }
+    drop(fenced);
+}
+
+/// Where a file's staged publication left the file
+/// ([`publish_staged_removal`]).
+enum StagedPublished {
+    /// The removal was issued: the copy is its trash entry's payload, its
+    /// metadata published, and the file under its hidden name, which the
+    /// delete's cleanup checks against the copy and removes.
+    Issued(chan_workspace::RemovalIssued),
+    /// At its name: nothing moved, or the file was put back, and the trash
+    /// entry discarded; the stage's folder is left for the next reservation.
+    InPlace(chan_workspace::ChanError),
+    /// Elsewhere, as `kept` says, where the file left its name and could not
+    /// be put back at it.
+    Displaced {
+        error: chan_workspace::ChanError,
+        kept: KeptAt,
+    },
+}
+
+/// The publication of a file's staged delete, in one job of the blocking
+/// pool that owns the delete's re-entered shared lease, its stage, its plan
+/// and a handle of its workspace ([`delete_staged_file`]), the job parked on
+/// the lane staying parked: a test build's note of the work on `path`; then
+/// the publication
+/// ([`Workspace::remove_staged`](chan_workspace::Workspace::remove_staged)):
+/// the checks a file's removal on the trash's device makes and the stage's
+/// own, the file renamed to its hidden name and judged there, the stage's
+/// payload renamed into the trash entry and `meta.json` written. Its answer
+/// is turned here into where the file is ([`StagedPublished`]), as a
+/// folder's removal turns its own ([`kept_after_refusal`]). It walks
+/// nothing, checks no copy, looks at no freeze and waits for no lock.
+fn publish_staged_removal(
+    workspace: &chan_workspace::Workspace,
+    path: &str,
+    plan: &chan_workspace::RemovalPlan,
+    staged: chan_workspace::StagedRemoval,
+) -> StagedPublished {
+    #[cfg(test)]
+    crate::collab_sessions::worked_on::note(path);
+    match workspace.remove_staged(plan, staged) {
+        Ok(issued) => StagedPublished::Issued(issued),
+        Err(refused) => match kept_after_refusal(path, "file", refused) {
+            (error, None) => StagedPublished::InPlace(error),
+            (error, Some(kept)) => StagedPublished::Displaced { error, kept },
+        },
+    }
+}
+
+/// What the check of a file's staged delete answers from its lane worker
+/// ([`check_staged_removal`]): the issued removal, what its check answered
+/// and, where the check found files drifted, what their one copy again
+/// answered.
+struct CheckedRemoval {
+    issued: chan_workspace::RemovalIssued,
+    checked: chan_workspace::Result<chan_workspace::RemovalCheck>,
+    recopied: Option<chan_workspace::Result<chan_workspace::RemovalCheck>>,
+}
+
+/// The check of a file's staged delete once its sessions are settled and
+/// its publication's lease let go ([`delete_staged_file`]): its parked job
+/// resumed a last time on a lane worker with the issued removal and a handle
+/// of the workspace, which takes no lock of the gate or of a session and
+/// waits for nothing but the disk, while this task holds the fences alone.
+/// The work checks the file under its hidden name against its copy
+/// ([`Workspace::verify_removal`](chan_workspace::Workspace::verify_removal))
+/// and, where that found files drifted, copies them again once
+/// ([`Workspace::recopy_drifted`](chan_workspace::Workspace::recopy_drifted)),
+/// never a second round, each asking the job's own cancel; then the job
+/// ends with the issued removal and what the two calls answered
+/// ([`CheckedRemoval`]), and its slot is freed. The last check's counts are
+/// logged at debug, and an error of either call at warn: it ends neither
+/// the delete nor its cleanup, which goes on with the verdicts the check
+/// gave. A job that ends with no value, its lane shut down or its work
+/// panicked, took the issued removal with it, and none is answered.
+async fn check_staged_removal(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    job: crate::bulk_transfer::ParkedBulkJob<ParkedStage>,
+    issued: chan_workspace::RemovalIssued,
+) -> Option<chan_workspace::RemovalIssued> {
+    use crate::bulk_transfer::{BulkOutcome, Staged, Staging};
+    let checking = job.resume_parking({
+        let workspace = Arc::clone(workspace);
+        move |_, cancel| {
+            let mut issued = issued;
+            let cancelled = || cancel.is_cancelled();
+            let checked = workspace.verify_removal(&mut issued, &cancelled);
+            let recopied = match &checked {
+                Ok(check) if check.drifted > 0 => {
+                    Some(workspace.recopy_drifted(&mut issued, &cancelled))
+                }
+                _ => None,
+            };
+            Staging::<Infallible, _>::Done(CheckedRemoval {
+                issued,
+                checked,
+                recopied,
+            })
+        }
+    });
+    let CheckedRemoval {
+        issued,
+        checked,
+        recopied,
+    } = match checking.outcome().await {
+        BulkOutcome::Done(Staged::Done(checked)) => checked,
+        _ => return None,
+    };
+    if let Err(error) = &checked {
+        tracing::warn!(
+            path = %path,
+            %error,
+            "delete: the check of a file on another device than the trash failed; its cleanup \
+             goes on with the verdicts it gave"
+        );
+    }
+    if let Some(Err(error)) = &recopied {
+        tracing::warn!(
+            path = %path,
+            %error,
+            "delete: the copy again of a file on another device than the trash failed; its \
+             cleanup goes on with the verdicts it gave"
+        );
+    }
+    if let Ok(last) = recopied.unwrap_or(checked) {
+        tracing::debug!(
+            path = %path,
+            verified = last.verified,
+            drifted = last.drifted,
+            uncertain = last.uncertain,
+            extra = last.extra,
+            "delete: a file on another device than the trash is checked against its copy"
+        );
+    }
+    Some(issued)
+}
+
+/// How the cleanup of a file's staged delete ended
+/// ([`clean_up_staged_delete`]).
+enum StagedCleanup {
+    /// The release answered: nothing left under the hidden name, or what was
+    /// left at a name beside the file's.
+    Released(chan_workspace::RemovalRelease),
+    /// The cleanup stopped before its release answered, for the reason
+    /// given: what is left of the original stays under its hidden name, and
+    /// its trash entry unlisted, until the workspace is opened again.
+    Stopped(String),
+    /// A batch's or the release's job did not return.
+    Failed(super::BlockingTaskFailed),
+}
+
+impl StagedCleanup {
+    /// A cleanup whose job did not return: a lease the pool gave back in its
+    /// holder, never having run the job, is let go here at once.
+    fn failed(failed: super::PoolJobFailed<crate::path_gate::Lease>) -> Self {
+        let super::PoolJobFailed { failed, held } = failed;
+        if let Some(held) = held {
+            drop(held.into_inner());
+        }
+        Self::Failed(failed)
+    }
+}
+
+/// The cleanup of a file's staged delete once its check has ended
+/// ([`delete_staged_file`]), the delete holding its fences alone between
+/// two of its steps. First the batches: each a shared re-entry of its own
+/// ([`reenter_for_delete`]) and one job of the blocking pool that owns that
+/// lease and the issued removal, removes what the check verified, spending
+/// at most [`DELETE_BATCH_OPS`] namespace operations
+/// ([`Workspace::remove_verified`](chan_workspace::Workspace::remove_verified)),
+/// and lets the lease go before it answers; batches go on while the last
+/// one answered entries remaining, and one that answers an error ends them,
+/// logged at warn. Then the release, one more such re-entry and job
+/// ([`Workspace::release_leftovers`](chan_workspace::Workspace::release_leftovers)).
+/// A third busy admission, of a batch or of the release, ends the cleanup
+/// there, and is never the delete's answer: nothing more of it is tried,
+/// and the issued removal is dropped with its intent in its trash entry, for
+/// the replay at the workspace's next open, so no release follows batches
+/// that ended on a busy gate and gives the unchecked original a visible
+/// name. A check that answered no issued removal, a release that answered
+/// an error and a job that did not return each end the cleanup there too; a
+/// job the pool never ran gives its lease back, which is let go at once, and
+/// one that panicked took it with its unwind.
+async fn clean_up_staged_delete(
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    fenced: &crate::state::FencedPaths,
+    issued: Option<chan_workspace::RemovalIssued>,
+) -> StagedCleanup {
+    let Some(mut issued) = issued else {
+        return StagedCleanup::Stopped("its check on the transfer lane did not end".into());
+    };
+    loop {
+        let Ok(lease) = reenter_for_delete(fenced).await else {
+            return StagedCleanup::Stopped(
+                "the path gate was busy at the three admissions of a batch".into(),
+            );
+        };
+        let batch = super::DropOnPool::new(lease)
+            .into_pool_job("remove a staged delete's batch", {
+                let workspace = Arc::clone(workspace);
+                move |lease| {
+                    let removed = workspace.remove_verified(&mut issued, DELETE_BATCH_OPS);
+                    drop(lease);
+                    (issued, removed)
+                }
+            })
+            .await;
+        let removed = match batch {
+            Ok((back, removed)) => {
+                issued = back;
+                removed
+            }
+            Err(failed) => return StagedCleanup::failed(failed),
+        };
+        match removed {
+            Ok(progress) if progress.remaining > 0 => {}
+            Ok(_) => break,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path,
+                    %error,
+                    "delete: a batch of the removal of a file on another device than the trash \
+                     failed; its release follows"
+                );
+                break;
+            }
+        }
+    }
+    let Ok(lease) = reenter_for_delete(fenced).await else {
+        return StagedCleanup::Stopped(
+            "the path gate was busy at the three admissions of the release".into(),
+        );
+    };
+    let released = super::DropOnPool::new(lease)
+        .into_pool_job("release a staged delete", {
+            let workspace = Arc::clone(workspace);
+            move |lease| {
+                let released = workspace.release_leftovers(issued);
+                drop(lease);
+                released
+            }
+        })
+        .await;
+    match released {
+        Ok(Ok(released)) => StagedCleanup::Released(released),
+        Ok(Err(error)) => StagedCleanup::Stopped(format!("its release failed: {error}")),
+        Err(failed) => StagedCleanup::failed(failed),
+    }
+}
+
+/// The answer of a file's staged delete whose removal was issued
+/// ([`delete_staged_file`]), once its path is forgotten. A cleanup that
+/// stopped is logged at warn with what stopped it. A settle that failed is
+/// its failure through [`err_from`], the documents' ahead of the drawings',
+/// as after any removal, the name a release kept logged at warn. Otherwise
+/// by how the cleanup ended ([`StagedCleanup`]): a release that left nothing
+/// is 204; one that kept what was left beside the file's name is 200 with
+/// the JSON body `{"kept_as": <that workspace path>}`; a cleanup that did
+/// not finish its release is 200 with `{"kept_as": null}`, so that 204
+/// always means nothing is left; a job that did not return is the failed
+/// task.
+fn staged_delete_response(
+    path: &str,
+    settled: chan_workspace::Result<()>,
+    cleanup: StagedCleanup,
+) -> Response {
+    use chan_workspace::RemovalRelease;
+    if let StagedCleanup::Stopped(why) = &cleanup {
+        tracing::warn!(
+            path = %path,
+            why = %why,
+            "delete: the removal of a file on another device than the trash stopped before its \
+             end; what is left of it stays under its hidden name until the workspace is opened \
+             again"
+        );
+    }
+    if let Err(error) = settled {
+        if let StagedCleanup::Released(RemovalRelease::KeptAs(kept)) = &cleanup {
+            tracing::warn!(
+                path = %path,
+                kept = %kept,
+                "delete: what was left of a file on another device than the trash is kept beside \
+                 its name"
+            );
+        }
+        return err_from(&error);
+    }
+    let kept_as =
+        |kept: Option<String>| Json(serde_json::json!({ "kept_as": kept })).into_response();
+    match cleanup {
+        StagedCleanup::Released(RemovalRelease::Complete) => StatusCode::NO_CONTENT.into_response(),
+        StagedCleanup::Released(RemovalRelease::KeptAs(kept)) => kept_as(Some(kept)),
+        StagedCleanup::Stopped(_) => kept_as(None),
+        StagedCleanup::Failed(failed) => failed.into_response(),
     }
 }
 
@@ -26335,60 +27265,6 @@ mod text_safety_tests {
         );
     }
 
-    /// A file whose folder is on another device than the trash is removed by
-    /// the trash's own move once the plan found it so: 204, the file gone and
-    /// listed once in the trash, from where it restores, and no entry keeps
-    /// an intent.
-    #[tokio::test]
-    async fn a_file_on_another_device_is_removed_by_the_trash_move() {
-        let (_cfg, root, state) = divert_app();
-        let workspace = state.try_workspace().unwrap();
-        workspace.write_text("a.md", "kept\n").unwrap();
-        let forced = chan_workspace::removal_hooks::force_cross_device(&workspace);
-        let (status, body) = http(&state, "DELETE", "/api/fs/a.md", "").await;
-        drop(forced);
-        let gone = !root.path().join("a.md").exists();
-        let trashed = workspace.trash_list().unwrap();
-        let listed: Vec<String> = trashed
-            .iter()
-            .map(|entry| entry.original_path.clone())
-            .collect();
-        let intents: Vec<String> = trash_entries(&workspace)
-            .into_iter()
-            .filter(|id| {
-                workspace
-                    .paths()
-                    .trash
-                    .join(id)
-                    .join("delete-intent.json")
-                    .exists()
-            })
-            .collect();
-        let restored = trashed
-            .first()
-            .map(|entry| workspace.trash_restore(&entry.id).is_ok());
-        assert_eq!(
-            (
-                status,
-                gone,
-                listed,
-                intents,
-                restored,
-                std::fs::read_to_string(root.path().join("a.md")).ok()
-            ),
-            (
-                StatusCode::NO_CONTENT,
-                true,
-                vec!["a.md".to_string()],
-                Vec::<String>::new(),
-                Some(true),
-                Some("kept\n".to_string())
-            ),
-            "(the answer, the file gone, the trash's listing, the entries with an intent, the \
-             restore, the file restored): {body}"
-        );
-    }
-
     /// A delete settles every live drawing its file took: a folder's delete
     /// removes a clean drawing under it, its canvas told `removed`, and holds
     /// one with an element its file lacks in the conflict over the removal,
@@ -26622,6 +27498,12 @@ mod text_safety_tests {
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .is_ok()
             })
+        }
+
+        /// [`Self::entered`] looked at by yielding, for a test on a paused
+        /// clock, which a look that blocks its one thread would stop.
+        async fn reached(&self) -> bool {
+            within_ten_seconds(|| self.entered.try_recv().is_ok()).await
         }
 
         fn release(&self) {
@@ -27886,6 +28768,1415 @@ mod text_safety_tests {
             ),
             "(the answer, its words the failed task's, f/a.md, the page heard `removed`, its next \
              push, the folder's note, what the gate holds): {body}"
+        );
+    }
+
+    // ---- a file's delete on another device than the trash -----------------
+
+    /// How far back a staged delete's tests set a file's modification time:
+    /// the check of a staged delete never verifies a file modified less than
+    /// two seconds before it.
+    const BACKDATED: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// The steps of a file's staged delete that the removal's hooks name, in
+    /// the order they run: the stage on a lane worker, the publication's
+    /// checks, the file's rename to its hidden name, the payload's placement
+    /// and the metadata in the publication's job, the check on a lane worker
+    /// and the batch's removal.
+    const STAGED_STEPS: [chan_workspace::removal_hooks::Step; 7] = [
+        chan_workspace::removal_hooks::Step::Staged,
+        chan_workspace::removal_hooks::Step::Checked,
+        chan_workspace::removal_hooks::Step::Tombstoned,
+        chan_workspace::removal_hooks::Step::PayloadPlaced,
+        chan_workspace::removal_hooks::Step::MetaPublished,
+        chan_workspace::removal_hooks::Step::Verifying,
+        chan_workspace::removal_hooks::Step::BatchRemoved,
+    ];
+
+    /// Set the modification time of the file `path` under `root`
+    /// [`BACKDATED`] back.
+    fn backdate(root: &std::path::Path, path: &str) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(path))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - BACKDATED)
+            .unwrap();
+    }
+
+    /// The names in the folder `dir`, sorted; none where it is missing.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// The stages of staged deletes under the workspace's metadata root.
+    fn stages(workspace: &chan_workspace::Workspace) -> Vec<String> {
+        names_in(&workspace.paths().root.join("trash-staging"))
+    }
+
+    /// The names at the top of the workspace that a removal in flight holds
+    /// its source under, its hidden names and their private names aside.
+    fn hidden_names(workspace: &chan_workspace::Workspace) -> Vec<String> {
+        names_in(workspace.root())
+            .into_iter()
+            .filter(|name| name.starts_with(".chan-trash-del-"))
+            .collect()
+    }
+
+    /// The trash's listing: each entry's original path.
+    fn listed_in_trash(workspace: &chan_workspace::Workspace) -> Vec<String> {
+        workspace
+            .trash_list()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.original_path)
+            .collect()
+    }
+
+    /// Per entry of the trash folder, whether it holds a delete's intent and
+    /// whether it holds a delete's marker.
+    fn trash_marks(workspace: &chan_workspace::Workspace) -> Vec<(bool, bool)> {
+        trash_entries(workspace)
+            .iter()
+            .map(|id| {
+                let entry = workspace.paths().trash.join(id);
+                (
+                    entry.join("delete-intent.json").exists(),
+                    entry.join("recover-me.txt").exists(),
+                )
+            })
+            .collect()
+    }
+
+    /// Restore the trash's first listed entry and read `path` then.
+    fn restored(workspace: &chan_workspace::Workspace, path: &str) -> Option<String> {
+        let entry = workspace.trash_list().unwrap().into_iter().next()?;
+        workspace.trash_restore(&entry.id).ok()?;
+        workspace.read_text(path).ok()
+    }
+
+    /// An app on a transfer lane of its own, whose workspace reserves every
+    /// removal on another device than the trash while the guard lives.
+    fn staged_app() -> (
+        super::workspace_upload_ordering_tests::Fixture,
+        chan_workspace::removal_hooks::Guard,
+    ) {
+        let fx = super::workspace_upload_ordering_tests::Fixture::new();
+        let forced =
+            chan_workspace::removal_hooks::force_cross_device(&fx.state.try_workspace().unwrap());
+        (fx, forced)
+    }
+
+    /// [`staged_app`] whose watcher notes outlive any host's cost, as
+    /// [`noting_app`]'s do.
+    fn noting_staged_app() -> (
+        super::workspace_upload_ordering_tests::Fixture,
+        chan_workspace::removal_hooks::Guard,
+    ) {
+        let (mut fx, forced) = staged_app();
+        Arc::get_mut(&mut fx.state)
+            .expect("fresh state")
+            .self_writes = Arc::new(crate::self_writes::SelfWrites::with_window(
+            std::time::Duration::from_secs(600),
+        ));
+        (fx, forced)
+    }
+
+    /// Whether `fx`'s lane holds no slot within ten seconds, looked at by
+    /// yielding.
+    async fn slot_freed(fx: &super::workspace_upload_ordering_tests::Fixture) -> bool {
+        within_ten_seconds(|| crate::bulk_transfer::test_support::lane_counts(&fx.tenant) == (0, 0))
+            .await
+    }
+
+    /// The jobs `fx`'s lane holds a slot for, and the ones it queues.
+    fn lane_of(fx: &super::workspace_upload_ordering_tests::Fixture) -> (usize, usize) {
+        crate::bulk_transfer::test_support::lane_counts(&fx.tenant)
+    }
+
+    /// Hooks at each of `steps` of the removal of `path`: each records its
+    /// step and whether a file is at the path then, in the order they ran.
+    #[allow(clippy::type_complexity)]
+    fn record_steps(
+        workspace: &chan_workspace::Workspace,
+        path: &str,
+        steps: &[chan_workspace::removal_hooks::Step],
+    ) -> (
+        Arc<std::sync::Mutex<Vec<(chan_workspace::removal_hooks::Step, bool)>>>,
+        Vec<chan_workspace::removal_hooks::HookGuard>,
+    ) {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at = workspace.root().join(path);
+        let hooks = steps
+            .iter()
+            .map(|&step| {
+                let (recorded, file) = (Arc::clone(&recorded), at.clone());
+                chan_workspace::removal_hooks::at(&at, step, move || {
+                    recorded.lock().unwrap().push((step, file.is_file()));
+                })
+            })
+            .collect();
+        (recorded, hooks)
+    }
+
+    /// A step that appends `text` to the file a staged delete holds under
+    /// its hidden name at the top of `workspace`, the one delete in flight,
+    /// and sets its modification time [`BACKDATED`] back again.
+    fn append_under_hidden(
+        workspace: &chan_workspace::Workspace,
+        text: &'static str,
+    ) -> impl FnOnce() + Send + 'static {
+        use std::io::Write as _;
+        let (root, trash) = (
+            workspace.root().to_path_buf(),
+            workspace.paths().trash.clone(),
+        );
+        move || {
+            let id = names_in(&trash).pop().expect("one delete in flight");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join(format!(".chan-trash-del-{id}")))
+                .expect("the file under its hidden name");
+            file.write_all(text.as_bytes()).unwrap();
+            file.set_modified(std::time::SystemTime::now() - BACKDATED)
+                .unwrap();
+        }
+    }
+
+    /// [`confirmed_unwritten_edit`] over a file set [`BACKDATED`] back before
+    /// its page attaches.
+    async fn backdated_unwritten_edit(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> (DocAttachHandle, UnboundedReceiver<String>) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(path, "hello").unwrap();
+        backdate(workspace.root(), path);
+        let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
+        let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "push-ok"),
+                workspace.read_text(path).unwrap(),
+            ),
+            (true, "hello".to_string()),
+            "fixture: {path}'s edit is confirmed and not yet written"
+        );
+        (page, frames)
+    }
+
+    /// A delete of `path` through the tenant's router, on a task of its own,
+    /// which answers its status, its `Retry-After` header and its body.
+    fn start_delete(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> tokio::task::JoinHandle<(StatusCode, Option<String>, Value)> {
+        let (state, uri) = (Arc::clone(state), format!("/api/fs/{path}"));
+        tokio::spawn(
+            async move { super::doc_divert_tests::answered(&state, "DELETE", &uri, "").await },
+        )
+    }
+
+    /// A delete of the file `path` held at its gap seam
+    /// ([`super::delete_gap_hold`]), as [`held_delete`] holds a folder's, but
+    /// waited for by yielding, so a paused clock does not move while the
+    /// delete takes its slot on a lane worker: its task and the seam's
+    /// release, once the delete is there. A delete answered first fails the
+    /// test with its answer, and so does one not there within ten seconds of
+    /// the real clock.
+    async fn staged_delete_at_gap(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> (
+        tokio::task::JoinHandle<(StatusCode, Option<String>, Value)>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let workspace = state.try_workspace().unwrap();
+        let (mut at, release) = super::delete_gap_hold::hold(workspace.root(), path);
+        let deleting = start_delete(state, path);
+        let start = std::time::Instant::now();
+        loop {
+            match at.try_recv() {
+                Ok(()) => return (deleting, release),
+                Err(TryRecvError::Closed) => panic!("the delete of {path} dropped its gap seam"),
+                Err(TryRecvError::Empty) => {}
+            }
+            if deleting.is_finished() {
+                panic!(
+                    "the delete of {path} was answered before its gap: {:?}",
+                    deleting.await
+                );
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the delete of {path} never reached its gap"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A delete's answer, waited for by yielding.
+    async fn delete_answer(
+        deleting: tokio::task::JoinHandle<(StatusCode, Option<String>, Value)>,
+    ) -> (StatusCode, Option<String>, Value) {
+        super::workspace_upload_ordering_tests::until_yielding("the delete is answered", || {
+            deleting.is_finished()
+        })
+        .await;
+        deleting.await.unwrap()
+    }
+
+    /// Drop a delete's request, as a closed connection does, and wait by
+    /// yielding until its handler is gone.
+    async fn drop_delete(deleting: &tokio::task::JoinHandle<(StatusCode, Option<String>, Value)>) {
+        deleting.abort();
+        super::workspace_upload_ordering_tests::until_yielding("the dropped handler ends", || {
+            deleting.is_finished()
+        })
+        .await;
+    }
+
+    /// Shut `fx`'s lane down on a thread of its own, as a stopping process
+    /// does, and wait by yielding until the lane announces it, by when the
+    /// jobs it ends are ended.
+    async fn shut_lane_down(
+        fx: &mut super::workspace_upload_ordering_tests::Fixture,
+    ) -> std::thread::JoinHandle<()> {
+        let changes = crate::bulk_transfer::test_support::lane_changes(&fx.tenant);
+        let lane = fx.lane.take().expect("the fixture owns its lane");
+        let dropping = std::thread::spawn(move || drop(lane));
+        super::workspace_upload_ordering_tests::until_yielding(
+            "the lane announces its shutdown",
+            || changes.has_changed().unwrap_or(true),
+        )
+        .await;
+        dropping
+    }
+
+    /// A file on another device than the trash is deleted through a staged
+    /// copy. The removal's steps each run once, in order: the stage and the
+    /// publication's checks with the file at its path, and from the file's
+    /// rename to its hidden name on, the payload's placement, the metadata,
+    /// the check and the batch with nothing at the path. The answer is 204;
+    /// the trash lists the file once, its entry final, with no intent and no
+    /// marker, and it restores to the file's bytes; no stage is left and
+    /// nothing has a hidden name. A clean live document at the file is
+    /// removed, its page told `removed` once and its next push refused
+    /// `removed`; nothing is held and the slot is free. A live document with
+    /// a confirmed edit its file lacks is in the conflict over the removal
+    /// instead, holding its text and told nothing, and the trash holds the
+    /// file's bytes, not the session's text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_on_another_device_is_deleted_through_a_staged_copy() {
+        use chan_workspace::removal_hooks::Step;
+        let (clean, clean_body) = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "clean\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+            let (steps, _hooks) = record_steps(&workspace, "a.md", &STAGED_STEPS);
+            let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+            let recorded = steps.lock().unwrap().clone();
+            let seen = (
+                status,
+                recorded,
+                listed_in_trash(&workspace),
+                trash_marks(&workspace),
+                (stages(&workspace), hidden_names(&workspace)),
+                (
+                    page.session().is_removed(),
+                    removals(&mut frames),
+                    push_at_end(&page, &workspace, "Z").await,
+                ),
+                (held_by_gate(&fx.state), slot_freed(&fx).await),
+                restored(&workspace, "a.md"),
+            );
+            (seen, body)
+        };
+        let (dirty, dirty_body) = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            let (page, mut frames) = backdated_unwritten_edit(&fx.state, "a.md").await;
+            let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+            let payload = trash_entries(&workspace).first().and_then(|id| {
+                std::fs::read_to_string(workspace.paths().trash.join(id).join("payload")).ok()
+            });
+            let seen = (
+                status,
+                page.session().http_write_view().conflict_mtime_ns,
+                page.session().authority_view().0,
+                heard_removed(&mut frames),
+                payload,
+            );
+            (seen, body)
+        };
+        assert_eq!(
+            (clean, dirty),
+            (
+                (
+                    StatusCode::NO_CONTENT,
+                    STAGED_STEPS
+                        .iter()
+                        .map(|&step| (step, matches!(step, Step::Staged | Step::Checked)))
+                        .collect::<Vec<_>>(),
+                    vec!["a.md".to_string()],
+                    vec![(false, false)],
+                    (Vec::<String>::new(), Vec::<String>::new()),
+                    (true, 1, "Err(Removed)".to_string()),
+                    ((0, true, true), true),
+                    Some("clean\n".to_string()),
+                ),
+                (
+                    StatusCode::NO_CONTENT,
+                    Some(None),
+                    "helloY".to_string(),
+                    false,
+                    Some("hello".to_string()),
+                ),
+            ),
+            "((a clean document: the answer, (each step reached, a file at the path there), the \
+             trash's listing, per entry (an intent, a marker), (the stages, the hidden names), \
+             (the document removed, its page's removals, its next push), (what the gate holds, \
+             the slot free), the file restored), (a document with a confirmed edit: the answer, \
+             its conflict time, its text, it heard `removed`, the trash's payload)): {clean_body} \
+             {dirty_body}"
+        );
+    }
+
+    /// What a staged delete holds at each of its stages, and what goes on
+    /// beside it. At its gap and while it stages on a lane worker: no key,
+    /// the tree free, its fences over the file and its hidden name, its slot
+    /// taken, the page of the clean document at the file refused `moving` at
+    /// once and a read of the file 503 `path_busy`; meanwhile an attach of
+    /// another document, a read of another file and a flush of another live
+    /// document's edit each complete. At its publication's checks another
+    /// admission is had beside it, and the file's key and the hidden name's
+    /// each have one user. At its check on a lane worker: no key, the tree
+    /// free, the fences raised, the slot taken, the document removed and its
+    /// push refused `removed`, and a create at the file 503 `path_busy`. Let
+    /// go: 204, nothing held and the slot free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_delete_holds_its_fences_alone_but_while_it_publishes() {
+        use super::doc_divert_tests::{answered, path_busy};
+        use crate::path_gate::Op;
+        use chan_workspace::removal_hooks::Step;
+        let (fx, _forced) = staged_app();
+        let state = &fx.state;
+        let workspace = state.try_workspace().unwrap();
+        for (path, text) in [
+            ("a.md", "a\n"),
+            ("read.md", "read\n"),
+            ("attached.md", "attached\n"),
+            ("live.md", "live\n"),
+        ] {
+            workspace.write_text(path, text).unwrap();
+        }
+        backdate(workspace.root(), "a.md");
+        let (page, _frames, _) = attach_page(state, "a.md", "w-page").await;
+        let (live, _live_frames, _) = attach_page(state, "live.md", "w-live").await;
+        let live_session = Arc::clone(live.session());
+        let staged = RemovalHold::new(&workspace, "a.md", Step::Staged);
+        let checked = RemovalHold::new(&workspace, "a.md", Step::Checked);
+        let verifying = RemovalHold::new(&workspace, "a.md", Step::Verifying);
+        let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
+        let hidden = hidden_name(&workspace);
+        let fenced = || {
+            let fences = state.gate.fences();
+            (fences.covers("a.md"), fences.covers(&hidden))
+        };
+        let at_gap = (
+            held_by_gate(state),
+            fenced(),
+            lane_of(&fx),
+            push_at_end(&page, &workspace, "Z").await,
+            answered(state, "GET", "/api/fs/a.md", "").await,
+        );
+        assert!(release.send(()).is_ok(), "the delete waits at its gap");
+        let at_stage = (
+            staged.entered(),
+            held_by_gate(state),
+            fenced(),
+            lane_of(&fx),
+            push_at_end(&page, &workspace, "Z").await,
+            answered(state, "GET", "/api/fs/a.md", "").await,
+        );
+        let attached = state
+            .doc_sessions
+            .attach(&workspace, "attached.md", "win-2", None)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string());
+        let (read, _) = http(state, "GET", "/api/fs/read.md", "").await;
+        live_session.apply_replace("page", "live typed\n").unwrap();
+        // The last page leaves: the session's flush is owed now.
+        drop(live);
+        crate::path_gate::top_level(
+            state
+                .doc_sessions
+                .flush_pass(&workspace, &state.self_writes),
+        )
+        .await;
+        let beside = (attached, read, workspace.read_text("live.md").unwrap());
+        staged.release();
+        let reached = checked.entered();
+        let other = crate::path_gate::top_level(async {
+            state.gate.try_admit(Op::Flush, "other.md").is_some()
+        })
+        .await;
+        let at_checks = (
+            reached,
+            other,
+            state.gate.test_users("a.md"),
+            state.gate.test_users(&hidden),
+        );
+        checked.release();
+        let at_check = (
+            verifying.entered(),
+            held_by_gate(state),
+            lane_of(&fx),
+            page.session().is_removed(),
+            push_at_end(&page, &workspace, "Z").await,
+            answered(
+                state,
+                "POST",
+                "/api/fs",
+                r#"{"path":"a.md","is_dir":false,"content":""}"#,
+            )
+            .await,
+        );
+        verifying.release();
+        let (status, _, body) = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+            .await
+            .expect("the delete is answered once let go")
+            .unwrap();
+        let after = (status, held_by_gate(state), slot_freed(&fx).await);
+        assert_eq!(
+            (at_gap, at_stage, beside, at_checks, at_check, after),
+            (
+                (
+                    (0, true, false),
+                    (true, true),
+                    (1, 0),
+                    "Err(Moving)".to_string(),
+                    path_busy(),
+                ),
+                (
+                    true,
+                    (0, true, false),
+                    (true, true),
+                    (1, 0),
+                    "Err(Moving)".to_string(),
+                    path_busy(),
+                ),
+                (Ok(()), StatusCode::OK, "live typed\n".to_string()),
+                (true, true, 1, 1),
+                (
+                    true,
+                    (0, true, false),
+                    (1, 0),
+                    true,
+                    "Err(Removed)".to_string(),
+                    path_busy(),
+                ),
+                (StatusCode::NO_CONTENT, (0, true, true), true),
+            ),
+            "(at the gap: (what the gate holds, (a fence over the file, over its hidden name), \
+             the lane's slots and queue, the page's push, a read of the file), at the stage: \
+             (reached, the same), beside it: (an attach, a read, the flushed file), at the \
+             publication's checks: (reached, another admission had, the users of the file's key, \
+             of the hidden name's), at the check: (reached, what the gate holds, the lane, the \
+             document removed, its push, a create at the file), once let go: (the answer, what \
+             the gate holds, the slot free)): {body}"
+        );
+    }
+
+    /// A full transfer lane refuses the delete of a file on another device
+    /// than the trash before the gate is asked anything: 503 with
+    /// `Retry-After: 1`, the lane's words and no code; the file in place and
+    /// no trash entry. With the lane still full, the delete of a file on the
+    /// trash's device takes no slot and answers 204.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_lane_refuses_a_file_on_another_device_and_no_other_delete() {
+        let fx = super::workspace_upload_ordering_tests::Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "a\n").unwrap();
+        workspace.write_text("b.md", "b\n").unwrap();
+        let (releases, held) = crate::bulk_transfer::test_support::saturate_admission(&fx.tenant);
+        let asked = fx.state.gate.test_attempts();
+        let forced = chan_workspace::removal_hooks::force_cross_device(&workspace);
+        let refused =
+            super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        drop(forced);
+        let after = (
+            workspace.root().join("a.md").exists(),
+            trash_entries(&workspace),
+            fx.state.gate.test_attempts() - asked,
+        );
+        let (other, _) = http(&fx.state, "DELETE", "/api/fs/b.md", "").await;
+        let other = (other, workspace.root().join("b.md").exists());
+        drop(held);
+        drop(releases);
+        assert_eq!(
+            (refused, after, other),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    json!({"error": "too many transfers in progress; retry shortly"}),
+                ),
+                (true, Vec::<String>::new(), 0),
+                (StatusCode::NO_CONTENT, false),
+            ),
+            "((the answer on another device: status, Retry-After, body), (the file there, the \
+             trash's entries, the gate's attempts), (the answer on the trash's device, the file \
+             there))"
+        );
+    }
+
+    /// A file whose plan finds it on another device than the trash, its
+    /// probe's rename refused as crossing devices, is deleted through a
+    /// staged copy under the same reservation: 204, the probe and the stage
+    /// each reached, the one trash entry the stage saw the same at the end
+    /// and listed, the clean live document's page told `removed` once,
+    /// nothing held and the slot free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_whose_plan_finds_another_device_is_deleted_through_a_staged_copy() {
+        use chan_workspace::removal_hooks::{at, fail_probe, Step};
+        let fx = super::workspace_upload_ordering_tests::Fixture::new();
+        let workspace = fx.state.try_workspace().unwrap();
+        let _probe = fail_probe(&workspace, std::io::ErrorKind::CrossesDevices);
+        workspace.write_text("a.md", "a\n").unwrap();
+        backdate(workspace.root(), "a.md");
+        let (_page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+        let (probed, _probed) = step_reached(&workspace, "a.md", Step::Probed);
+        let at_stage = Arc::new(std::sync::Mutex::new(None));
+        let _staged = at(&workspace.root().join("a.md"), Step::Staged, {
+            let (at_stage, trash) = (Arc::clone(&at_stage), workspace.paths().trash.clone());
+            move || *at_stage.lock().unwrap() = Some(names_in(&trash))
+        });
+        let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        let entries = trash_entries(&workspace);
+        let listed: Vec<(String, String)> = workspace
+            .trash_list()
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.id, entry.original_path))
+            .collect();
+        let staged_with = at_stage.lock().unwrap().clone();
+        assert_eq!(
+            (
+                status,
+                probed.load(std::sync::atomic::Ordering::SeqCst),
+                staged_with,
+                entries.len(),
+                listed,
+                removals(&mut frames),
+                held_by_gate(&fx.state),
+                slot_freed(&fx).await,
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                true,
+                Some(entries.clone()),
+                1,
+                entries
+                    .iter()
+                    .map(|id| (id.clone(), "a.md".to_string()))
+                    .collect::<Vec<_>>(),
+                1,
+                (0, true, true),
+                true,
+            ),
+            "(the answer, the probe reached, the trash's entries at the stage, its entries at the \
+             end, its listing, the page's removals, what the gate holds, the slot free): {body}"
+        );
+    }
+
+    /// A staged delete whose re-entries to publish meet the file's key held
+    /// past three admissions' waits takes everything back: 503 `path_busy`
+    /// with `Retry-After: 1`, answered three waits from its first re-entry's
+    /// start and not before, after three attempts of the gate; the stage was
+    /// made and the publication's checks never reached; the file in place,
+    /// no trash entry and no stage; the page told nothing and its next push
+    /// taken; the file not noted for the watcher; no fence, no key but the
+    /// test's and the slot free. With the key let go five milliseconds into
+    /// the second admission, the delete answers 204, its stage made once.
+    #[tokio::test(start_paused = true)]
+    async fn a_staged_delete_busy_at_three_reentries_takes_everything_back() {
+        use super::doc_divert_tests::path_busy;
+        use super::workspace_upload_ordering_tests::until_yielding;
+        use crate::path_gate::ADMISSION_WAIT;
+        use crate::self_writes::SelfWriteOrigin;
+        use chan_workspace::removal_hooks::Step;
+        use std::sync::atomic::Ordering;
+        // A push's record deadline is counted on the real clock from the
+        // push, and this test's paused clock runs past it.
+        const PAST_PAUSED_WAITS: std::time::Duration = std::time::Duration::from_secs(3600);
+        {
+            let (fx, _forced) = noting_staged_app();
+            let state = &fx.state;
+            let workspace = state.try_workspace().unwrap();
+            state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
+            let (page, mut frames) = confirmed_unwritten_edit(state, "a.md").await;
+            let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
+            let (checked, _checked) = step_reached(&workspace, "a.md", Step::Checked);
+            let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
+            let key = state.gate.test_hold_key("a.md").await;
+            let (asked, start) = (state.gate.test_attempts(), tokio::time::Instant::now());
+            assert!(release.send(()).is_ok(), "the delete waits at its gap");
+            until_yielding("the delete's first re-entry waits for the held key", || {
+                state.gate.test_users("a.md") == 2
+            })
+            .await;
+            tokio::time::sleep_until(
+                start + ADMISSION_WAIT * 3 - std::time::Duration::from_millis(1),
+            )
+            .await;
+            let early = deleting.is_finished();
+            tokio::time::sleep_until(start + ADMISSION_WAIT * 3).await;
+            let answer = delete_answer(deleting).await;
+            let (waited, attempts) = (start.elapsed(), state.gate.test_attempts() - asked);
+            let slot = slot_freed(&fx).await;
+            assert_eq!(
+                (
+                    (answer, early, waited, attempts),
+                    (
+                        staged.load(Ordering::SeqCst),
+                        checked.load(Ordering::SeqCst)
+                    ),
+                    (
+                        std::fs::read_to_string(workspace.root().join("a.md")).ok(),
+                        trash_entries(&workspace),
+                        stages(&workspace),
+                    ),
+                    (
+                        heard_removed(&mut frames),
+                        push_at_end(&page, &workspace, "Z").await
+                    ),
+                    state.self_writes.origin("a.md"),
+                    (
+                        state.gate.fences().is_empty(),
+                        state.gate.test_keys_in_use(),
+                        state.gate.test_users("a.md"),
+                        slot,
+                    ),
+                ),
+                (
+                    (path_busy(), false, ADMISSION_WAIT * 3, 3),
+                    (true, false),
+                    (
+                        Some("hello".to_owned()),
+                        Vec::<String>::new(),
+                        Vec::<String>::new()
+                    ),
+                    (false, "Ok(())".to_owned()),
+                    SelfWriteOrigin::Unnoted,
+                    (true, 1, 1, true),
+                ),
+                "with the file's key held: ((the answer, answered before the third wait ended, \
+                 the wait from the first re-entry, the gate's attempts), (the stage reached, the \
+                 publication's checks reached), (the file, the trash's entries, the stages), (the \
+                 page heard `removed`, its next push), the file's note, (no fence, the keys in \
+                 use, the users of the file's key, the slot free))"
+            );
+            drop(key);
+        }
+        {
+            let (fx, _forced) = noting_staged_app();
+            let state = &fx.state;
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
+            let (deleting, release) = staged_delete_at_gap(state, "a.md").await;
+            let key = state.gate.test_hold_key("a.md").await;
+            let start = tokio::time::Instant::now();
+            assert!(release.send(()).is_ok(), "the delete waits at its gap");
+            until_yielding("the delete's first re-entry waits for the held key", || {
+                state.gate.test_users("a.md") == 2
+            })
+            .await;
+            tokio::time::sleep_until(start + ADMISSION_WAIT + std::time::Duration::from_millis(5))
+                .await;
+            drop(key);
+            let (status, _, body) = delete_answer(deleting).await;
+            assert_eq!(
+                (
+                    status,
+                    staged.load(Ordering::SeqCst),
+                    workspace.root().join("a.md").exists()
+                ),
+                (StatusCode::NO_CONTENT, true, false),
+                "with the key let go in the second admission: (the status, the stage reached, \
+                 the file there): {body}"
+            );
+        }
+    }
+
+    /// A close of the editors refuses a staged delete before its turn and
+    /// after it, deleting nothing and taking everything back: frozen before
+    /// the request, and frozen while the delete stages on a lane worker,
+    /// which its look at the freeze under its re-entered lease finds before
+    /// the publication's checks. Each answers 503 with `Retry-After`, leaves
+    /// the file in place, no trash entry and no stage, holds nothing and
+    /// frees the slot; the page's next push is taken once the freeze is let
+    /// go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_of_the_editors_refuses_a_staged_delete_before_and_after_its_turn() {
+        use chan_workspace::removal_hooks::Step;
+        let before = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let frozen = fx.state.doc_sessions.freeze();
+            let (status, retry, _) =
+                super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+            drop(frozen);
+            (
+                status,
+                retry,
+                workspace.root().join("a.md").exists(),
+                trash_entries(&workspace),
+                held_by_gate(&fx.state),
+                slot_freed(&fx).await,
+            )
+        };
+        let after = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let (page, _frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+            let staged = RemovalHold::new(&workspace, "a.md", Step::Staged);
+            let (checked, _checked) = step_reached(&workspace, "a.md", Step::Checked);
+            let deleting = start_delete(&fx.state, "a.md");
+            let reached = staged.entered();
+            let frozen = fx.state.doc_sessions.freeze();
+            staged.release();
+            let (status, retry, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+                    .await
+                    .expect("the delete is answered")
+                    .unwrap();
+            drop(frozen);
+            (
+                reached,
+                status,
+                retry,
+                checked.load(std::sync::atomic::Ordering::SeqCst),
+                workspace.root().join("a.md").exists(),
+                (trash_entries(&workspace), stages(&workspace)),
+                push_at_end(&page, &workspace, "Z").await,
+                held_by_gate(&fx.state),
+                slot_freed(&fx).await,
+            )
+        };
+        assert_eq!(
+            (before, after),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    true,
+                    Vec::<String>::new(),
+                    (0, true, true),
+                    true,
+                ),
+                (
+                    true,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("1".to_string()),
+                    false,
+                    true,
+                    (Vec::<String>::new(), Vec::<String>::new()),
+                    "Ok(())".to_string(),
+                    (0, true, true),
+                    true,
+                ),
+            ),
+            "((frozen before the request: the status, its Retry-After, the file there, the \
+             trash's entries, what the gate holds, the slot free), (frozen at the stage: the \
+             stage reached, the status, its Retry-After, the publication's checks reached, the \
+             file there, (the trash's entries, the stages), the page's next push, what the gate \
+             holds, the slot free))"
+        );
+    }
+
+    /// A file another program replaced, renamed aside with another file
+    /// written at its name, refuses its staged delete with a delete's 409
+    /// `path_changed`, whether replaced at the delete's stage on the lane or
+    /// at its gap before it stages. Each leaves the new file at the name and
+    /// the old one where it was put, no trash entry, the page of the
+    /// document at the name told nothing and taking its next push, nothing
+    /// held and the slot free. Replaced at the stage, the publication's look
+    /// refuses before the file takes its hidden name, the stage's folder left
+    /// for the next reservation; replaced at the gap, the staging refuses
+    /// before it is staged, and no stage is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_replaced_before_its_publication_refuses_its_staged_delete() {
+        use chan_workspace::removal_hooks::{at, Step};
+        use std::sync::atomic::Ordering;
+        let swap = |workspace: &chan_workspace::Workspace| {
+            let root = workspace.root().to_path_buf();
+            move || {
+                std::fs::rename(root.join("a.md"), root.join("aside.md")).unwrap();
+                std::fs::write(root.join("a.md"), "new\n").unwrap();
+            }
+        };
+        let left = |workspace: &chan_workspace::Workspace| {
+            (
+                std::fs::read_to_string(workspace.root().join("a.md")).ok(),
+                std::fs::read_to_string(workspace.root().join("aside.md")).ok(),
+                trash_entries(workspace),
+            )
+        };
+        let at_stage = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "old\n").unwrap();
+            let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+            let (tombstoned, _tombstoned) = step_reached(&workspace, "a.md", Step::Tombstoned);
+            let _swapping = at(
+                &workspace.root().join("a.md"),
+                Step::Staged,
+                swap(&workspace),
+            );
+            let answer =
+                super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+            (
+                answer,
+                left(&workspace),
+                (
+                    heard_removed(&mut frames),
+                    push_at_end(&page, &workspace, "Z").await,
+                ),
+                (held_by_gate(&fx.state), slot_freed(&fx).await),
+                // The stage's folder the refusal leaves is not read.
+                (tombstoned.load(Ordering::SeqCst), None),
+            )
+        };
+        let at_gap = {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "old\n").unwrap();
+            let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+            let (staged, _staged) = step_reached(&workspace, "a.md", Step::Staged);
+            let (deleting, release) = staged_delete_at_gap(&fx.state, "a.md").await;
+            swap(&workspace)();
+            assert!(release.send(()).is_ok(), "the delete waits at its gap");
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+                .await
+                .expect("the delete is answered once its gap lets go")
+                .unwrap();
+            (
+                answer,
+                left(&workspace),
+                (
+                    heard_removed(&mut frames),
+                    push_at_end(&page, &workspace, "Z").await,
+                ),
+                (held_by_gate(&fx.state), slot_freed(&fx).await),
+                (staged.load(Ordering::SeqCst), Some(stages(&workspace))),
+            )
+        };
+        let refused = |reached| {
+            (
+                delete_changed("a.md"),
+                (
+                    Some("new\n".to_string()),
+                    Some("old\n".to_string()),
+                    Vec::<String>::new(),
+                ),
+                (false, "Ok(())".to_string()),
+                ((0, true, true), true),
+                reached,
+            )
+        };
+        assert_eq!(
+            (at_stage, at_gap),
+            (
+                refused((false, None)),
+                refused((false, Some(Vec::<String>::new())))
+            ),
+            "(replaced at the stage, at the gap): ((the answer), (the file at the name, the file \
+             put aside, the trash's entries), (the page heard `removed`, its next push), (what \
+             the gate holds, the slot free), at the stage: the file's rename to its hidden name \
+             reached, at the gap: (the stage reached, the stages))"
+        );
+    }
+
+    /// A file renamed over by another program under its staged removal, and
+    /// whose name a third file took meanwhile, is kept beside its name: the
+    /// removal took the second file to its hidden name, found it is not the
+    /// file staged and put it back beside the third, at the first free name.
+    /// The answer is the kept-beside one of a delete, 409 `path_changed`
+    /// naming where; that name holds the second file and the path the third;
+    /// no trash entry; the clean live document at the path is settled as
+    /// removed, its page told so; the check never runs; nothing is held and
+    /// the slot is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_replaced_under_its_staged_removal_is_kept_beside_its_name() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (fx, _forced) = staged_app();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "first\n").unwrap();
+        backdate(workspace.root(), "a.md");
+        let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+        let name = workspace.root().join("a.md");
+        let _replaced = at(&name, Step::Checked, {
+            let (name, beside) = (name.clone(), workspace.root().join("a.md.second"));
+            move || {
+                std::fs::write(&beside, "second\n").unwrap();
+                std::fs::rename(&beside, &name).unwrap();
+            }
+        });
+        let _taken = at(&name, Step::Tombstoned, {
+            let name = name.clone();
+            move || std::fs::write(&name, "third\n").unwrap()
+        });
+        let (verifying, _verifying) = step_reached(&workspace, "a.md", Step::Verifying);
+        let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        assert_eq!(
+            (
+                status,
+                body,
+                std::fs::read_to_string(&name).ok(),
+                std::fs::read_to_string(workspace.root().join("a copy.md")).ok(),
+                trash_entries(&workspace),
+                (page.session().is_removed(), removals(&mut frames)),
+                verifying.load(std::sync::atomic::Ordering::SeqCst),
+                (held_by_gate(&fx.state), slot_freed(&fx).await),
+            ),
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "a.md was not deleted (it changed on disk after the delete was \
+                              prepared); what was there is kept as a copy.md, since another \
+                              entry took its name",
+                    "code": "path_changed",
+                    "paths": ["a.md"],
+                    "kept_as": "a copy.md",
+                }),
+                Some("third\n".to_string()),
+                Some("second\n".to_string()),
+                Vec::<String>::new(),
+                (true, 1),
+                false,
+                ((0, true, true), true),
+            ),
+            "(the answer, its body, the file at the name, the file kept beside it, the trash's \
+             entries, (the document removed, its page's removals), the check reached, (what the \
+             gate holds, the slot free))"
+        );
+    }
+
+    /// A file written after its staged copy was published, under its hidden
+    /// name, is copied again once and deleted: 204, its copy again reached
+    /// once, the trash listing the file once with no intent left, restoring
+    /// it with what was written, and nothing left under a hidden name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_written_after_its_copy_is_copied_again_once_and_deleted() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (fx, _forced) = staged_app();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        backdate(workspace.root(), "a.md");
+        let _written = at(
+            &workspace.root().join("a.md"),
+            Step::MetaPublished,
+            append_under_hidden(&workspace, "two\n"),
+        );
+        let (recopied, _recopied) = step_reached(&workspace, "a.md", Step::Recopying);
+        let (status, body) = http(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        assert_eq!(
+            (
+                status,
+                recopied.load(std::sync::atomic::Ordering::SeqCst),
+                listed_in_trash(&workspace),
+                trash_marks(&workspace),
+                hidden_names(&workspace),
+                restored(&workspace, "a.md"),
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                true,
+                vec!["a.md".to_string()],
+                vec![(false, false)],
+                Vec::<String>::new(),
+                Some("one\ntwo\n".to_string()),
+            ),
+            "(the answer, the copy again reached, the trash's listing, per entry (an intent, a \
+             marker), the hidden names, the file restored): {body}"
+        );
+    }
+
+    /// A file that changes again while it is copied again is kept, and the
+    /// delete says where: 200 with `kept_as` the first free name beside it
+    /// and nothing else in the body; that name holds the file with both
+    /// writes; nothing is at the path or under a hidden name; the trash lists
+    /// the file once with no intent left and restores it as it was when the
+    /// delete began; the clean live document at the path is removed and its
+    /// page told so; nothing is held and the slot is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_changes_again_as_it_is_copied_again_is_kept_and_named() {
+        use chan_workspace::removal_hooks::{at, Step};
+        let (fx, _forced) = staged_app();
+        let workspace = fx.state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        backdate(workspace.root(), "a.md");
+        let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+        let _written = at(
+            &workspace.root().join("a.md"),
+            Step::MetaPublished,
+            append_under_hidden(&workspace, "two\n"),
+        );
+        let _again = at(
+            &workspace.root().join("a.md"),
+            Step::Recopying,
+            append_under_hidden(&workspace, "three\n"),
+        );
+        let (status, retry, body) =
+            super::doc_divert_tests::answered(&fx.state, "DELETE", "/api/fs/a.md", "").await;
+        let kept = (
+            std::fs::read_to_string(workspace.root().join("a copy.md")).ok(),
+            workspace.root().join("a.md").exists(),
+            hidden_names(&workspace),
+        );
+        let trash = (
+            listed_in_trash(&workspace),
+            trash_marks(&workspace),
+            restored(&workspace, "a.md"),
+        );
+        assert_eq!(
+            (
+                (status, retry, body),
+                kept,
+                trash,
+                (page.session().is_removed(), removals(&mut frames)),
+                (held_by_gate(&fx.state), slot_freed(&fx).await),
+            ),
+            (
+                (StatusCode::OK, None, json!({"kept_as": "a copy.md"})),
+                (
+                    Some("one\ntwo\nthree\n".to_string()),
+                    false,
+                    Vec::<String>::new()
+                ),
+                (
+                    vec!["a.md".to_string()],
+                    vec![(false, false)],
+                    Some("one\n".to_string())
+                ),
+                (true, 1),
+                ((0, true, true), true),
+            ),
+            "((the status, its Retry-After, its body), (the file kept beside, a file at the path, \
+             the hidden names), (the trash's listing, per entry (an intent, a marker), the file \
+             restored), (the document removed, its page's removals), (what the gate holds, the \
+             slot free))"
+        );
+    }
+
+    /// A busy gate once a staged removal is issued is never the delete's
+    /// answer. With the file's key held from the check on, the cleanup's
+    /// first batch is busy at three re-entries and the delete answers 200
+    /// with `kept_as` null and no `Retry-After`, three waits from that
+    /// batch's first re-entry and not before: nothing at the path, the file
+    /// under its hidden name with its bytes, its trash entry holding the
+    /// copy and its intent and so unlisted, the document removed and its
+    /// page told so, no fence and no key but the test's. With the key let go
+    /// five milliseconds into the second admission, the delete answers 204,
+    /// nothing under a hidden name and the entry listed with no intent.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_gate_after_a_staged_removal_is_issued_is_never_the_answer() {
+        use super::workspace_upload_ordering_tests::until_yielding;
+        use crate::path_gate::ADMISSION_WAIT;
+        use chan_workspace::removal_hooks::Step;
+        {
+            let (fx, _forced) = staged_app();
+            let state = &fx.state;
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let (page, mut frames, _) = attach_page(state, "a.md", "w-page").await;
+            let verifying = RemovalHold::new(&workspace, "a.md", Step::Verifying);
+            let deleting = start_delete(state, "a.md");
+            assert!(verifying.reached().await, "the delete reaches its check");
+            let hidden = hidden_name(&workspace);
+            let key = state.gate.test_hold_key("a.md").await;
+            let start = tokio::time::Instant::now();
+            verifying.release();
+            until_yielding(
+                "the cleanup's first re-entry waits for the held key",
+                || state.gate.test_users("a.md") == 2,
+            )
+            .await;
+            tokio::time::sleep_until(
+                start + ADMISSION_WAIT * 3 - std::time::Duration::from_millis(1),
+            )
+            .await;
+            let early = deleting.is_finished();
+            tokio::time::sleep_until(start + ADMISSION_WAIT * 3).await;
+            let answer = delete_answer(deleting).await;
+            let waited = start.elapsed();
+            let entry = workspace
+                .paths()
+                .trash
+                .join(hidden.trim_start_matches(".chan-trash-del-"));
+            assert_eq!(
+                (
+                    (answer, early, waited),
+                    workspace.root().join("a.md").exists(),
+                    std::fs::read_to_string(workspace.root().join(&hidden)).ok(),
+                    (
+                        entry.join("payload").exists(),
+                        entry.join("delete-intent.json").exists(),
+                        listed_in_trash(&workspace),
+                    ),
+                    (page.session().is_removed(), heard_removed(&mut frames)),
+                    (
+                        state.gate.fences().is_empty(),
+                        state.gate.test_keys_in_use(),
+                        state.gate.test_users("a.md"),
+                    ),
+                ),
+                (
+                    (
+                        (StatusCode::OK, None, json!({"kept_as": null})),
+                        false,
+                        ADMISSION_WAIT * 3
+                    ),
+                    false,
+                    Some("one\n".to_string()),
+                    (true, true, Vec::<String>::new()),
+                    (true, true),
+                    (true, 1, 1),
+                ),
+                "with the file's key held: ((the answer, answered before the third wait ended, \
+                 the wait from the first re-entry), a file at the path, the file under its \
+                 hidden name, (the entry's copy, its intent, the trash's listing), (the document \
+                 removed, its page heard `removed`), (no fence, the keys in use, the users of \
+                 the file's key))"
+            );
+            drop(key);
+        }
+        {
+            let (fx, _forced) = staged_app();
+            let state = &fx.state;
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let verifying = RemovalHold::new(&workspace, "a.md", Step::Verifying);
+            let deleting = start_delete(state, "a.md");
+            assert!(verifying.reached().await, "the delete reaches its check");
+            let key = state.gate.test_hold_key("a.md").await;
+            let start = tokio::time::Instant::now();
+            verifying.release();
+            until_yielding(
+                "the cleanup's first re-entry waits for the held key",
+                || state.gate.test_users("a.md") == 2,
+            )
+            .await;
+            tokio::time::sleep_until(start + ADMISSION_WAIT + std::time::Duration::from_millis(5))
+                .await;
+            drop(key);
+            let (status, _, body) = delete_answer(deleting).await;
+            assert_eq!(
+                (
+                    status,
+                    hidden_names(&workspace),
+                    listed_in_trash(&workspace),
+                    trash_marks(&workspace),
+                ),
+                (
+                    StatusCode::NO_CONTENT,
+                    Vec::<String>::new(),
+                    vec!["a.md".to_string()],
+                    vec![(false, false)],
+                ),
+                "with the key let go in the second admission: (the status, the hidden names, \
+                 the trash's listing, per entry (an intent, a marker)): {body}"
+            );
+        }
+    }
+
+    /// A transfer lane that shuts down ends a staged delete by where it is.
+    /// At its gap, before its stage: 503 `delete did not complete` with no
+    /// code and no `Retry-After`, the file in place, the page told nothing
+    /// and taking its next push, nothing held. Once its removal is issued,
+    /// held in its publication's job: 200 with `kept_as` null, nothing at the
+    /// path, the document removed and its page told so, the check never run,
+    /// the file under its hidden name and its entry keeping its intent,
+    /// nothing held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_that_shuts_down_ends_a_staged_delete_by_where_it_is() {
+        use chan_workspace::removal_hooks::Step;
+        let at_gap = {
+            let (mut fx, _forced) = staged_app();
+            let state = Arc::clone(&fx.state);
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
+            let (deleting, release) = staged_delete_at_gap(&state, "a.md").await;
+            let dropping = shut_lane_down(&mut fx).await;
+            assert!(release.send(()).is_ok(), "the delete waits at its gap");
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+                .await
+                .expect("the delete is answered once its gap lets go")
+                .unwrap();
+            dropping.join().unwrap();
+            (
+                answer,
+                workspace.root().join("a.md").exists(),
+                (
+                    heard_removed(&mut frames),
+                    push_at_end(&page, &workspace, "Z").await,
+                ),
+                held_by_gate(&state),
+            )
+        };
+        let issued = {
+            let (mut fx, _forced) = staged_app();
+            let state = Arc::clone(&fx.state);
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("a.md", "one\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
+            let published = RemovalHold::new(&workspace, "a.md", Step::MetaPublished);
+            let (verifying, _verifying) = step_reached(&workspace, "a.md", Step::Verifying);
+            let deleting = start_delete(&state, "a.md");
+            let reached = published.entered();
+            let hidden = hidden_name(&workspace);
+            let dropping = shut_lane_down(&mut fx).await;
+            published.release();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+                .await
+                .expect("the delete is answered once let go")
+                .unwrap();
+            dropping.join().unwrap();
+            let entry = workspace
+                .paths()
+                .trash
+                .join(hidden.trim_start_matches(".chan-trash-del-"));
+            (
+                reached,
+                answer,
+                workspace.root().join("a.md").exists(),
+                (page.session().is_removed(), heard_removed(&mut frames)),
+                verifying.load(std::sync::atomic::Ordering::SeqCst),
+                std::fs::read_to_string(workspace.root().join(&hidden)).ok(),
+                entry.join("delete-intent.json").exists(),
+                held_by_gate(&state),
+            )
+        };
+        assert_eq!(
+            (at_gap, issued),
+            (
+                (
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        None,
+                        json!({"error": "delete did not complete"}),
+                    ),
+                    true,
+                    (false, "Ok(())".to_string()),
+                    (0, true, true),
+                ),
+                (
+                    true,
+                    (StatusCode::OK, None, json!({"kept_as": null})),
+                    false,
+                    (true, true),
+                    false,
+                    Some("one\n".to_string()),
+                    true,
+                    (0, true, true),
+                ),
+            ),
+            "((shut down at the gap: the answer, the file there, (the page heard `removed`, its \
+             next push), what the gate holds), (shut down once issued: the publication reached, \
+             the answer, a file at the path, (the document removed, its page heard `removed`), \
+             the check reached, the file under its hidden name, its entry's intent, what the \
+             gate holds))"
+        );
+    }
+
+    /// A staged delete whose request is dropped runs to its end: dropped at
+    /// its gap and dropped at its check on the lane, each deletes the file,
+    /// nothing left at the path or under a hidden name, the trash listing it
+    /// once with no intent left, the document removed and its page told so,
+    /// nothing held and the slot free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_delete_whose_request_is_dropped_runs_to_its_end() {
+        use chan_workspace::removal_hooks::Step;
+        let mut seen = Vec::new();
+        for dropped_at in ["the gap", "the check"] {
+            let (fx, _forced) = staged_app();
+            let workspace = fx.state.try_workspace().unwrap();
+            workspace.write_text("a.md", "a\n").unwrap();
+            backdate(workspace.root(), "a.md");
+            let (page, mut frames, _) = attach_page(&fx.state, "a.md", "w-page").await;
+            if dropped_at == "the gap" {
+                let (deleting, release) = staged_delete_at_gap(&fx.state, "a.md").await;
+                drop_delete(&deleting).await;
+                assert!(release.send(()).is_ok(), "the delete waits at its gap");
+            } else {
+                let verifying = RemovalHold::new(&workspace, "a.md", Step::Verifying);
+                let deleting = start_delete(&fx.state, "a.md");
+                assert!(verifying.entered(), "the delete reaches its check");
+                drop_delete(&deleting).await;
+                verifying.release();
+            }
+            let ended =
+                within_ten_seconds(|| fx.state.gate.fences().is_empty() && lane_of(&fx) == (0, 0))
+                    .await;
+            seen.push((
+                dropped_at,
+                ended,
+                workspace.root().join("a.md").exists(),
+                hidden_names(&workspace),
+                listed_in_trash(&workspace),
+                trash_marks(&workspace),
+                (page.session().is_removed(), heard_removed(&mut frames)),
+                held_by_gate(&fx.state),
+            ));
+        }
+        assert_eq!(
+            seen,
+            ["the gap", "the check"]
+                .map(|dropped_at| (
+                    dropped_at,
+                    true,
+                    false,
+                    Vec::<String>::new(),
+                    vec!["a.md".to_string()],
+                    vec![(false, false)],
+                    (true, true),
+                    (0, true, true),
+                ))
+                .to_vec(),
+            "(dropped at, the delete ended with its fences and its slot gone, a file at the path, \
+             the hidden names, the trash's listing, per entry (an intent, a marker), (the \
+             document removed, its page heard `removed`), what the gate holds)"
         );
     }
 

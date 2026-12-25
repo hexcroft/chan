@@ -279,8 +279,9 @@ struct SceneState {
     /// back where the rename failed, as a document session's `move_state`
     /// does. A delete holds it by the same flag alone, from its hold of the
     /// session ([`SceneRegistry::hold_delete`]), or, for a folder on the
-    /// trash's device, from its flags before its removal, to its settle or its
-    /// drop. A push meanwhile is refused `moving`, not `removed`. Only the
+    /// trash's device and a file on another device, from its flags before its
+    /// removal, to its settle or its drop. A push meanwhile is refused
+    /// `moving`, not `removed`. Only the
     /// token that set the hold takes it back ([`Leaving`]).
     move_state: Option<MoveState>,
     /// The owner given to the last hold of the session, a move's or a
@@ -300,7 +301,8 @@ struct SceneState {
 /// set it ([`Leaving`]), whose `owner` it names.
 #[derive(Debug)]
 enum MoveState {
-    /// A move or a folder's delete prepared the session
+    /// A move, a folder's delete or a file's on another device prepared the
+    /// session
     /// ([`SceneRegistry::prepare_for_move`]), or a delete holds it
     /// ([`SceneRegistry::hold_delete`]): a push is refused `moving`, and
     /// nothing else of the session differs.
@@ -3293,9 +3295,10 @@ impl SceneRegistry {
     /// holds is [`Refused::Busy`], its hold left as it is. Nothing but the
     /// token outlives the answer. A delete's hold of the session sets this
     /// same flag ([`Self::hold_delete`]), and the delete of a folder on the
-    /// trash's device flags each drawing under the folder by this
-    /// preparation, before its removal, for its hold of them once the folder
-    /// has gone ([`Self::hold_flagged`]).
+    /// trash's device flags each drawing under the folder, and the delete of
+    /// a file on another device each drawing at the file, by this
+    /// preparation, before its removal, for its hold of them once the file
+    /// or the folder has gone ([`Self::hold_flagged`]).
     ///
     /// Under `held`, the move's lease, which must cover `path`
     /// ([`Self::covering`]): one that does not is [`Refused::Failed`], before
@@ -3359,9 +3362,9 @@ impl SceneRegistry {
     /// of `held`. The answer is the hold [`Self::hold_delete`] answers in
     /// every respect: dropped unsettled it takes every flag back and lets
     /// every io lock go, and [`DeleteHold::retire_removed`] settles it. So a
-    /// folder's delete keeps each drawing's flag from before its removal to
-    /// the settle, the flag going only once the session's state says where
-    /// its file went.
+    /// folder's delete, or a file's on another device, keeps each drawing's
+    /// flag from before its removal to the settle, the flag going only once
+    /// the session's state says where its file went.
     ///
     /// A token whose path `held` does not cover is the error, before any io
     /// lock is taken, with every token dropped and so every flag taken back.
@@ -3816,8 +3819,9 @@ pub(crate) struct MoveIo {
 /// its drop take the state lock alone and send on unbounded channels, so
 /// either may run on any thread, a runtime's or not. A delete's hold of a
 /// drawing is such a token too, its flag never turned into a mark, beside
-/// the drawing's io lock ([`DeleteHold`]), and so is a folder's delete's flag
-/// from before its removal ([`SceneRegistry::hold_flagged`]).
+/// the drawing's io lock ([`DeleteHold`]), and so is the flag of a folder's
+/// delete, or of a file's on another device, from before its removal
+/// ([`SceneRegistry::hold_flagged`]).
 ///
 /// Dropped unsettled (a move refused, a move's job that never ran, or
 /// panicked), it takes its hold back: the session is as it was, and the
