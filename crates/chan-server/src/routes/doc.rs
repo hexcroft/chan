@@ -4910,9 +4910,15 @@ pub(crate) mod tests {
             let push =
                 format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#);
 
-            let held = crate::routes::files::move_rename_hold::hold(workspace.root(), "a.md");
+            let (at, release) = crate::routes::files::move_gap_hold::hold(workspace.root(), "a.md");
             let moving = tokio::spawn(post_move(state.clone(), "a.md", "b.md"));
-            assert!(held.entered(), "fixture: the move reaches its seam");
+            assert!(
+                matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), at).await,
+                    Ok(Ok(()))
+                ),
+                "fixture: the move reaches its seam"
+            );
             // An occupied destination at preflight refuses the move before
             // the source is marked. Race the exclusive rename itself.
             if rename_fails {
@@ -4929,7 +4935,7 @@ pub(crate) mod tests {
             let waited = path_lock_users_reach(&state, "a.md", 2).await;
             let answered_while_held =
                 text_within(&mut redial, std::time::Duration::from_millis(200)).await;
-            assert!(held.release_and_end(), "fixture: the move lets go");
+            assert!(release.send(()).is_ok(), "fixture: the move lets go");
             let moved = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
                 .await
                 .expect("the move is answered once its seam lets go")

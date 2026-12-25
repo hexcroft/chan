@@ -2030,10 +2030,16 @@ mod tests {
             assert_eq!(next_frame(&mut board).await["type"], "hello");
             assert_eq!(next_frame(&mut board).await["type"], "snapshot");
 
-            let held =
-                crate::routes::files::move_rename_hold::hold(workspace.root(), "b.excalidraw");
+            let (at, release) =
+                crate::routes::files::move_gap_hold::hold(workspace.root(), "b.excalidraw");
             let moving = tokio::spawn(post_move(state.clone(), "b.excalidraw", "c.excalidraw"));
-            assert!(held.entered(), "fixture: the move reaches its seam");
+            assert!(
+                matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), at).await,
+                    Ok(Ok(()))
+                ),
+                "fixture: the move reaches its seam"
+            );
             // A collision at preflight would leave the board free to edit.
             // Occupy the destination while the move holds the source.
             if rename_fails {
@@ -2054,7 +2060,7 @@ mod tests {
             let waited = path_lock_users_reach(&state, "b.excalidraw", 2).await;
             let answered_while_held =
                 text_within(&mut redial, std::time::Duration::from_millis(200)).await;
-            assert!(held.release_and_end(), "fixture: the move lets go");
+            assert!(release.send(()).is_ok(), "fixture: the move lets go");
             let moved = tokio::time::timeout(std::time::Duration::from_secs(10), moving)
                 .await
                 .expect("the move is answered once its seam lets go")

@@ -3389,12 +3389,124 @@ pub(super) mod judged_again_hold {
     }
 }
 
-/// Runs a test's step inside a move's rename job, once the move's seal is
-/// done ([`seal_move`]) and before its first rename, and again for a source
-/// once its rename answered, so the test can act while the move holds those
-/// paths.
+/// Holds a move at its gap, on the route's task once its seal is done
+/// ([`seal_move`]) and both ends of every item are noted
+/// ([`note_move_ends`]), before its rename job is spawned: once per item, in
+/// request order, keyed by the item's source. The move holds there all it
+/// took from its admission on (the tree shared, its keys, its claim's fences,
+/// each session's token and each marked session's io lock) and no thread. It
+/// says it is there and waits for its release: a release end the test
+/// dropped lets it go, while a first end the test dropped leaves it waiting.
 #[cfg(test)]
-pub(super) mod move_rename_hold {
+pub(super) mod move_gap_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use tokio::sync::oneshot;
+
+    use crate::doc_sessions::RecordGate;
+
+    type Key = (PathBuf, String);
+
+    static GATES: LazyLock<Mutex<HashMap<Key, RecordGate>>> = LazyLock::new(Default::default);
+
+    /// Hold the next move of `rel` under `root` at its gap, a transfer's
+    /// included: the first end says the move is there, the second lets it
+    /// go.
+    pub(crate) fn hold(root: &Path, rel: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, at) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                super::hold_key(root, rel),
+                RecordGate {
+                    entered,
+                    release: released,
+                },
+            );
+        (at, release)
+    }
+
+    pub(super) async fn run(root: &Path, rel: &str) {
+        // Taken out in a statement of its own: the map's lock is gone
+        // before the wait.
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
+/// Holds a move at its settle, on the route's task in [`finish_move`] where
+/// its rename job returned and the editors' freeze did not refuse it: once
+/// per item whose rename answered true or false, in request order, keyed by
+/// the item's source, before the notes of the items not renamed are
+/// withdrawn and before [`MoveHold::settle`]. The move holds there what it
+/// held at its gap, and no thread: its renames are done and, where one
+/// answered true, recorded, and no session is settled yet. It says it is
+/// there and waits for its release: a release end the test dropped lets it
+/// go, while a first end the test dropped leaves it waiting.
+#[cfg(test)]
+pub(super) mod move_settle_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    use tokio::sync::oneshot;
+
+    use crate::doc_sessions::RecordGate;
+
+    type Key = (PathBuf, String);
+
+    static GATES: LazyLock<Mutex<HashMap<Key, RecordGate>>> = LazyLock::new(Default::default);
+
+    /// Hold the next move of `rel` under `root` at its settle, a
+    /// transfer's included: the first end says the move is there, the
+    /// second lets it go.
+    pub(crate) fn hold(root: &Path, rel: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, at) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                super::hold_key(root, rel),
+                RecordGate {
+                    entered,
+                    release: released,
+                },
+            );
+        (at, release)
+    }
+
+    pub(super) async fn run(root: &Path, rel: &str) {
+        // Taken out in a statement of its own: the map's lock is gone
+        // before the wait.
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
+/// Runs a test's step inside a move's rename job, on the blocking pool with
+/// everything the move holds, once a source's rename answered true or false
+/// and before the next rename and the record ([`MoveHold::rename_planned`]):
+/// for a fault inside the job, a step that panics there, or a look taken
+/// there. No move waits here for the test.
+#[cfg(test)]
+pub(super) mod move_renamed_step {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -3405,27 +3517,12 @@ pub(super) mod move_rename_hold {
     static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
 
     /// Run `step` in the next move of `rel` under `root`, a transfer's
-    /// included.
+    /// included, once the rename of `rel` answered.
     pub(crate) fn set(root: &Path, rel: &str, step: Step) {
         STEPS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(super::hold_key(root, rel), step);
-    }
-
-    /// Hold the next move of `rel` under `root` at the seam: the answer says
-    /// when the move is there and lets it go.
-    pub(crate) fn hold(root: &Path, rel: &str) -> crate::doc_sessions::HeldWrite {
-        let (held, gate) = crate::doc_sessions::HeldWrite::new();
-        set(
-            root,
-            rel,
-            Box::new(move || {
-                gate.hold();
-                gate.landed();
-            }),
-        );
-        held
     }
 
     pub(super) fn run(root: &Path, rel: &str) {
@@ -12955,32 +13052,27 @@ impl MoveRenames {
 
 impl MoveHold {
     /// The renames of a move's rename job, on the blocking pool under the
-    /// move's lease, in this order: the test seam `move_rename_hold` once per
-    /// plan; the look at the editors' freeze, where a close under way renames
-    /// nothing, takes back the folders the move made and answers none; then
-    /// each plan's rename in request order
+    /// move's lease, in this order: the look at the editors' freeze, where a
+    /// close under way renames nothing, takes back the folders the move made
+    /// and answers none; then each plan's rename in request order
     /// ([`chan_workspace::Workspace::rename_planned`]), ending at the first
     /// one refused. After a rename that answered true, `renamed` is told of
     /// its plan and, where the plan found the destination absent, every key
     /// of the admission at or under that source goes into `gone`: the source's
     /// name is vacated, even where a later look sees a file another program
     /// made there, while a rename onto another name of the source leaves it
-    /// reachable. After a rename that answered true or false the seam runs
-    /// again for that source. Then the renames that answered true, and only
-    /// those, are recorded once in the order renamed
-    /// ([`chan_workspace::Workspace::record_renames`]), whose answer is their
-    /// link rewrite; where none did, the folders the move made are taken
-    /// back. It walks no tree and reads no note.
+    /// reachable. After a rename that answered true or false, a test build
+    /// runs the step a test set for that source (`move_renamed_step`). Then
+    /// the renames that answered true, and only those, are recorded once in
+    /// the order renamed ([`chan_workspace::Workspace::record_renames`]),
+    /// whose answer is their link rewrite; where none did, the folders the
+    /// move made are taken back. It walks no tree and reads no note.
     fn rename_planned(
         &mut self,
         state: &AppState,
         workspace: &chan_workspace::Workspace,
         mut renamed: impl FnMut(&chan_workspace::RenamePlan),
     ) -> Option<MoveRenames> {
-        #[cfg(test)]
-        for plan in &self.plans {
-            move_rename_hold::run(workspace.root(), plan.from_path());
-        }
         // A move that renames nothing takes back the folders it made.
         if editors_closing(state) {
             self.take_back_folders(workspace);
@@ -12999,10 +13091,10 @@ impl MoveHold {
                     }
                 }
             }
-            // A test holding the seam can arm a second step here.
+            // A test's step for this source runs here, inside the job.
             #[cfg(test)]
             if answer.is_ok() {
-                move_rename_hold::run(workspace.root(), plan.from_path());
+                move_renamed_step::run(workspace.root(), plan.from_path());
             }
             let refused = answer.is_err();
             answers.push(answer);
@@ -13546,6 +13638,14 @@ async fn finish_move(
             return Err(failed.into_response());
         }
     };
+    #[cfg(test)]
+    if let Some(renames) = &renames {
+        for (plan, answer) in hold.plans.iter().zip(&renames.answers) {
+            if answer.is_ok() {
+                move_settle_hold::run(workspace.root(), plan.from_path()).await;
+            }
+        }
+    }
     withdraw_unmoved_notes(
         &state.self_writes,
         notes,
@@ -13690,6 +13790,10 @@ pub async fn api_move(
             return refusal;
         }
         let notes = note_move_ends(&state.self_writes, &items, window.window());
+        #[cfg(test)]
+        for item in &items {
+            move_gap_hold::run(workspace.root(), &item.from).await;
+        }
         let moved = run_blocking("move", {
             let workspace = Arc::clone(&workspace);
             let state = Arc::clone(&state);
@@ -13864,6 +13968,10 @@ pub async fn api_fs_transfer(
                     return refusal;
                 }
                 let notes = note_move_ends(&state.self_writes, &plan.items, source_w.as_deref());
+                #[cfg(test)]
+                for item in &plan.items {
+                    move_gap_hold::run(workspace.root(), &item.from).await;
+                }
                 let moved = run_blocking("transfer", {
                     let state = Arc::clone(&state);
                     let workspace = Arc::clone(&workspace);
@@ -24618,17 +24726,13 @@ mod text_safety_tests {
             state.doc_sessions.load_recoveries(&workspace).await;
             let (old, _frames, before) = attach_page(&state, "from/live.md", "old").await;
             assert_eq!(before["version"], 7);
-            let (moving, held) = held_at_rename(&state, "from", uri, body.into()).await;
-            let writer = Arc::clone(&workspace);
-            super::move_rename_hold::set(
-                workspace.root(),
-                "from",
-                Box::new(move || {
-                    writer.write_text("from/live.md", "same").unwrap();
-                    writer.write_text("from/sub/cold.md", "same").unwrap();
-                }),
-            );
-            let (status, answer) = release_move(moving, held).await;
+            let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "from");
+            let (mut moving, held) = held_at_rename(&state, "from", uri, body.into()).await;
+            assert!(held.send(()).is_ok(), "{uri}: the move waits at its gap");
+            at_move_seam("settle", "from", at_settle, &mut moving).await;
+            workspace.write_text("from/live.md", "same").unwrap();
+            workspace.write_text("from/sub/cold.md", "same").unwrap();
+            let (status, answer) = release_move(moving, settle).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
             assert!(old.session().is_removed());
             assert_eq!(live(), None);
@@ -24751,7 +24855,7 @@ mod text_safety_tests {
         assert_eq!(docs.gate().test_users("from/sub/a.md"), 1);
         let mut sibling = std::pin::pin!(docs.http_read("together/new.md"));
         assert!(futures::poll!(&mut sibling).is_ready());
-        assert!(held.release_and_end());
+        assert!(held.send(()).is_ok());
         let _read = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
             .await
             .expect("the move released the destination prefix");
@@ -25051,14 +25155,18 @@ mod text_safety_tests {
         );
     }
 
-    /// A move of `from` to `to` held at its seam, once it has written the
-    /// sessions it takes and before its rename: the move's task, and the
-    /// seam's hold, which the move has reached.
+    /// A move of `from` to `to` held at its gap seam
+    /// ([`super::move_gap_hold`]), once it has written the sessions it takes
+    /// and its seal is done, and before its rename job: the move's task, and
+    /// the seam's release, the move being there.
     async fn held_move(
         state: &Arc<AppState>,
         from: &str,
         to: &str,
-    ) -> (tokio::task::JoinHandle<(StatusCode, Value)>, HeldWrite) {
+    ) -> (
+        tokio::task::JoinHandle<(StatusCode, Value)>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         held_at_rename(
             state,
             from,
@@ -25068,42 +25176,109 @@ mod text_safety_tests {
         .await
     }
 
-    /// The request `body` to `uri`, a move of `from`, held at its seam as
-    /// [`held_move`] is.
+    /// The request `body` to `uri`, a move of `from`, held at its gap seam
+    /// as [`held_move`] is.
     async fn held_at_rename(
         state: &Arc<AppState>,
         from: &str,
         uri: &'static str,
         body: String,
-    ) -> (tokio::task::JoinHandle<(StatusCode, Value)>, HeldWrite) {
+    ) -> (
+        tokio::task::JoinHandle<(StatusCode, Value)>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let workspace = state.try_workspace().unwrap();
-        let (held, gate) = HeldWrite::new();
-        super::move_rename_hold::set(
-            workspace.root(),
-            from,
-            Box::new(move || {
-                gate.hold();
-                gate.landed();
-            }),
-        );
-        let moving = tokio::spawn({
+        let (at, release) = super::move_gap_hold::hold(workspace.root(), from);
+        let mut moving = tokio::spawn({
             let state = Arc::clone(state);
             async move { http(&state, "POST", uri, &body).await }
         });
-        assert!(held.entered(), "the move of {from} never reached its seam");
-        (moving, held)
+        at_move_seam("gap", from, at, &mut moving).await;
+        (moving, release)
     }
 
-    /// Let a [`held_move`] go: its answer.
+    /// Let a [`held_move`] go, or a move held at another seam whose release
+    /// is `release`: its answer.
     async fn release_move(
         moving: tokio::task::JoinHandle<(StatusCode, Value)>,
-        held: HeldWrite,
+        release: tokio::sync::oneshot::Sender<()>,
     ) -> (StatusCode, Value) {
-        assert!(held.release_and_end(), "the move's seam never let go");
+        assert!(release.send(()).is_ok(), "the move's seam never let go");
         tokio::time::timeout(std::time::Duration::from_secs(10), moving)
             .await
             .expect("the move is answered once its seam lets go")
             .unwrap()
+    }
+
+    /// Wait until the move of `from` that `moving` answers is at its `seam`
+    /// seam, whose first end is `at`, driving `moving` meanwhile, for ten
+    /// seconds of the test's clock at most (`tokio::time::timeout`: a paused
+    /// clock in a test that pauses it): a move answered first fails the test
+    /// with its answer at once.
+    async fn at_move_seam<F>(
+        seam: &str,
+        from: &str,
+        at: tokio::sync::oneshot::Receiver<()>,
+        moving: &mut F,
+    ) where
+        F: std::future::Future + Unpin,
+        F::Output: std::fmt::Debug,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                reached = at => reached
+                    .unwrap_or_else(|_| panic!("the move of {from} dropped its {seam} seam")),
+                answered = moving => panic!(
+                    "the move of {from} was answered before its {seam} seam: {answered:?}"
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the move of {from} never reached its {seam} seam"));
+    }
+
+    /// A test's step at a move's seam: the source the seam is keyed by, and
+    /// the step.
+    type SeamStep<'a> = (&'a str, Box<dyn FnOnce() + 'a>);
+
+    /// The step `step` at the seam of the source `from`.
+    fn seam_step<'a>(from: &'a str, step: impl FnOnce() + 'a) -> SeamStep<'a> {
+        (from, Box::new(step))
+    }
+
+    /// The answer to `request`, a move under `root` that the test holds at
+    /// its gap seam for each source of `at_gap` and then at its settle seam
+    /// ([`super::move_settle_hold`]) for each of `at_settle`, each in
+    /// request order, running each step there while the move waits and then
+    /// letting it go. A move answered before a seam fails the test.
+    async fn answered_with_steps<T: std::fmt::Debug>(
+        root: &std::path::Path,
+        request: impl std::future::Future<Output = T>,
+        at_gap: Vec<SeamStep<'_>>,
+        at_settle: Vec<SeamStep<'_>>,
+    ) -> T {
+        let held: Vec<_> = at_gap
+            .into_iter()
+            .map(|(from, step)| ("gap", from, super::move_gap_hold::hold(root, from), step))
+            .chain(at_settle.into_iter().map(|(from, step)| {
+                (
+                    "settle",
+                    from,
+                    super::move_settle_hold::hold(root, from),
+                    step,
+                )
+            }))
+            .collect();
+        let mut request = std::pin::pin!(request);
+        for (seam, from, (at, release), step) in held {
+            at_move_seam(seam, from, at, &mut request).await;
+            step();
+            assert!(
+                release.send(()).is_ok(),
+                "the move of {from} left its {seam} seam"
+            );
+        }
+        request.await
     }
 
     /// What the watcher reports of a rename of `from` to `to`.
@@ -25214,7 +25389,7 @@ mod text_safety_tests {
     }
 
     /// A move whose old path's folder is replaced by a regular file while
-    /// the move is held at its rename does not tell the old path's session
+    /// the move is held at its gap seam does not tell the old path's session
     /// its file is removed: the look at the old path fails, and a path the
     /// workspace cannot look at is taken to hold its file.
     #[cfg(unix)]
@@ -26417,7 +26592,7 @@ mod text_safety_tests {
     /// mkdir is not the move's: where the seal's plan then fails, the move
     /// takes back only the folder it made below it. A folder that gained an
     /// entry is kept, and the take-back stops there: another program writes
-    /// the destination's name at the rename's seam, the rename answers 409,
+    /// the destination's name at the move's gap seam, the rename answers 409,
     /// and both folders stay, holding that file. A transfer whose second
     /// item's source another program removes at the seam is refused 409
     /// `path_changed` at that item's rename, saying the item before it was
@@ -26458,21 +26633,21 @@ mod text_safety_tests {
             let workspace = state.try_workspace().unwrap();
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
-            super::move_rename_hold::set(
+            let (status, _, answer) = answered_with_steps(
                 &root,
-                "a.md",
-                Box::new({
+                answered(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+                ),
+                vec![seam_step("a.md", {
                     let at = root.join("new/sub/b.md");
                     move || {
                         let _ = std::fs::write(at, "theirs\n");
                     }
-                }),
-            );
-            let (status, _, answer) = answered(
-                &state,
-                "POST",
-                "/api/move",
-                r#"{"from":"a.md","to":"new/sub/b.md"}"#,
+                })],
+                Vec::new(),
             )
             .await;
             (
@@ -26491,19 +26666,19 @@ mod text_safety_tests {
             let root = workspace.root().to_path_buf();
             workspace.write_text("a.md", "a\n").unwrap();
             workspace.write_text("b.md", "b\n").unwrap();
-            super::move_rename_hold::set(
+            let (status, _, answer) = answered_with_steps(
                 &root,
-                "b.md",
-                Box::new({
+                answered(
+                    &state,
+                    "POST",
+                    "/api/fs/transfer",
+                    r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"new/sub"}"#,
+                ),
+                vec![seam_step("b.md", {
                     let at = root.join("b.md");
                     move || std::fs::remove_file(at).unwrap()
-                }),
-            );
-            let (status, _, answer) = answered(
-                &state,
-                "POST",
-                "/api/fs/transfer",
-                r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"new/sub"}"#,
+                })],
+                Vec::new(),
             )
             .await;
             (
@@ -26564,7 +26739,7 @@ mod text_safety_tests {
             "((the status, what new holds, what new/sub holds, (the keys in use, the tree free, \
              no fence)) with new made by another program, (the status, the error, new/sub/b.md, \
              a.md, what new holds, what new/sub holds, (the keys in use, the tree free, no \
-             fence)) with new/sub/b.md written at the rename's seam, (the status, the code, the \
+             fence)) with new/sub/b.md written at the move's gap seam, (the status, the code, the \
              paths, the error says nothing was moved, new/sub/a.md, what new holds, what new/sub \
              holds, (the keys in use, the tree free, no fence)) with a transfer's second item's \
              source removed at the seam): bodies {bodies:?}"
@@ -27172,15 +27347,9 @@ mod text_safety_tests {
                 let at = root.join("new/sub");
                 move || std::fs::write(at, "theirs\n").unwrap()
             });
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            super::move_rename_hold::set(
-                &root,
-                "a.md",
-                Box::new({
-                    let ran = Arc::clone(&ran);
-                    move || ran.store(true, Ordering::SeqCst)
-                }),
-            );
+            // The release end goes at once: a move that reaches its gap
+            // runs through it, and its first end tells it did.
+            let (mut at_gap, _) = super::move_gap_hold::hold(&root, "a.md");
             let (status, _, answer) = answered(
                 &state,
                 "POST",
@@ -27191,7 +27360,7 @@ mod text_safety_tests {
             (
                 status,
                 answer["error"].as_str().map(str::to_owned),
-                ran.load(Ordering::SeqCst),
+                at_gap.try_recv().is_ok(),
                 entries_in(&root.join("new")),
                 std::fs::read_to_string(root.join("new/sub")).ok(),
                 std::fs::read_to_string(root.join("a.md")).ok(),
@@ -27221,9 +27390,9 @@ mod text_safety_tests {
                 ),
             ),
             "((the status, the code, asked to make new, new made, (the keys in use, the tree \
-             free, no fence)) with a session in a conflict, (the status, the error, the rename's \
-             seam ran, what new holds, the file at new/sub, a.md, its page's next push, (the keys \
-             in use, the tree free, no fence)) with a file taking new/sub at its mkdir)"
+             free, no fence)) with a session in a conflict, (the status, the error, the move's \
+             gap seam ran, what new holds, the file at new/sub, a.md, its page's next push, (the \
+             keys in use, the tree free, no fence)) with a file taking new/sub at its mkdir)"
         );
     }
 
@@ -36174,10 +36343,15 @@ mod text_safety_tests {
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
         let seen = Arc::new(std::sync::Mutex::new(None));
-        super::move_rename_hold::set(
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "a.md",
-            Box::new({
+            http(
+                &state,
+                "POST",
+                "/api/move?w=win-1",
+                r#"{"from":"a.md","to":"shelf/a.md"}"#,
+            ),
+            vec![seam_step("a.md", {
                 let (state, workspace, seen) = (
                     Arc::clone(&state),
                     Arc::clone(&workspace),
@@ -36191,13 +36365,8 @@ mod text_safety_tests {
                         recorded_renames(&workspace),
                     ));
                 }
-            }),
-        );
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/move?w=win-1",
-            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+            })],
+            Vec::new(),
         )
         .await;
         let window = SelfWriteOrigin::Window("win-1".into());
@@ -36233,6 +36402,109 @@ mod text_safety_tests {
         );
     }
 
+    /// A move held on its own task at both of its seams. At its gap, once its
+    /// seal is done and before its rename job, the source holds the page's
+    /// confirmed edit, which the move's write put there, nothing is at the
+    /// destination and the rename log holds nothing; both ends are noted for
+    /// the window that asked, the page's next push is refused `moving`, and
+    /// the gate holds the move's two keys, the tree and the fence its claim
+    /// raised. At its settle seam, once its rename job returned, the file is
+    /// at its destination and the rename log maps the pair, while the page
+    /// has heard no `removed` and the note that links to the file still names
+    /// its old path; the gate holds what it held at the gap. Let go, the move
+    /// answers the pair, the page hears `removed`, the note names the new
+    /// path, and nothing is held.
+    #[tokio::test]
+    async fn a_move_held_on_its_task_is_unrenamed_at_its_gap_and_renamed_untold_at_its_settle() {
+        use crate::self_writes::SelfWriteOrigin;
+        let (_cfg, root, state) = noting_app();
+        let workspace = state.try_workspace().unwrap();
+        let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
+        workspace.write_text("index.md", "see [a](a.md)\n").unwrap();
+        workspace.index_file("index.md").unwrap();
+        workspace.create_dir("shelf").unwrap();
+        let (at_gap, gap) = super::move_gap_hold::hold(workspace.root(), "a.md");
+        let (at_settle, settle) = super::move_settle_hold::hold(workspace.root(), "a.md");
+        let mut moving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move?w=win-1",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                )
+                .await
+            }
+        });
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
+        at_move_seam("gap", "a.md", at_gap, &mut moving).await;
+        let at_the_gap = (
+            [read("a.md"), read("shelf/a.md")],
+            [
+                state.self_writes.origin("a.md"),
+                state.self_writes.origin("shelf/a.md"),
+            ],
+            recorded_renames(&workspace),
+            push_at_end(&page, &workspace, "Z").await,
+            held_by_gate(&state),
+        );
+        assert!(gap.send(()).is_ok(), "the move waits at its gap");
+        at_move_seam("settle", "a.md", at_settle, &mut moving).await;
+        let at_the_settle = (
+            [read("a.md"), read("shelf/a.md"), read("index.md")],
+            recorded_renames(&workspace),
+            heard_removed(&mut frames),
+            held_by_gate(&state),
+        );
+        let (status, answer) = release_move(moving, settle).await;
+        let window = SelfWriteOrigin::Window("win-1".into());
+        assert_eq!(
+            (
+                at_the_gap,
+                at_the_settle,
+                status,
+                answer,
+                heard_removed(&mut frames),
+                read("index.md"),
+                held_by_gate(&state),
+            ),
+            (
+                (
+                    [Some("helloY".to_owned()), None],
+                    [window.clone(), window],
+                    None,
+                    "Err(Moving)".to_owned(),
+                    (2, false, false),
+                ),
+                (
+                    [
+                        None,
+                        Some("helloY".to_owned()),
+                        Some("see [a](a.md)\n".to_owned()),
+                    ],
+                    renames(&[("a.md", "shelf/a.md")]),
+                    false,
+                    (2, false, false),
+                ),
+                StatusCode::OK,
+                json!({
+                    "renamed": [["a.md", "shelf/a.md"]],
+                    "rewritten": ["index.md"],
+                    "conflicts": [],
+                }),
+                true,
+                Some("see [a](shelf/a.md)\n".to_owned()),
+                (0, true, true),
+            ),
+            "(((a.md, shelf/a.md), the notes of a.md and shelf/a.md, the rename log, the page's \
+             next push, what the gate holds) at the gap, ((a.md, shelf/a.md, index.md), the \
+             rename log, the page heard `removed`, what the gate holds) at the settle seam, the \
+             status, the answer, the page heard `removed` once answered, index.md, what the gate \
+             holds once answered)"
+        );
+    }
+
     /// The walk of a folder's move is its seal's: by the move's seam, once
     /// its seal is done and before its rename, a walk was built from the
     /// source, and the move builds no other before it answers, from the
@@ -36247,15 +36519,16 @@ mod text_safety_tests {
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.write_text("d/sub/b.md", "b\n").unwrap();
         let at_seam = Arc::new(std::sync::Mutex::new(None));
-        super::move_rename_hold::set(
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "d",
-            Box::new({
+            http(&state, "POST", "/api/move", r#"{"from":"d","to":"e"}"#),
+            vec![seam_step("d", {
                 let (workspace, at_seam) = (Arc::clone(&workspace), Arc::clone(&at_seam));
                 move || *at_seam.lock().unwrap() = Some(walks_built(&workspace))
-            }),
-        );
-        let (status, answer) = http(&state, "POST", "/api/move", r#"{"from":"d","to":"e"}"#).await;
+            })],
+            Vec::new(),
+        )
+        .await;
         let at_seam = at_seam.lock().unwrap().take().unwrap_or_default();
         let after = walks_built(&workspace);
         let from_source = at_seam.get("d").copied().unwrap_or(0);
@@ -36291,10 +36564,13 @@ mod text_safety_tests {
     /// alone, and a note that linked to it names its new path; the second and
     /// the third stay where they were, their sessions taking their next
     /// pushes. Every end is noted for the window that asked before the
-    /// renames. Once answered, the first item's two ends name that window as
-    /// the transfer noted them again once its rename answered, a file's own
-    /// pair being the pair its rename moved; the notes of the other four ends
-    /// are withdrawn, so none names that window, and nothing is held.
+    /// renames, and every end still names it at the first item's settle seam,
+    /// before the notes of the items not renamed are withdrawn; the second
+    /// item, refused at its rename, and the third, never tried, reach no
+    /// settle seam. Once answered, the first item's two ends name that window
+    /// as the transfer noted them again once its rename answered, a file's
+    /// own pair being the pair its rename moved; the notes of the other four
+    /// ends are withdrawn, so none names that window, and nothing is held.
     #[tokio::test]
     async fn a_transfer_stops_at_its_first_refused_rename_and_keeps_what_it_moved() {
         use crate::self_writes::SelfWriteOrigin;
@@ -36315,47 +36591,58 @@ mod text_safety_tests {
             "shelf/c.md",
         ];
         let seen = Arc::new(std::sync::Mutex::new(None));
-        super::move_rename_hold::set(
+        let settle_seen = Arc::new(std::sync::Mutex::new(None));
+        // Their release ends go at once: an item that reaches its settle seam
+        // runs through it, and its first end tells it did.
+        let (mut settled_b, _) = super::move_settle_hold::hold(workspace.root(), "b.md");
+        let (mut settled_c, _) = super::move_settle_hold::hold(workspace.root(), "c.md");
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "a.md",
-            Box::new({
-                let (state, at, seen) = (
-                    Arc::clone(&state),
-                    root.path().to_path_buf(),
-                    Arc::clone(&seen),
-                );
+            http(
+                &state,
+                "POST",
+                "/api/fs/transfer?w=win-1",
+                r#"{"op":"move","sources":["a.md","b.md","c.md"],"dest_dir":"shelf"}"#,
+            ),
+            vec![
+                seam_step("a.md", {
+                    let (state, at, seen) = (
+                        Arc::clone(&state),
+                        root.path().to_path_buf(),
+                        Arc::clone(&seen),
+                    );
+                    move || {
+                        *seen.lock().unwrap() = Some((
+                            ends.map(|end| state.self_writes.origin(end)),
+                            ends.iter()
+                                .skip(1)
+                                .step_by(2)
+                                .any(|end| at.join(end).exists()),
+                        ));
+                    }
+                }),
+                seam_step("b.md", {
+                    let at = root.path().to_path_buf();
+                    move || {
+                        std::fs::write(at.join("b.md"), "theirs\n").unwrap();
+                        advance_mtime(&at, "b.md");
+                    }
+                }),
+            ],
+            vec![seam_step("a.md", {
+                let (state, settle_seen) = (Arc::clone(&state), Arc::clone(&settle_seen));
                 move || {
-                    *seen.lock().unwrap() = Some((
-                        ends.map(|end| state.self_writes.origin(end)),
-                        ends.iter()
-                            .skip(1)
-                            .step_by(2)
-                            .any(|end| at.join(end).exists()),
-                    ));
+                    *settle_seen.lock().unwrap() =
+                        Some(ends.map(|end| state.self_writes.origin(end)));
                 }
-            }),
-        );
-        super::move_rename_hold::set(
-            workspace.root(),
-            "b.md",
-            Box::new({
-                let at = root.path().to_path_buf();
-                move || {
-                    std::fs::write(at.join("b.md"), "theirs\n").unwrap();
-                    advance_mtime(&at, "b.md");
-                }
-            }),
-        );
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/fs/transfer?w=win-1",
-            r#"{"op":"move","sources":["a.md","b.md","c.md"],"dest_dir":"shelf"}"#,
+            })],
         )
         .await;
         let window = SelfWriteOrigin::Window("win-1".into());
         let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
         let at_seam = seen.lock().unwrap().take();
+        let at_settle = settle_seen.lock().unwrap().take();
+        let settled = [settled_b.try_recv().is_ok(), settled_c.try_recv().is_ok()];
         let first = (page_a.session().is_removed(), heard_removed(&mut frames_a));
         let second = (
             page_b.session().is_removed(),
@@ -36372,6 +36659,7 @@ mod text_safety_tests {
                 status,
                 answer,
                 at_seam,
+                (at_settle, settled),
                 [
                     read("shelf/a.md"),
                     read("b.md"),
@@ -36400,6 +36688,10 @@ mod text_safety_tests {
                     "paths": ["b.md", "shelf/b.md"],
                 }),
                 Some((std::array::from_fn(|_| window.clone()), false)),
+                (
+                    Some(std::array::from_fn(|_| window.clone())),
+                    [false, false]
+                ),
                 [
                     Some("helloY".to_owned()),
                     Some("theirs\n".to_owned()),
@@ -36422,10 +36714,12 @@ mod text_safety_tests {
                 (0, true, true),
             ),
             "(the status, the answer, (the notes of a.md, shelf/a.md, b.md, shelf/b.md, c.md and \
-             shelf/c.md, a file at a destination) at the first seam, (shelf/a.md, b.md, c.md, \
-             index.md), (a file at a.md, at shelf/b.md, at shelf/c.md), the rename log, (the \
-             first session removed, its page heard `removed`), (the second's, its next push), \
-             (the third's, its next push), the notes of the six ends, what the gate holds)"
+             shelf/c.md, a file at a destination) at the first item's gap seam, (the notes of \
+             the six ends at the first item's settle seam, (the second item and the third reached \
+             their settle seams)), (shelf/a.md, b.md, c.md, index.md), (a file at a.md, at \
+             shelf/b.md, at shelf/c.md), the rename log, (the first session removed, its page \
+             heard `removed`), (the second's, its next push), (the third's, its next push), the \
+             notes of the six ends, what the gate holds)"
         );
     }
 
@@ -36533,10 +36827,14 @@ mod text_safety_tests {
             workspace.create_dir("shelf").unwrap();
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let at = root.path().to_path_buf();
-            super::move_rename_hold::set(workspace.root(), "a.md", Box::new(move || step(&at)));
             let body = json!({ "from": "a.md", "to": to }).to_string();
-            let (status, retry, answer) =
-                super::doc_divert_tests::answered(&state, "POST", "/api/move?w=win-1", &body).await;
+            let (status, retry, answer) = answered_with_steps(
+                workspace.root(),
+                super::doc_divert_tests::answered(&state, "POST", "/api/move?w=win-1", &body),
+                vec![seam_step("a.md", move || step(&at))],
+                Vec::new(),
+            )
+            .await;
             answers.push((
                 arm,
                 to,
@@ -36915,31 +37213,24 @@ mod text_safety_tests {
         let mut permissions = writable.clone();
         permissions.set_readonly(true);
         std::fs::set_permissions(&ro, permissions).unwrap();
-        super::move_rename_hold::set(
-            &root,
-            "src",
-            Box::new({
-                let root = root.clone();
-                move || {
-                    let gone = root.join("shelf/dst/gone.md");
-                    super::move_rename_hold::set(
-                        &root,
-                        "src",
-                        Box::new(move || std::fs::remove_file(gone).unwrap()),
-                    );
-                }
-            }),
-        );
         let _theirs =
             chan_workspace::judged_publish_hooks::set(&root.join("shelf/dst/theirs.md"), {
                 let at = root.join("shelf/dst/theirs.md");
                 move || std::fs::write(at, "theirs\n").unwrap()
             });
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/move",
-            r#"{"from":"src","to":"shelf/dst"}"#,
+        let gone = root.join("shelf/dst/gone.md");
+        let (status, answer) = answered_with_steps(
+            &root,
+            http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"src","to":"shelf/dst"}"#,
+            ),
+            Vec::new(),
+            vec![seam_step("src", move || {
+                std::fs::remove_file(gone).unwrap()
+            })],
         )
         .await;
         for at in [root.join("shelf/dst/ro.md"), ro] {
@@ -37084,8 +37375,8 @@ mod text_safety_tests {
     /// A transfer of a folder notes, for the window that asked, the files
     /// the folder held at their old and their new paths, as it notes the
     /// folder's two ends. It notes them in its rename job, once the folder's
-    /// rename answered: a second step at the move's seam, which runs then,
-    /// reads both as the window's.
+    /// rename answered: a hold at the move's settle seam, which the move
+    /// reaches once that job has returned, reads both as the window's.
     #[tokio::test]
     async fn a_transfer_notes_the_files_a_moved_folder_held_for_its_window() {
         use crate::self_writes::SelfWriteOrigin;
@@ -37094,34 +37385,22 @@ mod text_safety_tests {
         workspace.write_text("d/a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
         let at_rename = Arc::new(std::sync::Mutex::new(None));
-        super::move_rename_hold::set(
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "d",
-            Box::new({
-                let (root, state, at_rename) = (
-                    workspace.root().to_path_buf(),
-                    Arc::clone(&state),
-                    Arc::clone(&at_rename),
-                );
+            http(
+                &state,
+                "POST",
+                "/api/fs/transfer?w=win-1",
+                r#"{"op":"move","sources":["d"],"dest_dir":"shelf"}"#,
+            ),
+            Vec::new(),
+            vec![seam_step("d", {
+                let (state, at_rename) = (Arc::clone(&state), Arc::clone(&at_rename));
                 move || {
-                    super::move_rename_hold::set(
-                        &root,
-                        "d",
-                        Box::new(move || {
-                            *at_rename.lock().unwrap() = Some(
-                                ["d/a.md", "shelf/d/a.md"]
-                                    .map(|path| state.self_writes.origin(path)),
-                            );
-                        }),
-                    );
+                    *at_rename.lock().unwrap() =
+                        Some(["d/a.md", "shelf/d/a.md"].map(|path| state.self_writes.origin(path)));
                 }
-            }),
-        );
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/fs/transfer?w=win-1",
-            r#"{"op":"move","sources":["d"],"dest_dir":"shelf"}"#,
+            })],
         )
         .await;
         let window = SelfWriteOrigin::Window("win-1".into());
@@ -37138,7 +37417,8 @@ mod text_safety_tests {
                 Some([window.clone(), window]),
             ),
             "(the status, the notes of d/a.md, shelf/d/a.md, d and shelf/d, the notes of \
-             d/a.md and shelf/d/a.md at the seam once the folder's rename answered): {answer}"
+             d/a.md and shelf/d/a.md at the settle seam once the folder's rename answered): \
+             {answer}"
         );
     }
 
@@ -37173,19 +37453,19 @@ mod text_safety_tests {
             workspace.write_text("keep.md", "kept\n").unwrap();
             let (_page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let at = root.path().to_path_buf();
-            super::move_rename_hold::set(
+            let (status, answer) = answered_with_steps(
                 workspace.root(),
-                "a.md",
-                Box::new(move || {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move?w=win-1",
+                    r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                ),
+                vec![seam_step("a.md", move || {
                     std::fs::remove_file(at.join("a.md")).unwrap();
                     std::os::unix::fs::symlink("keep.md", at.join("a.md")).unwrap();
-                }),
-            );
-            let (status, answer) = http(
-                &state,
-                "POST",
-                "/api/move?w=win-1",
-                r#"{"from":"a.md","to":"shelf/a.md"}"#,
+                })],
+                Vec::new(),
             )
             .await;
             (
@@ -37206,19 +37486,19 @@ mod text_safety_tests {
             workspace.create_dir("shelf").unwrap();
             std::fs::create_dir_all(root.path().join("d/sub")).unwrap();
             let at = root.path().to_path_buf();
-            super::move_rename_hold::set(
+            let (status, answer) = answered_with_steps(
                 workspace.root(),
-                "d",
-                Box::new(move || {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move?w=win-1",
+                    r#"{"from":"d","to":"shelf/d"}"#,
+                ),
+                vec![seam_step("d", move || {
                     std::fs::rename(at.join("shelf"), at.join("aside")).unwrap();
                     std::os::unix::fs::symlink("d/sub", at.join("shelf")).unwrap();
-                }),
-            );
-            let (status, answer) = http(
-                &state,
-                "POST",
-                "/api/move?w=win-1",
-                r#"{"from":"d","to":"shelf/d"}"#,
+                })],
+                Vec::new(),
             )
             .await;
             (
@@ -37238,19 +37518,19 @@ mod text_safety_tests {
             let workspace = state.try_workspace().unwrap();
             workspace.write_text("d/a.md", "a\n").unwrap();
             let at = root.path().to_path_buf();
-            super::move_rename_hold::set(
+            let (status, answer) = answered_with_steps(
                 workspace.root(),
-                "d/a.md",
-                Box::new(move || {
+                http(
+                    &state,
+                    "POST",
+                    "/api/move",
+                    r#"{"from":"d/a.md","to":"b.md"}"#,
+                ),
+                vec![seam_step("d/a.md", move || {
                     std::fs::remove_dir_all(at.join("d")).unwrap();
                     std::fs::write(at.join("d"), "a file where the folder was").unwrap();
-                }),
-            );
-            let (status, answer) = http(
-                &state,
-                "POST",
-                "/api/move",
-                r#"{"from":"d/a.md","to":"b.md"}"#,
+                })],
+                Vec::new(),
             )
             .await;
             (status, answer, root.path().join("b.md").exists())
@@ -37363,14 +37643,14 @@ mod text_safety_tests {
         );
     }
 
-    /// A move whose rename job does not return, a step at its seam panicking
-    /// once the source is renamed, answers the job's failed task, and this is
-    /// the state such a job leaves. The file is at its destination, but its
-    /// rename is not recorded: there is no rename log, and the note that
-    /// linked to it keeps its old link. The hold went with the job unsettled:
-    /// the page heard no `removed`, and its session is in the registry at the
-    /// old path, not removed. The notes of both ends are withdrawn, and
-    /// nothing is held.
+    /// A move whose rename job does not return, a step inside that job
+    /// panicking once the source is renamed, answers the job's failed task,
+    /// and this is the state such a job leaves. The file is at its
+    /// destination, but its rename is not recorded: there is no rename log,
+    /// and the note that linked to it keeps its old link. The hold went with
+    /// the job unsettled: the page heard no `removed`, and its session is in
+    /// the registry at the old path, not removed. The notes of both ends are
+    /// withdrawn, and nothing is held.
     #[tokio::test]
     async fn a_move_whose_rename_job_does_not_return_records_nothing_and_withdraws_its_notes() {
         use crate::self_writes::SelfWriteOrigin;
@@ -37381,19 +37661,10 @@ mod text_safety_tests {
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
         let (_page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
-        super::move_rename_hold::set(
+        super::move_renamed_step::set(
             workspace.root(),
             "a.md",
-            Box::new({
-                let root = workspace.root().to_path_buf();
-                move || {
-                    super::move_rename_hold::set(
-                        &root,
-                        "a.md",
-                        Box::new(|| panic!("the step after a move's rename unwinds")),
-                    );
-                }
-            }),
+            Box::new(|| panic!("the step after a move's rename unwinds")),
         );
         let (status, answer) = http(
             &state,
@@ -37546,31 +37817,24 @@ mod text_safety_tests {
         let mut permissions = writable.clone();
         permissions.set_readonly(true);
         std::fs::set_permissions(&ro, permissions).unwrap();
-        super::move_rename_hold::set(
-            &root,
-            "src",
-            Box::new({
-                let root = root.clone();
-                move || {
-                    let gone = root.join("shelf/src/gone.md");
-                    super::move_rename_hold::set(
-                        &root,
-                        "src",
-                        Box::new(move || std::fs::remove_file(gone).unwrap()),
-                    );
-                }
-            }),
-        );
         let _theirs =
             chan_workspace::judged_publish_hooks::set(&root.join("shelf/src/theirs.md"), {
                 let at = root.join("shelf/src/theirs.md");
                 move || std::fs::write(at, "theirs\n").unwrap()
             });
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/fs/transfer",
-            r#"{"op":"move","sources":["src"],"dest_dir":"shelf"}"#,
+        let gone = root.join("shelf/src/gone.md");
+        let (status, answer) = answered_with_steps(
+            &root,
+            http(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["src"],"dest_dir":"shelf"}"#,
+            ),
+            Vec::new(),
+            vec![seam_step("src", move || {
+                std::fs::remove_file(gone).unwrap()
+            })],
         )
         .await;
         for at in [root.join("shelf/src/ro.md"), ro] {
@@ -37662,22 +37926,22 @@ mod text_safety_tests {
         workspace.write_text("a.md", "a\n").unwrap();
         workspace.create_dir("shelf").unwrap();
         let outside = tempfile::TempDir::new().unwrap();
-        super::move_rename_hold::set(
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "a.md",
-            Box::new({
+            http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"a.md","to":"shelf/a.md"}"#,
+            ),
+            vec![seam_step("a.md", {
                 let (at, outside) = (root.path().to_path_buf(), outside.path().to_path_buf());
                 move || {
                     std::fs::rename(at.join("shelf"), at.join("aside")).unwrap();
                     std::os::unix::fs::symlink(outside, at.join("shelf")).unwrap();
                 }
-            }),
-        );
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/move",
-            r#"{"from":"a.md","to":"shelf/a.md"}"#,
+            })],
+            Vec::new(),
         )
         .await;
         assert_eq!(
@@ -37819,19 +38083,19 @@ mod text_safety_tests {
         workspace.write_text("new.md", "see [a](a.md)\n").unwrap();
         workspace.index_file("new.md").unwrap();
         let at = root.path().to_path_buf();
-        super::move_rename_hold::set(
+        let (status, answer) = answered_with_steps(
             workspace.root(),
-            "b.md",
-            Box::new(move || {
+            http(
+                &state,
+                "POST",
+                "/api/move",
+                r#"{"from":"b.md","to":"shelf/b.md"}"#,
+            ),
+            vec![seam_step("b.md", move || {
                 std::fs::write(at.join("b.md"), "theirs\n").unwrap();
                 advance_mtime(&at, "b.md");
-            }),
-        );
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/move",
-            r#"{"from":"b.md","to":"shelf/b.md"}"#,
+            })],
+            Vec::new(),
         )
         .await;
         assert_eq!(
@@ -38663,23 +38927,23 @@ mod text_safety_tests {
         workspace.index_file("index.md").unwrap();
         workspace.create_dir("shelf").unwrap();
         let at = root.path().to_path_buf();
-        super::move_rename_hold::set(
-            workspace.root(),
-            "b.md",
-            Box::new(move || {
-                std::fs::write(at.join("b.md"), "theirs\n").unwrap();
-                advance_mtime(&at, "b.md");
-            }),
-        );
         let _rewrite =
             chan_workspace::judged_publish_hooks::set(&workspace.root().join("index.md"), || {
                 panic!("the publication of a move's rewritten note unwinds")
             });
-        let (status, answer) = http(
-            &state,
-            "POST",
-            "/api/fs/transfer",
-            r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"shelf"}"#,
+        let (status, answer) = answered_with_steps(
+            workspace.root(),
+            http(
+                &state,
+                "POST",
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md","b.md"],"dest_dir":"shelf"}"#,
+            ),
+            vec![seam_step("b.md", move || {
+                std::fs::write(at.join("b.md"), "theirs\n").unwrap();
+                advance_mtime(&at, "b.md");
+            })],
+            Vec::new(),
         )
         .await;
         let read = |path: &str| std::fs::read_to_string(root.path().join(path)).ok();
