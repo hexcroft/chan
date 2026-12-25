@@ -50,9 +50,8 @@
 //! file holds the lock from its last write of the session to its seal
 //! ([`MoveIo`]), and from there to its settle its fences refuse a reconcile
 //! of the path at its admission, the session marked removed meanwhile. The
-//! move's hold
-//! on the session, its flag from its preparation and then its mark, is a
-//! token held apart from the lock ([`Leaving`]).
+//! move's hold on the session, its flag from its preparation and then its
+//! mark, is a token held apart from the lock ([`Leaving`]).
 //!
 //! Every write and removal of a session's pair in the editor-session store
 //! (its recovery record and the journal beside it) runs under the session's
@@ -13695,10 +13694,9 @@ impl DocRegistry {
     /// the move takes. The answer's [`MoveIo`] keeps the io lock to the
     /// move's seal, so no reconcile reads the disk into the session
     /// meanwhile, and from the seal the move's fences refuse one at its
-    /// admission. A
-    /// session in a conflict is not asked to write, as [`Self::flush_path`]
-    /// says. A pair the session's load left unproven is removed in each round
-    /// before the mark, behind a look of the move's own
+    /// admission. A session in a conflict is not asked to write, as
+    /// [`Self::flush_path`] says. A pair the session's load left unproven is
+    /// removed in each round before the mark, behind a look of the move's own
     /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
     /// [`MoveWrite::Unproven`]. Any answer but [`MoveWrite::Marked`] leaves
     /// the token's flag as it is, for the token to take back.

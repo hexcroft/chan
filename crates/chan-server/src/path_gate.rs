@@ -302,16 +302,15 @@ impl<C: OwnedFences> Mutation<C> {
 ///
 /// A workspace copy and a move are the mutations that turn: a copy re-enters
 /// shared to publish, and a move re-enters with the tree exclusive for its
-/// renames. A sealed key no fence covers, a
-/// path held by its exact key alone (a copy's destination folder, the root's
-/// key for a copy into the root), is held by nobody in the fenced state: any
-/// admission may take it and let it go, a shared re-entry waits for it as any
-/// admission waits for a key and an exclusive one tries it at each try and
-/// never waits for it, and what it guards is to be looked at again under the
-/// re-entered lease. A claim over no prefix raises no fence: its fenced
-/// value keeps nothing refused and does not hold back the root fence, and once
-/// a root fence begins a new generation beside it, its re-entry answers busy at
-/// once.
+/// renames. A sealed key no fence covers, a path held by its exact key alone
+/// (a copy's destination folder, the root's key for a copy into the root),
+/// is held by nobody in the fenced state: any admission may take it and let
+/// it go, a shared re-entry waits for it as any admission waits for a key and
+/// an exclusive one tries it at each try and never waits for it, and what it
+/// guards is to be looked at again under the re-entered lease. A claim over
+/// no prefix raises no fence: its fenced value keeps nothing refused and does
+/// not hold back the root fence, and once a root fence begins a new
+/// generation beside it, its re-entry answers busy at once.
 ///
 /// Dropping it drops the claim, which lowers the fences on whatever thread
 /// drops it and takes no lock but the fences' own; it does nothing else. One

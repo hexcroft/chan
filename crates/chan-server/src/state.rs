@@ -313,11 +313,13 @@ pub(crate) type FencedPaths = crate::path_gate::Fenced<crate::doc_sessions::Clai
 
 /// The folders a streamed disk-path write must make, registered as
 /// provisional from before its stage job starts until the write has ended,
-/// its take-back of them included: for each folder, how many live holds
-/// ([`ProvisionalHold`]) name it, and a count of the holds of a folder or
-/// more that were let go. While a hold names a folder, the write that holds
-/// it may still remove that folder, if it ends with its file not holding its
-/// body.
+/// its take-back of them included, and every folder a move's destination
+/// lacked, registered from before its seal's job is spawned until the move
+/// has ended (`routes::files::seal_move`): for each folder, how many live
+/// holds ([`ProvisionalHold`]) name it, and a count of the holds of a folder
+/// or more that were let go. While a hold names a folder, the write or the
+/// move that holds it may still remove that folder, if the write ends with
+/// its file not holding its body or the move renames nothing.
 ///
 /// A caller that must not build on such a folder takes a mark
 /// ([`Self::mark`]) before its look at its folders, under its lease, and asks
@@ -389,7 +391,8 @@ impl ProvisionalFolders {
     }
 }
 
-/// A streamed write's registration of the folders it makes as provisional
+/// A streamed write's registration of the folders it makes, or a move's of
+/// the folders its destination lacked, as provisional
 /// ([`ProvisionalFolders::hold`]): its drop counts each folder down, removes
 /// an entry that reaches zero, and counts one release.
 pub(crate) struct ProvisionalHold {
@@ -426,11 +429,10 @@ impl MutationPaths {
     /// checked change of names, exclusive
     /// ([`Fenced::reenter_exclusive`](crate::path_gate::Fenced::reenter_exclusive)).
     /// A workspace copy and a move are the mutations that turn. Meanwhile only
-    /// the claimed
-    /// prefixes are refused: an exact key beside them (a copy's destination
-    /// folder, the root's key for a copy into the root) is free to any
-    /// admission, so what it guards is looked at again under the re-entered
-    /// lease, and a mutation of no prefix keeps nothing refused.
+    /// the claimed prefixes are refused: an exact key beside them (a copy's
+    /// destination folder, the root's key for a copy into the root) is free to
+    /// any admission, so what it guards is looked at again under the
+    /// re-entered lease, and a mutation of no prefix keeps nothing refused.
     pub(crate) fn into_fenced(self) -> FencedPaths {
         crate::path_gate::Mutation {
             claim: self._claim,
