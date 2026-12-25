@@ -31405,6 +31405,30 @@ mod text_safety_tests {
         );
     }
 
+    /// The lengths and the count the routes' waits are built on, read as
+    /// numbers: a move's cutoff, a staged delete's wait for its last write,
+    /// a delete's wait to forget its path, and the admissions a publication
+    /// makes. A test that advances its clock by a constant follows a changed
+    /// value; this one does not.
+    #[test]
+    fn the_routes_wait_lengths_and_admission_count_are_pinned_as_numbers() {
+        use std::time::Duration;
+        assert_eq!(
+            (
+                super::MOVE_CUTOFF,
+                super::DELETE_SETTLE_WAIT,
+                super::DELETE_FORGET_WAIT,
+                super::DISK_WRITE_ADMISSIONS,
+            ),
+            (
+                Duration::from_secs(8),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                3,
+            )
+        );
+    }
+
     /// The length of a staged delete's wait before its check, read from its
     /// function alone at a fixed instant, with no clock read and no sleep:
     /// no write waits for nothing, and neither does one
@@ -34301,12 +34325,11 @@ mod text_safety_tests {
         );
     }
 
-    /// A freeze of the editors that begins once a move made its folders, and
-    /// that the move finds under its exclusive lease before its renames,
-    /// takes those folders back: the move answers
-    /// the frozen refusal, 503 with `Retry-After: 1`, the source stays,
-    /// neither end is noted for the window that asked and nothing is held.
-    /// The move route and a transfer's move alike.
+    /// A freeze of the editors that begins as a move makes its folders, at
+    /// its mkdir of `new`, takes those folders back: the move answers the
+    /// frozen refusal, 503 with `Retry-After: 1`, the source stays, neither
+    /// end is noted for the window that asked and nothing is held. The move
+    /// route and a transfer's move alike.
     #[tokio::test(start_paused = true)]
     async fn a_freeze_found_at_the_rename_takes_a_moves_folders_back() {
         use super::doc_divert_tests::{answered, asked_to_make};
@@ -35203,8 +35226,8 @@ mod text_safety_tests {
         }
         assert_eq!(
             answers, expected,
-            "(route, the move ended and let go of every key, the moved file, a file at the old \
-             path, the session there removed, a push to it)"
+            "(route, the move ended with no key in use, the tree free and no fence raised, the \
+             moved file, a file at the old path, the session there removed, a push to it)"
         );
     }
 
@@ -44288,12 +44311,11 @@ mod text_safety_tests {
 
     /// A flusher's tick, a reaper's pass and a watcher's report of a
     /// session two moves hold in their gaps, a document's and a drawing's,
-    /// leave each session as the move left it. The tick and the reaper pass
-    /// it by, the report ends one admission wait after it began, and each
-    /// session is the one registered, still held as removed, its page or its
-    /// canvas told nothing; the root fence is busy one admission wait after
-    /// it was asked. Let go, each move answers 200 with its file at its
-    /// destination.
+    /// leave each session as the move left it: the report ends one admission
+    /// wait after it began, and once all three ran each session is the one
+    /// registered, still held as removed, its page or its canvas told
+    /// nothing; the root fence is busy one admission wait after it was asked.
+    /// Let go, each move answers 200 with its file at its destination.
     #[tokio::test(start_paused = true)]
     async fn a_tick_a_reap_and_a_report_in_a_moves_gap_leave_its_session_held() {
         use crate::path_gate::ADMISSION_WAIT;
@@ -44426,23 +44448,23 @@ mod text_safety_tests {
 
     /// A move that cannot have the tenant's tree exclusive for its renames.
     /// With a lease of the test's own on another file through all three of
-    /// its admissions, the move answers 503 `path_busy` with `Retry-After:
-    /// 1` three admission waits after it was let go, after a hundred tries
-    /// in each and one admission of its take-back: the file is at its source
-    /// with the page's edit, the page's next push is taken and it heard no
-    /// `removed`, the folders it made are gone, neither end is noted for the
-    /// window (the source keeps the note with no window that the move's own
-    /// write of its session took), no fence is raised and the one key in use
-    /// is the test's. With that lease
-    /// let go five milliseconds into its second admission, the move answers
-    /// 200. With the key of the first folder it made taken by the test, it
-    /// answers 503 six admission waits after it was let go, three of them
-    /// its take-back's, and the folder is left; inside the take-back's first
-    /// admission the page's push is taken while its fence is raised, and
-    /// once answered no fence is raised.
+    /// its admissions, the move, asked for a window, answers 503 `path_busy`
+    /// with `Retry-After: 1` three admission waits after it was let go, after
+    /// a hundred tries in each and one admission of its take-back: the file
+    /// is at its source with the page's edit, the page's next push is taken
+    /// and it heard no `removed`, the folders it made are gone, neither end
+    /// is noted for the window (the source keeps the note with no window that
+    /// the move's own write of its session took), no fence is raised and the
+    /// one key in use is the test's. With that lease let go five milliseconds
+    /// into its second admission, the move answers 200. With the key of the
+    /// first folder it made taken by the test, it answers 503 six admission
+    /// waits after it was let go, three of them its take-back's, and the
+    /// folder is left; inside the take-back's first admission the page's
+    /// push is taken while its fence is raised, and once answered no fence
+    /// is raised.
     #[tokio::test(start_paused = true)]
     async fn a_move_busy_at_its_three_exclusive_admissions_moves_nothing() {
-        use super::doc_divert_tests::path_busy;
+        use super::doc_divert_tests::{answered, path_busy};
         use crate::path_gate::{Op, ADMISSION_WAIT};
         use crate::self_writes::SelfWriteOrigin;
         // A push's record deadline is counted on the real clock from the
@@ -44455,7 +44477,13 @@ mod text_safety_tests {
             let workspace = state.try_workspace().unwrap();
             state.doc_sessions.test_set_push_deadline(PAST_PAUSED_WAITS);
             let (page, mut frames) = confirmed_unwritten_edit(&state, "a.md").await;
-            let (moving, release) = held_move_answered(&state, "a.md", "new/sub/a.md").await;
+            let (at, release) = super::move_gap_hold::hold(workspace.root(), "a.md");
+            let mut moving = tokio::spawn({
+                let state = Arc::clone(&state);
+                let body = r#"{"from":"a.md","to":"new/sub/a.md"}"#;
+                async move { answered(&state, "POST", "/api/move?w=win-1", body).await }
+            });
+            at_move_seam("gap", "a.md", at, &mut moving).await;
             let other = crate::path_gate::top_level(state.gate.admit(
                 Op::Write,
                 vec!["other.md".to_owned()],
@@ -45027,13 +45055,13 @@ mod text_safety_tests {
         );
     }
 
-    /// The folders a move makes are provisional from its seal until it has
-    /// ended. Held at its gap and at its settle seam, a mark taken there is
-    /// not settled for the deeper folder; once the move answered, a fresh
-    /// mark is, and one hold was let go since before the move. A move whose
-    /// source another program rewrites in its gap answers 409 `path_changed`,
-    /// takes its folders back, and a mark taken once it answered is settled
-    /// for them. A move that makes no folder lets no hold go.
+    /// The folders a move makes are provisional until it has ended: held at
+    /// its gap and at its settle seam, a mark taken there is not settled for
+    /// the deeper folder; once the move answered, a fresh mark is, and one
+    /// hold was let go since before the move. A move whose source another
+    /// program rewrites in its gap answers 409 `path_changed`, takes its
+    /// folders back, and a mark taken once it answered is settled for them.
+    /// A move that makes no folder lets no hold go.
     #[tokio::test]
     async fn the_folders_a_move_makes_are_provisional_until_it_has_ended() {
         let sub = ["new/sub".to_owned()];
@@ -45240,7 +45268,7 @@ mod text_safety_tests {
                     .filter(|frame| frame["type"] == "removed")
                     .count(),
                 held_by_gate(&state),
-                answer.to_string(),
+                answer,
             ));
             let refused = "Err(Moving)".to_owned();
             let at_once = std::time::Duration::ZERO;
@@ -45263,7 +45291,12 @@ mod text_safety_tests {
                 false,
                 1,
                 (0, true, true),
-                answer.to_string(),
+                if uri == "/api/move" {
+                    json!({"renamed": [[page_at, moved_to]], "rewritten": [], "conflicts": []})
+                } else {
+                    let to = format!("shelf/{from}");
+                    json!({"moved": [{"from": from, "to": to}], "skipped": [], "conflicts": []})
+                },
             ));
         }
         assert_eq!(

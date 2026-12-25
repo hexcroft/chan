@@ -1391,6 +1391,17 @@ mod tests {
         panic!("{path} never had {count} holders and waiters");
     }
 
+    /// The two lengths every admission is paced by, read as numbers. A test
+    /// that advances its clock by a constant follows a changed value; this
+    /// one does not.
+    #[test]
+    fn the_admission_wait_and_the_retry_pace_are_pinned_as_numbers() {
+        assert_eq!(
+            (ADMISSION_WAIT, RETRY_PACE),
+            (Duration::from_secs(1), Duration::from_millis(10))
+        );
+    }
+
     /// Admissions on disjoint keys hold together; one key admits one holder
     /// at a time, the next once the first lets go. A lease holds the tree
     /// shared until it drops.
