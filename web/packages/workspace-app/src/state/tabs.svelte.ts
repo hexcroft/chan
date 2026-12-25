@@ -13340,6 +13340,7 @@ export function forgetFileChecksForTests(): void {
   pendingMissingChecks.clear();
   fileChecksUnanswered.clear();
   removalsHeard.clear();
+  pathHeldChecks.clear();
 }
 
 export function scheduleMissingFileCheck(tabId: string, path: string): void {
@@ -13460,7 +13461,7 @@ export function answerOwnMove(move: OwnMove, from: string, to: string): void {
   }
 }
 
-/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`).
+/// The end of `move`: its answer followed, or its refusal or failure heard. A source no other move this page asked for still takes away is no longer leaving, and the live-session kinds are told. A word that a tab's file went, put off by path while that path was leaving (`ownMoveDefers`), is asked again for a tab no such move captured (`askPathHeldAgain`). Each tab the move captured that its answer did not map is released once no such move takes its path away (`releaseEntries`).
 export function endOwnMove(move: OwnMove): void {
   countOwnMove(move.sources, false);
   for (const source of move.sources) {
@@ -13469,6 +13470,7 @@ export function endOwnMove(move: OwnMove): void {
   }
   for (const e of move.entries) e.ended = true;
   move.entries.clear();
+  askPathHeldAgain();
   releaseEntries();
 }
 
@@ -13541,6 +13543,29 @@ function releaseEntries(): void {
   }
 }
 
+/// The words that a tab's file went, put off because a move this page asked for was taking the tab's path away (`ownMoveDefers`), by tab id: the tab's life and the path the word was of. Each is asked again once no such move takes that path away (`askPathHeldAgain`).
+const pathHeldChecks = new Map<string, { lifetime: string; path: string }>();
+
+/// Whether a word that the file of the tab of `tabId` at `path` went waits for the end of a move this page asked for that is taking `path` away (`leavesByOwnMove`), whose own rename leaves no file there. The word is recorded to be asked again at that end, whether or not the move captured the tab: one opened after the send waits on the path all the same.
+function ownMoveDefers(tabId: string, path: string): boolean {
+  if (!leavesByOwnMove(path)) return false;
+  const t = liveFileTabById(tabId);
+  if (t !== null) pathHeldChecks.set(tabId, { lifetime: t.tabLifetimeId, path });
+  return true;
+}
+
+/// Asks again about each tab whose file a word said went while a move this page asked for took its path away (`ownMoveDefers`), once no such move takes that path away, where the tab is of the same life and still at that path. A tab a move captured as it stands (`heldByOwnMove`) is left to its entry, which asks once it is released (`releaseEntries`). A pump checks its own file, and a tab with no live session is asked about at the files route (`checkFileIsThere`).
+function askPathHeldAgain(): void {
+  for (const [tabId, held] of [...pathHeldChecks]) {
+    if (leavesByOwnMove(held.path)) continue;
+    pathHeldChecks.delete(tabId);
+    const t = liveFileTabById(tabId);
+    if (t === null || t.tabLifetimeId !== held.lifetime || t.path !== held.path || heldByOwnMove(tabId)) continue;
+    if (pumpedLoad(t)) pumpFor(t.id)?.absenceHint();
+    else if (!isDocAttached(t)) checkFileIsThere(t.id, t.path);
+  }
+}
+
 /// Whether a move this page asked for that captured the tab of `tabId`, standing as captured (`entryTab`), still takes its path away: from the send until the answer maps the tab or the release of its entry, a word that its file is not at that path is the move's own. A tab opened, reloaded or replaced after the send is no such tab: what is said of its path is said of it.
 export function heldByOwnMove(tabId: string): boolean {
   for (const e of heldEntries) if (e.tabId === tabId && entryTab(e) !== null) return true;
@@ -13599,9 +13624,9 @@ export function isAtOrUnder(path: string, root: string): boolean {
 /// attach it leads to. A refusal heard while a move of this page's takes the
 /// path away is the move's own (no file is left there, and the answer takes
 /// the tab to where it is), so nothing is asked then: the move's end asks
-/// about a tab it captured and left at the path (`releaseEntries`).
+/// about a tab it left at the path (`ownMoveDefers`).
 export function checkFileAfterRefusedAttach(tabId: string, path: string): void {
-  if (leavesByOwnMove(path)) return;
+  if (ownMoveDefers(tabId, path)) return;
   checkFileIsThere(tabId, path);
 }
 
@@ -13651,10 +13676,10 @@ export function renamesFollowed(tabId: string): number {
 /// tab that has followed a rename since is at another file, back at that
 /// path included, where the rename put the file it left. Nor does it while a
 /// move this page asked for is taking the path away, since that move's rename
-/// leaves no file there; the move's end asks again of a tab it captured and
-/// leaves at the path (`releaseEntries`).
+/// leaves no file there; the move's end asks again of a tab it leaves at the
+/// path (`ownMoveDefers`).
 function noFileReadSaysGone(tabId: string, path: string, renames: number): boolean {
-  if (renamesFollowed(tabId) !== renames || leavesByOwnMove(path)) return false;
+  if (renamesFollowed(tabId) !== renames || ownMoveDefers(tabId, path)) return false;
   return findFileTabById(tabId)?.tab.path === path;
 }
 
