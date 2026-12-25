@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 //
-// Every word the page hears that a pumped tab's file may be gone reaches the pump's one absence check, through the real tab, registry and sync modules in a page with Web Locks: the watcher's removal, a reload whose read finds no file, and the end of this page's own move that leaves the tab where it was. None of them marks the tab missing itself or reads the file as a classic tab's check does; the check asks the files route for the address, then the document route, and only the refusal of the fresh attach a current 404 entitles marks the tab missing. While the page's own move takes the path away the check asks nothing. A pump that follows the file, or has stopped, takes no such word at a move's end. Save here waits on an unresolved check, whatever the page has marked, and opens on the check's own proof. After the pump followed the file to a new path, a later check asks about the new path.
+// Every word the page hears that a pumped tab's file may be gone reaches the pump's one absence check, through the real tab, registry and sync modules in a page with Web Locks: the watcher's removal, a reload whose read finds no file, and the end of this page's own move that leaves the tab where it was. None of them marks the tab missing itself or reads the file as a classic tab's check does; the check asks the files route for the address, then the document route, and only the refusal of the fresh attach a current 404 entitles marks the tab missing. While the page's own move takes the path away the check asks nothing. A pump that follows the file, or has stopped, takes no such word at a move's end. Save here waits on an unresolved check, whatever the page has marked, and opens on the check's own proof. A Reload whose read finds no file under a pump a move stopped marks nothing, and Save here creates nothing there. After the pump followed the file to a new path, a later check asks about the new path.
 
 import { vi } from "vitest";
 
@@ -19,17 +19,19 @@ vi.mock("./caretIndex");
 
 import "./docSyncReplica.svelte";
 import { errorFrame, hello, L1, resume } from "../__tests__/replicaPump";
-import { installRecovery } from "../__tests__/recoveryStorage";
+import { installRecovery, storedCopyText } from "../__tests__/recoveryStorage";
 import { blank, docSockets, goLive, installDocSockets, lastDocSocket, load, turns } from "../__tests__/replicaSync";
 import { closeTabsAndForgetKeptDrafts, readTab, resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { setSocketFactory } from "../api/transport";
+import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { ATTACH_RETRY_MIN_MS } from "./replica/pump";
 import { pumpFor, replicaReadingOf, resetTabDocsForTests } from "./tabDocs.svelte";
 import {
   clearRecentlyClosedTabsForTest,
+  forceReloadFromDisk,
   forgetFileChecksForTests,
   ownMoveIsOut,
   reloadTabFromDisk,
@@ -286,6 +288,44 @@ describe("Save here", () => {
       marked: { kind: "refused", why: "moving" },
       refused: { creates: 0, said: CHECKING },
       creates: [[A, false, "hello!\n"]],
+    });
+  });
+});
+
+describe("a Reload whose read finds no file under a pump a move stopped", () => {
+  const stops: [string, unknown][] = [
+    ["the server could not verify a move outside a follow", errorFrame("move-unverified")],
+    ["a malformed moved frame", { ...moved(A, B, false), intent_id: "not-an-intent" }],
+  ];
+
+  test.each(stops)("after %s: nothing is marked, the stop, its reading, the text and its copy stay, and Save here is refused as moving with no create", async (_, frame) => {
+    await pumped();
+    expect(setTabContentByPerson(readTab(TAB)!, "hello!\n")).toBe("applied");
+    await settle();
+    lastDocSocket().deliver(frame);
+    await settle();
+    const reading = () => ({ ...said(), unverified: replicaReadingOf(readTab(TAB)!)?.unverified === true });
+    const stopped = reading();
+    vi.spyOn(api, "readStream").mockRejectedValue(new ApiError(404, "not found"));
+    const create = vi.spyOn(api, "create").mockResolvedValue(undefined);
+
+    const reload = forceReloadFromDisk(TAB);
+    await settle();
+    const asked = confirmState.open;
+    resolveConfirm(true);
+    await reload;
+    await settle();
+    const reloaded = { said: reading(), error: readTab(TAB)!.error, text: readTab(TAB)!.content, copy: storedCopyText(A) };
+    const save = await saveMissingReplicaHere(TAB);
+    await settle();
+
+    expect(stopped.stop).toBe("moved");
+    expect({ asked, reloaded, save, creates: create.mock.calls, gets: gets.length }).toEqual({
+      asked: true,
+      reloaded: { said: stopped, error: null, text: "hello!\n", copy: "hello!\n" },
+      save: { kind: "refused", why: "moving" },
+      creates: [],
+      gets: 0,
     });
   });
 });
