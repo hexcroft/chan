@@ -37795,7 +37795,9 @@ mod text_safety_tests {
 
     /// Whether `dir` holds a temporary of the atomic writer with bytes in
     /// it: a staged body, not the empty probe a writability check makes and
-    /// removes in the same folder.
+    /// removes in the same folder. The size is read from the file, not its
+    /// directory entry: Windows updates an entry's size lazily while the
+    /// writer holds the file open.
     fn holds_a_staged_body(dir: &std::path::Path) -> bool {
         std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.filter_map(Result::ok).any(|entry| {
@@ -37803,7 +37805,7 @@ mod text_safety_tests {
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".chan-write-")
-                    && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+                    && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0)
             })
         })
     }

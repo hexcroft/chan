@@ -6321,13 +6321,15 @@ sleep 3"
         (chunks, put)
     }
 
-    /// Whether `folder` holds a streamed write's stage with bytes in it.
+    /// Whether `folder` holds a streamed write's stage with bytes in it. The
+    /// size is read from the file, not its directory entry: Windows updates
+    /// an entry's size lazily while the writer holds the file open.
     fn stages_a_body(folder: &Path) -> bool {
         std::fs::read_dir(folder).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 chan_workspace::fs_ops::is_atomic_write_temp_name(
                     &entry.file_name().to_string_lossy(),
-                ) && entry.metadata().is_ok_and(|meta| meta.len() > 0)
+                ) && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0)
             })
         })
     }
