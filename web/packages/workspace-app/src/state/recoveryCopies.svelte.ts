@@ -715,10 +715,25 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   if (form === "full" && bound !== null && r !== null) bound.hub.applyStep(markRecoveryStored(bound.hub.replica(), r.revision));
   // A listener of the hub's step may have closed the tab: the lifetime's end already removed what this copy supersedes, and nothing more is written or told for it.
   if (l.ended) return true;
+  // Or moved it, loaded it again or put another tab in its place: this copy is no longer of the tab as it is, so what it superseded stays for the next write, made of the tab as it is then, and no store is told.
+  if (!stillWrittenFrom(l, path, bound)) {
+    tick(l.id);
+    return false;
+  }
   removeSuperseded(l);
   tick(l.id);
   tellLifetime(l, "stored");
   return true;
+}
+
+/// Whether `l`'s tab is still the one a write made from `bound` under `path` was of: the lifetime's tab, at the same copy path, held by the same hub and load, or by none for a tab no pump holds.
+function stillWrittenFrom(l: Lifetime, path: CopyPath, bound: { hub: Mirror; load: number } | null): boolean {
+  const tab = tabOf(l);
+  if (tab === null) return false;
+  const at = copyPathOf(tab.path);
+  if (at === null || copyPathPrefix(at) !== copyPathPrefix(path)) return false;
+  const now = replicaOfTab(tab);
+  return now?.hub === bound?.hub && now?.load === bound?.load;
 }
 
 /// A key named in `preds` that storage no longer holds is seen gone.

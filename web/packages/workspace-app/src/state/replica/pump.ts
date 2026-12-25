@@ -1295,9 +1295,10 @@ class Pump implements ReplicaPump {
     }
   }
 
-  /// A probe answer that proves the document at the attempt's path. At a destination the host moves the load there first (`moveTo`), and only then is the step installed, once, the one the answer was judged by; at the old path itself nothing moves. A hold defers the commit to the probe the thaw dials; a load that no longer stands where the follow started ends the follow with nothing installed. The install's listeners may close the tab or move it: the load is checked again after them.
+  /// A probe answer that proves the document at the attempt's path. At a destination the host moves the load there first (`moveTo`), and only then is the step installed, once, the one the answer was judged by; at the old path itself nothing moves. A hold defers the commit to the probe the thaw dials; a load that no longer stands where the follow started ends the follow with nothing installed. The install's listeners may close the tab or move it: the load is checked again after them, and a load still standing at the destination stores its copy there in this turn, the move's one store, before anything is sent from there.
   #accept(conn: Conn, follow: Follow, f: Record<string, unknown>, attach: Step<string>, noted: Step<string>, step: Step<AnswerOutcome>, expected: string | null): boolean {
-    if (conn.path !== follow.from.path) {
+    const moves = conn.path !== follow.from.path;
+    if (moves) {
       const moved = this.#host.moveTo(follow.from, conn.path);
       if (moved === "held") {
         this.#invalidate();
@@ -1312,7 +1313,9 @@ class Pump implements ReplicaPump {
     this.#endFollow(conn);
     this.#host.apply(attach);
     this.#host.apply(noted);
-    const handled = this.#install(conn, f, step, expected);
+    const handled = this.#install(conn, f, step, expected, !moves);
+    // The copy follows the tab to its new path: the store writes it there in the history it had, at its next generation, and removes the old path's key only once the new one reads back. A copy storage refuses leaves the old key, and the move stands. The store's own listeners may close or move the tab too.
+    if (moves && this.#host.alive()) this.#host.storeNow();
     if (!this.#host.alive()) this.retire();
     return handled;
   }
@@ -1354,8 +1357,8 @@ class Pump implements ReplicaPump {
     return this.#install(conn, f, answer.step, expected);
   }
 
-  /// Installs `step`, the answer's, and goes on as its outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live.
-  #install(conn: Conn, f: Record<string, unknown>, step: Step<AnswerOutcome>, expected: string | null): boolean {
+  /// Installs `step`, the answer's, and goes on as its outcome says. A snapshot the engine took is a reset settled, and its copy is stored before the attempt goes live, unless `storeReset` is false: a follow's commit at a new path stores it itself, once the load is checked after the install.
+  #install(conn: Conn, f: Record<string, unknown>, step: Step<AnswerOutcome>, expected: string | null, storeReset = true): boolean {
     this.#host.apply(step);
     switch (step.outcome) {
       case "resync":
@@ -1370,7 +1373,7 @@ class Pump implements ReplicaPump {
     if (!ANSWERED.has(step.outcome)) return this.#invalid(conn);
     if (expected !== null) this.#host.verified();
     // A reset settled: the copy of what it left (a question, a merged or kept queue at the new position, or the adopted text) is stored now, in this turn, so nothing is published from a position storage does not hold yet.
-    if (f.type === "snapshot") this.#host.storeNow();
+    if (f.type === "snapshot" && storeReset) this.#host.storeNow();
     this.#answered(conn, f);
     return true;
   }
