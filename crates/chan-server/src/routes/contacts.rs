@@ -846,6 +846,9 @@ impl Batch {
             .await
         {
             Ok(Destination::Ready) => Ok(()),
+            Ok(Destination::Occupied) => Err(Unready::Refused(
+                crate::doc_sessions::DocRegistry::removal_unsettled().to_string(),
+            )),
             Ok(Destination::Frozen) => Err(Unready::Refused(write_frozen().await)),
             Err(ChanError::PathAlreadyExists(_)) => Err(Unready::Taken),
             Err(error) => Err(Unready::Refused(error.to_string())),

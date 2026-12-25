@@ -1177,6 +1177,9 @@ impl FileWrites<'_> {
             .await
         {
             Ok(Destination::Ready) => Ok(Ok(())),
+            Ok(Destination::Occupied) => {
+                Ok(Err(crate::doc_sessions::DocRegistry::removal_unsettled()))
+            }
             Ok(Destination::Frozen) => Err(FileRefusal::answer(editors_frozen_response("write"))),
             Err(error) => Ok(Err(error)),
         }

@@ -10383,14 +10383,29 @@ pub(crate) struct Ended {
     pub(crate) live: bool,
 }
 
-/// What a destination's preparation answers
-/// ([`DocRegistry::prepare_destination`]) where it found nothing to refuse.
+/// What a destination's preparation answers where it found nothing to
+/// refuse with an error: the document registry's
+/// ([`DocRegistry::prepare_destination`]) and the drawing registry's
+/// ([`SceneRegistry::prepare_destination`](crate::scene_sessions::SceneRegistry::prepare_destination)).
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Destination {
     /// The path is ready for its caller's publication: no file is at it, a
-    /// session there is retired and evicted, and a history there retired.
+    /// document session there is retired and evicted, and a history there
+    /// retired. A drawing session there is gone, closed or removed: a
+    /// removed one takes no push, and its reconcile or its next attach folds
+    /// in the file that lands, so a clean removed drawing lends its name.
     Ready,
+    /// The path is held by a live session that holds text its file lacks:
+    /// one already in a conflict, which the preparation takes nothing of, or
+    /// one its settle left in the conflict over its file's removal. Nothing
+    /// there is evicted, retired, published or reserved, and the session
+    /// keeps its text, its conflict and its record. A move, a copy or a
+    /// create refuses with 409 `unwritten_edits` naming the path; every other
+    /// caller answers it as the unsettled removal it is to that caller
+    /// ([`DocRegistry::removal_unsettled`]), never as a file at the name,
+    /// which some of them write beside or over.
+    Occupied,
     /// The registry's editors were found frozen at one of the preparation's
     /// steps, which it ended at; its caller answers its own frozen answer.
     /// Found after the look at the path, before its session is looked up, or
@@ -12102,7 +12117,7 @@ impl DocRegistry {
                 .get(&session.path)
                 .is_some_and(|s| Arc::ptr_eq(&s, session))
         {
-            return Err(ChanError::Io("document removal is unsettled".into()));
+            return Err(Self::removal_unsettled());
         }
         let (_slot, _io, guards) = retire_history(
             workspace,
@@ -12128,9 +12143,24 @@ impl DocRegistry {
         Ok(guards)
     }
 
+    /// The error of a removal that is not settled: a session the eviction
+    /// cannot take ([`Self::evict_removed`]), and a destination a live session
+    /// holds with text its file lacks ([`Destination::Occupied`]) to every
+    /// caller of [`Self::prepare_destination`] but a move's, a copy's and a
+    /// create's.
+    pub(crate) fn removal_unsettled() -> ChanError {
+        ChanError::Io("document removal is unsettled".into())
+    }
+
     /// Called under `held`, a lease its caller holds that covers `path`,
     /// before exclusive publication. A dirty deletion stays a conflict and
-    /// cannot lend its name to a new file.
+    /// cannot lend its name to a new file: a live session already in a
+    /// conflict answers [`Destination::Occupied`] with nothing taken, no hold
+    /// and no record step, and any other that is not removed is settled as a
+    /// delete settles it ([`DeleteHold::retire_removed`]) and, holding text
+    /// its file lacks after that, in the conflict over its file's removal,
+    /// answers the same instead of being evicted. A refusal of that settle
+    /// or of the eviction stays the error.
     ///
     /// The registry's freeze is read at each of its steps: after the look at
     /// the path, before its session is looked up; over a live session that is
@@ -12168,6 +12198,9 @@ impl DocRegistry {
             return Ok(Destination::Frozen);
         }
         if let Some(session) = self.get(path) {
+            if session.conflict_baseline().is_some() {
+                return Ok(Destination::Occupied);
+            }
             if !session.is_removed() {
                 // `Self::retire_removed`, with the freeze read between its
                 // hold and its retirement.
@@ -12176,6 +12209,9 @@ impl DocRegistry {
                     return Ok(Destination::Frozen);
                 }
                 hold.retire_removed(workspace).await?;
+                if session.holds_unwritten_text() {
+                    return Ok(Destination::Occupied);
+                }
             }
             if self.freezes.held() {
                 return Ok(Destination::Frozen);
@@ -12544,6 +12580,7 @@ impl DocRegistry {
                 .await?
             {
                 Destination::Ready => {}
+                Destination::Occupied => return Err(Self::removal_unsettled()),
                 Destination::Frozen => return Ok(None),
             }
         }

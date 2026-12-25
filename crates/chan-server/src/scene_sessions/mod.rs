@@ -89,7 +89,8 @@ use crate::doc_sessions::recovery::{
 };
 use crate::doc_sessions::Wait;
 use crate::doc_sessions::{
-    read_cell, read_cell_once_let_go, sweep_record, CellRead, CELL_RETRY, STOP_CELL_WARN_AFTER,
+    read_cell, read_cell_once_let_go, sweep_record, CellRead, Destination, CELL_RETRY,
+    STOP_CELL_WARN_AFTER,
 };
 use crate::path_gate::{self, Busy, Covered, Lease, Op, PathGate, Refused, Uncovered};
 use crate::routes::scene::{PeerSceneCursor, ServerFrame};
@@ -3356,6 +3357,78 @@ impl SceneRegistry {
         Ok(hold)
     }
 
+    /// Prepare `path`, at or under the destination of a create, a move or a
+    /// copy, whose file the document registry's preparation proved absent
+    /// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
+    /// for what lands there, under a share of `held`, a lease its caller
+    /// holds that must cover `path` ([`Self::covering`]): one that does not
+    /// is [`Refused::Failed`], before the session is looked up.
+    ///
+    /// No live session at `path`, or a closed one, is
+    /// [`Destination::Ready`], and so is a removed one, with nothing changed:
+    /// it takes no push ([`PushError::Removed`]), under the state lock a push
+    /// holds, so a clean removed drawing lends its name and its reconcile or
+    /// its next attach folds in the file that lands. One in a conflict is
+    /// [`Destination::Occupied`], with nothing taken: no flag, no lock, no
+    /// record step and no frame. Any other, its file gone from under it, is
+    /// settled as a delete settles it ([`Self::hold_delete`], then
+    /// [`DeleteHold::retire_removed`]) and then judged: removed, it is ready,
+    /// its canvases told `removed`; in the conflict over its file's removal,
+    /// holding a scene its file lacks, it is occupied. A session a move or a
+    /// delete holds is held by the caller itself, since no other request holds
+    /// a path under its lease: a move's own source, flagged, whose file is
+    /// gone. It is settled the same way under its io lock with its flag left
+    /// as it is, for the move to take back, as the document registry settles
+    /// and evicts its own flagged source, and the move's seal answers for the
+    /// missing source. The registry's freeze is read before the settle, and
+    /// found held ends the preparation there, [`Destination::Frozen`], with
+    /// nothing changed. A session another token holds is [`Refused::Busy`],
+    /// its hold left as it is; a conflict whose record did not land is
+    /// [`Refused::Failed`], the session kept in it.
+    pub(crate) async fn prepare_destination(
+        &self,
+        path: &str,
+        workspace: &Arc<Workspace>,
+        held: &Lease,
+    ) -> Result<Destination, Refused<ChanError>> {
+        let cover = self.covering(held, path).map_err(Refused::Failed)?;
+        let Some(session) = self.get(path) else {
+            return Ok(Destination::Ready);
+        };
+        let held_by_caller = {
+            let st = session.lock_state();
+            if session.closed.load(Ordering::SeqCst) {
+                return Ok(Destination::Ready);
+            }
+            match st.session_state {
+                SessionState::Removed => return Ok(Destination::Ready),
+                SessionState::Conflicted(_) => return Ok(Destination::Occupied),
+                _ => {}
+            }
+            st.held_by_move()
+        };
+        if self.freezes.held() {
+            return Ok(Destination::Frozen);
+        }
+        if held_by_caller {
+            let io = session.lock_io(cover).await;
+            settle_removed(&session, io, workspace, None)
+                .await
+                .map_err(Refused::Failed)?;
+        } else {
+            self.hold_delete(&[path.to_owned()], held)
+                .await?
+                .retire_removed(workspace)
+                .await
+                .map_err(Refused::Failed)?;
+        }
+        Ok(if session.is_removed() {
+            Destination::Ready
+        } else {
+            Destination::Occupied
+        })
+    }
+
     /// Hold the drawings `flagged`, each flagged by a token of the caller's
     /// own ([`Self::prepare_for_move`]), for a delete of their files that
     /// settles them: in the order given, each session's io lock under a share
@@ -3922,47 +3995,68 @@ impl DeleteHold {
         let mut result = Ok(());
         for (leaving, io) in self.held {
             let session = Arc::clone(&leaving.session);
-            let conflicted = {
-                let mut st = session.lock_state();
-                let lacks = st.session_state.is_dirty();
-                if lacks {
-                    SceneSession::enter_conflict_locked(
-                        &mut st,
-                        content_hash(REMOVED_DISK_MARKER),
-                        None,
-                    );
-                } else if !matches!(st.session_state, SessionState::Removed) {
-                    SceneSession::removed_locked(&mut st);
-                }
-                leaving.take_back(&mut st);
-                lacks
-            };
-            drop(leaving);
-            if let Err(error) = session
-                .persist_record_under(workspace, Some(io.cover()))
-                .await
-            {
-                if conflicted {
-                    tracing::warn!(
-                        path = %session.path,
-                        %error,
-                        "the drawing's removal conflict is not recorded"
-                    );
-                    result = Err(ChanError::Io(
-                        "drawing removal conflict is not recorded".into(),
-                    ));
-                } else {
-                    tracing::warn!(
-                        path = %session.path,
-                        %error,
-                        "the removed drawing's record is left for the flusher's tick"
-                    );
-                }
+            if let Err(error) = settle_removed(&session, io, workspace, Some(leaving)).await {
+                result = Err(error);
             }
-            drop(io);
         }
         result
     }
+}
+
+/// Settle `session`, whose file has left its path, under its io lock `io`,
+/// as [`DeleteHold::retire_removed`] says: under its state lock, a session
+/// that holds a scene its file lacks enters the conflict over the removal,
+/// one already removed stays so, and any other is removed, its canvases told
+/// `removed`; `leaving`'s flag, where one is given, goes in that same hold of
+/// the lock, after the state, and a flag none is given for is left as it is.
+/// Then its record is written or removed for that state under the io lock's
+/// share of its lease, and the io lock goes. A conflict whose record did not
+/// land is logged and is the error; a removal of a record that failed is
+/// logged and left to the flusher's tick.
+async fn settle_removed(
+    session: &Arc<SceneSession>,
+    io: IoGuard,
+    workspace: &Arc<Workspace>,
+    leaving: Option<Leaving>,
+) -> Result<(), ChanError> {
+    let conflicted = {
+        let mut st = session.lock_state();
+        let lacks = st.session_state.is_dirty();
+        if lacks {
+            SceneSession::enter_conflict_locked(&mut st, content_hash(REMOVED_DISK_MARKER), None);
+        } else if !matches!(st.session_state, SessionState::Removed) {
+            SceneSession::removed_locked(&mut st);
+        }
+        if let Some(leaving) = &leaving {
+            leaving.take_back(&mut st);
+        }
+        lacks
+    };
+    drop(leaving);
+    let mut result = Ok(());
+    if let Err(error) = session
+        .persist_record_under(workspace, Some(io.cover()))
+        .await
+    {
+        if conflicted {
+            tracing::warn!(
+                path = %session.path,
+                %error,
+                "the drawing's removal conflict is not recorded"
+            );
+            result = Err(ChanError::Io(
+                "drawing removal conflict is not recorded".into(),
+            ));
+        } else {
+            tracing::warn!(
+                path = %session.path,
+                %error,
+                "the removed drawing's record is left for the flusher's tick"
+            );
+        }
+    }
+    drop(io);
+    result
 }
 
 /// Flush one session to disk: serialize under the lock, CAS-write

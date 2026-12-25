@@ -1072,6 +1072,10 @@ async fn look_and_prepare(
             .await
         {
             Ok(Destination::Ready) => {}
+            Ok(Destination::Occupied) => {
+                let error = crate::doc_sessions::DocRegistry::removal_unsettled();
+                return Err(preparation_refusal(workspace, plan, &paths.lease, error).await);
+            }
             Ok(Destination::Frozen) => return Err(editors_frozen_response(PROMOTION)),
             Err(error) => {
                 return Err(preparation_refusal(workspace, plan, &paths.lease, error).await)

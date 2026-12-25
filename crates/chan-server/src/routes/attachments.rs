@@ -257,6 +257,9 @@ pub async fn api_post_attachment(
                 .await
             {
                 Ok(Destination::Ready) => {}
+                Ok(Destination::Occupied) => {
+                    return err_from(&crate::doc_sessions::DocRegistry::removal_unsettled());
+                }
                 Ok(Destination::Frozen) => return editors_frozen_response("attachment"),
                 Err(error) => {
                     if retry(&error) {

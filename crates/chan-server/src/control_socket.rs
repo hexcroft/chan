@@ -6018,6 +6018,12 @@ async fn create_for_open(
     {
         Err(ChanError::PathAlreadyExists(_)) => {}
         Err(error) => return Err(OpenError::create(&rel, error)),
+        Ok(Destination::Occupied) => {
+            return Err(OpenError::create(
+                &rel,
+                crate::doc_sessions::DocRegistry::removal_unsettled(),
+            ));
+        }
         Ok(Destination::Frozen) => return Err(OpenError::frozen()),
         Ok(Destination::Ready) => {
             let reservation = state.self_writes.reserve_from(&rel, Some(window_id));

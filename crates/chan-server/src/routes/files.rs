@@ -6215,16 +6215,12 @@ pub async fn api_create_file(
         if editors_closing(&state) {
             return editors_frozen_response("create");
         }
-        match state
-            .doc_sessions
-            .prepare_destination(&path, &workspace, &paths.lease)
-            .await
-        {
-            Ok(crate::doc_sessions::Destination::Ready) => {}
-            Ok(crate::doc_sessions::Destination::Frozen) => {
-                return editors_frozen_response("create");
+        match prepare_destination(&state, &workspace, &path, &paths.lease, "create").await {
+            Ok(false) => {}
+            Ok(true) => {
+                return occupied_destinations_refusal("created", std::slice::from_ref(&path));
             }
-            Err(error) => return err_from(&error),
+            Err(refusal) => return refusal,
         }
         // Record the self-write before the blocking create so the
         // watcher's echo carries the requesting window without racing the await;
@@ -15426,40 +15422,84 @@ async fn admit_mutation(
 }
 
 /// Prepare each path of `paths` at or under a destination of `items` for
-/// what lands there, under the mutation's lease
-/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
-/// and stop at the first error or frozen answer; a ready path goes on to
-/// the next. An error is answered as the route answers it ([`err_from`]);
-/// a preparation that found the editors frozen
-/// ([`Destination::Frozen`](crate::doc_sessions::Destination::Frozen)) is
-/// the route's own frozen answer, 503 with `Retry-After`, naming `what` it
-/// did not apply ([`editors_frozen_response`]).
+/// what lands there, in key order, under the mutation's lease
+/// ([`prepare_destination`]), and stop at the first refusal, before any
+/// later path is looked at. A path a live session holds with text its file
+/// lacks
+/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied))
+/// is noted and the next is prepared; once every path is prepared, any
+/// noted refuses the request, naming each in key order, nothing `done`
+/// (`moved` or `copied`, [`occupied_destinations_refusal`]), before anything
+/// is published or any self-write note reserved.
 async fn prepare_destinations(
     paths: &MutationPaths,
     state: &AppState,
     workspace: &Arc<chan_workspace::Workspace>,
     items: &[TransferItem],
     what: &str,
+    done: &str,
 ) -> Result<(), Response> {
+    let mut occupied = Vec::new();
     for path in &paths.keys {
         if items
             .iter()
             .any(|item| crate::collab_sessions::at_or_under(path, &item.to))
+            && prepare_destination(state, workspace, path, &paths.lease, what).await?
         {
-            match state
-                .doc_sessions
-                .prepare_destination(path, workspace, &paths.lease)
-                .await
-            {
-                Ok(crate::doc_sessions::Destination::Ready) => {}
-                Ok(crate::doc_sessions::Destination::Frozen) => {
-                    return Err(editors_frozen_response(what));
-                }
-                Err(error) => return Err(err_from(&error)),
-            }
+            occupied.push(path.clone());
         }
     }
-    Ok(())
+    if occupied.is_empty() {
+        Ok(())
+    } else {
+        Err(occupied_destinations_refusal(done, &occupied))
+    }
+}
+
+/// Prepare `path`, at or under the destination of a create, a move or a
+/// copy, for what lands there, under `lease`, the mutation's: the document
+/// registry's preparation
+/// ([`DocRegistry::prepare_destination`](crate::doc_sessions::DocRegistry::prepare_destination)),
+/// and then, only where that found the path ready, the drawing registry's
+/// ([`SceneRegistry::prepare_destination`](crate::scene_sessions::SceneRegistry::prepare_destination)).
+/// Answers whether a live session of either kind holds the path with text
+/// its file lacks
+/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied)),
+/// which leaves that session as it was. A refusal is the route's answer: an
+/// error as the route answers it ([`err_from`]), a drawing another token
+/// holds 503 `path_busy`, and editors found frozen
+/// ([`Destination::Frozen`](crate::doc_sessions::Destination::Frozen)) the
+/// route's own frozen answer, 503 with `Retry-After`, naming `what` it did
+/// not apply ([`editors_frozen_response`]).
+async fn prepare_destination(
+    state: &AppState,
+    workspace: &Arc<chan_workspace::Workspace>,
+    path: &str,
+    lease: &crate::path_gate::Lease,
+    what: &str,
+) -> Result<bool, Response> {
+    use crate::doc_sessions::Destination;
+    match state
+        .doc_sessions
+        .prepare_destination(path, workspace, lease)
+        .await
+    {
+        Ok(Destination::Ready) => {}
+        Ok(Destination::Occupied) => return Ok(true),
+        Ok(Destination::Frozen) => return Err(editors_frozen_response(what)),
+        Err(error) => return Err(err_from(&error)),
+    }
+    match state
+        .scene_sessions
+        .prepare_destination(path, workspace, lease)
+        .await
+    {
+        Ok(Destination::Ready) => Ok(false),
+        Ok(Destination::Occupied) => Ok(true),
+        Ok(Destination::Frozen) => Err(editors_frozen_response(what)),
+        Err(crate::path_gate::Refused::Busy) => Err(crate::error::path_busy_response()),
+        Err(crate::path_gate::Refused::Failed(error)) => Err(err_from(&error)),
+    }
 }
 
 /// Write every live document and drawing at or under a source of a copy,
@@ -16098,7 +16138,7 @@ async fn write_sessions_a_move_takes(
     // When paths overlap, evicting a destination can take the same
     // session's io lock that write_for_move holds to the move's seal.
     if destination == RenameDestination::Absent {
-        prepare_destinations(&hold.paths, state, workspace, items, "move").await?;
+        prepare_destinations(&hold.paths, state, workspace, items, "move", "moved").await?;
     }
     // Each session is written by the token its preparation made: no session
     // comes to a source path under the move's lease.
@@ -16698,6 +16738,37 @@ fn unwritten_edits_refusal(paths: &[String]) -> Response {
     )
 }
 
+/// The `409 unwritten_edits` refusal of a create, a move or a copy whose
+/// destination `paths`, in key order, live sessions hold with edits their
+/// files lack
+/// ([`Destination::Occupied`](crate::doc_sessions::Destination::Occupied)):
+/// nothing was `done` (`created`, `moved` or `copied`). It has the status,
+/// the code and the `paths` of [`unwritten_edits_refusal`], so a page meets
+/// no new code, and words of its own, since the edits held are not the
+/// request's to save: the conflict over them is resolved first.
+fn occupied_destinations_refusal(done: &str, paths: &[String]) -> Response {
+    let error = match paths.split_last() {
+        Some((only, [])) => format!(
+            "nothing was {done}: {only} is held by an editor with edits its file lacks; resolve \
+             that conflict first"
+        ),
+        Some((last, first)) => format!(
+            "nothing was {done}: {} and {last} are each held by an editor with edits its file \
+             lacks; resolve those conflicts first",
+            first.join(", ")
+        ),
+        None => format!(
+            "nothing was {done}: a destination is held by an editor with edits its file lacks"
+        ),
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error,
+        "unwritten_edits",
+        serde_json::json!({ "paths": paths }),
+    )
+}
+
 #[derive(Deserialize)]
 pub struct MoveBody {
     pub(crate) from: String,
@@ -17247,7 +17318,7 @@ async fn prepare_copy(
     write_sessions_a_copy_reads(&state, &workspace, &plan.items, &paths)
         .await
         .map_err(|error| err_from(&error))?;
-    prepare_destinations(&paths, &state, &workspace, &plan.items, "copy").await?;
+    prepare_destinations(&paths, &state, &workspace, &plan.items, "copy", "copied").await?;
     let sources = record_copy_sources(&workspace, &plan.items, &paths.lease).await?;
     Ok(PreparedCopy {
         plan,
@@ -31930,11 +32001,27 @@ mod text_safety_tests {
             .unwrap();
         let (old, _frames) = confirmed_unwritten_edit(&state, "to/notes/sub/a.md").await;
         workspace.remove("to/notes").unwrap();
-        for op in ["copy", "move"] {
-            let body = json!({"op": op, "sources":["notes"], "dest_dir":"to"});
-            let (status, answer) =
-                http(&state, "POST", "/api/fs/transfer", &body.to_string()).await;
-            assert!(!status.is_success(), "{op}: {answer}");
+        for (uri, body) in [
+            (
+                "/api/fs/transfer",
+                r#"{"op":"copy","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            ("/api/move", r#"{"from":"notes","to":"to/notes"}"#),
+        ] {
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            assert_eq!(
+                (status, &answer["code"], &answer["paths"]),
+                (
+                    StatusCode::CONFLICT,
+                    &json!("unwritten_edits"),
+                    &json!(["to/notes/sub/a.md"])
+                ),
+                "{body}: {answer}"
+            );
             assert!(!workspace.try_exists("to/notes").unwrap());
             assert_eq!(
                 workspace.read_text("notes/sub/a.md").unwrap(),
@@ -32030,6 +32117,533 @@ mod text_safety_tests {
         assert!(!workspace.try_exists("to.md").unwrap());
     }
 
+    // ---- a destination a live session holds ----------------------------
+
+    /// The three requests that land `d.excalidraw` at `to/d.excalidraw`,
+    /// each from the window `mover`: a direct move, a transfer's move and a
+    /// transfer's copy, each with the words its refusal begins with.
+    const INTO_TO: [(&str, &str, &str); 3] = [
+        (
+            "/api/move?w=mover",
+            r#"{"from":"d.excalidraw","to":"to/d.excalidraw"}"#,
+            "nothing was moved: ",
+        ),
+        (
+            "/api/fs/transfer?w=mover",
+            r#"{"op":"move","sources":["d.excalidraw"],"dest_dir":"to"}"#,
+            "nothing was moved: ",
+        ),
+        (
+            "/api/fs/transfer?w=mover",
+            r#"{"op":"copy","sources":["d.excalidraw"],"dest_dir":"to"}"#,
+            "nothing was copied: ",
+        ),
+    ];
+
+    /// A canvas on the drawing `path`, its file written [`BOARD`] first, that
+    /// pushed the element `previous`, which the session confirmed and has
+    /// not written yet: the canvas and its frames.
+    async fn drawn_canvas(
+        state: &Arc<AppState>,
+        path: &str,
+    ) -> (
+        crate::scene_sessions::SceneAttachHandle,
+        UnboundedReceiver<String>,
+    ) {
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text(path, BOARD).unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, path, "w-canvas")
+            .await
+            .unwrap();
+        let mut frames = canvas.take_frames();
+        canvas
+            .push(vec![element("previous", 1)], None, None)
+            .unwrap();
+        assert_eq!(
+            (
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "push-ok"),
+                workspace.read_text(path).unwrap(),
+            ),
+            (true, BOARD.to_string()),
+            "fixture: {path}'s element is confirmed and not yet written"
+        );
+        (canvas, frames)
+    }
+
+    /// A record gate whose release end is gone already, so a record step
+    /// that reaches it goes on at once: the gate, and the end that says
+    /// whether one did.
+    fn passing_record_gate() -> (
+        crate::doc_sessions::RecordGate,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (entered, at_gate) = tokio::sync::oneshot::channel();
+        let (_, release) = tokio::sync::oneshot::channel();
+        (
+            crate::doc_sessions::RecordGate { entered, release },
+            at_gate,
+        )
+    }
+
+    /// A drawing that holds elements its file lacks refuses a move and a copy
+    /// into its name: one its delete left in the conflict over the removal,
+    /// and one whose file went with its element unwritten, which the
+    /// preparation settles into that conflict. A direct move, a transfer's
+    /// move and a transfer's copy each answer 409 `unwritten_edits` naming
+    /// the path in words of their own, with nothing landed and the source as
+    /// it was; the drawing, and a read of its path, hold its element in the
+    /// conflict over a gone file; no self-write note is taken at the name and
+    /// nothing of the gate is held. A drawing already in the conflict is
+    /// settled no more, its record step never reached, while the one the
+    /// preparation settles records its conflict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drawing_held_at_a_destination_refuses_a_move_and_a_copy() {
+        use crate::self_writes::SelfWriteOrigin;
+        let target = "to/d.excalidraw";
+        let holds_previous = |text: &str| text.contains("\"previous\"");
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for deleted in [true, false] {
+            for (uri, body, words) in INTO_TO {
+                let (_cfg, _root, state) = divert_app();
+                let workspace = state.try_workspace().unwrap();
+                workspace
+                    .write_text("d.excalidraw", &board_with("replacement"))
+                    .unwrap();
+                let (canvas, _frames) = drawn_canvas(&state, target).await;
+                let fixture = if deleted {
+                    let uri = format!("/api/fs/{target}?w=del");
+                    http(&state, "DELETE", &uri, "").await.0
+                } else {
+                    workspace.remove(target).unwrap();
+                    StatusCode::NO_CONTENT
+                };
+                let (gate, mut at_gate) = passing_record_gate();
+                canvas.session().test_hold_next_record(gate);
+                let (status, answer) = http(&state, "POST", uri, body).await;
+                let recorded = at_gate.try_recv().is_ok();
+                let held = gate_held(&state);
+                let noted =
+                    state.self_writes.origin(target) == SelfWriteOrigin::Window("mover".into());
+                let (read_status, read) =
+                    http(&state, "GET", &format!("/api/fs/{target}"), "").await;
+                seen.push((
+                    (deleted, body, fixture),
+                    (
+                        status,
+                        answer["code"].clone(),
+                        answer["paths"].clone(),
+                        answer["error"]
+                            .as_str()
+                            .is_some_and(|error| error.starts_with(words)),
+                    ),
+                    (
+                        workspace.try_exists(target).unwrap(),
+                        workspace.read_text("d.excalidraw").ok() == Some(board_with("replacement")),
+                    ),
+                    (
+                        read_status,
+                        read["content"].as_str().is_some_and(holds_previous),
+                        holds_previous(&canvas.session().authority_view().0),
+                        canvas.session().http_write_view().conflict_mtime_ns,
+                    ),
+                    (recorded, noted, held),
+                ));
+                expected.push((
+                    (deleted, body, StatusCode::NO_CONTENT),
+                    (
+                        StatusCode::CONFLICT,
+                        json!("unwritten_edits"),
+                        json!([target]),
+                        true,
+                    ),
+                    (false, true),
+                    (StatusCode::OK, true, true, Some(None)),
+                    (!deleted, false, (0, true, true)),
+                ));
+                answers.push(answer);
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "((deleted rather than gone behind its back, the request, the fixture's answer), \
+             (the answer, its code, its paths, its words), (the target there, the source as it \
+             was), (the read's status, it holds the element, the session holds it, its conflict \
+             time), (the record step reached, a note at the target from the request's window, \
+             the gate's keys, tree and fences)): {answers:?}"
+        );
+    }
+
+    /// Every drawing under a destination folder that holds elements its file
+    /// lacks is named, in key order, in the refusal of a move or a copy of a
+    /// folder into that name, and nothing lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drawings_held_under_a_destination_folder_refuse_its_move_and_copy() {
+        let held = ["to/notes/a.excalidraw", "to/notes/b.excalidraw"];
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for (uri, body) in [
+            ("/api/move", r#"{"from":"notes","to":"to/notes"}"#),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"copy","sources":["notes"],"dest_dir":"to"}"#,
+            ),
+        ] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace.write_text("notes/a.md", "replacement").unwrap();
+            let (mut canvases, mut deletes) = (Vec::new(), Vec::new());
+            for path in held {
+                canvases.push(drawn_canvas(&state, path).await);
+                deletes.push(
+                    http(&state, "DELETE", &format!("/api/fs/{path}"), "")
+                        .await
+                        .0,
+                );
+            }
+            workspace.remove("to/notes").unwrap();
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            seen.push((
+                (body, deletes),
+                (status, answer["code"].clone(), answer["paths"].clone()),
+                (
+                    workspace.try_exists("to/notes").unwrap(),
+                    workspace.read_text("notes/a.md").ok(),
+                ),
+            ));
+            expected.push((
+                (body, vec![StatusCode::NO_CONTENT; 2]),
+                (StatusCode::CONFLICT, json!("unwritten_edits"), json!(held)),
+                (false, Some("replacement".to_string())),
+            ));
+            answers.push(answer);
+        }
+        assert_eq!(
+            seen, expected,
+            "((the request, the deletes' answers), (the answer, its code, its paths), (the \
+             destination there, the source's file)): {answers:?}"
+        );
+    }
+
+    /// A drawing its delete removed, with nothing its file lacked, lends its
+    /// name: a direct move, a transfer's move and a transfer's copy into it
+    /// each land, the file and a read of it hold what landed, and a fresh
+    /// canvas on it is answered that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_clean_drawing_lends_its_name_to_a_move_and_a_copy() {
+        let target = "to/d.excalidraw";
+        let landed = |text: &str| text.contains("\"replacement\"");
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for (uri, body, _) in INTO_TO {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace
+                .write_text("d.excalidraw", &board_with("replacement"))
+                .unwrap();
+            workspace.write_text(target, BOARD).unwrap();
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, target, "w-canvas")
+                .await
+                .unwrap();
+            let _frames = canvas.take_frames();
+            let deleted = http(&state, "DELETE", &format!("/api/fs/{target}"), "")
+                .await
+                .0;
+            let removed = canvas.session().is_removed();
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            let (read_status, read) = http(&state, "GET", &format!("/api/fs/{target}"), "").await;
+            let snapshot = match state
+                .scene_sessions
+                .attach(&workspace, target, "w-fresh")
+                .await
+            {
+                Ok(mut fresh) => drain(&mut fresh.take_frames())
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null),
+                Err(error) => json!(error.to_string()),
+            };
+            seen.push((
+                (body, deleted, removed),
+                status,
+                workspace.read_text(target).is_ok_and(|text| landed(&text)),
+                (read_status, read["content"].as_str().is_some_and(landed)),
+                (
+                    snapshot["type"].clone(),
+                    landed(&snapshot["elements"].to_string()),
+                ),
+            ));
+            expected.push((
+                (body, StatusCode::NO_CONTENT, true),
+                StatusCode::OK,
+                true,
+                (StatusCode::OK, true),
+                (json!("snapshot"), true),
+            ));
+            answers.push((answer, snapshot));
+        }
+        assert_eq!(
+            seen, expected,
+            "((the request, the delete's answer, the drawing removed), the answer, the file \
+             landed, (the read's status, it holds what landed), (a fresh canvas's first frame, \
+             it holds what landed)): {answers:?}"
+        );
+    }
+
+    /// A drawing whose file went with nothing unwritten is settled removed by
+    /// a copy's or a move's preparation of its name, its canvas told
+    /// `removed`, so a push the canvas sends in the gap before the file lands
+    /// (a copy's staging, a direct move's gap seam) is refused `removed`; the
+    /// request lands, and a read answers the file that landed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_in_the_gap_cannot_hold_a_destination_drawing() {
+        let target = "to/d.excalidraw";
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for copy in [true, false] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            workspace
+                .write_text("d.excalidraw", &board_with("replacement"))
+                .unwrap();
+            workspace.write_text(target, &board_with("old")).unwrap();
+            let mut canvas = state
+                .scene_sessions
+                .attach(&workspace, target, "w-canvas")
+                .await
+                .unwrap();
+            let mut frames = canvas.take_frames();
+            workspace.remove(target).unwrap();
+            let (pushed, (status, answer)) = if copy {
+                let (sent, pushes) = std::sync::mpsc::channel();
+                super::copy_stage_hold::set(
+                    workspace.root(),
+                    target,
+                    Box::new(move || {
+                        let pushed =
+                            format!("{:?}", canvas.push(vec![element("gap", 1)], None, None));
+                        let _ = sent.send((pushed, canvas));
+                    }),
+                );
+                let answered = http(
+                    &state,
+                    "POST",
+                    "/api/fs/transfer",
+                    r#"{"op":"copy","sources":["d.excalidraw"],"dest_dir":"to"}"#,
+                )
+                .await;
+                let (pushed, back) = pushes
+                    .try_recv()
+                    .expect("the copy's staging step ran before its answer");
+                canvas = back;
+                (pushed, answered)
+            } else {
+                let (moving, release) = held_move(&state, "d.excalidraw", target).await;
+                let pushed = format!("{:?}", canvas.push(vec![element("gap", 1)], None, None));
+                (pushed, release_move(moving, release).await)
+            };
+            let heard_removed = drain(&mut frames)
+                .iter()
+                .any(|frame| frame["type"] == "removed");
+            let (read_status, read) = http(&state, "GET", &format!("/api/fs/{target}"), "").await;
+            let content = read["content"].as_str().unwrap_or_default();
+            seen.push((
+                (copy, pushed, heard_removed),
+                status,
+                (
+                    read_status,
+                    content.contains("\"replacement\""),
+                    content.contains("\"gap\""),
+                ),
+            ));
+            expected.push((
+                (copy, "Err(Removed)".to_string(), true),
+                StatusCode::OK,
+                (StatusCode::OK, true, false),
+            ));
+            answers.push(answer);
+            drop(canvas);
+        }
+        assert_eq!(
+            seen, expected,
+            "((a copy rather than a direct move, the push in the gap, the canvas heard \
+             `removed`), the answer, (the read's status, it holds what landed, it holds the \
+             push)): {answers:?}"
+        );
+    }
+
+    /// A document its delete left in the conflict over its file's removal,
+    /// its edit kept, refuses a direct move and a transfer's copy into its
+    /// name, 409 `unwritten_edits` naming it, and is settled no more: its
+    /// record step is never reached, its text and its conflict stay, and
+    /// nothing lands.
+    #[tokio::test]
+    async fn a_document_in_its_removal_conflict_refuses_a_move_into_its_name() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("src/to.md", "replacement").unwrap();
+        let (page, _frames) = confirmed_unwritten_edit(&state, "to.md").await;
+        let deleted = http(&state, "DELETE", "/api/fs/to.md", "").await.0;
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for (uri, body) in [
+            ("/api/move", r#"{"from":"src/to.md","to":"to.md"}"#),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"copy","sources":["src/to.md"],"dest_dir":""}"#,
+            ),
+        ] {
+            let (gate, mut at_gate) = passing_record_gate();
+            page.session().test_hold_next_record(gate);
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            seen.push((
+                (body, deleted),
+                (status, answer["code"].clone(), answer["paths"].clone()),
+                at_gate.try_recv().is_ok(),
+                (
+                    page.session().authority_view().0,
+                    page.session().http_write_view().conflict_mtime_ns,
+                ),
+                (
+                    workspace.try_exists("to.md").unwrap(),
+                    workspace.read_text("src/to.md").ok(),
+                ),
+            ));
+            expected.push((
+                (body, StatusCode::NO_CONTENT),
+                (
+                    StatusCode::CONFLICT,
+                    json!("unwritten_edits"),
+                    json!(["to.md"]),
+                ),
+                false,
+                ("helloY".to_string(), Some(None)),
+                (false, Some("replacement".to_string())),
+            ));
+            answers.push(answer);
+        }
+        assert_eq!(
+            seen, expected,
+            "((the request, the delete's answer), (the answer, its code, its paths), the record \
+             step reached, (the session's text, its conflict time), (the target there, the \
+             source's file)): {answers:?}"
+        );
+    }
+
+    /// A create over a name a live session holds with text its file lacks is
+    /// refused by name, 409 `unwritten_edits` with nothing created: over a
+    /// drawing its delete left in the conflict over the removal, and over a
+    /// document whose file went with its edit unwritten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_over_a_held_destination_is_refused_by_name() {
+        let (mut seen, mut expected, mut answers) = (Vec::new(), Vec::new(), Vec::new());
+        for path in ["d.excalidraw", "a.md"] {
+            let (_cfg, _root, state) = divert_app();
+            let workspace = state.try_workspace().unwrap();
+            let (fixture, _held): (StatusCode, Box<dyn std::any::Any + Send>) =
+                if path.ends_with(".excalidraw") {
+                    let held = drawn_canvas(&state, path).await;
+                    let uri = format!("/api/fs/{path}");
+                    (http(&state, "DELETE", &uri, "").await.0, Box::new(held))
+                } else {
+                    let held = confirmed_unwritten_edit(&state, path).await;
+                    workspace.remove(path).unwrap();
+                    (StatusCode::NO_CONTENT, Box::new(held))
+                };
+            let body = json!({"path": path, "is_dir": false, "content": ""}).to_string();
+            let (status, answer) = http(&state, "POST", "/api/fs", &body).await;
+            seen.push((
+                (path, fixture),
+                (status, answer["code"].clone(), answer["paths"].clone()),
+                answer["error"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("nothing was created: ")),
+                workspace.try_exists(path).unwrap(),
+            ));
+            expected.push((
+                (path, StatusCode::NO_CONTENT),
+                (
+                    StatusCode::CONFLICT,
+                    json!("unwritten_edits"),
+                    json!([path]),
+                ),
+                true,
+                false,
+            ));
+            answers.push(answer);
+        }
+        assert_eq!(
+            seen, expected,
+            "((the path, the fixture's answer), (the answer, its code, its paths), its words, \
+             the file there): {answers:?}"
+        );
+    }
+
+    /// A destination whose history cannot be retired is a server error,
+    /// never a held name: while the retirement of `to/a.md`'s history fails,
+    /// a transfer's copy, a transfer's move and a direct move of `a.md` into
+    /// that name each answer 5xx, with nothing landed and the source as it
+    /// was; once the retirement can run, the same copy lands.
+    #[tokio::test]
+    async fn a_destination_whose_history_cannot_be_retired_stays_a_server_error() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let _history = cold_history(&workspace, "to/a.md");
+        state.doc_sessions.ensure_inventory(&workspace).await;
+        workspace.write_text("a.md", "replacement").unwrap();
+        let (fault, _count) = fail_in_store(&state, Stage::Unlink, "lineage/d/to/f/a.md/record");
+        let (deleted, _) = http(&state, "DELETE", "/api/fs/to/a.md", "").await;
+        let copy = r#"{"op":"copy","sources":["a.md"],"dest_dir":"to"}"#;
+        let (mut seen, mut answers) = (Vec::new(), Vec::new());
+        for (uri, body) in [
+            ("/api/fs/transfer", copy),
+            (
+                "/api/fs/transfer",
+                r#"{"op":"move","sources":["a.md"],"dest_dir":"to"}"#,
+            ),
+            ("/api/move", r#"{"from":"a.md","to":"to/a.md"}"#),
+        ] {
+            let (status, answer) = http(&state, "POST", uri, body).await;
+            seen.push((
+                body,
+                status.is_server_error(),
+                workspace.try_exists("to/a.md").unwrap(),
+                workspace.read_text("a.md").ok(),
+            ));
+            answers.push(answer);
+        }
+        drop(fault);
+        let (status, answer) = http(&state, "POST", "/api/fs/transfer", copy).await;
+        answers.push(answer);
+        assert_eq!(
+            (
+                deleted.is_server_error(),
+                seen,
+                (status, workspace.read_text("to/a.md").ok())
+            ),
+            (
+                true,
+                [
+                    copy,
+                    r#"{"op":"move","sources":["a.md"],"dest_dir":"to"}"#,
+                    r#"{"from":"a.md","to":"to/a.md"}"#,
+                ]
+                .map(|body| (body, true, false, Some("replacement".to_string())))
+                .to_vec(),
+                (StatusCode::OK, Some("replacement".to_string()))
+            ),
+            "(the delete failed, (the request, a server error, the target there, the source's \
+             file) while the fault holds, (the copy's answer, the target) once it is gone): \
+             {answers:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_move_whose_destination_covers_a_missing_source_releases_both_subtrees() {
         use tokio::time::{timeout, Duration};
@@ -32057,6 +32671,47 @@ mod text_safety_tests {
             .expect("the failed move must release the other source");
         assert_eq!(status, StatusCode::OK, "{read}");
         assert_eq!(read["content"], "world");
+    }
+
+    /// The drawing twin of
+    /// `a_move_whose_destination_covers_a_missing_source_releases_both_subtrees`:
+    /// a live clean drawing that is a move's own source, its file gone, and
+    /// under the destination chosen for another item, is answered as the
+    /// document is, the source not found, and the other source let go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_whose_destination_covers_a_missing_drawing_source_releases_both_subtrees() {
+        use tokio::time::{timeout, Duration};
+
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        let path = "x/sub/d.excalidraw";
+        workspace.write_text(path, BOARD).unwrap();
+        workspace.write_text("y/sub/other.md", "world").unwrap();
+        let mut canvas = state
+            .scene_sessions
+            .attach(&workspace, path, "source")
+            .await
+            .unwrap();
+        let _frames = canvas.take_frames();
+
+        // Before watcher delivery the clean drawing is both a source and
+        // under the destination chosen for y/sub.
+        workspace.remove("x/sub").unwrap();
+        assert!(!canvas.session().is_removed());
+        let body = r#"{"op":"move","sources":["x/sub/d.excalidraw","y/sub"],"dest_dir":"x"}"#;
+        let deadline = Duration::from_secs(10);
+        let (status, answer) = timeout(deadline, http(&state, "POST", "/api/fs/transfer", body))
+            .await
+            .expect("the move must not wait on its own source drawing");
+        let (read_status, read) =
+            timeout(deadline, http(&state, "GET", "/api/fs/y/sub/other.md", ""))
+                .await
+                .expect("the failed move must release the other source");
+        assert_eq!(
+            (status, read_status, read["content"].clone()),
+            (StatusCode::NOT_FOUND, StatusCode::OK, json!("world")),
+            "(the move's answer, the other source's read, its content): {answer} {read}"
+        );
     }
 
     #[tokio::test]
