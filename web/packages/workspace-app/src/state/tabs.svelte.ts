@@ -4180,7 +4180,7 @@ async function loadTabContent(
   let kept = false;
   // Where the tab had no hub, no bound pump and no buffer as the load began: its text then and its lifetime's count of the person's edits, which a read finding no file must find unchanged before a closed page's copy of the file goes in (`followFromCopy`). Null for any other tab, whose 404 takes the paths it always took.
   let cold: ColdStart | null = null;
-  // A copy this load bound after a 404 was given back once its lease was committed: the pump it bound is not started.
+  // A copy this load bound after a 404 did not end adopted and stored with the load still standing (the load changed once its lease was committed, or the follow threw): the pump it bound is not started.
   let startsNothing = false;
   // The text the load was asked over: the tab's when the load began, or the
   // earlier text its caller names.
@@ -4454,12 +4454,15 @@ async function loadTabContent(
         if (cold !== null && slot !== null) {
           // The read is over: its stall bound has nothing left to cut.
           clearTimeout(stallTimer);
+          // The load's end starts the pump this follow binds only once the follow answers that its copy is adopted and stored: one that gives the copy back, or throws, starts nothing.
+          startsNothing = true;
           const followed = await followFromCopy(slot, path, loadVersion, renames, cold, live, byOp);
-          if (followed === "bound") return live() === null ? "ended" : "installed";
-          if (followed === "given-back") {
-            startsNothing = true;
-            return "ended";
+          if (followed === "bound") {
+            startsNothing = false;
+            return live() === null ? "ended" : "installed";
           }
+          if (followed === "given-back") return "ended";
+          startsNothing = false;
           gone = choice.current();
           if (gone === null || renamesFollowed(gone.id) !== renames) return "ended";
         }
@@ -4557,7 +4560,7 @@ interface ColdStart {
   readonly edits: number;
 }
 
-/// A load whose read of `path` found no file, where its tab had no hub, pump or buffer as it began (`cold`), has no pump to follow the file with: one a closed page left a copy of, with edits queued, may have moved while no page held it. The one copy at the path that may say where it went is claimed (`claimColdCopy`), restored under an allocator this load leases, never under the copy's own id, with the copy's lineage, into a hub of the tab's own whose budget is the server's write limit (`installColdTabDoc`), and the lease committed where the load's binding stands, as an install commits it. The pump bound there looks the file up at `path` from the copy's history before anything else (`PumpBinding.cold`), and the load's end starts it. "bound": it stands, adopted; "given-back": it was bound but the load no longer stood once the lease was committed, so the copy went back to the offers and the pump is not started; "none": nothing was bound, and the tab reads missing as for any 404.
+/// A load whose read of `path` found no file, where its tab had no hub, pump or buffer as it began (`cold`), has no pump to follow the file with: one a closed page left a copy of, with edits queued, may have moved while no page held it. The one copy at the path that may say where it went is claimed (`claimColdCopy`), restored under an allocator this load leases, never under the copy's own id, with the copy's lineage, into a hub of the tab's own whose budget is the server's write limit (`installColdTabDoc`), and the lease committed where the load's binding stands, as an install commits it, with what the commit sets going held until the claim has adopted the copy (`ColdClaim.bind`). The pump bound there looks the file up at `path` from the copy's history before anything else (`PumpBinding.cold`), and the load's end starts it. "bound": it stands, adopted and stored; "given-back": it was bound but the load no longer stood once the lease was committed, so the copy went back to the offers, or once the copy was adopted, which the tab's lifetime keeps, and the pump is not started; "none": nothing was bound, and the tab reads missing as for any 404.
 ///
 /// The load stands while it is the tab's latest, of the same life, at `path` with no rename followed since it began, still loading, untouched (the text it began with until a hub holds the tab's text, and no edit of the person's counted), and no close holds the tab's writes (its barrier, or a discard of its copies).
 async function followFromCopy(
@@ -4581,12 +4584,14 @@ async function followFromCopy(
       if (t === null) return "busy";
       const lease = leaseAllocator(t.tabLifetimeId);
       let made: "created" | "ineligible" | "busy" = "busy";
+      let tail: (() => void) | null = null;
       try {
         made = installColdTabDoc(t, restoreFromRecovery(copy, lease.id, envelope.lineage), version);
       } catch (err) {
         console.error("[chan] a recovery copy could not be rebuilt", err);
       } finally {
-        if (made === "created" && pumpBindingOf(t)?.version === version) lease.commit(null);
+        // The commit's tail, its write trigger among it, waits for the claim's adoption of the copy, which runs it.
+        if (made === "created" && pumpBindingOf(t)?.version === version) tail = lease.commit(null, [], { holdTail: true });
         else lease.cancel();
       }
       if (made !== "created") return "busy";
@@ -4594,7 +4599,7 @@ async function followFromCopy(
       tabInstalledLoads.set(t.id, version);
       // A save asked for during the read ("file is still loading") left nothing to say once the load ends.
       t.error = null;
-      return standing() === null ? "busy" : "bound";
+      return tail ?? "busy";
     },
   };
   if (await claimColdCopy(claim)) return "bound";

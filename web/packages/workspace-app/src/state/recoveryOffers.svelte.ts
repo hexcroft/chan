@@ -277,10 +277,18 @@ function prefixOf(tab: FileTab): string | null {
   return path ? copyPathPrefix(path) : null;
 }
 
-/// What a copy's text is compared with to tell that it holds nothing new: a pumped tab's S, the server's text its replica last took (null while it holds none, which no text equals), else the tab's saved text.
+/// What a copy's text is compared with to tell that it holds nothing new: a pumped tab's S, the server's text its replica last took (null while it holds none, which no text equals), else the tab's saved text. A tab whose load installed nothing holds no load's text, only the placeholder its open gave it: null.
 function loadedText(tab: FileTab): string | null | undefined {
   const synced = replicaSynced(tab.id);
-  return synced === undefined ? tab.saved : synced;
+  if (synced !== undefined) return synced;
+  // No pump binding and none of the marks every install sets (a file token, an authority version, `openedEmpty`): an empty copy is not this tab's text, however empty its placeholder.
+  if (installedNothing(tab)) return null;
+  return tab.saved;
+}
+
+/// Whether no load installed into `tab`: no pump is bound to it, and it holds none of the marks every install writes.
+function installedNothing(tab: FileTab): boolean {
+  return pumpBindingOf(tab) === null && tab.savedMtimeNs == null && tab.savedMtime == null && tab.authorityVersion == null && tab.openedEmpty === undefined;
 }
 
 /// Whether an unprotected copy says nothing the tab does not already show: its text is the loaded text and it names no numbered edit, whose landing equal text does not prove. An alternative is never such a copy: it is the other side of an answered question.
@@ -1099,8 +1107,8 @@ export interface ColdClaim {
   readonly slot: LoadSlot;
   /// The load still stands: the same tab, lifetime, load version, path and renames, untouched since it began, with no close holding its writes.
   current(): boolean;
-  /// Restores the claimed copy into a hub of the tab's own, bound to the load, under an allocator the load leased; "busy" where nothing of it stands once that is tried.
-  bind(copy: ReplicaCopy, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }): "bound" | "busy";
+  /// Restores the claimed copy into a hub of the tab's own, bound to the load, under an allocator the load leased, and commits that lease with its tail held (`AllocatorLease.commit`'s `holdTail`): answers that tail, which the claim runs once however it ends, after the copy's adoption where it adopts it. "busy" where nothing of it was bound, with no tail held.
+  bind(copy: ReplicaCopy, envelope: { id: string; lineage: readonly { id: string; upTo: number }[] }): (() => void) | "busy";
 }
 
 /// The sweep of a pumped load's path, run once its hub is installed and before its pump dials; it answers once both of its passes are done. Sweeps of one path run in turn. It waits on no lock: every take is `ifAvailable`, and an answer slow to come counts as a refusal. After each await and before its one install it checks that the load still stands. A page without Web Locks, in doubt, or whose offers are not installed resumes nothing; its copies are offered once the tab shows its text.
@@ -1324,12 +1332,17 @@ function resumeInto(s: InstallSweep, claim: Claim, value: ReplicaValue, raw: str
 }
 
 function adopt(slot: LoadSlot, claim: Claim, value: ReplicaValue, raw: string): void {
+  adoptHold(slot, claim, value, raw);
+  storeCopyNow(slot.lifetime);
+}
+
+/// The claim ends, and the tab's lifetime keeps its hold, its key to remove once a later copy of its own is proved, and its loss evidence (`adoptClaimHold`).
+function adoptHold(slot: LoadSlot, claim: Claim, value: ReplicaValue, raw: string): void {
   const hold = detach(claim);
   resumedLoads.add(loadKey(slot));
   if (hold !== null) {
     adoptClaimHold(slot.lifetime, value.id, hold, { key: claim.key, gen: value.gen, value: raw, unverifiedLost: value.unverifiedLost });
   }
-  storeCopyNow(slot.lifetime);
 }
 
 /// The grant of a copy a load could not take at once. Within `LATE_GRANT_MS` of that load's sweep, with the claim still that tab's and the tab untouched since (the same load's pump over an idle hub that resumed nothing, numbered nothing and asks nothing, no local edit, no save running or failed, no close that captured its text or discarded its copies), the copy resumes there: the load's pump is let go and a new one serves the resumed replica. Answers whether it settled the claim; a claim whose tab is gone is let go untouched. Otherwise the caller offers the copy.
@@ -1406,7 +1419,7 @@ function offerHeld(claim: Claim, slot: LoadSlot): void {
   scheduleRefresh();
 }
 
-/// The claim of a load whose read found no file at its path, where the tab had no hub, pump or buffer as the load began: the one copy a closed page left there that may say where the file went (`coldCandidate`) is claimed and bound into the load, whose pump then looks the file up from that copy's history. It takes the path's turn among its loads' sweeps, as a sweep does, and a copy an earlier sweep held for this load is taken as any other candidate is. Its id is asked for once, `ifAvailable`, as a sweep asks; a refusal or no answer within `IMMEDIATE_TAKE_MS` leaves the claim waiting, and its grant is decided as an offer. Nothing read before the grant is acted on: under it the copies are scanned and the key read again, and the grant goes to the offers with nothing installed where the key is gone, superseded or other bytes, another copy now qualifies, the copy is this page's own, the page may have slept or is in doubt, or the load no longer stands. A copy bound is adopted in that turn: the tab's lifetime keeps the claim's hold and the copy's loss evidence, so the bound replica distrusts what the lost page may have sent. True once the copy is bound and adopted with the load still standing.
+/// The claim of a load whose read found no file at its path, where the tab had no hub, pump or buffer as the load began: the one copy a closed page left there that may say where the file went (`coldCandidate`) is claimed and bound into the load, whose pump then looks the file up from that copy's history. It takes the path's turn among its loads' sweeps, as a sweep does, and a copy an earlier sweep held for this load is taken as any other candidate is. Its id is asked for once, `ifAvailable`, as a sweep asks; a refusal or no answer within `IMMEDIATE_TAKE_MS` leaves the claim waiting, and its grant is decided as an offer. Nothing read before the grant is acted on: under it the copies are scanned and the key read again, and the grant goes to the offers with nothing installed where the key is gone, superseded or other bytes, another copy now qualifies, the copy is this page's own, the page may have slept or is in doubt, or the load no longer stands. A copy bound is adopted in that turn, before anything is stored: the tab's lifetime keeps the claim's hold and the copy's loss evidence, so the bound replica distrusts what the lost page may have sent; then the lease's held tail runs, so the first copy written names the claimed key in `preds`, and the tab's copy is stored. The load is checked again after the commit, after the adoption and after the store. True once the copy is bound, adopted and stored with the load still standing.
 export async function claimColdCopy(s: ColdClaim): Promise<boolean> {
   const state = slotStates.get(s.slot);
   if (state === undefined || state.phase !== "reading") return false;
@@ -1482,11 +1495,28 @@ async function claimCold(s: ColdClaim, state: SlotState): Promise<boolean> {
     offerHeld(claim, slot);
     return false;
   }
-  if (s.bind(value.copy, { id: value.id, lineage: value.lineage as readonly LineageEntry[] }) !== "bound") {
+  const tail = s.bind(value.copy, { id: value.id, lineage: value.lineage as readonly LineageEntry[] });
+  if (tail === "busy") {
     offerHeld(claim, slot);
     return false;
   }
-  adopt(slot, claim, value, entry.raw);
+  // The commit's tail runs once on every way out, and after the adoption where there is one: run before it, its write would be the lifetime's first copy, naming no claimed key in `preds`, and proved current it would not be written again.
+  let standing = false;
+  try {
+    // A load that no longer stands once the lease is committed gives the copy back unadopted.
+    if (!s.current()) {
+      offerHeld(claim, slot);
+      return false;
+    }
+    adoptHold(slot, claim, value, entry.raw);
+    // Checked again after the adoption's listeners (its distrust step): a load that no longer stands leaves the adopted copy with the tab's lifetime and starts nothing.
+    standing = s.current();
+  } finally {
+    tail();
+  }
+  if (!standing) return false;
+  storeCopyNow(slot.lifetime);
+  // And after the store's listeners, before the load's end starts the pump.
   return s.current();
 }
 

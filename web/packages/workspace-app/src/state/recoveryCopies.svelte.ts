@@ -1115,6 +1115,8 @@ export interface AllocatorLease {
   readonly id: string;
   /// The load installed. F becomes the lifetime's copy id, keeping its history and generation. A prior allocator that was held is retired with its hold (its protected key stays owned until a proved successor names it in `preds` and its exact bytes are removed and observed absent; then its hold is released). A prior allocator whose take is still pending is aborted, never parked. With `discarded`, an explicit reload threw away the queue the prior load's replica had not confirmed under its own allocator, `discarded.id`: the lifetime's prior allocator, or the one before it where the lifetime had moved to a fresh allocator that replica never took. The keys of `discarded.id` are removed, a protected one under its retired hold, and if that fails with no successor naming the key in `preds`, its spent record is proved through `discarded.upTo` (written under its hold). Where the lifetime lost `discarded.id` and so holds none of its keys, the run is owed as an inherited one is. The keys of a prior allocator the replica never took are removed too: they hold the thrown-away text. `inherited` names the unconfirmed runs the same reload threw away under other ids, each through its highest number (queued or retired and unproved): the spent record of each id the lifetime holds is proved under that hold at once, and one storage refuses stays owed, tried again at every write trigger and every 30 s, with the id's name kept until it is proved. A run under an id the lifetime does not hold is none of this page's to record.
   commit(discarded: { id: string; upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
+  /// As `commit`, with what the commit then sets going held back and handed to the caller: the owed records and retired allocators settled, the names waited for told, and the write trigger, which would store the tab's copy now. The commit runs none of them; the returned step runs them, once however often it is called, and nothing where the lifetime has ended since. A load that adopts a claimed copy into the committed lifetime runs it after that adoption, so the first copy written names the claimed key in `preds`.
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[], options: { readonly holdTail: true }): () => void;
   /// The load failed, was superseded or its install was refused: F's request is withdrawn or its grant released; nothing else changes.
   cancel(): void;
 }
@@ -1169,8 +1171,17 @@ class Lease implements AllocatorLease {
     );
   }
 
-  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = []): void {
-    if (this.#state !== "open") return;
+  commit(discarded: { id: string; upTo: number } | null, inherited?: readonly { id: string; upTo: number }[]): void;
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[], options: { readonly holdTail: true }): () => void;
+  commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[] = [], options?: { readonly holdTail: true }): void | (() => void) {
+    const tail = this.#commit(discarded, inherited);
+    if (options?.holdTail === true) return tail;
+    tail();
+  }
+
+  /// Commits the lease and answers what the commit then sets going, to run once.
+  #commit(discarded: { id: string; upTo: number } | null, inherited: readonly { id: string; upTo: number }[]): () => void {
+    if (this.#state !== "open") return () => {};
     this.#state = "committed";
     forgetLease(this);
     if (!lifetimes.has(this.lifetime)) startUntracked();
@@ -1178,7 +1189,7 @@ class Lease implements AllocatorLease {
     if (l === undefined || l.ended) {
       this.#letGo();
       if (!installed) addLoose(this.lifetime, this.id);
-      return;
+      return () => {};
     }
     const prior = l.copyId;
     rotate(l, this.id, this.#hold, this.#take);
@@ -1198,11 +1209,18 @@ class Lease implements AllocatorLease {
       if (prior !== discarded.id) removeKeysOf(l, prior);
     }
     for (const run of inherited) oweRun(l, run.id, run.upTo);
-    settleOwed(l);
-    settleRetired(l);
-    settleWants(l);
-    fireGranted(l);
-    writeTrigger(l);
+    let ran = false;
+    return () => {
+      if (ran) return;
+      ran = true;
+      // A lifetime that ended meanwhile let go of every name and copy already.
+      if (l.ended) return;
+      settleOwed(l);
+      settleRetired(l);
+      settleWants(l);
+      fireGranted(l);
+      writeTrigger(l);
+    };
   }
 
   cancel(): void {

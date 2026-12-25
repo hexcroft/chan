@@ -224,7 +224,7 @@ export interface PumpReading {
   readonly conflictDisk: ConflictDiskSide | null;
   readonly stop: StopReason | null;
   readonly missing: boolean;
-  /// A word that the file may be gone (a refused attach, a `removed`, the page's own word) started a check of it, and nothing has settled the file since: neither an attach the server took nor the check's proof that the file is gone. A GET that finds the file there settles nothing, since the attach may still be refused. The text may be the file's only copy, so the reading is not saved meanwhile.
+  /// A word that the file may be gone (a refused attach, a `removed`, the page's own word) started a check of it, or the load read no file and its text is a closed page's copy (`createPump`'s `cold`), and nothing has settled the file since: neither an attach the server took nor the follow's commit at a target nor the check's proof that the file is gone. A GET that finds the file there settles nothing, since the attach may still be refused. The text may be the file's only copy, so the reading is not saved meanwhile.
   readonly unchecked: boolean;
   /// Also `over-budget` while the server refuses the document as too large.
   readonly sizeBlocked: SizeBlock | null;
@@ -302,7 +302,7 @@ export interface ReplicaPump {
 
 /// `conflictDisk` is the disk side of a conflict the server's session is known to hold as the pump is made (the load's read said so), or null where none is known. The pump holds that conflict from its first reading, before any frame, as one a frame told it of: a `conflict` frame or a snapshot replaces or ends it, a read's fresher side updates it, and nothing else does, so a socket that says nothing, a `hello` or a resume leaves it standing.
 ///
-/// `cold` says the load read no file at its address and its replica is a closed page's recovery copy: the file may have moved while no page held it. The pump is made in a follow at the address holding no word of a move, so its first dial is the follow's attach-only lookup there with the replica's base or question, and the follow's rules read the answer: a redirect is followed, a resume or `gap` for its epoch attaches there, and a refusal starts the absence check. A Save meanwhile answers `moving`.
+/// `cold` says the load read no file at its address and its replica is a closed page's recovery copy: the file may have moved while no page held it. The pump is made in a follow at the address holding no word of a move, so its first dial is the follow's attach-only lookup there with the replica's base or question, and the follow's rules read the answer: a redirect is followed, a resume or `gap` for its epoch attaches there, and a refusal starts the absence check. A Save meanwhile answers `moving`. It reads unchecked from its making, so no reader sees the restored text settled while that copy may be its only one: only an answer the engine takes at the address, the follow's commit at a target, or the check's proof that the file is gone settles it.
 export function createPump(host: PumpHost, net: PumpNet, clock: PumpClock, conflictDisk: ConflictDiskSide | null = null, cold = false): ReplicaPump {
   return new Pump(host, net, clock, conflictDisk, cold);
 }
@@ -508,7 +508,7 @@ class Pump implements ReplicaPump {
   /// Stopped or missing: nothing is dialed or sent again.
   #halted = false;
   #missing = false;
-  /// Set when an absence check starts and outstanding until an attach the server takes, or the check's proof that the file is gone (which turns it into missing). A GET that finds the file there, every other answer of the check, and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leave it set: the file may still be gone.
+  /// Set when an absence check starts, or from the making of a cold pump, and outstanding until an attach the server takes (at the address, or a follow's commit at a target), or the check's proof that the file is gone (which turns it into missing). A GET that finds the file there, a redirect, a busy or lost answer, the deadline, every other answer of a check or a follow, and every end of an attempt (a newer one, an invalidation, a freeze, a thaw) leave it set: the file may still be gone.
   #unchecked = false;
   #frozen = false;
   /// A 401 or 403 from the sync route: nothing is sent until a wake.
@@ -587,6 +587,8 @@ class Pump implements ReplicaPump {
     // Set before the first reading is taken, so no reader ever sees the pump clean over a conflict the load already knew of.
     this.#conflict = conflictDisk !== null;
     this.#conflictDisk = conflictDisk;
+    // A cold load's text is a closed page's copy, which may be the file's only one: set before the first reading too, so no reader sees it settled before an answer at the address or a target does.
+    this.#unchecked = cold;
     // Held from the making, not hinted after the start: the start's drive would dial an ordinary attach first.
     if (cold) this.#follow = startFollow(host.address(), "none");
     this.#last = this.#read();
@@ -1467,7 +1469,7 @@ class Pump implements ReplicaPump {
     this.#resyncs = 0;
     this.#attachDelay = ATTACH_RETRY_MIN_MS;
     this.#serverTooLarge = false;
-    // The server took the attach, so the file a refusal left unchecked is there.
+    // The server took the attach, so the file a refusal or a cold load left unchecked is there.
     this.#unchecked = false;
     if (conn.via === "ws") {
       this.#silentRedials = 0;
